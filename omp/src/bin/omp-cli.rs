@@ -134,7 +134,7 @@ usage: omp-cli <command> [arguments]
       [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--oidn] [--repeat-frame N]
       [--camera-path orbit[:turns[:elevation]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--video mp4|gif] [--fps N] [--crf N]
       [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>]
-      [--volume auto|none|speed|vorticity|qcrit|temperature|pressure|<extra>|bmag|hmag|jmag|<json>] [--volume-opacity k]
+      [--volume auto|none|speed|vorticity|qcrit|temperature|pressure|<extra>|bmag|hmag|jmag|<json>] [--volume-opacity k] [--no-cfd-box]
       [--env default|studio|hdri:<studio|overcast|sunny|industrial|file.hdr|file.exr>[,intensity=k][,rot=deg][,sun=on|off][,ground=none|plane|catcher]]
                                          headless still of the 3D scene (no window): the initial state of a model (no simulation), the stored
                                          frames of a results file (last frame unless --frame N; --all-frames writes <out>_0000.png ...), or the
@@ -230,6 +230,9 @@ usage: omp-cli <command> [arguments]
   cluster <slurm|endpoints> ...  Slurm launcher for a personal omp-worker pool; `cluster --help`
   worker-run <model|example> --workers url[,url] [--cases 0,1] [--timeout s]   run the cases on omp-worker daemons
   stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr]   stream a real-time run (WebSocket / MQTT / Zenoh)
+
+Global opt-in flags:
+  --allow-cad-scripts                    opt in to running external CAD script generators (disabled by default; also OMP_ALLOW_CAD_SCRIPTS=1)
 
 An example is its number or id from `omp-cli list`. -h / --help prints this text.";
 
@@ -952,7 +955,7 @@ fn parse_size(s: &str) -> Option<(usize, usize)> {
 /// `omp-cli render`: stills of the 3D scene (see `omp::render::export`).
 fn render_command(args: &[String]) {
     use omp::render::export::{Aovs, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, FrameSel, ImageFormat, MagSetting, Preset, StillRequest, StillSource, VideoFormat, VolumeSetting, render_mag_case, render_still, select_backend, run_export, write_still};
-    const USAGE: &str = "usage: omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--camera-path orbit[:turns[:elev]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--video mp4|gif] [--fps N] [--crf N] [--oidn] [--repeat-frame N] [--baseline-cam 0|1] [--mag3d <surface,slice,vectors,streamlines,isosurface | json | none>] [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>] [--volume <quantity | json | none>] [--volume-opacity k] [--env default|studio|hdri:<id|file>[,intensity=k,rot=deg,sun=on|off,ground=none|plane|catcher]] [--run]";
+    const USAGE: &str = "usage: omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--camera-path orbit[:turns[:elev]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--video mp4|gif] [--fps N] [--crf N] [--oidn] [--repeat-frame N] [--baseline-cam 0|1] [--mag3d <surface,slice,vectors,streamlines,isosurface | json | none>] [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>] [--volume <quantity | json | none>] [--volume-opacity k] [--no-cfd-box] [--env default|studio|hdri:<id|file>[,intensity=k,rot=deg,sun=on|off,ground=none|plane|catcher]] [--run]";
     fn die(msg: &str) -> ! {
         eprintln!("error: {msg}");
         std::process::exit(1)
@@ -1005,7 +1008,8 @@ fn render_command(args: &[String]) {
     if let Some(k) = flag("--volume-opacity") {
         volume.opacity *= k.parse::<f32>().ok().filter(|k| *k >= 0.0 && k.is_finite()).unwrap_or_else(|| die(&format!("--volume-opacity expects a factor >= 0 (got '{k}')")));
     }
-    let request = |camera: CameraSpec, frame: Option<usize>| StillRequest { frame, preset, width, height, spp, camera, mag3d: mag3d.clone(), color_mode, max_depth, seed, time_budget_ms, exposure_ev, volume: volume.clone(), env: env.clone() };
+    let show_cfd_box = !has("--no-cfd-box");
+    let request = |camera: CameraSpec, frame: Option<usize>| StillRequest { frame, preset, width, height, spp, camera, mag3d: mag3d.clone(), color_mode, max_depth, seed, time_budget_ms, exposure_ev, volume: volume.clone(), env: env.clone(), show_cfd_box };
     // hidden: the 3D magnetics cases (every display variant of the Helmholtz coil result and of the scratch models in the
     // folder, both baseline cameras): <out>/<kind>_<case>_cam<k>.png; the argument is the folder with the cached runs
     if let Some(cache) = flag("--mag-baseline") {
@@ -1040,7 +1044,7 @@ fn render_command(args: &[String]) {
                 continue;
             };
             let t0 = std::time::Instant::now();
-            let src = StillSource::from_preview(id, &(d.build)());
+            let src = StillSource::from_project_with_cad(id, &(d.build)(), true);
             if src.visuals.is_empty() {
                 continue;
             }
@@ -1077,7 +1081,7 @@ fn render_command(args: &[String]) {
     }
     let mut src = match results.iter().find(|r| !r.frames.is_empty() || omp::mag::viz::has_mag3d_frames(&r.mag_3d) || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())) {
         Some(r) => StillSource::from_result(&name, r).unwrap_or_else(|e| die(&e)),
-        None => StillSource::from_preview(&name, &loaded.project),
+        None => StillSource::from_project_with_cad(&name, &loaded.project, true),
     }
     .with_materials(&loaded.project, omp::render::export::model_dir(Path::new(&name)).as_deref());
     for w in &src.warnings {
@@ -1160,7 +1164,15 @@ fn main() {
     omp::platform::init();   // first: bundled libraries on the search path (Windows)
     wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
     omp::platform::preload();
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    for (idx, a) in raw_args.into_iter().enumerate() {
+        if idx > 0 && a == "--allow-cad-scripts" {
+            omp::geom::eval::set_allow_cad_scripts(true);
+        } else {
+            args.push(a);
+        }
+    }
     if args.get(1).is_some_and(|a| a == "export") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         println!("{}", export_usage());
         return;
@@ -3311,12 +3323,24 @@ fn run_cad_cli(args: &[String]) {
     let wrap_solid = |solid: omp_cad::EvaluatedSolid, tag: &str| -> omp_cad::AssemblyAsset {
         let mut asm = omp_cad::AssemblyAsset::new(stem);
         let mut part = omp_cad::CadPart::new(stem, stem);
+        let mut face_ids = Vec::new();
+        if solid.faces.len() > 1 {
+            face_ids.resize(solid.tris.len(), 0u32);
+            for (fi, face) in solid.faces.iter().enumerate() {
+                for &ti in &face.tri_indices {
+                    if ti < face_ids.len() {
+                        face_ids[ti] = fi as u32;
+                    }
+                }
+            }
+        }
         part.add_feature(
             tag,
             omp_cad::CadFeatureKind::ImportedMesh {
                 verts: solid.verts,
                 tris: solid.tris,
                 tag: tag.to_string(),
+                face_ids,
             },
         );
         asm.parts.push(part);

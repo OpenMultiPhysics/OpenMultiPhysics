@@ -16,20 +16,13 @@ pub fn param_help(kind: &str, key: &str) -> String {
     }
 }
 
-/// Whether the generic key texts of [`generic`] may describe an attribute of `kind`. They were written for the
-/// mechanical, FE, vehicle and peridynamic components (bodies, joints, connections, loads and supports,
-/// analyses) and collide with the short keys of every other domain (`l1`, `k`, `m`, `b`, `ratio`, `mode`, ...):
-/// circuit, control, heat, magnetic, hydraulic, refrigerant, gas, duct, sensor, valvetrain, CFD, acoustic and
-/// chemistry kinds take their own help, the component-specific notes of [`specific`] and [`domain_neutral`] only.
+/// Whether the generic mechanical key texts of [`generic`] may describe an attribute of `kind`.
+///
+/// Delegates to [`CompDef::is_mechanical_help_domain`] so non-mechanical domains (and unknown
+/// kinds) take only their own inline `.help(...)`, component-specific notes in [`specific`],
+/// and [`domain_neutral`].
 fn generic_applies(kind: &str) -> bool {
-    const OTHER_DOMAINS: &[&str] = &[
-        "el_", "ctl_", "th_", "mag_", "hyd_", "ref_", "gas_", "duct_", "sens_", "vt_",
-        "cfd_", "sph_", "mpm_", "vbd_", "ac_", "chem_", "echem_", "mhd_", "rf_", "topopt_", "soft_",
-    ];
-    if OTHER_DOMAINS.iter().any(|p| kind.starts_with(p)) {
-        return false;
-    }
-    library::def(kind).is_none_or(|d| matches!(d.cat, library::Cat::Rigid | library::Cat::Flexible | library::Cat::Connection | library::Cat::Boundary | library::Cat::Analysis | library::Cat::Vehicle))
+    library::def(kind).is_some_and(CompDef::is_mechanical_help_domain)
 }
 
 /// Keys whose meaning is the same in every domain, for the kinds that [`generic_applies`] excludes.
@@ -140,6 +133,9 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         ("peri_solid", "material") => "Peridynamic constitutive model: bond-based (Poisson ratio fixed at 1/4), its implicit variant, the state-based linear elastic model (any Poisson ratio), springs or breakable springs, or a liquid.",
         ("peri_solid", "spacing") => "Lattice step of the peridynamic particles. Finer spacing means more particles: more accurate and slower.",
         ("peri_solid", "damping") => "Bulk damping of the bonds as Rayleigh β.",
+        ("hydro_added_mass", "m") => "Added mass coefficients along x, y, z (diagonal of the 6×6 added-mass block).",
+        ("hydro_added_mass", "j") => "Added inertia coefficients about x, y, z.",
+        ("hydro_added_mass", "frame") => "Axes of the added-mass coefficients: inertial (e.g. from a BEM code) or body-fixed.",
         ("fe_line", "plastic") | ("fe_line", "yield_n") | ("fe_line", "yield_m") | ("fe_line", "hardening") => "Lumped elastoplasticity of the isogeometric analysis (IGA) Cosserat section with yield forces / moments and linear hardening.",
         ("fe_solid", "yield") => "Initial yield stress of the elastoplastic ANCF 3813_9 brick (J2: the uniaxial yield stress) or the cohesion-like strength c of the Drucker-Prager models (its meaning is set by 'Meaning of the yield stress').",
         ("fe_solid", "hardening_slope") => "Linear isotropic hardening modulus (0 = perfectly plastic). J2: the slope of the yield stress against the equivalent plastic strain. Drucker-Prager: the slope of c against the accumulated plastic multiplier (scaled by the cone coefficient ξ).",
@@ -520,8 +516,10 @@ fn notes(kind: &str) -> &'static str {
         k if crate::pde::rf_topopt_comps::is_rf_topopt(k) => crate::pde::rf_topopt_comps::notes(k),
         k if crate::topopt::comps::is_topopt_comp(k) => crate::topopt::comps::notes(k),
         k if crate::soft::cavity_link::is_soft(k) => crate::soft::cavity_link::notes(k),
+        k if crate::am::is_am(k) => crate::am::notes(k),
         k if crate::thermal_net::is_thermal(k) => crate::thermal_net::notes(k),
         k if crate::life::is_life(k) => crate::life::notes(k),
+        k if crate::plc::is_plc(k) => crate::plc::notes(k),
         k if crate::control::is_control(k) => crate::control::notes(k),
         k if crate::gas::is_gas(k) => crate::gas::notes(k),
         k if crate::cfd::is_cfd(k) => crate::cfd::notes(k),
@@ -775,4 +773,74 @@ pub fn manual() -> Vec<(&'static str, &'static str)> {
         ("AI assistant and MCP", "The assistant is a chat that builds and runs models for you with the same tools as the MCP server. Click 🤖 Assistant in the title bar to open it. You can open multiple chat tabs with +, and switch to Settings or Info using the icons in the upper right.\n\n## Language model\n\nChoose how the assistant reaches a language model with the mode dropdown on the Chat tab (or the Language model buttons in Settings):\n- Signed-in agent (ACP), the default: a signed-in coding agent (Claude Code, Codex, Antigravity or a custom command) runs on your own account through the Agent Client Protocol (ACP), without an API key\n- API key: the app calls Anthropic (Claude) or any OpenAI-compatible service (OpenAI, a local Ollama or LM Studio server, OpenRouter) with your key; local servers need none\n\nThe Info view explains the setup steps for each way (Node.js, sign-in, API keys).\n\n## Attachments\n\nTo show the assistant a picture or a file, paste a screenshot (Ctrl/Cmd+V), drop files on the chat window or click Attach. A message takes up to 5 attachments of up to 10 MB each (20 MB in total); images are scaled to 1568 px. PDFs go to Claude as documents and text files are sent inline. A model file (.json or .ompr) is saved and opened with open_model. Agents of the ACP mode get inline or embedded content when they support it, otherwise a link to a saved copy that they may read.\n\n## Layout and editing\n\nThe assistant follows the model-map layout rules ([[manual:Model map]]) (components sized by importance, flow from left to right, few crossings and overlaps) and arrange_layout reports the overlaps and crossings that remain.\n\n## Design-space and UQ tools\n\nSee [[manual:Optimization and DOE]], [[manual:Monte Carlo UQ]] and [[manual:Design-Space Explorer]] for the methods. The assistant and omp-mcp expose 13 dedicated tools (define_optimization, define_monte_carlo, run_doe, run_optimization, run_monte_carlo, run_reliability, run_mop, define_random_field, train_surrogate, screen_surrogate, get_design_space_summary, promote_and_verify, apply_design).\n\n- Guardrails require validate_model before running, mark screen_surrogate candidates as verified=false until promote_and_verify runs the true physics solver, and prevent apply_design from writing unverified candidates unless explicitly overridden.\n- Structural reliability: run_reliability computes the failure probability of one constraint of the Monte Carlo setup (failure when the constraint is violated) by FORM, SORM (Breitung, Hohenbichler-Rackwitz, Tvedt), ISPUD line sampling, importance sampling, directional or subset simulation; correlated and non-normal inputs use the Nataf transform.\n- run_mop runs a surrogate tournament per output (polynomial, MLS, kriging, GP, PCE and RBF surrogates compared by cross-validated R² (CV R²), after Most and Will) and ranks the inputs (GUI: Reliability and surrogates… in the title bar menu).\n- define_random_field returns the Karhunen-Loeve modes and per-segment expressions of a lognormal random field for a spatially random modulus.\n\n## Edits and stopping\n\nThe assistant's changes are ordinary model edits: watch them on the map and undo them with ⌘/Ctrl+Z. Tool steps appear collapsed in the conversation. Click ■ Stop to cancel the model and a running study.\n\n## MCP server\n\nThe omp-mcp program is a Model Context Protocol (MCP) server (stdio) for Claude Desktop, Claude Code, Antigravity, Cursor and other MCP clients.\n- While the app is running and Let MCP clients connect (Settings) is on, clients edit the open model live. Connections stay on your computer and are token protected.\n- Otherwise clients work on an in-memory model.\n- The Info view has copy-and-paste configuration for each client.\n\nThe app stores API keys in your user config folder, never in model files."),
         (LICENSES_SECTION, LICENSES),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_mechanical_domains_do_not_inherit_generic_mechanical_help() {
+        // Registered components in non-mechanical / dedicated solver domains plus synthetic future prefixes
+        let non_mech = [
+            "fvm_flow_2d",
+            "fvm_twofluid_2d",
+            "fvm_custom",
+            "pde_field_2d",
+            "pde_custom",
+            "hydro_body",
+            "hydro_custom",
+            "rom_shaft",
+            "rom_thermal",
+            "rom_custom",
+            "peri_solid",
+            "peri_custom",
+            "solid_elastic_2d",
+            "solid_custom",
+            "el_resistor",
+            "th_mass",
+            "cfd_domain",
+        ];
+        for kind in non_mech {
+            assert!(!generic_applies(kind), "{kind} must not inherit generic mechanical help");
+            for key in ["k", "m", "b", "mode"] {
+                let own = library::def(kind)
+                    .and_then(|d| d.param(key))
+                    .map(|p| p.help)
+                    .unwrap_or("");
+                let got = param_help(kind, key);
+                assert_eq!(
+                    got, own,
+                    "unexpected generic mechanical fallback on ({kind}, {key}): {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mechanical_components_keep_generic_and_specific_help() {
+        let mech = [
+            "body",
+            "tsda",
+            "rsda",
+            "torsion_spring",
+            "revolute",
+            "joint_brake",
+            "shaft",
+            "fe_line",
+            "fe_shell",
+            "fe_solid",
+            "gear",
+            "gear_3d",
+            "vehicle_wheeled",
+        ];
+        for kind in mech {
+            assert!(generic_applies(kind), "{kind} should use mechanical help domain");
+        }
+        assert!(param_help("body", "mass").contains("Body mass"));
+        assert!(param_help("body", "k").contains("Stiffness"));
+        assert!(param_help("tsda", "k").contains("Linear spring stiffness"));
+        assert!(param_help("torsion_spring", "k").contains("Torsional stiffness"));
+        assert!(param_help("hydro_added_mass", "m").contains("Added mass coefficients"));
+    }
 }

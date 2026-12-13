@@ -78,6 +78,7 @@ fn comp(id: u32, kind: &str, name: &str, pos: [f32; 2], params: &[(&str, Value)]
         mag_regions: None,
         material: None,
         table_links: Default::default(),
+        cad_link: None,
     }
 }
 

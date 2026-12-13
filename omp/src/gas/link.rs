@@ -703,14 +703,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                     a,
                     Some(b),
                     1.0,
-                    FlowKind::Compressor { r_tip: p.num("r_tip")?, area: p.num("area")?, len: p.num("len")?.max(1e-3), psi0: p.num("psi0")?, hh: p.num("H")?, w: p.num("W")?.max(1e-3), eta_max: p.num("eta_max")?, phi_opt: p.num("phi_opt")?, phi_w: p.num("phi_w")?.max(1e-3), shaft: si, off: 0, eta: 0.0, pr: 1.0, power: 0.0, phi: 0.0 },
+                    FlowKind::Compressor { r_tip: p.num("r_tip")?, area: p.num("area")?, len: p.num("len")?.max(1e-3), psi0: p.num("psi0")?, hh: p.num("H")?, w: p.num("W")?.max(1e-3), eta_max: p.num("eta_max")?.clamp(1e-3, 1.0), phi_opt: p.num("phi_opt")?, phi_w: p.num("phi_w")?.max(1e-3), shaft: si, off: 0, eta: 0.0, pr: 1.0, power: 0.0, phi: 0.0 },
                 );
             }
             "gas_turbine" => {
                 let a = node(&mut rt, c.id, "in", &mut amb);
                 let b = node(&mut rt, c.id, "out", &mut amb);
                 let si = shaft_of(&mut rt, cx, c.id, "shaft", p.num("rpm")?, Some(("housing", p.vec3("housing_axis")?)))?;
-                rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Turbine { area: p.num("area")?, r_tip: p.num("r_tip")?, eta_max: p.num("eta_max")?, bsr_opt: p.num("bsr_opt")?.max(1e-3), shaft: si, eta: 0.0, pr: 1.0, power: 0.0 });
+                rt.add_flow(&name, a, Some(b), p.num("cd")?, FlowKind::Turbine { area: p.num("area")?, r_tip: p.num("r_tip")?, eta_max: p.num("eta_max")?.clamp(1e-3, 1.0), bsr_opt: p.num("bsr_opt")?.max(1e-3), shaft: si, eta: 0.0, pr: 1.0, power: 0.0 });
             }
             "gas_injector" => {
                 let a = node(&mut rt, c.id, "node", &mut amb);

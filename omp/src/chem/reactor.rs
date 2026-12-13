@@ -481,75 +481,80 @@ impl Reactor {
         b.sim.set_solver(st.effective_solver().code());
         b.sim.set_integrator(st.integrator.code(), st.max_iters, st.integrator.newton_abs_tol(st.tol));
         b.sim.set_contact(st.stiff_contact, st.contact_model.code());
-        // cx.cancel outlives the system (dropped at the end of this function)
-        b.sim.set_cancel(Some(cx.cancel));
-        // the network has no Chrono parts: a shaft keeps the Chrono clock running
-        b.sim.shaft_add(1.0, 0.0, 0.0, false)?;
-        b.sim.initialize()?;
-        let metas: Vec<ChannelMeta> = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
-        let mut th_data: Vec<Vec<f64>> = vec![vec![]; metas.len()];
+        // SAFETY: `cx.cancel` strictly outlives the local `b: Built`; `clear_cancel()` is called
+        // on all exit paths below and `Sim::drop` also nulls the C++ cancel pointer.
+        unsafe { b.sim.set_cancel_raw(Some(cx.cancel)) };
+        let run_res = (|| -> Result<(), String> {
+            // the network has no Chrono parts: a shaft keeps the Chrono clock running
+            b.sim.shaft_add(1.0, 0.0, 0.0, false)?;
+            b.sim.initialize()?;
+            let metas: Vec<ChannelMeta> = b.channels.iter().map(|c| ChannelMeta { comp: c.comp.clone(), name: c.name.clone(), unit: c.unit.clone() }).collect();
+            let mut th_data: Vec<Vec<f64>> = vec![vec![]; metas.len()];
 
-        let dt = st.dt.max(1e-9);
-        let nsteps = (st.t_end / dt).ceil().max(1.0) as usize;
-        let every = ((st.out_dt / dt).round() as usize).max(1);
-        cx.say(format!("{name}: time stepping dt = {} s, {nsteps} steps, a result every {every} step(s)", crate::model::fmt_num(dt)));
-        let mut wr = WallReactor::new(&mut g, constant_p, self.m.t, self.m.p, y0.clone(), self.volume, self.ua_wired, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
-        let mut h = History::new(wr.mass);
-        let ext_temp = |b: &Built| b.thermal.as_ref().map(|t| t.ext_temp(ext)).unwrap_or(293.15);
-        sample(&mut b, &mut th_data);
-        h.push(0.0, &wr, 0.0, ext_temp(&b));
-        // what the node still owes the gas [J], the heat the gas received in the last step [W] and its length [s]
-        let (mut debt, mut q_gas, mut dt_gas) = (0.0, 0.0, 0.0);
-        let (mut q_acc, mut t_last) = (0.0, 0.0);
-        for k in 1..=nsteps {
-            cx.stop()?;
-            // what the network took from the node in the step it just finished against what the gas received
-            let tw = {
-                let th = b.thermal.as_ref().ok_or("the thermal network is gone")?;
-                debt += (q_gas - th.ext_heat(ext)) * dt_gas;
-                th.ext_temp(ext)
-            };
-            let q = wr.step(dt, tw).map_err(|e| format!("{name}: {e}"))?;
-            {
-                // heat leaving the node = ua·(T_node − (T_wall − q/ua)) + the energy still owed: implicit in the node
-                // temperature, exactly q when the node is at the wall temperature the gas saw
-                let th = b.thermal.as_mut().ok_or("the thermal network is gone")?;
-                let extra = debt / dt;
-                debt = 0.0;
-                if wr.ua > 1e-12 {
-                    th.ext_set(ext, wr.ua, tw - q / wr.ua, extra);
-                } else {
-                    th.ext_set(ext, 0.0, tw, q + extra);
+            let dt = st.dt.max(1e-9);
+            let nsteps = (st.t_end / dt).ceil().max(1.0) as usize;
+            let every = ((st.out_dt / dt).round() as usize).max(1);
+            cx.say(format!("{name}: time stepping dt = {} s, {nsteps} steps, a result every {every} step(s)", crate::model::fmt_num(dt)));
+            let mut wr = WallReactor::new(&mut g, constant_p, self.m.t, self.m.p, y0.clone(), self.volume, self.ua_wired, cx.set.rtol, cx.set.atol).map_err(|e| format!("{name}: {e}"))?;
+            let mut h = History::new(wr.mass);
+            let ext_temp = |b: &Built| b.thermal.as_ref().map(|t| t.ext_temp(ext)).unwrap_or(293.15);
+            sample(&mut b, &mut th_data);
+            h.push(0.0, &wr, 0.0, ext_temp(&b));
+            // what the node still owes the gas [J], the heat the gas received in the last step [W] and its length [s]
+            let (mut debt, mut q_gas, mut dt_gas) = (0.0, 0.0, 0.0);
+            let (mut q_acc, mut t_last) = (0.0, 0.0);
+            for k in 1..=nsteps {
+                cx.stop()?;
+                // what the network took from the node in the step it just finished against what the gas received
+                let tw = {
+                    let th = b.thermal.as_ref().ok_or("the thermal network is gone")?;
+                    debt += (q_gas - th.ext_heat(ext)) * dt_gas;
+                    th.ext_temp(ext)
+                };
+                let q = wr.step(dt, tw).map_err(|e| format!("{name}: {e}"))?;
+                {
+                    // heat leaving the node = ua·(T_node − (T_wall − q/ua)) + the energy still owed: implicit in the node
+                    // temperature, exactly q when the node is at the wall temperature the gas saw
+                    let th = b.thermal.as_mut().ok_or("the thermal network is gone")?;
+                    let extra = debt / dt;
+                    debt = 0.0;
+                    if wr.ua > 1e-12 {
+                        th.ext_set(ext, wr.ua, tw - q / wr.ua, extra);
+                    } else {
+                        th.ext_set(ext, 0.0, tw, q + extra);
+                    }
+                }
+                q_gas = q;
+                dt_gas = dt;
+                b.step(dt)?;
+                q_acc += q * dt;
+                if k % every == 0 || k == nsteps {
+                    let t = k as f64 * dt;
+                    sample(&mut b, &mut th_data);
+                    h.push(t, &wr, q_acc / (t - t_last).max(1e-300), ext_temp(&b));
+                    q_acc = 0.0;
+                    t_last = t;
+                    (cx.prog)(0.9 * k as f32 / nsteps as f32);
                 }
             }
-            q_gas = q;
-            dt_gas = dt;
-            b.step(dt)?;
-            q_acc += q * dt;
-            if k % every == 0 || k == nsteps {
-                let t = k as f64 * dt;
-                sample(&mut b, &mut th_data);
-                h.push(t, &wr, q_acc / (t - t_last).max(1e-300), ext_temp(&b));
-                q_acc = 0.0;
-                t_last = t;
-                (cx.prog)(0.9 * k as f32 / nsteps as f32);
+            h.close();
+            res.time = h.time.clone();
+            res.channels = metas;
+            res.data = th_data;
+            res.size = b.size;
+            let hrr = self.emit(res, &g, &h)?;
+            cx.say(self.summary(&h));
+            if let Some(th) = &b.thermal {
+                th.metrics(&mut res.metrics);
+                cx.say(th.summary());
             }
-        }
-        h.close();
-        res.time = h.time.clone();
-        res.channels = metas;
-        res.data = th_data;
-        res.size = b.size;
-        let hrr = self.emit(res, &g, &h)?;
-        cx.say(self.summary(&h));
-        if let Some(th) = &b.thermal {
-            th.metrics(&mut res.metrics);
-            cx.say(th.summary());
-        }
-        res.therm = crate::thermviz::build(project, res);
-        self.emit_diagnostics(&y0, &h, &hrr, None, cx, res)?;
-        res.pathways.extend(self.pathways(&g, &y0, &h, &hrr, cx));
-        Ok(())
+            res.therm = crate::thermviz::build(project, res);
+            self.emit_diagnostics(&y0, &h, &hrr, None, cx, res)?;
+            res.pathways.extend(self.pathways(&g, &y0, &h, &hrr, cx));
+            Ok(())
+        })();
+        b.sim.clear_cancel();
+        run_res
     }
 
     /// Appends the reactor channels and metrics; returns the heat release rate [W/m³] at the output times (empty with
@@ -678,12 +683,13 @@ fn ignition_time(time: &[f64], temp: &[f64], t0: f64) -> (f64, f64) {
 
 /// Records the channels of the assembled model (the thermal network) at the current state.
 fn sample(b: &mut Built, data: &mut [Vec<f64>]) {
-    let mut cache = EvalCache::default();
-    if let Some(t) = &b.thermal {
-        cache.thermal = t.out.clone();
-    }
-    for (i, ch) in b.channels.iter().enumerate() {
-        data[i].push(assemble::eval_probe(&mut b.sim, &mut cache, &ch.probe));
+    let Built { sim, channels, thermal, .. } = b;
+    let mut cache = EvalCache {
+        thermal: thermal.as_ref().map_or(&[], |t| t.out.as_slice()),
+        ..EvalCache::default()
+    };
+    for (i, ch) in channels.iter().enumerate() {
+        data[i].push(assemble::eval_probe(sim, &mut cache, &ch.probe));
     }
 }
 

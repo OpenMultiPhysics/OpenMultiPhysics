@@ -6,7 +6,7 @@
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Lu as FaerSparseLu, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::Mat as FaerMat;
+use faer::MatMut;
 use num_complex::Complex64;
 
 /// Default unknown-count threshold at or above which `CircuitMatrix` / `ComplexCircuitMatrix`
@@ -147,29 +147,41 @@ impl Lu {
         Some(Lu { n, lu, piv })
     }
 
-    pub fn solve_in_place(&self, b: &mut Vec<f64>) {
+    /// Solves `A x = b` writing the solution into `out` without allocating.
+    pub fn solve_into(&self, b: &[f64], out: &mut [f64]) {
         let n = self.n;
-        let mut x: Vec<f64> = (0..n).map(|i| b[self.piv[i]]).collect();
+        debug_assert_eq!(b.len(), n);
+        debug_assert_eq!(out.len(), n);
         for i in 0..n {
-            let mut s = x[i];
+            out[i] = b[self.piv[i]];
+        }
+        for i in 0..n {
+            let mut s = out[i];
+            let row = i * n;
             for j in 0..i {
-                s -= self.lu[i * n + j] * x[j];
+                s -= self.lu[row + j] * out[j];
             }
-            x[i] = s;
+            out[i] = s;
         }
         for i in (0..n).rev() {
-            let mut s = x[i];
+            let mut s = out[i];
+            let row = i * n;
             for j in i + 1..n {
-                s -= self.lu[i * n + j] * x[j];
+                s -= self.lu[row + j] * out[j];
             }
-            x[i] = s / self.lu[i * n + i];
+            out[i] = s / self.lu[row + i];
         }
+    }
+
+    pub fn solve_in_place(&self, b: &mut Vec<f64>) {
+        let mut x = vec![0.0; self.n];
+        self.solve_into(b, &mut x);
         *b = x;
     }
 
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
-        let mut x = b.to_vec();
-        self.solve_in_place(&mut x);
+        let mut x = vec![0.0; self.n];
+        self.solve_into(b, &mut x);
         x
     }
 
@@ -364,6 +376,37 @@ pub fn solve_complex(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Opti
 // Adaptive dense / faer CSC sparse matrix solvers
 // =========================================================================
 
+#[inline]
+fn find_row_pos(rows: &[usize], i: usize) -> Option<usize> {
+    if rows.len() <= 16 {
+        for (pos, &r) in rows.iter().enumerate() {
+            if r == i {
+                return Some(pos);
+            }
+            if r > i {
+                return None;
+            }
+        }
+        None
+    } else {
+        rows.binary_search(&i).ok()
+    }
+}
+
+fn build_diag_slots<T>(csc: &SparseColMat<usize, T>) -> Vec<usize> {
+    let symbolic = csc.symbolic();
+    let n = symbolic.ncols();
+    let mut diag = vec![usize::MAX; n];
+    for j in 0..n {
+        let range = symbolic.col_range(j);
+        let rows = &symbolic.row_idx()[range.clone()];
+        if let Some(pos) = find_row_pos(rows, j) {
+            diag[j] = range.start + pos;
+        }
+    }
+    diag
+}
+
 fn extract_triplets<T: Clone>(csc: &SparseColMat<usize, T>) -> Vec<Triplet<usize, usize, T>> {
     let (symbolic, vals) = csc.parts();
     let n = symbolic.ncols();
@@ -404,6 +447,8 @@ enum RealBackend {
     Sparse {
         triplets: Vec<Triplet<usize, usize, f64>>,
         csc: Option<SparseColMat<usize, f64>>,
+        /// Pre-resolved CSC value-slot index for diagonal `(i, i)` (`usize::MAX` if absent).
+        diag_slots: Vec<usize>,
         sym: Option<SymbolicLu<usize>>,
         lu: Option<FaerSparseLu<usize, f64>>,
         a_fact: Vec<f64>,
@@ -435,6 +480,7 @@ impl CircuitMatrix {
             RealBackend::Sparse {
                 triplets: Vec::new(),
                 csc: None,
+                diag_slots: Vec::new(),
                 sym: None,
                 lu: None,
                 a_fact: Vec::new(),
@@ -447,7 +493,7 @@ impl CircuitMatrix {
     /// `(row, col)` structural coordinates when `n >= sparse_threshold`.
     pub fn from_pattern(n: usize, sparse_threshold: usize, entries: &[(usize, usize)]) -> Result<Self, String> {
         let mut m = Self::with_threshold(n, sparse_threshold);
-        if let RealBackend::Sparse { csc, sym, .. } = &mut m.backend {
+        if let RealBackend::Sparse { csc, diag_slots, sym, .. } = &mut m.backend {
             let trips: Vec<Triplet<usize, usize, f64>> = entries
                 .iter()
                 .map(|&(r, c)| {
@@ -459,11 +505,34 @@ impl CircuitMatrix {
                 .map_err(|e| format!("sparse circuit pattern: {e:?}"))?;
             let s = SymbolicLu::try_new(mat.symbolic())
                 .map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
+            *diag_slots = build_diag_slots(&mat);
             *csc = Some(mat);
             *sym = Some(s);
             m.symbolic_builds = 1;
         }
         Ok(m)
+    }
+
+    /// Copies the cached sparse CSC sparsity pattern and `Arc`-backed [`SymbolicLu`] from `other`
+    /// with zeroed numeric values (no-op in dense mode or if `other` has no CSC pattern yet).
+    pub fn copy_pattern_from(&mut self, other: &CircuitMatrix) {
+        if self.n != other.n {
+            return;
+        }
+        if let (
+            RealBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact },
+            RealBackend::Sparse { csc: Some(src_csc), diag_slots: src_diag, sym: src_sym, .. },
+        ) = (&mut self.backend, &other.backend)
+        {
+            let mut cloned = src_csc.clone();
+            cloned.val_mut().fill(0.0);
+            triplets.clear();
+            *csc = Some(cloned);
+            diag_slots.clone_from(src_diag);
+            *sym = src_sym.clone();
+            *lu = None;
+            a_fact.clear();
+        }
     }
 
     #[inline]
@@ -496,6 +565,12 @@ impl CircuitMatrix {
         self.symbolic_builds
     }
 
+    /// Whether a sparse CSC sparsity pattern has been built and cached.
+    #[inline]
+    pub fn has_pattern(&self) -> bool {
+        matches!(self.backend, RealBackend::Sparse { csc: Some(_), .. })
+    }
+
     /// Drops the cached CSC sparsity pattern and `SymbolicLu` so the next [`Self::factor`] rebuilds
     /// them from subsequent stamps.
     pub fn invalidate_pattern(&mut self) {
@@ -504,9 +579,10 @@ impl CircuitMatrix {
                 *lu = None;
                 a_fact.clear();
             }
-            RealBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            RealBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 triplets.clear();
                 *csc = None;
+                diag_slots.clear();
                 *sym = None;
                 *lu = None;
                 a_fact.clear();
@@ -527,25 +603,78 @@ impl CircuitMatrix {
         }
     }
 
+    /// Pre-resolves the value-slot index of `(i, j)` for O(1) stamping via [`Self::add_slot`] /
+    /// [`Self::set_slot`]. Returns `None` if in sparse mode without a built CSC pattern or if
+    /// `(i, j)` is not in the cached sparsity pattern.
+    #[inline]
+    pub fn find_slot(&self, i: usize, j: usize) -> Option<usize> {
+        if i >= self.n || j >= self.n {
+            return None;
+        }
+        match &self.backend {
+            RealBackend::Dense { .. } => Some(i * self.n + j),
+            RealBackend::Sparse { csc: Some(mat), diag_slots, .. } => {
+                if i == j {
+                    let s = diag_slots[i];
+                    return (s != usize::MAX).then_some(s);
+                }
+                let symbolic = mat.symbolic();
+                let range = symbolic.col_range(j);
+                let rows = &symbolic.row_idx()[range.clone()];
+                find_row_pos(rows, i).map(|pos| range.start + pos)
+            }
+            RealBackend::Sparse { csc: None, .. } => None,
+        }
+    }
+
+    /// Adds `v` to the pre-resolved value slot returned by [`Self::find_slot`].
+    #[inline]
+    pub fn add_slot(&mut self, slot: usize, v: f64) {
+        match &mut self.backend {
+            RealBackend::Dense { mat, .. } => mat.a[slot] += v,
+            RealBackend::Sparse { csc: Some(mat), .. } => mat.val_mut()[slot] += v,
+            RealBackend::Sparse { csc: None, .. } => panic!("CircuitMatrix::add_slot called before CSC pattern was built"),
+        }
+    }
+
+    /// Sets the pre-resolved value slot returned by [`Self::find_slot`] to `v`.
+    #[inline]
+    pub fn set_slot(&mut self, slot: usize, v: f64) {
+        match &mut self.backend {
+            RealBackend::Dense { mat, .. } => mat.a[slot] = v,
+            RealBackend::Sparse { csc: Some(mat), .. } => mat.val_mut()[slot] = v,
+            RealBackend::Sparse { csc: None, .. } => panic!("CircuitMatrix::set_slot called before CSC pattern was built"),
+        }
+    }
+
     /// Adds `v` to entry `(i, j)`.
     #[inline]
     pub fn add(&mut self, i: usize, j: usize, v: f64) {
         debug_assert!(i < self.n && j < self.n, "CircuitMatrix::add ({i}, {j}) out of bounds for n={}", self.n);
         match &mut self.backend {
             RealBackend::Dense { mat, .. } => mat.add(i, j, v),
-            RealBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            RealBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 if let Some(mat) = csc.as_mut() {
-                    let (symbolic, val) = mat.parts_mut();
-                    let range = symbolic.col_range(j);
-                    let rows = &symbolic.row_idx()[range.clone()];
-                    if let Ok(pos) = rows.binary_search(&i) {
-                        val[range.start + pos] += v;
-                        return;
+                    if i == j {
+                        let s = diag_slots[i];
+                        if s != usize::MAX {
+                            mat.val_mut()[s] += v;
+                            return;
+                        }
+                    } else {
+                        let (symbolic, val) = mat.parts_mut();
+                        let range = symbolic.col_range(j);
+                        let rows = &symbolic.row_idx()[range.clone()];
+                        if let Some(pos) = find_row_pos(rows, i) {
+                            val[range.start + pos] += v;
+                            return;
+                        }
                     }
                     // Dynamic fill outside the cached sparsity pattern: fall back cleanly to triplets.
                     *triplets = extract_triplets(mat);
                     triplets.push(Triplet::new(i, j, v));
                     *csc = None;
+                    diag_slots.clear();
                     *sym = None;
                     *lu = None;
                     a_fact.clear();
@@ -561,18 +690,27 @@ impl CircuitMatrix {
         debug_assert!(i < self.n && j < self.n, "CircuitMatrix::set ({i}, {j}) out of bounds for n={}", self.n);
         match &mut self.backend {
             RealBackend::Dense { mat, .. } => mat.set(i, j, v),
-            RealBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            RealBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 if let Some(mat) = csc.as_mut() {
-                    let (symbolic, val) = mat.parts_mut();
-                    let range = symbolic.col_range(j);
-                    let rows = &symbolic.row_idx()[range.clone()];
-                    if let Ok(pos) = rows.binary_search(&i) {
-                        val[range.start + pos] = v;
-                        return;
+                    if i == j {
+                        let s = diag_slots[i];
+                        if s != usize::MAX {
+                            mat.val_mut()[s] = v;
+                            return;
+                        }
+                    } else {
+                        let (symbolic, val) = mat.parts_mut();
+                        let range = symbolic.col_range(j);
+                        let rows = &symbolic.row_idx()[range.clone()];
+                        if let Some(pos) = find_row_pos(rows, i) {
+                            val[range.start + pos] = v;
+                            return;
+                        }
                     }
                     *triplets = extract_triplets(mat);
                     triplets.push(Triplet::new(i, j, v));
                     *csc = None;
+                    diag_slots.clear();
                     *sym = None;
                     *lu = None;
                     a_fact.clear();
@@ -588,6 +726,145 @@ impl CircuitMatrix {
         }
     }
 
+    /// Compresses any pending sparse triplets into CSC form without running numeric factorization.
+    pub fn ensure_csc(&mut self) -> Result<(), String> {
+        let n = self.n;
+        if let RealBackend::Sparse { triplets, csc, diag_slots, sym, lu, .. } = &mut self.backend
+            && csc.is_none()
+            && n > 0
+        {
+            let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, triplets)
+                .map_err(|e| format!("sparse circuit matrix assembly failed: {e:?}"))?;
+            triplets.clear();
+            *diag_slots = build_diag_slots(&mat);
+            if sym.is_none() {
+                let s = SymbolicLu::try_new(mat.symbolic())
+                    .map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
+                *sym = Some(s);
+                self.symbolic_builds += 1;
+            }
+            *csc = Some(mat);
+            *lu = None;
+        }
+        Ok(())
+    }
+
+    /// Returns diagonal entry `A_{ii}` (O(1) in both dense and compressed sparse modes).
+    #[inline]
+    pub fn diag(&self, i: usize) -> f64 {
+        debug_assert!(i < self.n);
+        match &self.backend {
+            RealBackend::Dense { mat, .. } => mat.at(i, i),
+            RealBackend::Sparse { csc: Some(mat), diag_slots, .. } => {
+                let s = diag_slots[i];
+                if s != usize::MAX { mat.val()[s] } else { 0.0 }
+            }
+            RealBackend::Sparse { triplets, .. } => {
+                let mut sum = 0.0;
+                for t in triplets {
+                    if t.row == i && t.col == i {
+                        sum += t.val;
+                    }
+                }
+                sum
+            }
+        }
+    }
+
+    /// Saves all `n` diagonal entries into `out` (length `n`).
+    pub fn save_diag(&self, out: &mut [f64]) {
+        debug_assert_eq!(out.len(), self.n);
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = self.diag(i);
+        }
+    }
+
+    /// Restores all `n` diagonal entries from `diag` (length `n`).
+    pub fn restore_diag(&mut self, diag: &[f64]) {
+        debug_assert_eq!(diag.len(), self.n);
+        for (i, &v) in diag.iter().enumerate() {
+            self.set(i, i, v);
+        }
+    }
+
+    /// Computes for each row `i` the sum of absolute off-diagonal entries `sum_{j != i} |A_{ij}|`
+    /// into `out` (length `n`) in O(nnz) sparse / O(n²) dense time.
+    pub fn row_off_diag_abs_sums(&self, out: &mut [f64]) {
+        debug_assert_eq!(out.len(), self.n);
+        out.fill(0.0);
+        match &self.backend {
+            RealBackend::Dense { mat, .. } => {
+                let n = self.n;
+                for i in 0..n {
+                    let row = i * n;
+                    let mut s = 0.0;
+                    for j in 0..n {
+                        if j != i {
+                            s += mat.a[row + j].abs();
+                        }
+                    }
+                    out[i] = s;
+                }
+            }
+            RealBackend::Sparse { csc: Some(mat), .. } => {
+                let (symbolic, vals) = mat.parts();
+                for col in 0..self.n {
+                    let range = symbolic.col_range(col);
+                    let rows = &symbolic.row_idx()[range.clone()];
+                    for (k, &row) in rows.iter().enumerate() {
+                        if row != col {
+                            out[row] += vals[range.start + k].abs();
+                        }
+                    }
+                }
+            }
+            RealBackend::Sparse { triplets, .. } => {
+                // Note: callers should call ensure_csc() first if duplicate off-diagonal triplets exist.
+                for t in triplets {
+                    if t.row != t.col {
+                        out[t.row] += t.val.abs();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes `y = A x` into pre-allocated `y` without heap allocation.
+    pub fn mul_vec_into(&self, x: &[f64], y: &mut [f64]) {
+        assert_eq!(x.len(), self.n, "CircuitMatrix::mul_vec_into x length mismatch");
+        assert_eq!(y.len(), self.n, "CircuitMatrix::mul_vec_into y length mismatch");
+        y.fill(0.0);
+        match &self.backend {
+            RealBackend::Dense { mat, .. } => {
+                let n = self.n;
+                for (i, yi) in y.iter_mut().enumerate() {
+                    let row = i * n;
+                    let mut s = 0.0;
+                    for j in 0..n {
+                        s += mat.a[row + j] * x[j];
+                    }
+                    *yi = s;
+                }
+            }
+            RealBackend::Sparse { csc: Some(mat), .. } => {
+                let (symbolic, vals) = mat.parts();
+                for col in 0..self.n {
+                    let xj = x[col];
+                    let range = symbolic.col_range(col);
+                    let rows = &symbolic.row_idx()[range.clone()];
+                    for (k, &row) in rows.iter().enumerate() {
+                        y[row] += vals[range.start + k] * xj;
+                    }
+                }
+            }
+            RealBackend::Sparse { triplets, .. } => {
+                for t in triplets {
+                    y[t.row] += t.val * x[t.col];
+                }
+            }
+        }
+    }
+
     /// Access to the underlying dense [`Mat`] when in dense mode (`None` when sparse).
     pub fn dense_mat(&self) -> Option<&Mat> {
         match &self.backend {
@@ -598,30 +875,9 @@ impl CircuitMatrix {
 
     /// Computes `y = A x`.
     pub fn mul_vec(&self, x: &[f64]) -> Vec<f64> {
-        assert_eq!(x.len(), self.n, "CircuitMatrix::mul_vec length mismatch");
-        match &self.backend {
-            RealBackend::Dense { mat, .. } => mat.mul_vec(x),
-            RealBackend::Sparse { csc: Some(mat), .. } => {
-                let (symbolic, vals) = mat.parts();
-                let mut y = vec![0.0; self.n];
-                for col in 0..self.n {
-                    let xj = x[col];
-                    let range = symbolic.col_range(col);
-                    let rows = &symbolic.row_idx()[range.clone()];
-                    for (k, &row) in rows.iter().enumerate() {
-                        y[row] += vals[range.start + k] * xj;
-                    }
-                }
-                y
-            }
-            RealBackend::Sparse { triplets, .. } => {
-                let mut y = vec![0.0; self.n];
-                for t in triplets {
-                    y[t.row] += t.val * x[t.col];
-                }
-                y
-            }
-        }
+        let mut y = vec![0.0; self.n];
+        self.mul_vec_into(x, &mut y);
+        y
     }
 
     /// Factorizes `A` with default pivot tolerance `1e-18`, reusing cached [`SymbolicLu`] and
@@ -648,11 +904,12 @@ impl CircuitMatrix {
                 }
                 Ok(())
             }
-            RealBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            RealBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 if csc.is_none() {
                     let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, triplets)
                         .map_err(|e| format!("sparse circuit matrix assembly failed: {e:?}"))?;
                     triplets.clear();
+                    *diag_slots = build_diag_slots(&mat);
                     if sym.is_none() {
                         let s = SymbolicLu::try_new(mat.symbolic())
                             .map_err(|e| format!("sparse symbolic LU failed: {e:?}"))?;
@@ -681,6 +938,8 @@ impl CircuitMatrix {
                             return Err(format!("singular sparse circuit matrix: zero column {j}"));
                         }
                     }
+                    // faer 0.24 `Lu::try_new_with_symbolic` takes `SymbolicLu` by value; `SymbolicLu`
+                    // wraps an `Arc` internally so `.clone()` is an O(1) refcount bump.
                     let s = sym.as_ref().unwrap().clone();
                     let f = FaerSparseLu::try_new_with_symbolic(s, mat.as_ref()).map_err(|e| {
                         *lu = None;
@@ -695,33 +954,48 @@ impl CircuitMatrix {
         }
     }
 
+    /// Solves `A x = b` writing the solution into `out` without allocating a `FaerMat` or output `Vec`.
+    pub fn solve_into(&self, b: &[f64], out: &mut [f64]) -> Result<(), String> {
+        if self.n == 0 {
+            return Ok(());
+        }
+        if b.len() != self.n || out.len() != self.n {
+            return Err(format!(
+                "CircuitMatrix::solve_into: length mismatch (n={}, b={}, out={})",
+                self.n,
+                b.len(),
+                out.len()
+            ));
+        }
+        match &self.backend {
+            RealBackend::Dense { lu, .. } => {
+                let f = lu.as_ref().ok_or_else(|| "circuit matrix has not been factored".to_string())?;
+                f.solve_into(b, out);
+                Ok(())
+            }
+            RealBackend::Sparse { lu, .. } => {
+                let f = lu.as_ref().ok_or_else(|| "sparse circuit matrix has not been factored".to_string())?;
+                out.copy_from_slice(b);
+                f.solve_in_place(MatMut::from_column_major_slice_mut(out, self.n, 1));
+                if out.iter().any(|v| !v.is_finite()) {
+                    return Err("singular sparse circuit matrix: non-finite solution".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Solves `A x = b` using the current factorization.
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>, String> {
         if self.n == 0 {
             return Ok(Vec::new());
         }
-        if b.len() != self.n {
-            return Err(format!("CircuitMatrix::solve: rhs length {} != n {}", b.len(), self.n));
-        }
-        match &self.backend {
-            RealBackend::Dense { lu, .. } => {
-                let f = lu.as_ref().ok_or_else(|| "circuit matrix has not been factored".to_string())?;
-                Ok(f.solve(b))
-            }
-            RealBackend::Sparse { lu, .. } => {
-                let f = lu.as_ref().ok_or_else(|| "sparse circuit matrix has not been factored".to_string())?;
-                let rhs = FaerMat::<f64>::from_fn(self.n, 1, |i, _| b[i]);
-                let sol = f.solve(&rhs);
-                let out: Vec<f64> = (0..self.n).map(|i| sol[(i, 0)]).collect();
-                if out.iter().any(|v| !v.is_finite()) {
-                    return Err("singular sparse circuit matrix: non-finite solution".to_string());
-                }
-                Ok(out)
-            }
-        }
+        let mut out = vec![0.0; self.n];
+        self.solve_into(b, &mut out)?;
+        Ok(out)
     }
 
-    /// Solves `A x = b` in place.
+    /// Solves `A x = b` in place (zero allocation in sparse mode).
     pub fn solve_in_place(&self, b: &mut Vec<f64>) -> Result<(), String> {
         if self.n == 0 {
             return Ok(());
@@ -735,8 +1009,12 @@ impl CircuitMatrix {
                 f.solve_in_place(b);
                 Ok(())
             }
-            RealBackend::Sparse { .. } => {
-                *b = self.solve(b)?;
+            RealBackend::Sparse { lu, .. } => {
+                let f = lu.as_ref().ok_or_else(|| "sparse circuit matrix has not been factored".to_string())?;
+                f.solve_in_place(MatMut::from_column_major_slice_mut(b.as_mut_slice(), self.n, 1));
+                if b.iter().any(|v| !v.is_finite()) {
+                    return Err("singular sparse circuit matrix: non-finite solution".to_string());
+                }
                 Ok(())
             }
         }
@@ -757,9 +1035,8 @@ impl CircuitMatrix {
             }
             RealBackend::Sparse { lu, .. } => {
                 let f = lu.as_ref().ok_or_else(|| "sparse circuit matrix has not been factored".to_string())?;
-                let rhs = FaerMat::<f64>::from_fn(self.n, 1, |i, _| b[i]);
-                let sol = f.solve_transpose(&rhs);
-                let out: Vec<f64> = (0..self.n).map(|i| sol[(i, 0)]).collect();
+                let mut out = b.to_vec();
+                f.solve_transpose_in_place(MatMut::from_column_major_slice_mut(&mut out, self.n, 1));
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err("singular sparse circuit matrix: non-finite transpose solution".to_string());
                 }
@@ -768,7 +1045,7 @@ impl CircuitMatrix {
         }
     }
 
-    /// Solves the transpose system `A^T x = b` in place.
+    /// Solves the transpose system `A^T x = b` in place (zero allocation in sparse mode).
     pub fn solve_transpose_in_place(&self, b: &mut Vec<f64>) -> Result<(), String> {
         if self.n == 0 {
             return Ok(());
@@ -782,8 +1059,12 @@ impl CircuitMatrix {
                 f.solve_transpose_in_place(b);
                 Ok(())
             }
-            RealBackend::Sparse { .. } => {
-                *b = self.solve_transpose(b)?;
+            RealBackend::Sparse { lu, .. } => {
+                let f = lu.as_ref().ok_or_else(|| "sparse circuit matrix has not been factored".to_string())?;
+                f.solve_transpose_in_place(MatMut::from_column_major_slice_mut(b.as_mut_slice(), self.n, 1));
+                if b.iter().any(|v| !v.is_finite()) {
+                    return Err("singular sparse circuit matrix: non-finite transpose solution".to_string());
+                }
                 Ok(())
             }
         }
@@ -818,6 +1099,8 @@ enum ComplexBackend {
     Sparse {
         triplets: Vec<Triplet<usize, usize, Complex64>>,
         csc: Option<SparseColMat<usize, Complex64>>,
+        /// Pre-resolved CSC value-slot index for diagonal `(i, i)` (`usize::MAX` if absent).
+        diag_slots: Vec<usize>,
         sym: Option<SymbolicLu<usize>>,
         lu: Option<FaerSparseLu<usize, Complex64>>,
         a_fact: Vec<Complex64>,
@@ -850,6 +1133,7 @@ impl ComplexCircuitMatrix {
             ComplexBackend::Sparse {
                 triplets: Vec::new(),
                 csc: None,
+                diag_slots: Vec::new(),
                 sym: None,
                 lu: None,
                 a_fact: Vec::new(),
@@ -863,7 +1147,7 @@ impl ComplexCircuitMatrix {
     pub fn from_pattern(n: usize, sparse_threshold: usize, entries: &[(usize, usize)]) -> Result<Self, String> {
         let mut m = Self::with_threshold(n, sparse_threshold);
         let zero = Complex64::new(0.0, 0.0);
-        if let ComplexBackend::Sparse { csc, sym, .. } = &mut m.backend {
+        if let ComplexBackend::Sparse { csc, diag_slots, sym, .. } = &mut m.backend {
             let trips: Vec<Triplet<usize, usize, Complex64>> = entries
                 .iter()
                 .map(|&(r, c)| {
@@ -875,6 +1159,7 @@ impl ComplexCircuitMatrix {
                 .map_err(|e| format!("sparse complex circuit pattern: {e:?}"))?;
             let s = SymbolicLu::try_new(mat.symbolic())
                 .map_err(|e| format!("sparse complex symbolic LU failed: {e:?}"))?;
+            *diag_slots = build_diag_slots(&mat);
             *csc = Some(mat);
             *sym = Some(s);
             m.symbolic_builds = 1;
@@ -916,9 +1201,10 @@ impl ComplexCircuitMatrix {
                 *lu = None;
                 a_fact.clear();
             }
-            ComplexBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            ComplexBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 triplets.clear();
                 *csc = None;
+                diag_slots.clear();
                 *sym = None;
                 *lu = None;
                 a_fact.clear();
@@ -939,24 +1225,78 @@ impl ComplexCircuitMatrix {
         }
     }
 
+    /// Pre-resolves the value-slot index of `(i, j)` for O(1) stamping via [`Self::add_slot`] /
+    /// [`Self::set_slot`].
+    #[inline]
+    pub fn find_slot(&self, i: usize, j: usize) -> Option<usize> {
+        if i >= self.n || j >= self.n {
+            return None;
+        }
+        match &self.backend {
+            ComplexBackend::Dense { .. } => Some(i * self.n + j),
+            ComplexBackend::Sparse { csc: Some(mat), diag_slots, .. } => {
+                if i == j {
+                    let s = diag_slots[i];
+                    return (s != usize::MAX).then_some(s);
+                }
+                let symbolic = mat.symbolic();
+                let range = symbolic.col_range(j);
+                let rows = &symbolic.row_idx()[range.clone()];
+                find_row_pos(rows, i).map(|pos| range.start + pos)
+            }
+            ComplexBackend::Sparse { csc: None, .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn add_slot(&mut self, slot: usize, v: Complex64) {
+        match &mut self.backend {
+            ComplexBackend::Dense { a, .. } => a[slot] += v,
+            ComplexBackend::Sparse { csc: Some(mat), .. } => mat.val_mut()[slot] += v,
+            ComplexBackend::Sparse { csc: None, .. } => {
+                panic!("ComplexCircuitMatrix::add_slot called before CSC pattern was built")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_slot(&mut self, slot: usize, v: Complex64) {
+        match &mut self.backend {
+            ComplexBackend::Dense { a, .. } => a[slot] = v,
+            ComplexBackend::Sparse { csc: Some(mat), .. } => mat.val_mut()[slot] = v,
+            ComplexBackend::Sparse { csc: None, .. } => {
+                panic!("ComplexCircuitMatrix::set_slot called before CSC pattern was built")
+            }
+        }
+    }
+
     #[inline]
     pub fn add(&mut self, i: usize, j: usize, v: Complex64) {
         debug_assert!(i < self.n && j < self.n, "ComplexCircuitMatrix::add ({i}, {j}) out of bounds for n={}", self.n);
         let n = self.n;
         match &mut self.backend {
             ComplexBackend::Dense { a, .. } => a[i * n + j] += v,
-            ComplexBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            ComplexBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 if let Some(mat) = csc.as_mut() {
-                    let (symbolic, val) = mat.parts_mut();
-                    let range = symbolic.col_range(j);
-                    let rows = &symbolic.row_idx()[range.clone()];
-                    if let Ok(pos) = rows.binary_search(&i) {
-                        val[range.start + pos] += v;
-                        return;
+                    if i == j {
+                        let s = diag_slots[i];
+                        if s != usize::MAX {
+                            mat.val_mut()[s] += v;
+                            return;
+                        }
+                    } else {
+                        let (symbolic, val) = mat.parts_mut();
+                        let range = symbolic.col_range(j);
+                        let rows = &symbolic.row_idx()[range.clone()];
+                        if let Some(pos) = find_row_pos(rows, i) {
+                            val[range.start + pos] += v;
+                            return;
+                        }
                     }
                     *triplets = extract_triplets(mat);
                     triplets.push(Triplet::new(i, j, v));
                     *csc = None;
+                    diag_slots.clear();
                     *sym = None;
                     *lu = None;
                     a_fact.clear();
@@ -973,18 +1313,27 @@ impl ComplexCircuitMatrix {
         let zero = Complex64::new(0.0, 0.0);
         match &mut self.backend {
             ComplexBackend::Dense { a, .. } => a[i * n + j] = v,
-            ComplexBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            ComplexBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 if let Some(mat) = csc.as_mut() {
-                    let (symbolic, val) = mat.parts_mut();
-                    let range = symbolic.col_range(j);
-                    let rows = &symbolic.row_idx()[range.clone()];
-                    if let Ok(pos) = rows.binary_search(&i) {
-                        val[range.start + pos] = v;
-                        return;
+                    if i == j {
+                        let s = diag_slots[i];
+                        if s != usize::MAX {
+                            mat.val_mut()[s] = v;
+                            return;
+                        }
+                    } else {
+                        let (symbolic, val) = mat.parts_mut();
+                        let range = symbolic.col_range(j);
+                        let rows = &symbolic.row_idx()[range.clone()];
+                        if let Some(pos) = find_row_pos(rows, i) {
+                            val[range.start + pos] = v;
+                            return;
+                        }
                     }
                     *triplets = extract_triplets(mat);
                     triplets.push(Triplet::new(i, j, v));
                     *csc = None;
+                    diag_slots.clear();
                     *sym = None;
                     *lu = None;
                     a_fact.clear();
@@ -1048,11 +1397,12 @@ impl ComplexCircuitMatrix {
                 }
                 Ok(())
             }
-            ComplexBackend::Sparse { triplets, csc, sym, lu, a_fact } => {
+            ComplexBackend::Sparse { triplets, csc, diag_slots, sym, lu, a_fact } => {
                 if csc.is_none() {
                     let mat = SparseColMat::<usize, Complex64>::try_new_from_triplets(n, n, triplets)
                         .map_err(|e| format!("sparse complex circuit matrix assembly failed: {e:?}"))?;
                     triplets.clear();
+                    *diag_slots = build_diag_slots(&mat);
                     if sym.is_none() {
                         let s = SymbolicLu::try_new(mat.symbolic())
                             .map_err(|e| format!("sparse complex symbolic LU failed: {e:?}"))?;
@@ -1081,6 +1431,7 @@ impl ComplexCircuitMatrix {
                             return Err(format!("singular sparse complex circuit matrix: zero column {j}"));
                         }
                     }
+                    // faer 0.24 `Lu::try_new_with_symbolic` takes `SymbolicLu` by value (`Arc` refcount bump).
                     let s = sym.as_ref().unwrap().clone();
                     let f = FaerSparseLu::try_new_with_symbolic(s, mat.as_ref()).map_err(|e| {
                         *lu = None;
@@ -1109,9 +1460,8 @@ impl ComplexCircuitMatrix {
             }
             ComplexBackend::Sparse { lu, .. } => {
                 let f = lu.as_ref().ok_or_else(|| "sparse complex circuit matrix has not been factored".to_string())?;
-                let rhs = FaerMat::<Complex64>::from_fn(self.n, 1, |i, _| b[i]);
-                let sol = f.solve(&rhs);
-                let out: Vec<Complex64> = (0..self.n).map(|i| sol[(i, 0)]).collect();
+                let mut out = b.to_vec();
+                f.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, self.n, 1));
                 if out.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
                     return Err("singular sparse complex circuit matrix: non-finite solution".to_string());
                 }
@@ -1135,9 +1485,8 @@ impl ComplexCircuitMatrix {
             }
             ComplexBackend::Sparse { lu, .. } => {
                 let f = lu.as_ref().ok_or_else(|| "sparse complex circuit matrix has not been factored".to_string())?;
-                let rhs = FaerMat::<Complex64>::from_fn(self.n, 1, |i, _| b[i]);
-                let sol = f.solve_transpose(&rhs);
-                let out: Vec<Complex64> = (0..self.n).map(|i| sol[(i, 0)]).collect();
+                let mut out = b.to_vec();
+                f.solve_transpose_in_place(MatMut::from_column_major_slice_mut(&mut out, self.n, 1));
                 if out.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
                     return Err("singular sparse complex circuit matrix: non-finite transpose solution".to_string());
                 }
@@ -1190,9 +1539,8 @@ pub fn solve_complex_sparse(
         .map_err(|e| format!("singular AC circuit equations (symbolic LU): {e:?}"))?;
     let lu = FaerSparseLu::try_new_with_symbolic(sym, a.as_ref())
         .map_err(|e| format!("singular AC circuit equations: {e:?}"))?;
-    let r = FaerMat::<Complex64>::from_fn(n, 1, |i, _| rhs[i]);
-    let sol = lu.solve(&r);
-    let out: Vec<Complex64> = (0..n).map(|i| sol[(i, 0)]).collect();
+    let mut out = rhs.to_vec();
+    lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
     if out.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
         return Err("singular AC circuit equations: non-finite solution".to_string());
     }

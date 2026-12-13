@@ -434,7 +434,7 @@ pub fn simulate_pd_compressor_cycle(
                 indicated_power_w,
                 volumetric_efficiency: (mass_flow_kg_s / ideal_mass_flow_kg_s.max(1e-18)).clamp(0.0, 1.0),
                 adiabatic_efficiency: if indicated_power_w > 1e-9 {
-                    (w_dot_isen / indicated_power_w).clamp(0.0, 1.05)
+                    (w_dot_isen / indicated_power_w).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },

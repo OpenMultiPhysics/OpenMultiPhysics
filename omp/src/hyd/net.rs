@@ -44,6 +44,7 @@
 use super::fluid::{Fluid, P_ATM};
 use super::friction::{self, Corr};
 use super::wave::Moc;
+use crate::circuit::linalg::CircuitMatrix;
 use std::f64::consts::PI;
 
 /// Gravitational acceleration [m/s²].
@@ -52,6 +53,38 @@ pub const G: f64 = 9.80665;
 pub const Q_REG: f64 = 2e-6;
 /// Smallest liquid volume of a node or cell [m³].
 pub const V_MIN: f64 = 1e-9;
+/// Unknown count (nodes + cells) at or above which `advance_energy` switches to sparse CSC LU.
+const ENERGY_SPARSE_THRESHOLD: usize = 24;
+/// Active free-node count at or above which hydraulic `newton` switches to sparse CSC LU.
+const NEWTON_SPARSE_THRESHOLD: usize = 32;
+
+/// Reusable scratch buffers and cached sparse LU structures for [`Net::newton`] and [`Net::advance_energy`].
+#[derive(Debug, Default)]
+struct NetScratch {
+    /// Override for energy sparse threshold (0 uses [`ENERGY_SPARSE_THRESHOLD`]; tests may set `usize::MAX`).
+    energy_threshold: usize,
+    /// Override for hydraulic Newton sparse threshold (0 uses [`NEWTON_SPARSE_THRESHOLD`]).
+    newton_threshold: usize,
+    energy_mat: Option<CircuitMatrix>,
+    energy_off: Vec<usize>,
+    energy_dense_a: Vec<f64>,
+    energy_rhs: Vec<f64>,
+    newton_mat: Option<CircuitMatrix>,
+    newton_last_active: Vec<usize>,
+    newton_dense_a: Vec<f64>,
+    newton_rhs: Vec<f64>,
+    linked: Vec<bool>,
+    free: Vec<usize>,
+    p_floor: Vec<f64>,
+    p: Vec<f64>,
+    p_prev: Vec<f64>,
+    trial: Vec<f64>,
+    best_trial: Vec<f64>,
+    r: Vec<f64>,
+    r2: Vec<f64>,
+    active: Vec<usize>,
+    node_to_active: Vec<usize>,
+}
 
 /// Density and viscosity of the liquid in a branch.
 #[derive(Clone, Copy, Debug)]
@@ -559,6 +592,7 @@ pub struct Net {
     pub steady: bool,
     /// node residuals [kg/s] of the last solve (the net inflow of a vapour-pinned node)
     pub last_r: Vec<f64>,
+    scratch: NetScratch,
 }
 
 /// Solves the dense system `a·x = b` (n×n, row-major) by Gaussian elimination with partial pivoting.
@@ -605,7 +639,21 @@ pub fn solve_dense(a: &mut [f64], b: &mut [f64], n: usize) -> Result<(), String>
 
 impl Net {
     pub fn new(fluids: Vec<Fluid>) -> Net {
-        Net { fluids, nodes: vec![], branches: vec![], moc: vec![], moc_live: false, h: 0.0, t: 0.0, nonconv: 0, resid: 0.0, iters: 0, steady: false, last_r: vec![] }
+        Net {
+            fluids,
+            nodes: vec![],
+            branches: vec![],
+            moc: vec![],
+            moc_live: false,
+            h: 0.0,
+            t: 0.0,
+            nonconv: 0,
+            resid: 0.0,
+            iters: 0,
+            steady: false,
+            last_r: vec![],
+            scratch: NetScratch::default(),
+        }
     }
 
     fn is_fixed(&self, i: usize) -> bool {
@@ -615,45 +663,42 @@ impl Net {
 
     /// Updates the density and viscosity of the branches and nodes from the current temperatures and pressures.
     pub fn refresh_props(&mut self) {
-        for i in 0..self.nodes.len() {
-            let f = self.fluids[self.nodes[i].fluid].clone();
-            let (t, p) = (self.nodes[i].t, self.nodes[i].p.max(P_ATM));
-            self.nodes[i].rho = f.rho(t, p);
+        let fluids = &self.fluids;
+        for nd in self.nodes.iter_mut() {
+            let f = &fluids[nd.fluid];
+            let (t, p) = (nd.t, nd.p.max(P_ATM));
+            nd.rho = f.rho(t, p);
         }
-        for bi in 0..self.branches.len() {
-            let f = self.fluids[self.branches[bi].fluid].clone();
-            let (a, b) = (self.branches[bi].a, self.branches[bi].b);
-            let tb = {
-                let br = &self.branches[bi];
-                if matches!(br.law, Law::Turb { .. }) && br.hx.is_none() {
-                    // A local loss (valve, orifice, poppet, nozzle) passes the liquid that enters it: its flow follows the
-                    // density upstream. The heat of the loss itself (Δp/(ρ·c_p), 80 K across a 1500 bar nozzle) appears in
-                    // the cell of the branch, i.e. downstream of the throat, and must not feed back into the flow law.
-                    let up = if self.nodes[a].p >= self.nodes[b].p { a } else { b };
-                    self.nodes[up].t
-                } else if br.cells.is_empty() {
-                    0.5 * (self.nodes[a].t + self.nodes[b].t)
-                } else {
-                    br.cells.iter().map(|x| x.t).sum::<f64>() / br.cells.len() as f64
-                }
+        let nodes = &self.nodes;
+        for br in self.branches.iter_mut() {
+            let f = &fluids[br.fluid];
+            let (a, b) = (br.a, br.b);
+            let tb = if matches!(br.law, Law::Turb { .. }) && br.hx.is_none() {
+                // A local loss (valve, orifice, poppet, nozzle) passes the liquid that enters it: its flow follows the
+                // density upstream. The heat of the loss itself (Δp/(ρ·c_p), 80 K across a 1500 bar nozzle) appears in
+                // the cell of the branch, i.e. downstream of the throat, and must not feed back into the flow law.
+                let up = if nodes[a].p >= nodes[b].p { a } else { b };
+                nodes[up].t
+            } else if br.cells.is_empty() {
+                0.5 * (nodes[a].t + nodes[b].t)
+            } else {
+                br.cells.iter().map(|x| x.t).sum::<f64>() / br.cells.len() as f64
             };
-            let pb = (0.5 * (self.nodes[a].p + self.nodes[b].p)).max(P_ATM);
-            let br = &mut self.branches[bi];
+            let pb = (0.5 * (nodes[a].p + nodes[b].p)).max(P_ATM);
             br.fs = Fs { rho: f.rho(tb, pb), mu: f.mu(tb) };
             br.cp = f.cp(tb);
         }
     }
 
-    /// Residual of the node equations at the pressures `p` and, when `jac`, the Jacobian (nn×nn row-major).
-    /// Residual in kg/s: inflow − outflow + source − storage.
-    fn eval(&mut self, p: &[f64], jac: bool) -> (Vec<f64>, Vec<f64>) {
+    /// Evaluates node residuals [kg/s] at pressures `p` into reusable buffer `r` and updates
+    /// branch `q`, `mdot`, and `dqdp` (zero heap allocation once `r` has length `nn`).
+    fn eval_residual_into(&mut self, p: &[f64], r: &mut Vec<f64>) {
         let nn = self.nodes.len();
         let inv_h = if self.h > 0.0 && !self.steady { 1.0 / self.h } else { 0.0 };
-        let mut r = vec![0.0; nn];
-        let mut j = if jac { vec![0.0; nn * nn] } else { vec![] };
-        for bi in 0..self.branches.len() {
-            let live = self.moc_live;
-            let br = &mut self.branches[bi];
+        r.resize(nn, 0.0);
+        r.fill(0.0);
+        let live = self.moc_live;
+        for br in self.branches.iter_mut() {
             if live && br.moc.is_some() {
                 br.q = 0.0;
                 br.mdot = 0.0;
@@ -667,24 +712,15 @@ impl Net {
             br.q = q;
             br.mdot = rho * q;
             br.dqdp = dq;
-            let (m, dm) = (rho * q, rho * dq);
+            let m = rho * q;
             r[b] += m;
             r[a] -= m;
-            if jac {
-                j[b * nn + a] += dm;
-                j[b * nn + b] -= dm;
-                j[a * nn + a] -= dm;
-                j[a * nn + b] += dm;
-            }
         }
         if self.moc_live {
             for m in &self.moc {
                 for e in 0..2 {
                     let nd = m.node[e];
                     r[nd] -= m.rho * m.q_out(e, p[nd]);
-                    if jac {
-                        j[nd * nn + nd] -= m.rho * m.g_end(e);
-                    }
                 }
             }
         }
@@ -695,36 +731,48 @@ impl Net {
                 if let Some(g) = &n.gas {
                     let vp = g.volume(p[i]);
                     r[i] -= n.rho * (g.volume(n.p_old) - vp) * inv_h;
-                    if jac {
-                        j[i * nn + i] += n.rho * (-vp / (g.n * p[i].max(1.0))) * inv_h;
-                    }
                 }
                 if n.cap > 0.0 {
                     r[i] -= n.rho * n.cap * (p[i] - n.p_old) * inv_h;
-                    if jac {
-                        j[i * nn + i] -= n.rho * n.cap * inv_h;
-                    }
                 }
             }
         }
-        (r, j)
     }
 
     /// Newton iteration for the free node pressures; returns `(iterations, converged)`.
     fn newton(&mut self) -> (usize, bool) {
+        let mut sc = std::mem::take(&mut self.scratch);
+        let res = self.newton_with_scratch(&mut sc);
+        self.scratch = sc;
+        res
+    }
+
+    fn newton_with_scratch(&mut self, sc: &mut NetScratch) -> (usize, bool) {
         let nn = self.nodes.len();
+        let inv_h = if self.h > 0.0 && !self.steady { 1.0 / self.h } else { 0.0 };
+        let newton_thresh = if sc.newton_threshold == 0 {
+            NEWTON_SPARSE_THRESHOLD
+        } else {
+            sc.newton_threshold
+        };
         // nodes that no branch reaches (an unwired port) keep their pressure
-        let mut linked = vec![false; nn];
+        sc.linked.resize(nn, false);
+        sc.linked.fill(false);
         for b in &self.branches {
-            linked[b.a] = true;
-            linked[b.b] = true;
+            sc.linked[b.a] = true;
+            sc.linked[b.b] = true;
         }
         for m in &self.moc {
-            linked[m.node[0]] = true;
-            linked[m.node[1]] = true;
+            sc.linked[m.node[0]] = true;
+            sc.linked[m.node[1]] = true;
         }
-        let free: Vec<usize> = (0..nn).filter(|&i| !self.is_fixed(i) && linked[i]).collect();
-        let mut p_floor = vec![1.0_f64; nn];
+        sc.free.clear();
+        for i in 0..nn {
+            if !self.is_fixed(i) && sc.linked[i] {
+                sc.free.push(i);
+            }
+        }
+        sc.p_floor.resize(nn, 1.0);
         for i in 0..nn {
             if !self.steady {
                 if let Some(c) = &self.nodes[i].cav {
@@ -732,91 +780,232 @@ impl Net {
                     // keep a positive sub-vapour complementarity floor so cavity_pass() still
                     // triggers p < p_vap without ever permitting negative absolute pressures or
                     // stalling Newton on the intermediate pass before pinning.
-                    p_floor[i] = 0.5 * c.p_vap.max(1.0);
+                    sc.p_floor[i] = 0.5 * c.p_vap.max(1.0);
                     continue;
                 }
             }
             // Physical cavitation floor: liquid absolute pressure cannot fall below vapour pressure.
-            p_floor[i] = self.fluids[self.nodes[i].fluid].p_vap(self.nodes[i].t).max(1.0);
+            sc.p_floor[i] = self.fluids[self.nodes[i].fluid].p_vap(self.nodes[i].t).max(1.0);
         }
-        let mut p: Vec<f64> = (0..nn).map(|i| self.nodes[i].fixed.unwrap_or(self.nodes[i].p)).collect();
+        sc.p.resize(nn, 0.0);
         for i in 0..nn {
-            if let Some(c) = &self.nodes[i].cav {
-                if c.pinned {
-                    p[i] = c.p_vap;
-                }
+            sc.p[i] = self.nodes[i].fixed.unwrap_or(self.nodes[i].p);
+            if let Some(c) = &self.nodes[i].cav
+                && c.pinned
+            {
+                sc.p[i] = c.p_vap;
             }
         }
-        for &i in &free {
-            if p[i] < p_floor[i] {
-                p[i] = p_floor[i];
+        for &i in &sc.free {
+            if sc.p[i] < sc.p_floor[i] {
+                sc.p[i] = sc.p_floor[i];
             }
         }
-        let nf = free.len();
-        let is_cavitating = |i: usize, pv: &[f64], rv: &[f64]| {
+        let nf = sc.free.len();
+        let is_cavitating = |i: usize, pv: &[f64], rv: &[f64], p_floor: &[f64]| {
             pv[i] <= p_floor[i] + 1e-6 * p_floor[i].max(1.0) && rv[i] < 0.0
         };
-        let norm = |pv: &[f64], rv: &[f64]| {
+        let norm = |free: &[usize], p_floor: &[f64], pv: &[f64], rv: &[f64]| {
             free.iter()
-                .map(|&i| if is_cavitating(i, pv, rv) { 0.0 } else { rv[i].abs() })
+                .map(|&i| if is_cavitating(i, pv, rv, p_floor) { 0.0 } else { rv[i].abs() })
                 .fold(0.0, f64::max)
         };
-        let (mut r, mut jm) = self.eval(&p, true);
-        let mut nr = norm(&p, &r);
+        self.eval_residual_into(&sc.p, &mut sc.r);
+        let mut nr = norm(&sc.free, &sc.p_floor, &sc.p, &sc.r);
         let mut it = 0;
-        let scale = |net: &Net| net.branches.iter().map(|b| b.mdot.abs()).fold(0.0, f64::max) + net.nodes.iter().map(|n| n.src.abs()).fold(0.0, f64::max);
+        let scale = |net: &Net| {
+            net.branches.iter().map(|b| b.mdot.abs()).fold(0.0, f64::max)
+                + net.nodes.iter().map(|n| n.src.abs()).fold(0.0, f64::max)
+        };
         let mut converged = nf == 0;
+        sc.node_to_active.resize(nn, usize::MAX);
+        sc.trial.resize(nn, 0.0);
+        sc.best_trial.resize(nn, 0.0);
+        sc.p_prev.resize(nn, 0.0);
         while !converged && it < 100 {
             if nr <= 1e-11 + 1e-9 * scale(self) {
                 converged = true;
                 break;
             }
-            let active: Vec<usize> = free.iter().copied().filter(|&i| !is_cavitating(i, &p, &r)).collect();
-            let na = active.len();
+            sc.active.clear();
+            sc.node_to_active.fill(usize::MAX);
+            for &i in &sc.free {
+                if !is_cavitating(i, &sc.p, &sc.r, &sc.p_floor) {
+                    let ii = sc.active.len();
+                    sc.node_to_active[i] = ii;
+                    sc.active.push(i);
+                }
+            }
+            let na = sc.active.len();
             if na == 0 {
                 converged = true;
                 break;
             }
             it += 1;
-            let mut a = vec![0.0; na * na];
-            let mut rhs = vec![0.0; na];
-            for (ii, &i) in active.iter().enumerate() {
-                rhs[ii] = -r[i];
-                for (jj, &j) in active.iter().enumerate() {
-                    a[ii * na + jj] = jm[i * nn + j];
-                }
+            sc.newton_rhs.resize(na, 0.0);
+            for (ii, &i) in sc.active.iter().enumerate() {
+                sc.newton_rhs[ii] = -sc.r[i];
             }
-            if solve_dense(&mut a, &mut rhs, na).is_err() {
+            let solve_ok = if na < newton_thresh {
+                sc.newton_dense_a.resize(na * na, 0.0);
+                sc.newton_dense_a.fill(0.0);
+                for br in &self.branches {
+                    if self.moc_live && br.moc.is_some() {
+                        continue;
+                    }
+                    let dm = br.fs.rho * br.dqdp;
+                    let ia = sc.node_to_active[br.a];
+                    let ib = sc.node_to_active[br.b];
+                    if ia != usize::MAX {
+                        sc.newton_dense_a[ia * na + ia] -= dm;
+                        if ib != usize::MAX {
+                            sc.newton_dense_a[ia * na + ib] += dm;
+                        }
+                    }
+                    if ib != usize::MAX {
+                        sc.newton_dense_a[ib * na + ib] -= dm;
+                        if ia != usize::MAX {
+                            sc.newton_dense_a[ib * na + ia] += dm;
+                        }
+                    }
+                }
+                if self.moc_live {
+                    for m in &self.moc {
+                        for e in 0..2 {
+                            let ii = sc.node_to_active[m.node[e]];
+                            if ii != usize::MAX {
+                                sc.newton_dense_a[ii * na + ii] -= m.rho * m.g_end(e);
+                            }
+                        }
+                    }
+                }
+                if inv_h > 0.0 {
+                    for (ii, &i) in sc.active.iter().enumerate() {
+                        let n = &self.nodes[i];
+                        if let Some(g) = &n.gas {
+                            let vp = g.volume(sc.p[i]);
+                            sc.newton_dense_a[ii * na + ii] += n.rho * (-vp / (g.n * sc.p[i].max(1.0))) * inv_h;
+                        }
+                        if n.cap > 0.0 {
+                            sc.newton_dense_a[ii * na + ii] -= n.rho * n.cap * inv_h;
+                        }
+                    }
+                }
+                solve_dense(&mut sc.newton_dense_a, &mut sc.newton_rhs, na).is_ok()
+            } else {
+                let need_new = sc
+                    .newton_mat
+                    .as_ref()
+                    .is_none_or(|m| m.dim() != na || m.sparse_threshold() != newton_thresh);
+                if need_new {
+                    sc.newton_mat = Some(CircuitMatrix::with_threshold(na, newton_thresh));
+                    sc.newton_last_active.clear();
+                    sc.newton_last_active.extend_from_slice(&sc.active);
+                } else {
+                    let mat = sc.newton_mat.as_mut().unwrap();
+                    if sc.newton_last_active != sc.active {
+                        mat.invalidate_pattern();
+                        sc.newton_last_active.clear();
+                        sc.newton_last_active.extend_from_slice(&sc.active);
+                    } else {
+                        mat.clear();
+                    }
+                }
+                let mat = sc.newton_mat.as_mut().unwrap();
+                for br in &self.branches {
+                    if self.moc_live && br.moc.is_some() {
+                        continue;
+                    }
+                    let dm = br.fs.rho * br.dqdp;
+                    let ia = sc.node_to_active[br.a];
+                    let ib = sc.node_to_active[br.b];
+                    if ia != usize::MAX {
+                        mat.add(ia, ia, -dm);
+                        if ib != usize::MAX {
+                            mat.add(ia, ib, dm);
+                        }
+                    }
+                    if ib != usize::MAX {
+                        mat.add(ib, ib, -dm);
+                        if ia != usize::MAX {
+                            mat.add(ib, ia, dm);
+                        }
+                    }
+                }
+                if self.moc_live {
+                    for m in &self.moc {
+                        for e in 0..2 {
+                            let ii = sc.node_to_active[m.node[e]];
+                            if ii != usize::MAX {
+                                mat.add(ii, ii, -m.rho * m.g_end(e));
+                            }
+                        }
+                    }
+                }
+                if inv_h > 0.0 {
+                    for (ii, &i) in sc.active.iter().enumerate() {
+                        let n = &self.nodes[i];
+                        if let Some(g) = &n.gas {
+                            let vp = g.volume(sc.p[i]);
+                            mat.add(ii, ii, n.rho * (-vp / (g.n * sc.p[i].max(1.0))) * inv_h);
+                        }
+                        if n.cap > 0.0 {
+                            mat.add(ii, ii, -n.rho * n.cap * inv_h);
+                        }
+                    }
+                }
+                mat.factor().is_ok() && mat.solve_in_place(&mut sc.newton_rhs).is_ok()
+            };
+            if !solve_ok {
                 break;
             }
             let mut alpha = 1.0;
-            let mut trial = p.clone();
+            sc.trial.copy_from_slice(&sc.p);
+            sc.best_trial.copy_from_slice(&sc.p);
+            let mut best_n = f64::INFINITY;
             let mut accepted = false;
             for _ in 0..12 {
-                for (ii, &i) in active.iter().enumerate() {
-                    trial[i] = (p[i] + alpha * rhs[ii]).max(p_floor[i]);
+                for (ii, &i) in sc.active.iter().enumerate() {
+                    sc.trial[i] = (sc.p[i] + alpha * sc.newton_rhs[ii]).max(sc.p_floor[i]);
                 }
-                let (r2, _) = self.eval(&trial, false);
-                if norm(&trial, &r2) < (1.0 - 1e-4 * alpha) * nr {
+                self.eval_residual_into(&sc.trial, &mut sc.r2);
+                let n2 = norm(&sc.free, &sc.p_floor, &sc.trial, &sc.r2);
+                if accepted {
+                    // Already accepted a weak-reduction step (e.g. overshoot across the
+                    // quadratic orifice inflection point dp = 0); keep halving while
+                    // the residual continues to drop.
+                    if n2 < best_n {
+                        best_n = n2;
+                        sc.best_trial.copy_from_slice(&sc.trial);
+                    } else {
+                        break;
+                    }
+                } else if n2 < (1.0 - 1e-4 * alpha) * nr {
                     accepted = true;
-                    break;
+                    best_n = n2;
+                    sc.best_trial.copy_from_slice(&sc.trial);
+                    if n2 <= 0.5 * nr {
+                        break;
+                    }
                 }
                 alpha *= 0.5;
             }
-            if !accepted {
+            sc.p_prev.copy_from_slice(&sc.p);
+            if accepted {
+                sc.p.copy_from_slice(&sc.best_trial);
+            } else {
                 // accept the shortest step: the residual may be at its floor
-                for (ii, &i) in active.iter().enumerate() {
-                    trial[i] = (p[i] + alpha * rhs[ii]).max(p_floor[i]);
+                for (ii, &i) in sc.active.iter().enumerate() {
+                    sc.p[i] = (sc.p[i] + alpha * sc.newton_rhs[ii]).max(sc.p_floor[i]);
                 }
             }
-            let p_prev = p;
-            p = trial;
-            let (r2, j2) = self.eval(&p, true);
-            let n2 = norm(&p, &r2);
-            let active_changed = free.iter().any(|&i| is_cavitating(i, &p_prev, &r) != is_cavitating(i, &p, &r2));
+            self.eval_residual_into(&sc.p, &mut sc.r2);
+            let n2 = norm(&sc.free, &sc.p_floor, &sc.p, &sc.r2);
+            let active_changed = sc.free.iter().any(|&i| {
+                is_cavitating(i, &sc.p_prev, &sc.r, &sc.p_floor) != is_cavitating(i, &sc.p, &sc.r2, &sc.p_floor)
+            });
             let stalled = (nr - n2).abs() <= 1e-15 * nr.max(1e-30) && !accepted && !active_changed;
-            r = r2;
-            jm = j2;
+            std::mem::swap(&mut sc.r, &mut sc.r2);
             nr = n2;
             if stalled {
                 break;
@@ -824,13 +1013,13 @@ impl Net {
         }
         let ok = converged || nr <= 1e-8 + 1e-6 * scale(self);
         for i in 0..nn {
-            self.nodes[i].p = p[i];
+            self.nodes[i].p = sc.p[i];
         }
         // final flows at the solution
-        let (r, _) = self.eval(&p, false);
-        self.resid = norm(&p, &r);
+        self.eval_residual_into(&sc.p, &mut sc.r);
+        self.resid = norm(&sc.free, &sc.p_floor, &sc.p, &sc.r);
         // the residual of a pinned (vapour) node is its net inflow: the cavity volume update uses it
-        self.last_r = r;
+        self.last_r.clone_from(&sc.r);
         (it, ok)
     }
 }
@@ -1017,42 +1206,96 @@ impl Net {
     /// Advances the temperatures of all nodes and cells over `h` (None: steady state) with the flows of the last
     /// hydraulic solve. Cell wall temperatures `tw` and conductances `g` must be set.
     pub fn advance_energy(&mut self, h: Option<f64>) -> Result<(), String> {
+        let mut sc = std::mem::take(&mut self.scratch);
+        let res = self.advance_energy_with_scratch(h, &mut sc);
+        self.scratch = sc;
+        res
+    }
+
+    fn advance_energy_with_scratch(&mut self, h: Option<f64>, sc: &mut NetScratch) -> Result<(), String> {
         self.refresh_props();
         self.hx_update();
         let nn = self.nodes.len();
-        let mut off = vec![0usize; self.branches.len() + 1];
+        sc.energy_off.resize(self.branches.len() + 1, 0);
+        sc.energy_off[0] = 0;
         for (i, b) in self.branches.iter().enumerate() {
-            off[i + 1] = off[i] + b.cells.len();
+            sc.energy_off[i + 1] = sc.energy_off[i] + b.cells.len();
         }
-        let n = nn + off[self.branches.len()];
+        let n = nn + sc.energy_off[self.branches.len()];
         if n == 0 {
             return Ok(());
         }
         let inv_h = h.map(|h| 1.0 / h).unwrap_or(0.0);
         let eps_diag = 1e-12;
-        let mut a = vec![0.0; n * n];
-        let mut rhs = vec![0.0; n];
+        let energy_thresh = if sc.energy_threshold == 0 {
+            ENERGY_SPARSE_THRESHOLD
+        } else {
+            sc.energy_threshold
+        };
+        sc.energy_rhs.resize(n, 0.0);
+        sc.energy_rhs.fill(0.0);
+
+        let use_sparse = n >= energy_thresh;
+        if use_sparse {
+            let need_new = sc
+                .energy_mat
+                .as_ref()
+                .is_none_or(|m| m.dim() != n || m.sparse_threshold() != energy_thresh);
+            if need_new {
+                sc.energy_mat = Some(CircuitMatrix::with_threshold(n, energy_thresh));
+            } else {
+                sc.energy_mat.as_mut().unwrap().clear();
+            }
+        } else {
+            sc.energy_dense_a.resize(n * n, 0.0);
+            sc.energy_dense_a.fill(0.0);
+        }
+
+        let off = &sc.energy_off;
+        let unk = |bi: usize, nc: usize, fwd: bool, j: usize| -> usize {
+            nn + off[bi] + if fwd { j } else { nc - 1 - j }
+        };
+
+        macro_rules! stamp_add {
+            ($r:expr, $c:expr, $v:expr) => {
+                if use_sparse {
+                    sc.energy_mat.as_mut().unwrap().add($r, $c, $v);
+                } else {
+                    sc.energy_dense_a[($r) * n + ($c)] += $v;
+                }
+            };
+        }
+        macro_rules! stamp_set {
+            ($r:expr, $c:expr, $v:expr) => {
+                if use_sparse {
+                    sc.energy_mat.as_mut().unwrap().set($r, $c, $v);
+                } else {
+                    sc.energy_dense_a[($r) * n + ($c)] = $v;
+                }
+            };
+        }
+
         // node rows
         for i in 0..nn {
             let nd = &self.nodes[i];
             if let Some(tf) = nd.t_fix {
-                a[i * n + i] = 1.0;
-                rhs[i] = tf;
+                stamp_set!(i, i, 1.0);
+                sc.energy_rhs[i] = tf;
                 continue;
             }
             let f = &self.fluids[nd.fluid];
             let c = f.rho(nd.t, nd.p.max(P_ATM)) * f.cp(nd.t) * nd.vol.max(V_MIN) * inv_h;
-            a[i * n + i] += c + eps_diag;
-            rhs[i] += (c + eps_diag) * nd.t;
+            stamp_add!(i, i, c + eps_diag);
+            sc.energy_rhs[i] += (c + eps_diag) * nd.t;
         }
-        let unk = |bi: usize, nc: usize, fwd: bool, j: usize| -> usize { nn + off[bi] + if fwd { j } else { nc - 1 - j } };
         for bi in 0..self.branches.len() {
             let br = &self.branches[bi];
             if self.moc_live && br.moc.is_some() || br.cells.is_empty() {
                 // the temperature of a wave pipe is not transported: its cells keep their state
                 for (j, cell) in br.cells.iter().enumerate() {
-                    a[(nn + off[bi] + j) * n + nn + off[bi] + j] = 1.0;
-                    rhs[nn + off[bi] + j] = cell.t;
+                    let idx = nn + off[bi] + j;
+                    stamp_set!(idx, idx, 1.0);
+                    sc.energy_rhs[idx] = cell.t;
                 }
                 continue;
             }
@@ -1064,18 +1307,19 @@ impl Net {
             // receiving node
             if self.nodes[n_out].t_fix.is_none() {
                 let ou = unk(bi, nc, fwd, nc - 1);
-                a[n_out * n + n_out] += mcp;
-                a[n_out * n + ou] -= mcp;
+                stamp_add!(n_out, n_out, mcp);
+                stamp_add!(n_out, ou, -mcp);
             }
+            let f = &self.fluids[br.fluid];
+            let p_in = self.nodes[n_in].p.max(P_ATM);
             for j in 0..nc {
                 let cell = &br.cells[j];
                 let ci = unk(bi, nc, fwd, j);
                 let up = if j == 0 { n_in } else { unk(bi, nc, fwd, j - 1) };
-                let f = &self.fluids[br.fluid];
-                let cap = (f.rho(cell.t, self.nodes[n_in].p.max(P_ATM)) * f.cp(cell.t) * cell.vol + cell.c_extra) * inv_h;
-                a[ci * n + ci] += cap + mcp + cell.g + eps_diag;
-                a[ci * n + up] -= mcp;
-                rhs[ci] += (cap + eps_diag) * cell.t + cell.g * cell.tw + cell.q_src;
+                let cap = (f.rho(cell.t, p_in) * f.cp(cell.t) * cell.vol + cell.c_extra) * inv_h;
+                stamp_add!(ci, ci, cap + mcp + cell.g + eps_diag);
+                stamp_add!(ci, up, -mcp);
+                sc.energy_rhs[ci] += (cap + eps_diag) * cell.t + cell.g * cell.tw + cell.q_src;
             }
         }
         // heat exchanger coupling
@@ -1099,20 +1343,29 @@ impl Net {
                 (Some(pj), _) => {
                     let (c2, u2) = side(pj);
                     // side 1 loses q = k (T1in − T2in), side 2 gains it
-                    a[c1 * n + u1] += k;
-                    a[c1 * n + u2] -= k;
-                    a[c2 * n + u1] -= k;
-                    a[c2 * n + u2] += k;
+                    stamp_add!(c1, u1, k);
+                    stamp_add!(c1, u2, -k);
+                    stamp_add!(c2, u1, -k);
+                    stamp_add!(c2, u2, k);
                 }
                 (None, Some(air)) => {
-                    a[c1 * n + u1] += k;
-                    rhs[c1] += k * air.t_in;
+                    stamp_add!(c1, u1, k);
+                    sc.energy_rhs[c1] += k * air.t_in;
                 }
                 _ => {}
             }
         }
-        let mut x = rhs.clone();
-        solve_dense(&mut a, &mut x, n)?;
+        if use_sparse {
+            let mat = sc.energy_mat.as_mut().unwrap();
+            mat.factor()
+                .and_then(|()| mat.solve_in_place(&mut sc.energy_rhs))
+                .map_err(|_| {
+                    "singular matrix in the hydraulic network (check that every liquid line has a pressure reference and a flow path)".to_string()
+                })?;
+        } else {
+            solve_dense(&mut sc.energy_dense_a, &mut sc.energy_rhs, n)?;
+        }
+        let x = &sc.energy_rhs;
         for i in 0..nn {
             if x[i].is_finite() {
                 self.nodes[i].t = x[i];
@@ -1148,15 +1401,15 @@ impl Net {
                 hx.q = k * (t1 - t2);
             }
         }
-        for bi in 0..self.branches.len() {
-            let br = &mut self.branches[bi];
+        let fluids = &self.fluids;
+        for br in self.branches.iter_mut() {
             let nc = br.cells.len();
             if nc == 0 {
                 continue;
             }
             let fwd = br.mdot >= 0.0;
             let mcp = br.mdot.abs() * br.cp;
-            let f = self.fluids[br.fluid].clone();
+            let f = &fluids[br.fluid];
             let mut s_prev = 0.0;
             let mut ext_prev: Option<usize> = None;
             for jj in 0..nc {
@@ -1313,7 +1566,8 @@ impl Net {
     /// Net mass inflow of node `i` [kg/s] at the solved state (mass conservation check; zero at free nodes).
     pub fn node_imbalance(&mut self, i: usize) -> f64 {
         let p: Vec<f64> = self.nodes.iter().map(|n| n.p).collect();
-        let (r, _) = self.eval(&p, false);
+        let mut r = Vec::new();
+        self.eval_residual_into(&p, &mut r);
         r[i]
     }
 
@@ -1332,5 +1586,112 @@ impl Net {
             }
         }
         e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pipe_branch(a: usize, b: usize, n_cells: usize, len: f64, dia: f64) -> Branch {
+        let area = 0.25 * PI * dia * dia;
+        let cell_vol = area * (len / n_cells.max(1) as f64);
+        let mut cells = Vec::with_capacity(n_cells);
+        for k in 0..n_cells {
+            let mut c = Cell::new(300.0, cell_vol);
+            c.g = 15.0 + (k % 3) as f64 * 5.0;
+            c.tw = 340.0 + (a % 5) as f64 * 3.0;
+            cells.push(c);
+        }
+        Branch::new(
+            &format!("pipe_{a}_{b}"),
+            a,
+            b,
+            Law::Pipe { len, d: dia, rough: 1.5e-5, k_minor: 0.5, corr: Corr::Haaland, user: None, f_mult: 1.0 },
+            0.0,
+            0,
+            cells,
+        )
+    }
+
+    fn build_chain_net(n_nodes: usize, cells_per_branch: usize) -> Net {
+        let mut net = Net::new(vec![super::super::fluid::fluid("Water").unwrap()]);
+        for i in 0..n_nodes {
+            let mut nd = Node::new(&format!("n{i}"), 0, 2.0e5 - 1.0e3 * i as f64, 300.0);
+            nd.vol = 1e-3;
+            if i == 0 {
+                nd.fixed = Some(3.0e5);
+                nd.t_fix = Some(295.0);
+            } else if i == n_nodes - 1 {
+                nd.fixed = Some(1.0e5);
+            }
+            net.nodes.push(nd);
+        }
+        for i in 0..n_nodes - 1 {
+            net.branches.push(make_pipe_branch(i, i + 1, cells_per_branch, 2.0, 0.04));
+        }
+        net
+    }
+
+    #[test]
+    fn sparse_advance_energy_matches_dense_reference() {
+        // 8 nodes + 7 branches * 5 cells = 43 energy unknowns (>= 32 and >= ENERGY_SPARSE_THRESHOLD = 24)
+        let mut net_sparse = build_chain_net(8, 5);
+        let mut net_dense = build_chain_net(8, 5);
+        net_dense.scratch.energy_threshold = usize::MAX;
+
+        net_sparse.solve_hydraulics(None);
+        net_dense.solve_hydraulics(None);
+        net_sparse.dissipation();
+        net_dense.dissipation();
+
+        for step in 0..4 {
+            let h = if step < 3 { Some(0.5) } else { None };
+            net_sparse.advance_energy(h).unwrap();
+            net_dense.advance_energy(h).unwrap();
+            let max_node_rel = net_sparse
+                .nodes
+                .iter()
+                .zip(&net_dense.nodes)
+                .map(|(a, b)| (a.t - b.t).abs() / b.t.abs().max(1.0))
+                .fold(0.0f64, f64::max);
+            assert!(max_node_rel < 1e-12, "step {step} node T rel diff {max_node_rel:e}");
+            let mut max_cell_rel = 0.0f64;
+            for (bs, bd) in net_sparse.branches.iter().zip(&net_dense.branches) {
+                for (cs, cd) in bs.cells.iter().zip(&bd.cells) {
+                    max_cell_rel = max_cell_rel.max((cs.t - cd.t).abs() / cd.t.abs().max(1.0));
+                }
+            }
+            assert!(max_cell_rel < 1e-12, "step {step} cell T rel diff {max_cell_rel:e}");
+        }
+        assert!(net_sparse.scratch.energy_mat.as_ref().unwrap().is_sparse());
+        assert_eq!(net_sparse.scratch.energy_mat.as_ref().unwrap().symbolic_builds(), 1);
+    }
+
+    #[test]
+    fn sparse_newton_hydraulics_matches_dense_reference() {
+        // 40 nodes (38 free active nodes >= NEWTON_SPARSE_THRESHOLD = 32)
+        let mut net_sparse = build_chain_net(40, 1);
+        let mut net_dense = build_chain_net(40, 1);
+        net_dense.scratch.newton_threshold = usize::MAX;
+
+        net_sparse.solve_hydraulics(None);
+        net_dense.solve_hydraulics(None);
+        let max_p_diff = net_sparse
+            .nodes
+            .iter()
+            .zip(&net_dense.nodes)
+            .map(|(a, b)| (a.p - b.p).abs())
+            .fold(0.0f64, f64::max);
+        let max_m_diff = net_sparse
+            .branches
+            .iter()
+            .zip(&net_dense.branches)
+            .map(|(a, b)| (a.mdot - b.mdot).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_p_diff < 1e-6, "sparse vs dense pressure diff {max_p_diff:e} Pa");
+        assert!(max_m_diff < 1e-11, "sparse vs dense mdot diff {max_m_diff:e} kg/s");
+        assert!(net_sparse.scratch.newton_mat.as_ref().unwrap().is_sparse());
+        assert_eq!(net_sparse.scratch.newton_mat.as_ref().unwrap().symbolic_builds(), 1);
     }
 }

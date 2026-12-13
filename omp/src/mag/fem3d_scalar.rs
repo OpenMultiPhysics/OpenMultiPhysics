@@ -1020,7 +1020,7 @@ pub fn solve_scalar_3d(
         };
 
         let outs: Vec<ElemOut> = if n_elems >= 256 {
-            (0..n_elems).into_par_iter().map(eval_elem).collect()
+            crate::run::run_with_budget(|| (0..n_elems).into_par_iter().map(eval_elem).collect())
         } else {
             (0..n_elems).map(eval_elem).collect()
         };

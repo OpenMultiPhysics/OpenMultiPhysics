@@ -361,6 +361,8 @@ fn make_box_asset_param(name: impl Into<String>, center: ParamV3, size: ParamV3,
         mesh_spec: None,
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     }
 }
 
@@ -614,6 +616,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                         };
                         attach_asset(p, &mut c, asset, None);
                     }
@@ -747,6 +751,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         mesh_spec: None,
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
                 }
@@ -836,6 +842,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                         }
                     } else {
                         let mut a = make_box_asset_param(
@@ -1068,6 +1076,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                         };
                         attach_asset(p, &mut c, asset, None);
                     }
@@ -1131,6 +1141,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         mesh_spec: None,
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
                 }
@@ -1235,6 +1247,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                             }
                         };
                         attach_asset(p, &mut c, asset, None);
@@ -1266,6 +1280,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                             }
                         } else if dim3 {
                             make_box_asset_param(
@@ -1296,6 +1312,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                             }
                         };
                         attach_asset(p, &mut c, asset, None);
@@ -1436,6 +1454,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                         mesh_spec: None,
                         node_overrides: Vec::new(),
                         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                     };
                     attach_asset(p, &mut c, asset, None);
                 }
@@ -1472,6 +1492,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                 mesh_spec: None,
                                 node_overrides: Vec::new(),
                                 next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                             }
                         }
                         "Hexahedron (8 corners, 3D)" => {
@@ -1501,6 +1523,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                                     mesh_spec: None,
                                     node_overrides: Vec::new(),
                                     next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                                 }
                             } else {
                                 make_box_asset(format!("{} Block", c.name), [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [0.0; 3])
@@ -1555,6 +1579,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                             mesh_spec: None,
                             node_overrides: Vec::new(),
                             next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                         }),
                         _ => None,
                     };
@@ -1648,6 +1674,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
                 c.kind = "fe_line".into();
@@ -1720,6 +1748,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
                 c.kind = "fe_line".into();
@@ -1812,6 +1842,8 @@ pub fn migrate(p: &mut Project) -> Vec<String> {
                     }),
                     node_overrides: Vec::new(),
                     next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
                 };
                 attach_asset(p, &mut c, asset, None);
                 c.kind = "fe_shell".into();

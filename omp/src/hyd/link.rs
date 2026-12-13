@@ -2316,6 +2316,11 @@ impl HydRt {
 
 impl HydRt {
     /// Piezo-driven injectors: the stack strokes at the end of the circuit step (the circuit steps first).
+    /// Whether any hydraulic injector is coupled to a circuit piezo stack.
+    pub(crate) fn has_circuit_coupling(&self) -> bool {
+        self.comps.iter().any(|c| matches!(&c.kind, K::Injector(inj) if matches!(inj.drive, NDrive::Piezo(_))))
+    }
+
     fn take_strokes(&mut self, elems: &[crate::circuit::engine::Elem]) {
         for c in self.comps.iter_mut() {
             if let K::Injector(inj) = &mut c.kind

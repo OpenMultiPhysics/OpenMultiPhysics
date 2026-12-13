@@ -13,6 +13,7 @@ use crate::sph::grid::SpatialGrid;
 use crate::sph::kernel::{Kernel, KernelKind};
 
 const PAR_MIN: usize = 2048;
+const DFSPH_PAR_MIN: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolverMode {
@@ -262,6 +263,7 @@ pub struct SphSolver {
     b_wsum_wet: Vec<f64>,
     wet_bk_scratch: Vec<f64>,
     wet_bvel_scratch: Vec<[f64; 3]>,
+    adami_bins: Vec<Vec<Vec<(u32, u32, f64)>>>,
 
     // Persistent scratch buffers (zero per-substep heap allocations after warmup)
     csr_chunks: Vec<CsrChunk>,
@@ -566,6 +568,7 @@ impl SphSolver {
             b_wsum_wet: Vec::new(),
             wet_bk_scratch: Vec::new(),
             wet_bvel_scratch: Vec::new(),
+            adami_bins: Vec::new(),
             csr_chunks: Vec::new(),
             rho_star_buf: Vec::new(),
             drho_buf: Vec::new(),
@@ -1167,33 +1170,150 @@ impl SphSolver {
         self.b_wsum_wet.fill(0.0);
         self.b_deg[..n_wet].copy_from_slice(&self.adami_off[..n_wet]);
 
-        for i in 0..nf {
-            let s = self.bnbr_off[i] as usize;
-            let e = self.bnbr_off[i + 1] as usize;
-            if s == e {
-                continue;
-            }
-            let vol_i = self.p_mass[i] / self.rho[i];
-            for slot in s..e {
-                let jb = self.bnbr_jb[slot] as usize;
-                let k = self.b_wet_map[jb] as usize;
-                let dst = self.b_deg[k] as usize;
-                self.b_deg[k] = (dst + 1) as u32;
-                let vw = vol_i * (self.bnbr_w[slot] as f64);
-                self.adami_i[dst] = i as u32;
-                self.adami_wnorm[dst] = vw as f32;
-                self.b_wsum_wet[k] += vw;
-            }
-        }
+        let n_chunks = if nf >= DFSPH_PAR_MIN && n_wet >= 64 {
+            rayon::current_num_threads().min(nf / 512).clamp(1, 16)
+        } else {
+            1
+        };
 
-        for k in 0..n_wet {
-            let ws = self.b_wsum_wet[k];
-            let inv = if ws > 1e-12 { (1.0 / ws) as f32 } else { 0.0 };
-            let s = self.adami_off[k] as usize;
-            let e = self.adami_off[k + 1] as usize;
-            for v in &mut self.adami_wnorm[s..e] {
-                *v *= inv;
+        if n_chunks <= 1 {
+            for i in 0..nf {
+                let s = self.bnbr_off[i] as usize;
+                let e = self.bnbr_off[i + 1] as usize;
+                if s == e {
+                    continue;
+                }
+                let vol_i = self.p_mass[i] / self.rho[i];
+                for slot in s..e {
+                    let jb = self.bnbr_jb[slot] as usize;
+                    let k = self.b_wet_map[jb] as usize;
+                    let dst = self.b_deg[k] as usize;
+                    self.b_deg[k] = (dst + 1) as u32;
+                    let vw = vol_i * (self.bnbr_w[slot] as f64);
+                    self.adami_i[dst] = i as u32;
+                    self.adami_wnorm[dst] = vw as f32;
+                    self.b_wsum_wet[k] += vw;
+                }
             }
+
+            for k in 0..n_wet {
+                let ws = self.b_wsum_wet[k];
+                let inv = if ws > 1e-12 { (1.0 / ws) as f32 } else { 0.0 };
+                let s = self.adami_off[k] as usize;
+                let e = self.adami_off[k + 1] as usize;
+                for v in &mut self.adami_wnorm[s..e] {
+                    *v *= inv;
+                }
+            }
+        } else {
+            let n_parts_req = n_chunks.min(n_wet);
+            let wets_per_part = n_wet.div_ceil(n_parts_req);
+            let actual_parts = n_wet.div_ceil(wets_per_part);
+            let chunk_sz = nf.div_ceil(n_chunks);
+            let actual_chunks = nf.div_ceil(chunk_sz);
+
+            if self.adami_bins.len() < actual_chunks {
+                self.adami_bins.resize_with(actual_chunks, Vec::new);
+            }
+            for bins in &mut self.adami_bins[..actual_chunks] {
+                if bins.len() < actual_parts {
+                    bins.resize_with(actual_parts, Vec::new);
+                }
+                for bvec in &mut bins[..actual_parts] {
+                    bvec.clear();
+                }
+            }
+
+            // Stage 1: parallel per-fluid-chunk volume*weight computation & routing into wet-boundary partitions
+            {
+                let bnbr_off = &self.bnbr_off;
+                let bnbr_jb = &self.bnbr_jb;
+                let bnbr_w = &self.bnbr_w;
+                let b_wet_map = &self.b_wet_map;
+                let p_mass = &self.p_mass;
+                let rho = &self.rho;
+                self.adami_bins[..actual_chunks]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(ci, bins)| {
+                        let i0 = ci * chunk_sz;
+                        let i1 = (i0 + chunk_sz).min(nf);
+                        for i in i0..i1 {
+                            let s = bnbr_off[i] as usize;
+                            let e = bnbr_off[i + 1] as usize;
+                            if s == e {
+                                continue;
+                            }
+                            let vol_i = p_mass[i] / rho[i];
+                            for slot in s..e {
+                                let jb = bnbr_jb[slot] as usize;
+                                let k = b_wet_map[jb] as usize;
+                                let vw = vol_i * (bnbr_w[slot] as f64);
+                                bins[k / wets_per_part].push((k as u32, i as u32, vw));
+                            }
+                        }
+                    });
+            }
+
+            // Stage 2: parallel deterministic scatter (chunk order 0..actual_chunks) + fused row normalization
+            let bins_ref = &self.adami_bins[..actual_chunks];
+            let adami_off = &self.adami_off;
+            let mut deg_slices: Vec<&mut [u32]> = Vec::with_capacity(actual_parts);
+            let mut wsum_slices: Vec<&mut [f64]> = Vec::with_capacity(actual_parts);
+            let mut ai_slices: Vec<&mut [u32]> = Vec::with_capacity(actual_parts);
+            let mut aw_slices: Vec<&mut [f32]> = Vec::with_capacity(actual_parts);
+            let mut rem_deg = &mut self.b_deg[..n_wet];
+            let mut rem_wsum = &mut self.b_wsum_wet[..n_wet];
+            let mut rem_ai = &mut self.adami_i[..nnz];
+            let mut rem_aw = &mut self.adami_wnorm[..nnz];
+            for p in 0..actual_parts {
+                let k0 = p * wets_per_part;
+                let k1 = ((p + 1) * wets_per_part).min(n_wet);
+                let (hd, td) = rem_deg.split_at_mut(k1 - k0);
+                rem_deg = td;
+                deg_slices.push(hd);
+                let (hw, tw) = rem_wsum.split_at_mut(k1 - k0);
+                rem_wsum = tw;
+                wsum_slices.push(hw);
+                let span = (adami_off[k1] - adami_off[k0]) as usize;
+                let (hai, tai) = rem_ai.split_at_mut(span);
+                rem_ai = tai;
+                ai_slices.push(hai);
+                let (haw, taw) = rem_aw.split_at_mut(span);
+                rem_aw = taw;
+                aw_slices.push(haw);
+            }
+
+            deg_slices
+                .into_par_iter()
+                .zip(wsum_slices.into_par_iter())
+                .zip(ai_slices.into_par_iter())
+                .zip(aw_slices.into_par_iter())
+                .enumerate()
+                .for_each(|(p, (((deg_p, wsum_p), ai_p), aw_p))| {
+                    let k0 = p * wets_per_part;
+                    let k1 = ((p + 1) * wets_per_part).min(n_wet);
+                    let off0 = adami_off[k0];
+                    for c in 0..actual_chunks {
+                        for &(k, i, vw) in &bins_ref[c][p] {
+                            let lk = (k as usize) - k0;
+                            let dst = (deg_p[lk] - off0) as usize;
+                            deg_p[lk] += 1;
+                            ai_p[dst] = i;
+                            aw_p[dst] = vw as f32;
+                            wsum_p[lk] += vw;
+                        }
+                    }
+                    for lk in 0..(k1 - k0) {
+                        let ws = wsum_p[lk];
+                        let inv = if ws > 1e-12 { (1.0 / ws) as f32 } else { 0.0 };
+                        let s = (adami_off[k0 + lk] - off0) as usize;
+                        let e = (adami_off[k0 + lk + 1] - off0) as usize;
+                        for v in &mut aw_p[s..e] {
+                            *v *= inv;
+                        }
+                    }
+                });
         }
     }
 
@@ -3012,10 +3132,19 @@ impl SphSolver {
         let dt2 = dt * dt;
 
         // Predict v* = v + dt * a_np in-place on self.vel
-        for i in 0..nf {
-            self.vel[i][0] += dt * self.acc_np[i][0];
-            self.vel[i][1] += dt * self.acc_np[i][1];
-            self.vel[i][2] += dt * self.acc_np[i][2];
+        if nf >= DFSPH_PAR_MIN {
+            let acc_np = &self.acc_np;
+            self.vel.par_iter_mut().zip(acc_np.par_iter()).for_each(|(v, a)| {
+                v[0] += dt * a[0];
+                v[1] += dt * a[1];
+                v[2] += dt * a[2];
+            });
+        } else {
+            for i in 0..nf {
+                self.vel[i][0] += dt * self.acc_np[i][0];
+                self.vel[i][1] += dt * self.acc_np[i][1];
+                self.vel[i][2] += dt * self.acc_np[i][2];
+            }
         }
 
         // Constant-density DFSPH solve (Bender & Koschier 2017) with warm-start & Adami hydrostatic offset
@@ -3038,9 +3167,16 @@ impl SphSolver {
             self.xsph_dv.resize(nf, [0.0; 3]);
             self.xsph_dv.copy_from_slice(&self.vel);
             let sc = (self.dt_prev_dfsph / dt).clamp(0.25, 1.5) * 0.75;
-            for i in 0..nf {
-                let w = kr[i] * sc;
-                self.dk_buf[i] = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+            if nf >= DFSPH_PAR_MIN {
+                self.dk_buf.par_iter_mut().zip(kr.par_iter()).for_each(|(dk, &k)| {
+                    let w = k * sc;
+                    *dk = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+                });
+            } else {
+                for i in 0..nf {
+                    let w = kr[i] * sc;
+                    self.dk_buf[i] = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+                }
             }
             let dk_warm = std::mem::take(&mut self.dk_buf);
             let rs_snap = std::mem::take(&mut self.rho_star_buf);
@@ -3072,14 +3208,33 @@ impl SphSolver {
             if avg_e < dfsph_tol && max_e < 10.0 * dfsph_tol {
                 break;
             }
-            for i in 0..nf {
-                if self.rho_star_buf[i] > rho_tgt || kr[i] > 0.0 {
-                    let d_raw = omega * (self.rho_star_buf[i] - rho_tgt) / dt2 * self.alpha[i];
-                    let k_new = (kr[i] + d_raw).max(0.0);
-                    self.dk_buf[i] = k_new - kr[i];
-                    kr[i] = k_new;
-                } else {
-                    self.dk_buf[i] = 0.0;
+            if nf >= DFSPH_PAR_MIN {
+                let rho_star = &self.rho_star_buf;
+                let alpha = &self.alpha;
+                self.dk_buf
+                    .par_iter_mut()
+                    .zip(kr.par_iter_mut())
+                    .zip(rho_star.par_iter().zip(alpha.par_iter()))
+                    .for_each(|((dk, k), (&rs, &al))| {
+                        if rs > rho_tgt || *k > 0.0 {
+                            let d_raw = omega * (rs - rho_tgt) / dt2 * al;
+                            let k_new = (*k + d_raw).max(0.0);
+                            *dk = k_new - *k;
+                            *k = k_new;
+                        } else {
+                            *dk = 0.0;
+                        }
+                    });
+            } else {
+                for i in 0..nf {
+                    if self.rho_star_buf[i] > rho_tgt || kr[i] > 0.0 {
+                        let d_raw = omega * (self.rho_star_buf[i] - rho_tgt) / dt2 * self.alpha[i];
+                        let k_new = (kr[i] + d_raw).max(0.0);
+                        self.dk_buf[i] = k_new - kr[i];
+                        kr[i] = k_new;
+                    } else {
+                        self.dk_buf[i] = 0.0;
+                    }
                 }
             }
             let rs_snap = std::mem::take(&mut self.rho_star_buf);
@@ -3089,9 +3244,20 @@ impl SphSolver {
             // Incremental boundary pressure update db_kappa = b_kappa_new - b_k_prev
             let mut dbk = std::mem::take(&mut self.b_dk_over_rho0);
             dbk.resize(nb, 0.0);
-            for jb in 0..nb {
-                dbk[jb] = self.b_kappa[jb] - self.b_k_prev[jb];
-                self.b_k_prev[jb] = self.b_kappa[jb];
+            if nb >= DFSPH_PAR_MIN {
+                let b_kappa = &self.b_kappa;
+                dbk.par_iter_mut()
+                    .zip(self.b_k_prev.par_iter_mut())
+                    .zip(b_kappa.par_iter())
+                    .for_each(|((d, prev), &bk)| {
+                        *d = bk - *prev;
+                        *prev = bk;
+                    });
+            } else {
+                for jb in 0..nb {
+                    dbk[jb] = self.b_kappa[jb] - self.b_k_prev[jb];
+                    self.b_k_prev[jb] = self.b_kappa[jb];
+                }
             }
             let dk = std::mem::take(&mut self.dk_buf);
             self.apply_kappa_velocity_update(&dk, &dbk, dt);
@@ -3128,10 +3294,24 @@ impl SphSolver {
             self.xsph_dv.resize(nf, [0.0; 3]);
             self.xsph_dv.copy_from_slice(&self.vel);
             let sc = (self.dt_prev_div / dt).clamp(0.25, 1.5) * 0.75;
-            for i in 0..nf {
-                let nn = (self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i]);
-                let w = kv[i] * sc;
-                self.dk_buf[i] = if nn >= 2 && w.is_finite() && w > 0.0 { w } else { 0.0 };
+            if nf >= DFSPH_PAR_MIN {
+                let fnbr_off = &self.fnbr_off;
+                let bnbr_off = &self.bnbr_off;
+                self.dk_buf
+                    .par_iter_mut()
+                    .zip(kv.par_iter())
+                    .enumerate()
+                    .for_each(|(i, (dk, &k))| {
+                        let nn = (fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i]);
+                        let w = k * sc;
+                        *dk = if nn >= 2 && w.is_finite() && w > 0.0 { w } else { 0.0 };
+                    });
+            } else {
+                for i in 0..nf {
+                    let nn = (self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i]);
+                    let w = kv[i] * sc;
+                    self.dk_buf[i] = if nn >= 2 && w.is_finite() && w > 0.0 { w } else { 0.0 };
+                }
             }
             let dk_warm = std::mem::take(&mut self.dk_buf);
             self.adami_mirror_kappa(&dk_warm);
@@ -3159,21 +3339,50 @@ impl SphSolver {
             if davg < dfsph_tol && dmax < 10.0 * dfsph_tol {
                 break;
             }
-            for i in 0..nf {
-                let nn = ((self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i])) as usize;
-                if nn >= min_sup && self.rho[i] >= 0.95 * rho_tgt {
-                    // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
-                    let d = omega * self.drho_buf[i] / dt * self.alpha[i];
-                    self.dk_buf[i] = d;
-                    kv[i] += d;
-                } else if nn >= 2 && (self.drho_buf[i] > 0.0 || kv[i] > 0.0) {
-                    // Unilateral compression-only constraint on near-surface layers (>= 2 neighbors)
-                    let d_raw = omega * self.drho_buf[i] / dt * self.alpha[i];
-                    let k_new = (kv[i] + d_raw).max(0.0);
-                    self.dk_buf[i] = k_new - kv[i];
-                    kv[i] = k_new;
-                } else {
-                    self.dk_buf[i] = 0.0;
+            if nf >= DFSPH_PAR_MIN {
+                let fnbr_off = &self.fnbr_off;
+                let bnbr_off = &self.bnbr_off;
+                let rho = &self.rho;
+                let drho = &self.drho_buf;
+                let alpha = &self.alpha;
+                self.dk_buf
+                    .par_iter_mut()
+                    .zip(kv.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(i, (dk, k))| {
+                        let nn = ((fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i])) as usize;
+                        if nn >= min_sup && rho[i] >= 0.95 * rho_tgt {
+                            // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
+                            let d = omega * drho[i] / dt * alpha[i];
+                            *dk = d;
+                            *k += d;
+                        } else if nn >= 2 && (drho[i] > 0.0 || *k > 0.0) {
+                            // Unilateral compression-only constraint on near-surface layers (>= 2 neighbors)
+                            let d_raw = omega * drho[i] / dt * alpha[i];
+                            let k_new = (*k + d_raw).max(0.0);
+                            *dk = k_new - *k;
+                            *k = k_new;
+                        } else {
+                            *dk = 0.0;
+                        }
+                    });
+            } else {
+                for i in 0..nf {
+                    let nn = ((self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i])) as usize;
+                    if nn >= min_sup && self.rho[i] >= 0.95 * rho_tgt {
+                        // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
+                        let d = omega * self.drho_buf[i] / dt * self.alpha[i];
+                        self.dk_buf[i] = d;
+                        kv[i] += d;
+                    } else if nn >= 2 && (self.drho_buf[i] > 0.0 || kv[i] > 0.0) {
+                        // Unilateral compression-only constraint on near-surface layers (>= 2 neighbors)
+                        let d_raw = omega * self.drho_buf[i] / dt * self.alpha[i];
+                        let k_new = (kv[i] + d_raw).max(0.0);
+                        self.dk_buf[i] = k_new - kv[i];
+                        kv[i] = k_new;
+                    } else {
+                        self.dk_buf[i] = 0.0;
+                    }
                 }
             }
             let dk = std::mem::take(&mut self.dk_buf);
@@ -3191,8 +3400,20 @@ impl SphSolver {
 
         // Total DFSPH pressure field p_i = rho_i * (kappa_rho + kappa_v) clamped >= 0
         self.pressure.resize(nf, 0.0);
-        for i in 0..nf {
-            self.pressure[i] = (self.rho[i] * (self.kappa_rho[i] + kv[i])).max(0.0);
+        if nf >= DFSPH_PAR_MIN {
+            let rho = &self.rho;
+            let kappa_rho = &self.kappa_rho;
+            self.pressure
+                .par_iter_mut()
+                .zip(rho.par_iter())
+                .zip(kappa_rho.par_iter().zip(kv.par_iter()))
+                .for_each(|((p, &r), (&kr_i, &kv_i))| {
+                    *p = (r * (kr_i + kv_i)).max(0.0);
+                });
+        } else {
+            for i in 0..nf {
+                self.pressure[i] = (self.rho[i] * (self.kappa_rho[i] + kv[i])).max(0.0);
+            }
         }
         self.adami_mirror_kappa(&kv);
         self.accumulate_dfsph_fsi(&kv);

@@ -36,10 +36,10 @@ use super::point_kinetics::{
     ThermosyphonConfig, ThermosyphonLoop, inhour_omega, prompt_jump_ratio,
 };
 use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Physics, boolean, choice, int, num};
+use crate::library::{Cat, CompDef, Dim, Domain, Physics, Side, boolean, choice, int, interface, num};
 use crate::model::{Component, Project, Value};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use crate::wbm_link::FieldResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,9 +63,10 @@ pub fn has_mhd(p: &Project) -> bool {
     p.components.iter().any(|c| is_mhd(&c.kind))
 }
 
-/// Whether the model holds only `mhd_blanket_duct` / `th_point_kinetics` components.
+/// Whether the model is driven exclusively by `mhd_blanket_duct` / `th_point_kinetics` components
+/// (standalone or wired to physical ducts, thermal BCs, magnetic sources, and fluid/hydraulic loops).
 pub fn mhd_only(p: &Project) -> bool {
-    has_mhd(p) && p.components.iter().all(|c| is_mhd(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_mhd)
 }
 
 /// Physics filter classification for library panels.
@@ -106,8 +107,13 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D2],
             icon: "MHD",
             chrono: "MHD: Hartmann / Shercliff / Hunt duct pressure drop & CHT solver",
-            description: "Liquid-metal (Pb-17Li, NaK-78) or molten-salt (FLiBe) rectangular MHD blanket duct conjugate heat transfer study. Computes Hartmann, Stuart, and magnetic Reynolds numbers, Hunt/Shercliff MHD pressure drop, pumping power, axial bulk and wall temperature profiles T_bulk(x) and T_wall(x), 1D Hartmann velocity profile, and optional 2D (u, b_x) cross-section field. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "Liquid-metal (Pb-17Li, NaK-78) or molten-salt (FLiBe) rectangular MHD blanket duct conjugate heat transfer study. Computes Hartmann, Stuart, and magnetic Reynolds numbers, Hunt/Shercliff MHD pressure drop, pumping power, axial bulk and wall temperature profiles T_bulk(x) and T_wall(x), 1D Hartmann velocity profile, and optional 2D (u, b_x) cross-section field. Wire 'duct', 'magnetic', 'thermal', and 'fluid' to the duct solid, magnetic domain/source, thermal BCs, and flow domain on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("duct", Domain::Mech, false, Side::Left),
+                interface("magnetic", Domain::Magnetic, false, Side::Top),
+                interface("thermal", Domain::Heat, false, Side::Bottom),
+                interface("fluid", Domain::Fluid, false, Side::Right),
+            ],
             params: vec![
                 choice("fluid", "Working fluid", "Fluid & Field", MHD_FLUIDS, MHD_FLUIDS[0]),
                 num("b_field", "Transverse magnetic field B", "Fluid & Field", "T", 4.0),
@@ -133,8 +139,12 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D1],
             icon: "PK",
             chrono: "Thermal-hydraulics: 6-group ROS2 point kinetics & passive thermosyphon loop",
-            description: "General-purpose textbook 6-group delayed-neutron point kinetics (Keepin U-235, L-stable ROS2) with Doppler/coolant reactivity feedback coupled to a passive single-phase natural-circulation thermosyphon loop (Way–Wigner decay heat, Todreas–Kazimi Boussinesq momentum/energy balance). Outputs normalized power, coolant temperature, and natural circulation mass flow rate. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "General-purpose textbook 6-group delayed-neutron point kinetics (Keepin U-235, L-stable ROS2) with Doppler/coolant reactivity feedback coupled to a passive single-phase natural-circulation thermosyphon loop (Way–Wigner decay heat, Todreas–Kazimi Boussinesq momentum/energy balance). Outputs normalized power, coolant temperature, and natural circulation mass flow rate. Wire 'thermal' to heat-sink/conduction/convection components, 'fluid' to a flow domain, or 'liquid' to hydraulic loop pipes/tanks on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("thermal", Domain::Heat, false, Side::Left),
+                interface("fluid", Domain::Fluid, false, Side::Bottom),
+                interface("liquid", Domain::Liquid, false, Side::Right),
+            ],
             params: vec![
                 choice("mode", "Transient scenario", "Scenario", PK_MODES, PK_MODES[0]),
                 num("p0", "Nominal thermal power P0", "Kinetics", "W", 1.0e6),
@@ -218,7 +228,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             err(
                 out,
                 c.id,
-                "MHD / point-kinetics study components run on their own: place them in a model without other component families".into(),
+                "MHD / point-kinetics analysis components must either run standalone or have all other model components wired to them on the model map".into(),
             );
         }
         return;
@@ -353,17 +363,130 @@ fn run_mhd_blanket_duct(
         "FLiBe" => MhdFluid::Flibe,
         _ => MhdFluid::PbLi,
     };
-    let a = p_num(p, "half_height_a")?;
-    let b = p_num(p, "half_width_b")?;
-    let length = p_num(p, "length")?;
+    let mut a = p_num(p, "half_height_a")?;
+    let mut b = p_num(p, "half_width_b")?;
+    let mut length = p_num(p, "length")?;
     let c_h = p_num(p, "wall_conductance")?;
-    let b_field = p_num(p, "b_field")?;
+    let mut b_field = p_num(p, "b_field")?;
     let mdot = p_num(p, "mass_flow")?;
-    let t_inlet = p_num(p, "t_inlet")?;
-    let q_wall = p_num(p, "wall_heat_flux")?;
-    let q_vol = p_num(p, "vol_heat")?;
+    let mut t_inlet = p_num(p, "t_inlet")?;
+    let mut q_wall = p_num(p, "wall_heat_flux")?;
+    let mut q_vol = p_num(p, "vol_heat")?;
     let n_axial = p_int(p, "n_axial")?.clamp(4, 400) as usize;
     let solve_2d = p_bool(p, "solve_2d_profile");
+
+    // Extract duct dimensions from connected fe_solid / body / cfd_domain (when not Value::Param)
+    let geom_parts = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["duct", "fluid"],
+        &["fe_solid", "fe_shell", "body", "cfd_domain"],
+    );
+    if let Some(gp) = geom_parts.first()
+        && let Some([lx, ly, lz]) = analysis_map::part_bbox_dims(p.project, p.case, gp)
+    {
+        if !analysis_map::is_param_driven(p.comp, "length")
+            && !analysis_map::has_explicit_param(p.comp, "length")
+            && lx > 1e-4
+        {
+            length = lx;
+        }
+        if !analysis_map::is_param_driven(p.comp, "half_height_a")
+            && !analysis_map::has_explicit_param(p.comp, "half_height_a")
+            && ly > 1e-4
+        {
+            a = 0.5 * ly;
+        }
+        if !analysis_map::is_param_driven(p.comp, "half_width_b")
+            && !analysis_map::has_explicit_param(p.comp, "half_width_b")
+        {
+            let bz = if lz > 1e-4 { 0.5 * lz } else { a };
+            b = bz;
+        }
+    }
+
+    // Extract thermal loads & inlet temperature from connected thermal BCs
+    let th_bcs = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["duct", "thermal", "fluid"],
+        &[
+            "heat_flux_bc",
+            "heat_source",
+            "temperature_bc",
+            "convection_bc",
+            "th_temperature",
+            "th_heat_source",
+            "th_convection",
+            "cfd_inlet",
+        ],
+    );
+    for bc in &th_bcs {
+        match bc.kind.as_str() {
+            "heat_flux_bc" => {
+                if !analysis_map::is_param_driven(p.comp, "wall_heat_flux")
+                    && let Some(q) = analysis_map::eval_fn0(p.project, p.case, bc, "q")
+                    && q >= 0.0
+                {
+                    q_wall = q;
+                }
+            }
+            "heat_source" => {
+                if !analysis_map::is_param_driven(p.comp, "vol_heat")
+                    && let Some(qv) = analysis_map::eval_fn0(p.project, p.case, bc, "q")
+                    && qv >= 0.0
+                {
+                    q_vol = qv;
+                }
+            }
+            "th_heat_source" => {
+                if !analysis_map::is_param_driven(p.comp, "wall_heat_flux")
+                    && !analysis_map::has_explicit_param(p.comp, "wall_heat_flux")
+                    && let Some(pwr) = analysis_map::eval_fn0(p.project, p.case, bc, "P")
+                    && pwr >= 0.0
+                {
+                    let wetted_area = (4.0 * (a + b) * length).max(1e-9);
+                    q_wall = pwr / wetted_area;
+                }
+            }
+            "temperature_bc" | "th_temperature" | "convection_bc" | "th_convection" => {
+                if !analysis_map::is_param_driven(p.comp, "t_inlet")
+                    && let Some(t) = analysis_map::eval_comp_temp(p.project, p.case, bc)
+                {
+                    t_inlet = t;
+                }
+            }
+            "cfd_inlet" => {
+                if !analysis_map::is_param_driven(p.comp, "t_inlet")
+                    && !analysis_map::has_explicit_param(p.comp, "t_inlet")
+                    && let Some(t) = analysis_map::eval_explicit_num(p.project, p.case, bc, "T")
+                    && t > 0.0
+                {
+                    t_inlet = t;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Extract transverse B-field from connected magnetic source/domain when explicitly set
+    if !analysis_map::is_param_driven(p.comp, "b_field") {
+        let mag_comps = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["magnetic"],
+            &["mag_magnet", "mag_domain_2d", "mag_domain_3d", "mag_domain_axi"],
+        );
+        for mc in &mag_comps {
+            if let Some(br) = analysis_map::eval_explicit_num(p.project, p.case, mc, "Br")
+                .or_else(|| analysis_map::eval_explicit_num(p.project, p.case, mc, "B_ext"))
+                && br >= 0.0
+            {
+                b_field = br;
+                break;
+            }
+        }
+    }
 
     let duct = MhdBlanketDuct {
         fluid,
@@ -491,7 +614,7 @@ fn run_point_kinetics(
     let mode = p_choice(p, "mode");
     let decay_mode = mode.starts_with("Decay-heat");
 
-    let p0 = p_num(p, "p0")?;
+    let mut p0 = p_num(p, "p0")?;
     let rho_step_dollars = p_num(p, "rho_step_dollars")?;
     let alpha_fuel = p_num(p, "alpha_fuel")?;
     let alpha_coolant = p_num(p, "alpha_coolant")?;
@@ -500,13 +623,139 @@ fn run_point_kinetics(
     let duration = p_num(p, "duration")?;
     let dt = p_num(p, "dt")?;
 
+    let mut delta_z_m = p_num(p, "loop_height")?;
+    let mut loop_length_m = p_num(p, "loop_length")?;
+    let mut flow_area_m2 = p_num(p, "flow_area")?;
+    let mut k_loss_total = p_num(p, "k_loss")?;
+    let mut hx_ua_w_k = p_num(p, "hx_ua")?;
+    let mut t_sink_k = p_num(p, "t_sink")?;
+
+    // Extract heat-sink temperature, heat exchanger UA, and thermal power from wired thermal/fluid/liquid items
+    let th_comps = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["thermal", "fluid", "liquid"],
+        &[
+            "temperature_bc",
+            "th_temperature",
+            "convection_bc",
+            "th_convection",
+            "th_conduction",
+            "th_heat_source",
+            "hyd_ambient",
+            "hyd_tank",
+        ],
+    );
+    for tc in &th_comps {
+        match tc.kind.as_str() {
+            "temperature_bc" | "th_temperature" | "hyd_ambient" | "hyd_tank" => {
+                if !analysis_map::is_param_driven(p.comp, "t_sink")
+                    && let Some(t) = analysis_map::eval_comp_temp(p.project, p.case, tc)
+                {
+                    t_sink_k = t;
+                }
+            }
+            "th_conduction" | "th_convection" => {
+                if !analysis_map::is_param_driven(p.comp, "hx_ua")
+                    && let Some(ua) = analysis_map::eval_thermal_ua(p.project, p.case, tc)
+                {
+                    hx_ua_w_k = ua;
+                }
+                if tc.kind == "th_convection"
+                    && !analysis_map::is_param_driven(p.comp, "t_sink")
+                    && !analysis_map::has_explicit_param(p.comp, "t_sink")
+                    && let Some(t) = analysis_map::eval_comp_temp(p.project, p.case, tc)
+                {
+                    t_sink_k = t;
+                }
+            }
+            "convection_bc" => {
+                if !analysis_map::is_param_driven(p.comp, "t_sink")
+                    && let Some(t) = analysis_map::eval_comp_temp(p.project, p.case, tc)
+                {
+                    t_sink_k = t;
+                }
+            }
+            "th_heat_source" => {
+                if !analysis_map::is_param_driven(p.comp, "p0")
+                    && !analysis_map::has_explicit_param(p.comp, "p0")
+                    && let Some(pw) = analysis_map::eval_fn0(p.project, p.case, tc, "P")
+                    && pw > 0.0
+                {
+                    p0 = pw;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Extract natural-circulation loop geometry from connected hyd_pipe components
+    let pipes = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["liquid", "thermal"],
+        &["hyd_pipe"],
+    );
+    if !pipes.is_empty() {
+        let mut total_len = 0.0_f64;
+        let mut max_dz = 0.0_f64;
+        let mut total_k = 0.0_f64;
+        let mut area_opt: Option<f64> = None;
+        for pipe in &pipes {
+            if let Some(l) = analysis_map::eval_explicit_num(p.project, p.case, pipe, "len")
+                && l > 0.0
+            {
+                total_len += l;
+            }
+            if let Some(dz) = analysis_map::eval_explicit_num(p.project, p.case, pipe, "dz") {
+                max_dz = max_dz.max(dz.abs());
+            }
+            if let Some(km) = analysis_map::eval_explicit_num(p.project, p.case, pipe, "k_minor")
+                && km > 0.0
+            {
+                total_k += km;
+            }
+            if area_opt.is_none()
+                && let Some(d_mm) = analysis_map::eval_explicit_num(p.project, p.case, pipe, "d")
+                && d_mm > 0.0
+            {
+                let d_m = d_mm * 1e-3;
+                area_opt = Some(std::f64::consts::FRAC_PI_4 * d_m * d_m);
+            }
+        }
+        if total_len > 0.0
+            && !analysis_map::is_param_driven(p.comp, "loop_length")
+            && !analysis_map::has_explicit_param(p.comp, "loop_length")
+        {
+            loop_length_m = total_len;
+        }
+        if max_dz > 0.0
+            && !analysis_map::is_param_driven(p.comp, "loop_height")
+            && !analysis_map::has_explicit_param(p.comp, "loop_height")
+        {
+            delta_z_m = max_dz;
+        }
+        if let Some(a_pipe) = area_opt
+            && !analysis_map::is_param_driven(p.comp, "flow_area")
+            && !analysis_map::has_explicit_param(p.comp, "flow_area")
+        {
+            flow_area_m2 = a_pipe;
+        }
+        if total_k > 0.0
+            && !analysis_map::is_param_driven(p.comp, "k_loss")
+            && !analysis_map::has_explicit_param(p.comp, "k_loss")
+        {
+            k_loss_total = total_k;
+        }
+    }
+
     let ts_cfg = ThermosyphonConfig {
-        delta_z_m: p_num(p, "loop_height")?,
-        loop_length_m: p_num(p, "loop_length")?,
-        flow_area_m2: p_num(p, "flow_area")?,
-        k_loss_total: p_num(p, "k_loss")?,
-        hx_ua_w_k: p_num(p, "hx_ua")?,
-        t_sink_k: p_num(p, "t_sink")?,
+        delta_z_m,
+        loop_length_m,
+        flow_area_m2,
+        k_loss_total,
+        hx_ua_w_k,
+        t_sink_k,
         ..ThermosyphonConfig::default()
     };
 

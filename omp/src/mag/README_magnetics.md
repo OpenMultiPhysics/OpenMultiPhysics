@@ -33,6 +33,7 @@ Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FE
   * `mag_field_probe` (*Spatial Field Probe*): samples `|B|`, `Bx`, `By`, `Bz`, `|H|`, `Jz` and `Az` at a point, feeding `ctl_pid` through its `out` signal interface. `Az` is the out-of-plane vector potential [Wb/m] in 2D planar domains and the flux function $r A_\phi$ [Wb] in axisymmetric domains; it is not defined in 3D domains (model-check error).
   * *Visualization & results*: exports `MagViz` / `Mag3dViz` field overlays, scalar metrics (`peak |B|`, `stored energy`, `eddy loss`, `core loss`, `copper loss`, `electromagnetic force |F|`, `electromagnetic torque |T|`), and harmonic `FieldResult` outputs in *Steady State* studies.
   * *Assumptions*: MQS formulations neglect displacement current $\partial\mathbf{D}/\partial t$ (quasi-static regime, geometry small compared to wavelength); 2D planar models neglect end-winding fields unless `r_end` / `l_end` are supplied on `mag_winding`.
+  * *IPM rotor topology optimization*: `topopt_ipm_motor` wires `machine` [Magnetic] to `mag_domain_2d` (and `shaft` [Shaft] to `shaft`) using the standard model-map workflow (`topopt_ipm_motor_wltc`; see [Topology optimization](../fe/README_fea.md#model-map-components-and-examples)).
 
 ### Built-in magnetics examples
 
@@ -93,12 +94,12 @@ Components of kind `mag_*` (library folder *Magnetics (0D reluctance, 2D / 3D FE
 
 ## RF waveguides & wave inverse design (`rf_waveguide_2d`, `topopt_wave`)
 
-Two standalone 2D frequency-domain wave study components (`omp/src/pde/rf.rs`, `omp/src/pde/rf_topopt_comps.rs`, `omp/src/topopt/eval_wave.rs`, `omp/src/topopt/comps.rs`) handle high-frequency electromagnetics and wave-based topology optimization:
+Two 2D frequency-domain wave study components (`omp/src/pde/rf.rs`, `omp/src/pde/rf_topopt_comps.rs`, `omp/src/topopt/eval_wave.rs`, `omp/src/topopt/comps.rs`) handle high-frequency electromagnetics and wave-based topology optimization. `rf_waveguide_2d` runs either standalone or wired via `domain` [Magnetic] to `topopt_wave`; `topopt_wave` follows the model-map workflow (not standalone — wire the waveguide or acoustic domain and its excitations first, then wire `topopt_wave` to the domain):
 
-| Kind | Physics Core | Key Parameters (defaults) | Primary Outputs |
-|---|---|---|---|
-| `rf_waveguide_2d` | 2D complex Helmholtz FEM + UPML + TF/SF wave ports (`pde/rf.rs`) | `width_a` (`0.02286 m`, WR-90), `length_l` (`0.06 m`), `polarization` (`TE (Ez)` / `TM (Hz)`), `mode` $m$ (`1`), `slab_eps_r` (`4.0`), `slab_mu_r` (`1.0`), `slab_sigma` (`0 S/m`), `slab_length` (`0.010 m`), `f_start`..`f_stop` (`8..12 GHz`), `n_freq` (`11`), `nx_phys` (`48`), `ny` (`12`), `pml_cells` (`10`) | $|S_{11}|$ [dB], $|S_{21}|$ [dB], $S_{21}$ phase [deg], passivity $|S_{11}|^2 + |S_{21}|^2$, cutoff $f_c$, analytic Fabry–Pérot comparison, 2D mid-band complex field |
-| `topopt_wave` | 2D complex Helmholtz UPML + Wirtinger adjoint inverse design (`topopt/eval_wave.rs`) | `problem` (`RF WR-90 Bandpass Filter`, `RF WR-90 Mode Converter (TE10->TE20)`, `RF 90-deg Dielectric Bend`, `Acoustic Reactive Muffler 2D`, `Acoustic Sound Barrier 2D`), `nx` (`28`), `ny` (`14`), `vol_frac` (`0.50`), `max_iter` (`25`) | Initial/final $|S_{21}|^2$, $|S_{11}|^2$, acoustic TL / attenuation [dB], MMA convergence history, 2D permittivity/density field & `TopOptStudyResult` |
+| Kind | Model-map wiring | Physics Core | Key Parameters (defaults) | Primary Outputs |
+|---|---|---|---|---|
+| `rf_waveguide_2d` | Standalone or `domain` [Magnetic] $\to$ `topopt_wave.waveguide` | 2D complex Helmholtz FEM + UPML + TF/SF wave ports (`pde/rf.rs`) | `width_a` (`0.02286 m`, WR-90), `length_l` (`0.06 m`), `polarization` (`TE (Ez)` / `TM (Hz)`), `mode` $m$ (`1`), `slab_eps_r` (`4.0`), `slab_mu_r` (`1.0`), `slab_sigma` (`0 S/m`), `slab_length` (`0.010 m`), `f_start`..`f_stop` (`8..12 GHz`), `n_freq` (`11`), `nx_phys` (`48`), `ny` (`12`), `pml_cells` (`10`) | $|S_{11}|$ [dB], $|S_{21}|$ [dB], $S_{21}$ phase [deg], passivity $|S_{11}|^2 + |S_{21}|^2$, cutoff $f_c$, analytic Fabry–Pérot comparison, 2D mid-band complex field |
+| `topopt_wave` | `waveguide` [Magnetic] $\to$ `rf_waveguide_2d.domain` (RF) and/or `acoustic` [Acoustic] $\to$ `ac_domain.boundaries` (with wired acoustic sources/mics) | 2D complex Helmholtz UPML + Wirtinger adjoint inverse design (`topopt/eval_wave.rs`) | `problem` (`RF WR-90 Bandpass Filter`, `RF WR-90 Mode Converter (TE10->TE20)`, `RF 90-deg Dielectric Bend`, `Acoustic Reactive Muffler 2D`, `Acoustic Sound Barrier 2D`), `nx` (`28`), `ny` (`14`), `vol_frac` (`0.50`), `max_iter` (`25`) | Initial/final $|S_{21}|^2$, $|S_{11}|^2$, acoustic TL / attenuation [dB], MMA convergence history, 2D permittivity/density field & `TopOptStudyResult` |
 
 ### Governing equations & references
 

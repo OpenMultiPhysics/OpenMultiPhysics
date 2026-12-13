@@ -17,7 +17,7 @@
 //!    run), for the integrated energies only for dynamic loops, which store refrigerant energy.
 
 use crate::model::{Component, Project, StudyKind, Value};
-use crate::run::{CaseResult, ChannelMeta};
+use crate::run::CaseResult;
 use std::collections::HashMap;
 
 /// Outcome of an audit check or overall case audit (ordered by severity: `Pass < Warn < Fail`).
@@ -206,59 +206,112 @@ fn check_numerical_integrity(res: &CaseResult) -> AuditCheck {
     }
 }
 
-fn is_abs_kelvin_channel(ch: &ChannelMeta) -> bool {
-    if ch.unit != "K" {
-        return false;
-    }
-    let n = ch.name.to_lowercase();
-    !(n.contains("superheat")
-        || n.contains("subcool")
-        || n.contains("delta")
-        || n.contains("diff")
-        || n.contains("rise")
-        || n.contains("drop")
-        || n.contains("margin")
-        || n.contains("error")
-        || n.contains('Δ'))
+/// Semantic physical role of a result channel or metric for post-run conservation and bound audits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChannelRole {
+    /// Absolute thermodynamic temperature in Kelvin ($T > 0\text{ K}$).
+    Temperature,
+    /// Absolute thermodynamic pressure in Pa or bar ($P \ge 0$).
+    AbsPressure,
+    /// Gauge, differential, acoustic, applied-traction, or CFD surface/wall pressure (signed).
+    GaugePressure,
+    /// Thermal or shaft/electrical power entering a thermal/refrigeration subsystem [W].
+    PowerIn,
+    /// Thermal or rejected power leaving a thermal/refrigeration subsystem [W].
+    PowerOut,
+    /// Battery or storage state of charge (`-` in $[0, 1]$ or `%` in $[0, 100]$).
+    Soc,
+    /// Energy conversion efficiency (`-` in $[0, 1]$ or `%` in $[0, 100]$), excluding non-energy ratios.
+    Efficiency,
+    /// Coefficient of performance (refrigeration / heat pump / thermoelectric module).
+    Cop,
+    /// Mass flow rate [kg/s or g/s].
+    MassFlow,
+    /// Any other physical or diagnostic quantity.
+    Other,
 }
 
-fn is_abs_pressure_channel(ch: &ChannelMeta) -> bool {
-    if ch.unit != "Pa" && ch.unit != "bar" {
-        return false;
-    }
-    let n = ch.name.to_lowercase();
-    if !n.contains("pressure") {
-        return false;
-    }
-    // the traction of a pressure load (negative: a pull) and CFD/FVM surface/wall gauge pressures are not absolute thermodynamic states
-    !(n.starts_with("applied")
-        || n.contains("sound")
-        || n.contains("acoustic")
-        || n.contains("drop")
-        || n.contains("delta")
-        || n.contains("gauge")
-        || n.contains("surface pressure")
-        || n.contains("wall pressure")
-        || n.contains("diff")
-        || n.contains("error")
-        || n.contains('Δ'))
-}
+/// Classifies a result channel or scalar metric `(comp, name, unit)` into a typed [`ChannelRole`].
+///
+/// Centralizes channel-name and unit heuristics for [`audit_case`]:
+/// - Absolute Kelvin temperatures (`unit == "K"`) exclude differential quantities
+///   (`superheat`, `subcool`, `delta`, `diff`, `rise`, `drop`, `margin`, `error`, `Δ`).
+/// - Pressures (`unit` in `Pa` / `bar`, name containing `"pressure"`) distinguish gauge /
+///   differential / acoustic / CFD `"surface pressure"` / `"wall pressure"` / `"applied ..."`
+///   channels ([`ChannelRole::GaugePressure`]) from non-negative absolute thermodynamic states
+///   ([`ChannelRole::AbsPressure`]).
+/// - Energy efficiencies exclude non-energy ratios that may physically exceed 1.0
+///   (`radiation efficiency`, `volumetric efficiency`, `stroke efficiency`, `inefficiency`).
+pub fn classify_channel(comp: &str, name: &str, unit: &str) -> ChannelRole {
+    let _ = comp;
+    let lo = name.to_lowercase();
 
-fn is_soc_channel(ch: &ChannelMeta) -> bool {
-    let n = ch.name.to_lowercase();
-    n.contains("state of charge") || n == "soc"
-}
-
-fn is_efficiency_name(name: &str, unit: &str) -> bool {
-    if unit != "-" && unit != "%" && !unit.is_empty() {
-        return false;
+    if unit == "K" {
+        let is_delta = lo.contains("superheat")
+            || lo.contains("subcool")
+            || lo.contains("delta")
+            || lo.contains("diff")
+            || lo.contains("rise")
+            || lo.contains("drop")
+            || lo.contains("margin")
+            || lo.contains("error")
+            || lo.contains('Δ');
+        if !is_delta {
+            return ChannelRole::Temperature;
+        }
     }
-    let n = name.to_lowercase();
-    n.contains("efficiency") && !n.contains("inefficiency")
-}
 
-fn is_cop_name(name: &str) -> bool {
-    name.starts_with("COP") || name.contains("COP ")
+    if (unit == "Pa" || unit == "bar") && lo.contains("pressure") {
+        // Traction of a pressure load (negative: a pull), acoustic/differential pressures,
+        // and CFD/FVM surface/wall gauge pressures are signed rather than absolute states.
+        let is_signed = lo.starts_with("applied")
+            || lo.contains("sound")
+            || lo.contains("acoustic")
+            || lo.contains("drop")
+            || lo.contains("delta")
+            || lo.contains("gauge")
+            || lo.contains("surface pressure")
+            || lo.contains("wall pressure")
+            || lo.contains("diff")
+            || lo.contains("error")
+            || lo.contains('Δ');
+        return if is_signed { ChannelRole::GaugePressure } else { ChannelRole::AbsPressure };
+    }
+
+    if lo.contains("state of charge") || lo == "soc" {
+        return ChannelRole::Soc;
+    }
+
+    if (unit == "-" || unit == "%" || unit.is_empty())
+        && !(lo.contains("inefficiency")
+            || lo.contains("radiation efficiency")
+            || lo.contains("volumetric efficiency")
+            || lo.contains("stroke efficiency"))
+        && (lo.contains("efficiency") || lo.contains("eff_pct"))
+    {
+        return ChannelRole::Efficiency;
+    }
+
+    if name.starts_with("COP") || name.contains("COP ") {
+        return ChannelRole::Cop;
+    }
+
+    if unit == "W" {
+        if matches!(name, "heat flow out" | "heat rejected") || lo.contains("power out") {
+            return ChannelRole::PowerOut;
+        }
+        if matches!(name, "heat flow" | "heat absorbed" | "shaft power" | "power input (shaft)" | "electrical power")
+            || lo.contains("power in")
+        {
+            return ChannelRole::PowerIn;
+        }
+    }
+
+    if unit == "kg/s" || unit == "g/s" || lo.contains("mass flow") {
+        return ChannelRole::MassFlow;
+    }
+
+    ChannelRole::Other
 }
 
 /// Whether a COP channel/metric belongs to a thermoelectric (Peltier) module, where
@@ -302,54 +355,65 @@ fn check_state_bounds(res: &CaseResult, comp_by_name: &HashMap<&str, &Component>
             continue;
         }
 
-        if is_abs_kelvin_channel(ch) {
-            inspected += 1;
-            if lo <= 0.0 {
-                flag(AuditStatus::Fail, format!("{} | {} reached {:.3} K (<= 0 K)", ch.comp, ch.name, lo));
-            }
-        } else if is_abs_pressure_channel(ch) {
-            inspected += 1;
-            if lo < 0.0 {
-                flag(AuditStatus::Fail, format!("{} | {} reached {:.3e} {} (< 0)", ch.comp, ch.name, lo, ch.unit));
-            }
-        } else if is_soc_channel(ch) {
-            inspected += 1;
-            let scale = if ch.unit == "%" { 0.01 } else { 1.0 };
-            let (s_lo, s_hi) = (lo * scale, hi * scale);
-            if s_lo < -0.5 || s_hi > 1.5 {
-                flag(AuditStatus::Fail, format!("{} | {} out of bounds [{:.3}, {:.3}]", ch.comp, ch.name, s_lo, s_hi));
-            } else if s_lo < -0.05 || s_hi > 1.05 {
-                flag(AuditStatus::Warn, format!("{} | {} outside [-0.05, 1.05] (range [{:.3}, {:.3}])", ch.comp, ch.name, s_lo, s_hi));
-            }
-        } else if is_efficiency_name(&ch.name, &ch.unit) {
-            inspected += 1;
-            let scale = if ch.unit == "%" { 0.01 } else { 1.0 };
-            let (e_lo, e_hi) = (lo * scale, hi * scale);
-            if e_lo < -0.05 || e_hi > 1.2 {
-                flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.3}, {:.3}]", ch.comp, ch.name, e_lo, e_hi));
-            } else if e_lo < -1e-3 || e_hi > 1.05 {
-                flag(AuditStatus::Warn, format!("{} | {} outside [0, 1.05] (range [{:.3}, {:.3}])", ch.comp, ch.name, e_lo, e_hi));
-            }
-        } else if is_cop_name(&ch.name) {
-            // the COP channels of a dynamic refrigerant loop are instantaneous ratios Q/P whose heat flows include
-            // the change of the refrigerant stored in the cells: unbounded right after a compressor start, when
-            // the power is still small while the stored refrigerant boils off or condenses; its run's energy
-            // ratio (metric 'mean COP …', checked below) is the bounded one
-            if is_dynamic_loop(res, &ch.comp) {
-                continue;
-            }
-            inspected += 1;
-            if is_thermoelectric_cop(&ch.comp, &ch.name, comp_by_name) {
-                if lo < -50.0 || hi > 100.0 {
-                    flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
-                } else if lo < -5.0 || hi > 30.0 {
-                    flag(AuditStatus::Warn, format!("{} | {} outside [-5, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
+        match classify_channel(&ch.comp, &ch.name, &ch.unit) {
+            ChannelRole::Temperature => {
+                inspected += 1;
+                if lo <= 0.0 {
+                    flag(AuditStatus::Fail, format!("{} | {} reached {:.3} K (<= 0 K)", ch.comp, ch.name, lo));
                 }
-            } else if lo < -1e-3 || hi > 100.0 {
-                flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
-            } else if lo < 0.0 || hi > 30.0 {
-                flag(AuditStatus::Warn, format!("{} | {} outside [0, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
             }
+            ChannelRole::AbsPressure => {
+                inspected += 1;
+                if lo < 0.0 {
+                    flag(AuditStatus::Fail, format!("{} | {} reached {:.3e} {} (< 0)", ch.comp, ch.name, lo, ch.unit));
+                }
+            }
+            ChannelRole::Soc => {
+                inspected += 1;
+                let scale = if ch.unit == "%" { 0.01 } else { 1.0 };
+                let (s_lo, s_hi) = (lo * scale, hi * scale);
+                if s_lo < -0.5 || s_hi > 1.5 {
+                    flag(AuditStatus::Fail, format!("{} | {} out of bounds [{:.3}, {:.3}]", ch.comp, ch.name, s_lo, s_hi));
+                } else if s_lo < -0.05 || s_hi > 1.05 {
+                    flag(AuditStatus::Warn, format!("{} | {} outside [-0.05, 1.05] (range [{:.3}, {:.3}])", ch.comp, ch.name, s_lo, s_hi));
+                }
+            }
+            ChannelRole::Efficiency => {
+                inspected += 1;
+                let scale = if ch.unit == "%" { 0.01 } else { 1.0 };
+                let (e_lo, e_hi) = (lo * scale, hi * scale);
+                if e_lo < -0.05 || e_hi > 1.0 + 1e-3 {
+                    flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.4}, {:.4}]", ch.comp, ch.name, e_lo, e_hi));
+                } else if e_lo < -1e-3 || e_hi > 1.0 + 1e-6 {
+                    flag(AuditStatus::Warn, format!("{} | {} outside [0, 1] (range [{:.6}, {:.6}])", ch.comp, ch.name, e_lo, e_hi));
+                }
+            }
+            ChannelRole::Cop => {
+                // the COP channels of a dynamic refrigerant loop are instantaneous ratios Q/P whose heat flows include
+                // the change of the refrigerant stored in the cells: unbounded right after a compressor start, when
+                // the power is still small while the stored refrigerant boils off or condenses; its run's energy
+                // ratio (metric 'mean COP …', checked below) is the bounded one
+                if is_dynamic_loop(res, &ch.comp) {
+                    continue;
+                }
+                inspected += 1;
+                if is_thermoelectric_cop(&ch.comp, &ch.name, comp_by_name) {
+                    if lo < -50.0 || hi > 100.0 {
+                        flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
+                    } else if lo < -5.0 || hi > 30.0 {
+                        flag(AuditStatus::Warn, format!("{} | {} outside [-5, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
+                    }
+                } else if lo < -1e-3 || hi > 100.0 {
+                    flag(AuditStatus::Fail, format!("{} | {} unphysical [{:.2}, {:.2}]", ch.comp, ch.name, lo, hi));
+                } else if lo < 0.0 || hi > 30.0 {
+                    flag(AuditStatus::Warn, format!("{} | {} outside [0, 30] (range [{:.2}, {:.2}])", ch.comp, ch.name, lo, hi));
+                }
+            }
+            ChannelRole::GaugePressure
+            | ChannelRole::PowerIn
+            | ChannelRole::PowerOut
+            | ChannelRole::MassFlow
+            | ChannelRole::Other => {}
         }
     }
 
@@ -357,27 +421,31 @@ fn check_state_bounds(res: &CaseResult, comp_by_name: &HashMap<&str, &Component>
         if !val.is_finite() {
             continue;
         }
-        if is_efficiency_name(name, unit) {
-            inspected += 1;
-            let e = if unit == "%" { *val * 0.01 } else { *val };
-            if !(-0.05..=1.2).contains(&e) {
-                flag(AuditStatus::Fail, format!("metric {comp} | {name} = {e:.3} unphysical"));
-            } else if !(-1e-3..=1.05).contains(&e) {
-                flag(AuditStatus::Warn, format!("metric {comp} | {name} = {e:.3} outside [0, 1.05]"));
-            }
-        } else if is_cop_name(name) {
-            inspected += 1;
-            if is_thermoelectric_cop(comp, name, comp_by_name) {
-                if *val < -50.0 || *val > 100.0 {
-                    flag(AuditStatus::Fail, format!("metric {comp} | {name} = {val:.2} unphysical"));
-                } else if *val < -5.0 || *val > 30.0 {
-                    flag(AuditStatus::Warn, format!("metric {comp} | {name} = {val:.2} outside [-5, 30]"));
+        match classify_channel(comp, name, unit) {
+            ChannelRole::Efficiency => {
+                inspected += 1;
+                let e = if unit == "%" { *val * 0.01 } else { *val };
+                if e < -0.05 || e > 1.0 + 1e-3 {
+                    flag(AuditStatus::Fail, format!("metric {comp} | {name} = {e:.4} unphysical"));
+                } else if e < -1e-3 || e > 1.0 + 1e-6 {
+                    flag(AuditStatus::Warn, format!("metric {comp} | {name} = {e:.6} outside [0, 1]"));
                 }
-            } else if *val < -1e-3 || *val > 100.0 {
-                flag(AuditStatus::Fail, format!("metric {comp} | {name} = {val:.2} unphysical"));
-            } else if *val < 0.0 || *val > 30.0 {
-                flag(AuditStatus::Warn, format!("metric {comp} | {name} = {val:.2} outside [0, 30]"));
             }
+            ChannelRole::Cop => {
+                inspected += 1;
+                if is_thermoelectric_cop(comp, name, comp_by_name) {
+                    if *val < -50.0 || *val > 100.0 {
+                        flag(AuditStatus::Fail, format!("metric {comp} | {name} = {val:.2} unphysical"));
+                    } else if *val < -5.0 || *val > 30.0 {
+                        flag(AuditStatus::Warn, format!("metric {comp} | {name} = {val:.2} outside [-5, 30]"));
+                    }
+                } else if *val < -1e-3 || *val > 100.0 {
+                    flag(AuditStatus::Fail, format!("metric {comp} | {name} = {val:.2} unphysical"));
+                } else if *val < 0.0 || *val > 30.0 {
+                    flag(AuditStatus::Warn, format!("metric {comp} | {name} = {val:.2} outside [0, 30]"));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -912,6 +980,7 @@ mod tests {
             mag_regions: None,
             material: None,
             table_links: Default::default(),
+            cad_link: None,
         }
     }
 
@@ -986,6 +1055,55 @@ mod tests {
         r_tec.time = vec![0.0, 1.0];
         push_ch(&mut r_tec, "TEC", "COP", "-", vec![-2.33, 0.75]);
         assert_eq!(audit_case(&p_tec, &r_tec).status, AuditStatus::Pass);
+    }
+
+    #[test]
+    fn audit_energy_efficiency_bounds_and_non_energy_exclusions() {
+        let p = Project::default();
+
+        // Physical energy efficiency within [0, 1] passes (both dimensionless and % / eff_pct)
+        let mut r_ok = empty_result(&p, 0);
+        r_ok.time = vec![0.0, 1.0];
+        push_ch(&mut r_ok, "Drive", "efficiency", "-", vec![0.0, 0.96]);
+        push_ch(&mut r_ok, "Motor", "best_wltc_eff_pct", "%", vec![94.5, 95.2]);
+        // Non-energy ratios may legitimately exceed 1.0 without warning or failing
+        push_ch(&mut r_ok, "Plate", "radiation efficiency", "-", vec![0.5, 1.12]);
+        push_ch(&mut r_ok, "Engine", "volumetric efficiency", "-", vec![0.9, 1.15]);
+        push_ch(&mut r_ok, "Valve", "stroke efficiency", "-", vec![1.0, 1.20]);
+        r_ok.metrics.push(("Drive".into(), "rated stack efficiency".into(), 0.999999, "-".into()));
+        r_ok.metrics.push(("Motor".into(), "baseline_wltc_eff_pct".into(), 95.0, "%".into()));
+        assert_eq!(audit_case(&p, &r_ok).status, AuditStatus::Pass);
+
+        // Slight overshoot (1.0 + 1e-6 < e <= 1.0 + 1e-3) warns on both channels and metrics
+        let mut r_warn_ch = r_ok.clone();
+        r_warn_ch.data[0][1] = 1.0005;
+        assert_eq!(audit_case(&p, &r_warn_ch).status, AuditStatus::Warn);
+
+        let mut r_warn_metric = r_ok.clone();
+        r_warn_metric.metrics[0].2 = 1.0005;
+        assert_eq!(audit_case(&p, &r_warn_metric).status, AuditStatus::Warn);
+
+        // > 100.1% (> 1.0 + 1e-3) fails on efficiency, eff_pct, and metrics
+        let mut r_fail_ch = r_ok.clone();
+        r_fail_ch.data[0][1] = 1.002;
+        assert_eq!(audit_case(&p, &r_fail_ch).status, AuditStatus::Fail);
+
+        let mut r_fail_pct = r_ok.clone();
+        r_fail_pct.data[1][1] = 100.2;
+        assert_eq!(audit_case(&p, &r_fail_pct).status, AuditStatus::Fail);
+
+        let mut r_fail_metric = r_ok.clone();
+        r_fail_metric.metrics[1].2 = 100.5;
+        assert_eq!(audit_case(&p, &r_fail_metric).status, AuditStatus::Fail);
+
+        // Negative efficiency < -0.05 fails, while [-0.05, -1e-3) warns
+        let mut r_neg_warn = r_ok.clone();
+        r_neg_warn.data[0][0] = -0.01;
+        assert_eq!(audit_case(&p, &r_neg_warn).status, AuditStatus::Warn);
+
+        let mut r_neg_fail = r_ok.clone();
+        r_neg_fail.data[0][0] = -0.06;
+        assert_eq!(audit_case(&p, &r_neg_fail).status, AuditStatus::Fail);
     }
 
     #[test]
@@ -1105,5 +1223,38 @@ mod tests {
         r_qs.data.remove(k);
         let qs = audit_case(&p, &r_qs);
         assert_eq!(qs.status, AuditStatus::Fail, "{}", qs.summary);
+    }
+
+    #[test]
+    fn classify_channel_distinguishes_gauge_vs_absolute_pressure_and_roles() {
+        // Gauge / signed / differential pressures vs absolute thermodynamic pressures
+        assert_eq!(classify_channel("Airfoil", "surface pressure", "Pa"), ChannelRole::GaugePressure);
+        assert_eq!(classify_channel("Duct", "wall pressure", "Pa"), ChannelRole::GaugePressure);
+        assert_eq!(classify_channel("Mic", "sound pressure", "Pa"), ChannelRole::GaugePressure);
+        assert_eq!(classify_channel("Valve", "pressure drop", "Pa"), ChannelRole::GaugePressure);
+        assert_eq!(classify_channel("Load", "applied pressure", "Pa"), ChannelRole::GaugePressure);
+        assert_eq!(classify_channel("Chamber", "pressure", "Pa"), ChannelRole::AbsPressure);
+        assert_eq!(classify_channel("Tank", "inlet pressure", "bar"), ChannelRole::AbsPressure);
+
+        // Absolute temperature vs differential temperature
+        assert_eq!(classify_channel("Mass", "temperature", "K"), ChannelRole::Temperature);
+        assert_eq!(classify_channel("Evap", "outlet superheat", "K"), ChannelRole::Other);
+        assert_eq!(classify_channel("Cell", "temperature rise", "K"), ChannelRole::Other);
+
+        // COP, SOC, efficiency (including non-energy exclusions), power, mass flow
+        assert_eq!(classify_channel("Comp", "COP cooling", "-"), ChannelRole::Cop);
+        assert_eq!(classify_channel("Comp", "mean COP heating", "-"), ChannelRole::Cop);
+        assert_eq!(classify_channel("TEC", "COP", "-"), ChannelRole::Cop);
+        assert_eq!(classify_channel("Batt", "state of charge", "%"), ChannelRole::Soc);
+        assert_eq!(classify_channel("Batt", "SOC", "-"), ChannelRole::Soc);
+        assert_eq!(classify_channel("Drive", "efficiency", "-"), ChannelRole::Efficiency);
+        assert_eq!(classify_channel("Motor", "best_wltc_eff_pct", "%"), ChannelRole::Efficiency);
+        assert_eq!(classify_channel("Engine", "volumetric efficiency", "-"), ChannelRole::Other);
+        assert_eq!(classify_channel("Plate", "radiation efficiency", "-"), ChannelRole::Other);
+        assert_eq!(classify_channel("Heater", "heat flow", "W"), ChannelRole::PowerIn);
+        assert_eq!(classify_channel("Sink", "heat flow out", "W"), ChannelRole::PowerOut);
+        assert_eq!(classify_channel("Cond", "heat rejected", "W"), ChannelRole::PowerOut);
+        assert_eq!(classify_channel("Pipe", "mass flow", "kg/s"), ChannelRole::MassFlow);
+        assert_eq!(classify_channel("Body", "x", "m"), ChannelRole::Other);
     }
 }

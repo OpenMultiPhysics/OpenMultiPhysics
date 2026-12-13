@@ -4705,8 +4705,34 @@ impl Dom {
         })
     }
 
+    fn apply_pipelined_replies(&mut self, replies: &[Reply]) {
+        for r in replies {
+            // the size of a thermal shell (the coupling conductance of its wall layer)
+            if let Some(f) = r.first("TWALL") {
+                let id = f.first().and_then(|x| x.parse::<u8>().ok());
+                let nc = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                if let Some(o) = self.objs.iter_mut().find(|o| Some(o.id) == id) {
+                    o.shell_cells = nc;
+                }
+            }
+        }
+    }
+
+    fn queue_cmd(&mut self, line: &str, payload: Option<&[f32]>, timeout: Duration) -> Result<(), String> {
+        let drained = self.helper.send_pipelined(line, payload, timeout)?;
+        self.apply_pipelined_replies(&drained);
+        Ok(())
+    }
+
+    fn drain_pipelined_replies(&mut self, timeout: Duration) -> Result<(), String> {
+        let drained = self.helper.drain_pipelined(timeout)?;
+        self.apply_pipelined_replies(&drained);
+        Ok(())
+    }
+
     fn place(&mut self, sim: &mut Sim, thermal: Option<&crate::thermal_net::Runtime>, t: f64) -> Result<(), String> {
         let _ = self.place_inner(sim, thermal, t, None, false)?;
+        self.drain_pipelined_replies(T_CMD)?;
         Ok(())
     }
 
@@ -5191,32 +5217,24 @@ impl Dom {
             }
         }
         for l in lines {
-            let r = self.helper.call(&l, None, T_CMD)?;
-            // the size of a thermal shell (the coupling conductance of its wall layer)
-            if let Some(f) = r.first("TWALL") {
-                let id = f.first().and_then(|x| x.parse::<u8>().ok());
-                let nc = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
-                if let Some(o) = self.objs.iter_mut().find(|o| Some(o.id) == id) {
-                    o.shell_cells = nc;
-                }
-            }
+            self.queue_cmd(&l, None, T_CMD)?;
         }
         for (hi, lo, what) in t_sent {
             self.t_guard(hi, &format!("the wall temperature of {what}"))?;
             self.t_guard(lo, &format!("the wall temperature of {what}"))?;
         }
         for (l, pay) in ibm_cmds {
-            self.helper.call(&l, Some(&pay), T_CMD)?;
+            self.queue_cmd(&l, Some(&pay), T_CMD)?;
         }
         for (id, n, pay) in vforces {
-            self.helper.call(&format!("VFORCE {id} {n}"), Some(&pay), T_CMD)?;
+            self.queue_cmd(&format!("VFORCE {id} {n}"), Some(&pay), T_CMD)?;
         }
         if !samples.is_empty() {
             let flat: Vec<f32> = samples.iter().flat_map(|p| {
                 let l = self.to_lat(*p);
                 [l[0] as f32, l[1] as f32, l[2] as f32]
             }).collect();
-            self.helper.call(&format!("PROBES {}", samples.len()), Some(&flat), T_CMD)?;
+            self.queue_cmd(&format!("PROBES {}", samples.len()), Some(&flat), T_CMD)?;
         }
         self.samples = samples;
         Ok(pred_vel)
@@ -5439,13 +5457,30 @@ impl Dom {
             }
         }
         for (l, pay) in cmds {
-            self.helper.call(&l, if pay.is_empty() && !l.starts_with("SOURCE") && !l.starts_with("VFORCE") { None } else { Some(&pay) }, T_CMD)?;
+            let pay_opt = if pay.is_empty() && !l.starts_with("SOURCE") && !l.starts_with("VFORCE") {
+                None
+            } else {
+                Some(pay.as_slice())
+            };
+            self.queue_cmd(&l, pay_opt, T_CMD)?;
         }
         Ok(())
     }
 
-    /// One study step from `t0` over `dt`: poses at t0, the lattice over the step, loads and heat flows.
-    fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64, field: bool, g: V3) -> Result<(), String> {
+    /// Prepares all pre-`STEP` commands (pipelined without per-command roundtrips) and dispatches
+    /// a non-blocking `STEP` command. Returns `Ok(None)` when `nsteps == 0 && !field` (after
+    /// draining any queued commands and applying static loads), or `Ok(Some((nsteps, u_world)))`
+    /// when a `STEP` reply is in flight for [`Domain::finish_sync_step`].
+    #[allow(clippy::too_many_arguments)]
+    fn begin_sync_step(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+    ) -> Result<Option<(u64, V3)>, String> {
         let name = self.comp.clone();
         let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
         // rotor angles of prescribed-speed rotors: integrate over the previous step
@@ -5483,7 +5518,7 @@ impl Dom {
                 gf[2] = 0.0;
             }
             if gf.iter().all(|x| x.is_finite()) && norm(sub(gf, self.last_gf)) > 1e-9 {
-                self.helper.call(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
+                self.queue_cmd(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
                 self.last_gf = gf;
             }
         }
@@ -5495,14 +5530,14 @@ impl Dom {
         }
         let mut ff_changed = false;
         if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
-            self.helper.call(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            self.queue_cmd(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
             self.last_ff = ff;
             ff_changed = true;
         }
         let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
         let nsteps = target.saturating_sub(self.steps);
         if self.frozen_flow_after > 0.0 && !self.frozen_active && t0 + 1e-12 >= self.frozen_flow_after {
-            self.helper.call("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
+            self.queue_cmd("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
             self.frozen_active = true;
             self.warnings.push(format!(
                 "{}: froze momentum LBM at t = {} s (FROZEN_FLOW 1); advancing thermal, scalar, and reaction fields on steady velocity field",
@@ -5523,7 +5558,7 @@ impl Dom {
         });
         let moving_now = self.has_moving_body();
         if self.auto_frozen && (ff_changed || inlet_changed || moving_now) {
-            self.helper.call("FROZEN_FLOW 0", None, T_CMD).map_err(ctx)?;
+            self.queue_cmd("FROZEN_FLOW 0", None, T_CMD).map_err(ctx)?;
             self.frozen_active = false;
             self.auto_frozen = false;
             self.auto_freeze_streak = 0;
@@ -5537,6 +5572,7 @@ impl Dom {
             self.auto_freeze_streak = 0;
         }
         if nsteps == 0 && !field {
+            self.drain_pipelined_replies(T_CMD).map_err(ctx)?;
             // buoyancy acts from the start, also before the first lattice step
             let rho = self.rho;
             for o in self.objs.iter_mut().filter(|o| o.rotor.is_none() && norm(o.g) > 0.0) {
@@ -5557,14 +5593,21 @@ impl Dom {
                 }
                 o.cpl_dt = dt;
             }
-            return Ok(());
+            return Ok(None);
         }
         let revox_eff = self.effective_revox();
-        let r: Reply = self.helper.call(&format!("STEP {nsteps} {revox_eff} {}", field as i32), None, T_STEP).map_err(ctx)?;
-        self.process_step_reply(sim, thermal, r, t0, dt, nsteps, field, u_world, g, false, None)?;
-        // Auto-FROZEN_FLOW 1: for eligible thermal/species/reaction domains without
-        // moving bodies or buoyancy, monitor steady-flow convergence across consecutive exchanges.
+        self.helper
+            .send_async(&format!("STEP {nsteps} {revox_eff} {}", field as i32))
+            .map_err(ctx)?;
+        Ok(Some((nsteps, u_world)))
+    }
+
+    /// Monitors steady-flow convergence on eligible thermal/species/reaction domains and issues
+    /// `FROZEN_FLOW 1` once velocity and forces remain stationary within `1e-4` for 5 exchanges.
+    fn update_auto_freeze(&mut self, t0: f64, dt: f64, nsteps: u64) -> Result<(), String> {
         if nsteps > 0 && !self.frozen_active && self.auto_freeze_eligible() && !self.has_moving_body() {
+            let name = self.comp.clone();
+            let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
             let driven = (self.has_ff && norm(self.u_rel) > 1e-9) || self.inlets.iter().any(|i| i.momentum && i.mdot > 1e-12);
             let cur_obj_f: Vec<V3> = self.objs.iter().map(|o| o.f).collect();
             let cur_probe_u: Vec<V3> = self.probes.iter().map(|p| [p.vals[0], p.vals[1], p.vals[2]]).collect();
@@ -5615,8 +5658,61 @@ impl Dom {
         Ok(())
     }
 
-    /// Prepares predicted poses, boundary updates, and probes for an asynchronous `STEP` command
-    /// (CPU-Chrono / GPU-LBM pipelining), returning `(nsteps, revox_eff, u_world, pred_vel)`.
+    /// Collects pipelined pre-`STEP` replies and the in-flight `STEP` reply, updates loads/fields,
+    /// and updates the steady-flow auto-freeze monitor.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_sync_step(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut crate::thermal_net::Runtime>,
+        t0: f64,
+        dt: f64,
+        nsteps: u64,
+        field: bool,
+        u_world: V3,
+        g: V3,
+    ) -> Result<(), String> {
+        let name = self.comp.clone();
+        let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
+        let (pre, r) = self.helper.recv_async_draining(T_STEP).map_err(ctx)?;
+        self.apply_pipelined_replies(&pre);
+        self.process_step_reply(sim, thermal, r, t0, dt, nsteps, field, u_world, g, false, None)?;
+        self.update_auto_freeze(t0, dt, nsteps)?;
+        Ok(())
+    }
+
+    /// One study step from `t0` over `dt`: poses at t0, the lattice over the step, loads and heat flows.
+    fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64, field: bool, g: V3) -> Result<(), String> {
+        if let Some((nsteps, u_world)) = self.begin_sync_step(sim, thermal.as_deref_mut(), gas, t0, dt, field)? {
+            self.finish_sync_step(sim, thermal, t0, dt, nsteps, field, u_world, g)?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot of domain flags determining staggered async CPU-Chrono / GPU-LBM eligibility.
+    fn async_eligibility(&self) -> DomainAsyncEligibility {
+        let max_applied_r0 = self
+            .objs
+            .iter()
+            .filter(|o| o.apply)
+            .map(|o| o.r0)
+            .fold(0.0_f64, f64::max);
+        DomainAsyncEligibility {
+            free_surface: self.free_surface,
+            thermal: self.thermal,
+            passive: self.passive,
+            has_species: self.sp.is_some(),
+            has_reactions: self.react.is_some(),
+            has_inlets: !self.inlets.is_empty(),
+            has_flex: self.objs.iter().any(|o| o.flex.is_some()),
+            has_ext_thermal: self.objs.iter().any(|o| o.heat_ext.is_some()),
+            max_applied_r0,
+        }
+    }
+
+    /// Prepares predicted poses, boundary updates, thermal/heat sources, frozen-flow transitions,
+    /// and probes for an asynchronous `STEP` command (CPU-Chrono / GPU-LBM pipelining), returning
+    /// `(nsteps, revox_eff, u_world, pred_vel)`.
     fn prepare_async_step(&mut self, sim: &mut Sim, t0: f64, dt: f64, field: bool) -> Result<(u64, usize, V3, Vec<(V3, V3)>), String> {
         let name = self.comp.clone();
         let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
@@ -5640,7 +5736,7 @@ impl Dom {
                 gf[2] = 0.0;
             }
             if gf.iter().all(|x| x.is_finite()) && norm(sub(gf, self.last_gf)) > 1e-9 {
-                self.helper.call(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
+                self.queue_cmd(&format!("GFORCE {:e} {:e} {:e}", gf[0], gf[1], gf[2]), None, T_CMD).map_err(ctx)?;
                 self.last_gf = gf;
             }
         }
@@ -5649,12 +5745,40 @@ impl Dom {
         if !self.dim3 {
             ff[2] = 0.0;
         }
+        let mut ff_changed = false;
         if self.has_ff && norm(sub(ff, self.last_ff)) > 1e-7 {
-            self.helper.call(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
+            self.queue_cmd(&format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD).map_err(ctx)?;
             self.last_ff = ff;
+            ff_changed = true;
         }
         let target = ((t0 + dt) / self.dt).round().max(0.0) as u64;
         let nsteps = target.saturating_sub(self.steps);
+        if self.frozen_flow_after > 0.0 && !self.frozen_active && t0 + 1e-12 >= self.frozen_flow_after {
+            self.queue_cmd("FROZEN_FLOW 1", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = true;
+            self.warnings.push(format!(
+                "{}: froze momentum LBM at t = {} s (FROZEN_FLOW 1); advancing thermal, scalar, and reaction fields on steady velocity field",
+                self.comp,
+                fmt(t0),
+            ));
+        }
+        // Deposit correlation heat (`QWALL` / `SOURCE`) for unwired bodies with prescribed wall T.
+        self.sources(None, None, t0, dt, nsteps).map_err(ctx)?;
+        let moving_now = self.has_moving_body();
+        if self.auto_frozen && (ff_changed || moving_now) {
+            self.queue_cmd("FROZEN_FLOW 0", None, T_CMD).map_err(ctx)?;
+            self.frozen_active = false;
+            self.auto_frozen = false;
+            self.auto_freeze_streak = 0;
+            self.auto_freeze_prev = None;
+            self.warnings.push(format!(
+                "{}: resumed momentum LBM at t = {} s (FROZEN_FLOW 0) after boundary/inlet or moving-body change",
+                self.comp,
+                fmt(t0),
+            ));
+        } else if ff_changed || moving_now {
+            self.auto_freeze_streak = 0;
+        }
         let revox_eff = self.effective_revox();
         Ok((nsteps, revox_eff, u_world, pred_vel))
     }
@@ -6805,7 +6929,7 @@ impl CfdRt {
                         (0.0, 0.0, 0.0)
                     };
                     let eta = if spinning && power > 1e-4 * p_ref && r.thrust > 0.0 && v_ax > 0.0 {
-                        r.thrust * v_ax / power
+                        (r.thrust * v_ax / power).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
@@ -6948,34 +7072,53 @@ impl CfdRt {
         v
     }
 
-    /// One study step of every domain (before the Chrono step).
-    pub fn step(&mut self, sim: &mut Sim, mut thermal: Option<&mut crate::thermal_net::Runtime>, mut gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64) -> Result<(), String> {
-        let field = std::mem::take(&mut self.want_field);
-        for d in self.domains.iter_mut() {
-            d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
+    /// Advances all domains concurrently when `domains.len() > 1` by launching `STEP` via
+    /// non-blocking `send_async` across all domains before collecting replies.
+    fn step_all_domains(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut crate::thermal_net::Runtime>,
+        mut gas: Option<&mut crate::gas::link::GasRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+    ) -> Result<(), String> {
+        if self.domains.len() <= 1 {
+            for d in self.domains.iter_mut() {
+                d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
+            }
+            return Ok(());
         }
+        let mut launched: Vec<Option<(u64, V3)>> = Vec::with_capacity(self.domains.len());
+        for d in self.domains.iter_mut() {
+            launched.push(d.begin_sync_step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field)?);
+        }
+        let g = self.g;
+        for (d, opt) in self.domains.iter_mut().zip(launched) {
+            if let Some((nsteps, u_world)) = opt {
+                d.finish_sync_step(sim, thermal.as_deref_mut(), t0, dt, nsteps, field, u_world, g)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One study step of every domain (before the Chrono step).
+    pub fn step(&mut self, sim: &mut Sim, thermal: Option<&mut crate::thermal_net::Runtime>, gas: Option<&mut crate::gas::link::GasRt>, t0: f64, dt: f64) -> Result<(), String> {
+        let field = std::mem::take(&mut self.want_field);
+        self.step_all_domains(sim, thermal, gas, t0, dt, field)?;
         self.finish_step(t0, dt);
         Ok(())
     }
 
     /// Whether every CFD domain is eligible for staggered asynchronous CPU-Chrono / GPU-LBM
-    /// overlap: non-strong coupling, no free-surface VOF domain, all moving bodies
-    /// have staggered added-mass feedback ratio `r0 < 0.8`, no flexible FE parts, and no
-    /// thermal/species/reaction/inlet feedback requiring post-Chrono state.
+    /// overlap: non-strong coupling, no gas/flow inlets, no flexible FE parts, no external
+    /// thermal-network coupling (`heat_ext`), and all applied moving bodies have staggered
+    /// added-mass feedback ratio `r0 < 0.8`. Purely explicit free-surface (VOF), thermal,
+    /// passive-temperature, species, reaction, and prescribed-wall-temperature domains are
+    /// eligible because their GPU step has no synchronous dependency on Chrono's `t0 -> t1` step.
     pub fn can_pipeline_async(&self) -> bool {
-        if self.domains.is_empty() || self.strong() {
-            return false;
-        }
-        self.domains.iter().all(|d| {
-            !d.free_surface
-                && !d.thermal
-                && !d.passive
-                && d.sp.is_none()
-                && d.react.is_none()
-                && d.inlets.is_empty()
-                && !d.objs.iter().any(|o| o.heat != HeatMode::None || o.flex.is_some())
-                && d.objs.iter().all(|o| !o.apply || o.r0 < 0.8)
-        })
+        let doms: Vec<DomainAsyncEligibility> = self.domains.iter().map(Dom::async_eligibility).collect();
+        cfd_can_pipeline_async(self.strong(), &doms)
     }
 
     /// Starts an asynchronous pipelined CFD exchange over `[t0, t0 + dt]`: predicts
@@ -7036,7 +7179,8 @@ impl CfdRt {
             if let Some(flight) = d.async_flight.take() {
                 let name = d.comp.clone();
                 let ctx = |e: String| if e.starts_with(&name) { e } else { format!("{name}: {e}") };
-                let r = d.helper.recv_async().map_err(ctx)?;
+                let (pre, r) = d.helper.recv_async_draining(T_STEP).map_err(ctx)?;
+                d.apply_pipelined_replies(&pre);
                 d.process_step_reply(
                     sim,
                     None,
@@ -7050,6 +7194,7 @@ impl CfdRt {
                     true,
                     Some(&flight.pred_vel),
                 )?;
+                d.update_auto_freeze(flight.t0, flight.dt, flight.nsteps)?;
             }
         }
         let dt_use = if dt > 0.0 && dt.is_finite() { dt } else { dt_flight };
@@ -7216,9 +7361,7 @@ impl CfdRt {
                     sim.state_restore().map_err(|e| format!("strong fluid–structure coupling: the Chrono system cannot be restored ({e})"))?;
                 }
                 self.set_guess(Some(&x));
-                for d in self.domains.iter_mut() {
-                    d.step(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field, self.g)?;
-                }
+                self.step_all_domains(sim, thermal.as_deref_mut(), gas.as_deref_mut(), t0, dt, field)?;
                 sim.step(dt)?;
                 let xt = self.interface(sim);
                 let r: Vec<f64> = xt.iter().zip(&x).map(|(a, b)| a - b).collect();
@@ -7595,7 +7738,8 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     };
     for c in &comps {
         if c.kind == "cfd_domain" {
-            if p.study.kind != StudyKind::Transient {
+            let topopt_driven = crate::validate::analysis_map::is_wired_to_any_analysis(p, c.id);
+            if p.study.kind != StudyKind::Transient && !topopt_driven {
                 warn(out, c.id, "CFD runs in the Transient study only: the domain is ignored in this study".into());
             }
             let dim3 = is_dim3(&get(c, "dim"));
@@ -7671,13 +7815,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             if free_surface && mhd_sigma > 0.0 && norm(mhd_b) > 0.0 {
                 err(out, c.id, "MHD cannot be combined with 'Free surface (VOF)'".into());
             }
-            if helper::locate_lbm().is_none() {
+            if !topopt_driven && helper::locate_lbm().is_none() {
                 warn(
                     out,
                     c.id,
                     "the omp-lbm CFD helper is not installed (cargo build --release -p lbm --bin omp-lbm); the run will fail".into(),
                 );
-            } else if p.study.kind == StudyKind::Transient {
+            } else if !topopt_driven && p.study.kind == StudyKind::Transient {
                 match device_info_list() {
                     None => {}
                     Some(devs) if devs.is_empty() => warn(
@@ -8460,5 +8604,119 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 _ => {}
             }
         }
+    }
+}
+
+/// Domain-level feature descriptor evaluated by [`CfdRt::can_pipeline_async`].
+#[derive(Clone, Copy, Debug, Default)]
+struct DomainAsyncEligibility {
+    free_surface: bool,
+    thermal: bool,
+    passive: bool,
+    has_species: bool,
+    has_reactions: bool,
+    has_inlets: bool,
+    has_flex: bool,
+    has_ext_thermal: bool,
+    max_applied_r0: f64,
+}
+
+impl DomainAsyncEligibility {
+    #[inline]
+    fn eligible(self) -> bool {
+        let _ = (
+            self.free_surface,
+            self.thermal,
+            self.passive,
+            self.has_species,
+            self.has_reactions,
+        );
+        !self.has_inlets
+            && !self.has_flex
+            && !self.has_ext_thermal
+            && self.max_applied_r0 < 0.8
+    }
+}
+
+#[inline]
+fn cfd_can_pipeline_async(strong: bool, domains: &[DomainAsyncEligibility]) -> bool {
+    !domains.is_empty() && !strong && domains.iter().all(|d| d.eligible())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_pipeline_async_eligibility_matrix() {
+        let base = DomainAsyncEligibility {
+            max_applied_r0: 0.25,
+            ..Default::default()
+        };
+
+        // Empty or strongly coupled (Aitken / IQN-ILS) must stay synchronous
+        assert!(!cfd_can_pipeline_async(false, &[]));
+        assert!(!cfd_can_pipeline_async(true, &[base]));
+
+        // Plain explicit domain with r0 < 0.8 is eligible
+        assert!(cfd_can_pipeline_async(false, &[base]));
+
+        // Explicit VOF, thermal, passive, species, reactions with r0 < 0.8 are eligible
+        assert!(cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { free_surface: true, ..base }]
+        ));
+        assert!(cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { thermal: true, ..base }]
+        ));
+        assert!(cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { passive: true, has_species: true, has_reactions: true, ..base }]
+        ));
+        assert!(cfd_can_pipeline_async(
+            false,
+            &[
+                DomainAsyncEligibility { free_surface: true, max_applied_r0: 0.79, ..Default::default() },
+                DomainAsyncEligibility { thermal: true, has_species: true, max_applied_r0: 0.0, ..Default::default() },
+            ]
+        ));
+
+        // Flexible FE coupling must stay synchronous
+        assert!(!cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { has_flex: true, ..base }]
+        ));
+
+        // Gas / flow inlets must stay synchronous
+        assert!(!cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { has_inlets: true, ..base }]
+        ));
+
+        // External thermal-network coupled walls (`heat_ext`) must stay synchronous
+        assert!(!cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { thermal: true, has_ext_thermal: true, ..base }]
+        ));
+
+        // High added-mass ratio (`r0 >= 0.8`) must stay synchronous
+        assert!(!cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { max_applied_r0: 0.8, ..base }]
+        ));
+        assert!(!cfd_can_pipeline_async(
+            false,
+            &[DomainAsyncEligibility { max_applied_r0: 1.2, ..base }]
+        ));
+
+        // Multi-domain: one ineligible domain blocks pipelining for the study
+        assert!(!cfd_can_pipeline_async(
+            false,
+            &[
+                DomainAsyncEligibility { free_surface: true, ..base },
+                DomainAsyncEligibility { has_inlets: true, ..base },
+            ]
+        ));
     }
 }

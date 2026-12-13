@@ -35,22 +35,25 @@ use crate::host::particles::{
     ParticleSet, ParticlesState, gather_particles_to_global, partition_particles, periodic_mask_for,
 };
 use crate::host::react::{CH_MAX_REACTIONS, ReactState};
-use crate::host::save::SavedDeviceSnapshot;
+use crate::host::save::GpuShadowSnapshot;
 use crate::host::scalars::ScalarsState;
 use crate::host::thermal::{
     ThermalState, compute_heat_and_trange, kahan_fold_pairs, shell_ramp_temperature,
 };
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, MhdCfg, RheologyCfg, decode_max_speed_sq_bits,
-    enqueue_max_speed_sq_sub, enqueue_mhd_mean_u_sub, esoteric_slot, launch_apply_boundary_equil,
-    launch_collide_and_stream_mhd_sub, launch_macroscopic_update_mhd_sub, launch_probe_sample,
-    launch_seed_equilibrium, launch_vforce_delta, load_neighbor_idx, mhd_mean_u_groups,
+    decode_temp_minmax_bits, enqueue_max_speed_sq_sub, enqueue_mhd_mean_u_sub,
+    enqueue_temp_minmax_sub, esoteric_slot, launch_apply_boundary_equil,
+    launch_collide_and_stream_mhd_sub, launch_copy_u32, launch_macroscopic_update_mhd_sub,
+    launch_probe_sample, launch_seed_equilibrium, launch_vforce_delta, load_neighbor_idx,
+    mhd_mean_u_groups,
 };
 use crate::kernels::freesurf::{
-    eval_fs_metrics_sub, launch_fs_convert_mark_sub, launch_fs_curvature_contact_sub,
-    launch_fs_curvature_sub, launch_fs_finalize_sub, launch_fs_mass_flux_wall_sub,
-    launch_fs_mass_redist_sub, launch_fs_repair_demote_and_init_sub, launch_fs_repair_flags_sub,
-    launch_fs_collide_and_stream_opts_sub, launch_fs_collide_and_stream_sub, launch_fs_wave_bc_sub,
+    fs_metrics_groups, launch_fs_collide_and_stream_opts_sub, launch_fs_collide_and_stream_sub,
+    launch_fs_convert_mark_sub, launch_fs_curvature_contact_sub, launch_fs_curvature_sub,
+    launch_fs_finalize_sub, launch_fs_mass_flux_wall_sub, launch_fs_mass_redist_sub,
+    launch_fs_metrics_sub, launch_fs_repair_demote_and_init_sub, launch_fs_repair_flags_sub,
+    launch_fs_wave_bc_sub, sum_fs_metrics_partials,
 };
 use crate::kernels::omp_ibm::{
     IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_sub, launch_ibm_spread_sub,
@@ -135,12 +138,13 @@ pub struct SubIbmGpu {
     pub enc_groups: u32,
 }
 
-/// Per-subdomain resting-object force accumulator.
+/// Per-subdomain object force accumulator (resting or moving).
 pub struct SubRestAccumulator {
     pub cells_handle: Handle,
     pub fx_handle: Handle,
     pub fy_handle: Handle,
     pub fz_handle: Handle,
+    pub cap: usize,
     pub flat_global_cells: Vec<u32>,
     pub entries: Vec<(u16, usize, usize)>,
     pub total_cells: u32,
@@ -153,6 +157,8 @@ pub struct SubFsGpu {
     pub kappa: Handle,
     pub fs_mark: Handle,
     pub dm_redist: Handle,
+    pub metrics_out: Handle,
+    pub metrics_groups: u32,
 }
 
 /// Per-subdomain Lagrangian particle partition and GPU buffers (`PSEED`).
@@ -175,6 +181,7 @@ pub struct SubDomainGpu {
     pub u: Handle,
     pub f_field: Handle,
     pub max_u_buf: Handle,
+    pub trange_buf: Handle,
     pub mhd_mean_buf: Handle,
     pub vf_cells: Option<Handle>,
     pub vf_df: Option<Handle>,
@@ -194,6 +201,7 @@ pub struct SubDomainGpu {
     pub particles: BTreeMap<u16, SubParticleGpu>,
     pub dep_grids: BTreeMap<u16, Handle>,
     pub rest_acc: Option<SubRestAccumulator>,
+    pub mov_acc: Option<SubRestAccumulator>,
     pub porous_tab: Option<Handle>,
     pub porous_len: usize,
     pub omega_t_frozen: Option<Handle>,
@@ -224,7 +232,7 @@ pub struct SavedSubParticles {
 /// Captured checkpoint snapshot for one sub-domain (`SAVE`/`RESTORE`).
 #[derive(Clone, Debug)]
 pub struct SubSavedBuffers {
-    pub snapshot: SavedDeviceSnapshot,
+    pub snapshot: GpuShadowSnapshot,
     pub ibms: BTreeMap<(i32, [i32; 3]), SavedSubIbm>,
     pub particles: BTreeMap<u16, SavedSubParticles>,
 }
@@ -491,23 +499,6 @@ impl MultiDomainRuntime {
                 } else {
                     (None, None, None)
                 };
-                let fs = fs_pads.as_ref().map(|(phi_pad, mass_pad)| {
-                    let z_f32 = vec![0.0_f32; n_pad];
-                    let z_u32 = vec![0_u32; n_pad];
-                    SubFsGpu {
-                        mass: HostStaging::upload_slice(client, mass_pad),
-                        phi: HostStaging::upload_slice(client, phi_pad),
-                        kappa: HostStaging::upload_slice(client, &z_f32),
-                        fs_mark: HostStaging::upload_slice(client, &z_u32),
-                        dm_redist: HostStaging::upload_slice(client, &z_f32),
-                    }
-                });
-                let ccfg = CoreLaunchCfg {
-                    nx: spec.padded[0],
-                    ny: spec.padded[1],
-                    nz: spec.padded[2],
-                    ..cfg
-                };
                 let ibox = InteriorBox {
                     hx: spec.halo[0],
                     hy: spec.halo[1],
@@ -515,6 +506,29 @@ impl MultiDomainRuntime {
                     inx: spec.interior[0],
                     iny: spec.interior[1],
                     inz: spec.interior[2],
+                };
+                let fs = fs_pads.as_ref().map(|(phi_pad, mass_pad)| {
+                    let z_f32 = vec![0.0_f32; n_pad];
+                    let z_u32 = vec![0_u32; n_pad];
+                    let metrics_groups = fs_metrics_groups(ibox);
+                    SubFsGpu {
+                        mass: HostStaging::upload_slice(client, mass_pad),
+                        phi: HostStaging::upload_slice(client, phi_pad),
+                        kappa: HostStaging::upload_slice(client, &z_f32),
+                        fs_mark: HostStaging::upload_slice(client, &z_u32),
+                        dm_redist: HostStaging::upload_slice(client, &z_f32),
+                        metrics_out: HostStaging::upload_slice(
+                            client,
+                            &vec![0.0_f32; 3 * (metrics_groups.max(1) as usize)],
+                        ),
+                        metrics_groups,
+                    }
+                });
+                let ccfg = CoreLaunchCfg {
+                    nx: spec.padded[0],
+                    ny: spec.padded[1],
+                    nz: spec.padded[2],
+                    ..cfg
                 };
                 SubDomainGpu {
                     spec: spec.clone(),
@@ -526,6 +540,7 @@ impl MultiDomainRuntime {
                     u: u_h,
                     f_field: f_h,
                     max_u_buf: HostStaging::upload_slice(client, &[0_u32]),
+                    trange_buf: HostStaging::upload_slice(client, &[0_u32; 2]),
                     mhd_mean_buf: HostStaging::upload_slice(
                         client,
                         &vec![0.0_f32; 4 * (mhd_mean_u_groups(ibox) as usize)],
@@ -548,6 +563,7 @@ impl MultiDomainRuntime {
                     particles: BTreeMap::new(),
                     dep_grids: BTreeMap::new(),
                     rest_acc: None,
+                    mov_acc: None,
                     porous_tab: None,
                     porous_len: 0,
                     omega_t_frozen: None,
@@ -986,22 +1002,16 @@ impl MultiDomainRuntime {
     }
 
     pub fn copy_t_buf_to_t_frozen(&mut self, clients: &[Client]) -> Result<(), String> {
-        let mut th_handles = Vec::with_capacity(self.subs.len());
         for sub in &self.subs {
-            if let Some(ref th) = sub.t_buf {
-                th_handles.push(th.clone());
+            if let (Some(th), Some(fr)) = (sub.t_buf.as_ref(), sub.t_frozen.as_ref()) {
+                let client = &clients[sub.spec.device_slot];
+                let n_pad = sub.spec.padded_cells() as usize;
+                run_kernel("launch_copy_u32(t_frozen_sub)", || {
+                    launch_copy_u32(client, th, fr, n_pad);
+                })?;
             }
         }
-        if th_handles.len() != self.subs.len() {
-            return Ok(());
-        }
-        let raw = self.read_handles_batched(clients, &th_handles)?;
-        for (sub, bytes) in self.subs.iter().zip(raw.iter()) {
-            if let Some(ref fr) = sub.t_frozen {
-                HostStaging::write_bytes(&clients[sub.spec.device_slot], fr, bytes);
-            }
-        }
-        self.sync_all_clients(clients)
+        Ok(())
     }
 
     pub fn sync_t_frozen(
@@ -1485,22 +1495,42 @@ impl MultiDomainRuntime {
         )
     }
 
-    /// Computes global `(liquid_volume, liquid_mass, interface_area)` in deterministic `0..S-1` order.
+    /// Computes global `(liquid_volume, liquid_mass, interface_area)` in deterministic `0..S-1` order
+    /// using each sub-domain's pre-allocated GPU reduction buffer and batched readback.
     pub fn fs_eval_metrics(&self, clients: &[Client]) -> Result<(f64, f64, f64), String> {
-        let mut per_dom = Vec::with_capacity(self.subs.len());
+        let mut handles = Vec::with_capacity(self.subs.len());
+        let mut launched = Vec::with_capacity(self.subs.len());
         for sub in &self.subs {
             let client = &clients[sub.spec.device_slot];
             let fs = sub.fs.as_ref().expect("fs buffers");
-            let m = eval_fs_metrics_sub(
-                client,
-                sub.ccfg,
-                &sub.flags,
-                &fs.phi,
-                &sub.rho,
-                &fs.mass,
-                sub.ibox,
-            )?;
-            per_dom.push(m);
+            let g = if fs.metrics_groups > 0 {
+                run_kernel("launch_fs_metrics_sub", || {
+                    launch_fs_metrics_sub(
+                        client,
+                        sub.ccfg,
+                        &sub.flags,
+                        &fs.phi,
+                        &sub.rho,
+                        &fs.mass,
+                        &fs.metrics_out,
+                        sub.ibox,
+                    )
+                })?
+            } else {
+                0
+            };
+            launched.push(g);
+            handles.push(fs.metrics_out.clone());
+        }
+        let raw = self.read_handles_batched(clients, &handles)?;
+        let mut per_dom = Vec::with_capacity(self.subs.len());
+        for (bytes, g) in raw.iter().zip(launched) {
+            if g == 0 {
+                per_dom.push((0.0, 0.0, 0.0));
+            } else {
+                let partials = f32::from_bytes(bytes);
+                per_dom.push(sum_fs_metrics_partials(partials, g));
+            }
         }
         Ok(reduce_fs_metrics(&per_dom))
     }
@@ -2094,26 +2124,32 @@ impl MultiDomainRuntime {
             }
             (h, tr)
         } else if thermal && is_3d && read_umax {
-            let f_handles: Vec<Handle> = self.subs.iter().map(|s| s.flags.clone()).collect();
-            let t_handles: Vec<Handle> = self
-                .subs
-                .iter()
-                .filter_map(|s| s.t_buf.clone())
-                .collect();
-            let raw_f = self.read_handles_batched(clients, &f_handles)?;
-            let raw_t = self.read_handles_batched(clients, &t_handles)?;
-            let mut trs = Vec::with_capacity(self.subs.len());
-            for (sid, sub) in self.subs.iter().enumerate() {
-                let fp = u32::from_bytes(&raw_f[sid]);
-                let tp = f32::from_bytes(&raw_t[sid]);
-                let mut f_in = Vec::with_capacity(sub.spec.interior_cells() as usize);
-                let mut t_in = Vec::with_capacity(sub.spec.interior_cells() as usize);
-                for_each_interior_local(&sub.spec, |nl| {
-                    f_in.push(fp[nl]);
-                    t_in.push(tp[nl]);
-                });
-                let (_, tr) = compute_heat_and_trange(&f_in, &t_in, false, true);
-                if let Some(pair) = tr {
+            let mut tr_handles = Vec::with_capacity(self.subs.len());
+            for sub in &self.subs {
+                let client = &clients[sub.spec.device_slot];
+                let Some(ref th) = sub.t_buf else {
+                    continue;
+                };
+                HostStaging::write_bytes(client, &sub.trange_buf, bytemuck::cast_slice(&[0_u32; 2]));
+                run_kernel("enqueue_temp_minmax_sub", || {
+                    enqueue_temp_minmax_sub(
+                        client,
+                        sub.ccfg,
+                        &sub.flags,
+                        th,
+                        &sub.trange_buf,
+                        sub.ibox,
+                    );
+                })?;
+                tr_handles.push(sub.trange_buf.clone());
+            }
+            let raw_tr = self.read_handles_batched(clients, &tr_handles)?;
+            let mut trs = Vec::with_capacity(raw_tr.len());
+            for bytes in &raw_tr {
+                let words = u32::from_bytes(bytes);
+                if words.len() >= 2
+                    && let Some(pair) = decode_temp_minmax_bits(words[0], words[1])
+                {
                     trs.push(pair);
                 }
             }
@@ -2563,6 +2599,7 @@ impl MultiDomainRuntime {
                     fx_handle: HostStaging::upload_slice(client, &[0.0_f32]),
                     fy_handle: HostStaging::upload_slice(client, &[0.0_f32]),
                     fz_handle: HostStaging::upload_slice(client, &[0.0_f32]),
+                    cap: 1,
                     flat_global_cells,
                     entries,
                     total_cells: 0,
@@ -2574,6 +2611,7 @@ impl MultiDomainRuntime {
                     fx_handle: HostStaging::upload_slice(client, &zeros),
                     fy_handle: HostStaging::upload_slice(client, &zeros),
                     fz_handle: HostStaging::upload_slice(client, &zeros),
+                    cap: flat_local_cells.len(),
                     flat_global_cells,
                     entries,
                     total_cells,
@@ -2581,6 +2619,182 @@ impl MultiDomainRuntime {
             };
             sub.rest_acc = Some(acc);
         }
+    }
+
+    pub fn rebuild_moving_accumulator(
+        &mut self,
+        clients: &[Client],
+        objects: &BTreeMap<u16, LbmObject>,
+    ) {
+        let g_dims = self.grid.global;
+        let mut per_sub_obj: Vec<BTreeMap<u16, Vec<(u32, u32)>>> =
+            vec![BTreeMap::new(); self.subs.len()];
+        for (&id, obj) in objects {
+            if obj.vox.is_some() && obj.vox_moving() {
+                for &gc in &obj.force_cells {
+                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                    per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                }
+            }
+        }
+
+        for (sid, by_obj) in per_sub_obj.into_iter().enumerate() {
+            let mut flat_global_cells = Vec::new();
+            let mut flat_local_cells = Vec::new();
+            let mut entries = Vec::new();
+            for (id, pairs) in by_obj {
+                let start = flat_local_cells.len();
+                let len = pairs.len();
+                for (gc, lc) in pairs {
+                    flat_global_cells.push(gc);
+                    flat_local_cells.push(lc);
+                }
+                entries.push((id, start, len));
+            }
+            let total_cells = flat_local_cells.len() as u32;
+            let sub = &mut self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let reuse = sub
+                .mov_acc
+                .as_ref()
+                .is_some_and(|prev| prev.cap >= flat_local_cells.len() && prev.cap > 0);
+            if reuse {
+                let prev = sub.mov_acc.as_mut().unwrap();
+                if total_cells > 0 {
+                    HostStaging::write_bytes(
+                        client,
+                        &prev.cells_handle,
+                        bytemuck::cast_slice(&flat_local_cells),
+                    );
+                }
+                prev.flat_global_cells = flat_global_cells;
+                prev.entries = entries;
+                prev.total_cells = total_cells;
+            } else {
+                let cap = flat_local_cells.len().next_power_of_two().max(64);
+                let mut cells_pad = vec![0_u32; cap];
+                cells_pad[..flat_local_cells.len()].copy_from_slice(&flat_local_cells);
+                let zeros = vec![0.0_f32; cap];
+                sub.mov_acc = Some(SubRestAccumulator {
+                    cells_handle: HostStaging::upload_slice(client, &cells_pad),
+                    fx_handle: HostStaging::upload_slice(client, &zeros),
+                    fy_handle: HostStaging::upload_slice(client, &zeros),
+                    fz_handle: HostStaging::upload_slice(client, &zeros),
+                    cap,
+                    flat_global_cells,
+                    entries,
+                    total_cells,
+                });
+            }
+        }
+    }
+
+    pub fn step_moving_forces(
+        &self,
+        clients: &[Client],
+        t_now: u64,
+        accumulate: bool,
+    ) -> Result<(), String> {
+        for sub in &self.subs {
+            let Some(ref acc) = sub.mov_acc else {
+                continue;
+            };
+            if acc.total_cells == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
+            run_kernel("launch_force_cells_ext(mov_sub)", || {
+                launch_force_cells_ext(
+                    client,
+                    sub.ccfg,
+                    t_now,
+                    &sub.fi,
+                    &sub.flags,
+                    &sub.u,
+                    fs_phi,
+                    &acc.cells_handle,
+                    acc.total_cells,
+                    &acc.fx_handle,
+                    &acc.fy_handle,
+                    &acc.fz_handle,
+                    accumulate,
+                );
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn fold_moving_accumulator(
+        &self,
+        clients: &[Client],
+        faces: &[FaceConfig; 6],
+        objects: &mut BTreeMap<u16, LbmObject>,
+        mov_steps: u64,
+    ) -> Result<(), String> {
+        let g_dims = self.grid.global;
+        let mut per_obj_dom: BTreeMap<u16, Vec<([f64; 3], [f64; 3], u64)>> = BTreeMap::new();
+        for (&id, obj) in objects.iter() {
+            if obj.vox.is_some() && obj.vox_moving() {
+                per_obj_dom.insert(id, Vec::new());
+            }
+        }
+
+        for sub in &self.subs {
+            let Some(ref acc) = sub.mov_acc else {
+                continue;
+            };
+            if acc.total_cells == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            let raw = HostStaging::read_many_sync(
+                client,
+                vec![
+                    acc.fx_handle.clone(),
+                    acc.fy_handle.clone(),
+                    acc.fz_handle.clone(),
+                ],
+            )?;
+            let fx = f32::from_bytes(&raw[0]);
+            let fy = f32::from_bytes(&raw[1]);
+            let fz = f32::from_bytes(&raw[2]);
+
+            for &(id, start, len) in &acc.entries {
+                let Some(obj) = objects.get(&id) else {
+                    continue;
+                };
+                let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
+                let mut sf = [0.0_f64; 3];
+                let mut st = [0.0_f64; 3];
+                for k in start..(start + len) {
+                    let (cx, cy, cz) = coords(acc.flat_global_cells[k], g_dims[0], g_dims[1]);
+                    let r = arm(faces, g_dims[0], g_dims[1], g_dims[2], cx, cy, cz, c_ref);
+                    let (fxk, fyk, fzk) = (fx[k] as f64, fy[k] as f64, fz[k] as f64);
+                    sf[0] += fxk;
+                    sf[1] += fyk;
+                    sf[2] += fzk;
+                    st[0] += r[1] * fzk - r[2] * fyk;
+                    st[1] += r[2] * fxk - r[0] * fzk;
+                    st[2] += r[0] * fyk - r[1] * fxk;
+                }
+                per_obj_dom.entry(id).or_default().push((sf, st, 0));
+            }
+        }
+
+        for (id, list) in per_obj_dom {
+            let (sf, st, _) = reduce_obj_forces(&list);
+            if let Some(obj) = objects.get_mut(&id) {
+                for a in 0..3 {
+                    obj.s_f[a] += sf[a];
+                    obj.s_t[a] += st[a];
+                }
+                obj.n_f += mov_steps;
+            }
+        }
+        Ok(())
     }
 
     pub fn step_rest_forces(&self, clients: &[Client], t_now: u64) -> Result<(), String> {
@@ -5328,12 +5542,26 @@ impl MultiDomainRuntime {
     // ---- SAVE / RESTORE -----------------------------------------------------------------------
 
     pub fn capture_save(&mut self, clients: &[Client]) -> Result<usize, String> {
+        let mut prev_subs = self.saved_subs.take().unwrap_or_default();
         let mut out = Vec::with_capacity(self.subs.len());
         let mut total_bytes = 0usize;
-        for sub in &self.subs {
+        let is_3d = self.grid.global[2] > 1;
+        let thermal_q = if is_3d { 7 } else { 5 };
+        for (sid, sub) in self.subs.iter().enumerate() {
             let client = &clients[sub.spec.device_slot];
-            let snapshot = SavedDeviceSnapshot::capture(
+            let mut slot = if sid < prev_subs.len() {
+                Some(prev_subs[sid].snapshot.clone())
+            } else {
+                None
+            };
+            let n_pad = sub.spec.padded_cells() as usize;
+            let bytes = GpuShadowSnapshot::capture_into(
+                &mut slot,
                 client,
+                n_pad,
+                sub.ccfg.q(),
+                sub.ccfg.fp16s,
+                if sub.gi.is_some() { thermal_q } else { 0 },
                 &sub.fi,
                 &sub.flags,
                 &sub.rho,
@@ -5342,7 +5570,8 @@ impl MultiDomainRuntime {
                 sub.gi.as_ref(),
                 sub.t_buf.as_ref(),
             )?;
-            total_bytes += snapshot.total_bytes();
+            let snapshot = slot.expect("shadow snapshot populated");
+            total_bytes += bytes;
             let mut ibms = BTreeMap::new();
             for (&key, ig) in &sub.ibms {
                 let mf = HostStaging::read_typed(client, ig.mf.clone())?;
@@ -5379,6 +5608,7 @@ impl MultiDomainRuntime {
                 particles,
             });
         }
+        prev_subs.clear();
         self.saved_subs = Some(out);
         Ok(total_bytes)
     }
@@ -5396,7 +5626,7 @@ impl MultiDomainRuntime {
         }
         for (sub, sb) in self.subs.iter_mut().zip(saved_subs.iter()) {
             let client = &clients[sub.spec.device_slot];
-            sb.snapshot.restore(
+            sb.snapshot.restore_to(
                 client,
                 &sub.fi,
                 &sub.flags,

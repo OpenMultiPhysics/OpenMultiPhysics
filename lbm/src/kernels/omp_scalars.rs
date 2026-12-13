@@ -66,15 +66,19 @@ fn sc_is_fluid_flag(f: u32) -> bool {
 }
 
 #[cube]
-fn sc_vl(y_u: f32, y_d: f32, y_uu: f32) -> f32 {
-    let den = y_d - y_u;
+fn sc_vl_ratio(num: f32, den: f32, eps: f32) -> f32 {
     let mut res = 2.0_f32;
-    if den.abs() >= 1.0e-12_f32 {
-        let r = (y_u - y_uu) / den;
+    if den.abs() >= eps {
+        let r = num / den;
         let ar = r.abs();
         res = (r + ar) / (1.0_f32 + ar);
     }
     res
+}
+
+#[cube]
+fn sc_vl(y_u: f32, y_d: f32, y_uu: f32) -> f32 {
+    sc_vl_ratio(y_u - y_uu, y_d - y_u, 1.0e-12_f32)
 }
 
 #[cube]
@@ -193,9 +197,13 @@ fn sc_link_limiters(
 
     let mut lim = if ok { 2.0_f32 } else { 0.0_f32 };
     if ok && ns > 0u32 {
-        let mut r_u = 1.0_f32;
-        let mut r_d = 1.0_f32;
-        let mut r_uu = 1.0_f32;
+        // Accumulate rest-species differences directly (`ΔY_rest = -Σ ΔY_k`) rather than
+        // subtracting sequentially from `1.0_f32` so 1-ULP rounding in an inert background
+        // species cannot flip the shared van Leer limiter depending on species plane order.
+        let mut dr_d = 0.0_f32;
+        let mut dr_u = 0.0_f32;
+        let mut s_abs = 0.0_f32;
+        let mut s_y = 0.0_f32;
         let mut k = 0usize;
         let ns_u = ns as usize;
         while k < ns_u {
@@ -203,13 +211,17 @@ fn sc_link_limiters(
             let y_u = y[plane + i_u];
             let y_d = y[plane + i_d];
             let y_uu = y[plane + uu];
-            lim = lim.min(sc_vl(y_u, y_d, y_uu));
-            r_u -= y_u;
-            r_d -= y_d;
-            r_uu -= y_uu;
+            let dy_d = y_d - y_u;
+            let dy_u = y_u - y_uu;
+            lim = lim.min(sc_vl_ratio(dy_u, dy_d, 1.0e-12_f32));
+            dr_d -= dy_d;
+            dr_u -= dy_u;
+            s_abs += dy_d.abs();
+            s_y += y_u.abs().max(y_d.abs());
             k += 1usize;
         }
-        lim = lim.min(sc_vl(r_u, r_d, r_uu));
+        let rest_eps = (1.0e-5_f32 * s_abs).max(1.0e-5_f32 * s_y).max(1.0e-12_f32);
+        lim = lim.min(sc_vl_ratio(dr_u, dr_d, rest_eps));
     }
 
     let ps = lim * lw;

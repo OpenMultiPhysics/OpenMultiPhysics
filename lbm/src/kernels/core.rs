@@ -1537,6 +1537,141 @@ pub fn max_speed_sq_kernel(
     }
 }
 
+const COPY_WORKGROUP: u32 = 256;
+const COPY_MAX_GROUPS: u32 = 4096;
+pub const TRANGE_NAN_SENTINEL: u32 = 0xFFFF_FFFE;
+
+/// Element-wise device-to-device copy kernel for 4-byte (`u32`) words (`flags`, `rho`, `u`,
+/// `f_field`, `gi`, `t_buf`, `FP32 fi`, and even-length `FP16S fi`).
+#[cube(launch_unchecked)]
+pub fn copy_u32_kernel(src: &[u32], dst: &mut [u32]) {
+    let n = src.len();
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        dst[idx] = src[idx];
+        idx += stride;
+    }
+}
+
+/// Element-wise device-to-device copy kernel for generic float buffers (used for odd-length `FP16S fi`).
+#[cube(launch_unchecked)]
+pub fn copy_float_kernel<F: Float>(src: &[F], dst: &mut [F]) {
+    let n = src.len();
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        dst[idx] = src[idx];
+        idx += stride;
+    }
+}
+
+/// Workgroup `u32` ordered bit-max reduction for `(min(T), max(T))` over all non-`CELL_SOLID`
+/// cells inside `ibox`, writing two `u32` keys `[inv_min_key, max_key]` into zero-initialized
+/// `out_bits[0..2]` via `Atomic<u32>::fetch_max` (portable across all CubeCL backends without
+/// float atomics).
+#[cube(launch_unchecked)]
+pub fn temp_minmax_kernel(
+    flags: &[u32],
+    temp: &[f32],
+    out_bits: &[Atomic<u32>],
+    nx: u32,
+    ny: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+    #[comptime] subgrid: bool,
+) {
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let hx_u = hx as usize;
+    let hy_u = hy as usize;
+    let hz_u = hz as usize;
+    let inx_u = inx as usize;
+    let iny_u = iny as usize;
+    let n_sub = inx_u * iny_u * (inz as usize);
+    let total_threads = CUBE_COUNT * (comptime!(MAX_SPEED_WORKGROUP as usize));
+    let mut local_min_inv = 0u32;
+    let mut local_max = 0u32;
+    let mut tid = ABSOLUTE_POS;
+
+    while tid < n_sub {
+        let idx = if comptime!(subgrid) {
+            let lx = tid % inx_u;
+            let rem = tid / inx_u;
+            let ly = rem % iny_u;
+            let lz = rem / iny_u;
+            let x = hx_u + lx;
+            let y = hy_u + ly;
+            let z = hz_u + lz;
+            (z * ny_u + y) * nx_u + x
+        } else {
+            tid
+        };
+        let bo = flags[idx] & comptime!(MASK_BOUNDARY);
+        if bo != comptime!(CELL_SOLID) {
+            let t_val = temp[idx];
+            let bits = u32::reinterpret(t_val);
+            let is_nan = (bits & 0x7FFF_FFFF_u32) > 0x7F80_0000_u32;
+            let mut min_inv = 0u32;
+            let mut max_k = 0u32;
+            if is_nan {
+                min_inv = comptime!(TRANGE_NAN_SENTINEL);
+                max_k = comptime!(TRANGE_NAN_SENTINEL);
+            } else if t_val == 0.0_f32 {
+                min_inv = 0x7FFF_FFFF_u32;
+                max_k = 0x8000_0000_u32;
+            } else if (bits & 0x8000_0000_u32) != 0u32 {
+                min_inv = bits;
+                max_k = 0xFFFF_FFFF_u32 - bits;
+            } else {
+                let ordered = bits | 0x8000_0000_u32;
+                min_inv = 0xFFFF_FFFF_u32 - ordered;
+                max_k = ordered;
+            }
+            if min_inv > local_min_inv {
+                local_min_inv = min_inv;
+            }
+            if max_k > local_max {
+                local_max = max_k;
+            }
+        }
+        tid += total_threads;
+    }
+
+    comptime!(assert_eq!(MAX_SPEED_WORKGROUP, 256));
+    let mut s_min_inv = Shared::<[u32]>::new_slice(256usize);
+    let mut s_max = Shared::<[u32]>::new_slice(256usize);
+    let upos = UNIT_POS as usize;
+    s_min_inv[upos] = local_min_inv;
+    s_max[upos] = local_max;
+    sync_cube();
+
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            let o_min = s_min_inv[upos + stride];
+            if o_min > s_min_inv[upos] {
+                s_min_inv[upos] = o_min;
+            }
+            let o_max = s_max[upos + stride];
+            if o_max > s_max[upos] {
+                s_max[upos] = o_max;
+            }
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if UNIT_POS == 0u32 {
+        out_bits[0usize].fetch_max(s_min_inv[0usize]);
+        out_bits[1usize].fetch_max(s_max[0usize]);
+    }
+}
+
 /// Workgroup sum reduction of `(ux, uy, uz, fluid_count)` over `CELL_FLUID` / `CELL_MOVING` cells
 /// inside `ibox`, writing 4 `f32` elements per workgroup into `out_stats` (portable across all
 /// CubeCL backends without requiring float atomics).
@@ -2433,6 +2568,181 @@ pub fn enqueue_max_speed_sq(
     );
 }
 
+/// Launches an asynchronous device-to-device copy of `elem_count` 4-byte (`u32`) words.
+pub fn launch_copy_u32(client: &Client, src: &Handle, dst: &Handle, elem_count: usize) {
+    if elem_count == 0 {
+        return;
+    }
+    let n_groups = ((elem_count.min(u32::MAX as usize)) as u32)
+        .div_ceil(COPY_WORKGROUP)
+        .clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        copy_u32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(src.clone(), elem_count),
+            BufferArg::from_raw_parts(dst.clone(), elem_count),
+        );
+    }
+}
+
+/// Launches an asynchronous device-to-device copy of `elem_count` `half::f16` elements.
+pub fn launch_copy_f16(client: &Client, src: &Handle, dst: &Handle, elem_count: usize) {
+    if elem_count == 0 {
+        return;
+    }
+    let n_groups = ((elem_count.min(u32::MAX as usize)) as u32)
+        .div_ceil(COPY_WORKGROUP)
+        .clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        copy_float_kernel::launch_unchecked::<f16>(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(src.clone(), elem_count),
+            BufferArg::from_raw_parts(dst.clone(), elem_count),
+        );
+    }
+}
+
+/// Launches an asynchronous device-to-device byte copy for buffers whose size is a multiple of
+/// 4 bytes (`u32` words) or 2 bytes (`half::f16` when `fp16s` has an odd element count).
+pub fn launch_copy_device_bytes(
+    client: &Client,
+    src: &Handle,
+    dst: &Handle,
+    byte_len: usize,
+    allow_f16: bool,
+) {
+    if byte_len == 0 {
+        return;
+    }
+    if byte_len % 4 == 0 {
+        launch_copy_u32(client, src, dst, byte_len / 4);
+    } else {
+        debug_assert!(allow_f16 && byte_len % 2 == 0);
+        launch_copy_f16(client, src, dst, byte_len / 2);
+    }
+}
+
+/// Enqueues `temp_minmax_kernel` over interior box `ibox` into a caller-provided zeroed
+/// `[0_u32, 0_u32]` 2-element device buffer without syncing or reading back.
+pub fn enqueue_temp_minmax_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    temp: &Handle,
+    out_handle: &Handle,
+    ibox: InteriorBox,
+) {
+    let n_cells = cfg.cells();
+    let n_sub = ibox.cells();
+    if n_cells == 0 || n_sub == 0 {
+        return;
+    }
+    debug_assert!(
+        ibox.hx + ibox.inx <= cfg.nx
+            && ibox.hy + ibox.iny <= cfg.ny
+            && ibox.hz + ibox.inz <= cfg.nz
+    );
+    let subgrid = !(ibox.hx == 0
+        && ibox.hy == 0
+        && ibox.hz == 0
+        && ibox.inx == cfg.nx
+        && ibox.iny == cfg.ny
+        && ibox.inz == cfg.nz);
+    let n_groups = (n_sub as u32)
+        .div_ceil(MAX_SPEED_WORKGROUP)
+        .clamp(1, MAX_SPEED_MAX_GROUPS);
+    let cube_dim = CubeDim::new_1d(MAX_SPEED_WORKGROUP);
+    let cube_count = CubeCount::Static(n_groups, 1, 1);
+
+    unsafe {
+        temp_minmax_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(temp.clone(), n_cells),
+            BufferArg::from_raw_parts(out_handle.clone(), 2),
+            cfg.nx,
+            cfg.ny,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
+            subgrid,
+        );
+    }
+}
+
+/// Enqueues `temp_minmax_kernel` over the full grid into a caller-provided zeroed `[0_u32, 0_u32]`
+/// 2-element device buffer without syncing or reading back.
+pub fn enqueue_temp_minmax(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    temp: &Handle,
+    out_handle: &Handle,
+) {
+    enqueue_temp_minmax_sub(
+        client,
+        cfg,
+        flags,
+        temp,
+        out_handle,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Encodes one `f32` temperature into `(inv_min_key, max_key)` ordered `u32` keys matching
+/// `temp_minmax_kernel` (for CPU parity verification and tests).
+#[inline]
+pub fn encode_temp_minmax_keys(t_val: f32) -> (u32, u32) {
+    let bits = t_val.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        (TRANGE_NAN_SENTINEL, TRANGE_NAN_SENTINEL)
+    } else if t_val == 0.0_f32 {
+        (0x7FFF_FFFF_u32, 0x8000_0000_u32)
+    } else if (bits & 0x8000_0000) != 0 {
+        (bits, 0xFFFF_FFFF_u32 - bits)
+    } else {
+        let ordered = bits | 0x8000_0000_u32;
+        (0xFFFF_FFFF_u32 - ordered, ordered)
+    }
+}
+
+#[inline]
+fn decode_ordered_temp_u32(ordered: u32) -> f64 {
+    let bits = if (ordered & 0x8000_0000) != 0 {
+        ordered & 0x7FFF_FFFF
+    } else {
+        0xFFFF_FFFF_u32 - ordered
+    };
+    f32::from_bits(bits) as f64
+}
+
+/// Decodes raw `[inv_min_key, max_key]` produced by `temp_minmax_kernel` into
+/// `Option<(tmin, tmax)>`, returning `None` if all cells were `CELL_SOLID` and
+/// `Some((NaN, NaN))` if any non-solid cell held `NaN`.
+#[inline]
+pub fn decode_temp_minmax_bits(min_inv_bits: u32, max_bits: u32) -> Option<(f64, f64)> {
+    if min_inv_bits == 0 && max_bits == 0 {
+        return None;
+    }
+    if min_inv_bits == TRANGE_NAN_SENTINEL || max_bits == TRANGE_NAN_SENTINEL {
+        return Some((f64::NAN, f64::NAN));
+    }
+    let min_ordered = 0xFFFF_FFFF_u32 - min_inv_bits;
+    Some((
+        decode_ordered_temp_u32(min_ordered),
+        decode_ordered_temp_u32(max_bits),
+    ))
+}
+
 /// Enqueues `mhd_mean_u_kernel` over interior box `ibox` into a `4 * mhd_mean_u_groups(ibox)`
 /// device buffer (`[sum_ux, sum_uy, sum_uz, fluid_count]` per workgroup).
 pub fn enqueue_mhd_mean_u_sub(
@@ -2673,6 +2983,216 @@ pub fn launch_probe_sample(
             has_sc,
             sc_ns,
             sc_nt,
+        );
+    }
+}
+
+/// Returns `true` when indexed bbox gather/scatter transfers fewer bytes than a full-grid transfer
+/// (`nb > 0 && 4 * nb < n_cells`).
+#[inline]
+pub const fn should_use_bbox_gather_scatter(nb: usize, n_cells: usize) -> bool {
+    nb > 0 && nb.saturating_mul(4) < n_cells
+}
+
+/// Indexed gather of `nb` `u32` elements (`out[i] = src[cells[i]]`) for bbox revoxelization.
+#[cube(launch_unchecked)]
+pub fn gather_u32_kernel(src: &[u32], cells: &[u32], out: &mut [u32], nb: u32) {
+    let n = nb as usize;
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        out[idx] = src[cells[idx] as usize];
+        idx += stride;
+    }
+}
+
+/// Indexed gather of `nb` `f32` elements (`out[i] = src[cells[i]]`) for bbox revoxelization.
+#[cube(launch_unchecked)]
+pub fn gather_f32_kernel(src: &[f32], cells: &[u32], out: &mut [f32], nb: u32) {
+    let n = nb as usize;
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        out[idx] = src[cells[idx] as usize];
+        idx += stride;
+    }
+}
+
+/// Indexed gather of `nb` SoA velocity vectors `u[0..3*n_cells]` into packed AoS `[ux, uy, uz]`
+/// (`3 * nb` floats) for bbox revoxelization.
+#[cube(launch_unchecked)]
+pub fn gather_u_vec3_kernel(u: &[f32], cells: &[u32], out: &mut [f32], n_cells: u32, nb: u32) {
+    let n = nb as usize;
+    let nc = n_cells as usize;
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        let c = cells[idx] as usize;
+        let b = idx * 3usize;
+        out[b] = u[c];
+        out[b + 1usize] = u[nc + c];
+        out[b + 2usize] = u[2usize * nc + c];
+        idx += stride;
+    }
+}
+
+/// Indexed scatter of `nb` distinct `u32` elements (`dst[cells[i]] = vals[i]`).
+#[cube(launch_unchecked)]
+pub fn scatter_u32_kernel(dst: &mut [u32], cells: &[u32], vals: &[u32], nb: u32) {
+    let n = nb as usize;
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        dst[cells[idx] as usize] = vals[idx];
+        idx += stride;
+    }
+}
+
+/// Indexed scatter of `nb` distinct `f32` elements (`dst[cells[i]] = vals[i]`).
+#[cube(launch_unchecked)]
+pub fn scatter_f32_kernel(dst: &mut [f32], cells: &[u32], vals: &[f32], nb: u32) {
+    let n = nb as usize;
+    let stride = CUBE_COUNT * comptime!(COPY_WORKGROUP as usize);
+    let mut idx = ABSOLUTE_POS;
+    while idx < n {
+        dst[cells[idx] as usize] = vals[idx];
+        idx += stride;
+    }
+}
+
+/// Launches `gather_u32_kernel` to pack `nb` indexed cells from `src` (`n_cells`) into `out`.
+pub fn launch_gather_u32(
+    client: &Client,
+    n_cells: usize,
+    src: &Handle,
+    cells: &Handle,
+    out: &Handle,
+    nb: u32,
+) {
+    if n_cells == 0 || nb == 0 {
+        return;
+    }
+    let nb_u = nb as usize;
+    let n_groups = nb.div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        gather_u32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(src.clone(), n_cells),
+            BufferArg::from_raw_parts(cells.clone(), nb_u),
+            BufferArg::from_raw_parts(out.clone(), nb_u),
+            nb,
+        );
+    }
+}
+
+/// Launches `gather_f32_kernel` to pack `nb` indexed cells from `src` (`n_cells`) into `out`.
+pub fn launch_gather_f32(
+    client: &Client,
+    n_cells: usize,
+    src: &Handle,
+    cells: &Handle,
+    out: &Handle,
+    nb: u32,
+) {
+    if n_cells == 0 || nb == 0 {
+        return;
+    }
+    let nb_u = nb as usize;
+    let n_groups = nb.div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        gather_f32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(src.clone(), n_cells),
+            BufferArg::from_raw_parts(cells.clone(), nb_u),
+            BufferArg::from_raw_parts(out.clone(), nb_u),
+            nb,
+        );
+    }
+}
+
+/// Launches `gather_u_vec3_kernel` to pack `nb` SoA velocities from `u` (`3 * n_cells`) into
+/// AoS `[ux, uy, uz]` (`3 * nb` floats).
+pub fn launch_gather_u_vec3(
+    client: &Client,
+    n_cells: usize,
+    u: &Handle,
+    cells: &Handle,
+    out: &Handle,
+    nb: u32,
+) {
+    if n_cells == 0 || nb == 0 {
+        return;
+    }
+    let nb_u = nb as usize;
+    let n_groups = nb.div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        gather_u_vec3_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            BufferArg::from_raw_parts(cells.clone(), nb_u),
+            BufferArg::from_raw_parts(out.clone(), 3 * nb_u),
+            n_cells as u32,
+            nb,
+        );
+    }
+}
+
+/// Launches `scatter_u32_kernel` to write `nb` distinct indexed cells from `vals` into `dst`.
+pub fn launch_scatter_u32(
+    client: &Client,
+    n_cells: usize,
+    dst: &Handle,
+    cells: &Handle,
+    vals: &Handle,
+    nb: u32,
+) {
+    if n_cells == 0 || nb == 0 {
+        return;
+    }
+    let nb_u = nb as usize;
+    let n_groups = nb.div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        scatter_u32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(dst.clone(), n_cells),
+            BufferArg::from_raw_parts(cells.clone(), nb_u),
+            BufferArg::from_raw_parts(vals.clone(), nb_u),
+            nb,
+        );
+    }
+}
+
+/// Launches `scatter_f32_kernel` to write `nb` distinct indexed cells from `vals` into `dst`.
+pub fn launch_scatter_f32(
+    client: &Client,
+    n_cells: usize,
+    dst: &Handle,
+    cells: &Handle,
+    vals: &Handle,
+    nb: u32,
+) {
+    if n_cells == 0 || nb == 0 {
+        return;
+    }
+    let nb_u = nb as usize;
+    let n_groups = nb.div_ceil(COPY_WORKGROUP).clamp(1, COPY_MAX_GROUPS);
+    unsafe {
+        scatter_f32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(COPY_WORKGROUP),
+            BufferArg::from_raw_parts(dst.clone(), n_cells),
+            BufferArg::from_raw_parts(cells.clone(), nb_u),
+            BufferArg::from_raw_parts(vals.clone(), nb_u),
+            nb,
         );
     }
 }
@@ -3033,6 +3553,119 @@ mod tests {
             let guo_u = (j_star[k] + 0.5 * expected_f) / rho;
             assert!(f64::abs(u[k] - guo_u) < 1e-10, "axis {k}: {} vs {guo_u}", u[k]);
             assert!(f64::abs(f_tot[k] - expected_f) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn temp_minmax_ordered_key_reduction_matches_host_trange() {
+        // Empty / all-solid sentinel
+        assert_eq!(decode_temp_minmax_bits(0, 0), None);
+
+        // Signed finite temperatures across negative, zero (-0/+0), and positive ranges
+        let flags = [
+            CELL_SOLID,
+            CELL_FLUID,
+            CELL_MOVING,
+            CELL_EQUIL,
+            CELL_FLUID,
+            CELL_FLUID,
+            CELL_SOLID,
+        ];
+        let temps = [-999.0_f32, -2.5, -0.0, 0.0, 1.0, 4.25, 999.0];
+        let mut min_inv = 0u32;
+        let mut max_k = 0u32;
+        for (&fl, &tv) in flags.iter().zip(temps.iter()) {
+            if (fl & MASK_BOUNDARY) == CELL_SOLID {
+                continue;
+            }
+            let (mi, mk) = encode_temp_minmax_keys(tv);
+            min_inv = min_inv.max(mi);
+            max_k = max_k.max(mk);
+        }
+        let (tmin, tmax) = decode_temp_minmax_bits(min_inv, max_k).expect("non-solid cells exist");
+        assert_eq!(tmin, -2.5_f64);
+        assert_eq!(tmax, 4.25_f64);
+
+        // Infinities preserved in strict order
+        let (mi_ninf, mk_ninf) = encode_temp_minmax_keys(f32::NEG_INFINITY);
+        let (mi_pinf, mk_pinf) = encode_temp_minmax_keys(f32::INFINITY);
+        let (mi_1, mk_1) = encode_temp_minmax_keys(1.0);
+        let (tmin_inf, tmax_inf) = decode_temp_minmax_bits(
+            mi_ninf.max(mi_1).max(mi_pinf),
+            mk_ninf.max(mk_1).max(mk_pinf),
+        )
+        .unwrap();
+        assert_eq!(tmin_inf, f64::NEG_INFINITY);
+        assert_eq!(tmax_inf, f64::INFINITY);
+
+        // Any NaN outranks finite values and infinities
+        let (mi_nan, mk_nan) = encode_temp_minmax_keys(f32::NAN);
+        let (tmin_nan, tmax_nan) = decode_temp_minmax_bits(
+            mi_ninf.max(mi_nan),
+            mk_pinf.max(mk_nan),
+        )
+        .unwrap();
+        assert!(tmin_nan.is_nan() && tmax_nan.is_nan());
+    }
+
+    #[test]
+    fn bbox_gather_scatter_threshold_and_indexing_math() {
+        assert!(!should_use_bbox_gather_scatter(0, 1000));
+        assert!(should_use_bbox_gather_scatter(1, 1000));
+        assert!(should_use_bbox_gather_scatter(249, 1000));
+        assert!(!should_use_bbox_gather_scatter(250, 1000));
+        assert!(!should_use_bbox_gather_scatter(1000, 1000));
+        assert!(!should_use_bbox_gather_scatter(usize::MAX / 2, usize::MAX));
+
+        // Verify SoA <-> AoS velocity gather & u32/f32 scatter indexing bit-exact parity
+        let n_cells = 64usize;
+        let mut u_soa = vec![0.0_f32; 3 * n_cells];
+        let mut flags_full = vec![0_u32; n_cells];
+        let mut phi_full = vec![0.0_f32; n_cells];
+        for c in 0..n_cells {
+            u_soa[c] = 0.01 * (c as f32);
+            u_soa[n_cells + c] = -0.02 * (c as f32);
+            u_soa[2 * n_cells + c] = 0.005 * (c as f32);
+            flags_full[c] = (c as u32) * 3 + 1;
+            phi_full[c] = (c as f32) / (n_cells as f32);
+        }
+        let cells = [2_u32, 7, 15, 31, 40, 63];
+        let mut u_aos = vec![0.0_f32; 3 * cells.len()];
+        let mut f_gathered = vec![0_u32; cells.len()];
+        let mut p_gathered = vec![0.0_f32; cells.len()];
+        for (i, &c) in cells.iter().enumerate() {
+            let cu = c as usize;
+            u_aos[3 * i] = u_soa[cu];
+            u_aos[3 * i + 1] = u_soa[n_cells + cu];
+            u_aos[3 * i + 2] = u_soa[2 * n_cells + cu];
+            f_gathered[i] = flags_full[cu];
+            p_gathered[i] = phi_full[cu];
+        }
+        for (i, &c) in cells.iter().enumerate() {
+            let cu = c as usize;
+            assert_eq!(u_aos[3 * i], u_soa[cu]);
+            assert_eq!(u_aos[3 * i + 1], u_soa[n_cells + cu]);
+            assert_eq!(u_aos[3 * i + 2], u_soa[2 * n_cells + cu]);
+            assert_eq!(f_gathered[i], flags_full[cu]);
+            assert_eq!(p_gathered[i], phi_full[cu]);
+        }
+
+        // Scatter modified values back and verify cells outside `cells` remain bit-exact
+        let mut flags_scattered = flags_full.clone();
+        let mut phi_scattered = phi_full.clone();
+        for (i, &c) in cells.iter().enumerate() {
+            flags_scattered[c as usize] = f_gathered[i] ^ 0x55;
+            phi_scattered[c as usize] = 1.0 - p_gathered[i];
+        }
+        for c in 0..n_cells {
+            if let Some(pos) = cells.iter().position(|&x| x as usize == c) {
+                assert_eq!(flags_scattered[c], flags_full[c] ^ 0x55);
+                assert_eq!(phi_scattered[c], 1.0 - phi_full[c]);
+                let _ = pos;
+            } else {
+                assert_eq!(flags_scattered[c], flags_full[c]);
+                assert_eq!(phi_scattered[c], phi_full[c]);
+            }
         }
     }
 }

@@ -65,6 +65,7 @@ impl RunScope {
                 || crate::pde::rf_topopt_comps::is_rf_topopt(k)
                 || crate::topopt::comps::is_topopt_comp(k)
                 || crate::soft::cavity_link::is_soft(k)
+                || crate::am::is_am(k)
             {
                 // Self-contained vertical study components carry their own sweep/time parameters
                 // and do not require Chrono mechanics settings in Run Setup.

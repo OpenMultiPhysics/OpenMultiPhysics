@@ -630,7 +630,7 @@ fn lut2d_from_json(raw: &str, odd_in_i: bool) -> Result<Lut2d, String> {
     Lut2d::new(doc.i_grid, doc.x_grid, vals, odd_in_i)
 }
 
-fn mech_of(kind: &mut Kind) -> Option<&mut Mech> {
+pub(crate) fn mech_of(kind: &mut Kind) -> Option<&mut Mech> {
     match kind {
         Kind::Pmsm(m) => Some(&mut m.mech),
         Kind::Im(m) => Some(&mut m.mech),
@@ -641,802 +641,23 @@ fn mech_of(kind: &mut Kind) -> Option<&mut Mech> {
 }
 
 /// Re-synchronizes the machine of a link with the shaft state `s` = (angle, speed, acceleration) relative to the housing.
-fn sync_machine(kind: &mut Kind, s: [f64; 3], t: f64) {
+pub(crate) fn sync_machine(kind: &mut Kind, s: [f64; 3], t: f64) {
     match kind {
         Kind::Pmsm(m) => m.sync(s, t),
         Kind::Im(m) => m.sync(s, t),
         Kind::Dcm(m) => m.sync(s, t),
         Kind::Solenoid(m) => {
             m.mech.sync(s, t);
+            m.xm = m.mech.theta;
+            m.vm = m.mech.omega;
             m.x_stage = m.mech.theta;
         }
         _ => {}
     }
 }
 
-impl Built {
-    /// State (angle counted from the start, speed, acceleration) of the shaft of a link relative to its housing.
-    fn link_state(&mut self, l: &MotorLink) -> [f64; 3] {
-        let mut s = self.sim.shaft_get(l.shaft);
-        // a machine on a moving housing turns relative to its stator
-        if let Some(h) = l.housing {
-            let sh = self.sim.shaft_get(h);
-            for k in 0..3 {
-                s[k] -= sh[k];
-            }
-        }
-        s[0] -= l.theta0;
-        s
-    }
-
-    /// One step of all physics: the circuit over the step (with the shaft state of the motors read back from
-    /// Chrono: the machines are re-synchronized with the shaft angle and speed at the start of every step), the
-    /// resulting motor torques applied to the shafts, then Chrono.
-    ///
-    /// The motor torque over the step is T_em(ω̂) with the extrapolated speed ω̂ of the circuit. For a machine
-    /// with the electromagnetic damping c = −dT/dω (back-EMF: k²/R_a of a DC motor) the explicit exchange is
-    /// stable only for Δt < J/c. The damping is therefore also held implicitly by a damper c between the shaft
-    /// and its reaction shaft (made in [`build`]), and the torque applied from here is T_em(ω̂) + c·ω̄, with ω̄ the
-    /// mean of the extrapolated speed over the step: the damper then removes c·ω(t), and the net torque is
-    /// T_em(ω̂) + c·(ω̄ − ω(t)), which equals T_em at ω̄ = ω for any c, while the part −c·ω(t) is integrated implicitly by Chrono.
-    pub fn step(&mut self, dt: f64) -> Result<(), String> {
-        self.step_with(dt, |_, _| {})
-    }
-
-    /// True if any active physics domain requires a strictly constant macro time step
-    /// (hydraulic Method-of-Characteristics wave pipes or Chrono::FSI-TDPF wave hydrodynamics).
-    pub fn has_fixed_grid_domain(&self) -> bool {
-        self.hyd.as_ref().is_some_and(|h| !h.net.moc.is_empty()) || self.hydro.is_some()
-    }
-
-    /// Signed temperature margin `T - T_thresh` [K] closest to zero across all `el_thermostat`
-    /// elements in the circuit (switches when the margin crosses 0).
-    pub fn thermostat_guard_margin(&self) -> Option<f64> {
-        let rt = self.circuit.as_ref()?;
-        let mut best: Option<f64> = None;
-        for e in &rt.circuit.elems {
-            if let Kind::R { heat: Some(h), .. } = &e.kind
-                && let Some(hy) = &h.hyst
-            {
-                let m = if hy.open_on_rise {
-                    if hy.closed {
-                        Some(h.t - hy.t_hi)
-                    } else if !hy.latch {
-                        Some(h.t - hy.t_lo)
-                    } else {
-                        None
-                    }
-                } else if !hy.closed {
-                    Some(h.t - hy.t_hi)
-                } else {
-                    Some(h.t - hy.t_lo)
-                };
-                if let Some(v) = m
-                    && v.is_finite()
-                    && best.is_none_or(|b| v.abs() < b.abs())
-                {
-                    best = Some(v);
-                }
-            }
-        }
-        best
-    }
-
-    /// Linear secant time-to-crossing estimate [s] for any `el_thermostat` temperature approaching
-    /// its active threshold `T_hi` or `T_lo`.
-    pub fn thermostat_time_estimate(&self) -> Option<f64> {
-        let rt = self.circuit.as_ref()?;
-        let (g0, g1) = (rt.prev_thermostat_margin?, rt.last_thermostat_margin?);
-        if rt.last_thermostat_dt <= 1e-15 {
-            return None;
-        }
-        let dg_dt = (g1 - g0) / rt.last_thermostat_dt;
-        if g1 * dg_dt < 0.0 && dg_dt.abs() > 1e-15 {
-            let dt_c = -g1 / dg_dt;
-            (dt_c.is_finite() && dt_c > 0.0).then_some(dt_c)
-        } else {
-            None
-        }
-    }
-
-    /// Arms a one-step ZOH order-drop on all interface extrapolators after a discrete event
-    /// or energy-residual excursion.
-    fn arm_zoh_order_drop(&mut self) {
-        if let Some(rt) = self.circuit.as_mut() {
-            for h in &mut rt.motor_omega_hist {
-                h.mark_event();
-            }
-        }
-    }
-
-    /// Counts total switching operations across all `el_thermostat` elements.
-    fn thermostat_ops_total(circuit: &Circuit) -> u64 {
-        circuit
-            .elems
-            .iter()
-            .filter_map(|e| match &e.kind {
-                Kind::R { heat: Some(h), .. } => h.hyst.map(|hy| hy.ops),
-                _ => None,
-            })
-            .sum()
-    }
-
-    /// Like [`Built::step`], invoking `on_substep(self, t_sub)` after each intermediate mechanics substep
-    /// (`k + 1 < n`) when `Study::substeps.mech_dt < dt` and strong CFD–Chrono sub-iteration coupling is inactive
-    /// (strong coupling uses state save/restore sub-iterations, so rejected iterations are never sampled).
-    pub(crate) fn step_with<F>(&mut self, dt: f64, on_substep: F) -> Result<(), String>
-    where
-        F: FnMut(&mut Self, f64),
-    {
-        let t0 = self.sim.time();
-        let sub_n = |phys_dt: f64| -> usize { (dt / phys_dt).ceil().clamp(1.0, 10_000.0) as usize };
-        let mut step_event = false;
-        let n_term_before = self.sim.newton_terminated();
-
-        let control_dt = self.substeps.control_dt;
-        let run_control = if control_dt > dt * (1.0 + 1e-9) {
-            if !self.mr.control_started {
-                self.mr.control_started = true;
-                self.mr.control_acc = 0.0;
-                true
-            } else {
-                self.mr.control_acc += dt;
-                if self.mr.control_acc >= control_dt - 1e-12 {
-                    self.mr.control_acc = 0.0;
-                    true
-                } else {
-                    false
-                }
-            }
-        } else {
-            true
-        };
-        if run_control
-            && let Some(mut ctl) = self.control.take()
-        {
-            let r = ctl.step(self, t0);
-            let fired = ctl.take_fired_transitions();
-            self.control = Some(ctl);
-            if fired > 0 {
-                self.mr.events_localized += fired;
-                step_event = true;
-                self.arm_zoh_order_drop();
-            }
-            r?;
-        }
-        // Snapshot motor shaft predictions for post-step Sadjina (2017) power-bond residual check.
-        let mut motor_bonds: Vec<(MotorLink, f64, f64, f64)> = Vec::new();
-        let track_power_bond = self.substeps.use_power_bond();
-        if let Some(mut rt) = self.circuit.take() {
-            let t0 = rt.circuit.t;
-            if let Some(mag) = self.mag.as_mut() {
-                mag.prepare_circuit_ports(t0, dt, &mut rt.circuit, &mut self.sim)?;
-            }
-            if rt.motor_omega_hist.len() != rt.links.len() {
-                rt.motor_omega_hist.resize(rt.links.len(), InterfaceHistory::new(1e-3));
-            }
-            let adaptive_extrap = self.substeps.any_active();
-            let mut w_bar = Vec::with_capacity(rt.links.len());
-            let mut w_start = Vec::with_capacity(rt.links.len());
-            for (li, l) in rt.links.iter().enumerate() {
-                let s = self.link_state(l);
-                sync_machine(&mut rt.circuit.elems[l.elem].kind, s, t0);
-                w_start.push(s[1]);
-                let wb = if adaptive_extrap {
-                    let hist = &mut rt.motor_omega_hist[li];
-                    hist.push(s[1], dt);
-                    let zoh_drop = hist.event_zoh || hist.is_kink();
-                    let v = if zoh_drop { s[1] } else { s[1] + 0.5 * dt * s[2] };
-                    hist.clear_event();
-                    v
-                } else {
-                    s[1] + 0.5 * dt * s[2]
-                };
-                w_bar.push(wb);
-            }
-            let r = rt.circuit.advance(dt);
-            if r.is_ok() {
-                // a solenoid plunger that is well outside the stroke range of its 2D flux table (more than 5 % of the
-                // stroke beyond an edge, so the small penetration of a soft stop at the edge is not reported): the table
-                // is continued linearly with its edge slope and the force is held at its edge value, say so once
-                for e in rt.circuit.elems.iter_mut() {
-                    if let Kind::Solenoid(s) = &mut e.kind
-                        && !s.x_out_warned
-                        && let Some((lo, hi)) = s.table_range()
-                        && (s.mech.theta < lo - 0.05 * (hi - lo) || s.mech.theta > hi + 0.05 * (hi - lo))
-                    {
-                        s.x_out_warned = true;
-                        self.log.push(format!(
-                            "{}: the plunger position {:.4e} m is outside the stroke range [{:.4e}, {:.4e}] m of the 2D flux table: beyond the table the flux linkage is continued linearly with its edge slope and the electromagnetic force is held at its edge value; extend the table or restrict the stops",
-                            e.comp, s.mech.theta, lo, hi
-                        ));
-                    }
-                }
-                super::piezo::hysteresis_step(&mut rt.piezo, &mut rt.circuit.elems);
-                push_electrodes(&mut self.sim, &rt);
-                for ((l, wb), w0) in rt.links.iter().zip(w_bar).zip(w_start) {
-                    if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
-                        let t_avg = m.t_int / dt;
-                        self.sim.shaft_torque_set(l.item, t_avg + l.damp * wb);
-                        if track_power_bond {
-                            motor_bonds.push((l.clone(), w0, wb, t_avg));
-                        }
-                    }
-                }
-                let ops_now = Self::thermostat_ops_total(&rt.circuit);
-                if ops_now > rt.last_thermostat_ops {
-                    self.mr.events_localized += ops_now - rt.last_thermostat_ops;
-                    rt.last_thermostat_ops = ops_now;
-                    step_event = true;
-                }
-            }
-            self.circuit = Some(rt);
-            r?;
-        }
-        if let Some(mut mag) = self.mag.take() {
-            let mag_dt = self.substeps.mag_dt;
-            let r = if mag_dt > 0.0 && mag_dt < dt * (1.0 - 1e-9) {
-                let n = sub_n(mag_dt);
-                let dt_sub = dt / n as f64;
-                let mut res = Ok(());
-                for k in 0..n {
-                    let t_sub = t0 + k as f64 * dt_sub;
-                    res = mag.step_transient(t_sub, dt_sub, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
-                    if res.is_err() {
-                        break;
-                    }
-                    mag.commit_step(dt_sub);
-                }
-                if res.is_ok()
-                    && let Some(th) = self.thermal.as_mut()
-                {
-                    mag.push_heat_to_thermal(th, dt);
-                }
-                res
-            } else if mag_dt > dt * (1.0 + 1e-9) {
-                self.mr.mag_acc += dt;
-                if self.mr.mag_acc >= mag_dt - 1e-12 {
-                    let dt_mag = self.mr.mag_acc;
-                    self.mr.mag_acc = 0.0;
-                    let t_mag0 = t0 + dt - dt_mag;
-                    let res = mag.step_transient(t_mag0, dt_mag, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
-                    if res.is_ok() {
-                        mag.commit_step(dt_mag);
-                        if let Some(th) = self.thermal.as_mut() {
-                            mag.push_heat_to_thermal(th, dt_mag);
-                        }
-                    }
-                    res
-                } else {
-                    Ok(())
-                }
-            } else {
-                let res = mag.step_transient(t0, dt, &mut self.sim, self.circuit.as_ref().map(|r| &r.circuit));
-                if res.is_ok() {
-                    mag.commit_step(dt);
-                    if let Some(th) = self.thermal.as_mut() {
-                        mag.push_heat_to_thermal(th, dt);
-                    }
-                }
-                res
-            };
-            self.mag = Some(mag);
-            r?;
-        }
-        let gas_dt = self.substeps.gas_dt;
-        if gas_dt > 0.0 && gas_dt < dt * (1.0 - 1e-9) {
-            let n = sub_n(gas_dt);
-            let dt_sub = dt / n as f64;
-            for _ in 0..n {
-                self.gas_step(dt_sub)?;
-            }
-        } else if gas_dt > dt * (1.0 + 1e-9) {
-            self.mr.gas_acc += dt;
-            if self.mr.gas_acc >= gas_dt - 1e-12 {
-                let dt_g = self.mr.gas_acc;
-                self.mr.gas_acc = 0.0;
-                self.gas_step(dt_g)?;
-            }
-        } else {
-            self.gas_step(dt)?;
-        }
-        // strong CFD–Chrono coupling: the sub-iterations take the CFD calls and the Chrono step together.
-        // Weakly coupled GPU LBM with added-mass ratio < 0.8 can overlap asynchronously with CPU Chrono substeps.
-        let strong = self.cfd_strong();
-        let mut async_cfd_pending: Option<(f64, f64)> = None;
-        if !strong {
-            let cfd_dt = self.substeps.cfd_dt;
-            let try_async = self.substeps.use_async_cfd()
-                && self.cfd.as_ref().is_some_and(|c| c.can_pipeline_async() && c.max_added_mass_ratio() < 0.8);
-            if cfd_dt > dt * (1.0 + 1e-9) {
-                self.mr.cfd_acc += dt;
-                if !self.mr.cfd_started || self.mr.cfd_acc >= cfd_dt - 1e-12 {
-                    let dt_cfd = self.mr.cfd_acc;
-                    self.mr.cfd_started = true;
-                    self.mr.cfd_acc = 0.0;
-                    let t_cfd0 = t0 + dt - dt_cfd;
-                    let started = if try_async && let Some(cfd) = self.cfd.as_mut() {
-                        cfd.begin_async_step(&mut self.sim, t_cfd0, dt_cfd)?
-                    } else {
-                        false
-                    };
-                    if started {
-                        async_cfd_pending = Some((t_cfd0 + dt_cfd, dt_cfd));
-                    } else {
-                        self.cfd_step(t_cfd0, dt_cfd)?;
-                    }
-                } else if let Some(cfd) = self.cfd.as_mut() {
-                    let mech_dt = self.substeps.mech_dt;
-                    let dt_drag = if mech_dt > 0.0 && mech_dt < dt * (1.0 - 1e-9) {
-                        dt / sub_n(mech_dt) as f64
-                    } else {
-                        dt
-                    };
-                    cfd.refresh_cloud_drag(&mut self.sim, dt_drag);
-                }
-            } else if cfd_dt > 0.0 && cfd_dt < dt * (1.0 - 1e-9) {
-                let n = sub_n(cfd_dt);
-                let dt_sub = dt / n as f64;
-                for k in 0..n {
-                    self.cfd_step(t0 + k as f64 * dt_sub, dt_sub)?;
-                }
-            } else {
-                let started = if try_async && let Some(cfd) = self.cfd.as_mut() {
-                    cfd.begin_async_step(&mut self.sim, t0, dt)?
-                } else {
-                    false
-                };
-                if started {
-                    async_cfd_pending = Some((t0 + dt, dt));
-                } else {
-                    self.cfd_step(t0, dt)?;
-                }
-            }
-        }
-        self.sph_step(t0, dt)?;
-        self.mpm_step(dt)?;
-        let thermal_dt = self.substeps.thermal_dt;
-        let thermal_coarse = thermal_dt > dt * (1.0 + 1e-9);
-        let thermal_sub = thermal_dt > 0.0 && thermal_dt < dt * (1.0 - 1e-9);
-        let thermal_will_run = self.thermal.is_some() && (!thermal_coarse || self.mr.thermal_acc + dt >= thermal_dt - 1e-12);
-        let refrig_dt = self.substeps.refrig_dt;
-        if refrig_dt > 0.0 && refrig_dt < dt * (1.0 - 1e-9) {
-            let n = sub_n(refrig_dt);
-            let dt_sub = dt / n as f64;
-            for k in 0..n {
-                let publish = k + 1 == n && thermal_will_run;
-                self.refrig_step_publish(t0 + k as f64 * dt_sub, dt_sub, publish)?;
-            }
-        } else if refrig_dt > dt * (1.0 + 1e-9) {
-            self.mr.refrig_acc += dt;
-            if self.mr.refrig_acc >= refrig_dt - 1e-12 {
-                let dt_r = self.mr.refrig_acc;
-                self.mr.refrig_acc = 0.0;
-                self.refrig_step_publish(t0 + dt - dt_r, dt_r, true)?;
-            }
-        } else {
-            self.refrig_step_publish(t0, dt, thermal_will_run)?;
-        }
-        let hyd_dt = self.substeps.hyd_dt;
-        let hyd_override = self.has_fixed_grid_domain()
-            && self.hyd.is_some()
-            && hyd_dt > 0.0
-            && (hyd_dt < dt * (1.0 - 1e-9) || hyd_dt > dt * (1.0 + 1e-9));
-        if hyd_override && !self.log.iter().any(|s| s.contains("hydraulic multi-rate step overridden")) {
-            self.log.push(format!(
-                "note: hydraulic multi-rate step overridden ({} s -> {} s): fixed-grid domain (MOC wave pipes / TDPF) requires the constant study step",
-                crate::model::fmt_num(hyd_dt),
-                crate::model::fmt_num(dt),
-            ));
-        }
-        if !hyd_override && hyd_dt > 0.0 && hyd_dt < dt * (1.0 - 1e-9) {
-            let n = sub_n(hyd_dt);
-            let dt_sub = dt / n as f64;
-            for k in 0..n {
-                let publish = k + 1 == n && thermal_will_run;
-                self.hyd_step_publish(t0 + k as f64 * dt_sub, dt_sub, publish)?;
-            }
-        } else if !hyd_override && hyd_dt > dt * (1.0 + 1e-9) {
-            self.mr.hyd_acc += dt;
-            if self.mr.hyd_acc >= hyd_dt - 1e-12 {
-                let dt_h = self.mr.hyd_acc;
-                self.mr.hyd_acc = 0.0;
-                self.hyd_step_publish(t0 + dt - dt_h, dt_h, true)?;
-            }
-        } else {
-            self.hyd_step_publish(t0, dt, thermal_will_run)?;
-        }
-        if let Some(rom) = self.rom.as_mut() {
-            rom.before(&mut self.sim, self.thermal.as_mut(), dt)?;
-        }
-        let mut thermal_dt_run: Option<f64> = None;
-        if self.thermal.is_some() {
-            if thermal_coarse {
-                self.mr.thermal_acc += dt;
-                if self.mr.thermal_acc >= thermal_dt - 1e-12 {
-                    let dt_th = self.mr.thermal_acc;
-                    self.mr.thermal_acc = 0.0;
-                    thermal_dt_run = Some(dt_th);
-                    if let Some(th) = self.thermal.as_mut() {
-                        th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt - dt_th, dt_th);
-                    }
-                }
-            } else {
-                thermal_dt_run = Some(dt);
-                if let Some(th) = self.thermal.as_mut() {
-                    th.before(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0, dt);
-                }
-            }
-        }
-        if strong {
-            self.cfd_coupled_step(t0, dt)?;
-        } else {
-            self.chrono_step_with(dt, on_substep)?;
-        }
-        if let Some((t_cfd1, dt_cfd)) = async_cfd_pending {
-            if let Some(cfd) = self.cfd.as_mut() {
-                cfd.finish_async_step(&mut self.sim, t_cfd1, dt_cfd)?;
-            }
-            self.mr.async_cfd_steps += 1;
-        }
-        if let Some(dt_th) = thermal_dt_run
-            && let Some(th) = self.thermal.as_mut()
-        {
-            if self.substeps.use_adaptive_thermal() {
-                let (dt_tol, _v_imp, _tol_e) = self.substeps.accuracy_tols();
-                if self.mr.thermal_dt_cur <= 0.0 && thermal_dt > 0.0 && thermal_dt < dt_th {
-                    self.mr.thermal_dt_cur = thermal_dt;
-                }
-                let (n_sub, min_h, max_h) = th.after_adaptive(
-                    &mut self.sim,
-                    self.circuit.as_mut().map(|r| &mut r.circuit),
-                    t0 + dt,
-                    dt_th,
-                    dt_tol,
-                    &mut self.mr.thermal_dt_cur,
-                )?;
-                self.mr.thermal_steps_taken += n_sub;
-                if min_h > 0.0 {
-                    self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 { min_h } else { self.mr.thermal_dt_min.min(min_h) };
-                }
-                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(max_h);
-            } else if thermal_sub {
-                let n = sub_n(thermal_dt);
-                let dt_sub = dt_th / n as f64;
-                for k in 0..n {
-                    let t_sub = t0 + (k + 1) as f64 * dt_sub;
-                    th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t_sub, dt_sub)?;
-                }
-                self.mr.thermal_steps_taken += n as u64;
-                self.mr.thermal_dt_cur = dt_sub;
-                self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 { dt_sub } else { self.mr.thermal_dt_min.min(dt_sub) };
-                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_sub);
-            } else {
-                th.after(&mut self.sim, self.circuit.as_mut().map(|r| &mut r.circuit), t0 + dt, dt_th)?;
-                self.mr.thermal_steps_taken += 1;
-                self.mr.thermal_dt_cur = dt_th;
-                self.mr.thermal_dt_min = if self.mr.thermal_dt_min <= 0.0 { dt_th } else { self.mr.thermal_dt_min.min(dt_th) };
-                self.mr.thermal_dt_max = self.mr.thermal_dt_max.max(dt_th);
-            }
-            if let Some(mag) = self.mag.as_mut() {
-                mag.pull_temp_from_thermal(th);
-            }
-            // the network pushed the temperatures of the end of the step into the circuit elements: refresh the
-            // channels (temperatures, temperature-dependent resistances) so that they belong to the same instant
-            if let Some(rt) = self.circuit.as_mut() {
-                let ops_now = Self::thermostat_ops_total(&rt.circuit);
-                if ops_now > rt.last_thermostat_ops {
-                    self.mr.events_localized += ops_now - rt.last_thermostat_ops;
-                    rt.last_thermostat_ops = ops_now;
-                    step_event = true;
-                }
-                rt.circuit.collect();
-            }
-        }
-        // Track el_thermostat temperature margin T - T_hi / T - T_lo when adaptive thermal or AutoAdaptive is active.
-        if (self.substeps.use_adaptive_thermal() || self.substeps.mode == crate::model::SteppingMode::AutoAdaptive)
-            && self.circuit.is_some()
-        {
-            let margin_now = self.thermostat_guard_margin();
-            if let Some(rt) = self.circuit.as_mut() {
-                rt.prev_thermostat_margin = rt.last_thermostat_margin;
-                rt.last_thermostat_margin = margin_now;
-                rt.last_thermostat_dt = dt;
-            }
-        }
-        if let Some(rom) = self.rom.as_mut() {
-            rom.after(&mut self.sim, self.thermal.as_ref(), dt)?;
-        }
-        // Sadjina (2017) power-bond energy residual monitor across CFD, thermal, and motor ports.
-        if track_power_bond {
-            let mut de_bond = 0.0_f64;
-            let mut e_transfer = 0.0_f64;
-            if let Some(cfd) = self.cfd.as_ref() {
-                let (es_c, de_c) = cfd.power_bond_work(dt);
-                if de_c.is_finite() && es_c.is_finite() {
-                    de_bond += de_c.abs();
-                    e_transfer += es_c.abs();
-                }
-            }
-            if let Some(th) = self.thermal.as_ref() {
-                let (de_t, es_t) = th.coupling_power_bond();
-                if de_t.is_finite() && es_t.is_finite() {
-                    de_bond += de_t.abs();
-                    e_transfer += es_t.abs();
-                }
-            }
-            for (l, w0, wb, t_avg) in motor_bonds {
-                let w1 = self.link_state(&l)[1];
-                let w_mid = 0.5 * (w0 + w1);
-                de_bond += (t_avg * (w_mid - wb) * dt).abs();
-                e_transfer += (t_avg * w_mid * dt).abs();
-            }
-            let eps_e = if de_bond > 1e-12 || e_transfer > 1e-12 {
-                de_bond / e_transfer.max(1e-6)
-            } else {
-                0.0
-            };
-            if eps_e.is_finite() {
-                self.mr.power_bond_max_eps = self.mr.power_bond_max_eps.max(eps_e);
-                let (_dt_tol, _v_imp, tol_e) = self.substeps.accuracy_tols();
-                if eps_e > tol_e {
-                    step_event = true;
-                    if eps_e > 5.0 * tol_e {
-                        let n_warn = self.log.iter().filter(|s| s.contains("power-bond residual")).count();
-                        if n_warn < 5 {
-                            self.log.push(format!(
-                                "warning: power-bond residual eps_E = {eps_e:.3e} exceeds 5x tolerance ({:.3e}) at t = {:.4} s: dropping interface extrapolation to ZOH (consider reducing Study dt or tightening accuracy preset)",
-                                5.0 * tol_e,
-                                t0 + dt
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        if self.sim.newton_terminated() > n_term_before {
-            step_event = true;
-        }
-        if step_event {
-            self.arm_zoh_order_drop();
-        }
-        Ok(())
-    }
-
-    /// Static study: DC operating point of the circuit coupled to the heat network (fixed point: Joule and Peltier
-    /// heat of the operating point → steady temperatures → temperature-dependent resistances → operating point),
-    /// then the static equilibrium of the Chrono system.
-    pub fn do_static(&mut self, nonlinear: bool) -> Result<(), String> {
-        if let Some(rom) = self.rom.as_mut() {
-            rom.prepare_static(&mut self.sim, self.thermal.as_mut())?;
-        }
-        self.static_fields()?;
-        if let Some(rom) = self.rom.as_mut() {
-            rom.finish_static(&mut self.sim, self.thermal.as_ref());
-        }
-        if let Some(rt) = self.circuit.as_ref() {
-            push_electrodes(&mut self.sim, rt);
-        }
-        if let Some(mut mag) = self.mag.take() {
-            let r = if let Some(rt) = self.circuit.as_ref() {
-                mag.solve_static_with_circuit(&rt.circuit, &mut self.sim)
-            } else {
-                mag.solve_static(0.0).and_then(|_| {
-                    mag.push_forces_to_chrono(&mut self.sim)?;
-                    mag.collect_channels();
-                    Ok(())
-                })
-            };
-            self.mag = Some(mag);
-            r?;
-        }
-        if self.circuit.as_ref().is_some_and(|rt| rt.pure) {
-            return Ok(());
-        }
-        if let Some(rt) = self.circuit.as_ref() {
-            for l in &rt.links {
-                let te = match &rt.circuit.elems[l.elem].kind {
-                    Kind::Dcm(m) => m.k * m.i,
-                    Kind::Pmsm(m) => m.te,
-                    Kind::Im(m) => m.te,
-                    Kind::Solenoid(s) => s.eval.f_em,
-                    _ => 0.0,
-                };
-                self.sim.shaft_torque_set(l.item, te);
-            }
-        }
-        if self.thermal.as_ref().is_some_and(|t| t.pure)
-            || self.refrig.as_ref().is_some_and(|r| r.pure)
-            || self.hyd.as_ref().is_some_and(|h| h.pure)
-            || self.mag.as_ref().is_some_and(|m| m.pure)
-        {
-            return Ok(());
-        }
-        self.sim.do_static(nonlinear)
-    }
-
-    /// Operating point of the circuit, heat network and refrigerant loops of a Static study.
-    ///
-    /// Without a circuit: the steady states of the refrigerant loops and the heat network. With one, the coupling
-    /// through the dissipated heat and the temperature-dependent resistances is a fixed point, iterated until the
-    /// largest change of a temperature [K] and of the node voltages are below the tolerance: DC operating point
-    /// → heat of every dissipating element (Joule, Peltier, battery heat, conduction loss) → steady state of the
-    /// network (lumped self-heating nodes: T_amb + P·R_th) → temperatures pushed back. The temperature update is
-    /// under-relaxed (factor halved while the change grows) so that a positive feedback that has a stable
-    /// fixed point (NTC heater, battery with falling resistance) converges, and a thermal runaway (no fixed point)
-    /// is reported instead of returning an arbitrary state.
-    ///
-    /// Controllers (control blocks) are sampled once at t = 0 before the iteration: a block samples only when its
-    /// sample time is due, and no time passes here, so integral action is not iterated (proportional action only).
-    fn static_fields(&mut self) -> Result<(), String> {
-        const MAX_IT: usize = 100;
-        const TOL_T: f64 = 1e-6;
-        const TOL_V: f64 = 1e-8;
-        if let Some(rt) = self.circuit.as_mut() {
-            // static equilibrium: the coupled rotors stand still (no back-EMF), the DC torque acts on the shafts
-            for l in &rt.links {
-                if let Some(m) = mech_of(&mut rt.circuit.elems[l.elem].kind) {
-                    m.omega = 0.0;
-                    m.ext_w0 = 0.0;
-                    m.ext_acc = 0.0;
-                }
-            }
-        }
-        crate::control::sample(self, 0.0)?;
-        let coupled = self.circuit.as_ref().is_some_and(|rt| {
-            self.thermal.is_some()
-                || self.refrig.is_some()
-                || self.hyd.is_some()
-                || rt.circuit.elems.iter().any(|e| {
-                    heat_of(&e.kind).is_some()
-                        || matches!(
-                            &e.kind,
-                            Kind::Sw(s) if s.spec.kind != SwitchKind::Ideal && !s.ext_case && (s.spec.thermal.r_jc > 0.0 || s.spec.thermal.r_ca > 0.0)
-                        )
-                })
-        });
-        if self.circuit.is_none() || !coupled {
-            if let Some(rt) = self.circuit.as_mut() {
-                rt.circuit.dc_op()?;
-            }
-            // the liquid lines iterate with the thermal network themselves (hydraulics, then wall temperatures)
-            let mut thermal_done = false;
-            if let Some(h) = self.hyd.as_mut() {
-                h.steady(&mut self.sim, self.thermal.as_mut())?;
-                thermal_done = true;
-            }
-            if let Some(r) = self.refrig.as_mut() {
-                r.steady(&mut self.sim, self.thermal.as_mut())?;
-            } else if let (false, Some(th)) = (thermal_done, self.thermal.as_mut()) {
-                th.steady()?;
-            }
-            return Ok(());
-        }
-        let mut relax = 1.0f64;
-        let mut last_dt = f64::INFINITY;
-        let mut x_prev: Vec<f64> = vec![];
-        let mut converged = false;
-        let mut worst = 0.0;
-        // thermostats that flip at every iteration (no fixed point) are held; the iteration counts their switchings
-        // (a contact counts operations once the run is live), which a static study does not report
-        let mut guard = crate::thermal_net::HystGuard::default();
-        let mut was_held = false;
-        let mut live_before: Vec<(usize, bool)> = vec![];
-        if let Some(rt) = self.circuit.as_mut() {
-            for (i, e) in rt.circuit.elems.iter_mut().enumerate() {
-                if let Some(y) = eng::heat_mut(&mut e.kind).and_then(|h| h.hyst.as_mut()) {
-                    live_before.push((i, y.live));
-                    y.live = true;
-                }
-            }
-        }
-        for _ in 0..MAX_IT {
-            let Some(rt) = self.circuit.as_mut() else { break };
-            let before: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
-            rt.circuit.dc_op()?;
-            let dv = if x_prev.len() == rt.circuit.x.len() {
-                let scale = 1.0 + rt.circuit.x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-                rt.circuit.x.iter().zip(&x_prev).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale
-            } else {
-                f64::INFINITY
-            };
-            x_prev = rt.circuit.x.clone();
-            static_self_heat(&mut rt.circuit);
-            if let Some(th) = self.thermal.as_mut() {
-                // heat of the operating point into the network, steady temperatures back into the elements; with
-                // refrigerant loops the loops are solved with the network in between
-                th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
-                if let Some(r) = self.refrig.as_mut() {
-                    r.steady(&mut self.sim, Some(&mut *th))?;
-                    th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
-                }
-                if let Some(h) = self.hyd.as_mut() {
-                    h.steady(&mut self.sim, Some(&mut *th))?;
-                    th.steady_coupled(&mut rt.circuit, &eng::dc_heat)?;
-                }
-            } else if let Some(r) = self.refrig.as_mut() {
-                r.steady(&mut self.sim, None)?;
-            } else if let Some(h) = self.hyd.as_mut() {
-                h.steady(&mut self.sim, None)?;
-            }
-            // steady junction temperatures for switches wired to a thermal network (r_jc > 0):
-            // t_case was just updated by steady_coupled, now update tj = t_case + p_cond * r_jc
-            // and refresh temperature-dependent device parameters before convergence check / next dc_op
-            let t_amb = rt.circuit.opts.t_amb;
-            for e in rt.circuit.elems.iter_mut() {
-                if let Kind::Sw(s) = &mut e.kind && s.ext_case {
-                    s.update_static_tj(t_amb);
-                }
-            }
-            // change of the temperatures and under-relaxed update
-            let mut d_t = 0.0f64;
-            let after: Vec<Option<[f64; 2]>> = rt.circuit.elems.iter().map(|e| temps_of(&e.kind)).collect();
-            for (e, (b, a)) in rt.circuit.elems.iter_mut().zip(before.iter().zip(&after)) {
-                if let (Some(b), Some(a)) = (b, a) {
-                    d_t = d_t.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
-                    if relax < 1.0 {
-                        set_temps(&mut e.kind, [b[0] + relax * (a[0] - b[0]), b[1] + relax * (a[1] - b[1])]);
-                    }
-                }
-            }
-            worst = d_t;
-            // `observe` stays true once the contacts are held: only the iteration that froze them is skipped (its
-            // change included a switching), convergence is judged on the following ones
-            let held = guard.observe(&mut rt.circuit);
-            if held && !was_held {
-                was_held = true;
-                last_dt = f64::INFINITY;
-                continue;
-            }
-            if d_t < TOL_T && dv < TOL_V {
-                converged = true;
-                break;
-            }
-            if d_t > last_dt {
-                relax = (0.5 * relax).max(0.05);
-            }
-            last_dt = d_t;
-        }
-        if let Some(rt) = self.circuit.as_mut() {
-            if let Some(m) = guard.finish(&mut rt.circuit) {
-                self.log.push(m);
-            }
-            // the counting flag goes back to what it was (a run that follows must not count the start-up state)
-            for (i, live) in live_before {
-                if let Some(y) = eng::heat_mut(&mut rt.circuit.elems[i].kind).and_then(|h| h.hyst.as_mut()) {
-                    y.ops = 0;
-                    y.live = live;
-                }
-            }
-            // Reset peak-temperature latches to the final steady-state temperatures so Static metrics
-            // do not report intermediate Picard-iteration overshoots.
-            for e in rt.circuit.elems.iter_mut() {
-                if let Kind::Sw(s) = &mut e.kind {
-                    s.tj_max = s.tj;
-                } else if let Kind::Mosfet(m) = &mut e.kind {
-                    m.tj_max = m.tj;
-                } else if let Kind::Bjt(q) = &mut e.kind {
-                    q.tj_max = q.tj;
-                } else if let Kind::Shockley(d) = &mut e.kind {
-                    d.tj_max = d.tj;
-                } else if let Some(h) = eng::heat_mut(&mut e.kind) {
-                    h.t_max = h.t;
-                }
-            }
-            // refresh output channels from the converged static state (temperatures, resistances, powers)
-            rt.circuit.collect();
-        }
-        if !converged {
-            self.log.push(format!(
-                "static electro-thermal iteration: no convergence in {MAX_IT} iterations (last temperature change {worst:.3e} K, relaxation {relax:.2}): a thermal runaway (the heat grows faster with the temperature than the cooling) has no steady state; the operating point shown is the last iterate"
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Temperatures [°C; a thermoelectric module: hot and cold side in K] a thermal network sets on an element.
-fn temps_of(kind: &Kind) -> Option<[f64; 2]> {
+pub(crate) fn temps_of(kind: &Kind) -> Option<[f64; 2]> {
     match kind {
         Kind::Sw(s) if s.ext_case => Some([s.t_case, s.tj]),
         Kind::Sw(s) if s.spec.thermal.r_jc > 0.0 || s.spec.thermal.r_ca > 0.0 => Some([s.tj, 0.0]),
@@ -1445,7 +666,7 @@ fn temps_of(kind: &Kind) -> Option<[f64; 2]> {
     }
 }
 
-fn set_temps(kind: &mut Kind, t: [f64; 2]) {
+pub(crate) fn set_temps(kind: &mut Kind, t: [f64; 2]) {
     match kind {
         Kind::Tec(_) => {
             eng::set_side_temp(kind, true, t[0]);
@@ -1465,7 +686,7 @@ fn set_temps(kind: &mut Kind, t: [f64; 2]) {
 
 /// Lumped self-heating nodes (no heat interface wired) at the DC operating point: T = T_amb + P·R_th with the power
 /// `Heat::p` of [`Circuit::dc_op`]; the resistances follow.
-fn static_self_heat(c: &mut Circuit) {
+pub(crate) fn static_self_heat(c: &mut Circuit) {
     let t_amb = c.opts.t_amb;
     for e in c.elems.iter_mut() {
         if let Kind::Sw(s) = &mut e.kind {
@@ -1484,7 +705,7 @@ fn static_self_heat(c: &mut Circuit) {
 }
 
 /// Potentials of the electrodes wired to the circuit: the node voltages of the latest circuit state.
-fn push_electrodes(sim: &mut crate::chrono::Sim, rt: &Runtime) {
+pub(crate) fn push_electrodes(sim: &mut crate::chrono::Sim, rt: &Runtime) {
     for (fid, node) in &rt.electrodes {
         let v = if *node == 0 { 0.0 } else { rt.circuit.x[*node - 1] };
         sim.function_set_const(*fid, v);
@@ -1694,7 +915,11 @@ fn leg_spec(p: &P) -> Result<SwitchSpec, String> {
 
 /// Built-in mechanics of a machine or voice coil; `inertia` is the key of the rotor inertia ('j') or moving mass ('mms').
 fn mech_of_params(p: &P, inertia: &str) -> Result<Mech, String> {
-    Ok(Mech::new(p.num(inertia)?, p.num("b")?, p.func("load"), p.num("load_quad")?, p.num("w0")?, 0.0))
+    let load_quad = match p.get_opt("load_quad") {
+        Some(_) => p.num("load_quad")?,
+        None => 0.0,
+    };
+    Ok(Mech::new(p.num(inertia)?, p.num("b")?, p.func("load"), load_quad, p.num("w0")?, 0.0))
 }
 
 /// No Chrono components besides the circuit, the heat network, refrigerant loops and control blocks (one definition for
@@ -1891,12 +1116,12 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 }
                 "el_vsource" | "el_isource" => {
                     let wave = waveform(&p)?;
-                    let src = Src { p: n("p"), n: n("n"), last: wave.eval(0.0), wave, ac_mag: p.num("ac_mag")?, ac_phase: p.num("ac_phase")? };
+                    let src = Src { p: n("p"), n: n("n"), last: wave.eval(0.0), wave, ac_mag: p.num("ac_mag")?, ac_phase: p.num("ac_phase")?, e_del: 0.0, p_prev: 0.0 };
                     push!(c, "", if c.kind == "el_vsource" { Kind::V(src) } else { Kind::I(src) });
                 }
                 "el_pwm" => {
                     let wave = Waveform::Pwm { lo: p.num("lo")?, hi: p.num("hi")?, fsw: p.num("fsw")?, duty: p.func("duty"), carrier: Carrier::from_name(&p.choice("carrier")), phase: p.num("phase")? };
-                    let src = Src { p: n("p"), n: n("n"), last: wave.eval(0.0), wave, ac_mag: p.num("ac_mag")?, ac_phase: 0.0 };
+                    let src = Src { p: n("p"), n: n("n"), last: wave.eval(0.0), wave, ac_mag: p.num("ac_mag")?, ac_phase: 0.0, e_del: 0.0, p_prev: 0.0 };
                     push!(c, "", Kind::V(src));
                 }
                 "el_vcvs" => {
@@ -2798,7 +2023,14 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         }
         // the reaction of the machine torque: the ground, or the body wired to the housing interface (stator)
         let linear = matches!(&elems[ei].kind, Kind::Dcm(d) if d.linear) || matches!(&elems[ei].kind, Kind::Solenoid(_));
-        let axis = project.comp(cid).map(|c| P { comp: c, project, case }.vec3("housing_axis")).transpose()?.unwrap_or([0.0, 0.0, 1.0]);
+        let axis = project
+            .comp(cid)
+            .and_then(|c| {
+                let p = P { comp: c, project, case };
+                p.get_opt("housing_axis").map(|_| p.vec3("housing_axis"))
+            })
+            .transpose()?
+            .unwrap_or([0.0, 0.0, 1.0]);
         let rs = if linear {
             cx.reaction_shaft_translation(cid, "housing", axis)
         } else {
@@ -2854,7 +2086,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
                 let k = nets.n_nodes + extra_nodes;
                 extra_nodes += 1;
                 let wave = Waveform::Func(e.v.clone());
-                let src = Src { p: k, n: 0, last: wave.eval(0.0), wave, ac_mag: 0.0, ac_phase: 0.0 };
+                let src = Src { p: k, n: 0, last: wave.eval(0.0), wave, ac_mag: 0.0, ac_phase: 0.0, e_del: 0.0, p_prev: 0.0 };
                 elems.push(Elem { emit: false, ..Elem::new(&post.name, &e.name, Kind::V(src)) });
                 node.push(k);
             }
@@ -2946,7 +2178,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
             if let Some(f) = f
                 && node[k] != 0 {
                     let wave = Waveform::Func(f.clone());
-                    let src = Src { p: 0, n: node[k], last: wave.eval(0.0), wave, ac_mag: 0.0, ac_phase: 0.0 };
+                    let src = Src { p: 0, n: node[k], last: wave.eval(0.0), wave, ac_mag: 0.0, ac_phase: 0.0, e_del: 0.0, p_prev: 0.0 };
                     elems.push(Elem { emit: false, ..Elem::new(&post.name, "", Kind::I(src)) });
                 }
         }
@@ -3000,7 +2232,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, shaft_interfac
         let v_elem = elems.len();
         elems.push(Elem {
             emit: false,
-            ..Elem::new(&c.name, "V", Kind::V(Src { p: mid, n: n_node, last: 0.0, wave: Waveform::Dc(0.0), ac_mag: 0.0, ac_phase: 0.0 }))
+            ..Elem::new(&c.name, "V", Kind::V(Src { p: mid, n: n_node, last: 0.0, wave: Waveform::Dc(0.0), ac_mag: 0.0, ac_phase: 0.0, e_del: 0.0, p_prev: 0.0 }))
         });
         mag_ports.push(crate::mag::link::MagCircuitPort {
             comp_id: c.id,
@@ -3300,11 +2532,16 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     if let Some(fsw) = num_of(c, "fsw").filter(|f| *f > 0.0) {
                         let spp = 1.0 / (fsw * cs.step);
                         if spp < 10.0 {
+                            let alias_note = if spp < 2.0 {
+                                " (below Nyquist — severe aliasing)"
+                            } else {
+                                ", risking aliasing, duty-cycle distortion and ripple error"
+                            };
                             warn(
                                 out,
                                 Some(c.id),
                                 format!(
-                                    "fixed circuit step {} s resolves only {:.1} steps per {} Hz switching period, distorting duty cycle and ripple; set circuit step to 0 (automatic), ≤ {} s, or enable adaptive stepping",
+                                    "fixed circuit step {} s resolves only {:.1} steps per {} Hz switching period{alias_note}; set circuit step to 0 (automatic), ≤ {} s, or enable adaptive stepping",
                                     crate::model::fmt_sci(cs.step),
                                     spp,
                                     crate::model::fmt_num(fsw),

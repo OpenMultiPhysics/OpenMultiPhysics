@@ -5,9 +5,9 @@
 
 mod app;
 
-/// Window / taskbar icon (`scripts/make_icon.py` writes omp/assets/icon.png).
+/// Window / taskbar icon (`scripts/make_icon.py` writes assets/icon.png).
 fn app_icon() -> eframe::egui::IconData {
-    match image::load_from_memory(include_bytes!("../assets/icon.png")) {
+    match image::load_from_memory(include_bytes!("../../assets/icon.png")) {
         Ok(img) => {
             let img = img.to_rgba8();
             eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }

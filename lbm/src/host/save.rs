@@ -17,6 +17,7 @@ use cubecl::server::Handle;
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::LbmObject;
 use crate::host::probes::VForceSet;
+use crate::kernels::core::launch_copy_device_bytes;
 use crate::lattice::LatticeKind;
 
 const SAVE_MAGIC: &[u8; 8] = b"OMPLBMSV";
@@ -102,6 +103,20 @@ pub struct SavedDeviceSnapshot {
 }
 
 impl SavedDeviceSnapshot {
+    /// Empty host-side snapshot placeholder used when live lattice buffers are stored on GPU
+    /// inside [`GpuShadowSnapshot`].
+    pub fn empty() -> Self {
+        Self {
+            fi: Vec::new(),
+            flags: Vec::new(),
+            rho: Vec::new(),
+            u: Vec::new(),
+            f_field: Vec::new(),
+            gi: None,
+            temp: None,
+        }
+    }
+
     /// Total byte footprint of all snapshotted lattice buffers (reported by `@@OMP SAVED <bytes>`).
     pub fn total_bytes(&self) -> usize {
         self.fi.len()
@@ -173,6 +188,182 @@ impl SavedDeviceSnapshot {
             HostStaging::write_bytes(client, handle, bytes);
         }
         HostStaging::sync(client)
+    }
+}
+
+/// GPU-resident shadow buffers for zero-copy strong-coupling `SAVE` / `RESTORE`.
+///
+/// Allocates shadow device buffers once per domain geometry/configuration and reuses them across
+/// macro steps via asynchronous device-to-device copy kernels, avoiding GPU->CPU downloads,
+/// host buffer clones, and CPU->GPU uploads.
+#[derive(Clone, Debug)]
+pub struct GpuShadowSnapshot {
+    pub n_cells: usize,
+    pub q: usize,
+    pub fp16s: bool,
+    pub thermal_q: usize,
+    pub fi_bytes: usize,
+    pub flags_bytes: usize,
+    pub rho_bytes: usize,
+    pub u_bytes: usize,
+    pub f_field_bytes: usize,
+    pub gi_bytes: usize,
+    pub temp_bytes: usize,
+    pub fi: Handle,
+    pub flags: Handle,
+    pub rho: Handle,
+    pub u: Handle,
+    pub f_field: Handle,
+    pub gi: Option<Handle>,
+    pub temp: Option<Handle>,
+}
+
+impl GpuShadowSnapshot {
+    /// Total byte footprint of all snapshotted device buffers (reported by `@@OMP SAVED <bytes>`).
+    pub fn total_bytes(&self) -> usize {
+        self.fi_bytes
+            + self.flags_bytes
+            + self.rho_bytes
+            + self.u_bytes
+            + self.f_field_bytes
+            + self.gi_bytes
+            + self.temp_bytes
+    }
+
+    /// Computes the exact byte footprint for a given lattice geometry/configuration.
+    pub fn expected_bytes(
+        n_cells: usize,
+        q: usize,
+        fp16s: bool,
+        thermal_q: usize,
+        has_gi: bool,
+        has_temp: bool,
+    ) -> [usize; 7] {
+        let fi_bytes = q * n_cells * if fp16s { 2 } else { 4 };
+        let flags_bytes = n_cells * 4;
+        let rho_bytes = n_cells * 4;
+        let u_bytes = 3 * n_cells * 4;
+        let f_field_bytes = 3 * n_cells * 4;
+        let gi_bytes = if has_gi { thermal_q * n_cells * 4 } else { 0 };
+        let temp_bytes = if has_temp { n_cells * 4 } else { 0 };
+        [
+            fi_bytes,
+            flags_bytes,
+            rho_bytes,
+            u_bytes,
+            f_field_bytes,
+            gi_bytes,
+            temp_bytes,
+        ]
+    }
+
+    /// Whether this allocated shadow snapshot can be reused in-place without reallocating device
+    /// memory for the given lattice configuration.
+    pub fn matches_layout(
+        &self,
+        n_cells: usize,
+        q: usize,
+        fp16s: bool,
+        thermal_q: usize,
+        has_gi: bool,
+        has_temp: bool,
+    ) -> bool {
+        self.n_cells == n_cells
+            && self.q == q
+            && self.fp16s == fp16s
+            && self.thermal_q == thermal_q
+            && self.gi.is_some() == has_gi
+            && self.temp.is_some() == has_temp
+    }
+
+    /// Captures live device buffers into `slot` via device-to-device copies, reusing existing
+    /// shadow allocations whenever the domain layout matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_into(
+        slot: &mut Option<Self>,
+        client: &Client,
+        n_cells: usize,
+        q: usize,
+        fp16s: bool,
+        thermal_q: usize,
+        fi: &Handle,
+        flags: &Handle,
+        rho: &Handle,
+        u: &Handle,
+        f_field: &Handle,
+        gi: Option<&Handle>,
+        temp: Option<&Handle>,
+    ) -> Result<usize, String> {
+        let has_gi = gi.is_some();
+        let has_temp = temp.is_some();
+        let needs_alloc = match slot.as_ref() {
+            Some(s) => !s.matches_layout(n_cells, q, fp16s, thermal_q, has_gi, has_temp),
+            None => true,
+        };
+        if needs_alloc {
+            let [fi_bytes, flags_bytes, rho_bytes, u_bytes, f_field_bytes, gi_bytes, temp_bytes] =
+                Self::expected_bytes(n_cells, q, fp16s, thermal_q, has_gi, has_temp);
+            *slot = Some(Self {
+                n_cells,
+                q,
+                fp16s,
+                thermal_q,
+                fi_bytes,
+                flags_bytes,
+                rho_bytes,
+                u_bytes,
+                f_field_bytes,
+                gi_bytes,
+                temp_bytes,
+                fi: client.empty(fi_bytes.max(4)),
+                flags: client.empty(flags_bytes.max(4)),
+                rho: client.empty(rho_bytes.max(4)),
+                u: client.empty(u_bytes.max(4)),
+                f_field: client.empty(f_field_bytes.max(4)),
+                gi: has_gi.then(|| client.empty(gi_bytes.max(4))),
+                temp: has_temp.then(|| client.empty(temp_bytes.max(4))),
+            });
+        }
+        let dst = slot.as_ref().expect("shadow snapshot allocated");
+        launch_copy_device_bytes(client, fi, &dst.fi, dst.fi_bytes, fp16s);
+        launch_copy_device_bytes(client, flags, &dst.flags, dst.flags_bytes, false);
+        launch_copy_device_bytes(client, rho, &dst.rho, dst.rho_bytes, false);
+        launch_copy_device_bytes(client, u, &dst.u, dst.u_bytes, false);
+        launch_copy_device_bytes(client, f_field, &dst.f_field, dst.f_field_bytes, false);
+        if let (Some(src_gi), Some(dst_gi)) = (gi, dst.gi.as_ref()) {
+            launch_copy_device_bytes(client, src_gi, dst_gi, dst.gi_bytes, false);
+        }
+        if let (Some(src_t), Some(dst_t)) = (temp, dst.temp.as_ref()) {
+            launch_copy_device_bytes(client, src_t, dst_t, dst.temp_bytes, false);
+        }
+        Ok(dst.total_bytes())
+    }
+
+    /// Restores shadow buffers back into the live device handles via device-to-device copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_to(
+        &self,
+        client: &Client,
+        fi: &Handle,
+        flags: &Handle,
+        rho: &Handle,
+        u: &Handle,
+        f_field: &Handle,
+        gi: Option<&Handle>,
+        temp: Option<&Handle>,
+    ) -> Result<(), String> {
+        launch_copy_device_bytes(client, &self.fi, fi, self.fi_bytes, self.fp16s);
+        launch_copy_device_bytes(client, &self.flags, flags, self.flags_bytes, false);
+        launch_copy_device_bytes(client, &self.rho, rho, self.rho_bytes, false);
+        launch_copy_device_bytes(client, &self.u, u, self.u_bytes, false);
+        launch_copy_device_bytes(client, &self.f_field, f_field, self.f_field_bytes, false);
+        if let (Some(src_gi), Some(dst_gi)) = (self.gi.as_ref(), gi) {
+            launch_copy_device_bytes(client, src_gi, dst_gi, self.gi_bytes, false);
+        }
+        if let (Some(src_t), Some(dst_t)) = (self.temp.as_ref(), temp) {
+            launch_copy_device_bytes(client, src_t, dst_t, self.temp_bytes, false);
+        }
+        Ok(())
     }
 }
 
@@ -768,5 +959,20 @@ mod tests {
             )
             .unwrap_err();
         assert!(err_part.contains("particle set 2"));
+    }
+
+    #[test]
+    fn gpu_shadow_snapshot_byte_accounting_matches_lattice_layout() {
+        // D3Q19 FP32 + thermal D3Q7 on 10x10x10 = 1000 cells
+        let sizes_fp32 = GpuShadowSnapshot::expected_bytes(1000, 19, false, 7, true, true);
+        assert_eq!(sizes_fp32, [76_000, 4_000, 4_000, 12_000, 12_000, 28_000, 4_000]);
+        assert_eq!(sizes_fp32.iter().sum::<usize>(), 140_000);
+
+        // D2Q9 FP16S odd cell count (9 cells -> 81 f16 = 162 bytes, handled by f16 copy fallback)
+        let sizes_fp16 = GpuShadowSnapshot::expected_bytes(9, 9, true, 0, false, false);
+        assert_eq!(sizes_fp16[0], 162);
+        assert_eq!(sizes_fp16[5], 0);
+        assert_eq!(sizes_fp16[6], 0);
+        assert_eq!(SavedDeviceSnapshot::empty().total_bytes(), 0);
     }
 }

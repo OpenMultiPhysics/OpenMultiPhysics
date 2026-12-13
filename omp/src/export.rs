@@ -2994,6 +2994,305 @@ pub fn export_html3d(
     })
 }
 
+// --------------------------------------------------------------------------- 6. OpenUSD .usdz archive exporter
+
+/// Summary returned by [`export_usdz`].
+#[derive(Clone, Debug)]
+pub struct UsdzExportReport {
+    pub path: PathBuf,
+    pub bytes: usize,
+    pub entries: usize,
+    pub prims: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Packages files into a valid OpenUSD `.usdz` ZIP archive:
+/// uncompressed (`Stored`, method 0) with every file payload aligned to a 64-byte boundary via
+/// local-header extra-field padding per the OpenUSD USDZ specification.
+pub fn write_usdz_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    const DOS_TIME: u16 = 0;
+    const DOS_DATE: u16 = (1 << 5) | 1;
+    struct CentralRec<'a> {
+        name: &'a str,
+        crc: u32,
+        size: u32,
+        offset: u32,
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(entries.iter().map(|(_, d)| d.len() + 128).sum());
+    let mut central: Vec<CentralRec<'_>> = Vec::with_capacity(entries.len());
+
+    for &(name, data) in entries {
+        if data.len() > u32::MAX as usize / 2 || buf.len() > u32::MAX as usize / 2 {
+            return Err("USDZ archive exceeds 2 GiB ZIP32 limit".into());
+        }
+        let offset = buf.len() as u32;
+        let name_bytes = name.as_bytes();
+        // Compute padding so `buf.len() + 30 + name_len + extra_len` is a multiple of 64.
+        // Whenever padding is needed, ensure `extra_len >= 4` so the 0x1986 ZIP extra header is valid.
+        let unaligned = buf.len() + 30 + name_bytes.len();
+        let rem = unaligned % 64;
+        let extra_len = match rem {
+            0 => 0,
+            r if 64 - r < 4 => (64 - r) + 64,
+            r => 64 - r,
+        };
+        let crc = crate::fmu_export::zipio::crc32(data);
+        let size = data.len() as u32;
+
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
+        buf.extend_from_slice(&0u16.to_le_bytes()); // method 0 = Stored (uncompressed)
+        buf.extend_from_slice(&DOS_TIME.to_le_bytes());
+        buf.extend_from_slice(&DOS_DATE.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(extra_len as u16).to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+        if extra_len >= 4 {
+            // Standard OpenUSD USDZ extra-field alignment header (tag 0x1986, payload zeros)
+            buf.extend_from_slice(&0x1986u16.to_le_bytes());
+            buf.extend_from_slice(&((extra_len - 4) as u16).to_le_bytes());
+            buf.resize(buf.len() + extra_len - 4, 0u8);
+        } else if extra_len > 0 {
+            buf.resize(buf.len() + extra_len, 0u8);
+        }
+        debug_assert_eq!(buf.len() % 64, 0);
+        buf.extend_from_slice(data);
+        central.push(CentralRec { name, crc, size, offset });
+    }
+
+    let cd_start = buf.len();
+    for c in &central {
+        let name_bytes = c.name.as_bytes();
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&DOS_TIME.to_le_bytes());
+        buf.extend_from_slice(&DOS_DATE.to_le_bytes());
+        buf.extend_from_slice(&c.crc.to_le_bytes());
+        buf.extend_from_slice(&c.size.to_le_bytes());
+        buf.extend_from_slice(&c.size.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        buf.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        buf.extend_from_slice(&((0o100644u32) << 16).to_le_bytes());
+        buf.extend_from_slice(&c.offset.to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+    }
+    let cd_size = buf.len() - cd_start;
+    if central.len() > u16::MAX as usize {
+        return Err("USDZ archive has too many entries".into());
+    }
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(cd_size as u32).to_le_bytes());
+    buf.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buf)
+}
+
+fn usd_safe_ident(s: &str) -> String {
+    let mut o: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if o.is_empty() || o.as_bytes()[0].is_ascii_digit() {
+        o.insert(0, '_');
+    }
+    o
+}
+
+/// Injects `/World/Looks` (`UsdShade::Material` + `UsdPreviewSurface`) and `rel material:binding`
+/// entries into a `write_usd_physics_usda` document for components carrying material appearances.
+fn enrich_physics_usda_with_looks(project: &Project, base_usda: String) -> (String, usize) {
+    let apps = crate::materials::component_appearances(project);
+    if apps.is_empty() {
+        return (base_usda, 0);
+    }
+    let mut looks = String::from("    def Scope \"Looks\"\n    {\n");
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut mat_path_by_comp: HashMap<String, String> = HashMap::new();
+    let mut added_prims = 1usize;
+
+    // Deduplicate identical appearance names by component material id / component name
+    let mut mat_names_by_id: HashMap<String, String> = HashMap::new();
+    for c in &project.components {
+        let Some(app) = apps.get(&c.id) else { continue };
+        let key = c.material.clone().unwrap_or_else(|| format!("comp_{}", c.id));
+        let mname = if let Some(existing) = mat_names_by_id.get(&key) {
+            existing.clone()
+        } else {
+            let base = usd_safe_ident(c.material.as_deref().unwrap_or(&c.name));
+            let mut n = base.clone();
+            let mut k = 2usize;
+            while !used_names.insert(n.clone()) {
+                n = format!("{base}_{k}");
+                k += 1;
+            }
+            let r = crate::colormap::srgb_to_linear(app.color[0] as f32 / 255.0);
+            let g = crate::colormap::srgb_to_linear(app.color[1] as f32 / 255.0);
+            let b = crate::colormap::srgb_to_linear(app.color[2] as f32 / 255.0);
+            let p = format!("/World/Looks/{n}");
+            let _ = writeln!(looks, "        def Material \"{n}\"");
+            let _ = writeln!(looks, "        {{");
+            let _ = writeln!(looks, "            token outputs:surface.connect = <{p}/Surface.outputs:surface>");
+            let _ = writeln!(looks, "            def Shader \"Surface\"");
+            let _ = writeln!(looks, "            {{");
+            let _ = writeln!(looks, "                uniform token info:id = \"UsdPreviewSurface\"");
+            let _ = writeln!(looks, "                color3f inputs:diffuseColor = ({r:.6}, {g:.6}, {b:.6})");
+            let _ = writeln!(looks, "                float inputs:metallic = {:.6}", app.metallic.clamp(0.0, 1.0));
+            let _ = writeln!(looks, "                float inputs:roughness = {:.6}", app.roughness.clamp(0.0, 1.0));
+            let _ = writeln!(looks, "                float inputs:opacity = {:.6}", app.opacity.clamp(0.0, 1.0));
+            let _ = writeln!(looks, "                float inputs:ior = {:.6}", app.ior.clamp(1.0, 4.0));
+            let _ = writeln!(looks, "            }}");
+            let _ = writeln!(looks, "        }}");
+            added_prims += 2;
+            mat_names_by_id.insert(key, n.clone());
+            n
+        };
+        mat_path_by_comp.insert(usd_safe_ident(&c.name), format!("/World/Looks/{mname}"));
+    }
+    looks.push_str("    }\n\n");
+
+    let mut out = if let Some(idx) = base_usda.find("def Xform \"World\"\n{\n") {
+        let ins = idx + "def Xform \"World\"\n{\n".len();
+        let mut s = String::with_capacity(base_usda.len() + looks.len() + 256);
+        s.push_str(&base_usda[..ins]);
+        s.push_str(&looks);
+        s.push_str(&base_usda[ins..]);
+        s
+    } else {
+        base_usda
+    };
+
+    // Inject `rel material:binding = </World/Looks/...>` inside each matching rigid-body prim
+    for (body_ident, mat_path) in mat_path_by_comp {
+        let needle = format!("def Xform \"{body_ident}\" (");
+        if let Some(pos) = out.find(&needle)
+            && let Some(brace_rel) = out[pos..].find(")\n            {\n")
+        {
+            let ins = pos + brace_rel + ")\n            {\n".len();
+            let bind_line = format!("                rel material:binding = <{mat_path}>\n");
+            out.insert_str(ins, &bind_line);
+        }
+    }
+    (out, added_prims)
+}
+
+/// Builds an in-memory `.usdz` archive containing the generated `.usda` scene (`UsdGeom::Mesh` +
+/// `UsdShade::UsdPreviewSurface` + `UsdPhysics` bodies/joints) plus any referenced textures.
+pub fn export_usdz_bytes(project: &Project, result: Option<&CaseResult>) -> Result<(Vec<u8>, UsdzExportReport), String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut archive_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut prim_count = 0usize;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let used_visual_export = if let Some(res) = result
+        && !res.frames.is_empty()
+        && !res.visuals.is_empty()
+    {
+        let scratch = std::env::temp_dir().join(format!(
+            "omp_usdz_stage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&scratch);
+        let usda_path = scratch.join("scene.usda");
+        let build_res = (|| -> Result<(), String> {
+            let src = crate::render::export::StillSource::from_result(&project.name, res)?
+                .with_materials(project, None);
+            let req = crate::render::export::StillRequest { width: 640, height: 480, ..Default::default() };
+            let opts = crate::usd_export::UsdOptions {
+                appearances: crate::materials::component_appearances(project),
+                physics_project: Some(project.clone()),
+                ..Default::default()
+            };
+            let rep = crate::usd_export::export_usda_with(
+                &src,
+                &crate::render::export::FrameSel::All,
+                &req,
+                &usda_path,
+                &opts,
+                &mut |_, _| true,
+            )?;
+            prim_count = rep.prims;
+            warnings.extend(rep.warnings);
+            let usda_bytes = std::fs::read(&usda_path)
+                .map_err(|e| format!("cannot read staged scene.usda: {e}"))?;
+            archive_entries.push(("scene.usda".to_string(), usda_bytes));
+            for extra in rep.files.into_iter().skip(1) {
+                if let Ok(rel) = extra.strip_prefix(&scratch)
+                    && let Ok(bytes) = std::fs::read(&extra)
+                {
+                    let rel_name = rel.to_string_lossy().replace('\\', "/");
+                    archive_entries.push((rel_name, bytes));
+                }
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&scratch);
+        match build_res {
+            Ok(()) => true,
+            Err(e) => {
+                warnings.push(format!("visual USD capture fallback to UsdPhysics-only scene: {e}"));
+                archive_entries.clear();
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let used_visual_export = {
+        let _ = result;
+        false
+    };
+
+    if !used_visual_export {
+        let base_usda = crate::usd_export::write_usd_physics_usda(project)?;
+        let (usda, extra_prims) = enrich_physics_usda_with_looks(project, base_usda);
+        prim_count = usda.matches("def ").count().max(extra_prims);
+        archive_entries.push(("scene.usda".to_string(), usda.into_bytes()));
+    }
+
+    let refs: Vec<(&str, &[u8])> = archive_entries.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let zip_bytes = write_usdz_zip(&refs)?;
+    let report = UsdzExportReport {
+        path: PathBuf::new(),
+        bytes: zip_bytes.len(),
+        entries: archive_entries.len(),
+        prims: prim_count,
+        warnings,
+    };
+    Ok((zip_bytes, report))
+}
+
+/// Exports an OpenMultiPhysics [`Project`] (and optional simulation [`CaseResult`]) to a valid
+/// uncompressed, 64-byte-aligned OpenUSD `.usdz` archive at `path`.
+pub fn export_usdz(path: &Path, project: &Project, result: Option<&CaseResult>) -> Result<UsdzExportReport, String> {
+    let (bytes, mut report) = export_usdz_bytes(project, result)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    report.path = path.to_path_buf();
+    Ok(report)
+}
+
 // --------------------------------------------------------------------------- unit tests
 
 #[cfg(test)]
@@ -3161,5 +3460,36 @@ mod tests {
         assert!(net.contains("C1 "));
         assert!(net.contains(".AC DEC "));
         assert!(net.contains(".END"));
+    }
+
+    #[test]
+    fn usdz_export_is_64_byte_aligned_and_roundtrips_through_importer() {
+        let mut proj = Project::default();
+        proj.name = "UsdzExportBox".into();
+        let b = proj.add("body", [0.0, 0.0]);
+        proj.rename(b, "AlloyBlock");
+        proj.set(b, "pos", Value::Vec3([0.1, 0.2, 0.3]));
+        proj.set(b, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(b, "mass", Value::Num(3.5));
+        proj.set(b, "inertia", Value::Vec3([0.02, 0.03, 0.04]));
+        proj.comp_mut(b).unwrap().material = Some("steel_s355".into());
+
+        let (bytes, rep) = export_usdz_bytes(&proj, None).expect("export usdz bytes");
+        assert!(rep.bytes > 128);
+        assert_eq!(rep.entries, 1);
+
+        // Verify ZIP local header payload offset is 64-byte aligned and Stored (method 0)
+        assert_eq!(&bytes[0..4], &[0x50, 0x4b, 0x03, 0x04]);
+        let method = u16::from_le_bytes([bytes[8], bytes[9]]);
+        assert_eq!(method, 0, "USDZ entries must be uncompressed Stored (method 0)");
+        let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+        assert_eq!((30 + name_len + extra_len) % 64, 0, "USDZ payload must be 64-byte aligned");
+
+        // Round-trip through pure-Rust USDZ importer
+        let rt = crate::usd_import::import_usdz_bytes(&bytes).expect("import exported usdz");
+        let blk = rt.components.iter().find(|c| c.name == "AlloyBlock").expect("AlloyBlock");
+        assert_eq!(blk.params.get("mass"), Some(&Value::Num(3.5)));
+        assert!(blk.material.is_some(), "expected UsdPreviewSurface material round-trip");
     }
 }

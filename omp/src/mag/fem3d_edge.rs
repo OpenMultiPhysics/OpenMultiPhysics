@@ -32,7 +32,7 @@ use crate::mag::materials::MagMaterial;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::{Mat, Side};
+use faer::{MatMut, Side};
 use num_complex::Complex64;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -382,60 +382,156 @@ fn neumann_face_geom(
     Ok((n_area, area, lam_c))
 }
 
+#[inline]
+fn find_row_pos_sorted(rows: &[usize], target: usize) -> Option<usize> {
+    if rows.len() <= 16 {
+        for (pos, &r) in rows.iter().enumerate() {
+            if r == target {
+                return Some(pos);
+            }
+            if r > target {
+                return None;
+            }
+        }
+        None
+    } else {
+        rows.binary_search(&target).ok()
+    }
+}
+
+fn build_triplet_slot_map<T>(
+    csc: &SparseColMat<usize, T>,
+    trips: &[Triplet<usize, usize, T>],
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let symbolic = csc.symbolic();
+    let mut slot_map = Vec::with_capacity(trips.len());
+    let mut slot_coords = Vec::with_capacity(trips.len());
+    for t in trips {
+        let range = symbolic.col_range(t.col);
+        let rows = &symbolic.row_idx()[range.clone()];
+        let pos = find_row_pos_sorted(rows, t.row).expect("triplet present in freshly built CSC");
+        slot_map.push(range.start + pos);
+        slot_coords.push((t.row, t.col));
+    }
+    (slot_map, slot_coords)
+}
+
+fn scatter_faer_triplets<T: Copy + std::ops::AddAssign>(
+    csc: &mut SparseColMat<usize, T>,
+    zero: T,
+    slot_map: &[usize],
+    slot_coords: &[(usize, usize)],
+    trips: &[Triplet<usize, usize, T>],
+) -> bool {
+    let n = csc.nrows();
+    let (symbolic, vals) = csc.parts_mut();
+    vals.fill(zero);
+    let mut fallback_from = 0usize;
+    if trips.len() == slot_map.len() {
+        let mut matched = true;
+        for (k, t) in trips.iter().enumerate() {
+            if (t.row, t.col) == slot_coords[k] {
+                vals[slot_map[k]] += t.val;
+            } else {
+                fallback_from = k;
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    for t in &trips[fallback_from..] {
+        if t.row >= n || t.col >= n {
+            return false;
+        }
+        let range = symbolic.col_range(t.col);
+        let rows = &symbolic.row_idx()[range.clone()];
+        let Some(pos) = find_row_pos_sorted(rows, t.row) else {
+            return false;
+        };
+        vals[range.start + pos] += t.val;
+    }
+    true
+}
+
+/// Reusable CSC value buffer and symbolic Cholesky / LU cache for real 3D edge FEM solves.
+#[derive(Default)]
+struct EdgeRealSparseCache {
+    n: usize,
+    csc: Option<SparseColMat<usize, f64>>,
+    slot_map: Vec<usize>,
+    slot_coords: Vec<(usize, usize)>,
+    sym_llt: Option<SymbolicLlt<usize>>,
+    sym_lu: Option<SymbolicLu<usize>>,
+}
+
+/// Reusable CSC value buffer and symbolic LU cache for repeated time-harmonic 3D edge FEM solves
+/// (e.g. frequency sweeps on a fixed mesh topology).
+#[derive(Default)]
+pub struct EdgeHarmonicCache {
+    n: usize,
+    csc: Option<SparseColMat<usize, Complex64>>,
+    slot_map: Vec<usize>,
+    slot_coords: Vec<(usize, usize)>,
+    sym_lu: Option<SymbolicLu<usize>>,
+}
+
+impl EdgeHarmonicCache {
+    pub fn invalidate(&mut self) {
+        self.csc = None;
+        self.slot_map.clear();
+        self.slot_coords.clear();
+        self.sym_lu = None;
+    }
+}
+
 fn solve_real_spd_or_lu(
     n: usize,
     trips: &[Triplet<usize, usize, f64>],
     rhs: &[f64],
-    sym_llt: &mut Option<(usize, usize, SymbolicLlt<usize>)>,
-    sym_lu: &mut Option<(usize, usize, SymbolicLu<usize>)>,
+    cache: &mut EdgeRealSparseCache,
 ) -> Result<Vec<f64>, String> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, trips)
-        .map_err(|e| format!("3D edge sparse assembly failed: {e:?}"))?;
-    let nnz = mat.compute_nnz();
-    let b = Mat::<f64>::from_fn(n, 1, |i, _| rhs[i]);
-
-    let need_new_llt = !matches!(sym_llt, Some((gn, gnnz, _)) if *gn == n && *gnnz == nnz);
-    if need_new_llt {
-        *sym_llt = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
-            .ok()
-            .map(|s| (n, nnz, s));
+    let mut reused = false;
+    if cache.n == n
+        && let Some(csc) = cache.csc.as_mut()
+        && scatter_faer_triplets(csc, 0.0, &cache.slot_map, &cache.slot_coords, trips)
+    {
+        reused = true;
     }
-    let x_mat = if let Some((_, _, s)) = sym_llt.as_ref() {
-        match Llt::try_new_with_symbolic(s.clone(), mat.as_ref(), Side::Lower) {
-            Ok(llt) => Solve::solve(&llt, &b),
-            Err(_) => {
-                let need_lu = !matches!(sym_lu, Some((gn, gnnz, _)) if *gn == n && *gnnz == nnz);
-                if need_lu {
-                    *sym_lu = Some((
-                        n,
-                        nnz,
-                        SymbolicLu::try_new(mat.symbolic())
-                            .map_err(|e| format!("edge symbolic LU failed: {e:?}"))?,
-                    ));
-                }
-                let lu = Lu::try_new_with_symbolic(sym_lu.as_ref().unwrap().2.clone(), mat.as_ref())
-                    .map_err(|e| format!("edge LU failed: {e:?}"))?;
-                Solve::solve(&lu, &b)
-            }
-        }
-    } else {
-        let need_lu = !matches!(sym_lu, Some((gn, gnnz, _)) if *gn == n && *gnnz == nnz);
-        if need_lu {
-            *sym_lu = Some((
-                n,
-                nnz,
-                SymbolicLu::try_new(mat.symbolic())
-                    .map_err(|e| format!("edge symbolic LU failed: {e:?}"))?,
-            ));
-        }
-        let lu = Lu::try_new_with_symbolic(sym_lu.as_ref().unwrap().2.clone(), mat.as_ref())
-            .map_err(|e| format!("edge LU failed: {e:?}"))?;
-        Solve::solve(&lu, &b)
-    };
-    Ok((0..n).map(|i| x_mat[(i, 0)]).collect())
+    if !reused {
+        let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, trips)
+            .map_err(|e| format!("3D edge sparse assembly failed: {e:?}"))?;
+        let (slot_map, slot_coords) = build_triplet_slot_map(&mat, trips);
+        cache.sym_llt = SymbolicLlt::try_new(mat.symbolic(), Side::Lower).ok();
+        cache.sym_lu = None;
+        cache.n = n;
+        cache.csc = Some(mat);
+        cache.slot_map = slot_map;
+        cache.slot_coords = slot_coords;
+    }
+    let mat = cache.csc.as_ref().unwrap();
+    let mut out = rhs.to_vec();
+    if let Some(s) = cache.sym_llt.as_ref()
+        && let Ok(llt) = Llt::try_new_with_symbolic(s.clone(), mat.as_ref(), Side::Lower)
+    {
+        llt.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
+        return Ok(out);
+    }
+    if cache.sym_lu.is_none() {
+        cache.sym_lu = Some(
+            SymbolicLu::try_new(mat.symbolic())
+                .map_err(|e| format!("edge symbolic LU failed: {e:?}"))?,
+        );
+    }
+    let lu = Lu::try_new_with_symbolic(cache.sym_lu.as_ref().unwrap().clone(), mat.as_ref())
+        .map_err(|e| format!("edge LU failed: {e:?}"))?;
+    lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
+    Ok(out)
 }
 
 // ==============================================================================
@@ -755,8 +851,7 @@ pub fn solve_edge_static(
         (r_free, obj, trips)
     };
 
-    let mut sym_llt: Option<(usize, usize, SymbolicLlt<usize>)> = None;
-    let mut sym_lu: Option<(usize, usize, SymbolicLu<usize>)> = None;
+    let mut sparse_cache = EdgeRealSparseCache::default();
     let mut r0_norm = 0.0;
     let mut final_res_norm = 0.0;
     let mut iters_done = 0usize;
@@ -787,9 +882,9 @@ pub fn solve_edge_static(
                     // keep the direct solver for the remaining Newton steps
                     use_ams = false;
                     linear_note = Some(format!("CG + AMS failed ({e}); the edge system is solved by the direct solver instead"));
-                    solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sym_llt, &mut sym_lu)?
+                    solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sparse_cache)?
                 }
-                None => solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sym_llt, &mut sym_lu)?,
+                None => solve_real_spd_or_lu(n_free, &trips, &neg_r, &mut sparse_cache)?,
             };
 
             let mut da_full = vec![0.0; n_edges];
@@ -1117,6 +1212,19 @@ pub fn solve_edge_harmonic(
     materials: &[MagMaterial],
     cfg: &EdgeHarmonicConfig<'_>,
 ) -> Result<EdgeHarmonicResult, String> {
+    let mut cache = EdgeHarmonicCache::default();
+    solve_edge_harmonic_cached(mesh, edge_mesh, materials, cfg, &mut cache)
+}
+
+/// Solve linear time-harmonic 3D MQS ($\mathbf{A}$–$V$) system reusing cached CSC pattern and
+/// [`SymbolicLu`] across repeated frequency-sweep calls on fixed mesh topology.
+pub fn solve_edge_harmonic_cached(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    cfg: &EdgeHarmonicConfig<'_>,
+    harmonic_cache: &mut EdgeHarmonicCache,
+) -> Result<EdgeHarmonicResult, String> {
     if !(cfg.freq_hz > 0.0) {
         return Err(format!(
             "solve_edge_harmonic requires positive frequency (got {} Hz); use solve_edge_static for DC",
@@ -1303,22 +1411,45 @@ pub fn solve_edge_harmonic(
     let mut a_edge = a_dir;
     let mut v_node = v_fixed_val;
     if n_tot > 0 {
-        let mat_sp = SparseColMat::<usize, Complex64>::try_new_from_triplets(n_tot, n_tot, &trips)
-            .map_err(|e| format!("harmonic sparse assembly failed: {e:?}"))?;
-        let sym = SymbolicLu::try_new(mat_sp.symbolic())
-            .map_err(|e| format!("harmonic symbolic LU failed: {e:?}"))?;
+        let zero = Complex64::new(0.0, 0.0);
+        let mut reused = false;
+        if harmonic_cache.n == n_tot
+            && let Some(csc) = harmonic_cache.csc.as_mut()
+            && scatter_faer_triplets(
+                csc,
+                zero,
+                &harmonic_cache.slot_map,
+                &harmonic_cache.slot_coords,
+                &trips,
+            )
+        {
+            reused = true;
+        }
+        if !reused {
+            let mat_sp = SparseColMat::<usize, Complex64>::try_new_from_triplets(n_tot, n_tot, &trips)
+                .map_err(|e| format!("harmonic sparse assembly failed: {e:?}"))?;
+            let sym = SymbolicLu::try_new(mat_sp.symbolic())
+                .map_err(|e| format!("harmonic symbolic LU failed: {e:?}"))?;
+            let (slot_map, slot_coords) = build_triplet_slot_map(&mat_sp, &trips);
+            harmonic_cache.n = n_tot;
+            harmonic_cache.csc = Some(mat_sp);
+            harmonic_cache.slot_map = slot_map;
+            harmonic_cache.slot_coords = slot_coords;
+            harmonic_cache.sym_lu = Some(sym);
+        }
+        let mat_sp = harmonic_cache.csc.as_ref().unwrap();
+        let sym = harmonic_cache.sym_lu.as_ref().unwrap().clone();
         let lu = Lu::try_new_with_symbolic(sym, mat_sp.as_ref())
             .map_err(|e| format!("harmonic LU failed: {e:?}"))?;
-        let b_mat = Mat::<Complex64>::from_fn(n_tot, 1, |i, _| rhs[i]);
-        let x_mat = Solve::solve(&lu, &b_mat);
+        lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut rhs, n_tot, 1));
         for (ei, fm) in a_free_map.iter().enumerate() {
             if let Some(da) = *fm {
-                a_edge[ei] = x_mat[(da, 0)];
+                a_edge[ei] = rhs[da];
             }
         }
         for (ni, fm) in v_free_map.iter().enumerate() {
             if let Some(dv) = *fm {
-                v_node[ni] = jw * x_mat[(n_a_free + dv, 0)];
+                v_node[ni] = jw * rhs[n_a_free + dv];
             }
         }
     }
@@ -1467,8 +1598,7 @@ pub struct EdgeTransientSolver {
     pub time: f64,
     pub a_prev: Vec<f64>,
     pub v_prev: Vec<f64>,
-    sym_llt: Option<(usize, usize, SymbolicLlt<usize>)>,
-    sym_lu: Option<(usize, usize, SymbolicLu<usize>)>,
+    sparse_cache: EdgeRealSparseCache,
 }
 
 impl EdgeTransientSolver {
@@ -1477,8 +1607,7 @@ impl EdgeTransientSolver {
             time: 0.0,
             a_prev: vec![0.0; n_edges],
             v_prev: vec![0.0; n_nodes],
-            sym_llt: None,
-            sym_lu: None,
+            sparse_cache: EdgeRealSparseCache::default(),
         }
     }
 
@@ -1487,8 +1616,7 @@ impl EdgeTransientSolver {
             time,
             a_prev: a_init,
             v_prev: v_init,
-            sym_llt: None,
-            sym_lu: None,
+            sparse_cache: EdgeRealSparseCache::default(),
         }
     }
 
@@ -1814,8 +1942,7 @@ impl EdgeTransientSolver {
                     n_tot,
                     &trips,
                     &neg_r,
-                    &mut self.sym_llt,
-                    &mut self.sym_lu,
+                    &mut self.sparse_cache,
                 )?;
                 let mut slope = 0.0;
                 let mut dnorm2 = 0.0;

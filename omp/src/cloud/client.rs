@@ -41,13 +41,45 @@ impl HttpReply {
     }
 }
 
+/// Returns true when `url` targets a local loopback host (`127.0.0.1`, `localhost`, or `[::1]`).
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_at) = authority.rsplit_once('@') { after_at.1 } else { authority };
+    if host.starts_with("[::1]") {
+        return true;
+    }
+    let bare = host.split(':').next().unwrap_or("");
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1"
+}
+
 /// An agent with a global timeout that returns non-2xx replies as values instead of errors.
 pub fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into()
 }
 
+/// An agent configured like [`agent`] but bypassing environment HTTP proxies (for loopback endpoints).
+fn loopback_agent(timeout: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(timeout)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into()
+}
+
 /// One blocking HTTP request. `body` is sent for POST / PUT; replies larger than `max_body` bytes are an error.
 pub fn http_request(agent: &ureq::Agent, method: &str, url: &str, headers: &[(String, String)], body: Option<&[u8]>, max_body: u64) -> Result<HttpReply, String> {
+    let local_agent;
+    let client = if is_loopback_url(url) {
+        local_agent = loopback_agent(agent.config().timeouts().global);
+        &local_agent
+    } else {
+        agent
+    };
     macro_rules! with_headers {
         ($req:expr) => {{
             let mut r = $req;
@@ -59,11 +91,11 @@ pub fn http_request(agent: &ureq::Agent, method: &str, url: &str, headers: &[(St
     }
     let fail = |e: ureq::Error| format!("{method} {url}: {e}");
     let mut resp = match method {
-        "GET" => with_headers!(agent.get(url)).call().map_err(fail)?,
-        "HEAD" => with_headers!(agent.head(url)).call().map_err(fail)?,
-        "DELETE" => with_headers!(agent.delete(url)).call().map_err(fail)?,
-        "POST" => with_headers!(agent.post(url)).send(body.unwrap_or(&[])).map_err(fail)?,
-        "PUT" => with_headers!(agent.put(url)).send(body.unwrap_or(&[])).map_err(fail)?,
+        "GET" => with_headers!(client.get(url)).call().map_err(fail)?,
+        "HEAD" => with_headers!(client.head(url)).call().map_err(fail)?,
+        "DELETE" => with_headers!(client.delete(url)).call().map_err(fail)?,
+        "POST" => with_headers!(client.post(url)).send(body.unwrap_or(&[])).map_err(fail)?,
+        "PUT" => with_headers!(client.put(url)).send(body.unwrap_or(&[])).map_err(fail)?,
         other => return Err(format!("unsupported method {other}")),
     };
     let status = resp.status().as_u16();

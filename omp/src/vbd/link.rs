@@ -307,6 +307,7 @@ impl Drop for VbdHelper {
 #[derive(Clone, Copy)]
 struct CoupledBody {
     bid: i32,
+    body_idx: usize,
     kind: ColliderKind,
     dims: [f64; 3],
     offset: [f64; 3],
@@ -343,7 +344,12 @@ pub struct VbdRt {
     helper: Option<VbdHelper>,
     instances: Vec<VbdInstance>,
     body_ids: Vec<i32>,
-    body_loads: HashMap<i32, [i32; 6]>,
+    /// Dense body-load Chrono function handles indexed parallel to `body_ids`.
+    body_loads: Vec<Option<[i32; 6]>>,
+    /// Persistent dense kinematic snapshot buffer indexed parallel to `body_ids`.
+    kins: Vec<[f64; 16]>,
+    /// Persistent dense reaction wrench accumulator `(force_w, torque_w)` indexed parallel to `body_ids`.
+    accum: Vec<([f64; 3], [f64; 3])>,
     colliders_buf: Vec<Collider>,
     out: Vec<f64>,
     buf: Arc<Mutex<Vec<f64>>>,
@@ -771,6 +777,7 @@ pub(crate) fn build(
             body_set.insert(bid);
             coupled.push(CoupledBody {
                 bid,
+                body_idx: 0,
                 kind: ckind,
                 dims: cdims,
                 offset: coff,
@@ -869,14 +876,35 @@ pub(crate) fn build(
         });
     }
 
+    let body_ids: Vec<i32> = body_set.into_iter().collect();
+    let body_index: HashMap<i32, usize> = body_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &bid)| (bid, idx))
+        .collect();
+    let mut max_coupled = 0usize;
+    for inst in &mut instances {
+        max_coupled = max_coupled.max(inst.coupled.len());
+        for cb in &mut inst.coupled {
+            cb.body_idx = body_index[&cb.bid];
+        }
+    }
+    let body_loads_dense: Vec<Option<[i32; 6]>> = body_ids
+        .iter()
+        .map(|bid| body_loads.get(bid).copied())
+        .collect();
+    let nb = body_ids.len();
+
     Ok(Some(VbdRt {
         gravity: project.study.gravity,
         mp_base: 0,
         helper,
         instances,
-        body_ids: body_set.into_iter().collect(),
-        body_loads,
-        colliders_buf: Vec::new(),
+        body_ids,
+        body_loads: body_loads_dense,
+        kins: vec![[0.0; 16]; nb],
+        accum: vec![([0.0; 3], [0.0; 3]); nb],
+        colliders_buf: Vec::with_capacity(max_coupled),
         out,
         buf,
     }))
@@ -955,22 +983,16 @@ impl VbdRt {
     /// Steps VBD bodies by `dt` (skipping kinematics at `dt == 0.0`) and pushes exact
     /// opposite contact + friction reaction wrenches onto coupled Chrono rigid bodies.
     pub fn pre_step(&mut self, sim: &mut Sim, dt: f64) -> Result<(), String> {
-        let mut kins: HashMap<i32, [f64; 16]> = HashMap::with_capacity(self.body_ids.len());
-        for &bid in &self.body_ids {
-            kins.insert(bid, sim.body_get(bid));
+        for (slot, &bid) in self.kins.iter_mut().zip(&self.body_ids) {
+            *slot = sim.body_get(bid);
         }
-
-        let mut accum: HashMap<i32, ([f64; 3], [f64; 3])> =
-            HashMap::with_capacity(self.body_loads.len());
-        for &bid in self.body_loads.keys() {
-            accum.insert(bid, ([0.0; 3], [0.0; 3]));
-        }
+        self.accum.fill(([0.0; 3], [0.0; 3]));
 
         for inst in &mut self.instances {
             if dt > 0.0 && dt.is_finite() {
                 self.colliders_buf.clear();
                 for cb in &inst.coupled {
-                    let s = kins.get(&cb.bid).copied().unwrap_or([0.0; 16]);
+                    let s = self.kins[cb.body_idx];
                     let quat = [s[3], s[4], s[5], s[6]];
                     let angvel = [s[10], s[11], s[12]];
                     let r_off_w = qrot(quat, cb.offset);
@@ -1013,17 +1035,16 @@ impl VbdRt {
                     f_sum[0] += f_w[0];
                     f_sum[1] += f_w[1];
                     f_sum[2] += f_w[2];
-                    if let Some((fa, ta)) = accum.get_mut(&cb.bid) {
-                        let s = kins.get(&cb.bid).copied().unwrap_or([0.0; 16]);
-                        let r_off_w = qrot([s[3], s[4], s[5], s[6]], cb.offset);
-                        let t_shift = vcross(r_off_w, f_w);
-                        fa[0] += f_w[0];
-                        fa[1] += f_w[1];
-                        fa[2] += f_w[2];
-                        ta[0] += w[3] + t_shift[0];
-                        ta[1] += w[4] + t_shift[1];
-                        ta[2] += w[5] + t_shift[2];
-                    }
+                    let (fa, ta) = &mut self.accum[cb.body_idx];
+                    let s = self.kins[cb.body_idx];
+                    let r_off_w = qrot([s[3], s[4], s[5], s[6]], cb.offset);
+                    let t_shift = vcross(r_off_w, f_w);
+                    fa[0] += f_w[0];
+                    fa[1] += f_w[1];
+                    fa[2] += f_w[2];
+                    ta[0] += w[3] + t_shift[0];
+                    ta[1] += w[4] + t_shift[1];
+                    ta[2] += w[5] + t_shift[2];
                 }
                 inst.last_stats = stats;
                 inst.last_rigid_f = f_sum;
@@ -1044,10 +1065,11 @@ impl VbdRt {
             o[9] = inst.last_rigid_f[2];
         }
 
-        for (&bid, fns) in &self.body_loads {
-            let s = kins.get(&bid).copied().unwrap_or([0.0; 16]);
+        for (bidx, fns_opt) in self.body_loads.iter().enumerate() {
+            let Some(fns) = fns_opt else { continue };
+            let s = self.kins[bidx];
             let quat = [s[3], s[4], s[5], s[6]];
-            let (f_w, t_w) = accum.get(&bid).copied().unwrap_or(([0.0; 3], [0.0; 3]));
+            let (f_w, t_w) = self.accum[bidx];
             let f_loc = qrot_inv(quat, f_w);
             let t_loc = qrot_inv(quat, t_w);
             for k in 0..3 {
@@ -1060,7 +1082,7 @@ impl VbdRt {
         }
 
         if let Ok(mut b) = self.buf.lock() {
-            *b = self.out.clone();
+            b.clone_from(&self.out);
         }
         Ok(())
     }

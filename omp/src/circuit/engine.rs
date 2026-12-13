@@ -31,16 +31,16 @@
 //! * DC operating point (capacitors open, inductors short) and AC small-signal analysis around it.
 
 use super::control::{hbridge_duties, Controller, CtrlKind, Leg, Meas};
-use crate::model::{CircuitMethod, MIN_CIRCUIT_STEP};
+use crate::model::{CircuitMethod, FnSpec, MIN_CIRCUIT_STEP};
 use super::devices::{SwitchKind, SwitchSpec};
 use super::linalg::{solve_complex_auto, CircuitMatrix, ComplexCircuitMatrix, DEFAULT_SPARSE_THRESHOLD};
 use super::logic::{
     AdcModel, ClockGen, ComparatorModel, DacModel, DffModel, DLatchModel, LogicGateModel, OpAmpModel, PatternGen,
     SchmittModel,
 };
-use super::machines::{y3, Dcm, Im, Pmsm};
+use super::machines::{y3, Dcm, Im, Mech, Pmsm};
 use super::semi::{
-    pnjlim, BjtState, EkvmosState, MnaSink, SatInductorState, ShockleyState, SolenoidState,
+    pnjlim, BjtState, EkvmosState, MnaSink, SatInductorState, ShockleyState, SolenoidEval, SolenoidState,
 };
 use super::thermal::Heat;
 use super::waveform::{pwm_next_edge, Waveform};
@@ -69,6 +69,10 @@ pub struct Src {
     pub ac_mag: f64,
     pub ac_phase: f64,
     pub last: f64,
+    /// Cumulative energy delivered by the source [J], integrated over every accepted micro-step.
+    pub e_del: f64,
+    /// Delivered power at the end of the previous committed stage [W] (for trapezoidal integration).
+    pub p_prev: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1050,16 +1054,743 @@ pub struct Circuit {
     meter_restart: bool,
 }
 
+/// Dynamic scalar state of [`Sw`] for zero-allocation step rollback (omits immutable `SwitchSpec`).
+#[derive(Clone, Copy)]
+struct SwDyn {
+    gate_on: bool,
+    tr_on: bool,
+    d_on: bool,
+    prev_gate_on: bool,
+    prev_d_on: bool,
+    tj: f64,
+    tj_max: f64,
+    foster: [f64; 3],
+    t_case: f64,
+    e_step: f64,
+    r_on: f64,
+    v_ce0: f64,
+    r_ce: f64,
+    vf: f64,
+    rd: f64,
+    v_ds: f64,
+    i_tr: f64,
+    i_d: f64,
+    v_ds_prev: f64,
+    i_tr_prev: f64,
+    i_d_prev: f64,
+    p_cond: f64,
+    e_on: f64,
+    e_off: f64,
+    e_rr: f64,
+    e_cond: f64,
+    v_peak: f64,
+    i_peak: f64,
+    n_unsettled: u64,
+}
+
+impl SwDyn {
+    #[inline]
+    fn from_sw(s: &Sw) -> Self {
+        Self {
+            gate_on: s.gate_on,
+            tr_on: s.tr_on,
+            d_on: s.d_on,
+            prev_gate_on: s.prev_gate_on,
+            prev_d_on: s.prev_d_on,
+            tj: s.tj,
+            tj_max: s.tj_max,
+            foster: s.foster,
+            t_case: s.t_case,
+            e_step: s.e_step,
+            r_on: s.r_on,
+            v_ce0: s.v_ce0,
+            r_ce: s.r_ce,
+            vf: s.vf,
+            rd: s.rd,
+            v_ds: s.v_ds,
+            i_tr: s.i_tr,
+            i_d: s.i_d,
+            v_ds_prev: s.v_ds_prev,
+            i_tr_prev: s.i_tr_prev,
+            i_d_prev: s.i_d_prev,
+            p_cond: s.p_cond,
+            e_on: s.e_on,
+            e_off: s.e_off,
+            e_rr: s.e_rr,
+            e_cond: s.e_cond,
+            v_peak: s.v_peak,
+            i_peak: s.i_peak,
+            n_unsettled: s.n_unsettled,
+        }
+    }
+
+    #[inline]
+    fn restore_to(&self, s: &mut Sw) {
+        s.gate_on = self.gate_on;
+        s.tr_on = self.tr_on;
+        s.d_on = self.d_on;
+        s.prev_gate_on = self.prev_gate_on;
+        s.prev_d_on = self.prev_d_on;
+        s.tj = self.tj;
+        s.tj_max = self.tj_max;
+        s.foster = self.foster;
+        s.t_case = self.t_case;
+        s.e_step = self.e_step;
+        s.r_on = self.r_on;
+        s.v_ce0 = self.v_ce0;
+        s.r_ce = self.r_ce;
+        s.vf = self.vf;
+        s.rd = self.rd;
+        s.v_ds = self.v_ds;
+        s.i_tr = self.i_tr;
+        s.i_d = self.i_d;
+        s.v_ds_prev = self.v_ds_prev;
+        s.i_tr_prev = self.i_tr_prev;
+        s.i_d_prev = self.i_d_prev;
+        s.p_cond = self.p_cond;
+        s.e_on = self.e_on;
+        s.e_off = self.e_off;
+        s.e_rr = self.e_rr;
+        s.e_cond = self.e_cond;
+        s.v_peak = self.v_peak;
+        s.i_peak = self.i_peak;
+        s.n_unsettled = self.n_unsettled;
+    }
+}
+
+/// Dynamic scalar state of [`Mech`] (omits immutable `load: FnSpec`).
+#[derive(Clone, Copy)]
+struct MechDyn {
+    omega: f64,
+    theta: f64,
+    alpha: f64,
+    ext_w0: f64,
+    ext_acc: f64,
+    ext_t0: f64,
+    t_int: f64,
+    te: f64,
+}
+
+impl MechDyn {
+    #[inline]
+    fn from_mech(m: &Mech) -> Self {
+        Self {
+            omega: m.omega,
+            theta: m.theta,
+            alpha: m.alpha,
+            ext_w0: m.ext_w0,
+            ext_acc: m.ext_acc,
+            ext_t0: m.ext_t0,
+            t_int: m.t_int,
+            te: m.te,
+        }
+    }
+
+    #[inline]
+    fn restore_to(&self, m: &mut Mech) {
+        m.omega = self.omega;
+        m.theta = self.theta;
+        m.alpha = self.alpha;
+        m.ext_w0 = self.ext_w0;
+        m.ext_acc = self.ext_acc;
+        m.ext_t0 = self.ext_t0;
+        m.t_int = self.t_int;
+        m.te = self.te;
+    }
+}
+
+/// Dynamic scalar state of [`Dcm`] (omits immutable `mech.load: FnSpec` and `bl_fn`).
+#[derive(Clone, Copy)]
+struct DcmDyn {
+    ra: f64,
+    heat: Option<Heat>,
+    k: f64,
+    mech: MechDyn,
+    i: f64,
+    i_m: f64,
+    vl: f64,
+    te: f64,
+    v: f64,
+    p_el: f64,
+    p_cu: f64,
+}
+
+impl DcmDyn {
+    #[inline]
+    fn from_dcm(m: &Dcm) -> Self {
+        Self {
+            ra: m.ra,
+            heat: m.heat,
+            k: m.k,
+            mech: MechDyn::from_mech(&m.mech),
+            i: m.i,
+            i_m: m.i_m,
+            vl: m.vl,
+            te: m.te,
+            v: m.v,
+            p_el: m.p_el,
+            p_cu: m.p_cu,
+        }
+    }
+
+    #[inline]
+    fn restore_to(&self, m: &mut Dcm) {
+        m.ra = self.ra;
+        m.heat = self.heat;
+        m.k = self.k;
+        self.mech.restore_to(&mut m.mech);
+        m.i = self.i;
+        m.i_m = self.i_m;
+        m.vl = self.vl;
+        m.te = self.te;
+        m.v = self.v;
+        m.p_el = self.p_el;
+        m.p_cu = self.p_cu;
+    }
+}
+
+/// Dynamic state of [`super::cells::Batt`] (omits immutable `ocv: FnSpec` and `Rc` definitions).
+struct BattDyn {
+    soc: f64,
+    r0: f64,
+    rc_rv: Vec<(f64, f64)>,
+    i: f64,
+    v: f64,
+    p_heat: f64,
+    e_heat: f64,
+    ah: f64,
+    e_out: f64,
+    heat: Option<Heat>,
+}
+
+impl BattDyn {
+    fn from_batt(b: &super::cells::Batt) -> Self {
+        Self {
+            soc: b.soc,
+            r0: b.r0,
+            rc_rv: b.rc.iter().map(|k| (k.r, k.v)).collect(),
+            i: b.i,
+            v: b.v,
+            p_heat: b.p_heat,
+            e_heat: b.e_heat,
+            ah: b.ah,
+            e_out: b.e_out,
+            heat: b.heat,
+        }
+    }
+
+    #[inline]
+    fn capture(&mut self, b: &super::cells::Batt) {
+        self.soc = b.soc;
+        self.r0 = b.r0;
+        self.rc_rv.clear();
+        self.rc_rv.extend(b.rc.iter().map(|k| (k.r, k.v)));
+        self.i = b.i;
+        self.v = b.v;
+        self.p_heat = b.p_heat;
+        self.e_heat = b.e_heat;
+        self.ah = b.ah;
+        self.e_out = b.e_out;
+        self.heat = b.heat;
+    }
+
+    #[inline]
+    fn restore_to(&self, b: &mut super::cells::Batt) {
+        b.soc = self.soc;
+        b.r0 = self.r0;
+        for (k, &(r, v)) in b.rc.iter_mut().zip(&self.rc_rv) {
+            k.r = r;
+            k.v = v;
+        }
+        b.i = self.i;
+        b.v = self.v;
+        b.p_heat = self.p_heat;
+        b.e_heat = self.e_heat;
+        b.ah = self.ah;
+        b.e_out = self.e_out;
+        b.heat = self.heat;
+    }
+}
+
+/// Dynamic scalar state of [`super::cells::Tec`].
+#[derive(Clone, Copy)]
+struct TecDyn {
+    t_h: f64,
+    t_c: f64,
+    i: f64,
+    v: f64,
+    q_c: f64,
+    q_h: f64,
+    e_h: f64,
+    e_c: f64,
+    e_el: f64,
+}
+
+impl TecDyn {
+    #[inline]
+    fn from_tec(m: &super::cells::Tec) -> Self {
+        Self { t_h: m.t_h, t_c: m.t_c, i: m.i, v: m.v, q_c: m.q_c, q_h: m.q_h, e_h: m.e_h, e_c: m.e_c, e_el: m.e_el }
+    }
+
+    #[inline]
+    fn restore_to(&self, m: &mut super::cells::Tec) {
+        m.t_h = self.t_h;
+        m.t_c = self.t_c;
+        m.i = self.i;
+        m.v = self.v;
+        m.q_c = self.q_c;
+        m.q_h = self.q_h;
+        m.e_h = self.e_h;
+        m.e_c = self.e_c;
+        m.e_el = self.e_el;
+    }
+}
+
+/// Dynamic scalar state of [`super::cells::Pv`] (omits immutable `irr: FnSpec`).
+#[derive(Clone, Copy)]
+struct PvDyn {
+    g: f64,
+    t_cell: f64,
+    heat: Option<Heat>,
+    iph: f64,
+    i0: f64,
+    a: f64,
+    v0: f64,
+    i_op: f64,
+    g_op: f64,
+    v: f64,
+    i: f64,
+    e: f64,
+}
+
+impl PvDyn {
+    #[inline]
+    fn from_pv(c: &super::cells::Pv) -> Self {
+        Self {
+            g: c.g,
+            t_cell: c.t_cell,
+            heat: c.heat,
+            iph: c.iph,
+            i0: c.i0,
+            a: c.a,
+            v0: c.v0,
+            i_op: c.i_op,
+            g_op: c.g_op,
+            v: c.v,
+            i: c.i,
+            e: c.e,
+        }
+    }
+
+    #[inline]
+    fn restore_to(&self, c: &mut super::cells::Pv) {
+        c.g = self.g;
+        c.t_cell = self.t_cell;
+        c.heat = self.heat;
+        c.iph = self.iph;
+        c.i0 = self.i0;
+        c.a = self.a;
+        c.v0 = self.v0;
+        c.i_op = self.i_op;
+        c.g_op = self.g_op;
+        c.v = self.v;
+        c.i = self.i;
+        c.e = self.e;
+    }
+}
+
+/// Dynamic scalar state of [`SatInductorState`] (omits immutable `BhCurve`/`PchipSpline` tables).
+#[derive(Clone, Copy)]
+struct SatIndDyn {
+    r: f64,
+    heat: Option<Heat>,
+    i_op: f64,
+    psi_op: f64,
+    ld_op: f64,
+    b_op: f64,
+    psi0: f64,
+    psim: f64,
+    vl0: f64,
+    i0: f64,
+    b0: f64,
+    p_cu: f64,
+    p_core: f64,
+    e_cu: f64,
+    e_core: f64,
+}
+
+impl SatIndDyn {
+    #[inline]
+    fn from_sat(s: &SatInductorState) -> Self {
+        Self {
+            r: s.r,
+            heat: s.heat,
+            i_op: s.i_op,
+            psi_op: s.psi_op,
+            ld_op: s.ld_op,
+            b_op: s.b_op,
+            psi0: s.psi0,
+            psim: s.psim,
+            vl0: s.vl0,
+            i0: s.i0,
+            b0: s.b0,
+            p_cu: s.p_cu,
+            p_core: s.p_core,
+            e_cu: s.e_cu,
+            e_core: s.e_core,
+        }
+    }
+
+    #[inline]
+    fn restore_to(&self, s: &mut SatInductorState) {
+        s.r = self.r;
+        s.heat = self.heat;
+        s.i_op = self.i_op;
+        s.psi_op = self.psi_op;
+        s.ld_op = self.ld_op;
+        s.b_op = self.b_op;
+        s.psi0 = self.psi0;
+        s.psim = self.psim;
+        s.vl0 = self.vl0;
+        s.i0 = self.i0;
+        s.b0 = self.b0;
+        s.p_cu = self.p_cu;
+        s.p_core = self.p_core;
+        s.e_cu = self.e_cu;
+        s.e_core = self.e_core;
+    }
+}
+
+/// Dynamic scalar state of [`SolenoidState`] (omits immutable `Lut2d` and `FnSpec` tables).
+#[derive(Clone, Copy)]
+struct SolenoidDyn {
+    r: f64,
+    heat: Option<Heat>,
+    mech: MechDyn,
+    xm: f64,
+    vm: f64,
+    x_stage: f64,
+    i_op: f64,
+    eval: SolenoidEval,
+    psi0: f64,
+    psim: f64,
+    vl0: f64,
+    i0: f64,
+    f_em0: f64,
+    p_cu: f64,
+    e_cu: f64,
+    x_out_warned: bool,
+}
+
+impl SolenoidDyn {
+    #[inline]
+    fn from_sol(s: &SolenoidState) -> Self {
+        Self {
+            r: s.r,
+            heat: s.heat,
+            mech: MechDyn::from_mech(&s.mech),
+            xm: s.xm,
+            vm: s.vm,
+            x_stage: s.x_stage,
+            i_op: s.i_op,
+            eval: s.eval,
+            psi0: s.psi0,
+            psim: s.psim,
+            vl0: s.vl0,
+            i0: s.i0,
+            f_em0: s.f_em0,
+            p_cu: s.p_cu,
+            e_cu: s.e_cu,
+            x_out_warned: s.x_out_warned,
+        }
+    }
+
+    #[inline]
+    fn restore_to(&self, s: &mut SolenoidState) {
+        s.r = self.r;
+        s.heat = self.heat;
+        self.mech.restore_to(&mut s.mech);
+        s.xm = self.xm;
+        s.vm = self.vm;
+        s.x_stage = self.x_stage;
+        s.i_op = self.i_op;
+        s.eval = self.eval;
+        s.psi0 = self.psi0;
+        s.psim = self.psim;
+        s.vl0 = self.vl0;
+        s.i0 = self.i0;
+        s.f_em0 = self.f_em0;
+        s.p_cu = self.p_cu;
+        s.e_cu = self.e_cu;
+        s.x_out_warned = self.x_out_warned;
+    }
+}
+
+/// Compact per-element dynamic snapshot updated in-place across circuit substeps without
+/// deep-cloning immutable heap structures (`Waveform`/`FnSpec`, `BhCurve`, `Lut2d`, `LossSum`,
+/// `PatternGen`, `SwitchSpec`, etc.).
+enum ElemDynState {
+    None,
+    R { r: f64, heat: Option<Heat> },
+    C { v0: f64, vm: f64, i0: f64, i: f64 },
+    Ind { r: [f64; 2], i0: [f64; 2], im: [f64; 2], vl0: [f64; 2], heat: Option<Heat> },
+    Src { last: f64, e_del: f64, p_prev: f64 },
+    Diode { vd: f64, id: f64 },
+    Sw(Box<SwDyn>),
+    AvgLeg(f64),
+    Pmsm(Box<Pmsm>),
+    Im(Box<Im>),
+    Dcm(Box<DcmDyn>),
+    Meter { acc: f64, acc2: f64, e: f64, val: f64, pw: f64 },
+    Batt(Box<BattDyn>),
+    Tec(Box<TecDyn>),
+    Pv(Box<PvDyn>),
+    Mosfet(Box<EkvmosState>),
+    Bjt(Box<BjtState>),
+    Shockley(Box<ShockleyState>),
+    OpAmp(Box<OpAmpModel>),
+    Comparator(Box<ComparatorModel>),
+    Schmitt(Box<SchmittModel>),
+    Gate(Box<LogicGateModel>),
+    Dff(Box<DffModel>),
+    DLatch(Box<DLatchModel>),
+    Adc(Box<AdcModel>),
+    Dac(Box<DacModel>),
+    SatInd(Box<SatIndDyn>),
+    Solenoid(Box<SolenoidDyn>),
+    MagPort { r_th: f64, v_th: f64, i: f64, v: f64 },
+}
+
+impl ElemDynState {
+    fn from_kind(kind: &mut Kind) -> Self {
+        match kind {
+            Kind::R { r, heat, .. } => Self::R { r: *r, heat: *heat },
+            Kind::C { v0, vm, i0, i, .. } => Self::C { v0: *v0, vm: *vm, i0: *i0, i: *i },
+            Kind::Ind(l) => Self::Ind { r: l.r, i0: l.i0, im: l.im, vl0: l.vl0, heat: l.heat },
+            Kind::V(s) | Kind::I(s) => Self::Src { last: s.last, e_del: s.e_del, p_prev: s.p_prev },
+            Kind::Vcvs { .. }
+            | Kind::Vccs { .. }
+            | Kind::Ccvs { .. }
+            | Kind::Cccs { .. }
+            | Kind::Xfmr { .. }
+            | Kind::Zprobe { .. }
+            | Kind::LossSum { .. }
+            | Kind::Clock(_)
+            | Kind::Pattern(_) => Self::None,
+            Kind::Diode { vd, id, .. } => Self::Diode { vd: *vd, id: *id },
+            Kind::Sw(s) => Self::Sw(Box::new(SwDyn::from_sw(s))),
+            Kind::AvgLeg { duty, .. } => Self::AvgLeg(*duty),
+            Kind::Pmsm(m) => {
+                let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
+                let snap = Box::new(m.clone());
+                m.mech.load = saved_load;
+                Self::Pmsm(snap)
+            }
+            Kind::Im(m) => {
+                let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
+                let snap = Box::new(m.clone());
+                m.mech.load = saved_load;
+                Self::Im(snap)
+            }
+            Kind::Dcm(m) => Self::Dcm(Box::new(DcmDyn::from_dcm(m))),
+            Kind::Voltmeter(m) | Kind::Ammeter(m) => {
+                Self::Meter { acc: m.acc, acc2: m.acc2, e: m.e, val: m.val, pw: m.pw }
+            }
+            Kind::Batt(b) => Self::Batt(Box::new(BattDyn::from_batt(b))),
+            Kind::Tec(t) => Self::Tec(Box::new(TecDyn::from_tec(t))),
+            Kind::Pv(c) => Self::Pv(Box::new(PvDyn::from_pv(c))),
+            Kind::Mosfet(m) => Self::Mosfet(Box::new(m.clone())),
+            Kind::Bjt(b) => Self::Bjt(Box::new(b.clone())),
+            Kind::Shockley(s) => Self::Shockley(Box::new(s.clone())),
+            Kind::OpAmp(o) => Self::OpAmp(Box::new(o.clone())),
+            Kind::Comparator(c) => Self::Comparator(Box::new(c.clone())),
+            Kind::Schmitt(s) => Self::Schmitt(Box::new(s.clone())),
+            Kind::Gate(g) => Self::Gate(Box::new(g.clone())),
+            Kind::Dff(d) => Self::Dff(Box::new(d.clone())),
+            Kind::DLatch(l) => Self::DLatch(Box::new(l.clone())),
+            Kind::Adc(a) => Self::Adc(Box::new(a.clone())),
+            Kind::Dac(d) => Self::Dac(Box::new(d.clone())),
+            Kind::SatInd(s) => Self::SatInd(Box::new(SatIndDyn::from_sat(s))),
+            Kind::Solenoid(s) => Self::Solenoid(Box::new(SolenoidDyn::from_sol(s))),
+            Kind::MagPort { r_th, v_th, i, v, .. } => Self::MagPort { r_th: *r_th, v_th: *v_th, i: *i, v: *v },
+        }
+    }
+
+    #[inline]
+    fn capture(&mut self, kind: &mut Kind) {
+        match (self, kind) {
+            (
+                Self::None,
+                Kind::Vcvs { .. }
+                | Kind::Vccs { .. }
+                | Kind::Ccvs { .. }
+                | Kind::Cccs { .. }
+                | Kind::Xfmr { .. }
+                | Kind::Zprobe { .. }
+                | Kind::LossSum { .. }
+                | Kind::Clock(_)
+                | Kind::Pattern(_),
+            ) => {}
+            (Self::R { r: dr, heat: dh }, Kind::R { r, heat, .. }) => {
+                *dr = *r;
+                *dh = *heat;
+            }
+            (Self::C { v0: dv0, vm: dvm, i0: di0, i: di }, Kind::C { v0, vm, i0, i, .. }) => {
+                *dv0 = *v0;
+                *dvm = *vm;
+                *di0 = *i0;
+                *di = *i;
+            }
+            (Self::Ind { r: dr, i0: di0, im: dim, vl0: dvl0, heat: dh }, Kind::Ind(l)) => {
+                *dr = l.r;
+                *di0 = l.i0;
+                *dim = l.im;
+                *dvl0 = l.vl0;
+                *dh = l.heat;
+            }
+            (Self::Src { last, e_del, p_prev }, Kind::V(s) | Kind::I(s)) => {
+                *last = s.last;
+                *e_del = s.e_del;
+                *p_prev = s.p_prev;
+            }
+            (Self::Diode { vd: dvd, id: did }, Kind::Diode { vd, id, .. }) => {
+                *dvd = *vd;
+                *did = *id;
+            }
+            (Self::Sw(dst), Kind::Sw(s)) => **dst = SwDyn::from_sw(s),
+            (Self::AvgLeg(dst), Kind::AvgLeg { duty, .. }) => *dst = *duty,
+            (Self::Pmsm(dst), Kind::Pmsm(m)) => {
+                let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
+                dst.as_mut().clone_from(m);
+                m.mech.load = saved_load;
+            }
+            (Self::Im(dst), Kind::Im(m)) => {
+                let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
+                dst.as_mut().clone_from(m);
+                m.mech.load = saved_load;
+            }
+            (Self::Dcm(dst), Kind::Dcm(m)) => **dst = DcmDyn::from_dcm(m),
+            (Self::Meter { acc, acc2, e, val, pw }, Kind::Voltmeter(m) | Kind::Ammeter(m)) => {
+                *acc = m.acc;
+                *acc2 = m.acc2;
+                *e = m.e;
+                *val = m.val;
+                *pw = m.pw;
+            }
+            (Self::Batt(dst), Kind::Batt(b)) => dst.capture(b),
+            (Self::Tec(dst), Kind::Tec(t)) => **dst = TecDyn::from_tec(t),
+            (Self::Pv(dst), Kind::Pv(c)) => **dst = PvDyn::from_pv(c),
+            (Self::Mosfet(dst), Kind::Mosfet(m)) => **dst = m.clone(),
+            (Self::Bjt(dst), Kind::Bjt(b)) => **dst = b.clone(),
+            (Self::Shockley(dst), Kind::Shockley(s)) => **dst = s.clone(),
+            (Self::OpAmp(dst), Kind::OpAmp(o)) => **dst = o.clone(),
+            (Self::Comparator(dst), Kind::Comparator(c)) => **dst = c.clone(),
+            (Self::Schmitt(dst), Kind::Schmitt(s)) => **dst = s.clone(),
+            (Self::Gate(dst), Kind::Gate(g)) => **dst = g.clone(),
+            (Self::Dff(dst), Kind::Dff(d)) => **dst = d.clone(),
+            (Self::DLatch(dst), Kind::DLatch(l)) => **dst = l.clone(),
+            (Self::Adc(dst), Kind::Adc(a)) => **dst = a.clone(),
+            (Self::Dac(dst), Kind::Dac(d)) => **dst = d.clone(),
+            (Self::SatInd(dst), Kind::SatInd(s)) => **dst = SatIndDyn::from_sat(s),
+            (Self::Solenoid(dst), Kind::Solenoid(s)) => **dst = SolenoidDyn::from_sol(s),
+            (Self::MagPort { r_th: dr, v_th: dv, i: di, v: dvv }, Kind::MagPort { r_th, v_th, i, v, .. }) => {
+                *dr = *r_th;
+                *dv = *v_th;
+                *di = *i;
+                *dvv = *v;
+            }
+            (slot, k) => *slot = Self::from_kind(k),
+        }
+    }
+
+    #[inline]
+    fn restore(&self, kind: &mut Kind) {
+        match (self, kind) {
+            (Self::None, _) => {}
+            (Self::R { r: sr, heat: sh }, Kind::R { r, heat, .. }) => {
+                *r = *sr;
+                *heat = *sh;
+            }
+            (Self::C { v0: sv0, vm: svm, i0: si0, i: si }, Kind::C { v0, vm, i0, i, .. }) => {
+                *v0 = *sv0;
+                *vm = *svm;
+                *i0 = *si0;
+                *i = *si;
+            }
+            (Self::Ind { r: sr, i0: si0, im: sim, vl0: svl0, heat: sh }, Kind::Ind(l)) => {
+                l.r = *sr;
+                l.i0 = *si0;
+                l.im = *sim;
+                l.vl0 = *svl0;
+                l.heat = *sh;
+            }
+            (Self::Src { last, e_del, p_prev }, Kind::V(s) | Kind::I(s)) => {
+                s.last = *last;
+                s.e_del = *e_del;
+                s.p_prev = *p_prev;
+            }
+            (Self::Diode { vd: svd, id: sid }, Kind::Diode { vd, id, .. }) => {
+                *vd = *svd;
+                *id = *sid;
+            }
+            (Self::Sw(src), Kind::Sw(s)) => src.restore_to(s),
+            (Self::AvgLeg(src), Kind::AvgLeg { duty, .. }) => *duty = *src,
+            (Self::Pmsm(src), Kind::Pmsm(m)) => {
+                let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
+                m.clone_from(src);
+                m.mech.load = saved_load;
+            }
+            (Self::Im(src), Kind::Im(m)) => {
+                let saved_load = std::mem::replace(&mut m.mech.load, FnSpec::Const { v: 0.0 });
+                m.clone_from(src);
+                m.mech.load = saved_load;
+            }
+            (Self::Dcm(src), Kind::Dcm(m)) => src.restore_to(m),
+            (Self::Meter { acc, acc2, e, val, pw }, Kind::Voltmeter(m) | Kind::Ammeter(m)) => {
+                m.acc = *acc;
+                m.acc2 = *acc2;
+                m.e = *e;
+                m.val = *val;
+                m.pw = *pw;
+            }
+            (Self::Batt(src), Kind::Batt(b)) => src.restore_to(b),
+            (Self::Tec(src), Kind::Tec(t)) => src.restore_to(t),
+            (Self::Pv(src), Kind::Pv(c)) => src.restore_to(c),
+            (Self::Mosfet(src), Kind::Mosfet(m)) => *m = (**src).clone(),
+            (Self::Bjt(src), Kind::Bjt(b)) => *b = (**src).clone(),
+            (Self::Shockley(src), Kind::Shockley(s)) => *s = (**src).clone(),
+            (Self::OpAmp(src), Kind::OpAmp(o)) => *o = (**src).clone(),
+            (Self::Comparator(src), Kind::Comparator(c)) => *c = (**src).clone(),
+            (Self::Schmitt(src), Kind::Schmitt(s)) => *s = (**src).clone(),
+            (Self::Gate(src), Kind::Gate(g)) => *g = (**src).clone(),
+            (Self::Dff(src), Kind::Dff(d)) => *d = (**src).clone(),
+            (Self::DLatch(src), Kind::DLatch(l)) => *l = (**src).clone(),
+            (Self::Adc(src), Kind::Adc(a)) => *a = (**src).clone(),
+            (Self::Dac(src), Kind::Dac(d)) => *d = (**src).clone(),
+            (Self::SatInd(src), Kind::SatInd(s)) => src.restore_to(s),
+            (Self::Solenoid(src), Kind::Solenoid(s)) => src.restore_to(s),
+            (Self::MagPort { r_th: sr, v_th: sv, i: si, v: svv }, Kind::MagPort { r_th, v_th, i, v, .. }) => {
+                *r_th = *sr;
+                *v_th = *sv;
+                *i = *si;
+                *v = *svv;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// State saved at the start of a step so that a rejected step can be repeated.
 #[derive(Default)]
 struct Snap {
     t: f64,
     x: Vec<f64>,
-    kinds: Vec<Kind>,
+    kinds: Vec<ElemDynState>,
     pmsm_luts: Vec<Option<PmsmLutSnap>>,
     legs: Vec<Leg>,
     gates: Vec<bool>,
-    ctrls: Option<Vec<Controller>>,
+    ctrls_valid: bool,
+    ctrls: Vec<Controller>,
     restart: bool,
     meter_restart: bool,
     h_last: f64,
@@ -2055,7 +2786,7 @@ impl Circuit {
                     if s.mech.ext && (!s.mech.ext_w0.is_finite() || !s.mech.ext_acc.is_finite()) {
                         return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
                     }
-                    s.prepare(t0, h);
+                    s.prepare(t0, h, cf);
                 }
                 Kind::Comparator(c) => c.prepare_step(h),
                 Kind::Schmitt(s) => s.prepare_step(h),
@@ -2154,7 +2885,7 @@ impl Circuit {
                     if s.mech.ext && (!s.mech.ext_w0.is_finite() || !s.mech.ext_acc.is_finite()) {
                         return Err(format!("{}: non-finite external shaft state from mechanics", e.comp));
                     }
-                    s.prepare(t0, eps);
+                    s.prepare(t0, eps, cf);
                 }
                 _ => {}
             }
@@ -2164,13 +2895,13 @@ impl Circuit {
         let solved = self.solve_step(Mode::Tran { h: eps, cf }, t0 + eps, false);
         self.lu_tol = 1e-18;
         solved?;
-        let x = self.x.clone();
+        let x: &[f64] = &self.x;
         let mut impulsive = false;
         for e in self.elems.iter_mut() {
             let br = e.br;
             match &mut e.kind {
                 Kind::C { a, b, c, v0, i0, .. } => {
-                    let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    let v = Self::volt(x, *a) - Self::volt(x, *b);
                     if (v - *v0).abs() > 0.05 * (1.0 + v.abs().max(v0.abs())) {
                         impulsive = true;
                     }
@@ -2179,23 +2910,23 @@ impl Circuit {
                 Kind::Ind(l) => {
                     for w in 0..l.nw {
                         let cur = x[nn - 1 + br + w];
-                        let v = Self::volt(&x, l.p[w]) - Self::volt(&x, l.n[w]);
+                        let v = Self::volt(x, l.p[w]) - Self::volt(x, l.n[w]);
                         l.vl0[w] = v - l.r[w].max(R_MIN) * cur;
                     }
                 }
                 Kind::Dcm(m) => {
                     let cur = x[nn - 1 + br];
-                    let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    let v = Self::volt(x, m.p) - Self::volt(x, m.n);
                     m.vl = v - m.ra * cur - m.k * m.mech.predict(t0, eps);
                 }
-                Kind::Pmsm(m) => m.set_terminal_voltage([Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])]),
-                Kind::Im(m) => m.set_terminal_voltage([Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])]),
+                Kind::Pmsm(m) => m.set_terminal_voltage([Self::volt(x, m.nodes[0]), Self::volt(x, m.nodes[1]), Self::volt(x, m.nodes[2])]),
+                Kind::Im(m) => m.set_terminal_voltage([Self::volt(x, m.nodes[0]), Self::volt(x, m.nodes[1]), Self::volt(x, m.nodes[2])]),
                 Kind::Mosfet(m) => {
                     let v = [
-                        Self::volt(&x, m.nodes[0]),
-                        Self::volt(&x, m.nodes[1]),
-                        Self::volt(&x, m.nodes[2]),
-                        Self::volt(&x, m.nodes[3]),
+                        Self::volt(x, m.nodes[0]),
+                        Self::volt(x, m.nodes[1]),
+                        Self::volt(x, m.nodes[2]),
+                        Self::volt(x, m.nodes[3]),
                     ];
                     let q_old = m.q0;
                     m.refresh_derivs(v, cf);
@@ -2207,9 +2938,9 @@ impl Circuit {
                 }
                 Kind::Bjt(bj) => {
                     let v = [
-                        Self::volt(&x, bj.int_nodes[0]),
-                        Self::volt(&x, bj.int_nodes[1]),
-                        Self::volt(&x, bj.int_nodes[2]),
+                        Self::volt(x, bj.int_nodes[0]),
+                        Self::volt(x, bj.int_nodes[1]),
+                        Self::volt(x, bj.int_nodes[2]),
                     ];
                     let q_old = bj.q0;
                     bj.refresh_derivs(v, cf);
@@ -2221,28 +2952,28 @@ impl Circuit {
                 }
                 Kind::Shockley(s) => {
                     let q_old = s.q0;
-                    s.refresh_derivs(Self::volt(&x, s.a) - Self::volt(&x, s.k), cf);
+                    s.refresh_derivs(Self::volt(x, s.a) - Self::volt(x, s.k), cf);
                     if (s.q_d - q_old).abs() > 0.05 * (1e-13 + s.q_d.abs().max(q_old.abs())) {
                         impulsive = true;
                     }
                 }
                 Kind::SatInd(s) => {
                     let cur = x[nn - 1 + br];
-                    let v = Self::volt(&x, s.p) - Self::volt(&x, s.n);
+                    let v = Self::volt(x, s.p) - Self::volt(x, s.n);
                     s.refresh_derivs(cur, v);
                 }
                 Kind::Solenoid(s) => {
                     let cur = x[nn - 1 + br];
-                    let v = Self::volt(&x, s.p) - Self::volt(&x, s.n);
+                    let v = Self::volt(x, s.p) - Self::volt(x, s.n);
                     s.refresh_derivs(cur, v);
                 }
                 Kind::OpAmp(o) => {
                     let v_nodes = [
-                        Self::volt(&x, o.inp),
-                        Self::volt(&x, o.inm),
-                        Self::volt(&x, o.out),
-                        Self::volt(&x, o.vdd),
-                        Self::volt(&x, o.vss),
+                        Self::volt(x, o.inp),
+                        Self::volt(x, o.inm),
+                        Self::volt(x, o.out),
+                        Self::volt(x, o.vdd),
+                        Self::volt(x, o.vss),
                     ];
                     o.refresh_derivs(v_nodes, x[nn - 1 + br], cf);
                 }
@@ -2250,7 +2981,7 @@ impl Circuit {
                 // (meters do NOT take the artificial eps = 1e-3·h impulse sample — `meter_restart` makes
                 // `commit` integrate the first post-restart stage with its right-endpoint value instead)
                 Kind::Sw(s) => {
-                    let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
+                    let v = Self::volt(x, s.d) - Self::volt(x, s.s);
                     let (i_tr, i_d) = s.currents(v);
                     s.p_cond = (v * i_tr).max(0.0) + (-v * i_d).max(0.0);
                 }
@@ -2437,8 +3168,17 @@ impl Circuit {
         let sn = &mut self.snap;
         sn.t = self.t;
         sn.x.clone_from(&self.x);
-        sn.kinds.clear();
-        sn.kinds.extend(self.elems.iter().map(|e| e.kind.clone()));
+        if sn.kinds.len() != self.elems.len() {
+            sn.kinds.clear();
+            sn.kinds.reserve(self.elems.len());
+            for e in &mut self.elems {
+                sn.kinds.push(ElemDynState::from_kind(&mut e.kind));
+            }
+        } else {
+            for (dst, e) in sn.kinds.iter_mut().zip(&mut self.elems) {
+                dst.capture(&mut e.kind);
+            }
+        }
         sn.pmsm_luts.clear();
         sn.pmsm_luts.extend(self.elems.iter().map(|e| e.pmsm_lut.as_deref().map(PmsmLutRuntime::snap)));
         sn.legs.clone_from(&self.legs);
@@ -2450,7 +3190,10 @@ impl Circuit {
         sn.sl_prev.clone_from(&self.sl_prev);
         sn.prev_valid = self.prev_valid;
         let due = self.ctrls.iter().any(|c| t0 >= c.next_t - tol);
-        sn.ctrls = if due { Some(self.ctrls.clone()) } else { None };
+        sn.ctrls_valid = due;
+        if due {
+            sn.ctrls.clone_from(&self.ctrls);
+        }
     }
 
     fn restore_snapshot(&mut self) {
@@ -2458,7 +3201,7 @@ impl Circuit {
         self.t = sn.t;
         self.x.clone_from(&sn.x);
         for (e, k) in self.elems.iter_mut().zip(&sn.kinds) {
-            e.kind.clone_from(k);
+            k.restore(&mut e.kind);
         }
         for (e, ls) in self.elems.iter_mut().zip(&sn.pmsm_luts) {
             if let (Some(lr), Some(s)) = (e.pmsm_lut.as_deref_mut(), *ls) {
@@ -2473,8 +3216,8 @@ impl Circuit {
         self.sl_cur.clone_from(&sn.sl_cur);
         self.sl_prev.clone_from(&sn.sl_prev);
         self.prev_valid = sn.prev_valid;
-        if let Some(c) = &sn.ctrls {
-            self.ctrls.clone_from(c);
+        if sn.ctrls_valid {
+            self.ctrls.clone_from(&sn.ctrls);
         }
     }
 
@@ -2778,7 +3521,7 @@ impl Circuit {
     /// (companion coefficients `cf`) and advances the time to the end of the stage.
     fn commit(&mut self, h: f64, cf: Coef) {
         let nn = self.n_nodes;
-        let x = self.x.clone();
+        let x: &[f64] = &self.x;
         let t1 = self.t + h;
         let t_amb = self.opts.t_amb;
         // Peak values only from solutions in which the states of the device and of the switches on its series junction
@@ -2790,7 +3533,7 @@ impl Circuit {
         bad.resize(self.elems.len(), false);
         for (i, e) in self.elems.iter().enumerate() {
             if let Kind::Sw(s) = &e.kind {
-                let (m, n) = Self::sw_margins(&x, s);
+                let (m, n) = Self::sw_margins(x, s);
                 bad[i] = m[..n].iter().any(|v| !(*v >= 0.0));
             }
         }
@@ -2801,21 +3544,21 @@ impl Circuit {
             let br = e.br;
             match &mut e.kind {
                 Kind::C { a, b, c, v0, vm, i0, i, .. } => {
-                    let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    let v = Self::volt(x, *a) - Self::volt(x, *b);
                     *i = *c * (cf.a0 * v + cf.a1 * *v0 + cf.a2 * *vm) + cf.b1 * *i0;
                     *vm = *v0;
                     *v0 = v;
                     *i0 = *i;
                 }
                 Kind::R { a, b, r, r0, heat: Some(hh) } => {
-                    let v = Self::volt(&x, *a) - Self::volt(&x, *b);
+                    let v = Self::volt(x, *a) - Self::volt(x, *b);
                     let f = hh.step(v * v / r.max(R_MIN), h, t_amb);
                     *r = *r0 * f;
                 }
                 Kind::Ind(l) => {
                     for w in 0..l.nw {
                         let cur = x[nn - 1 + br + w];
-                        let v = Self::volt(&x, l.p[w]) - Self::volt(&x, l.n[w]);
+                        let v = Self::volt(x, l.p[w]) - Self::volt(x, l.n[w]);
                         l.vl0[w] = v - l.r[w].max(R_MIN) * cur;
                         l.im[w] = l.i0[w];
                         l.i0[w] = cur;
@@ -2826,12 +3569,35 @@ impl Circuit {
                         l.r[0] = l.r0[0] * f;
                     }
                 }
+                Kind::V(s) => {
+                    // Energy delivered into the circuit: E = ∫ (-i_branch) · (v_p - v_n) dt [J].
+                    // On the first stage after a restart/switching discontinuity (`meter_restart`), use the
+                    // post-event right-endpoint power so pre-event topology power is never averaged into the new state.
+                    let p_new = -x[nn - 1 + br] * (Self::volt(x, s.p) - Self::volt(x, s.n));
+                    if meter_restart {
+                        s.e_del += p_new * h;
+                    } else {
+                        s.e_del += 0.5 * (s.p_prev + p_new) * h;
+                    }
+                    s.p_prev = p_new;
+                }
+                Kind::I(s) => {
+                    // Energy delivered into the circuit: E = ∫ i_src · (v_p - v_n) dt [J],
+                    // using `s.last` (the exact current stamped for this stage).
+                    let p_new = s.last * (Self::volt(x, s.p) - Self::volt(x, s.n));
+                    if meter_restart {
+                        s.e_del += p_new * h;
+                    } else {
+                        s.e_del += 0.5 * (s.p_prev + p_new) * h;
+                    }
+                    s.p_prev = p_new;
+                }
                 Kind::Diode { a, k: kk, is, nvt, vd, id } => {
-                    *vd = Self::volt(&x, *a) - Self::volt(&x, *kk);
+                    *vd = Self::volt(x, *a) - Self::volt(x, *kk);
                     *id = *is * ((*vd / *nvt).min(80.0).exp() - 1.0);
                 }
                 Kind::Sw(s) => {
-                    let v = Self::volt(&x, s.d) - Self::volt(&x, s.s);
+                    let v = Self::volt(x, s.d) - Self::volt(x, s.s);
                     let (i_tr, i_d) = s.currents(v);
                     // switching energies at the events of this step
                     let mut e_ev = 0.0;
@@ -2908,7 +3674,7 @@ impl Circuit {
                     s.refresh_params();
                 }
                 Kind::Pmsm(m) => {
-                    let v = [Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])];
+                    let v = [Self::volt(x, m.nodes[0]), Self::volt(x, m.nodes[1]), Self::volt(x, m.nodes[2])];
                     let p_loss = if let Some(lr) = e.pmsm_lut.as_deref_mut() {
                         lr.commit(m, t1, h, v, cf)
                     } else {
@@ -2920,7 +3686,7 @@ impl Circuit {
                     }
                 }
                 Kind::Im(m) => {
-                    let v = [Self::volt(&x, m.nodes[0]), Self::volt(&x, m.nodes[1]), Self::volt(&x, m.nodes[2])];
+                    let v = [Self::volt(x, m.nodes[0]), Self::volt(x, m.nodes[1]), Self::volt(x, m.nodes[2])];
                     m.commit(t1, h, v);
                     if let Some(hh) = &mut m.heat {
                         let f = hh.step(m.p_cu, h, t_amb);
@@ -2930,7 +3696,7 @@ impl Circuit {
                 }
                 Kind::Dcm(m) => {
                     let cur = x[nn - 1 + br];
-                    let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    let v = Self::volt(x, m.p) - Self::volt(x, m.n);
                     let vl = v - m.ra * cur - m.k * m.mech.predict(self.t, h);
                     m.commit(t1, h, v, cur, vl);
                     if let Some(hh) = &mut m.heat {
@@ -2938,7 +3704,7 @@ impl Circuit {
                     }
                 }
                 Kind::Batt(b) => {
-                    let v = Self::volt(&x, b.p) - Self::volt(&x, b.n);
+                    let v = Self::volt(x, b.p) - Self::volt(x, b.n);
                     let q = b.commit(h, x[nn - 1 + br], v);
                     if let Some(hh) = &mut b.heat {
                         let f = hh.step(q / h.max(1e-300), h, t_amb);
@@ -2946,15 +3712,15 @@ impl Circuit {
                     }
                 }
                 Kind::Tec(m) => {
-                    let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    let v = Self::volt(x, m.p) - Self::volt(x, m.n);
                     m.commit(h, x[nn - 1 + br], v);
                 }
                 Kind::Pv(c) => {
-                    let v = Self::volt(&x, c.p) - Self::volt(&x, c.n);
+                    let v = Self::volt(x, c.p) - Self::volt(x, c.n);
                     c.commit(h, v, t_amb);
                 }
                 Kind::Voltmeter(m) => {
-                    let v = Self::volt(&x, m.p) - Self::volt(&x, m.n);
+                    let v = Self::volt(x, m.p) - Self::volt(x, m.n);
                     if meter_restart {
                         // right-endpoint rule on the first stage after a restart avoids mixing
                         // pre-event values or artificial refresh_derivs impulses into running RMS / mean
@@ -2969,7 +3735,7 @@ impl Circuit {
                 }
                 Kind::Ammeter(m) => {
                     let cur = x[nn - 1 + br];
-                    let pw = Self::volt(&x, m.p) * cur;
+                    let pw = Self::volt(x, m.p) * cur;
                     if meter_restart {
                         m.acc += cur * h;
                         m.acc2 += cur * cur * h;
@@ -2984,71 +3750,71 @@ impl Circuit {
                 }
                 Kind::Mosfet(m) => {
                     let v = [
-                        Self::volt(&x, m.nodes[0]),
-                        Self::volt(&x, m.nodes[1]),
-                        Self::volt(&x, m.nodes[2]),
-                        Self::volt(&x, m.nodes[3]),
+                        Self::volt(x, m.nodes[0]),
+                        Self::volt(x, m.nodes[1]),
+                        Self::volt(x, m.nodes[2]),
+                        Self::volt(x, m.nodes[3]),
                     ];
                     m.commit(v, h, cf, t_amb);
                 }
                 Kind::Bjt(bj) => {
                     let v_int = [
-                        Self::volt(&x, bj.int_nodes[0]),
-                        Self::volt(&x, bj.int_nodes[1]),
-                        Self::volt(&x, bj.int_nodes[2]),
+                        Self::volt(x, bj.int_nodes[0]),
+                        Self::volt(x, bj.int_nodes[1]),
+                        Self::volt(x, bj.int_nodes[2]),
                     ];
                     let v_ext = [
-                        Self::volt(&x, bj.nodes[0]),
-                        Self::volt(&x, bj.nodes[1]),
-                        Self::volt(&x, bj.nodes[2]),
+                        Self::volt(x, bj.nodes[0]),
+                        Self::volt(x, bj.nodes[1]),
+                        Self::volt(x, bj.nodes[2]),
                     ];
                     bj.commit(v_int, v_ext, h, cf, t_amb);
                 }
                 Kind::Shockley(s) => {
-                    s.commit(Self::volt(&x, s.a) - Self::volt(&x, s.k), h, cf, t_amb);
+                    s.commit(Self::volt(x, s.a) - Self::volt(x, s.k), h, cf, t_amb);
                 }
                 Kind::OpAmp(o) => {
                     let v_nodes = [
-                        Self::volt(&x, o.inp),
-                        Self::volt(&x, o.inm),
-                        Self::volt(&x, o.out),
-                        Self::volt(&x, o.vdd),
-                        Self::volt(&x, o.vss),
+                        Self::volt(x, o.inp),
+                        Self::volt(x, o.inm),
+                        Self::volt(x, o.out),
+                        Self::volt(x, o.vdd),
+                        Self::volt(x, o.vss),
                     ];
                     o.commit(v_nodes, x[nn - 1 + br], h, cf, t_amb);
                 }
                 Kind::Comparator(c) => {
                     c.commit(
-                        Self::volt(&x, c.inp),
-                        Self::volt(&x, c.inm),
-                        Self::volt(&x, c.out),
-                        Self::volt(&x, c.vdd),
-                        Self::volt(&x, c.vss),
+                        Self::volt(x, c.inp),
+                        Self::volt(x, c.inm),
+                        Self::volt(x, c.out),
+                        Self::volt(x, c.vdd),
+                        Self::volt(x, c.vss),
                         cf,
                     );
                 }
                 Kind::Schmitt(s) => {
                     s.commit(
-                        Self::volt(&x, s.in_pin),
-                        Self::volt(&x, s.out),
-                        Self::volt(&x, s.vdd),
-                        Self::volt(&x, s.vss),
+                        Self::volt(x, s.in_pin),
+                        Self::volt(x, s.out),
+                        Self::volt(x, s.vdd),
+                        Self::volt(x, s.vss),
                         cf,
                     );
                 }
                 Kind::Gate(g) => {
                     let v_in = [
-                        Self::volt(&x, g.inputs[0]),
-                        Self::volt(&x, g.inputs[1]),
-                        Self::volt(&x, g.inputs[2]),
-                        Self::volt(&x, g.inputs[3]),
+                        Self::volt(x, g.inputs[0]),
+                        Self::volt(x, g.inputs[1]),
+                        Self::volt(x, g.inputs[2]),
+                        Self::volt(x, g.inputs[3]),
                     ];
                     g.commit(
                         v_in,
-                        Self::volt(&x, g.en),
-                        Self::volt(&x, g.out),
-                        Self::volt(&x, g.vdd),
-                        Self::volt(&x, g.vss),
+                        Self::volt(x, g.en),
+                        Self::volt(x, g.out),
+                        Self::volt(x, g.vdd),
+                        Self::volt(x, g.vss),
                         h,
                         cf,
                         t_amb,
@@ -3057,10 +3823,10 @@ impl Circuit {
                 Kind::Dff(d) => {
                     d.commit(
                         t1,
-                        [Self::volt(&x, d.d), Self::volt(&x, d.clk), Self::volt(&x, d.rst), Self::volt(&x, d.set)],
-                        [Self::volt(&x, d.q), Self::volt(&x, d.qn)],
-                        Self::volt(&x, d.vdd),
-                        Self::volt(&x, d.vss),
+                        [Self::volt(x, d.d), Self::volt(x, d.clk), Self::volt(x, d.rst), Self::volt(x, d.set)],
+                        [Self::volt(x, d.q), Self::volt(x, d.qn)],
+                        Self::volt(x, d.vdd),
+                        Self::volt(x, d.vss),
                         h,
                         cf,
                         t_amb,
@@ -3068,24 +3834,24 @@ impl Circuit {
                 }
                 Kind::DLatch(l) => {
                     l.commit(
-                        [Self::volt(&x, l.d), Self::volt(&x, l.en), Self::volt(&x, l.rst)],
-                        [Self::volt(&x, l.q), Self::volt(&x, l.qn)],
-                        Self::volt(&x, l.vdd),
-                        Self::volt(&x, l.vss),
+                        [Self::volt(x, l.d), Self::volt(x, l.en), Self::volt(x, l.rst)],
+                        [Self::volt(x, l.q), Self::volt(x, l.qn)],
+                        Self::volt(x, l.vdd),
+                        Self::volt(x, l.vss),
                         h,
                         cf,
                         t_amb,
                     );
                 }
                 Kind::Adc(a) => {
-                    a.commit(t1, Self::volt(&x, a.in_pin), Self::volt(&x, a.vref_n), Self::volt(&x, a.clk), cf);
+                    a.commit(t1, Self::volt(x, a.in_pin), Self::volt(x, a.vref_n), Self::volt(x, a.clk), cf);
                 }
                 Kind::Dac(d) => {
-                    d.commit(Self::volt(&x, d.out), Self::volt(&x, d.vref_n));
+                    d.commit(Self::volt(x, d.out), Self::volt(x, d.vref_n));
                 }
                 Kind::SatInd(s) => {
                     let cur = x[nn - 1 + br];
-                    let v_pn = Self::volt(&x, s.p) - Self::volt(&x, s.n);
+                    let v_pn = Self::volt(x, s.p) - Self::volt(x, s.n);
                     s.commit(cur, v_pn, h, cf, t_amb);
                 }
                 Kind::Solenoid(s) => {
@@ -3094,7 +3860,7 @@ impl Circuit {
                 }
                 Kind::MagPort { p, n, i, v, .. } => {
                     *i = x[nn - 1 + br];
-                    *v = Self::volt(&x, *p) - Self::volt(&x, *n);
+                    *v = Self::volt(x, *p) - Self::volt(x, *n);
                 }
                 _ => {}
             }
@@ -3106,7 +3872,8 @@ impl Circuit {
 
     /// Refreshes the output vector from the element states.
     pub fn collect(&mut self) {
-        let mut o = Vec::with_capacity(self.out.len());
+        let mut o = std::mem::take(&mut self.out);
+        o.clear();
         let t = self.t;
         for e in &self.elems {
             if !e.emit {
@@ -3292,6 +4059,10 @@ impl Circuit {
                     l.im = l.ic;
                     l.vl0 = [0.0; 2];
                 }
+                Kind::V(s) | Kind::I(s) => {
+                    s.e_del = 0.0;
+                    s.p_prev = 0.0;
+                }
                 _ => {}
             }
         }
@@ -3425,6 +4196,12 @@ impl Circuit {
                         Kind::Ammeter(m) if !imp => {
                             m.val = x[nn - 1 + br];
                             m.pw = Self::volt(&x, m.p) * m.val;
+                        }
+                        Kind::V(s) if !imp => {
+                            s.p_prev = -x[nn - 1 + br] * (Self::volt(&x, s.p) - Self::volt(&x, s.n));
+                        }
+                        Kind::I(s) if !imp => {
+                            s.p_prev = s.last * (Self::volt(&x, s.p) - Self::volt(&x, s.n));
                         }
                         Kind::C { i0, i, .. } => *i = *i0,
                         Kind::Sw(s) => {
@@ -3614,6 +4391,8 @@ impl Circuit {
                 }
                 Kind::Solenoid(s) => {
                     let cur = x[nn - 1 + br];
+                    s.xm = s.mech.theta;
+                    s.vm = s.mech.omega;
                     s.x_stage = s.mech.theta;
                     s.update_newton(cur, true);
                     s.psi0 = s.eval.psi;
@@ -3874,6 +4653,14 @@ impl Circuit {
                 Kind::Ammeter(m) => {
                     m.val = x[nn - 1 + br];
                     m.pw = Self::volt(&x, m.p) * m.val;
+                }
+                Kind::V(s) => {
+                    s.e_del = 0.0;
+                    s.p_prev = -x[nn - 1 + br] * (Self::volt(&x, s.p) - Self::volt(&x, s.n));
+                }
+                Kind::I(s) => {
+                    s.e_del = 0.0;
+                    s.p_prev = s.wave.dc_value() * (Self::volt(&x, s.p) - Self::volt(&x, s.n));
                 }
                 _ => {}
             }
@@ -4959,11 +5746,13 @@ pub fn emit(e: &Elem, x: &[f64], nn: usize, t: f64, f: &mut dyn FnMut(&str, &str
             f("voltage", "V", vol(s.p) - vol(s.n));
             f("current", "A", -cur(0));
             f("power delivered", "W", -cur(0) * (vol(s.p) - vol(s.n)));
+            f("energy delivered", "J", s.e_del);
         }
         Kind::I(s) => {
             f("voltage", "V", vol(s.p) - vol(s.n));
             f("current", "A", s.wave.eval(t));
             f("power delivered", "W", s.wave.eval(t) * (vol(s.p) - vol(s.n)));
+            f("energy delivered", "J", s.e_del);
         }
         Kind::Vcvs { p, n, .. } | Kind::Ccvs { p, n, .. } => {
             f("voltage", "V", vol(*p) - vol(*n));
@@ -5350,7 +6139,7 @@ mod tests {
 
     /// 5 V step into R = 1 kΩ, C = 1 µF (τ = 1 ms); nodes: 1 source, 2 capacitor.
     fn rc(opts: Options, h: f64, t_end: f64) -> (f64, Circuit) {
-        let src = Src { p: 1, n: 0, wave: Waveform::Dc(5.0), ac_mag: 0.0, ac_phase: 0.0, last: 5.0 };
+        let src = Src { p: 1, n: 0, wave: Waveform::Dc(5.0), ac_mag: 0.0, ac_phase: 0.0, last: 5.0, e_del: 0.0, p_prev: 0.0 };
         let elems = vec![
             Elem::new("V", "", Kind::V(src)),
             Elem::new("R", "", Kind::R { a: 1, b: 2, r: 1e3, r0: 1e3, heat: None }),
@@ -5373,7 +6162,7 @@ mod tests {
     /// partner are consistent, and a wrong state of one device does not stop the others.
     #[test]
     fn peak_values_per_device_exclude_the_series_partner_of_a_wrong_state() {
-        let vs = |p: usize, v: f64| Kind::V(Src { p, n: 0, wave: Waveform::Dc(v), ac_mag: 0.0, ac_phase: 0.0, last: v });
+        let vs = |p: usize, v: f64| Kind::V(Src { p, n: 0, wave: Waveform::Dc(v), ac_mag: 0.0, ac_phase: 0.0, last: v, e_del: 0.0, p_prev: 0.0 });
         let dio = |d: usize, s: usize| Kind::Sw(Sw::new(d, s, Gate::Off, SwitchSpec::diode(0.7, 0.01), 25.0));
         let elems = vec![
             Elem::new("V1", "", vs(1, 100.0)),
@@ -5426,7 +6215,7 @@ mod tests {
     fn rc_adaptive_error_control() {
         let mut o = opts(CircuitMethod::TrBdf2, 1e-5);
         o.adaptive = true;
-        let src = Src { p: 1, n: 0, wave: Waveform::Dc(5.0), ac_mag: 0.0, ac_phase: 0.0, last: 5.0 };
+        let src = Src { p: 1, n: 0, wave: Waveform::Dc(5.0), ac_mag: 0.0, ac_phase: 0.0, last: 5.0, e_del: 0.0, p_prev: 0.0 };
         let elems = vec![
             Elem::new("V", "", Kind::V(src)),
             Elem::new("R", "", Kind::R { a: 1, b: 2, r: 1e3, r0: 1e3, heat: None }),
@@ -5440,5 +6229,206 @@ mod tests {
         let exact = 5.0 * (1.0 - (-5.0f64).exp());
         assert!((c.x[1] - exact).abs() < 2e-2, "adaptive result {} vs {exact}", c.x[1]);
         assert!(c.stats.steps < 200, "{} steps", c.stats.steps);
+        // Micro-step integrated source energy must match analytic C·V²·(1 - e^{-t/τ}) with no double-counting on retries.
+        let e_exact = 1e-6 * 25.0 * (1.0 - (-5.0f64).exp());
+        let e_del = if let Kind::V(s) = &c.elems[0].kind { s.e_del } else { f64::NAN };
+        assert!((e_del - e_exact).abs() / e_exact < 1e-2, "adaptive source energy {e_del:e} vs {e_exact:e}");
+    }
+
+    /// Snapshot capture and restore preserve all dynamic scalars bit-for-bit on elements carrying
+    /// heap tables/waveforms/switches without reallocating or replacing those immutable heap buffers.
+    #[test]
+    fn snapshot_restore_preserves_dynamic_state_for_heap_elements() {
+        use super::super::cells::{Batt, Rc as BattRc};
+        use super::super::devices::preset;
+        use super::super::semi::{CoreLossParams, PchipSpline, SatIndModel, SatInductorParams};
+
+        let table_wave = Waveform::Func(FnSpec::Table {
+            pts: vec![[0.0, 0.0], [1e-4, 12.0], [5e-3, 12.0]],
+        });
+        let src = Src { p: 1, n: 0, wave: table_wave, ac_mag: 0.0, ac_phase: 0.0, last: 0.0, e_del: 0.0, p_prev: 0.0 };
+
+        let sw_spec = preset("Generic 100 V / 40 A Si MOSFET").expect("MOSFET preset");
+        let mut sw = Sw::new(1, 2, Gate::Off, sw_spec, 25.0);
+        sw.gate_on = true;
+
+        let spline = PchipSpline::new_odd(&[[0.0, 0.0], [1.0, 1e-3], [5.0, 3e-3]], 1e-6).unwrap();
+        let sat_params = SatInductorParams {
+            model: SatIndModel::PsiTable(spline),
+            r0: 0.2,
+            tc_r: 0.00393,
+            t_ref: 25.0,
+            core_loss: CoreLossParams::default(),
+        };
+        let sat = SatInductorState::new(sat_params, 2, 3, 0.0, 25.0);
+
+        let batt = Batt {
+            p: 4,
+            n: 0,
+            ocv: FnSpec::Table { pts: vec![[0.0, 3.0], [1.0, 4.2]] },
+            ns: 3.0,
+            q: 3600.0,
+            soc: 0.8,
+            r0: 0.05,
+            r0_ref: 0.05,
+            rc: vec![BattRc { r: 0.02, r_ref: 0.02, c: 200.0, v: 0.05 }],
+            dudt: 0.0,
+            i: 0.0,
+            v: 0.0,
+            p_heat: 0.0,
+            e_heat: 0.0,
+            ah: 0.0,
+            e_out: 0.0,
+            heat: None,
+        };
+
+        let elems = vec![
+            Elem::new("V_tbl", "", Kind::V(src)),
+            Elem::new("M1", "", Kind::Sw(sw)),
+            Elem::new("L_sat", "", Kind::SatInd(sat)),
+            Elem::new("R_load", "", Kind::R { a: 3, b: 0, r: 10.0, r0: 10.0, heat: None }),
+            Elem::new("B1", "", Kind::Batt(batt)),
+            Elem::new("R_batt", "", Kind::R { a: 4, b: 0, r: 5.0, r0: 5.0, heat: None }),
+            Elem::new("Loss", "", Kind::LossSum { idx: vec![1] }),
+        ];
+
+        let mut c = Circuit::new(5, elems, vec![], vec![], opts(CircuitMethod::TrBdf2, 1e-4)).unwrap();
+        c.init().unwrap();
+        for _ in 0..3 {
+            c.advance(1e-4).unwrap();
+        }
+
+        // Record immutable heap backing pointers before snapshot/restore.
+        let wave_ptr = match &c.elems[0].kind {
+            Kind::V(Src { wave: Waveform::Func(FnSpec::Table { pts }), .. }) => pts.as_ptr(),
+            _ => unreachable!(),
+        };
+        let spline_ptr = match &c.elems[2].kind {
+            Kind::SatInd(s) => match &s.params.model {
+                SatIndModel::PsiTable(sp) => sp.x.as_ptr(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let loss_ptr = match &c.elems[6].kind {
+            Kind::LossSum { idx } => idx.as_ptr(),
+            _ => unreachable!(),
+        };
+
+        let t_ref = c.t;
+        c.take_snapshot(t_ref);
+        let snap_kinds_ptr = c.snap.kinds.as_ptr();
+
+        // Capture expected dynamic states at snapshot time.
+        let (v_last, v_e, v_p) = match &c.elems[0].kind {
+            Kind::V(s) => (s.last, s.e_del, s.p_prev),
+            _ => unreachable!(),
+        };
+        let (sw_tj, sw_ec, sw_vp, sw_gate) = match &c.elems[1].kind {
+            Kind::Sw(s) => (s.tj, s.e_cond, s.v_peak, s.gate_on),
+            _ => unreachable!(),
+        };
+        let (sat_i0, sat_psi0, sat_ecu) = match &c.elems[2].kind {
+            Kind::SatInd(s) => (s.i0, s.psi0, s.e_cu),
+            _ => unreachable!(),
+        };
+        let (b_soc, b_rcv, b_ah) = match &c.elems[4].kind {
+            Kind::Batt(b) => (b.soc, b.rc[0].v, b.ah),
+            _ => unreachable!(),
+        };
+
+        // Run one real stage without overwriting `c.snap` (mutating every dynamic state via MNA solve + commit),
+        // then roll back to `t_ref`.
+        c.run_stage(Coef::be(1e-4), 1e-4, t_ref, t_ref + 1e-4, false).unwrap();
+        assert!(c.t > t_ref);
+        c.restore_snapshot();
+        assert_eq!(c.t, t_ref);
+        match &c.elems[0].kind {
+            Kind::V(s) => {
+                assert_eq!(s.last, v_last);
+                assert_eq!(s.e_del, v_e);
+                assert_eq!(s.p_prev, v_p);
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[1].kind {
+            Kind::Sw(s) => {
+                assert_eq!(s.tj, sw_tj);
+                assert_eq!(s.e_cond, sw_ec);
+                assert_eq!(s.v_peak, sw_vp);
+                assert_eq!(s.gate_on, sw_gate);
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[2].kind {
+            Kind::SatInd(s) => {
+                assert_eq!(s.i0, sat_i0);
+                assert_eq!(s.psi0, sat_psi0);
+                assert_eq!(s.e_cu, sat_ecu);
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[4].kind {
+            Kind::Batt(b) => {
+                assert_eq!(b.soc, b_soc);
+                assert_eq!(b.rc[0].v, b_rcv);
+                assert_eq!(b.ah, b_ah);
+            }
+            _ => unreachable!(),
+        }
+
+        // Re-take snapshot (verifying in-place reuse of `snap.kinds`), perturb scalars, and restore again.
+        c.take_snapshot(t_ref);
+        assert_eq!(c.snap.kinds.as_ptr(), snap_kinds_ptr, "snap.kinds buffer reused in-place");
+
+        if let Kind::V(s) = &mut c.elems[0].kind { s.e_del += 99.0; s.last = -123.0; }
+        if let Kind::Sw(s) = &mut c.elems[1].kind { s.tj = 150.0; s.gate_on = !sw_gate; s.e_cond += 5.0; }
+        if let Kind::SatInd(s) = &mut c.elems[2].kind { s.psi0 = -9.0; s.i0 = 42.0; }
+        if let Kind::Batt(b) = &mut c.elems[4].kind { b.soc = 0.1; b.rc[0].v = 1.23; }
+
+        c.restore_snapshot();
+        assert_eq!(c.t, t_ref);
+        match &c.elems[0].kind {
+            Kind::V(s) => {
+                assert_eq!(s.e_del, v_e);
+                assert_eq!(s.last, v_last);
+                if let Waveform::Func(FnSpec::Table { pts }) = &s.wave {
+                    assert_eq!(pts.as_ptr(), wave_ptr);
+                }
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[1].kind {
+            Kind::Sw(s) => {
+                assert_eq!(s.tj, sw_tj);
+                assert_eq!(s.gate_on, sw_gate);
+                assert_eq!(s.e_cond, sw_ec);
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[2].kind {
+            Kind::SatInd(s) => {
+                assert_eq!(s.psi0, sat_psi0);
+                assert_eq!(s.i0, sat_i0);
+                if let SatIndModel::PsiTable(sp) = &s.params.model {
+                    assert_eq!(sp.x.as_ptr(), spline_ptr);
+                }
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[4].kind {
+            Kind::Batt(b) => {
+                assert_eq!(b.soc, b_soc);
+                assert_eq!(b.rc[0].v, b_rcv);
+            }
+            _ => unreachable!(),
+        }
+        match &c.elems[6].kind {
+            Kind::LossSum { idx } => {
+                assert_eq!(idx.as_ptr(), loss_ptr);
+                assert_eq!(idx.as_slice(), &[1]);
+            }
+            _ => unreachable!(),
+        }
     }
 }

@@ -726,9 +726,10 @@ pub fn solve_pod_steady_with_speeds(spec: &PodNetworkSpec, pump_speeds: &[f64]) 
     let t_dh = spec.plant.t_district_heat_k;
     let t_evap_hp = (t_ret - 5.0).min(t_dh - 5.0).max(250.0);
     let cop_carnot = t_dh / (t_dh - t_evap_hp).max(5.0);
-    let cop_hp = (spec.plant.hp_carnot_eff * cop_carnot).max(1.2);
+    let eta_c = spec.plant.hp_carnot_eff.clamp(0.05, 1.0);
+    let cop_hp = (eta_c * cop_carnot).min(cop_carnot).max(1.05_f64.min(cop_carnot));
     let q_dh = if f_reuse > 0.0 {
-        q_reuse_evap * cop_hp / (cop_hp - 1.0)
+        q_reuse_evap * cop_hp / (cop_hp - 1.0).max(1e-6)
     } else {
         0.0
     };

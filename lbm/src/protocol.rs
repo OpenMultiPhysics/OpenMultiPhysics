@@ -18,6 +18,7 @@ pub fn run_stdio_loop() -> io::Result<()> {
     run_loop(stdin.lock(), io::BufWriter::new(stdout.lock()))
 }
 
+#[derive(Debug)]
 enum FrameErr {
     Framing(String),
     Io(io::Error),
@@ -800,21 +801,36 @@ fn read_f32_payload<R: BufRead>(reader: &mut R, count: usize) -> Result<Vec<f32>
     if count == 0 {
         return Ok(Vec::new());
     }
-    let mut bytes = vec![0_u8; count * 4];
-    match reader.read_exact(&mut bytes) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-            return Err(FrameErr::Framing(format!(
+    #[cfg(target_endian = "little")]
+    {
+        let mut floats = vec![0.0_f32; count];
+        let byte_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut floats);
+        match reader.read_exact(byte_buf) {
+            Ok(()) => Ok(floats),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(FrameErr::Framing(format!(
                 "payload ended early (expected {count} float32)"
-            )));
+            ))),
+            Err(e) => Err(FrameErr::Io(e)),
         }
-        Err(e) => return Err(FrameErr::Io(e)),
     }
-    let floats = bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    Ok(floats)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = vec![0_u8; count * 4];
+        match reader.read_exact(&mut bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return Err(FrameErr::Framing(format!(
+                    "payload ended early (expected {count} float32)"
+                )));
+            }
+            Err(e) => return Err(FrameErr::Io(e)),
+        }
+        let floats = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(floats)
+    }
 }
 
 fn write_f32_le<W: Write>(writer: &mut W, data: &[f32]) -> io::Result<()> {
@@ -999,5 +1015,54 @@ mod tests {
         let mut out = Vec::new();
         run_loop(Cursor::new(&b""[..]), &mut out).unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn protocol_f32_le_roundtrip_and_pipelined_batch_ordering() {
+        let sample: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -42.5,
+            3.1415927,
+            f32::MIN_POSITIVE,
+            1.0e20,
+            -1.0e-20,
+        ];
+        let mut wire = Vec::new();
+        write_f32_le(&mut wire, &sample).unwrap();
+        assert_eq!(wire.len(), sample.len() * 4);
+        let mut cur = Cursor::new(&wire);
+        let decoded = read_f32_payload(&mut cur, sample.len()).unwrap();
+        for (a, b) in sample.iter().zip(decoded.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Verify empty payload reads cleanly without consuming subsequent bytes
+        let mut cur0 = Cursor::new(&b"HELLO\n"[..]);
+        assert!(read_f32_payload(&mut cur0, 0).unwrap().is_empty());
+
+        // Pipelined batch of multiple commands (including binary payload) emits strictly ordered
+        // one-reply-per-command responses in a single stream pass.
+        let mut batch = Vec::new();
+        batch.extend_from_slice(b"HELLO\n");
+        batch.extend_from_slice(b"PROBES 2\n");
+        write_f32_le(&mut batch, &[1.0, 2.0, 0.5, 3.0, 4.0, 0.5]).unwrap();
+        batch.extend_from_slice(b"FARFIELD 0.05 0 0\n");
+        batch.extend_from_slice(b"GFORCE 0 -1e-4 0\n");
+        batch.extend_from_slice(b"HELLO\nQUIT\n");
+
+        let mut out = Vec::new();
+        run_loop(Cursor::new(&batch), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("@@OMP HELLO "));
+        assert_eq!(lines[1], "@@OMP END");
+        assert_eq!(lines[2], "@@OMP ERR PROBES needs INIT first");
+        assert_eq!(lines[3], "@@OMP ERR FARFIELD needs INIT first");
+        assert_eq!(lines[4], "@@OMP ERR GFORCE needs INIT first");
+        assert!(lines[5].starts_with("@@OMP HELLO "));
+        assert_eq!(lines[6], "@@OMP END");
+        assert_eq!(lines.len(), 7);
     }
 }

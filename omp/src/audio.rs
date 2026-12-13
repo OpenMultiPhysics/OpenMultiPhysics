@@ -1269,6 +1269,747 @@ pub fn play(path: &std::path::Path) -> Result<std::process::Child, String> {
     Err(format!("no audio player found ({last}): save the clip as a WAV file instead"))
 }
 
+// ------------------------------------------------------------------------------------ modal impact & machine synthesis
+
+/// A single underdamped linear structural vibration mode used for modal impact audio synthesis.
+///
+/// # Governing equation (SI units)
+/// The unit-impulse displacement / acoustic radiation response of mode $k$ is:
+/// $$h_k(t) = A_k \, e^{-\zeta_k \omega_k t} \sin(\omega_{d,k} t), \quad t \ge 0$$
+/// where $\omega_k = 2\pi f_k$ [rad/s] is the undamped natural angular frequency, $\zeta_k \in (0, 1)$
+/// [-] is the viscous damping ratio, $\omega_{d,k} = \omega_k \sqrt{1 - \zeta_k^2}$ [rad/s] is the
+/// damped natural angular frequency, and $A_k$ [-] is the relative modal excitation gain.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModalResonator {
+    /// Undamped natural frequency $f_k$ [Hz].
+    pub freq_hz: f64,
+    /// Viscous damping ratio $\zeta_k$ [-].
+    pub damping_ratio: f64,
+    /// Relative modal gain $A_k$ [-].
+    pub gain: f64,
+}
+
+/// Bending modes of a thin isotropic steel square plate (Kirchhoff–Love plate theory).
+///
+/// # Governing equation (SI units)
+/// For a simply-supported square plate of thickness $h$ (`thickness_m`) and side length $a$
+/// (`span_m`), with flexural rigidity $D = E h^3 / [12 (1 - \nu^2)]$ [N·m]:
+/// $$f_{m,n} = \frac{\pi h}{2 a^2} (m^2 + n^2) \sqrt{\frac{E}{12 \rho (1 - \nu^2)}} \quad [\mathrm{Hz}]$$
+/// using structural steel properties $E = 205\,\mathrm{GPa}$, $\rho = 7850\,\mathrm{kg/m^3}$,
+/// $\nu = 0.29$ (Leissa, *Vibration of Plates*; Blevins, *Formulas for Natural Frequency and Mode Shape*).
+pub fn steel_plate_modes(thickness_m: f64, span_m: f64) -> Vec<ModalResonator> {
+    const E: f64 = 205.0e9;
+    const RHO: f64 = 7850.0;
+    const NU: f64 = 0.29;
+    let h = thickness_m.max(1e-4);
+    let a = span_m.max(1e-3);
+    let c_plate = (E / (12.0 * RHO * (1.0 - NU * NU))).sqrt();
+    let base = 0.5 * PI * h / (a * a) * c_plate;
+    // Distinct (m, n) mode pairs ordered by (m^2 + n^2)
+    let pairs: [(u32, u32); 8] = [(1, 1), (1, 2), (2, 2), (1, 3), (2, 3), (1, 4), (3, 3), (2, 4)];
+    let f1 = (base * 2.0).max(20.0);
+    let mut modes = Vec::with_capacity(pairs.len());
+    for (idx, (m, n)) in pairs.into_iter().enumerate() {
+        let f = base * (m * m + n * n) as f64;
+        if !(20.0..=18_000.0).contains(&f) {
+            continue;
+        }
+        let zeta = (0.0018 * (1.0 + 0.18 * (f / f1).max(1.0).ln())).clamp(0.0005, 0.05);
+        let gain = 1.0 / (idx as f64 + 1.0).powf(0.65);
+        modes.push(ModalResonator { freq_hz: f, damping_ratio: zeta, gain });
+    }
+    if modes.is_empty() {
+        let f = (base * 2.0).clamp(40.0, 16_000.0);
+        modes.push(ModalResonator { freq_hz: f, damping_ratio: 0.0025, gain: 1.0 });
+    }
+    modes
+}
+
+/// Bending and fundamental longitudinal modes of a free–free cylindrical steel bolt/rod
+/// (Euler–Bernoulli beam theory).
+///
+/// # Governing equations (SI units)
+/// For a circular rod of diameter $d$ (`diameter_m`) and length $L$ (`length_m`) with radius of
+/// gyration $r_g = d / 4$ and longitudinal wave speed $c_L = \sqrt{E / \rho}$:
+/// $$f_{b,n} = \frac{(\beta_n L)^2}{2 \pi L^2} \frac{d}{4} \sqrt{\frac{E}{\rho}}, \qquad
+///   f_{a,1} = \frac{1}{2 L} \sqrt{\frac{E}{\rho}}$$
+/// where $\beta_n L \in \{4.730041, 7.853205, 10.995608, 14.137165, 17.278760\}$ are the roots of
+/// $\cos(\beta L)\cosh(\beta L) = 1$ (Blevins, *Formulas for Natural Frequency and Mode Shape*).
+pub fn steel_bolt_modes(diameter_m: f64, length_m: f64) -> Vec<ModalResonator> {
+    const E: f64 = 205.0e9;
+    const RHO: f64 = 7850.0;
+    const BETAS: [f64; 5] = [4.730041, 7.853205, 10.995608, 14.137165, 17.278760];
+    let d = diameter_m.max(1e-3);
+    let l = length_m.max(5e-3);
+    let c_l = (E / RHO).sqrt();
+    let rg = 0.25 * d;
+    let mut modes = Vec::with_capacity(6);
+    for (idx, &bl) in BETAS.iter().enumerate() {
+        let f = (bl * bl / (2.0 * PI * l * l)) * rg * c_l;
+        if !(20.0..=18_500.0).contains(&f) {
+            continue;
+        }
+        let zeta = (0.0008 + 0.00025 * idx as f64).clamp(0.0004, 0.02);
+        let gain = 1.0 / (idx as f64 + 1.0).powf(0.7);
+        modes.push(ModalResonator { freq_hz: f, damping_ratio: zeta, gain });
+    }
+    let f_axial = c_l / (2.0 * l);
+    if (20.0..=18_500.0).contains(&f_axial) {
+        modes.push(ModalResonator { freq_hz: f_axial, damping_ratio: 0.0006, gain: 0.45 });
+    }
+    if modes.is_empty() {
+        let f = ((BETAS[0] * BETAS[0] / (2.0 * PI * l * l)) * rg * c_l).clamp(200.0, 16_000.0);
+        modes.push(ModalResonator { freq_hz: f, damping_ratio: 0.001, gain: 1.0 });
+    }
+    modes.sort_by(|a, b| a.freq_hz.partial_cmp(&b.freq_hz).unwrap_or(std::cmp::Ordering::Equal));
+    modes
+}
+
+/// Structural enclosure modes of a thin-walled 6061-T6 aluminum housing of characteristic outer
+/// dimension `size_m` [m] (Kirchhoff plate wall panels with aspect ratio $1 : 0.72$).
+///
+/// # Governing equation (SI units)
+/// For panel spans $a = \text{size\_m}$, $b = 0.72\,a$ and representative wall thickness
+/// $h = \mathrm{clamp}(0.025\,a, 1.5\,\mathrm{mm}, 15\,\mathrm{mm})$:
+/// $$f_{m,n} = \frac{\pi h}{2} \left(\frac{m^2}{a^2} + \frac{n^2}{b^2}\right) \sqrt{\frac{E}{12 \rho (1 - \nu^2)}}$$
+/// with $E = 68.9\,\mathrm{GPa}$, $\rho = 2700\,\mathrm{kg/m^3}$, $\nu = 0.33$.
+pub fn aluminum_housing_modes(size_m: f64) -> Vec<ModalResonator> {
+    const E: f64 = 68.9e9;
+    const RHO: f64 = 2700.0;
+    const NU: f64 = 0.33;
+    let a = size_m.max(0.02);
+    let b = 0.72 * a;
+    let h = (0.025 * a).clamp(0.0015, 0.015);
+    let c_plate = (E / (12.0 * RHO * (1.0 - NU * NU))).sqrt();
+    let pairs: [(u32, u32); 8] = [(1, 1), (2, 1), (1, 2), (2, 2), (3, 1), (3, 2), (1, 3), (2, 3)];
+    let mut freqs: Vec<f64> = pairs
+        .iter()
+        .map(|&(m, n)| 0.5 * PI * h * ((m * m) as f64 / (a * a) + (n * n) as f64 / (b * b)) * c_plate)
+        .filter(|f| (20.0..=18_000.0).contains(f))
+        .collect();
+    freqs.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let f1 = freqs.first().copied().unwrap_or(200.0).max(20.0);
+    let mut modes: Vec<ModalResonator> = freqs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let zeta = (0.0045 * (1.0 + 0.25 * (f / f1).max(1.0).ln())).clamp(0.002, 0.06);
+            let gain = 1.0 / (idx as f64 + 1.0).powf(0.6);
+            ModalResonator { freq_hz: f, damping_ratio: zeta, gain }
+        })
+        .collect();
+    if modes.is_empty() {
+        modes.push(ModalResonator { freq_hz: 650.0, damping_ratio: 0.006, gain: 1.0 });
+    }
+    modes
+}
+
+/// A discrete mechanical impact extracted from a contact-force time series.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImpactEvent {
+    /// Peak impact time $t_i$ [s].
+    pub time_s: f64,
+    /// Peak normal contact force $F_{\mathrm{peak}}$ [N].
+    pub peak_force_n: f64,
+    /// Integrated normal impulse $J_i = \int F_n(t)\,dt$ [N·s].
+    pub impulse_ns: f64,
+    /// Contact excursion duration $\tau_c$ [s].
+    pub duration_s: f64,
+    /// Channel / source index for multi-sensor runs.
+    pub source_index: usize,
+}
+
+/// Extracts discrete impact events and peak impulses from a contact normal-force channel
+/// (such as `sensor_contact` `fn` or `|F|`).
+///
+/// Contiguous excursions where $|F_n(t)| \ge \text{threshold\_n}$ are integrated with the
+/// trapezoidal rule to obtain impulse $J_i = \int |F_n|\,dt$ [N·s]. Consecutive impacts separated
+/// by less than `min_gap_s` [s] are merged into a single event preserving the higher peak force
+/// and summed impulse.
+pub fn detect_impact_events(
+    time: &[f64],
+    normal_force_n: &[f64],
+    threshold_n: f64,
+    min_gap_s: f64,
+) -> Vec<ImpactEvent> {
+    let n = time.len().min(normal_force_n.len());
+    if n < 2 {
+        return Vec::new();
+    }
+    let thr = threshold_n.max(1e-9);
+    let gap = min_gap_s.max(0.0);
+    let force = |i: usize| -> f64 {
+        let v = normal_force_n[i];
+        if v.is_finite() { v.abs() } else { 0.0 }
+    };
+
+    let mut events: Vec<ImpactEvent> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if force(i) < thr {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut peak_f = force(i);
+        let mut peak_t = time[i];
+        let mut impulse = 0.0f64;
+        while i + 1 < n && force(i + 1) >= thr {
+            let dt = (time[i + 1] - time[i]).max(0.0);
+            let f0 = force(i);
+            let f1 = force(i + 1);
+            impulse += 0.5 * (f0 + f1) * dt;
+            i += 1;
+            if f1 > peak_f {
+                peak_f = f1;
+                peak_t = time[i];
+            }
+        }
+        let end = i;
+        // Include half-step tails when the excursion is brief or single-sample.
+        let dt_pre = if start > 0 { (time[start] - time[start - 1]).max(0.0) } else { 0.0 };
+        let dt_post = if end + 1 < n { (time[end + 1] - time[end]).max(0.0) } else { 0.0 };
+        let f_start = force(start);
+        let f_end = force(end);
+        let f_pre = if start > 0 { force(start - 1) } else { 0.0 };
+        let f_post = if end + 1 < n { force(end + 1) } else { 0.0 };
+        impulse += 0.5 * (f_pre + f_start) * dt_pre * 0.5 + 0.5 * (f_end + f_post) * dt_post * 0.5;
+        let dur_span = (time[end] - time[start]).max(0.0);
+        let dt_local = if dt_pre > 0.0 && dt_post > 0.0 {
+            0.5 * (dt_pre + dt_post)
+        } else {
+            dt_pre.max(dt_post).max(1e-4)
+        };
+        let duration_s = if dur_span > 0.0 { dur_span } else { dt_local };
+        if impulse <= 0.0 {
+            impulse = 0.5 * peak_f * duration_s;
+        }
+
+        if let Some(last) = events.last_mut()
+            && (peak_t - last.time_s).abs() < gap
+        {
+            if peak_f > last.peak_force_n {
+                last.peak_force_n = peak_f;
+                last.time_s = peak_t;
+            }
+            last.impulse_ns += impulse;
+            last.duration_s = (last.duration_s + duration_s).max(duration_s);
+        } else {
+            events.push(ImpactEvent {
+                time_s: peak_t,
+                peak_force_n: peak_f,
+                impulse_ns: impulse,
+                duration_s,
+                source_index: 0,
+            });
+        }
+        i += 1;
+    }
+    events
+}
+
+/// Synthesizes event-triggered modal impact audio as a 16-bit-ready [`Clip`].
+///
+/// # Governing equation
+/// For each impact event $i$ at time $t_i$ with impulse weight $W_i$ (proportional to `impulse_ns`,
+/// falling back to `peak_force_n`), the synthesized pressure signal is:
+/// $$y(t) = \sum_i W_i \left[ c_H(t - t_i) + \sum_k A_k \, e^{-\zeta_k \omega_k (t - t_i)} \sin\!\big(\omega_{d,k} (t - t_i)\big) \right] u(t - t_i)$$
+/// where $c_H(\tau)$ is a brief Hertzian contact transient ($\tau \in [0, \tau_h]$, $\tau_h \le 1.5\,\mathrm{ms}$)
+/// and $\omega_k = 2\pi f_k$, $\omega_{d,k} = \omega_k \sqrt{1 - \zeta_k^2}$.
+/// The rendered clip is peak-normalized to $-1\,\mathrm{dBFS}$ (`0.891`) for headroom.
+pub fn synthesize_impact_audio(
+    events: &[ImpactEvent],
+    modes: &[ModalResonator],
+    duration_s: f64,
+    sample_rate: u32,
+) -> Clip {
+    let rate = sample_rate.clamp(8_000, 192_000);
+    let fs = rate as f64;
+    let n = ((duration_s.max(0.0) * fs).round() as usize).min(50_000_000);
+    if n == 0 || events.is_empty() || modes.is_empty() {
+        return Clip {
+            rate,
+            samples: vec![0.0; n],
+            peak: 0.0,
+            note: format!("modal impact audio: {} event(s), {} mode(s) (silent)", events.len(), modes.len()),
+            clipped: false,
+        };
+    }
+
+    let mut y = vec![0.0f64; n];
+    let mode_gain_sum: f64 = modes.iter().map(|m| m.gain.abs()).sum::<f64>().max(1e-12);
+    let mut rng = Rng(0xA5A5_1F3B_9C7D_4E21);
+
+    for ev in events {
+        if !ev.time_s.is_finite() || ev.time_s >= duration_s {
+            continue;
+        }
+        let weight = if ev.impulse_ns.is_finite() && ev.impulse_ns > 0.0 {
+            ev.impulse_ns
+        } else if ev.peak_force_n.is_finite() && ev.peak_force_n > 0.0 {
+            ev.peak_force_n
+        } else {
+            continue;
+        };
+        let t0 = ev.time_s.max(0.0);
+        let i0 = (t0 * fs).ceil() as usize;
+        if i0 >= n {
+            continue;
+        }
+
+        // 1. Short Hertzian contact transient burst (half-sine contact force rate + damped micro-click).
+        let tau_h = ev.duration_s.clamp(0.00025, 0.0015);
+        let n_click = ((tau_h * fs).ceil() as usize).min(n - i0);
+        if n_click >= 2 {
+            let click_amp = 0.12 * mode_gain_sum * weight;
+            for k in 0..n_click {
+                let tau = (i0 + k) as f64 / fs - t0;
+                if tau < 0.0 || tau > tau_h {
+                    continue;
+                }
+                let u = tau / tau_h;
+                let env = (PI * u).sin().powi(2);
+                // Force-rate doublet (sin(2*pi*u)) + subtle micro-asperity broadband tick
+                let burst = (2.0 * PI * u).sin() + 0.35 * gauss(&mut rng);
+                y[i0 + k] += click_amp * env * burst;
+            }
+        }
+
+        // 2. Damped sinusoidal modal rings via exact complex phasor recurrence.
+        for m in modes {
+            if !m.freq_hz.is_finite() || m.freq_hz <= 0.0 || m.freq_hz >= 0.49 * fs || m.gain == 0.0 {
+                continue;
+            }
+            let zeta = m.damping_ratio.clamp(1e-5, 0.999);
+            let omega = 2.0 * PI * m.freq_hz;
+            let sigma = zeta * omega;
+            let omega_d = omega * (1.0 - zeta * zeta).sqrt();
+            // Truncate once envelope falls below 1e-4 (-80 dB).
+            let decay_s = (9.21034 / sigma).min(duration_s);
+            let n_ring = ((decay_s * fs).ceil() as usize).min(n - i0);
+            if n_ring == 0 {
+                continue;
+            }
+            let tau0 = i0 as f64 / fs - t0;
+            let env0 = (-sigma * tau0).exp();
+            let (s0, c0) = (omega_d * tau0).sin_cos();
+            let mut re = env0 * c0;
+            let mut im = env0 * s0;
+            let step_env = (-sigma / fs).exp();
+            let (ds, dc) = (omega_d / fs).sin_cos();
+            let step_re = step_env * dc;
+            let step_im = step_env * ds;
+            let amp = weight * m.gain;
+            for sample in &mut y[i0..i0 + n_ring] {
+                *sample += amp * im;
+                let next_re = re * step_re - im * step_im;
+                let next_im = re * step_im + im * step_re;
+                re = next_re;
+                im = next_im;
+            }
+        }
+    }
+
+    let peak = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let scale = if peak > 0.0 { 0.891 / peak } else { 0.0 };
+    let samples: Vec<f32> = y.iter().map(|&v| (v * scale).clamp(-1.0, 1.0) as f32).collect();
+    Clip {
+        rate,
+        samples,
+        peak,
+        note: format!(
+            "modal impact audio: {} event(s), {} mode(s), peak-normalized (-1 dBFS)",
+            events.len(),
+            modes.len()
+        ),
+        clipped: false,
+    }
+}
+
+/// Optional physics-synchronized machine background audio tracks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MachineAudioTrack {
+    /// Rectified welding-arc mains hum (typically 100–120 Hz) plus stochastic arc crackle.
+    ArcWeldHum {
+        t_start: f64,
+        t_end: f64,
+        /// Fundamental hum frequency [Hz] (typically 100.0–120.0 Hz).
+        base_hz: f64,
+        /// Arc plasma crackle / spatter intensity in `[0.0, 1.0]`.
+        crackle: f64,
+    },
+    /// Speed-synchronized electric servo / gearbox whine.
+    ServoWhine {
+        /// Monotonic timestamps [s].
+        speed_times: Vec<f64>,
+        /// Angular speed samples [rad/s] corresponding to `speed_times`.
+        speed_rad_s: Vec<f64>,
+        /// Carrier / base mesh frequency [Hz].
+        base_hz: f64,
+    },
+    /// Compressed-air pneumatic solenoid valve exhaust bursts at discrete trigger times.
+    PneumaticValve {
+        /// Actuation times [s].
+        pulse_times: Vec<f64>,
+    },
+    /// Band-shaped workshop / factory ambient floor.
+    AmbientWorkshop {
+        /// Linear output level in `[0.0, 1.0]`.
+        level: f64,
+    },
+}
+
+/// Synthesizes physics-synchronized industrial machine background tracks into a mono [`Clip`].
+pub fn synthesize_machine_bed(
+    duration_s: f64,
+    sample_rate: u32,
+    tracks: &[MachineAudioTrack],
+) -> Clip {
+    let rate = sample_rate.clamp(8_000, 192_000);
+    let fs = rate as f64;
+    let n = ((duration_s.max(0.0) * fs).round() as usize).min(50_000_000);
+    if n == 0 || tracks.is_empty() {
+        return Clip {
+            rate,
+            samples: vec![0.0; n],
+            peak: 0.0,
+            note: "machine bed: empty".to_string(),
+            clipped: false,
+        };
+    }
+
+    let mut y = vec![0.0f64; n];
+    let mut rng = Rng(0xC0DE_5EED_8123_4567);
+
+    for track in tracks {
+        match track {
+            MachineAudioTrack::ArcWeldHum { t_start, t_end, base_hz, crackle } => {
+                let ts = t_start.max(0.0);
+                let te = t_end.min(duration_s);
+                if !(te > ts) {
+                    continue;
+                }
+                let i0 = (ts * fs).floor() as usize;
+                let i1 = ((te * fs).ceil() as usize).min(n);
+                let f0 = base_hz.clamp(40.0, 400.0);
+                let crk = crackle.clamp(0.0, 1.0);
+                let fade_s = 0.015f64.min(0.25 * (te - ts));
+                let mut lp_noise = 0.0f64;
+                let mut hp_prev = 0.0f64;
+                let mut burst_env = 0.0f64;
+                let decay_burst = (-1.0 / (0.0025 * fs)).exp();
+                let lp_alpha = (-2.0 * PI * 3500.0 / fs).exp();
+                for (k, sample) in y[i0..i1].iter_mut().enumerate() {
+                    let t = (i0 + k) as f64 / fs;
+                    let rel = t - ts;
+                    let rem = te - t;
+                    let env = if fade_s > 0.0 {
+                        let fin = (rel / fade_s).clamp(0.0, 1.0);
+                        let fout = (rem / fade_s).clamp(0.0, 1.0);
+                        (0.5 - 0.5 * (PI * fin.min(fout)).cos()).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let ph = 2.0 * PI * f0 * t;
+                    let hum = 0.45 * ph.sin()
+                        + 0.24 * (2.0 * ph).sin()
+                        + 0.11 * (3.0 * ph).sin()
+                        + 0.05 * (4.0 * ph).sin();
+                    let w = gauss(&mut rng);
+                    lp_noise = lp_alpha * lp_noise + (1.0 - lp_alpha) * w;
+                    let hi = w - hp_prev;
+                    hp_prev = 0.85 * hp_prev + 0.15 * w;
+                    if rng.next() < (180.0 / fs) * crk {
+                        burst_env = (burst_env + 0.8 + 0.6 * rng.next()).min(2.0);
+                    }
+                    burst_env *= decay_burst;
+                    let spatter = crk * (0.14 * lp_noise + 0.28 * burst_env * hi);
+                    *sample += env * (hum + spatter);
+                }
+            }
+            MachineAudioTrack::ServoWhine { speed_times, speed_rad_s, base_hz } => {
+                let m = speed_times.len().min(speed_rad_s.len());
+                if m == 0 {
+                    continue;
+                }
+                let f_base = base_hz.clamp(60.0, 0.35 * fs);
+                let mut phase = 0.0f64;
+                let mut j = 0usize;
+                for (i, sample) in y.iter_mut().enumerate() {
+                    let t = i as f64 / fs;
+                    while j + 2 < m && speed_times[j + 1] < t {
+                        j += 1;
+                    }
+                    let spd = if m == 1 {
+                        speed_rad_s[0].abs()
+                    } else if t <= speed_times[0] {
+                        speed_rad_s[0].abs()
+                    } else if t >= speed_times[m - 1] {
+                        speed_rad_s[m - 1].abs()
+                    } else {
+                        let dt = (speed_times[j + 1] - speed_times[j]).max(1e-12);
+                        let u = ((t - speed_times[j]) / dt).clamp(0.0, 1.0);
+                        (speed_rad_s[j] + u * (speed_rad_s[j + 1] - speed_rad_s[j])).abs()
+                    };
+                    let spd = if spd.is_finite() { spd } else { 0.0 };
+                    let inst_hz = (f_base * (1.0 + 0.12 * spd)).clamp(40.0, 0.42 * fs);
+                    let amp = 0.28 * (spd / (1.5 + spd));
+                    phase += 2.0 * PI * inst_hz / fs;
+                    if phase > 2.0 * PI {
+                        phase -= 2.0 * PI * (phase / (2.0 * PI)).floor();
+                    }
+                    *sample += amp * (phase.sin() + 0.32 * (2.0 * phase).sin() + 0.10 * (3.0 * phase).sin());
+                }
+            }
+            MachineAudioTrack::PneumaticValve { pulse_times } => {
+                let a_lp = (-2.0 * PI * 6500.0 / fs).exp();
+                let a_hp = (-2.0 * PI * 900.0 / fs).exp();
+                for &tp in pulse_times {
+                    if !tp.is_finite() || tp < 0.0 || tp >= duration_s {
+                        continue;
+                    }
+                    let i0 = (tp * fs).floor() as usize;
+                    let pulse_len = ((0.45 * fs).ceil() as usize).min(n.saturating_sub(i0));
+                    let (mut lp, mut hp_x, mut hp_y) = (0.0f64, 0.0f64, 0.0f64);
+                    for k in 0..pulse_len {
+                        let tau = k as f64 / fs;
+                        let atk = (tau / 0.006).clamp(0.0, 1.0);
+                        let env = atk * (-tau / 0.085).exp();
+                        let w = gauss(&mut rng);
+                        lp = a_lp * lp + (1.0 - a_lp) * w;
+                        let hp = lp - hp_x + a_hp * hp_y;
+                        hp_x = lp;
+                        hp_y = hp;
+                        let thump = 0.35 * (-tau / 0.008).exp() * (2.0 * PI * 185.0 * tau).sin();
+                        y[i0 + k] += 0.42 * env * hp + thump;
+                    }
+                }
+            }
+            MachineAudioTrack::AmbientWorkshop { level } => {
+                let lvl = level.clamp(0.0, 1.0);
+                if lvl <= 0.0 {
+                    continue;
+                }
+                let a_lo = (-2.0 * PI * 320.0 / fs).exp();
+                let mut lp = 0.0f64;
+                for (i, sample) in y.iter_mut().enumerate() {
+                    let t = i as f64 / fs;
+                    lp = a_lo * lp + (1.0 - a_lo) * gauss(&mut rng);
+                    let hum = 0.15 * (2.0 * PI * 60.0 * t).sin() + 0.08 * (2.0 * PI * 120.0 * t).sin();
+                    *sample += lvl * (1.8 * lp + hum);
+                }
+            }
+        }
+    }
+
+    let peak = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let scale = if peak > 0.891 { 0.891 / peak } else { 1.0 };
+    let samples: Vec<f32> = y.iter().map(|&v| (v * scale).clamp(-1.0, 1.0) as f32).collect();
+    Clip {
+        rate,
+        samples,
+        peak,
+        note: format!("machine bed: {} track(s)", tracks.len()),
+        clipped: false,
+    }
+}
+
+/// Mixes multiple clips with linear per-clip gains into a single headroom-protected mono [`Clip`].
+///
+/// Tracks with differing sample rates are linearly resampled to the sample rate of the first
+/// non-empty clip. If the summed peak exceeds `-1 dBFS` (`0.891`), the output is scaled uniformly
+/// to prevent clipping.
+pub fn mix_clips(tracks: &[(&Clip, f32)]) -> Clip {
+    let rate = tracks
+        .iter()
+        .find(|(c, _)| c.rate > 0 && !c.samples.is_empty())
+        .map(|(c, _)| c.rate)
+        .unwrap_or(48_000);
+    let max_len = tracks
+        .iter()
+        .map(|(c, _)| {
+            if c.rate == 0 || c.rate == rate {
+                c.samples.len()
+            } else {
+                (c.samples.len() as f64 * rate as f64 / c.rate as f64).round() as usize
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        return Clip { rate, samples: Vec::new(), peak: 0.0, note: "empty mix".into(), clipped: false };
+    }
+
+    let mut acc = vec![0.0f64; max_len];
+    for &(clip, gain) in tracks {
+        if clip.samples.is_empty() || gain == 0.0 || !gain.is_finite() {
+            continue;
+        }
+        let g = gain as f64;
+        if clip.rate == 0 || clip.rate == rate {
+            for (d, &s) in acc.iter_mut().zip(&clip.samples) {
+                *d += g * s as f64;
+            }
+        } else {
+            let ratio = clip.rate as f64 / rate as f64;
+            let src_len = clip.samples.len();
+            let dst_len = ((src_len as f64 / ratio).round() as usize).min(max_len);
+            for (i, d) in acc.iter_mut().enumerate().take(dst_len) {
+                let pos = i as f64 * ratio;
+                let k = (pos.floor() as usize).min(src_len - 1);
+                let frac = pos - k as f64;
+                let s0 = clip.samples[k] as f64;
+                let s1 = clip.samples[(k + 1).min(src_len - 1)] as f64;
+                *d += g * (s0 + frac * (s1 - s0));
+            }
+        }
+    }
+
+    let peak = acc.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let scale = if peak > 0.891 { 0.891 / peak } else { 1.0 };
+    let samples: Vec<f32> = acc.iter().map(|&v| (v * scale).clamp(-1.0, 1.0) as f32).collect();
+    Clip {
+        rate,
+        samples,
+        peak,
+        note: format!("mixed {} clip(s)", tracks.len()),
+        clipped: false,
+    }
+}
+
+/// Configuration for [`synthesize_case_impact_wav`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImpactSynthConfig {
+    /// Output sample rate [Hz] (default: 48 000 Hz).
+    pub sample_rate: u32,
+    /// Minimum normal contact force [N] to register an impact (default: 5.0 N).
+    pub force_threshold_n: f64,
+    /// Minimum gap between consecutive impacts [s] (default: 0.02 s).
+    pub min_gap_s: f64,
+    /// Optional substring / name filter on `ChannelMeta::comp` (`None` scans all contact sensors).
+    pub component_filter: Option<String>,
+    /// Structural modal resonators excited by impacts (default: 5 mm × 0.35 m steel plate).
+    pub modes: Vec<ModalResonator>,
+    /// Extra tail time [s] appended after simulation end for modal decay (default: 0.5 s).
+    pub tail_s: f64,
+    /// Optional physics-synchronized machine background tracks mixed underneath the impacts.
+    pub machine_tracks: Vec<MachineAudioTrack>,
+    /// Mix gain for the modal impact track (default: 1.0).
+    pub impact_gain: f32,
+    /// Mix gain for the machine background bed (default: 0.35).
+    pub machine_gain: f32,
+}
+
+impl Default for ImpactSynthConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            force_threshold_n: 5.0,
+            min_gap_s: 0.02,
+            component_filter: None,
+            modes: steel_plate_modes(0.005, 0.35),
+            tail_s: 0.5,
+            machine_tracks: Vec::new(),
+            impact_gain: 1.0,
+            machine_gain: 0.35,
+        }
+    }
+}
+
+/// One-call helper: extracts contact-force impact events from `res`, synthesizes modal impact audio
+/// (plus optional machine bed tracks), and writes a 16-bit mono PCM WAV file at `path`.
+///
+/// Returns the number of detected impact events.
+pub fn synthesize_case_impact_wav(
+    res: &CaseResult,
+    path: &std::path::Path,
+    cfg: &ImpactSynthConfig,
+) -> Result<usize, String> {
+    let t_end = res
+        .time
+        .last()
+        .copied()
+        .or_else(|| res.frames.last().map(|f| f.t))
+        .unwrap_or(1.0)
+        .max(0.0);
+    let duration_s = (t_end + cfg.tail_s.max(0.0)).max(0.1);
+
+    let comp_matches = |comp: &str| -> bool {
+        match cfg.component_filter.as_deref() {
+            None | Some("") => true,
+            Some(f) => comp.eq_ignore_ascii_case(f) || comp.to_ascii_lowercase().contains(&f.to_ascii_lowercase()),
+        }
+    };
+
+    let mut events: Vec<ImpactEvent> = Vec::new();
+    let mut matched_direct = false;
+    for (idx, ch) in res.channels.iter().enumerate() {
+        if !comp_matches(&ch.comp) || ch.unit != "N" {
+            continue;
+        }
+        let low = ch.name.to_ascii_lowercase();
+        let is_normal = low == "fn"
+            || low == "|f|"
+            || low == "f_n"
+            || low.contains("normal force")
+            || low.contains("contact force")
+            || (low.contains("contact") && low.contains("force"));
+        if !is_normal {
+            continue;
+        }
+        let Some(series) = res.data.get(idx) else { continue };
+        matched_direct = true;
+        let mut evs = detect_impact_events(&res.time, series, cfg.force_threshold_n, cfg.min_gap_s);
+        for e in &mut evs {
+            e.source_index = idx;
+        }
+        events.extend(evs);
+    }
+
+    // Fallback: if no `fn`/`|F|` channel exists, combine any `(fx, fy, fz)` triplet in N.
+    if !matched_direct && !res.time.is_empty() {
+        let mut comps: Vec<String> = res
+            .channels
+            .iter()
+            .filter(|c| comp_matches(&c.comp) && c.unit == "N" && matches!(c.name.as_str(), "fx" | "fy" | "fz"))
+            .map(|c| c.comp.clone())
+            .collect();
+        comps.sort();
+        comps.dedup();
+        for comp in comps {
+            let find = |n: &str| {
+                res.channels
+                    .iter()
+                    .position(|c| c.comp == comp && c.name == n && c.unit == "N")
+                    .and_then(|i| res.data.get(i))
+            };
+            if let (Some(fx), Some(fy), Some(fz)) = (find("fx"), find("fy"), find("fz")) {
+                let len = fx.len().min(fy.len()).min(fz.len()).min(res.time.len());
+                let mag: Vec<f64> = (0..len)
+                    .map(|k| (fx[k] * fx[k] + fy[k] * fy[k] + fz[k] * fz[k]).sqrt())
+                    .collect();
+                events.extend(detect_impact_events(&res.time[..len], &mag, cfg.force_threshold_n, cfg.min_gap_s));
+            }
+        }
+    }
+
+    events.sort_by(|a, b| a.time_s.partial_cmp(&b.time_s).unwrap_or(std::cmp::Ordering::Equal));
+    let modes = if cfg.modes.is_empty() { steel_plate_modes(0.005, 0.35) } else { cfg.modes.clone() };
+    let impact_clip = synthesize_impact_audio(&events, &modes, duration_s, cfg.sample_rate);
+    let final_clip = if cfg.machine_tracks.is_empty() {
+        impact_clip
+    } else {
+        let bed = synthesize_machine_bed(duration_s, cfg.sample_rate, &cfg.machine_tracks);
+        mix_clips(&[(&impact_clip, cfg.impact_gain), (&bed, cfg.machine_gain)])
+    };
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    write_wav(path, &final_clip)?;
+    Ok(events.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,5 +2044,112 @@ mod tests {
         let b = wav_bytes(&c);
         assert_eq!(b.len(), 64);
         assert_eq!(&b[0..4], b"RIFF");
+    }
+
+    #[test]
+    fn modal_impact_peak_frequency_and_energy_decay_match_theory() {
+        // Single resonator at f_k = 1200 Hz, zeta = 0.004 struck at t = 0.05 s.
+        let f_k = 1200.0;
+        let zeta = 0.004;
+        let rate = 48_000u32;
+        let ev = ImpactEvent {
+            time_s: 0.05,
+            peak_force_n: 200.0,
+            impulse_ns: 0.2,
+            duration_s: 0.0005,
+            source_index: 0,
+        };
+        let mode = ModalResonator { freq_hz: f_k, damping_ratio: zeta, gain: 1.0 };
+        let clip = synthesize_impact_audio(&[ev], &[mode], 0.5, rate);
+        assert_eq!(clip.rate, rate);
+        assert_eq!(clip.samples.len(), 24_000);
+
+        // 1. Verify peak frequency via radix-2 DFT after the short (< 2 ms) Hertzian click.
+        let start = (0.06 * rate as f64) as usize;
+        let n_fft = 16_384usize;
+        let mut buf: Vec<C> = (0..n_fft)
+            .map(|k| C::new(clip.samples.get(start + k).copied().unwrap_or(0.0) as f64, 0.0))
+            .collect();
+        fft(&mut buf, false);
+        let (peak_bin, _) = buf[1..n_fft / 2]
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.norm().partial_cmp(&b.norm()).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap();
+        let f_peak = (peak_bin + 1) as f64 * rate as f64 / n_fft as f64;
+        let f_d = f_k * (1.0 - zeta * zeta).sqrt();
+        let bin_hz = rate as f64 / n_fft as f64;
+        assert!(
+            (f_peak - f_d).abs() <= 1.5 * bin_hz,
+            "DFT peak {f_peak:.2} Hz should match damped modal freq {f_d:.2} Hz (bin {bin_hz:.2} Hz)"
+        );
+
+        // 2. Verify short-time energy decays as exp(-2 * zeta * omega * dt).
+        let win = (0.02 * rate as f64) as usize; // 20 ms = 24 exact cycles of 1200 Hz
+        let i1 = (0.08 * rate as f64) as usize;
+        let i2 = (0.14 * rate as f64) as usize; // dt = 0.06 s
+        let energy = |idx: usize| -> f64 {
+            clip.samples[idx..idx + win].iter().map(|&s| (s as f64) * (s as f64)).sum()
+        };
+        let ratio = energy(i2) / energy(i1);
+        let omega = 2.0 * PI * f_k;
+        let expected = (-2.0 * zeta * omega * 0.06).exp();
+        assert!(
+            (ratio - expected).abs() / expected < 0.03,
+            "energy decay ratio {ratio:.5} vs theoretical exp(-2*zeta*omega*dt) = {expected:.5}"
+        );
+    }
+
+    #[test]
+    fn detect_impacts_and_synthesize_case_wav() {
+        let dt = 0.001;
+        let n = 400;
+        let time: Vec<f64> = (0..n).map(|i| i as f64 * dt).collect();
+        let mut fn_n = vec![0.0; n];
+        // Two separated impacts at t = 0.08 s and t = 0.24 s
+        fn_n[79] = 40.0;
+        fn_n[80] = 120.0;
+        fn_n[81] = 35.0;
+        fn_n[239] = 60.0;
+        fn_n[240] = 210.0;
+        fn_n[241] = 50.0;
+
+        let events = detect_impact_events(&time, &fn_n, 10.0, 0.02);
+        assert_eq!(events.len(), 2);
+        assert!((events[0].time_s - 0.08).abs() < 1e-6);
+        assert!((events[0].peak_force_n - 120.0).abs() < 1e-6);
+        assert!((events[1].time_s - 0.24).abs() < 1e-6);
+        assert!(events[1].impulse_ns > events[0].impulse_ns);
+
+        // Verify analytic presets return physically ordered audible modes.
+        let plate = steel_plate_modes(0.006, 0.4);
+        let bolt = steel_bolt_modes(0.010, 0.08);
+        let housing = aluminum_housing_modes(0.25);
+        assert!(!plate.is_empty() && !bolt.is_empty() && !housing.is_empty());
+        assert!(plate.windows(2).all(|w| w[0].freq_hz <= w[1].freq_hz));
+
+        // Verify machine bed & mixing + case WAV export.
+        let mut res = crate::run::empty_result(&crate::model::Project::default(), 0);
+        res.time = time;
+        res.channels.push(crate::run::ChannelMeta { comp: "gripper_contact".into(), name: "fn".into(), unit: "N".into() });
+        res.data.push(fn_n);
+
+        let cfg = ImpactSynthConfig {
+            sample_rate: 16_000,
+            tail_s: 0.1,
+            machine_tracks: vec![
+                MachineAudioTrack::ArcWeldHum { t_start: 0.05, t_end: 0.3, base_hz: 120.0, crackle: 0.5 },
+                MachineAudioTrack::ServoWhine { speed_times: vec![0.0, 0.2, 0.4], speed_rad_s: vec![0.0, 6.0, 0.0], base_hz: 600.0 },
+                MachineAudioTrack::PneumaticValve { pulse_times: vec![0.15] },
+                MachineAudioTrack::AmbientWorkshop { level: 0.04 },
+            ],
+            ..Default::default()
+        };
+        let wav_path = std::env::temp_dir().join(format!("omp_audio_impact_test_{}.wav", std::process::id()));
+        let count = synthesize_case_impact_wav(&res, &wav_path, &cfg).expect("write impact wav");
+        assert_eq!(count, 2);
+        let bytes = std::fs::read(&wav_path).expect("read wav");
+        let _ = std::fs::remove_file(&wav_path);
+        assert!(bytes.len() > 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE");
     }
 }

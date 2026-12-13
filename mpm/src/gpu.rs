@@ -6,7 +6,7 @@
 //! - Falls back to `Atomic<u32>` IEEE-754 CAS float addition (`atomic_add_f32_cas`) on
 //!   adapters without native `f32` atomics (DX12, older Vulkan, WGSL software adapters).
 //!
-//! Every kernel binds at most 5 storage buffers to stay strictly within WGSL
+//! Every kernel binds at most 6 storage buffers to stay strictly within WGSL
 //! `max_storage_buffers_per_shader_stage` (`8`).
 
 use cubecl::prelude::*;
@@ -22,6 +22,8 @@ const WORKGROUP_128: u32 = 128;
 const WORKGROUP_256: u32 = 256;
 const MAX_GRID_X: u32 = 32768;
 const NON_FINITE_SENTINEL_BITS: u32 = 0x7FC0_0000;
+const P2G_INVALID_KEY: u32 = 0xFFFF_FFFF;
+const PCG_CHECK_INTERVAL: usize = 32;
 
 pub const MAT_SAND: u32 = 0;
 pub const MAT_SNOW: u32 = 1;
@@ -646,129 +648,372 @@ pub fn mpm_p2g_native_kernel(
     #[comptime] mat_code: u32,
 ) {
     let p_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_128) + UNIT_POS;
-    if p_u32 >= np {
-        terminate!();
-    }
+    let active = p_u32 < np;
+    let up = UNIT_POS as usize;
     let np_u = np as usize;
-    let p = p_u32 as usize;
-    let n_nodes = (nx as usize) * (ny as usize) * (nz as usize);
-
-    let px = p_xv[p];
-    let py = p_xv[np_u + p];
-    let pz = p_xv[2usize * np_u + p];
-    let vx = p_xv[3usize * np_u + p];
-    let vy = p_xv[4usize * np_u + p];
-    let vz = p_xv[5usize * np_u + p];
-    let mp = p_mjp[p];
-    let jpp = p_mjp[np_u + p];
-
-    let mut c_arr = Array::<f32>::new(9usize);
-    for m in 0usize..9usize {
-        c_arr[m] = p_c[m * np_u + p];
-    }
-
-    let mut tau = Array::<f32>::new(9usize);
-    if comptime!(mat_code == MAT_SAND || mat_code == MAT_SNOW) {
-        let t00 = p_ftau[9usize * np_u + p];
-        let t11 = p_ftau[10usize * np_u + p];
-        let t22 = p_ftau[11usize * np_u + p];
-        let t01 = p_ftau[12usize * np_u + p];
-        let t02 = p_ftau[13usize * np_u + p];
-        let t12 = p_ftau[14usize * np_u + p];
-        tau[0usize] = t00;
-        tau[1usize] = t01;
-        tau[2usize] = t02;
-        tau[3usize] = t01;
-        tau[4usize] = t11;
-        tau[5usize] = t12;
-        tau[6usize] = t02;
-        tau[7usize] = t12;
-        tau[8usize] = t22;
-    } else {
-        let mut f_arr = Array::<f32>::new(9usize);
-        for m in 0usize..9usize {
-            f_arr[m] = p_ftau[m * np_u + p];
-        }
-        compute_tau_cube(
-            &f_arr,
-            &c_arr,
-            jpp,
-            mu0,
-            lam0,
-            bulk,
-            viscosity,
-            &mut tau,
-            mat_code,
-        );
-    }
-
-    let stress_scale = 4.0_f32 * dt * inv_dx * inv_dx * vol0;
-    let mut q = Array::<f32>::new(9usize);
-    for m in 0usize..9usize {
-        q[m] = mp * c_arr[m] - stress_scale * tau[m];
-    }
-    let mvx = mp * vx;
-    let mvy = mp * vy;
-    let mvz = mp * vz;
-
-    let upx = (px - ox) * inv_dx;
-    let upy = (py - oy) * inv_dx;
-    let upz = (pz - oz) * inv_dx;
-    let bx = (upx - 0.5_f32).floor() as i32;
-    let by = (upy - 0.5_f32).floor() as i32;
-    let bz = (upz - 0.5_f32).floor() as i32;
-
-    let fx = upx - (bx as f32);
-    let fy = upy - (by as f32);
-    let fz = upz - (bz as f32);
-    let mut wx = Array::<f32>::new(3usize);
-    let mut wy = Array::<f32>::new(3usize);
-    let mut wz = Array::<f32>::new(3usize);
-    wx[0usize] = 0.5_f32 * (1.5_f32 - fx) * (1.5_f32 - fx);
-    wx[1usize] = 0.75_f32 - (fx - 1.0_f32) * (fx - 1.0_f32);
-    wx[2usize] = 0.5_f32 * (fx - 0.5_f32) * (fx - 0.5_f32);
-    wy[0usize] = 0.5_f32 * (1.5_f32 - fy) * (1.5_f32 - fy);
-    wy[1usize] = 0.75_f32 - (fy - 1.0_f32) * (fy - 1.0_f32);
-    wy[2usize] = 0.5_f32 * (fy - 0.5_f32) * (fy - 0.5_f32);
-    wz[0usize] = 0.5_f32 * (1.5_f32 - fz) * (1.5_f32 - fz);
-    wz[1usize] = 0.75_f32 - (fz - 1.0_f32) * (fz - 1.0_f32);
-    wz[2usize] = 0.5_f32 * (fz - 0.5_f32) * (fz - 0.5_f32);
-
     let nx_i = nx as i32;
     let ny_i = ny as i32;
     let nz_i = nz as i32;
     let ny_u = ny as usize;
     let nz_u = nz as usize;
+    let n_nodes = (nx as usize) * ny_u * nz_u;
 
-    for i in 0usize..3usize {
-        let ix = bx + (i as i32);
-        if ix >= 0_i32 && ix < nx_i {
-            let dpx = ((ix as f32) - upx) * dx;
+    let mut mp = 0.0_f32;
+    let mut mvx = 0.0_f32;
+    let mut mvy = 0.0_f32;
+    let mut mvz = 0.0_f32;
+    let mut upx = 0.0_f32;
+    let mut upy = 0.0_f32;
+    let mut upz = 0.0_f32;
+    let mut bx = 0_i32;
+    let mut by = 0_i32;
+    let mut bz = 0_i32;
+    let mut q = Array::<f32>::new(9usize);
+    let mut wx = Array::<f32>::new(3usize);
+    let mut wy = Array::<f32>::new(3usize);
+    let mut wz = Array::<f32>::new(3usize);
+    let inv_key = P2G_INVALID_KEY;
+    let mut key = 0xFFFF_FFFF_u32;
+
+    if active {
+        let p = p_u32 as usize;
+        let px = p_xv[p];
+        let py = p_xv[np_u + p];
+        let pz = p_xv[2usize * np_u + p];
+        let vx = p_xv[3usize * np_u + p];
+        let vy = p_xv[4usize * np_u + p];
+        let vz = p_xv[5usize * np_u + p];
+        mp = p_mjp[p];
+        let mut jpp = 1.0_f32;
+        if comptime!(mat_code == MAT_VISCOUS) {
+            jpp = p_mjp[np_u + p];
+        }
+
+        let mut c_arr = Array::<f32>::new(9usize);
+        for m in 0usize..9usize {
+            c_arr[m] = p_c[m * np_u + p];
+        }
+
+        let mut tau = Array::<f32>::new(9usize);
+        if comptime!(mat_code == MAT_SAND || mat_code == MAT_SNOW) {
+            let t00 = p_ftau[9usize * np_u + p];
+            let t11 = p_ftau[10usize * np_u + p];
+            let t22 = p_ftau[11usize * np_u + p];
+            let t01 = p_ftau[12usize * np_u + p];
+            let t02 = p_ftau[13usize * np_u + p];
+            let t12 = p_ftau[14usize * np_u + p];
+            tau[0usize] = t00;
+            tau[1usize] = t01;
+            tau[2usize] = t02;
+            tau[3usize] = t01;
+            tau[4usize] = t11;
+            tau[5usize] = t12;
+            tau[6usize] = t02;
+            tau[7usize] = t12;
+            tau[8usize] = t22;
+        } else {
+            let mut f_arr = Array::<f32>::new(9usize);
+            for m in 0usize..9usize {
+                f_arr[m] = p_ftau[m * np_u + p];
+            }
+            compute_tau_cube(
+                &f_arr,
+                &c_arr,
+                jpp,
+                mu0,
+                lam0,
+                bulk,
+                viscosity,
+                &mut tau,
+                mat_code,
+            );
+        }
+
+        let stress_scale = 4.0_f32 * dt * inv_dx * inv_dx * vol0;
+        for m in 0usize..9usize {
+            q[m] = mp * c_arr[m] - stress_scale * tau[m];
+        }
+        mvx = mp * vx;
+        mvy = mp * vy;
+        mvz = mp * vz;
+
+        upx = (px - ox) * inv_dx;
+        upy = (py - oy) * inv_dx;
+        upz = (pz - oz) * inv_dx;
+        bx = (upx - 0.5_f32).floor() as i32;
+        by = (upy - 0.5_f32).floor() as i32;
+        bz = (upz - 0.5_f32).floor() as i32;
+
+        let fx = upx - (bx as f32);
+        let fy = upy - (by as f32);
+        let fz = upz - (bz as f32);
+        wx[0usize] = 0.5_f32 * (1.5_f32 - fx) * (1.5_f32 - fx);
+        wx[1usize] = 0.75_f32 - (fx - 1.0_f32) * (fx - 1.0_f32);
+        wx[2usize] = 0.5_f32 * (fx - 0.5_f32) * (fx - 0.5_f32);
+        wy[0usize] = 0.5_f32 * (1.5_f32 - fy) * (1.5_f32 - fy);
+        wy[1usize] = 0.75_f32 - (fy - 1.0_f32) * (fy - 1.0_f32);
+        wy[2usize] = 0.5_f32 * (fy - 0.5_f32) * (fy - 0.5_f32);
+        wz[0usize] = 0.5_f32 * (1.5_f32 - fz) * (1.5_f32 - fz);
+        wz[1usize] = 0.75_f32 - (fz - 1.0_f32) * (fz - 1.0_f32);
+        wz[2usize] = 0.5_f32 * (fz - 0.5_f32) * (fz - 0.5_f32);
+
+        if bx >= 0_i32
+            && bx + 2_i32 < nx_i
+            && by >= 0_i32
+            && by + 2_i32 < ny_i
+            && bz >= 0_i32
+            && bz + 2_i32 < nz_i
+        {
+            key = ((bx as u32) * ny + (by as u32)) * nz + (bz as u32);
+        }
+    }
+
+    // Workgroup-coalesced same-cell + overlapping z-pencil pre-accumulation in shared memory:
+    // merges identical-cell runs and consecutive (bx, by, bz..bz+2) stencil overlaps before
+    // issuing global grid atomics (reducing global atomic traffic by ~4-5.6x for coherent blocks).
+    let mut sh_key = Shared::<[u32]>::new_slice(129usize);
+    let mut sh_f = Shared::<[f32]>::new_slice(1536usize);
+    let mut sh_carry = Shared::<[f32]>::new_slice(1024usize);
+
+    sh_key[up] = key;
+    if up == 0usize {
+        sh_key[128usize] = 0u32;
+    }
+    sync_cube();
+
+    let valid_key = key != inv_key;
+    let same_prev = valid_key && up > 0usize && sh_key[up - 1usize] == key;
+    let adj_prev = valid_key && up > 0usize && key >= 1u32 && sh_key[up - 1usize] == key - 1u32;
+    if same_prev || adj_prev {
+        sh_key[128usize] = 1u32;
+    }
+    sync_cube();
+
+    if sh_key[128usize] == 0u32 {
+        if active {
+            for i in 0usize..3usize {
+                let ix = bx + (i as i32);
+                if ix >= 0_i32 && ix < nx_i {
+                    let dpx = ((ix as f32) - upx) * dx;
+                    let bx0 = mvx + q[0usize] * dpx;
+                    let bx1 = mvy + q[3usize] * dpx;
+                    let bx2 = mvz + q[6usize] * dpx;
+                    for j in 0usize..3usize {
+                        let iy = by + (j as i32);
+                        if iy >= 0_i32 && iy < ny_i {
+                            let dpy = ((iy as f32) - upy) * dx;
+                            let wij = wx[i] * wy[j];
+                            let bxy0 = bx0 + q[1usize] * dpy;
+                            let bxy1 = bx1 + q[4usize] * dpy;
+                            let bxy2 = bx2 + q[7usize] * dpy;
+                            let base_n = ((ix as usize) * ny_u + (iy as usize)) * nz_u;
+                            for k in 0usize..3usize {
+                                let iz = bz + (k as i32);
+                                if iz >= 0_i32 && iz < nz_i {
+                                    let dpz = ((iz as f32) - upz) * dx;
+                                    let w = wij * wz[k];
+                                    let nidx = base_n + (iz as usize);
+                                    let px_c = w * (bxy0 + q[2usize] * dpz);
+                                    let py_c = w * (bxy1 + q[5usize] * dpz);
+                                    let pz_c = w * (bxy2 + q[8usize] * dpz);
+                                    grid[nidx].fetch_add(w * mp);
+                                    grid[n_nodes + nidx].fetch_add(px_c);
+                                    grid[2usize * n_nodes + nidx].fetch_add(py_c);
+                                    grid[3usize * n_nodes + nidx].fetch_add(pz_c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let is_head = valid_key && !same_prev;
+        let mut run_end = up + 1usize;
+        let mut has_prev = false;
+        let mut prev_head = 0usize;
+        let mut has_prev2 = false;
+        let mut prev2_head = 0usize;
+        let mut has_next = false;
+
+        if is_head {
+            while run_end < 128usize && sh_key[run_end] == key {
+                run_end += 1usize;
+            }
+            if up > 0usize && key >= 1u32 && sh_key[up - 1usize] == key - 1u32 {
+                has_prev = true;
+                let mut p1 = up - 1usize;
+                while p1 > 0usize && sh_key[p1 - 1usize] == key - 1u32 {
+                    p1 -= 1usize;
+                }
+                prev_head = p1;
+                if p1 > 0usize && key >= 2u32 && sh_key[p1 - 1usize] == key - 2u32 {
+                    has_prev2 = true;
+                    let mut p2 = p1 - 1usize;
+                    while p2 > 0usize && sh_key[p2 - 1usize] == key - 2u32 {
+                        p2 -= 1usize;
+                    }
+                    prev2_head = p2;
+                }
+            }
+            if run_end < 128usize && sh_key[run_end] == key + 1u32 {
+                has_next = true;
+            }
+        }
+
+        let bz_f = bz as f32;
+        let dpz0 = (bz_f - upz) * dx;
+        let dpz1 = (bz_f + 1.0_f32 - upz) * dx;
+        let dpz2 = (bz_f + 2.0_f32 - upz) * dx;
+
+        for i in 0usize..3usize {
+            let dpx = (((bx + (i as i32)) as f32) - upx) * dx;
             let bx0 = mvx + q[0usize] * dpx;
             let bx1 = mvy + q[3usize] * dpx;
             let bx2 = mvz + q[6usize] * dpx;
             for j in 0usize..3usize {
-                let iy = by + (j as i32);
-                if iy >= 0_i32 && iy < ny_i {
-                    let dpy = ((iy as f32) - upy) * dx;
+                if valid_key {
+                    let dpy = (((by + (j as i32)) as f32) - upy) * dx;
                     let wij = wx[i] * wy[j];
                     let bxy0 = bx0 + q[1usize] * dpy;
                     let bxy1 = bx1 + q[4usize] * dpy;
                     let bxy2 = bx2 + q[7usize] * dpy;
-                    let base_n = ((ix as usize) * ny_u + (iy as usize)) * nz_u;
-                    for k in 0usize..3usize {
-                        let iz = bz + (k as i32);
-                        if iz >= 0_i32 && iz < nz_i {
-                            let dpz = ((iz as f32) - upz) * dx;
-                            let w = wij * wz[k];
-                            let nidx = base_n + (iz as usize);
-                            let px_c = w * (bxy0 + q[2usize] * dpz);
-                            let py_c = w * (bxy1 + q[5usize] * dpz);
-                            let pz_c = w * (bxy2 + q[8usize] * dpz);
-                            grid[nidx].fetch_add(w * mp);
-                            grid[n_nodes + nidx].fetch_add(px_c);
-                            grid[2usize * n_nodes + nidx].fetch_add(py_c);
-                            grid[3usize * n_nodes + nidx].fetch_add(pz_c);
+
+                    let w0 = wij * wz[0usize];
+                    sh_f[up] = w0 * mp;
+                    sh_f[128usize + up] = w0 * (bxy0 + q[2usize] * dpz0);
+                    sh_f[256usize + up] = w0 * (bxy1 + q[5usize] * dpz0);
+                    sh_f[384usize + up] = w0 * (bxy2 + q[8usize] * dpz0);
+
+                    let w1 = wij * wz[1usize];
+                    sh_f[512usize + up] = w1 * mp;
+                    sh_f[640usize + up] = w1 * (bxy0 + q[2usize] * dpz1);
+                    sh_f[768usize + up] = w1 * (bxy1 + q[5usize] * dpz1);
+                    sh_f[896usize + up] = w1 * (bxy2 + q[8usize] * dpz1);
+
+                    let w2 = wij * wz[2usize];
+                    sh_f[1024usize + up] = w2 * mp;
+                    sh_f[1152usize + up] = w2 * (bxy0 + q[2usize] * dpz2);
+                    sh_f[1280usize + up] = w2 * (bxy1 + q[5usize] * dpz2);
+                    sh_f[1408usize + up] = w2 * (bxy2 + q[8usize] * dpz2);
+                }
+                sync_cube();
+
+                let mut m0 = 0.0_f32;
+                let mut px0 = 0.0_f32;
+                let mut py0 = 0.0_f32;
+                let mut pz0 = 0.0_f32;
+                let mut m1 = 0.0_f32;
+                let mut px1 = 0.0_f32;
+                let mut py1 = 0.0_f32;
+                let mut pz1 = 0.0_f32;
+                let mut m2 = 0.0_f32;
+                let mut px2 = 0.0_f32;
+                let mut py2 = 0.0_f32;
+                let mut pz2 = 0.0_f32;
+
+                if is_head {
+                    let mut t = up;
+                    while t < run_end {
+                        m0 += sh_f[t];
+                        px0 += sh_f[128usize + t];
+                        py0 += sh_f[256usize + t];
+                        pz0 += sh_f[384usize + t];
+                        m1 += sh_f[512usize + t];
+                        px1 += sh_f[640usize + t];
+                        py1 += sh_f[768usize + t];
+                        pz1 += sh_f[896usize + t];
+                        m2 += sh_f[1024usize + t];
+                        px2 += sh_f[1152usize + t];
+                        py2 += sh_f[1280usize + t];
+                        pz2 += sh_f[1408usize + t];
+                        t += 1usize;
+                    }
+                    sh_carry[up] = m1;
+                    sh_carry[128usize + up] = px1;
+                    sh_carry[256usize + up] = py1;
+                    sh_carry[384usize + up] = pz1;
+                    sh_carry[512usize + up] = m2;
+                    sh_carry[640usize + up] = px2;
+                    sh_carry[768usize + up] = py2;
+                    sh_carry[896usize + up] = pz2;
+                }
+                sync_cube();
+
+                if is_head {
+                    let nidx0 = (key as usize) + (i * ny_u + j) * nz_u;
+                    if has_prev {
+                        m0 += sh_carry[prev_head];
+                        px0 += sh_carry[128usize + prev_head];
+                        py0 += sh_carry[256usize + prev_head];
+                        pz0 += sh_carry[384usize + prev_head];
+                    }
+                    if has_prev2 {
+                        m0 += sh_carry[512usize + prev2_head];
+                        px0 += sh_carry[640usize + prev2_head];
+                        py0 += sh_carry[768usize + prev2_head];
+                        pz0 += sh_carry[896usize + prev2_head];
+                    }
+                    grid[nidx0].fetch_add(m0);
+                    grid[n_nodes + nidx0].fetch_add(px0);
+                    grid[2usize * n_nodes + nidx0].fetch_add(py0);
+                    grid[3usize * n_nodes + nidx0].fetch_add(pz0);
+
+                    if !has_next {
+                        if has_prev {
+                            m1 += sh_carry[512usize + prev_head];
+                            px1 += sh_carry[640usize + prev_head];
+                            py1 += sh_carry[768usize + prev_head];
+                            pz1 += sh_carry[896usize + prev_head];
+                        }
+                        let nidx1 = nidx0 + 1usize;
+                        grid[nidx1].fetch_add(m1);
+                        grid[n_nodes + nidx1].fetch_add(px1);
+                        grid[2usize * n_nodes + nidx1].fetch_add(py1);
+                        grid[3usize * n_nodes + nidx1].fetch_add(pz1);
+
+                        let nidx2 = nidx0 + 2usize;
+                        grid[nidx2].fetch_add(m2);
+                        grid[n_nodes + nidx2].fetch_add(px2);
+                        grid[2usize * n_nodes + nidx2].fetch_add(py2);
+                        grid[3usize * n_nodes + nidx2].fetch_add(pz2);
+                    }
+                }
+            }
+        }
+
+        if active && !valid_key {
+            for i in 0usize..3usize {
+                let ix = bx + (i as i32);
+                if ix >= 0_i32 && ix < nx_i {
+                    let dpx = ((ix as f32) - upx) * dx;
+                    let bx0 = mvx + q[0usize] * dpx;
+                    let bx1 = mvy + q[3usize] * dpx;
+                    let bx2 = mvz + q[6usize] * dpx;
+                    for j in 0usize..3usize {
+                        let iy = by + (j as i32);
+                        if iy >= 0_i32 && iy < ny_i {
+                            let dpy = ((iy as f32) - upy) * dx;
+                            let wij = wx[i] * wy[j];
+                            let bxy0 = bx0 + q[1usize] * dpy;
+                            let bxy1 = bx1 + q[4usize] * dpy;
+                            let bxy2 = bx2 + q[7usize] * dpy;
+                            let base_n = ((ix as usize) * ny_u + (iy as usize)) * nz_u;
+                            for k in 0usize..3usize {
+                                let iz = bz + (k as i32);
+                                if iz >= 0_i32 && iz < nz_i {
+                                    let dpz = ((iz as f32) - upz) * dx;
+                                    let w = wij * wz[k];
+                                    let nidx = base_n + (iz as usize);
+                                    let px_c = w * (bxy0 + q[2usize] * dpz);
+                                    let py_c = w * (bxy1 + q[5usize] * dpz);
+                                    let pz_c = w * (bxy2 + q[8usize] * dpz);
+                                    grid[nidx].fetch_add(w * mp);
+                                    grid[n_nodes + nidx].fetch_add(px_c);
+                                    grid[2usize * n_nodes + nidx].fetch_add(py_c);
+                                    grid[3usize * n_nodes + nidx].fetch_add(pz_c);
+                                }
+                            }
                         }
                     }
                 }
@@ -802,129 +1047,371 @@ pub fn mpm_p2g_cas_kernel(
     #[comptime] mat_code: u32,
 ) {
     let p_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_128) + UNIT_POS;
-    if p_u32 >= np {
-        terminate!();
-    }
+    let active = p_u32 < np;
+    let up = UNIT_POS as usize;
     let np_u = np as usize;
-    let p = p_u32 as usize;
-    let n_nodes = (nx as usize) * (ny as usize) * (nz as usize);
-
-    let px = p_xv[p];
-    let py = p_xv[np_u + p];
-    let pz = p_xv[2usize * np_u + p];
-    let vx = p_xv[3usize * np_u + p];
-    let vy = p_xv[4usize * np_u + p];
-    let vz = p_xv[5usize * np_u + p];
-    let mp = p_mjp[p];
-    let jpp = p_mjp[np_u + p];
-
-    let mut c_arr = Array::<f32>::new(9usize);
-    for m in 0usize..9usize {
-        c_arr[m] = p_c[m * np_u + p];
-    }
-
-    let mut tau = Array::<f32>::new(9usize);
-    if comptime!(mat_code == MAT_SAND || mat_code == MAT_SNOW) {
-        let t00 = p_ftau[9usize * np_u + p];
-        let t11 = p_ftau[10usize * np_u + p];
-        let t22 = p_ftau[11usize * np_u + p];
-        let t01 = p_ftau[12usize * np_u + p];
-        let t02 = p_ftau[13usize * np_u + p];
-        let t12 = p_ftau[14usize * np_u + p];
-        tau[0usize] = t00;
-        tau[1usize] = t01;
-        tau[2usize] = t02;
-        tau[3usize] = t01;
-        tau[4usize] = t11;
-        tau[5usize] = t12;
-        tau[6usize] = t02;
-        tau[7usize] = t12;
-        tau[8usize] = t22;
-    } else {
-        let mut f_arr = Array::<f32>::new(9usize);
-        for m in 0usize..9usize {
-            f_arr[m] = p_ftau[m * np_u + p];
-        }
-        compute_tau_cube(
-            &f_arr,
-            &c_arr,
-            jpp,
-            mu0,
-            lam0,
-            bulk,
-            viscosity,
-            &mut tau,
-            mat_code,
-        );
-    }
-
-    let stress_scale = 4.0_f32 * dt * inv_dx * inv_dx * vol0;
-    let mut q = Array::<f32>::new(9usize);
-    for m in 0usize..9usize {
-        q[m] = mp * c_arr[m] - stress_scale * tau[m];
-    }
-    let mvx = mp * vx;
-    let mvy = mp * vy;
-    let mvz = mp * vz;
-
-    let upx = (px - ox) * inv_dx;
-    let upy = (py - oy) * inv_dx;
-    let upz = (pz - oz) * inv_dx;
-    let bx = (upx - 0.5_f32).floor() as i32;
-    let by = (upy - 0.5_f32).floor() as i32;
-    let bz = (upz - 0.5_f32).floor() as i32;
-
-    let fx = upx - (bx as f32);
-    let fy = upy - (by as f32);
-    let fz = upz - (bz as f32);
-    let mut wx = Array::<f32>::new(3usize);
-    let mut wy = Array::<f32>::new(3usize);
-    let mut wz = Array::<f32>::new(3usize);
-    wx[0usize] = 0.5_f32 * (1.5_f32 - fx) * (1.5_f32 - fx);
-    wx[1usize] = 0.75_f32 - (fx - 1.0_f32) * (fx - 1.0_f32);
-    wx[2usize] = 0.5_f32 * (fx - 0.5_f32) * (fx - 0.5_f32);
-    wy[0usize] = 0.5_f32 * (1.5_f32 - fy) * (1.5_f32 - fy);
-    wy[1usize] = 0.75_f32 - (fy - 1.0_f32) * (fy - 1.0_f32);
-    wy[2usize] = 0.5_f32 * (fy - 0.5_f32) * (fy - 0.5_f32);
-    wz[0usize] = 0.5_f32 * (1.5_f32 - fz) * (1.5_f32 - fz);
-    wz[1usize] = 0.75_f32 - (fz - 1.0_f32) * (fz - 1.0_f32);
-    wz[2usize] = 0.5_f32 * (fz - 0.5_f32) * (fz - 0.5_f32);
-
     let nx_i = nx as i32;
     let ny_i = ny as i32;
     let nz_i = nz as i32;
     let ny_u = ny as usize;
     let nz_u = nz as usize;
+    let n_nodes = (nx as usize) * ny_u * nz_u;
 
-    for i in 0usize..3usize {
-        let ix = bx + (i as i32);
-        if ix >= 0_i32 && ix < nx_i {
-            let dpx = ((ix as f32) - upx) * dx;
+    let mut mp = 0.0_f32;
+    let mut mvx = 0.0_f32;
+    let mut mvy = 0.0_f32;
+    let mut mvz = 0.0_f32;
+    let mut upx = 0.0_f32;
+    let mut upy = 0.0_f32;
+    let mut upz = 0.0_f32;
+    let mut bx = 0_i32;
+    let mut by = 0_i32;
+    let mut bz = 0_i32;
+    let mut q = Array::<f32>::new(9usize);
+    let mut wx = Array::<f32>::new(3usize);
+    let mut wy = Array::<f32>::new(3usize);
+    let mut wz = Array::<f32>::new(3usize);
+    let inv_key = P2G_INVALID_KEY;
+    let mut key = 0xFFFF_FFFF_u32;
+
+    if active {
+        let p = p_u32 as usize;
+        let px = p_xv[p];
+        let py = p_xv[np_u + p];
+        let pz = p_xv[2usize * np_u + p];
+        let vx = p_xv[3usize * np_u + p];
+        let vy = p_xv[4usize * np_u + p];
+        let vz = p_xv[5usize * np_u + p];
+        mp = p_mjp[p];
+        let mut jpp = 1.0_f32;
+        if comptime!(mat_code == MAT_VISCOUS) {
+            jpp = p_mjp[np_u + p];
+        }
+
+        let mut c_arr = Array::<f32>::new(9usize);
+        for m in 0usize..9usize {
+            c_arr[m] = p_c[m * np_u + p];
+        }
+
+        let mut tau = Array::<f32>::new(9usize);
+        if comptime!(mat_code == MAT_SAND || mat_code == MAT_SNOW) {
+            let t00 = p_ftau[9usize * np_u + p];
+            let t11 = p_ftau[10usize * np_u + p];
+            let t22 = p_ftau[11usize * np_u + p];
+            let t01 = p_ftau[12usize * np_u + p];
+            let t02 = p_ftau[13usize * np_u + p];
+            let t12 = p_ftau[14usize * np_u + p];
+            tau[0usize] = t00;
+            tau[1usize] = t01;
+            tau[2usize] = t02;
+            tau[3usize] = t01;
+            tau[4usize] = t11;
+            tau[5usize] = t12;
+            tau[6usize] = t02;
+            tau[7usize] = t12;
+            tau[8usize] = t22;
+        } else {
+            let mut f_arr = Array::<f32>::new(9usize);
+            for m in 0usize..9usize {
+                f_arr[m] = p_ftau[m * np_u + p];
+            }
+            compute_tau_cube(
+                &f_arr,
+                &c_arr,
+                jpp,
+                mu0,
+                lam0,
+                bulk,
+                viscosity,
+                &mut tau,
+                mat_code,
+            );
+        }
+
+        let stress_scale = 4.0_f32 * dt * inv_dx * inv_dx * vol0;
+        for m in 0usize..9usize {
+            q[m] = mp * c_arr[m] - stress_scale * tau[m];
+        }
+        mvx = mp * vx;
+        mvy = mp * vy;
+        mvz = mp * vz;
+
+        upx = (px - ox) * inv_dx;
+        upy = (py - oy) * inv_dx;
+        upz = (pz - oz) * inv_dx;
+        bx = (upx - 0.5_f32).floor() as i32;
+        by = (upy - 0.5_f32).floor() as i32;
+        bz = (upz - 0.5_f32).floor() as i32;
+
+        let fx = upx - (bx as f32);
+        let fy = upy - (by as f32);
+        let fz = upz - (bz as f32);
+        wx[0usize] = 0.5_f32 * (1.5_f32 - fx) * (1.5_f32 - fx);
+        wx[1usize] = 0.75_f32 - (fx - 1.0_f32) * (fx - 1.0_f32);
+        wx[2usize] = 0.5_f32 * (fx - 0.5_f32) * (fx - 0.5_f32);
+        wy[0usize] = 0.5_f32 * (1.5_f32 - fy) * (1.5_f32 - fy);
+        wy[1usize] = 0.75_f32 - (fy - 1.0_f32) * (fy - 1.0_f32);
+        wy[2usize] = 0.5_f32 * (fy - 0.5_f32) * (fy - 0.5_f32);
+        wz[0usize] = 0.5_f32 * (1.5_f32 - fz) * (1.5_f32 - fz);
+        wz[1usize] = 0.75_f32 - (fz - 1.0_f32) * (fz - 1.0_f32);
+        wz[2usize] = 0.5_f32 * (fz - 0.5_f32) * (fz - 0.5_f32);
+
+        if bx >= 0_i32
+            && bx + 2_i32 < nx_i
+            && by >= 0_i32
+            && by + 2_i32 < ny_i
+            && bz >= 0_i32
+            && bz + 2_i32 < nz_i
+        {
+            key = ((bx as u32) * ny + (by as u32)) * nz + (bz as u32);
+        }
+    }
+
+    // Workgroup-coalesced same-cell + overlapping z-pencil pre-accumulation in shared memory:
+    // eliminates warp-internal CAS retries on identical and z-adjacent cells before global CAS.
+    let mut sh_key = Shared::<[u32]>::new_slice(129usize);
+    let mut sh_f = Shared::<[f32]>::new_slice(1536usize);
+    let mut sh_carry = Shared::<[f32]>::new_slice(1024usize);
+
+    sh_key[up] = key;
+    if up == 0usize {
+        sh_key[128usize] = 0u32;
+    }
+    sync_cube();
+
+    let valid_key = key != inv_key;
+    let same_prev = valid_key && up > 0usize && sh_key[up - 1usize] == key;
+    let adj_prev = valid_key && up > 0usize && key >= 1u32 && sh_key[up - 1usize] == key - 1u32;
+    if same_prev || adj_prev {
+        sh_key[128usize] = 1u32;
+    }
+    sync_cube();
+
+    if sh_key[128usize] == 0u32 {
+        if active {
+            for i in 0usize..3usize {
+                let ix = bx + (i as i32);
+                if ix >= 0_i32 && ix < nx_i {
+                    let dpx = ((ix as f32) - upx) * dx;
+                    let bx0 = mvx + q[0usize] * dpx;
+                    let bx1 = mvy + q[3usize] * dpx;
+                    let bx2 = mvz + q[6usize] * dpx;
+                    for j in 0usize..3usize {
+                        let iy = by + (j as i32);
+                        if iy >= 0_i32 && iy < ny_i {
+                            let dpy = ((iy as f32) - upy) * dx;
+                            let wij = wx[i] * wy[j];
+                            let bxy0 = bx0 + q[1usize] * dpy;
+                            let bxy1 = bx1 + q[4usize] * dpy;
+                            let bxy2 = bx2 + q[7usize] * dpy;
+                            let base_n = ((ix as usize) * ny_u + (iy as usize)) * nz_u;
+                            for k in 0usize..3usize {
+                                let iz = bz + (k as i32);
+                                if iz >= 0_i32 && iz < nz_i {
+                                    let dpz = ((iz as f32) - upz) * dx;
+                                    let w = wij * wz[k];
+                                    let nidx = base_n + (iz as usize);
+                                    let px_c = w * (bxy0 + q[2usize] * dpz);
+                                    let py_c = w * (bxy1 + q[5usize] * dpz);
+                                    let pz_c = w * (bxy2 + q[8usize] * dpz);
+                                    atomic_add_f32_cas(grid, nidx, w * mp);
+                                    atomic_add_f32_cas(grid, n_nodes + nidx, px_c);
+                                    atomic_add_f32_cas(grid, 2usize * n_nodes + nidx, py_c);
+                                    atomic_add_f32_cas(grid, 3usize * n_nodes + nidx, pz_c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let is_head = valid_key && !same_prev;
+        let mut run_end = up + 1usize;
+        let mut has_prev = false;
+        let mut prev_head = 0usize;
+        let mut has_prev2 = false;
+        let mut prev2_head = 0usize;
+        let mut has_next = false;
+
+        if is_head {
+            while run_end < 128usize && sh_key[run_end] == key {
+                run_end += 1usize;
+            }
+            if up > 0usize && key >= 1u32 && sh_key[up - 1usize] == key - 1u32 {
+                has_prev = true;
+                let mut p1 = up - 1usize;
+                while p1 > 0usize && sh_key[p1 - 1usize] == key - 1u32 {
+                    p1 -= 1usize;
+                }
+                prev_head = p1;
+                if p1 > 0usize && key >= 2u32 && sh_key[p1 - 1usize] == key - 2u32 {
+                    has_prev2 = true;
+                    let mut p2 = p1 - 1usize;
+                    while p2 > 0usize && sh_key[p2 - 1usize] == key - 2u32 {
+                        p2 -= 1usize;
+                    }
+                    prev2_head = p2;
+                }
+            }
+            if run_end < 128usize && sh_key[run_end] == key + 1u32 {
+                has_next = true;
+            }
+        }
+
+        let bz_f = bz as f32;
+        let dpz0 = (bz_f - upz) * dx;
+        let dpz1 = (bz_f + 1.0_f32 - upz) * dx;
+        let dpz2 = (bz_f + 2.0_f32 - upz) * dx;
+
+        for i in 0usize..3usize {
+            let dpx = (((bx + (i as i32)) as f32) - upx) * dx;
             let bx0 = mvx + q[0usize] * dpx;
             let bx1 = mvy + q[3usize] * dpx;
             let bx2 = mvz + q[6usize] * dpx;
             for j in 0usize..3usize {
-                let iy = by + (j as i32);
-                if iy >= 0_i32 && iy < ny_i {
-                    let dpy = ((iy as f32) - upy) * dx;
+                if valid_key {
+                    let dpy = (((by + (j as i32)) as f32) - upy) * dx;
                     let wij = wx[i] * wy[j];
                     let bxy0 = bx0 + q[1usize] * dpy;
                     let bxy1 = bx1 + q[4usize] * dpy;
                     let bxy2 = bx2 + q[7usize] * dpy;
-                    let base_n = ((ix as usize) * ny_u + (iy as usize)) * nz_u;
-                    for k in 0usize..3usize {
-                        let iz = bz + (k as i32);
-                        if iz >= 0_i32 && iz < nz_i {
-                            let dpz = ((iz as f32) - upz) * dx;
-                            let w = wij * wz[k];
-                            let nidx = base_n + (iz as usize);
-                            let px_c = w * (bxy0 + q[2usize] * dpz);
-                            let py_c = w * (bxy1 + q[5usize] * dpz);
-                            let pz_c = w * (bxy2 + q[8usize] * dpz);
-                            atomic_add_f32_cas(grid, nidx, w * mp);
-                            atomic_add_f32_cas(grid, n_nodes + nidx, px_c);
-                            atomic_add_f32_cas(grid, 2usize * n_nodes + nidx, py_c);
-                            atomic_add_f32_cas(grid, 3usize * n_nodes + nidx, pz_c);
+
+                    let w0 = wij * wz[0usize];
+                    sh_f[up] = w0 * mp;
+                    sh_f[128usize + up] = w0 * (bxy0 + q[2usize] * dpz0);
+                    sh_f[256usize + up] = w0 * (bxy1 + q[5usize] * dpz0);
+                    sh_f[384usize + up] = w0 * (bxy2 + q[8usize] * dpz0);
+
+                    let w1 = wij * wz[1usize];
+                    sh_f[512usize + up] = w1 * mp;
+                    sh_f[640usize + up] = w1 * (bxy0 + q[2usize] * dpz1);
+                    sh_f[768usize + up] = w1 * (bxy1 + q[5usize] * dpz1);
+                    sh_f[896usize + up] = w1 * (bxy2 + q[8usize] * dpz1);
+
+                    let w2 = wij * wz[2usize];
+                    sh_f[1024usize + up] = w2 * mp;
+                    sh_f[1152usize + up] = w2 * (bxy0 + q[2usize] * dpz2);
+                    sh_f[1280usize + up] = w2 * (bxy1 + q[5usize] * dpz2);
+                    sh_f[1408usize + up] = w2 * (bxy2 + q[8usize] * dpz2);
+                }
+                sync_cube();
+
+                let mut m0 = 0.0_f32;
+                let mut px0 = 0.0_f32;
+                let mut py0 = 0.0_f32;
+                let mut pz0 = 0.0_f32;
+                let mut m1 = 0.0_f32;
+                let mut px1 = 0.0_f32;
+                let mut py1 = 0.0_f32;
+                let mut pz1 = 0.0_f32;
+                let mut m2 = 0.0_f32;
+                let mut px2 = 0.0_f32;
+                let mut py2 = 0.0_f32;
+                let mut pz2 = 0.0_f32;
+
+                if is_head {
+                    let mut t = up;
+                    while t < run_end {
+                        m0 += sh_f[t];
+                        px0 += sh_f[128usize + t];
+                        py0 += sh_f[256usize + t];
+                        pz0 += sh_f[384usize + t];
+                        m1 += sh_f[512usize + t];
+                        px1 += sh_f[640usize + t];
+                        py1 += sh_f[768usize + t];
+                        pz1 += sh_f[896usize + t];
+                        m2 += sh_f[1024usize + t];
+                        px2 += sh_f[1152usize + t];
+                        py2 += sh_f[1280usize + t];
+                        pz2 += sh_f[1408usize + t];
+                        t += 1usize;
+                    }
+                    sh_carry[up] = m1;
+                    sh_carry[128usize + up] = px1;
+                    sh_carry[256usize + up] = py1;
+                    sh_carry[384usize + up] = pz1;
+                    sh_carry[512usize + up] = m2;
+                    sh_carry[640usize + up] = px2;
+                    sh_carry[768usize + up] = py2;
+                    sh_carry[896usize + up] = pz2;
+                }
+                sync_cube();
+
+                if is_head {
+                    let nidx0 = (key as usize) + (i * ny_u + j) * nz_u;
+                    if has_prev {
+                        m0 += sh_carry[prev_head];
+                        px0 += sh_carry[128usize + prev_head];
+                        py0 += sh_carry[256usize + prev_head];
+                        pz0 += sh_carry[384usize + prev_head];
+                    }
+                    if has_prev2 {
+                        m0 += sh_carry[512usize + prev2_head];
+                        px0 += sh_carry[640usize + prev2_head];
+                        py0 += sh_carry[768usize + prev2_head];
+                        pz0 += sh_carry[896usize + prev2_head];
+                    }
+                    atomic_add_f32_cas(grid, nidx0, m0);
+                    atomic_add_f32_cas(grid, n_nodes + nidx0, px0);
+                    atomic_add_f32_cas(grid, 2usize * n_nodes + nidx0, py0);
+                    atomic_add_f32_cas(grid, 3usize * n_nodes + nidx0, pz0);
+
+                    if !has_next {
+                        if has_prev {
+                            m1 += sh_carry[512usize + prev_head];
+                            px1 += sh_carry[640usize + prev_head];
+                            py1 += sh_carry[768usize + prev_head];
+                            pz1 += sh_carry[896usize + prev_head];
+                        }
+                        let nidx1 = nidx0 + 1usize;
+                        atomic_add_f32_cas(grid, nidx1, m1);
+                        atomic_add_f32_cas(grid, n_nodes + nidx1, px1);
+                        atomic_add_f32_cas(grid, 2usize * n_nodes + nidx1, py1);
+                        atomic_add_f32_cas(grid, 3usize * n_nodes + nidx1, pz1);
+
+                        let nidx2 = nidx0 + 2usize;
+                        atomic_add_f32_cas(grid, nidx2, m2);
+                        atomic_add_f32_cas(grid, n_nodes + nidx2, px2);
+                        atomic_add_f32_cas(grid, 2usize * n_nodes + nidx2, py2);
+                        atomic_add_f32_cas(grid, 3usize * n_nodes + nidx2, pz2);
+                    }
+                }
+            }
+        }
+
+        if active && !valid_key {
+            for i in 0usize..3usize {
+                let ix = bx + (i as i32);
+                if ix >= 0_i32 && ix < nx_i {
+                    let dpx = ((ix as f32) - upx) * dx;
+                    let bx0 = mvx + q[0usize] * dpx;
+                    let bx1 = mvy + q[3usize] * dpx;
+                    let bx2 = mvz + q[6usize] * dpx;
+                    for j in 0usize..3usize {
+                        let iy = by + (j as i32);
+                        if iy >= 0_i32 && iy < ny_i {
+                            let dpy = ((iy as f32) - upy) * dx;
+                            let wij = wx[i] * wy[j];
+                            let bxy0 = bx0 + q[1usize] * dpy;
+                            let bxy1 = bx1 + q[4usize] * dpy;
+                            let bxy2 = bx2 + q[7usize] * dpy;
+                            let base_n = ((ix as usize) * ny_u + (iy as usize)) * nz_u;
+                            for k in 0usize..3usize {
+                                let iz = bz + (k as i32);
+                                if iz >= 0_i32 && iz < nz_i {
+                                    let dpz = ((iz as f32) - upz) * dx;
+                                    let w = wij * wz[k];
+                                    let nidx = base_n + (iz as usize);
+                                    let px_c = w * (bxy0 + q[2usize] * dpz);
+                                    let py_c = w * (bxy1 + q[5usize] * dpz);
+                                    let pz_c = w * (bxy2 + q[8usize] * dpz);
+                                    atomic_add_f32_cas(grid, nidx, w * mp);
+                                    atomic_add_f32_cas(grid, n_nodes + nidx, px_c);
+                                    atomic_add_f32_cas(grid, 2usize * n_nodes + nidx, py_c);
+                                    atomic_add_f32_cas(grid, 3usize * n_nodes + nidx, pz_c);
+                                }
+                            }
                         }
                     }
                 }
@@ -1753,12 +2240,14 @@ fn eval_cell_walsh_cube(
 
 /// Evaluates Q1 cell-centered symmetric strain-rate stress and 4 Flanagan-Belytschko hourglass modes.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 pub fn mpm_pcg_cell_eval_kernel(
     pcg_p: &[f32],
     pcg_diag_cm: &[f32],
     cell_stress: &mut [f32],
     cell_hg_a: &mut [f32],
     cell_hg_b: &mut [f32],
+    pcg_scalars: &[f32],
     nx: u32,
     ny: u32,
     nz: u32,
@@ -1766,6 +2255,9 @@ pub fn mpm_pcg_cell_eval_kernel(
     alpha_lam: f32,
     alpha_hg: f32,
 ) {
+    if pcg_scalars[2usize] > 0.5_f32 {
+        terminate!();
+    }
     let c_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_128) + UNIT_POS;
     let ny_u = ny as usize;
     let nz_u = nz as usize;
@@ -1831,15 +2323,20 @@ pub fn mpm_pcg_cell_eval_kernel(
 
 /// Gathers cell stresses and hourglass modes onto nodes: `pcg_q = K * p`.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 pub fn mpm_pcg_node_kv_kernel(
     cell_stress: &[f32],
     cell_hg_a: &[f32],
     cell_hg_b: &[f32],
     pcg_q: &mut [f32],
+    pcg_scalars: &[f32],
     nx: u32,
     ny: u32,
     nz: u32,
 ) {
+    if pcg_scalars[2usize] > 0.5_f32 {
+        terminate!();
+    }
     let n_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_128) + UNIT_POS;
     let nx_u = nx as usize;
     let ny_u = ny as usize;
@@ -2040,15 +2537,53 @@ pub fn mpm_pcg_init_rzp_cas_kernel(
     }
 }
 
+/// Initializes on-device PCG tolerance `tol2 -> pcg_scalars[3]` and early-exit convergence flag
+/// `done -> pcg_scalars[2]` directly from `pcg_reduce[1, 2, 5]`, avoiding an init host readback.
+#[cube(launch_unchecked)]
+pub fn mpm_pcg_init_scalars_kernel(
+    pcg_reduce: &[f32],
+    pcg_scalars: &mut [f32],
+) {
+    if UNIT_POS != 0u32 {
+        terminate!();
+    }
+    let r_norm2 = pcg_reduce[1usize];
+    let rz = pcg_reduce[2usize];
+    let rhs_norm2 = pcg_reduce[5usize];
+    let scaled = 1.0e-12_f32 * rhs_norm2;
+    let tol2 = if scaled > 1.0e-36_f32 {
+        scaled
+    } else {
+        1.0e-36_f32
+    };
+    pcg_scalars[3usize] = tol2;
+    if is_finite_pos_f32(rhs_norm2)
+        && is_finite_pos_f32(r_norm2)
+        && is_finite_pos_f32(rz)
+        && r_norm2 > tol2
+        && rz > 1.0e-36_f32
+    {
+        pcg_scalars[2usize] = 0.0_f32;
+    } else {
+        pcg_scalars[0usize] = 0.0_f32;
+        pcg_scalars[1usize] = 0.0_f32;
+        pcg_scalars[2usize] = 1.0_f32;
+    }
+}
+
 /// Adds `M * p` to `q = K * p` (`q = (M + K) * p`) and reduces `pq = dot(p, q)` -> `pcg_reduce[0]`.
 #[cube(launch_unchecked)]
 pub fn mpm_pcg_mass_dot_native_kernel(
     grid: &[f32],
     pcg_p: &[f32],
     pcg_q: &mut [f32],
+    pcg_scalars: &[f32],
     pcg_reduce: &[Atomic<f32>],
     n_nodes: u32,
 ) {
+    if pcg_scalars[2usize] > 0.5_f32 {
+        terminate!();
+    }
     let n_u = n_nodes as usize;
     let total_threads = CUBE_COUNT * (comptime!(WORKGROUP_256 as usize));
     let mut tid = ABSOLUTE_POS;
@@ -2093,9 +2628,13 @@ pub fn mpm_pcg_mass_dot_cas_kernel(
     grid: &[f32],
     pcg_p: &[f32],
     pcg_q: &mut [f32],
+    pcg_scalars: &[f32],
     pcg_reduce: &[Atomic<u32>],
     n_nodes: u32,
 ) {
+    if pcg_scalars[2usize] > 0.5_f32 {
+        terminate!();
+    }
     let n_u = n_nodes as usize;
     let total_threads = CUBE_COUNT * (comptime!(WORKGROUP_256 as usize));
     let mut tid = ABSOLUTE_POS;
@@ -2140,12 +2679,12 @@ pub fn mpm_pcg_mass_dot_cas_kernel(
 pub fn mpm_pcg_scalar_alpha_kernel(
     pcg_reduce: &mut [f32],
     pcg_scalars: &mut [f32],
-    tol2: f32,
 ) {
     if UNIT_POS != 0u32 {
         terminate!();
     }
     let done = pcg_scalars[2usize];
+    let tol2 = pcg_scalars[3usize];
     let pq = pcg_reduce[0usize];
     let r_norm2 = pcg_reduce[1usize];
     let rz = pcg_reduce[2usize];
@@ -2308,12 +2847,12 @@ pub fn mpm_pcg_update_rz_cas_kernel(
 pub fn mpm_pcg_scalar_beta_kernel(
     pcg_reduce: &mut [f32],
     pcg_scalars: &mut [f32],
-    tol2: f32,
 ) {
     if UNIT_POS != 0u32 {
         terminate!();
     }
     let done = pcg_scalars[2usize];
+    let tol2 = pcg_scalars[3usize];
     let r_norm2_new = pcg_reduce[3usize];
     let rz_new = pcg_reduce[4usize];
     let rz = pcg_reduce[2usize];
@@ -4001,6 +4540,7 @@ impl MpmGpuEngine {
                 BufferArg::from_raw_parts(self.cell_stress.clone(), 6 * n_nodes),
                 BufferArg::from_raw_parts(self.cell_hg_a.clone(), 6 * n_nodes),
                 BufferArg::from_raw_parts(self.cell_hg_b.clone(), 6 * n_nodes),
+                BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
                 nx,
                 ny,
                 nz,
@@ -4016,6 +4556,7 @@ impl MpmGpuEngine {
                 BufferArg::from_raw_parts(self.cell_hg_a.clone(), 6 * n_nodes),
                 BufferArg::from_raw_parts(self.cell_hg_b.clone(), 6 * n_nodes),
                 BufferArg::from_raw_parts(self.pcg_q.clone(), 3 * n_nodes),
+                BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
                 nx,
                 ny,
                 nz,
@@ -4045,20 +4586,13 @@ impl MpmGpuEngine {
                     n_u32,
                 );
             }
-        }
-
-        let red = HostStaging::read_typed::<f32>(&self.client, self.pcg_reduce.clone())?;
-        let r_norm2 = red[1];
-        let rz = red[2];
-        let rhs_norm2 = red[5];
-        let tol2 = (1.0e-12_f64 * f64::from(rhs_norm2)).max(1.0e-36) as f32;
-        if !(rhs_norm2 > 0.0_f32
-            && r_norm2.is_finite()
-            && rz.is_finite()
-            && r_norm2 > tol2
-            && rz > 1.0e-36_f32)
-        {
-            return Ok(());
+            mpm_pcg_init_scalars_kernel::launch_unchecked(
+                &self.client,
+                cc_s1.clone(),
+                cd_s1,
+                BufferArg::from_raw_parts(self.pcg_reduce.clone(), 6),
+                BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
+            );
         }
 
         const MAX_ITERS: usize = 64;
@@ -4073,6 +4607,7 @@ impl MpmGpuEngine {
                     BufferArg::from_raw_parts(self.cell_stress.clone(), 6 * n_nodes),
                     BufferArg::from_raw_parts(self.cell_hg_a.clone(), 6 * n_nodes),
                     BufferArg::from_raw_parts(self.cell_hg_b.clone(), 6 * n_nodes),
+                    BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
                     nx,
                     ny,
                     nz,
@@ -4088,6 +4623,7 @@ impl MpmGpuEngine {
                     BufferArg::from_raw_parts(self.cell_hg_a.clone(), 6 * n_nodes),
                     BufferArg::from_raw_parts(self.cell_hg_b.clone(), 6 * n_nodes),
                     BufferArg::from_raw_parts(self.pcg_q.clone(), 3 * n_nodes),
+                    BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
                     nx,
                     ny,
                     nz,
@@ -4100,6 +4636,7 @@ impl MpmGpuEngine {
                         BufferArg::from_raw_parts(self.grid.clone(), 4 * n_nodes),
                         BufferArg::from_raw_parts(self.pcg_p.clone(), 3 * n_nodes),
                         BufferArg::from_raw_parts(self.pcg_q.clone(), 3 * n_nodes),
+                        BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
                         BufferArg::from_raw_parts(self.pcg_reduce.clone(), 6),
                         n_u32,
                     );
@@ -4111,6 +4648,7 @@ impl MpmGpuEngine {
                         BufferArg::from_raw_parts(self.grid.clone(), 4 * n_nodes),
                         BufferArg::from_raw_parts(self.pcg_p.clone(), 3 * n_nodes),
                         BufferArg::from_raw_parts(self.pcg_q.clone(), 3 * n_nodes),
+                        BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
                         BufferArg::from_raw_parts(self.pcg_reduce.clone(), 6),
                         n_u32,
                     );
@@ -4121,7 +4659,6 @@ impl MpmGpuEngine {
                     cd_s1,
                     BufferArg::from_raw_parts(self.pcg_reduce.clone(), 6),
                     BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
-                    tol2,
                 );
                 mpm_pcg_update_v_kernel::launch_unchecked(
                     &self.client,
@@ -4163,7 +4700,6 @@ impl MpmGpuEngine {
                     cd_s1,
                     BufferArg::from_raw_parts(self.pcg_reduce.clone(), 6),
                     BufferArg::from_raw_parts(self.pcg_scalars.clone(), 4),
-                    tol2,
                 );
                 mpm_pcg_update_p_kernel::launch_unchecked(
                     &self.client,
@@ -4176,7 +4712,7 @@ impl MpmGpuEngine {
                     n_u32,
                 );
             }
-            if (iter + 1) % 8 == 0 && iter + 1 < MAX_ITERS {
+            if (iter + 1) % PCG_CHECK_INTERVAL == 0 && iter + 1 < MAX_ITERS {
                 let sc = HostStaging::read_typed::<f32>(&self.client, self.pcg_scalars.clone())?;
                 if sc[2] > 0.5_f32 {
                     break;
@@ -4378,5 +4914,454 @@ fn pack_bodies(
         dst[o + 26] = sdims[1] as f32;
         dst[o + 27] = sdims[2] as f32;
         dst[o + 28] = soff as f32;
+    }
+}
+
+/// Host reference mirror of `mpm_pcg_init_scalars_kernel`: computes `(done, tol2)` from
+/// `(r_norm2, rz, rhs_norm2)` without host-side rounding drift.
+#[inline]
+pub fn pcg_init_scalars_host(r_norm2: f32, rz: f32, rhs_norm2: f32) -> (f32, f32) {
+    let scaled = 1.0e-12_f32 * rhs_norm2;
+    let tol2 = if scaled > 1.0e-36_f32 {
+        scaled
+    } else {
+        1.0e-36_f32
+    };
+    let active = rhs_norm2.is_finite()
+        && rhs_norm2 > 0.0_f32
+        && r_norm2.is_finite()
+        && r_norm2 > tol2
+        && rz.is_finite()
+        && rz > 1.0e-36_f32;
+    (if active { 0.0_f32 } else { 1.0_f32 }, tol2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Host mirror of the workgroup-coalesced P2G scatter (same-cell run reduction + overlapping
+    /// z-pencil carry) returning `(grid_4n, global_atomic_node_writes)` for parity verification.
+    #[allow(clippy::too_many_arguments)]
+    fn p2g_coalesced_workgroup_host(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        dx: f32,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        particles: &[[f32; 7]], // [px, py, pz, vx, vy, vz, mp]
+        q_mats: &[[f32; 9]],
+    ) -> (Vec<f32>, usize) {
+        let inv_dx = 1.0_f32 / dx;
+        let n_nodes = nx * ny * nz;
+        let mut grid = vec![0.0_f32; 4 * n_nodes];
+        let mut atomic_nodes = 0usize;
+        let wg = WORKGROUP_128 as usize;
+
+        for chunk_start in (0..particles.len()).step_by(wg) {
+            let chunk_len = (particles.len() - chunk_start).min(wg);
+            let mut keys = [P2G_INVALID_KEY; 128];
+            let mut bxyz = [[0_i32; 3]; 128];
+            let mut up_xyz = [[0.0_f32; 3]; 128];
+            let mut w_xyz = [[[0.0_f32; 3]; 3]; 128];
+            let mut mv = [[0.0_f32; 3]; 128];
+            let mut mp_v = [0.0_f32; 128];
+            let mut qv = [[0.0_f32; 9]; 128];
+
+            for up in 0..chunk_len {
+                let idx = chunk_start + up;
+                let p = particles[idx];
+                let mp = p[6];
+                mp_v[up] = mp;
+                mv[up] = [mp * p[3], mp * p[4], mp * p[5]];
+                qv[up] = q_mats[idx];
+                let upx = (p[0] - ox) * inv_dx;
+                let upy = (p[1] - oy) * inv_dx;
+                let upz = (p[2] - oz) * inv_dx;
+                up_xyz[up] = [upx, upy, upz];
+                let bx = (upx - 0.5_f32).floor() as i32;
+                let by = (upy - 0.5_f32).floor() as i32;
+                let bz = (upz - 0.5_f32).floor() as i32;
+                bxyz[up] = [bx, by, bz];
+                for (a, &(u, b)) in [(upx, bx), (upy, by), (upz, bz)].iter().enumerate() {
+                    let f = u - (b as f32);
+                    w_xyz[up][a] = [
+                        0.5_f32 * (1.5_f32 - f) * (1.5_f32 - f),
+                        0.75_f32 - (f - 1.0_f32) * (f - 1.0_f32),
+                        0.5_f32 * (f - 0.5_f32) * (f - 0.5_f32),
+                    ];
+                }
+                if bx >= 0
+                    && bx + 2 < nx as i32
+                    && by >= 0
+                    && by + 2 < ny as i32
+                    && bz >= 0
+                    && bz + 2 < nz as i32
+                {
+                    keys[up] = (((bx as u32) * (ny as u32) + (by as u32)) * (nz as u32)) + (bz as u32);
+                }
+            }
+
+            let mut any_merge = false;
+            for up in 1..128 {
+                let k = keys[up];
+                if k != P2G_INVALID_KEY && (keys[up - 1] == k || (k >= 1 && keys[up - 1] == k - 1)) {
+                    any_merge = true;
+                    break;
+                }
+            }
+
+            let mut emit = |nidx: usize, m: f32, px: f32, py: f32, pz: f32| {
+                grid[nidx] += m;
+                grid[n_nodes + nidx] += px;
+                grid[2 * n_nodes + nidx] += py;
+                grid[3 * n_nodes + nidx] += pz;
+                atomic_nodes += 1;
+            };
+
+            if !any_merge {
+                for up in 0..chunk_len {
+                    let [bx, by, bz] = bxyz[up];
+                    let [upx, upy, upz] = up_xyz[up];
+                    let q = qv[up];
+                    for i in 0..3 {
+                        let ix = bx + i as i32;
+                        if ix >= 0 && ix < nx as i32 {
+                            let dpx = (ix as f32 - upx) * dx;
+                            for j in 0..3 {
+                                let iy = by + j as i32;
+                                if iy >= 0 && iy < ny as i32 {
+                                    let dpy = (iy as f32 - upy) * dx;
+                                    let wij = w_xyz[up][0][i] * w_xyz[up][1][j];
+                                    for k in 0..3 {
+                                        let iz = bz + k as i32;
+                                        if iz >= 0 && iz < nz as i32 {
+                                            let dpz = (iz as f32 - upz) * dx;
+                                            let w = wij * w_xyz[up][2][k];
+                                            let nidx = ((ix as usize) * ny + (iy as usize)) * nz + (iz as usize);
+                                            emit(
+                                                nidx,
+                                                w * mp_v[up],
+                                                w * (mv[up][0] + q[0] * dpx + q[1] * dpy + q[2] * dpz),
+                                                w * (mv[up][1] + q[3] * dpx + q[4] * dpy + q[5] * dpz),
+                                                w * (mv[up][2] + q[6] * dpx + q[7] * dpy + q[8] * dpz),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let mut is_head = [false; 128];
+            let mut run_end = [0usize; 128];
+            let mut has_prev = [false; 128];
+            let mut prev_head = [0usize; 128];
+            let mut has_prev2 = [false; 128];
+            let mut prev2_head = [0usize; 128];
+            let mut has_next = [false; 128];
+
+            for up in 0..128 {
+                let k = keys[up];
+                let valid = k != P2G_INVALID_KEY;
+                let same_prev = valid && up > 0 && keys[up - 1] == k;
+                if valid && !same_prev {
+                    is_head[up] = true;
+                    let mut e = up + 1;
+                    while e < 128 && keys[e] == k {
+                        e += 1;
+                    }
+                    run_end[up] = e;
+                    if up > 0 && k >= 1 && keys[up - 1] == k - 1 {
+                        has_prev[up] = true;
+                        let mut p1 = up - 1;
+                        while p1 > 0 && keys[p1 - 1] == k - 1 {
+                            p1 -= 1;
+                        }
+                        prev_head[up] = p1;
+                        if p1 > 0 && k >= 2 && keys[p1 - 1] == k - 2 {
+                            has_prev2[up] = true;
+                            let mut p2 = p1 - 1;
+                            while p2 > 0 && keys[p2 - 1] == k - 2 {
+                                p2 -= 1;
+                            }
+                            prev2_head[up] = p2;
+                        }
+                    }
+                    if e < 128 && keys[e] == k + 1 {
+                        has_next[up] = true;
+                    }
+                }
+            }
+
+            for i in 0..3 {
+                for j in 0..3 {
+                    let mut sh_f = [[0.0_f32; 12]; 128];
+                    for up in 0..chunk_len {
+                        if keys[up] != P2G_INVALID_KEY {
+                            let [bx, by, bz] = bxyz[up];
+                            let [upx, upy, upz] = up_xyz[up];
+                            let q = qv[up];
+                            let dpx = ((bx + i as i32) as f32 - upx) * dx;
+                            let dpy = ((by + j as i32) as f32 - upy) * dx;
+                            let wij = w_xyz[up][0][i] * w_xyz[up][1][j];
+                            let bxy0 = mv[up][0] + q[0] * dpx + q[1] * dpy;
+                            let bxy1 = mv[up][1] + q[3] * dpx + q[4] * dpy;
+                            let bxy2 = mv[up][2] + q[6] * dpx + q[7] * dpy;
+                            for k in 0..3 {
+                                let dpz = ((bz + k as i32) as f32 - upz) * dx;
+                                let w = wij * w_xyz[up][2][k];
+                                sh_f[up][k * 4] = w * mp_v[up];
+                                sh_f[up][k * 4 + 1] = w * (bxy0 + q[2] * dpz);
+                                sh_f[up][k * 4 + 2] = w * (bxy1 + q[5] * dpz);
+                                sh_f[up][k * 4 + 3] = w * (bxy2 + q[8] * dpz);
+                            }
+                        }
+                    }
+                    let mut sh_carry = [[0.0_f32; 8]; 128];
+                    let mut s0 = [[0.0_f32; 4]; 128];
+                    for up in 0..128 {
+                        if is_head[up] {
+                            for t in up..run_end[up] {
+                                for c in 0..4 {
+                                    s0[up][c] += sh_f[t][c];
+                                    sh_carry[up][c] += sh_f[t][4 + c];
+                                    sh_carry[up][4 + c] += sh_f[t][8 + c];
+                                }
+                            }
+                        }
+                    }
+                    for up in 0..128 {
+                        if is_head[up] {
+                            let nidx0 = (keys[up] as usize) + (i * ny + j) * nz;
+                            let mut c0 = s0[up];
+                            if has_prev[up] {
+                                for c in 0..4 {
+                                    c0[c] += sh_carry[prev_head[up]][c];
+                                }
+                            }
+                            if has_prev2[up] {
+                                for c in 0..4 {
+                                    c0[c] += sh_carry[prev2_head[up]][4 + c];
+                                }
+                            }
+                            emit(nidx0, c0[0], c0[1], c0[2], c0[3]);
+                            if !has_next[up] {
+                                let mut c1 = [
+                                    sh_carry[up][0],
+                                    sh_carry[up][1],
+                                    sh_carry[up][2],
+                                    sh_carry[up][3],
+                                ];
+                                if has_prev[up] {
+                                    for c in 0..4 {
+                                        c1[c] += sh_carry[prev_head[up]][4 + c];
+                                    }
+                                }
+                                emit(nidx0 + 1, c1[0], c1[1], c1[2], c1[3]);
+                                emit(
+                                    nidx0 + 2,
+                                    sh_carry[up][4],
+                                    sh_carry[up][5],
+                                    sh_carry[up][6],
+                                    sh_carry[up][7],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            for up in 0..chunk_len {
+                if keys[up] == P2G_INVALID_KEY {
+                    let [bx, by, bz] = bxyz[up];
+                    let [upx, upy, upz] = up_xyz[up];
+                    let q = qv[up];
+                    for i in 0..3 {
+                        let ix = bx + i as i32;
+                        if ix >= 0 && ix < nx as i32 {
+                            let dpx = (ix as f32 - upx) * dx;
+                            for j in 0..3 {
+                                let iy = by + j as i32;
+                                if iy >= 0 && iy < ny as i32 {
+                                    let dpy = (iy as f32 - upy) * dx;
+                                    let wij = w_xyz[up][0][i] * w_xyz[up][1][j];
+                                    for k in 0..3 {
+                                        let iz = bz + k as i32;
+                                        if iz >= 0 && iz < nz as i32 {
+                                            let dpz = (iz as f32 - upz) * dx;
+                                            let w = wij * w_xyz[up][2][k];
+                                            let nidx = ((ix as usize) * ny + (iy as usize)) * nz + (iz as usize);
+                                            emit(
+                                                nidx,
+                                                w * mp_v[up],
+                                                w * (mv[up][0] + q[0] * dpx + q[1] * dpy + q[2] * dpz),
+                                                w * (mv[up][1] + q[3] * dpx + q[4] * dpy + q[5] * dpz),
+                                                w * (mv[up][2] + q[6] * dpx + q[7] * dpy + q[8] * dpz),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (grid, atomic_nodes)
+    }
+
+    fn p2g_direct_ref_host(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        dx: f32,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        particles: &[[f32; 7]],
+        q_mats: &[[f32; 9]],
+    ) -> Vec<f32> {
+        let inv_dx = 1.0_f32 / dx;
+        let n_nodes = nx * ny * nz;
+        let mut grid = vec![0.0_f32; 4 * n_nodes];
+        for (idx, p) in particles.iter().enumerate() {
+            let mp = p[6];
+            let mv = [mp * p[3], mp * p[4], mp * p[5]];
+            let q = q_mats[idx];
+            let upx = (p[0] - ox) * inv_dx;
+            let upy = (p[1] - oy) * inv_dx;
+            let upz = (p[2] - oz) * inv_dx;
+            let bx = (upx - 0.5_f32).floor() as i32;
+            let by = (upy - 0.5_f32).floor() as i32;
+            let bz = (upz - 0.5_f32).floor() as i32;
+            let mut w3 = [[0.0_f32; 3]; 3];
+            for (a, &(u, b)) in [(upx, bx), (upy, by), (upz, bz)].iter().enumerate() {
+                let f = u - (b as f32);
+                w3[a] = [
+                    0.5_f32 * (1.5_f32 - f) * (1.5_f32 - f),
+                    0.75_f32 - (f - 1.0_f32) * (f - 1.0_f32),
+                    0.5_f32 * (f - 0.5_f32) * (f - 0.5_f32),
+                ];
+            }
+            for i in 0..3 {
+                let ix = bx + i as i32;
+                if ix >= 0 && ix < nx as i32 {
+                    let dpx = (ix as f32 - upx) * dx;
+                    for j in 0..3 {
+                        let iy = by + j as i32;
+                        if iy >= 0 && iy < ny as i32 {
+                            let dpy = (iy as f32 - upy) * dx;
+                            let wij = w3[0][i] * w3[1][j];
+                            for k in 0..3 {
+                                let iz = bz + k as i32;
+                                if iz >= 0 && iz < nz as i32 {
+                                    let dpz = (iz as f32 - upz) * dx;
+                                    let w = wij * w3[2][k];
+                                    let nidx = ((ix as usize) * ny + (iy as usize)) * nz + (iz as usize);
+                                    grid[nidx] += w * mp;
+                                    grid[n_nodes + nidx] += w * (mv[0] + q[0] * dpx + q[1] * dpy + q[2] * dpz);
+                                    grid[2 * n_nodes + nidx] += w * (mv[1] + q[3] * dpx + q[4] * dpy + q[5] * dpz);
+                                    grid[3 * n_nodes + nidx] += w * (mv[2] + q[6] * dpx + q[7] * dpy + q[8] * dpz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn p2g_coalesced_scatter_matches_direct_reference_and_reduces_atomics() {
+        let (nx, ny, nz) = (10usize, 10usize, 12usize);
+        let dx = 0.05_f32;
+        let (ox, oy, oz) = (0.0_f32, 0.0_f32, 0.0_f32);
+
+        // Coherent seeded layout (2x2x2 per cell + boundary particles + non-multiple-of-128 tail)
+        let mut particles = Vec::new();
+        let mut q_mats = Vec::new();
+        let mut idx = 0usize;
+        for ix in 1..15 {
+            for iy in 1..15 {
+                for iz in 0..22 {
+                    if particles.len() >= 317 {
+                        break;
+                    }
+                    let px = (ix as f32 + 0.5) * 0.5 * dx;
+                    let py = (iy as f32 + 0.5) * 0.5 * dx;
+                    let pz = (iz as f32 + 0.5) * 0.5 * dx;
+                    let f = (idx as f32) * 0.013;
+                    particles.push([px, py, pz, 0.2 * f.sin(), -0.15 * f.cos(), 0.3, 0.02 + 0.001 * (idx % 5) as f32]);
+                    q_mats.push([
+                        0.1, -0.02, 0.03, -0.02, 0.08, 0.01, 0.03, 0.01, -0.05,
+                    ]);
+                    idx += 1;
+                }
+            }
+        }
+
+        // Also append non-monotonic & gap-2 & singleton patterns in an extra workgroup
+        let extra = [
+            [0.21, 0.21, 0.11, 0.1, -0.2, 0.3, 0.05], // cell z=2
+            [0.21, 0.21, 0.21, -0.1, 0.2, 0.1, 0.04], // cell z=4 (gap of 2)
+            [0.21, 0.21, 0.26, 0.2, 0.1, -0.3, 0.03], // cell z=5 (+1)
+            [0.21, 0.21, 0.16, 0.3, -0.1, 0.2, 0.06], // cell z=3 (non-monotonic jump back)
+            [0.01, 0.01, 0.01, -0.2, 0.3, -0.1, 0.02], // boundary (bx=0, invalid or edge)
+            [0.48, 0.48, 0.58, 0.1, 0.2, 0.3, 0.02], // near upper boundary (invalid key)
+        ];
+        for (k, p) in extra.iter().enumerate() {
+            particles.push(*p);
+            q_mats.push([0.05 * (k as f32 + 1.0); 9]);
+        }
+
+        let ref_grid = p2g_direct_ref_host(nx, ny, nz, dx, ox, oy, oz, &particles, &q_mats);
+        let (coal_grid, atomic_nodes) =
+            p2g_coalesced_workgroup_host(nx, ny, nz, dx, ox, oy, oz, &particles, &q_mats);
+
+        assert_eq!(ref_grid.len(), coal_grid.len());
+        for (i, (&r, &c)) in ref_grid.iter().zip(coal_grid.iter()).enumerate() {
+            assert!(
+                (r - c).abs() <= 1.0e-5 * r.abs().max(1.0),
+                "node slot {i} mismatch: ref={r}, coalesced={c}"
+            );
+        }
+        // Direct scatter issues 27 node atomics per interior particle; coalescing should cut by > 3x
+        let direct_est = particles.len() * 27;
+        assert!(
+            atomic_nodes * 3 < direct_est,
+            "expected >3x reduction in global atomic node writes, got {atomic_nodes} vs {direct_est}"
+        );
+    }
+
+    #[test]
+    fn pcg_init_scalars_matches_cpu_convergence_predicate() {
+        let cases = [
+            (1.0e-4_f32, 1.0e-3_f32, 1.0_f32, 0.0_f32),       // active
+            (1.0e-14_f32, 1.0e-3_f32, 1.0_f32, 1.0_f32),      // already converged (r2 <= tol2)
+            (1.0e-4_f32, 1.0e-3_f32, 0.0_f32, 1.0_f32),       // zero rhs
+            (1.0e-4_f32, 0.0_f32, 1.0_f32, 1.0_f32),          // zero rz breakdown
+            (f32::NAN, 1.0_f32, 1.0_f32, 1.0_f32),            // NaN residual
+            (1.0_f32, 1.0_f32, f32::INFINITY, 1.0_f32),       // Inf rhs
+            (1.0e-30_f32, 1.0e-30_f32, 1.0e-30_f32, 0.0_f32), // tiny rhs clamped to 1e-36
+        ];
+        for (r2, rz, rhs2, expected_done) in cases {
+            let (done, tol2) = pcg_init_scalars_host(r2, rz, rhs2);
+            assert_eq!(done, expected_done, "mismatch for ({r2}, {rz}, {rhs2})");
+            let ref_tol2 = (1.0e-12_f64 * f64::from(rhs2)).max(1.0e-36) as f32;
+            if rhs2.is_finite() {
+                assert!(
+                    (tol2 - ref_tol2).abs() <= 1.0e-6 * ref_tol2.max(1.0e-36),
+                    "tol2 mismatch: got {tol2}, ref {ref_tol2}"
+                );
+            }
+        }
     }
 }

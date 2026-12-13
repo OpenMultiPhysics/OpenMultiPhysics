@@ -7,6 +7,7 @@ use crate::gas::cantera::{self, Gas};
 use crate::gas::thermo::{self, Mech};
 use crate::model::Component;
 use crate::run::{CaseResult, Curve, CurveDomain, STOPPED};
+use crate::validate::analysis_map;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -35,19 +36,75 @@ fn has(p: &P, key: &str) -> bool {
 
 pub(super) fn mixture(p: &P) -> Result<Mixture, String> {
     let name = &p.comp.name;
-    let m = p.choice("mech");
+    let gas_setup_comp = p.project.components.iter().find(|c| c.kind == "gas_setup");
+    let m = if !analysis_map::has_explicit_param(p.comp, "mech")
+        && let Some(gs) = gas_setup_comp
+        && analysis_map::has_explicit_param(gs, "mech")
+    {
+        analysis_map::eval_comp_choice(p.project, p.case, gs, "mech")
+    } else {
+        p.choice("mech")
+    };
     let (file, phase) = if m == MECHS[MECHS.len() - 1] {
-        let f = p.text("file");
+        let f = if !analysis_map::has_explicit_param(p.comp, "file")
+            && let Some(gs) = gas_setup_comp
+        {
+            P { comp: gs, project: p.project, case: p.case }.text("file")
+        } else {
+            p.text("file")
+        };
         if f.trim().is_empty() {
             return Err(format!("{name}: choose a mechanism file"));
         }
-        (f, p.text("phase"))
+        let ph = if !analysis_map::has_explicit_param(p.comp, "phase")
+            && let Some(gs) = gas_setup_comp
+        {
+            P { comp: gs, project: p.project, case: p.case }.text("phase")
+        } else {
+            p.text("phase")
+        };
+        (f, ph)
     } else {
         (m.split_whitespace().next().unwrap_or("gri30.yaml").to_string(), String::new())
     };
     let mech = thermo::load(&file, &phase).map_err(|e| format!("{name}: {e}"))?;
-    let t = if has(p, "T0") { p.num("T0")? } else { 300.0 };
-    let pr = p.num("p0")?;
+    let mut t = if has(p, "T0") { p.num("T0")? } else { 300.0 };
+    let mut pr = p.num("p0")?;
+    let wired_gas = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["gas"],
+        &["gas_ambient", "gas_volume", "gas_combustor", "gas_source"],
+    );
+    if has(p, "T0")
+        && !analysis_map::is_param_driven(p.comp, "T0")
+        && !analysis_map::has_explicit_param(p.comp, "T0")
+    {
+        if let Some(tg) = wired_gas
+            .iter()
+            .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+            .or_else(|| gas_setup_comp.and_then(|gs| analysis_map::eval_comp_temp(p.project, p.case, gs)))
+        {
+            t = tg;
+        }
+    }
+    if !analysis_map::is_param_driven(p.comp, "p0")
+        && !analysis_map::has_explicit_param(p.comp, "p0")
+    {
+        let p_gas = wired_gas
+            .iter()
+            .find_map(|c| match c.kind.as_str() {
+                "gas_ambient" => analysis_map::eval_fn0(p.project, p.case, c, "p"),
+                "gas_volume" | "gas_combustor" => analysis_map::eval_explicit_num(p.project, p.case, c, "p0"),
+                _ => None,
+            })
+            .or_else(|| gas_setup_comp.and_then(|gs| analysis_map::eval_explicit_num(p.project, p.case, gs, "p_amb")));
+        if let Some(pv) = p_gas
+            && pv > 0.0
+        {
+            pr = pv;
+        }
+    }
     if !(t > 0.0) || !(pr > 0.0) {
         return Err(format!("{name}: temperature and pressure must be positive"));
     }
@@ -196,9 +253,14 @@ pub fn check(project: &Project, out: &mut Vec<crate::validate::Issue>) {
     }
     let err = |out: &mut Vec<crate::validate::Issue>, id: Option<u32>, m: String| out.push(crate::validate::Issue { error: true, comp: id, conn: None, msg: m });
     let warn = |out: &mut Vec<crate::validate::Issue>, id: Option<u32>, m: String| out.push(crate::validate::Issue { error: false, comp: id, conn: None, msg: m });
-    // heat transfer components may accompany the reactor: its 'heat' interface wires to a node of the thermal network
-    if let Some(c) = project.components.iter().find(|c| !is_chem(&c.kind) && !crate::thermal_net::is_thermal(&c.kind)) {
-        err(out, Some(c.id), "chemistry components (chem_*) can only be combined with heat transfer components (th_*), wired to the 'heat' interface of the Reactor Time History, in one model".into());
+    // heat transfer components (th_*) and gas supply / setup items wired to chem_* may accompany chemistry studies
+    if let Some(c) = project.components.iter().find(|c| {
+        !is_chem(&c.kind)
+            && !crate::thermal_net::is_thermal(&c.kind)
+            && !analysis_map::is_passive_map_companion(&c.kind)
+            && !analysis_map::is_wired_to_analysis_matching(project, c.id, is_chem)
+    }) {
+        err(out, Some(c.id), "chemistry components (chem_*) can only be combined with heat transfer components (th_*) or gas supply/setup components wired to them on the model map".into());
     }
     if comps.iter().filter(|c| c.kind == "chem_reactor").count() > 1 {
         err(out, comps.iter().filter(|c| c.kind == "chem_reactor").nth(1).map(|c| c.id), "only one Reactor Time History per model (its time histories are the model's channels)".into());

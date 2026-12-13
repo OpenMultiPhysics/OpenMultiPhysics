@@ -209,7 +209,7 @@ fn cantera_object(kind: &str) -> &'static str {
 }
 
 fn cd(kind: &'static str, name: &'static str, icon: &'static str, description: &'static str, params: Vec<ParamDef>) -> CompDef {
-    cdp(kind, name, icon, description, vec![], params)
+    cdp(kind, name, icon, description, vec![interface("gas", Domain::Gas, false, Side::Left)], params)
 }
 
 /// A chemistry component with interfaces.
@@ -353,8 +353,11 @@ pub fn defs() -> Vec<CompDef> {
         "chem_reactor",
         "Reactor Time History",
         "⚗",
-        "Zero-dimensional closed reactor (constant pressure, constant volume, steady perfectly stirred reactor PSR, or reflected-shock tube) with the detailed kinetics of the mechanism: time history of temperature, pressure, density, the mole and mass fractions of chosen species and the heat release rate, from an initial mixture. Adiabatic by default; closed reactors can exchange heat h·A·(T_wall − T) with a fixed wall temperature or through the 'heat' interface with a node of the lumped thermal network. Optional rate-of-progress (ROP) and CVODES sensitivity diagnostics rank controlling reactions. Results are channels in the Plots tab and the Chemistry tab; Pathways of the Chemistry tab shows the reaction paths (element fluxes between species) at the ignition, the peak heat release and the end; metrics: ignition time (steepest temperature rise), final temperature and pressure. At most one per model. Needs Cantera.",
-        vec![interface("heat", Domain::Heat, false, Side::Bottom)],
+        "Zero-dimensional closed reactor (constant pressure, constant volume, steady perfectly stirred reactor PSR, or reflected-shock tube) with the detailed kinetics of the mechanism: time history of temperature, pressure, density, the mole and mass fractions of chosen species and the heat release rate, from an initial mixture. Adiabatic by default; closed reactors can exchange heat h·A·(T_wall − T) with a fixed wall temperature or through the 'heat' interface with a node of the lumped thermal network, and wire 'gas' to a gas supply/plenum on the model map. Optional rate-of-progress (ROP) and CVODES sensitivity diagnostics rank controlling reactions. Results are channels in the Plots tab and the Chemistry tab; Pathways of the Chemistry tab shows the reaction paths (element fluxes between species) at the ignition, the peak heat release and the end; metrics: ignition time (steepest temperature rise), final temperature and pressure. At most one per model. Needs Cantera.",
+        vec![
+            interface("gas", Domain::Gas, false, Side::Left),
+            interface("heat", Domain::Heat, false, Side::Bottom),
+        ],
         p,
     ));
     v

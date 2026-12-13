@@ -741,7 +741,12 @@ fn solve_freqs(fs: &[f64], n_trunc: f64, mics: &[[f64; 3]], geo: Option<&FieldGe
             err = Some(crate::run::STOPPED.to_string());
             break;
         }
-        let res: Vec<_> = (c0..(c0 + chunk).min(fs.len())).into_par_iter().map(|i| (i, one(i))).collect();
+        let res: Vec<_> = crate::run::run_with_budget(|| {
+            (c0..(c0 + chunk).min(fs.len()))
+                .into_par_iter()
+                .map(|i| (i, one(i)))
+                .collect()
+        });
         for (i, r) in res {
             match r {
                 Ok((spl, pw, fv)) => {

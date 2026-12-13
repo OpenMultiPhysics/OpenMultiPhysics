@@ -27,8 +27,10 @@ use crate::gpu::staging::HostStaging;
 use crate::host::freesurf::FreeSurfState;
 use crate::host::react::{CH_NT, cpu_react_cell};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, compute_max_speed_host, host_compute_pool_budget,
-    launch_seed_equilibrium, launch_max_speed_sq, launch_collide_and_stream, launch_macroscopic_update,
+    CoreLaunchCfg, InteriorBox, compute_max_speed_host, decode_temp_minmax_bits,
+    enqueue_temp_minmax, enqueue_temp_minmax_sub, host_compute_pool_budget,
+    launch_collide_and_stream, launch_copy_device_bytes, launch_macroscopic_update,
+    launch_max_speed_sq, launch_seed_equilibrium,
 };
 use crate::kernels::freesurf::{
     eval_fs_metrics, launch_fs_convert_mark, launch_fs_curvature, launch_fs_finalize,
@@ -211,6 +213,8 @@ fn selftest_device(dev: &DeviceInfo) -> Result<(), String> {
     } else {
         println!("  [SKIP] selftest_atomic_f32_add: SHADER_FLOAT32_ATOMIC unsupported (u32 CAS fallback active)");
     }
+
+    check_copy_and_temp_minmax(&client, dev, caps.shader_f16)?;
 
     // Core LBM collide_and_stream + macroscopic_update + max_speed_sq checks across D2Q9 / D3Q19 / D3Q27
     check_lbm_core(&client, dev, LatticeKind::D2Q9, 8, 8, 1, false, false)?;
@@ -1846,5 +1850,119 @@ fn check_particles_phase7(
     println!(
         "  [PASS] particles_phase7: passive_err={tracer_err:.3e}, impulse_err={bal_err:.3e}, spread_err={spread_err:.3e}"
     );
+    Ok(())
+}
+
+fn check_copy_and_temp_minmax(
+    client: &Client,
+    dev: &DeviceInfo,
+    shader_f16: bool,
+) -> Result<(), String> {
+    // 1. Device-to-device copy kernel (u32 4-byte path + odd-length f16 path when shader_f16)
+    let src_u32: Vec<u32> = (0..1027_u32)
+        .map(|i| i.wrapping_mul(2654435761_u32) ^ 0xA5A5_5A5A)
+        .collect();
+    let d_src = HostStaging::upload_slice(client, &src_u32);
+    let d_dst = client.empty(src_u32.len() * 4);
+    launch_copy_device_bytes(client, &d_src, &d_dst, src_u32.len() * 4, false);
+    HostStaging::sync(client)?;
+    let got_u32: Vec<u32> = HostStaging::read_typed(client, d_dst)?;
+    if got_u32 != src_u32 {
+        return Err(format!("device {} copy_u32_kernel mismatch", dev.id));
+    }
+
+    if shader_f16 {
+        let src_f16: Vec<f16> = (0..81_usize)
+            .map(|i| f16::from_f32(((i as f32) - 40.0) * 0.25))
+            .collect();
+        let d_src16 = HostStaging::upload_slice(client, &src_f16);
+        let d_dst16 = client.empty(src_f16.len() * 2);
+        launch_copy_device_bytes(client, &d_src16, &d_dst16, src_f16.len() * 2, true);
+        HostStaging::sync(client)?;
+        let got_f16: Vec<f16> = HostStaging::read_typed(client, d_dst16)?;
+        if got_f16 != src_f16 {
+            return Err(format!("device {} copy_f16_kernel mismatch", dev.id));
+        }
+    }
+
+    // 2. GPU thermal min/max reduction (full grid + subgrid + NaN propagation + all-solid)
+    let (nx, ny, nz) = (8_u32, 6_u32, 4_u32);
+    let n = (nx * ny * nz) as usize;
+    let cfg = CoreLaunchCfg {
+        lattice: LatticeKind::D3Q19,
+        fp16s: false,
+        les: false,
+        nx,
+        ny,
+        nz,
+        tau0: 1.0,
+        f_vol: [0.0; 3],
+    };
+    let mut flags_h = vec![CELL_FLUID; n];
+    let mut t_h = vec![1.0_f32; n];
+    flags_h[0] = CELL_SOLID;
+    t_h[0] = -999.0; // must be ignored (solid)
+    flags_h[n - 1] = CELL_SOLID;
+    t_h[n - 1] = 999.0; // must be ignored (solid)
+    t_h[5] = -3.25;
+    t_h[17] = 0.0;
+    flags_h[23] = CELL_EQUIL;
+    t_h[23] = 5.5;
+    let d_flags = HostStaging::upload_slice(client, &flags_h);
+    let d_t = HostStaging::upload_slice(client, &t_h);
+    let d_out = HostStaging::upload_slice(client, &[0_u32; 2]);
+    enqueue_temp_minmax(client, cfg, &d_flags, &d_t, &d_out);
+    HostStaging::sync(client)?;
+    let raw: Vec<u32> = HostStaging::read_typed(client, d_out.clone())?;
+    let got = decode_temp_minmax_bits(raw[0], raw[1]);
+    if got != Some((-3.25_f64, 5.5_f64)) {
+        return Err(format!(
+            "device {} temp_minmax_kernel full-grid mismatch: got={got:?}",
+            dev.id
+        ));
+    }
+
+    // Subgrid interior check (excludes index 5 and 23)
+    let ibox = InteriorBox {
+        hx: 1,
+        hy: 1,
+        hz: 1,
+        inx: 6,
+        iny: 4,
+        inz: 2,
+    };
+    let in_idx = ((2 * ny + 2) * nx + 3) as usize;
+    t_h[in_idx] = 2.75;
+    HostStaging::write_bytes(client, &d_t, bytemuck::cast_slice(&t_h));
+    HostStaging::write_bytes(client, &d_out, bytemuck::cast_slice(&[0_u32; 2]));
+    enqueue_temp_minmax_sub(client, cfg, &d_flags, &d_t, &d_out, ibox);
+    HostStaging::sync(client)?;
+    let raw_sub: Vec<u32> = HostStaging::read_typed(client, d_out.clone())?;
+    let got_sub = decode_temp_minmax_bits(raw_sub[0], raw_sub[1]);
+    if got_sub != Some((1.0_f64, 2.75_f64)) {
+        return Err(format!(
+            "device {} temp_minmax_kernel subgrid mismatch: got={got_sub:?}",
+            dev.id
+        ));
+    }
+
+    // NaN check
+    t_h[12] = f32::NAN;
+    HostStaging::write_bytes(client, &d_t, bytemuck::cast_slice(&t_h));
+    HostStaging::write_bytes(client, &d_out, bytemuck::cast_slice(&[0_u32; 2]));
+    enqueue_temp_minmax(client, cfg, &d_flags, &d_t, &d_out);
+    HostStaging::sync(client)?;
+    let raw_nan: Vec<u32> = HostStaging::read_typed(client, d_out)?;
+    match decode_temp_minmax_bits(raw_nan[0], raw_nan[1]) {
+        Some((lo, hi)) if lo.is_nan() && hi.is_nan() => {}
+        other => {
+            return Err(format!(
+                "device {} temp_minmax_kernel NaN check failed: got={other:?}",
+                dev.id
+            ));
+        }
+    }
+
+    println!("  [PASS] copy_device_bytes + temp_minmax_kernel (full/subgrid/NaN)");
     Ok(())
 }

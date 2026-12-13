@@ -41,6 +41,7 @@ use crate::model::base64_encode;
 use crate::run::CaseResult;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashMap;
 use std::io::Write;
@@ -362,8 +363,21 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Typed `#omp-config` payload embedded in the HTML 3D viewer document.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Html3dConfig<'a> {
+    mode: &'static str,
+    default_theme: &'static str,
+    title: &'a str,
+    colormap: &'a str,
+    initial_field: Option<&'a str>,
+    displacement_scale: f32,
+    disclaimer: &'static str,
+}
+
 /// Escapes `</` as `<\/` so embedded JSON payloads cannot prematurely terminate a `<script>` tag.
-fn safe_script_json(val: &JsonValue) -> Result<String, String> {
+fn safe_script_json<T: Serialize>(val: &T) -> Result<String, String> {
     let raw = serde_json::to_string(val).map_err(|e| format!("JSON serialization failed: {e}"))?;
     Ok(raw.replace("</", "<\\/"))
 }
@@ -388,15 +402,15 @@ pub fn export_case_to_html3d(
     let bin_b64 = bin.finish_gzip_base64()?;
 
     let theme = if opts.dark { "dark" } else { "light" };
-    let config = json!({
-        "mode": opts.mode.as_str(),
-        "defaultTheme": theme,
-        "title": title,
-        "colormap": opts.colormap,
-        "initialField": opts.initial_field,
-        "displacementScale": if opts.displacement_scale.is_finite() { opts.displacement_scale } else { 1.0 },
-        "disclaimer": crate::attest::DISCLAIMER,
-    });
+    let config = Html3dConfig {
+        mode: opts.mode.as_str(),
+        default_theme: theme,
+        title,
+        colormap: &opts.colormap,
+        initial_field: opts.initial_field.as_deref(),
+        displacement_scale: if opts.displacement_scale.is_finite() { opts.displacement_scale } else { 1.0 },
+        disclaimer: crate::attest::DISCLAIMER,
+    };
 
     let config_json = safe_script_json(&config)?;
     let manifest_json = safe_script_json(&manifest)?;

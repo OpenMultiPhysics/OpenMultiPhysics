@@ -85,13 +85,15 @@ fn normalize_akinci_boundary(
     grid.build(&pts, kern.r_sup, dim3);
     let psi_lo = 0.1 * mass_b;
     let psi_hi = (6.0 * mass_b).max(2.5 * fluid_mass);
-    samples.par_iter_mut().enumerate().for_each(|(i, slot)| {
-        let q = pts[i];
-        let mut w_sum = 0.0;
-        grid.for_each_neighbor(&pts, q, kern.r_sup2, |_, _, r2| {
-            w_sum += kern.w(r2.sqrt());
+    crate::run::run_with_budget(|| {
+        samples.par_iter_mut().enumerate().for_each(|(i, slot)| {
+            let q = pts[i];
+            let mut w_sum = 0.0;
+            grid.for_each_neighbor(&pts, q, kern.r_sup2, |_, _, r2| {
+                w_sum += kern.w(r2.sqrt());
+            });
+            slot.1 = (rho0 / w_sum.max(1e-12)).clamp(psi_lo, psi_hi);
         });
-        slot.1 = (rho0 / w_sum.max(1e-12)).clamp(psi_lo, psi_hi);
     });
 }
 
@@ -854,24 +856,26 @@ fn sample_body_local_particles(
             let x0 = 0.5 * (lo[0] + hi[0]) - 0.5 * ((nx - 1) as f64) * dx;
             let y0 = 0.5 * (lo[1] + hi[1]) - 0.5 * ((ny - 1) as f64) * dx;
             let z0 = 0.5 * (lo[2] + hi[2]) - 0.5 * ((nz - 1) as f64) * dx;
-            pts = (0..nx)
-                .into_par_iter()
-                .flat_map(|ix| {
-                    let x = x0 + (ix as f64) * dx;
-                    let mut slice = Vec::new();
-                    for iy in 0..ny {
-                        let y = y0 + (iy as f64) * dx;
-                        for iz in 0..nz {
-                            let z = z0 + (iz as f64) * dx;
-                            let p = [x, y, z];
-                            if accel.is_within_dist(p, shell_r, None) && accel.contains(p) {
-                                slice.push((p, mass));
+            pts = crate::run::run_with_budget(|| {
+                (0..nx)
+                    .into_par_iter()
+                    .flat_map(|ix| {
+                        let x = x0 + (ix as f64) * dx;
+                        let mut slice = Vec::new();
+                        for iy in 0..ny {
+                            let y = y0 + (iy as f64) * dx;
+                            for iz in 0..nz {
+                                let z = z0 + (iz as f64) * dx;
+                                let p = [x, y, z];
+                                if accel.is_within_dist(p, shell_r, None) && accel.contains(p) {
+                                    slice.push((p, mass));
+                                }
                             }
                         }
-                    }
-                    slice
-                })
-                .collect();
+                        slice
+                    })
+                    .collect()
+            });
         }
     } else if let Some(polys) = poly2d.filter(|p| !p.is_empty()) {
         let mut alo = f64::INFINITY;
@@ -892,22 +896,24 @@ fn sample_body_local_particles(
             if na.saturating_mul(nb) <= 1_000_000 {
                 let a0 = 0.5 * (alo + ahi) - 0.5 * ((na - 1) as f64) * dx;
                 let b0 = 0.5 * (blo + bhi) - 0.5 * ((nb - 1) as f64) * dx;
-                pts = (0..na)
-                    .into_par_iter()
-                    .flat_map(|ia| {
-                        let pa = a0 + (ia as f64) * dx;
-                        let mut col = Vec::new();
-                        for ib in 0..nb {
-                            let pb = b0 + (ib as f64) * dx;
-                            if point_polys_dist2_2d(pa, pb, polys) <= shell_r2
-                                && polys.iter().any(|poly| point_in_poly_2d(pa, pb, poly))
-                            {
-                                col.push(([pa, pb, 0.0], mass));
+                pts = crate::run::run_with_budget(|| {
+                    (0..na)
+                        .into_par_iter()
+                        .flat_map(|ia| {
+                            let pa = a0 + (ia as f64) * dx;
+                            let mut col = Vec::new();
+                            for ib in 0..nb {
+                                let pb = b0 + (ib as f64) * dx;
+                                if point_polys_dist2_2d(pa, pb, polys) <= shell_r2
+                                    && polys.iter().any(|poly| point_in_poly_2d(pa, pb, poly))
+                                {
+                                    col.push(([pa, pb, 0.0], mass));
+                                }
                             }
-                        }
-                        col
-                    })
-                    .collect();
+                            col
+                        })
+                        .collect()
+                });
             }
         }
     } else {
@@ -921,24 +927,26 @@ fn sample_body_local_particles(
         if na.saturating_mul(nb) <= 1_000_000 {
             let a0 = 0.5 * (lo[axes[0]] + hi[axes[0]]) - 0.5 * ((na - 1) as f64) * dx;
             let b0 = 0.5 * (lo[axes[1]] + hi[axes[1]]) - 0.5 * ((nb - 1) as f64) * dx;
-            pts = (0..na)
-                .into_par_iter()
-                .flat_map(|ia| {
-                    let pa = a0 + (ia as f64) * dx;
-                    let mut col = Vec::new();
-                    for ib in 0..nb {
-                        let pb = b0 + (ib as f64) * dx;
-                        let mut p = [0.0; 3];
-                        p[axes[0]] = pa;
-                        p[axes[1]] = pb;
-                        p[axes[2]] = mid_n;
-                        if accel.is_within_dist(p, shell_r, Some(axes[2])) && accel.contains(p) {
-                            col.push(([pa, pb, 0.0], mass));
+            pts = crate::run::run_with_budget(|| {
+                (0..na)
+                    .into_par_iter()
+                    .flat_map(|ia| {
+                        let pa = a0 + (ia as f64) * dx;
+                        let mut col = Vec::new();
+                        for ib in 0..nb {
+                            let pb = b0 + (ib as f64) * dx;
+                            let mut p = [0.0; 3];
+                            p[axes[0]] = pa;
+                            p[axes[1]] = pb;
+                            p[axes[2]] = mid_n;
+                            if accel.is_within_dist(p, shell_r, Some(axes[2])) && accel.contains(p) {
+                                col.push(([pa, pb, 0.0], mass));
+                            }
                         }
-                    }
-                    col
-                })
-                .collect();
+                        col
+                    })
+                    .collect()
+            });
         }
     }
 
@@ -1475,53 +1483,57 @@ impl SphRt {
                             let ny = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round().max(1.0) as isize;
                             let nz = ((bounds_max[2] - bounds_min[2] + 2.0 * pad) / dx).round().max(1.0) as isize;
                             if let VolumeShape::Mesh(accel) = shape {
-                                wall_samples = (0..nx)
-                                    .into_par_iter()
-                                    .flat_map(|ix| {
-                                        let x = bounds_min[0] - pad + (ix as f64 + 0.5) * dx;
-                                        let mut slice = Vec::new();
-                                        for iy in 0..ny {
-                                            let y = bounds_min[1] - pad + (iy as f64 + 0.5) * dx;
-                                            for iz in 0..nz {
-                                                let z = bounds_min[2] - pad + (iz as f64 + 0.5) * dx;
-                                                let pw = [x, y, z];
-                                                // Sample wall shell everywhere within `pad` outside the container surface
-                                                // (no outer-AABB face restriction, so curved/recessed vessels are watertight).
-                                                if accel.is_within_dist(pw, pad, None) && !accel.contains(pw) {
-                                                    slice.push((pw, wall_mass));
+                                wall_samples = crate::run::run_with_budget(|| {
+                                    (0..nx)
+                                        .into_par_iter()
+                                        .flat_map(|ix| {
+                                            let x = bounds_min[0] - pad + (ix as f64 + 0.5) * dx;
+                                            let mut slice = Vec::new();
+                                            for iy in 0..ny {
+                                                let y = bounds_min[1] - pad + (iy as f64 + 0.5) * dx;
+                                                for iz in 0..nz {
+                                                    let z = bounds_min[2] - pad + (iz as f64 + 0.5) * dx;
+                                                    let pw = [x, y, z];
+                                                    // Sample wall shell everywhere within `pad` outside the container surface
+                                                    // (no outer-AABB face restriction, so curved/recessed vessels are watertight).
+                                                    if accel.is_within_dist(pw, pad, None) && !accel.contains(pw) {
+                                                        slice.push((pw, wall_mass));
+                                                    }
                                                 }
                                             }
-                                        }
-                                        slice
-                                    })
-                                    .collect();
+                                            slice
+                                        })
+                                        .collect()
+                                });
                             }
                         } else {
                             let na = ((bounds_max[0] - bounds_min[0] + 2.0 * pad) / dx).round().max(1.0) as isize;
                             let nb = ((bounds_max[1] - bounds_min[1] + 2.0 * pad) / dx).round().max(1.0) as isize;
-                            wall_samples = (0..na)
-                                .into_par_iter()
-                                .flat_map(|ia| {
-                                    let pa = bounds_min[0] - pad + (ia as f64 + 0.5) * dx;
-                                    let mut col = Vec::new();
-                                    for ib in 0..nb {
-                                        let pb = bounds_min[1] - pad + (ib as f64 + 0.5) * dx;
-                                        let pw = world_from_solver([pa, pb, 0.0], false, axes, plane_world);
-                                        let near_surface = match shape {
-                                            VolumeShape::Poly2d { polys, .. } => {
-                                                point_polys_dist2_2d(pa, pb, polys) <= pad2
+                            wall_samples = crate::run::run_with_budget(|| {
+                                (0..na)
+                                    .into_par_iter()
+                                    .flat_map(|ia| {
+                                        let pa = bounds_min[0] - pad + (ia as f64 + 0.5) * dx;
+                                        let mut col = Vec::new();
+                                        for ib in 0..nb {
+                                            let pb = bounds_min[1] - pad + (ib as f64 + 0.5) * dx;
+                                            let pw = world_from_solver([pa, pb, 0.0], false, axes, plane_world);
+                                            let near_surface = match shape {
+                                                VolumeShape::Poly2d { polys, .. } => {
+                                                    point_polys_dist2_2d(pa, pb, polys) <= pad2
+                                                }
+                                                VolumeShape::Mesh(accel) => {
+                                                    accel.is_within_dist(pw, pad, Some(axes[2]))
+                                                }
+                                            };
+                                            if near_surface && !shape_contains(shape, pw, axes) {
+                                                col.push(([pa, pb, 0.0], wall_mass));
                                             }
-                                            VolumeShape::Mesh(accel) => {
-                                                accel.is_within_dist(pw, pad, Some(axes[2]))
-                                            }
-                                        };
-                                        if near_surface && !shape_contains(shape, pw, axes) {
-                                            col.push(([pa, pb, 0.0], wall_mass));
                                         }
-                                    }
-                                    col
-                                })
-                                .collect();
+                                        col
+                                    })
+                                    .collect()
+                            });
                         }
                     }
                 }
@@ -1606,26 +1618,28 @@ impl SphRt {
                         let na = ((smax[0] - smin[0]) / dx_l).ceil().max(1.0) as isize;
                         let nb = ((smax[1] - smin[1]) / dx_l).ceil().max(1.0) as isize;
                         let nc = if dim3 { ((smax[2] - smin[2]) / dx_l).ceil().max(1.0) as isize } else { 1 };
-                        let seeded: Vec<[f64; 3]> = (0..na)
-                            .into_par_iter()
-                            .flat_map(|ia| {
-                                let a0 = smin[0] + (ia as f64 + 0.5) * dx_l;
-                                let mut slice = Vec::new();
-                                for ib in 0..nb {
-                                    let b0 = smin[1] + (ib as f64 + 0.5) * dx_l;
-                                    for ic in 0..nc {
-                                        let c0 = if dim3 { smin[2] + (ic as f64 + 0.5) * dx_l } else { 0.0 };
-                                        let sh = packing_shift(packing, seed, ia, ib, ic, dx_l, dim3);
-                                        let p_s = [a0 + sh[0], b0 + sh[1], if dim3 { c0 + sh[2] } else { 0.0 }];
-                                        let pw = world_from_solver(p_s, dim3, axes, plane_world);
-                                        if shape_contains(shape, pw, axes) {
-                                            slice.push(p_s);
+                        let seeded: Vec<[f64; 3]> = crate::run::run_with_budget(|| {
+                            (0..na)
+                                .into_par_iter()
+                                .flat_map(|ia| {
+                                    let a0 = smin[0] + (ia as f64 + 0.5) * dx_l;
+                                    let mut slice = Vec::new();
+                                    for ib in 0..nb {
+                                        let b0 = smin[1] + (ib as f64 + 0.5) * dx_l;
+                                        for ic in 0..nc {
+                                            let c0 = if dim3 { smin[2] + (ic as f64 + 0.5) * dx_l } else { 0.0 };
+                                            let sh = packing_shift(packing, seed, ia, ib, ic, dx_l, dim3);
+                                            let p_s = [a0 + sh[0], b0 + sh[1], if dim3 { c0 + sh[2] } else { 0.0 }];
+                                            let pw = world_from_solver(p_s, dim3, axes, plane_world);
+                                            if shape_contains(shape, pw, axes) {
+                                                slice.push(p_s);
+                                            }
                                         }
                                     }
-                                }
-                                slice
-                            })
-                            .collect();
+                                    slice
+                                })
+                                .collect()
+                        });
                         for p_s in seeded {
                             solver.push_fluid_particle_with_mass(p_s, vel0_s, t_init, mass_l);
                         }
@@ -2263,13 +2277,15 @@ impl SphRt {
         Ok(Some(rt))
     }
 
-    pub fn step(
+    /// Gather phase of an SPH macro step: snapshots Chrono body kinematics and thermal wall temperatures
+    /// at `t0` and updates emitter targets without mutating `sim` or `thermal`. Returns `want_field`.
+    pub(crate) fn prepare_step(
         &mut self,
         sim: &mut Sim,
-        mut thermal: Option<&mut ThermalRt>,
+        thermal: Option<&ThermalRt>,
         t0: f64,
         dt: f64,
-    ) -> Result<(), String> {
+    ) -> bool {
         let field = std::mem::take(&mut self.want_field);
         let t_mid = t0 + 0.5 * dt;
 
@@ -2300,7 +2316,7 @@ impl SphRt {
                     };
                     d.solver.update_body_kinematics(bl.body_idx, pos_s, quat_s, vel_s, omg_s);
                 }
-                let tw = if let (Some(th), Some(ei)) = (thermal.as_deref(), bl.heat_ext) {
+                let tw = if let (Some(th), Some(ei)) = (thermal, bl.heat_ext) {
                     th.ext_temp(ei)
                 } else {
                     bl.t_wall_fn.eval(t_mid)
@@ -2317,9 +2333,31 @@ impl SphRt {
                     em.temp = if d.thermal { el.temp_fn.eval(t_mid).max(1.0) } else { d.solver.p.t0 };
                 }
             }
+        }
+        field
+    }
 
-            d.solver.step_outer(dt);
+    /// Pure-Rust SPH particle solve phase across all domains under the active CPU thread budget.
+    /// Touches no Chrono FFI or ThermalNet state so it may overlap with disjoint Wave-A domains.
+    pub(crate) fn solve_step(&mut self, dt: f64) {
+        crate::run::run_with_budget(|| {
+            for d in &mut self.domains {
+                d.solver.step_outer(dt);
+            }
+        });
+    }
 
+    /// Scatter phase of an SPH macro step: writes stabilized FSI wrenches to Chrono, Robin heat exchange
+    /// to ThermalNet, channel samples, and optional visualization field frames.
+    pub(crate) fn finish_step(
+        &mut self,
+        sim: &mut Sim,
+        mut thermal: Option<&mut ThermalRt>,
+        t0: f64,
+        dt: f64,
+        field: bool,
+    ) {
+        for d in &mut self.domains {
             let scale_d = if d.dim3 { 1.0 } else { d.depth_n };
 
             // Send FSI forces & torques back to Chrono and Robin heat flux back to ThermalNet
@@ -2505,6 +2543,18 @@ impl SphRt {
                 d.viz.frames.push(fr);
             }
         }
+    }
+
+    pub fn step(
+        &mut self,
+        sim: &mut Sim,
+        thermal: Option<&mut ThermalRt>,
+        t0: f64,
+        dt: f64,
+    ) -> Result<(), String> {
+        let field = self.prepare_step(sim, thermal.as_deref(), t0, dt);
+        self.solve_step(dt);
+        self.finish_step(sim, thermal, t0, dt, field);
         Ok(())
     }
 
@@ -3145,6 +3195,7 @@ mod tests {
             mag_regions: None,
             material: None,
             table_links: BTreeMap::new(),
+            cad_link: None,
         };
         let mut p = Project::default();
         p.study.kind = StudyKind::Transient;

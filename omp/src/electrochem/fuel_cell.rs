@@ -279,31 +279,64 @@ impl FuelCellSolver {
         let v_stack = v_cell * self.cfg.n_cells as f64;
         let p_stack = v_stack * i_stack;
 
-        // Faraday stoichiometric rates across all cells in series
-        let n_dot_h2 = self.cfg.faraday_eff * i_stack * self.cfg.n_cells as f64 / (2.0 * FARADAY);
+        // Faraday stoichiometric rates across all cells in series:
+        // - Fuel cells (PEMFC / SOFC): fuel crossover consumes *more* H2 than the external current,
+        //   so n_dot_H2 = I * N / (2 F * eta_F).
+        // - Electrolyzer (PEMWE): gas crossover reduces *net* H2 product,
+        //   so n_dot_H2 = eta_F * I * N / (2 F).
+        let n_cells_f = self.cfg.n_cells as f64;
+        let n_dot_h2 = match self.cfg.tech {
+            FuelCellTech::Pemfc | FuelCellTech::Sofc => {
+                i_stack * n_cells_f / (2.0 * FARADAY * self.cfg.faraday_eff.clamp(0.1, 1.0))
+            }
+            FuelCellTech::Pemwe => {
+                self.cfg.faraday_eff.clamp(0.0, 1.0) * i_stack * n_cells_f / (2.0 * FARADAY)
+            }
+        };
         let mdot_h2 = n_dot_h2 * M_H2;
         let mdot_o2 = 0.5 * n_dot_h2 * M_O2;
         let mdot_h2o = n_dot_h2 * M_H2O;
 
-        // Thermoneutral voltage: 1.481 V (HHV liquid water) for PEMFC/PEMWE, 1.253 V (LHV vapor) for SOFC
+        // Thermoneutral voltage consistent with HHV / LHV constants:
+        // E_th = M_H2 * HHV / (2 F) ~= 1.482 V (PEMFC/PEMWE), M_H2 * LHV / (2 F) ~= 1.253 V (SOFC).
         let e_th = match self.cfg.tech {
-            FuelCellTech::Pemfc | FuelCellTech::Pemwe => 1.481,
-            FuelCellTech::Sofc => 1.253,
+            FuelCellTech::Pemfc | FuelCellTech::Pemwe => M_H2 * HHV_H2_J_KG / (2.0 * FARADAY),
+            FuelCellTech::Sofc => M_H2 * LHV_H2_J_KG / (2.0 * FARADAY),
         };
 
         let (heat_gen_w, net_bop_power_w, eff_stack, eff_bop, specific_kwh_kg) = match self.cfg.tech {
             FuelCellTech::Pemfc | FuelCellTech::Sofc => {
-                let q = (e_th - v_cell) * i_stack * self.cfg.n_cells as f64;
-                let p_net = p_stack * (1.0 - self.cfg.bop_parasitic_frac);
-                let fuel_lhv_w = (mdot_h2 * LHV_H2_J_KG).max(1e-12);
-                (q, p_net, p_stack / fuel_lhv_w, p_net / fuel_lhv_w, 0.0)
+                let q = (e_th - v_cell) * i_stack * n_cells_f;
+                let p_net = p_stack * (1.0 - self.cfg.bop_parasitic_frac.clamp(0.0, 0.99));
+                let fuel_lhv_w = mdot_h2 * LHV_H2_J_KG;
+                let (e_s, e_b) = if fuel_lhv_w > 1e-12 {
+                    ((p_stack / fuel_lhv_w).clamp(0.0, 1.0), (p_net / fuel_lhv_w).clamp(0.0, 1.0))
+                } else {
+                    (0.0, 0.0)
+                };
+                (q, p_net, e_s, e_b, 0.0)
             }
             FuelCellTech::Pemwe => {
-                let q = (v_cell - e_th) * i_stack * self.cfg.n_cells as f64;
-                let p_in_tot = p_stack / (1.0 - self.cfg.bop_parasitic_frac).max(0.1);
+                // First-Law energy balance: in exothermic operation (V_cell >= E_th, q >= 0), only
+                // electrical power enters; in endothermic low-current operation (V_cell < E_th, q < 0),
+                // ambient thermal power q_amb = -q > 0 also enters the cell, so First-Law HHV efficiency
+                // eta = P_H2,HHV / (P_el + q_amb) <= 1.0 everywhere and equals P_H2,HHV / P_el whenever q >= 0.
+                let q = (v_cell - e_th) * i_stack * n_cells_f;
+                let q_amb = (-q).max(0.0);
+                let p_in_tot = p_stack / (1.0 - self.cfg.bop_parasitic_frac.clamp(0.0, 0.9)).max(0.1);
                 let h2_hhv_w = mdot_h2 * HHV_H2_J_KG;
                 let spec_kwh_kg = if mdot_h2 > 1e-15 { (p_in_tot / 1000.0) / (mdot_h2 * 3600.0) } else { 0.0 };
-                (q, p_in_tot, h2_hhv_w / p_stack.max(1e-12), h2_hhv_w / p_in_tot.max(1e-12), spec_kwh_kg)
+                let e_s = if p_stack + q_amb > 1e-12 {
+                    (h2_hhv_w / (p_stack + q_amb)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let e_b = if p_in_tot + q_amb > 1e-12 {
+                    (h2_hhv_w / (p_in_tot + q_amb)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (q, p_in_tot, e_s, e_b, spec_kwh_kg)
             }
         };
 

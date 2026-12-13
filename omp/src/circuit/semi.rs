@@ -2781,6 +2781,9 @@ pub struct SolenoidState {
     pub heat: Option<Heat>,
     /// Mechanical state (`theta = position x [m]`, `omega = velocity v [m/s]`, `ext` for Chrono co-sim).
     pub mech: Mech,
+    /// Previous-stage mechanical position `x_{n-1}` [m] and velocity `v_{n-1}` [m/s] for BDF2/TR-BDF2.
+    pub xm: f64,
+    pub vm: f64,
     /// Predicted position at end of current electrical stage [m].
     pub x_stage: f64,
     pub i_op: f64,
@@ -2816,6 +2819,8 @@ impl SolenoidState {
             r,
             heat: None,
             mech,
+            xm: x_init,
+            vm: v_init,
             x_stage: x_init,
             i_op: 0.0,
             eval,
@@ -2839,12 +2844,117 @@ impl SolenoidState {
         }
     }
 
+    /// Solves one stage of the internal plunger ODE using the circuit stage's linear multistep
+    /// coefficients `cf` (Trapezoidal, BDF2, or Backward Euler):
+    ///   v(x) = a0·x + a1·x0 + a2·xm + b1·v0
+    ///   a(x) = a0·v(x) + a1·v0 + a2·vm + b1·a0_prev
+    ///   R(x) = m·a(x) − (F_em + F_spring_stop(x, v(x)) + F_ext(t1)) = 0
+    /// Solved with safeguarded bracketed Newton. When `freeze_fem` is `Some(f)`, holds `F_em = f`
+    /// (used for stage prediction in `prepare`); when `None`, evaluates `F_em(i_cur, x)` implicitly.
+    fn solve_mech_step(
+        &self,
+        t0: f64,
+        t1: f64,
+        cf: Coef,
+        i_cur: f64,
+        freeze_fem: Option<f64>,
+    ) -> (f64, f64, f64) {
+        let (x0, v0) = (self.mech.theta, self.mech.omega);
+        let f_em0 = self.f_em0;
+        if !(cf.a0 > 0.0 && cf.a0.is_finite()) {
+            let fe = freeze_fem.unwrap_or_else(|| self.params.eval(i_cur, x0).f_em);
+            return (x0, v0, fe);
+        }
+        let m = self.params.mass.max(1e-9);
+        let a0_prev = if cf.b1 != 0.0 {
+            (f_em0 + self.params.spring_stop_force(x0, v0) + self.params.f_ext.eval(t0)) / m
+        } else {
+            0.0
+        };
+        let f_ext1 = self.params.f_ext.eval(t1);
+        let f_scale = f_em0.abs() + f_ext1.abs() + m * cf.a0 * (v0.abs() + 1.0);
+        let r_tol = 1e-13 * (1.0 + f_scale);
+        let eval_res = |x: f64| -> (f64, f64, f64, f64) {
+            let v = cf.a0 * x + cf.a1 * x0 + cf.a2 * self.xm + cf.b1 * v0;
+            let a = cf.a0 * v + cf.a1 * v0 + cf.a2 * self.vm + cf.b1 * a0_prev;
+            let fe = freeze_fem.unwrap_or_else(|| self.params.eval(i_cur, x).f_em);
+            let fs = self.params.spring_stop_force(x, v);
+            let r = m * a - (fe + fs + f_ext1);
+            let in_stop = x < self.params.x_min || x > self.params.x_max;
+            let k_eff = self.params.k_spring + if in_stop { self.params.k_stop } else { 0.0 };
+            let c_eff = self.params.damping + if in_stop { self.params.c_stop } else { 0.0 };
+            let j_lin = m * cf.a0 * cf.a0 + c_eff * cf.a0 + k_eff;
+            let jac = if freeze_fem.is_some() {
+                j_lin
+            } else {
+                let dx = 1e-7 * (1.0 + x.abs());
+                let dfe_dx = (self.params.eval(i_cur, x + dx).f_em - fe) / dx;
+                if dfe_dx.is_finite() {
+                    (j_lin - dfe_dx).max(0.25 * j_lin)
+                } else {
+                    j_lin
+                }
+            };
+            (r, jac, v, fe)
+        };
+        let mut x1 = if freeze_fem.is_some() { x0 } else { self.x_stage };
+        let mut v1 = v0;
+        let mut fe1 = freeze_fem.unwrap_or(f_em0);
+        let mut lo: Option<f64> = None;
+        let mut hi: Option<f64> = None;
+        for _ in 0..40 {
+            let (r, jac, v_cur, fe_cur) = eval_res(x1);
+            v1 = v_cur;
+            fe1 = fe_cur;
+            if r.abs() <= r_tol {
+                break;
+            }
+            if r < 0.0 {
+                lo = Some(lo.map_or(x1, |l| l.max(x1)));
+            } else {
+                hi = Some(hi.map_or(x1, |u| u.min(x1)));
+            }
+            let mut x_new = x1 - r / jac;
+            if let (Some(l), Some(u)) = (lo, hi) {
+                if !(x_new > l && x_new < u) {
+                    x_new = 0.5 * (l + u);
+                }
+                if (u - l).abs() <= 1e-13 * (1.0 + x1.abs()) {
+                    x1 = 0.5 * (l + u);
+                    let (_, _, v_f, fe_f) = eval_res(x1);
+                    v1 = v_f;
+                    fe1 = fe_f;
+                    break;
+                }
+            }
+            if !x_new.is_finite() {
+                x1 = x0;
+                v1 = v0;
+                fe1 = freeze_fem.unwrap_or(f_em0);
+                break;
+            }
+            let step_dx = (x_new - x1).abs();
+            x1 = x_new;
+            if step_dx <= 1e-13 * (1.0 + x1.abs()) {
+                let (_, _, v_f, fe_f) = eval_res(x1);
+                v1 = v_f;
+                fe1 = fe_f;
+                break;
+            }
+        }
+        (x1, v1, fe1)
+    }
+
     /// Prepares stage prediction `x_stage` at the end of a step `(t0, t0 + h)`.
-    pub fn prepare(&mut self, t0: f64, h: f64) {
-        let v_mid = self.mech.predict(t0, h);
-        self.x_stage = self.mech.theta + h * v_mid;
-        if !self.mech.ext {
-            self.x_stage = self.x_stage.clamp(self.params.x_min - 1e-4, self.params.x_max + 1e-4);
+    pub fn prepare(&mut self, t0: f64, h: f64, cf: Coef) {
+        if self.mech.ext {
+            let v_mid = self.mech.predict(t0, h);
+            self.x_stage = self.mech.theta + h * v_mid;
+        } else if h > 0.0 && cf.a0 > 0.0 {
+            let (x_pred, _, _) = self.solve_mech_step(t0, t0 + h, cf, self.i_op, Some(self.f_em0));
+            self.x_stage = x_pred;
+        } else {
+            self.x_stage = self.mech.theta;
         }
         self.eval = self.params.eval(self.i_op, self.x_stage);
     }
@@ -2904,83 +3014,18 @@ impl SolenoidState {
             self.eval = self.params.eval(i_cur, self.x_stage);
             f_em1 = self.eval.f_em;
             let f_mean = 0.5 * (f_em0 + f_em1);
+            self.xm = x0;
+            self.vm = v0;
             self.mech.advance(t1, h, f_mean, None);
         } else {
-            // Implicit trapezoidal mechanical step with end-stop contact spring/damper:
-            //   v1(x1) = 2*(x1 - x0)/h - v0
-            //   R(x1)  = m*(v1 - v0) - 0.5*h*(f0_tot + f_em(i_cur, x1) + f_spring_stop(x1, v1) + f_ext_mid) = 0
-            // Solved with safeguarded bracketed Newton (unconditionally stable for stiff end-stops
-            // k_stop and light plungers where Picard fixed-point iteration diverges whenever
-            // 0.25 * h^2 * k_stop / m >= 1).
-            let m = self.params.mass.max(1e-9);
-            let f_ext_mid = self.params.f_ext.eval(t1 - 0.5 * h);
-            let (mut x1, mut v1, mut fe1) = (x0, v0, f_em0);
-            if h > 0.0 {
-                let f0_tot = f_em0 + self.params.spring_stop_force(x0, v0) + f_ext_mid;
-                let r_tol = 1e-13 * (1.0 + f0_tot.abs() * h + m * v0.abs());
-                let eval_res = |x: f64| -> (f64, f64, f64, f64) {
-                    let v = 2.0 * (x - x0) / h - v0;
-                    let fe = self.params.eval(i_cur, x).f_em;
-                    let fs = self.params.spring_stop_force(x, v);
-                    let r = m * (v - v0) - 0.5 * h * (f0_tot + fe + fs + f_ext_mid);
-                    let in_stop = x < self.params.x_min || x > self.params.x_max;
-                    let k_eff = self.params.k_spring + if in_stop { self.params.k_stop } else { 0.0 };
-                    let c_eff = self.params.damping + if in_stop { self.params.c_stop } else { 0.0 };
-                    let j_lin = 2.0 * m / h + c_eff + 0.5 * h * k_eff;
-                    let dx = 1e-7 * (1.0 + x.abs());
-                    let dfe_dx = (self.params.eval(i_cur, x + dx).f_em - fe) / dx;
-                    let jac = if dfe_dx.is_finite() {
-                        (j_lin - 0.5 * h * dfe_dx).max(0.25 * j_lin)
-                    } else {
-                        j_lin
-                    };
-                    (r, jac, v, fe)
-                };
-                x1 = self.x_stage;
-                let mut lo: Option<f64> = None;
-                let mut hi: Option<f64> = None;
-                for _ in 0..40 {
-                    let (r, jac, v_cur, fe_cur) = eval_res(x1);
-                    v1 = v_cur;
-                    fe1 = fe_cur;
-                    if r.abs() <= r_tol {
-                        break;
-                    }
-                    if r < 0.0 {
-                        lo = Some(lo.map_or(x1, |l| l.max(x1)));
-                    } else {
-                        hi = Some(hi.map_or(x1, |u| u.min(x1)));
-                    }
-                    let mut x_new = x1 - r / jac;
-                    if let (Some(l), Some(u)) = (lo, hi) {
-                        if !(x_new > l && x_new < u) {
-                            x_new = 0.5 * (l + u);
-                        }
-                        if (u - l).abs() <= 1e-13 * (1.0 + x1.abs()) {
-                            x1 = 0.5 * (l + u);
-                            let (_, _, v_f, fe_f) = eval_res(x1);
-                            v1 = v_f;
-                            fe1 = fe_f;
-                            break;
-                        }
-                    }
-                    if !x_new.is_finite() {
-                        x1 = x0;
-                        v1 = v0;
-                        fe1 = f_em0;
-                        break;
-                    }
-                    let step_dx = (x_new - x1).abs();
-                    x1 = x_new;
-                    if step_dx <= 1e-13 * (1.0 + x1.abs()) {
-                        let (_, _, v_f, fe_f) = eval_res(x1);
-                        v1 = v_f;
-                        fe1 = fe_f;
-                        break;
-                    }
-                }
-            }
+            let (x1, v1, fe1) = if h > 0.0 {
+                self.solve_mech_step(t1 - h, t1, cf, i_cur, None)
+            } else {
+                (x0, v0, f_em0)
+            };
             f_em1 = fe1;
+            self.xm = x0;
+            self.vm = v0;
             self.mech.alpha = (v1 - v0) / h.max(1e-30);
             self.mech.theta = x1;
             self.mech.omega = v1;

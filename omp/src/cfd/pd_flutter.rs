@@ -1149,13 +1149,20 @@ mod tests {
         let p1 = 100_000.0_f64;
         let p2 = 160_000.0_f64;
         let mut snaps = Vec::new();
+        // Closed ideal Roots compressor cycle (positive compression work = -∮ p dV = (p2 - p1) * (V_max - V_min)):
+        // k = 0..=11: suction stroke at p1 as y_piston increases monotonically from 16 (V_min) to 52 (V_max);
+        // k = 12..=23: discharge stroke at p2 as y_piston decreases monotonically from 52 (V_max) to 16 (V_min),
+        // with isochoric pressure steps at V_max (k = 11 -> 12) and V_min (k = 23 -> 0).
         for k in 0..24 {
-            let th = 2.0 * PI * (k as f64) / 24.0;
-            let s = 0.5 * (1.0 - th.cos());
-            let y_piston = (16.0 + 36.0 * (1.0 - s)).round() as usize;
+            let (y_piston, p_abs) = if k < 12 {
+                let f = (k as f64) / 11.0;
+                ((16.0 + 36.0 * f).round() as usize, p1)
+            } else {
+                let f = ((k - 12) as f64) / 11.0;
+                ((52.0 - 36.0 * f).round() as usize, p2)
+            };
             let mut solid = vec![0_u8; w * h];
             let mut p_gauge = vec![0.0_f32; w * h];
-            let p_abs = if k < 12 { p1 } else { p2 };
             for iy in 0..h {
                 for ix in 0..w {
                     let wall = ix < x0 || ix >= y0 || iy < 10 || iy >= y_piston;

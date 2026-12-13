@@ -838,7 +838,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
 
     // 1. FEA stiffness locking checks (linear Quad4 shells & linear 3D solids)
     for c in &p.components {
-        if !matches!(c.kind.as_str(), "fe_shell" | "fe_solid") {
+        if !matches!(c.kind.as_str(), "fe_shell" | "fe_solid") || analysis_map::is_wired_to_any_analysis(p, c.id) {
             continue;
         }
         let el = choice(c, "element");
@@ -1000,7 +1000,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
 
     // 2. Timestepper, solver & contact numerical artifacts
     let linearized_forced = crate::assemble::needs_linearized_euler(p).is_some();
-    let has_deforming_fe = p.components.iter().any(fe_is_deforming);
+    let has_deforming_fe = p.components.iter().any(|c| !analysis_map::is_wired_to_any_analysis(p, c.id) && fe_is_deforming(c));
     let has_contact = p.components.iter().any(crate::scope::has_contact);
 
     if st.kind == StudyKind::Transient {
@@ -1283,25 +1283,121 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                     ),
                 );
             }
-            // A.3 Electrical circuit switching resolution & sampled-data controller stepping
-            // (fixed cs.step > 0 vs fsw/freq and BackwardEuler/Trapezoidal are already checked in circuit::link::validate)
+            // A.3 Electrical circuit switching resolution, aliasing & sampled-data controller stepping
+            // (fixed cs.step > 0 vs literal fsw/freq and BackwardEuler/Trapezoidal are also checked in circuit::link::validate)
             let cs = &st.circuit;
-            if !cs.adaptive && cs.step == 0.0 && cs.sw_points < 5.0 {
-                let has_sw_conv = p.components.iter().any(|c| {
-                    c.kind == "el_pwm"
-                        || (matches!(c.kind.as_str(), "el_half_bridge" | "el_hbridge" | "el_inverter3")
-                            && choice(c, "model").starts_with("Switching"))
-                });
-                if has_sw_conv {
-                    warn(
-                        out,
-                        None,
-                        format!(
-                            "Run Setup → Electrical circuits: 'Steps per switching period' ({}) is below 5 with adaptive stepping off, which aliases switching ripple and duty cycle; raise it to ≥ 20 or enable 'Adaptive circuit step'",
-                            crate::model::fmt_num(cs.sw_points)
-                        ),
-                    );
+            let eval_max_pos = |c: &crate::model::Component, key: &str| -> Option<f64> {
+                let mut best: Option<f64> = None;
+                for &ci in active_cases {
+                    let q = crate::assemble::P { comp: c, project: p, case: ci };
+                    if let Ok(v) = q.num(key)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        best = Some(best.map_or(v, |b| b.max(v)));
+                    }
                 }
+                best.or_else(|| num(c, key).filter(|v| v.is_finite() && *v > 0.0))
+            };
+            let eval_min_pos = |c: &crate::model::Component, key: &str| -> Option<f64> {
+                let mut best: Option<f64> = None;
+                for &ci in active_cases {
+                    let q = crate::assemble::P { comp: c, project: p, case: ci };
+                    if let Ok(v) = q.num(key)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        best = Some(best.map_or(v, |b| b.min(v)));
+                    }
+                }
+                best.or_else(|| num(c, key).filter(|v| v.is_finite() && *v > 0.0))
+            };
+            let sw_info = |c: &crate::model::Component| -> Option<(f64, &'static str, bool)> {
+                // Returns (max_freq_hz, label, already_checked_literal_step_in_circuit_validate)
+                match c.kind.as_str() {
+                    "el_half_bridge" | "el_hbridge" | "el_inverter3" if choice(c, "model").starts_with("Switching") => {
+                        let fsw = eval_max_pos(c, "fsw")?;
+                        let literal = matches!(c.params.get("fsw"), Some(Value::Num(_)) | None);
+                        Some((fsw, "switching", literal))
+                    }
+                    "el_pwm" => {
+                        let fsw = eval_max_pos(c, "fsw")?;
+                        let literal = matches!(c.params.get("fsw"), Some(Value::Num(_)) | None);
+                        Some((fsw, "PWM switching", literal))
+                    }
+                    "el_vsource" | "el_isource" if choice(c, "wave") == "Pulse" => {
+                        let per = eval_min_pos(c, "period")?;
+                        Some((1.0 / per, "pulse", false))
+                    }
+                    "el_clock" => {
+                        let freq = eval_max_pos(c, "freq")?;
+                        Some((freq, "clock", false))
+                    }
+                    "el_pattern" => {
+                        let fbit = eval_max_pos(c, "f_bit")?;
+                        Some((fbit, "digital bit-rate", false))
+                    }
+                    _ => None,
+                }
+            };
+            let t_sample = if st.out_dt > 0.0 { st.out_dt } else { st.dt };
+            let mut has_fast_sw = false;
+            for c in &p.components {
+                let Some((f_sw, label, literal_step_checked)) = sw_info(c) else { continue };
+                has_fast_sw = true;
+                // 1) Fixed circuit step vs switching period (covers parametric fsw + Pulse/clock/pattern not checked by circuit::link::validate)
+                if !cs.adaptive && cs.step > 0.0 && !literal_step_checked {
+                    let spp = 1.0 / (f_sw * cs.step);
+                    if spp < 10.0 {
+                        let alias_note = if spp < 2.0 {
+                            " (below Nyquist — severe aliasing)"
+                        } else {
+                            ", risking aliasing, duty-cycle distortion and switching-ripple error"
+                        };
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "fixed circuit step {} s resolves only {:.2} steps per {} Hz {label} period{alias_note}; set circuit step to 0 (automatic), ≤ {} s, or enable adaptive stepping",
+                                crate::model::fmt_sci(cs.step),
+                                spp,
+                                crate::model::fmt_num(f_sw),
+                                crate::model::fmt_sci(1.0 / (20.0 * f_sw))
+                            ),
+                        );
+                    }
+                }
+                // 2) Recorded output sampling interval (or macro study dt) vs Nyquist limit of switching frequency
+                if t_sample > 0.0 {
+                    let samples_per_period = 1.0 / (f_sw * t_sample);
+                    if samples_per_period < 2.0 - 1e-9 {
+                        let step_kind = if st.out_dt > 0.0 { "output interval" } else { "time step" };
+                        warn(
+                            out,
+                            Some(c.id),
+                            format!(
+                                "{label} frequency {} Hz (period {} s) exceeds the Nyquist limit ({} Hz) of the transient {step_kind} {} s ({:.2} samples/period): recorded instantaneous voltage/current/power channels may alias; reduce 'Output interval' (and 'Time step' if larger) to ≤ {} s (≥ 2 samples/period, or ≤ {} s for ≥ 10 samples/period to resolve ripple), or use micro-step integrated channels ('energy delivered', 'total loss (average)', ammeter 'energy') for power and efficiency",
+                                crate::model::fmt_num(f_sw),
+                                crate::model::fmt_sci(1.0 / f_sw),
+                                crate::model::fmt_num(0.5 / t_sample),
+                                crate::model::fmt_sci(t_sample),
+                                samples_per_period,
+                                crate::model::fmt_sci(0.5 / f_sw),
+                                crate::model::fmt_sci(0.1 / f_sw),
+                            ),
+                        );
+                    }
+                }
+            }
+            if !cs.adaptive && cs.step == 0.0 && cs.sw_points < 5.0 && has_fast_sw {
+                warn(
+                    out,
+                    None,
+                    format!(
+                        "Run Setup → Electrical circuits: 'Steps per switching period' ({}) is below 5 with adaptive stepping off, which aliases switching ripple and duty cycle; raise it to ≥ 20 or enable 'Adaptive circuit step'",
+                        crate::model::fmt_num(cs.sw_points)
+                    ),
+                );
             }
             if !cs.adaptive && cs.step > 0.0 {
                 for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl")) {
@@ -1485,6 +1581,9 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
 
     if st.kind == StudyKind::Static && !st.static_nonlinear {
         for c in &p.components {
+            if analysis_map::is_wired_to_any_analysis(p, c.id) {
+                continue;
+            }
             let reason = match c.kind.as_str() {
                 "fe_solid" if choice(c, "physics") == "Hyperelastic Neo-Hookean (multiphysics)" => {
                     Some("hyperelastic Neo-Hookean material requires nonlinear iterations")
@@ -1518,6 +1617,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
     if st.kind == StudyKind::Frequency && st.loss_factor <= 0.0 {
         let has_mech_system = p.components.iter().any(|c| {
             matches!(c.kind.as_str(), "body" | "shaft" | "fe_line" | "fe_shell" | "fe_solid")
+                && !analysis_map::is_wired_to_any_analysis(p, c.id)
         });
         let has_mech_loads = p.components.iter().any(|c| {
             library::HARMONIC_LOADS.iter().any(|(k, _, _)| *k == c.kind)
@@ -1993,7 +2093,9 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 }
             }
             let body_only = ["tsda", "rsda", "bushing", "bearing_rolling", "bearing_journal", "gear_3d", "pulley", "screw", "rack_pinion", "hydraulic_actuator", "rev_sph", "rev_trans", "universal", "point_line", "point_plane", "oldham", "rev_prismatic", "align"];
-            if body_only.contains(&def.kind) {
+            if body_only.contains(&def.kind)
+                && !(def.kind == "tsda" && analysis_map::is_wired_to_any_analysis(p, c.id))
+            {
                 for interface in [a, b] {
                     let owners = n.owners(p, c.id, interface);
                     if owners.iter().any(|o| matches!(o, Owner::Set { .. }))
@@ -2023,9 +2125,12 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         // ------------------------------------------------ boundary conditions
         if def.cat == Cat::Boundary && !mech_conn.is_empty() {
             let interface = &mech_conn[0].name;
+            let analysis_bc = analysis_map::is_wired_to_any_analysis(p, c.id);
             if !n.connected(c.id, interface) {
-                err(&mut out, id, "is not connected: boundary conditions act on the object they are wired to".into());
-            } else {
+                if !(c.kind == crate::am::HEAT_SOURCE_MOVING && crate::am::am_only(p)) {
+                    err(&mut out, id, "is not connected: boundary conditions act on the object they are wired to".into());
+                }
+            } else if !analysis_bc {
                 let owners = n.owners(p, c.id, interface);
                 let has = |f: &dyn Fn(&Owner) -> bool| owners.iter().any(f);
                 if owners.is_empty() {
@@ -2037,7 +2142,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                             err(&mut out, id, "needs a surface: a shell part, the plate surface or a connection area of a solid".into());
                         }
                     }
-                    "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" => {
+                    "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "heat_source_moving" => {
                         if !has(&|o| matches!(o, Owner::Set { thermal: true, .. })) {
                             err(&mut out, id, "needs a thermal part (multiphysics thermal / thermo-elastic or scalar heat conduction)".into());
                         }
@@ -2284,6 +2389,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 | "convection_bc"
                 | "radiation_bc"
                 | "heat_source"
+                | "heat_source_moving"
                 | "voltage_bc"
                 | "space_charge"
                 | "surface_charge"
@@ -2963,7 +3069,10 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             );
         }
     }
-    if p.components.iter().any(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid"))
+    if p.components.iter().any(|c| {
+        matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid")
+            && !analysis_map::is_wired_to_any_analysis(p, c.id)
+    })
         && let Some(sol @ (crate::model::LinearSolver::Psor | crate::model::LinearSolver::BarzilaiBorwein)) = st.solver
     {
         warn(
@@ -3514,7 +3623,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     // implicit is L-stable (factor → 0). 10·τ is where the damping per step of those modes drops below 10 %.
     // Lumped heat networks use backward Euler whatever the integrator and are not affected.
     if st.kind == StudyKind::Transient && st.dt > 0.0 && matches!(st.integrator, crate::model::Integrator::Hht | crate::model::Integrator::Newmark) && crate::assemble::needs_linearized_euler(p).is_none() {
-        for c in p.components.iter().filter(|c| c.kind == "fe_solid") {
+        for c in p.components.iter().filter(|c| c.kind == "fe_solid" && !analysis_map::is_wired_to_any_analysis(p, c.id)) {
             let ph = choice(c, "physics");
             if !(ph == "Thermal (multiphysics)" || ph == "Thermo-elastic (multiphysics)" || ph.starts_with("Scalar field: heat")) {
                 continue;
@@ -3543,8 +3652,34 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         }
     }
     numerical_artifact_checks(p, &active_cases, first_case, &mut out);
-    crate::circuit::link::validate(p, &mut out);
-    crate::thermal_net::validate(p, &mut out);
+    let dedicated_standalone = analysis_map::is_dedicated_standalone_project(p);
+    let has_chem_model = crate::chem::has_chem(p);
+    let push_filtered = |out: &mut Vec<Issue>, dom_issues: Vec<Issue>, suppress_global: bool| {
+        for iss in dom_issues {
+            if let Some(cid) = iss.comp {
+                if analysis_map::is_wired_to_any_analysis(p, cid)
+                    || (suppress_global
+                        && p.comp(cid)
+                            .is_some_and(|c| analysis_map::is_passive_map_companion(&c.kind)))
+                {
+                    continue;
+                }
+            } else if suppress_global {
+                continue;
+            }
+            out.push(iss);
+        }
+    };
+    {
+        let mut tmp = Vec::new();
+        crate::circuit::link::validate(p, &mut tmp);
+        push_filtered(&mut out, tmp, dedicated_standalone);
+    }
+    {
+        let mut tmp = Vec::new();
+        crate::thermal_net::validate(p, &mut tmp);
+        push_filtered(&mut out, tmp, dedicated_standalone);
+    }
     crate::delphi_dc::validate_delphi(p, &mut out);
     crate::radiation::validate_s2s(p, &mut out);
     crate::pde::field2d::validate(p, &mut out);
@@ -3557,12 +3692,22 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     crate::electrochem::comps::validate(p, &mut out);
     crate::mhd::comps::validate(p, &mut out);
     crate::soft::cavity_link::validate(p, &mut out);
+    crate::am::validate(p, &mut out);
     crate::control::validate(p, &mut out);
+    crate::plc::validate(p, &mut out);
     crate::life::validate(p, &mut out);
     crate::control_blocks::validate_blocks(p, &mut out);
-    crate::gas::link::validate(p, &mut out);
+    {
+        let mut tmp = Vec::new();
+        crate::gas::link::validate(p, &mut tmp);
+        push_filtered(&mut out, tmp, dedicated_standalone || has_chem_model);
+    }
     crate::gas::nozzle::validate(p, &mut out);
-    crate::cfd::link::validate(p, &mut out);
+    {
+        let mut tmp = Vec::new();
+        crate::cfd::link::validate(p, &mut tmp);
+        push_filtered(&mut out, tmp, dedicated_standalone);
+    }
     crate::sph::validate(p, &mut out);
     crate::bearing::validate(p, &mut out);
     housing_checks(p, &mut out);
@@ -3576,7 +3721,11 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         }
     }
     crate::refrig::validate(p, &mut out);
-    crate::hyd::validate(p, &mut out);
+    {
+        let mut tmp = Vec::new();
+        crate::hyd::validate(p, &mut tmp);
+        push_filtered(&mut out, tmp, dedicated_standalone);
+    }
     crate::valvetrain::validate(p, &mut out);
     crate::hydro::validate(p, &mut out);
     crate::sensors::validate(p, &mut out);
@@ -3584,7 +3733,11 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     crate::hydroelastic::validate(p, &mut out);
     crate::mpm::validate(p, &mut out);
     crate::vbd::validate(p, &mut out);
-    crate::mag::link::validate(p, &mut out);
+    {
+        let mut tmp = Vec::new();
+        crate::mag::link::validate(p, &mut tmp);
+        push_filtered(&mut out, tmp, dedicated_standalone);
+    }
     crate::chem::check(p, &mut out);
     crate::acoustics1d::validate(p, &mut out);
     crate::rom::couple::validate(p, &mut out);
@@ -3605,48 +3758,257 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
     }
     if matches!(p.study.kind, StudyKind::Static | StudyKind::Buckling) {
         for (id, m) in static_free_parts(p, &n) {
-            warn(&mut out, Some(id), m);
+            if !analysis_map::is_wired_to_any_analysis(p, id) {
+                warn(&mut out, Some(id), m);
+            }
         }
+    }
+    out
+}
+
+/// Collects all `(comp_id, interface_name)` endpoints in the union of the existing connection
+/// groups containing `a` and `b`, without cloning [`Project`] or building a global [`Net`].
+fn local_merged_group(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Vec<(u32, String)> {
+    let mut visited: HashSet<(u32, String)> = HashSet::new();
+    let mut stack: Vec<(u32, String)> = Vec::with_capacity(8);
+    for r in [a, b] {
+        let key = (r.comp, r.interface.clone());
+        if visited.insert(key.clone()) {
+            stack.push(key);
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(cur) = stack.pop() {
+        for con in &p.connections {
+            let next = if con.a.comp == cur.0 && con.a.interface == cur.1 {
+                Some((con.b.comp, con.b.interface.clone()))
+            } else if con.b.comp == cur.0 && con.b.interface == cur.1 {
+                Some((con.a.comp, con.a.interface.clone()))
+            } else {
+                None
+            };
+            if let Some(n) = next
+                && visited.insert(n.clone())
+            {
+                stack.push(n);
+            }
+        }
+        out.push(cur);
     }
     out
 }
 
 /// Checks a connection before it is made: returns the reason it is refused, if the new
 /// connection would introduce an error.
+///
+/// Performs local compatibility, duplicate, self-loop, signal fan-in/direction, owner-type,
+/// and domain multiplicity checks directly on `p` without cloning the project or running full
+/// multi-domain validation.
 pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Result<(), String> {
-    let pa = p.comp(a.comp).and_then(|c| library::interfaces_of(c).into_iter().find(|x| x.name == a.interface));
-    let pb = p.comp(b.comp).and_then(|c| library::interfaces_of(c).into_iter().find(|x| x.name == b.interface));
-    let (Some(pa), Some(pb)) = (pa, pb) else { return Err("unknown interface".into()) };
+    let (Some(ca), Some(cb)) = (p.comp(a.comp), p.comp(b.comp)) else {
+        return Err("unknown interface".into());
+    };
+    let ifaces_a = library::interfaces_of(ca);
+    let ifaces_b = library::interfaces_of(cb);
+    let pa = ifaces_a.iter().find(|x| x.name == a.interface);
+    let pb = ifaces_b.iter().find(|x| x.name == b.interface);
+    let (Some(pa), Some(pb)) = (pa, pb) else {
+        return Err("unknown interface".into());
+    };
+    if p.connections.iter().any(|c| (c.a == *a && c.b == *b) || (c.a == *b && c.b == *a)) {
+        return Err("these interfaces are already connected".into());
+    }
     if a.comp == b.comp && (a.interface == b.interface || pa.domain != Domain::Electric || pb.domain != Domain::Electric) {
         return Err("a component cannot be connected to itself".into());
     }
-    let (ka, kb) = (p.comp(a.comp).map(|c| c.kind.as_str()).unwrap_or(""), p.comp(b.comp).map(|c| c.kind.as_str()).unwrap_or(""));
-    if pa.domain != pb.domain && !crate::thermal_net::heat_fe_pair(ka, &pa, kb, &pb) {
+    if pa.domain != pb.domain && !crate::thermal_net::heat_fe_pair(&ca.kind, pa, &cb.kind, pb) {
         if pa.domain == Domain::Heat || pb.domain == Domain::Heat {
             return Err("a heat interface connects to other heat interfaces or to a painted surface (connection area) of an FE Solid Part".into());
         }
         return Err(format!("cannot connect a {} interface to a {} interface", pa.domain.name(), pb.domain.name()));
     }
     if pa.owner && pb.owner {
-        let (oa, ob) = (owner_of(p.comp(a.comp).unwrap(), &a.interface), owner_of(p.comp(b.comp).unwrap(), &b.interface));
+        let (oa, ob) = (owner_of(ca, &a.interface), owner_of(cb, &b.interface));
         let scal = |o: Option<Owner>| matches!(o, Some(Owner::Set { scalar: true, .. }) | Some(Owner::Set { mech: false, .. }));
         if scal(oa) || scal(ob) {
             return Err("thermal-only and scalar-field parts cannot be welded to other parts".into());
         }
     }
-    let before: HashSet<String> = validate(p).into_iter().filter(|i| i.error).map(|i| i.text(p)).collect();
-    let mut q = p.clone();
-    q.connect((a.comp, &a.interface), (b.comp, &b.interface));
-    let new: Vec<String> = validate(&q)
-        .into_iter()
-        .filter(|i| i.error && i.conn.is_none() && (i.comp == Some(a.comp) || i.comp == Some(b.comp)))
-        .map(|i| i.text(&q))
-        .filter(|t| !before.contains(t))
-        .collect();
-    match new.first() {
-        Some(m) => Err(m.clone()),
-        None => Ok(()),
+
+    // Signal-block direction and single-driver fan-in rules (ctl_* blocks).
+    if pa.domain == Domain::Signal && pb.domain == Domain::Signal {
+        let ba = crate::control_blocks::is_block_kind(&ca.kind);
+        let bb = crate::control_blocks::is_block_kind(&cb.kind);
+        if ba && bb {
+            if pa.owner && pb.owner {
+                return Err("cannot connect two signal outputs together".into());
+            }
+            if !pa.owner && !pb.owner {
+                return Err("cannot connect two signal inputs together".into());
+            }
+        }
+        for (c, iref, idef, is_blk) in [(ca, a, pa, ba), (cb, b, pb, bb)] {
+            if is_blk
+                && !idef.owner
+                && p.connections.iter().any(|cn| cn.a == *iref || cn.b == *iref)
+            {
+                return Err(format!(
+                    "{}: signal input '{}' accepts only one source (use a Signal Sum or Signal Mux to combine multiple signals)",
+                    c.name, iref.interface
+                ));
+            }
+        }
     }
+
+    // Local net merge (O(local component) BFS; zero Project clone).
+    let merged = local_merged_group(p, a, b);
+    let owners: Vec<Owner> = merged
+        .iter()
+        .filter_map(|(cid, pn)| p.comp(*cid).and_then(|cc| owner_of(cc, pn)))
+        .collect();
+
+    for (c, iref, idef, ifaces) in [(ca, a, pa, &ifaces_a), (cb, b, pb, &ifaces_b)] {
+        let Some(def) = library::def(&c.kind) else { continue };
+        let mech_conn: Vec<&library::InterfaceDef> = ifaces.iter().filter(|x| !x.owner && x.domain == Domain::Mech).collect();
+
+        // 2-port mechanical connections (joints, springs, dampers, couplings)
+        if def.cat == Cat::Connection && mech_conn.len() == 2 && idef.domain == Domain::Mech && !idef.owner {
+            let other_iface = if mech_conn[0].name == iref.interface { &mech_conn[1].name } else { &mech_conn[0].name };
+            if merged.iter().any(|(cid, pn)| *cid == c.id && pn == other_iface) {
+                return Err(format!("{}: both sides are connected to the same part", c.name));
+            }
+            for o in &owners {
+                if let Owner::Set { scalar: true, .. } = o {
+                    return Err(format!("{}: interface '{}' is connected to a scalar-field part, which has no displacements", c.name, iref.interface));
+                }
+                if let Owner::Set { mech: false, .. } = o {
+                    return Err(format!("{}: interface '{}' is connected to a thermal-only part", c.name, iref.interface));
+                }
+            }
+        }
+
+        // Mechanical boundary conditions (skip Chrono-specific owner-type checks when wired to a
+        // dedicated analysis or topology optimization component on the model map).
+        let analysis_edge = analysis_map::is_any_analysis_comp(&ca.kind)
+            || analysis_map::is_any_analysis_comp(&cb.kind)
+            || analysis_map::is_wired_to_any_analysis(p, ca.id)
+            || analysis_map::is_wired_to_any_analysis(p, cb.id);
+        if !analysis_edge && def.cat == Cat::Boundary && idef.domain == Domain::Mech && !idef.owner && !owners.is_empty() {
+            let has = |f: fn(&Owner) -> bool| owners.iter().any(f);
+            match c.kind.as_str() {
+                "pressure" => {
+                    if !has(|o| matches!(o, Owner::Set { surface: true, mech: true, .. })) {
+                        return Err(format!("{}: needs a surface: a shell part, the plate surface or a connection area of a solid", c.name));
+                    }
+                }
+                "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "heat_source_moving" => {
+                    if !has(|o| matches!(o, Owner::Set { thermal: true, .. })) {
+                        return Err(format!("{}: needs a thermal part (multiphysics thermal / thermo-elastic or scalar heat conduction)", c.name));
+                    }
+                    if matches!(c.kind.as_str(), "convection_bc" | "radiation_bc") && has(|o| matches!(o, Owner::Set { scalar: true, .. })) {
+                        return Err(format!("{}: convection and radiation need a multiphysics thermal part (not Tetra 4_P)", c.name));
+                    }
+                }
+                "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
+                    if !has(|o| matches!(o, Owner::Set { electro: true, .. })) {
+                        return Err(format!("{}: needs an electrostatics part (Scalar field: electrostatics)", c.name));
+                    }
+                }
+                "fixed_support" | "force" | "prescribed_motion" => {
+                    if has(|o| matches!(o, Owner::Set { mech: false, .. })) {
+                        return Err(format!("{}: is connected to a part without displacements (thermal or scalar field)", c.name));
+                    }
+                    if owners.iter().all(|o| *o == Owner::Ground) {
+                        return Err(format!("{}: is connected to ground only", c.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Domain multiplicity rules on the merged local group.
+    if pa.domain == Domain::Vehicle {
+        let mut comp_ids: HashSet<u32> = HashSet::new();
+        let mut veh_count = 0usize;
+        let mut has_custom = false;
+        let mut has_non_custom = false;
+        let mut has_sub = false;
+        let mut terrain_count = 0usize;
+        let mut driver_count = 0usize;
+        let mut singletons: HashMap<&str, usize> = HashMap::new();
+        for (cid, _) in &merged {
+            if !comp_ids.insert(*cid) {
+                continue;
+            }
+            let Some(mc) = p.comp(*cid) else { continue };
+            if crate::vehicle::is_vehicle(&mc.kind) {
+                veh_count += 1;
+                if mc.kind == "vehicle_custom" {
+                    has_custom = true;
+                } else {
+                    has_non_custom = true;
+                }
+            } else if crate::vehicle::is_subsystem(&mc.kind) {
+                has_sub = true;
+                *singletons.entry(mc.kind.as_str()).or_insert(0) += 1;
+            } else if mc.kind == "vehicle_terrain" {
+                terrain_count += 1;
+            } else if mc.kind == "vehicle_driver" {
+                driver_count += 1;
+            }
+        }
+        if veh_count > 1 {
+            return Err("is connected to more than one vehicle: use a separate component per vehicle".into());
+        }
+        if terrain_count > 1 || driver_count > 1 {
+            return Err("only one terrain and one driver can be connected".into());
+        }
+        if has_non_custom && has_sub {
+            return Err("subsystem templates can only be wired to an Assembled Wheeled Vehicle".into());
+        }
+        if has_custom {
+            for (kind, label) in [
+                ("veh_chassis", "Chassis"),
+                ("veh_driveline", "Driveline"),
+                ("veh_engine", "Engine"),
+                ("veh_transmission", "Transmission"),
+                ("veh_tire", "Tires"),
+            ] {
+                if singletons.get(kind).copied().unwrap_or(0) > 1 {
+                    return Err(format!("has more than one {label} component"));
+                }
+            }
+        }
+    } else if pa.domain == Domain::Acoustic {
+        let mut comp_ids: HashSet<u32> = HashSet::new();
+        let mut domains = 0usize;
+        let mut baffles = 0usize;
+        let mut plane_waves = 0usize;
+        for (cid, _) in &merged {
+            if !comp_ids.insert(*cid) {
+                continue;
+            }
+            let Some(mc) = p.comp(*cid) else { continue };
+            match mc.kind.as_str() {
+                "ac_domain" => domains += 1,
+                "ac_baffle" => baffles += 1,
+                "ac_plane_wave" => plane_waves += 1,
+                _ => {}
+            }
+        }
+        if domains > 1 {
+            return Err("more than one Acoustic Fluid Domain is wired to this WBM model: use one domain per Acoustics (WBM) analysis".into());
+        }
+        if baffles > 1 {
+            return Err("more than one Acoustic Baffle is wired to this WBM model: at most one baffle plane is supported per domain".into());
+        }
+        if plane_waves > 1 {
+            return Err("more than one Plane Wave is wired to this WBM model: at most one incident plane wave is supported per domain".into());
+        }
+    }
+
+    Ok(())
 }
 
 /// Valid interface pairs for a connection between components `a` and `b` (optionally with a fixed
@@ -4092,5 +4454,574 @@ fn opt_and_mc_checks(p: &Project, out: &mut Vec<Issue>) {
                 "Monte Carlo: SurrogateKind::ExternalOnnx is not supported (no ONNX runtime); choose Pce, GpMatern52, Rbf, or MlpPinn".into(),
             );
         }
+    }
+}
+
+/// Shared model-map graph and parameter extraction helpers for all dedicated analysis components.
+///
+/// Mirrors [`crate::topopt::map_extract`] so that every dedicated analysis component
+/// (`soft_*`, `mhd_*`, `th_point_kinetics`, `weld_process`, `am_lpbf`, `am_quench`, `echem_*`,
+/// `rf_waveguide_2d`, `pde_field_2d`, `fvm_flow_2d`, `fvm_twofluid_2d`, `solid_*`, `chem_*`)
+/// can be wired to physical parts, domains, boundary conditions, and sources on the model map
+/// while remaining 100% backward compatible when run standalone without connections.
+pub mod analysis_map {
+    use crate::assemble::P;
+    use crate::geom::{BoolOpOrMod, GeomOp, ParamEnv, eval_v3};
+    use crate::library;
+    use crate::materials::{MaterialState, find_material};
+    use crate::model::{Component, Project, Value};
+    use crate::topopt::map_extract::{
+        connected_components_on_iface, eval_choice, eval_func_const, eval_num,
+        geom_asset_bounds_3d, has_any_topopt_comp, is_any_topopt_comp, is_wired_to_topopt,
+    };
+    use std::collections::{HashSet, VecDeque};
+
+    /// Whether `kind` is a dedicated analysis component (excluding TopOpt).
+    pub fn is_dedicated_analysis_comp(kind: &str) -> bool {
+        crate::soft::cavity_link::is_soft(kind)
+            || crate::mhd::comps::is_mhd(kind)
+            || is_am_analysis_comp(kind)
+            || crate::electrochem::comps::is_echem(kind)
+            || kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
+            || crate::pde::field2d::is_pde(kind)
+            || crate::pde::fvm::model::is_fvm(kind)
+            || crate::pde::fvm::twofluid_model::is_twofluid(kind)
+            || crate::pde::solid::model::is_solid(kind)
+            || crate::chem::is_chem(kind)
+    }
+
+    /// Whether `kind` is a self-contained AM / welding process analysis component
+    /// (`weld_process`, `am_lpbf`, `am_quench`).
+    pub fn is_am_analysis_comp(kind: &str) -> bool {
+        matches!(
+            kind,
+            crate::am::WELD_PROCESS | crate::am::AM_LPBF | crate::am::AM_QUENCH
+        )
+    }
+
+    /// Whether `kind` is either a dedicated analysis component or a topology optimization component.
+    pub fn is_any_analysis_comp(kind: &str) -> bool {
+        is_dedicated_analysis_comp(kind) || is_any_topopt_comp(kind)
+    }
+
+    /// Passive setup/companion components that have no interfaces (cannot be wired directly)
+    /// yet legitimately accompany a dedicated analysis on the model map.
+    pub fn is_passive_map_companion(kind: &str) -> bool {
+        matches!(kind, "gas_setup" | "hyd_settings" | "el_setup")
+    }
+
+    /// Whether `comp_id` is connected (directly or transitively through parts/BCs/buses) to any
+    /// component `c` (`c.id != comp_id`) matching `pred`.
+    pub fn is_wired_to_analysis_matching(
+        p: &Project,
+        comp_id: u32,
+        pred: fn(&str) -> bool,
+    ) -> bool {
+        if !p.components.iter().any(|c| pred(&c.kind)) {
+            return false;
+        }
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        visited.insert(comp_id);
+        queue.push_back(comp_id);
+        while let Some(cur) = queue.pop_front() {
+            if cur != comp_id && p.comp(cur).is_some_and(|c| pred(&c.kind)) {
+                return true;
+            }
+            for con in &p.connections {
+                let next = if con.a.comp == cur {
+                    Some(con.b.comp)
+                } else if con.b.comp == cur {
+                    Some(con.a.comp)
+                } else {
+                    None
+                };
+                if let Some(nid) = next
+                    && visited.insert(nid)
+                {
+                    queue.push_back(nid);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `comp_id` is wired to any dedicated analysis component in `p`.
+    pub fn is_wired_to_dedicated_analysis(p: &Project, comp_id: u32) -> bool {
+        is_wired_to_analysis_matching(p, comp_id, is_dedicated_analysis_comp)
+    }
+
+    /// Whether `comp_id` is wired to a self-contained AM/welding analysis component
+    /// (`weld_process`, `am_lpbf`, `am_quench`).
+    pub fn is_wired_to_am_analysis(p: &Project, comp_id: u32) -> bool {
+        is_wired_to_analysis_matching(p, comp_id, is_am_analysis_comp)
+    }
+
+    /// Whether `comp_id` is wired to either a dedicated analysis component or a TopOpt component.
+    pub fn is_wired_to_any_analysis(p: &Project, comp_id: u32) -> bool {
+        is_wired_to_topopt(p, comp_id) || is_wired_to_dedicated_analysis(p, comp_id)
+    }
+
+    /// Returns `true` when `p` contains at least one component matching `family_pred`, contains no
+    /// TopOpt analysis component (TopOpt dispatch takes priority), and every other component in `p`
+    /// is either in the same family, a passive setup companion, or wired into the connected
+    /// subgraph of a component matching `family_pred` (and not a different dedicated analysis).
+    pub fn is_dedicated_family_only(p: &Project, family_pred: fn(&str) -> bool) -> bool {
+        if !p.components.iter().any(|c| family_pred(&c.kind)) {
+            return false;
+        }
+        if has_any_topopt_comp(p) {
+            return false;
+        }
+        p.components.iter().all(|c| {
+            family_pred(&c.kind)
+                || is_passive_map_companion(&c.kind)
+                || (!is_dedicated_analysis_comp(&c.kind)
+                    && is_wired_to_analysis_matching(p, c.id, family_pred))
+        })
+    }
+
+    /// Whether `p` is dispatched purely to a non-chemistry standalone dedicated analysis solver
+    /// (so companion parts/circuits/gas/thermal/CFD/hydraulic/magnetic items serve solely as
+    /// model-map inputs to that analysis and should not trigger Chrono/network validation errors).
+    ///
+    /// Note: chemistry models (`chem_*`) are intentionally excluded here because `chem_reactor`
+    /// actively couples to the live lumped thermal network (`th_*`) when wired via `heat`.
+    pub fn is_dedicated_standalone_project(p: &Project) -> bool {
+        crate::pde::field2d::pde_only(p)
+            || crate::pde::fvm::model::fvm_only(p)
+            || crate::pde::fvm::twofluid_model::only(p)
+            || crate::pde::solid::model::solid_only(p)
+            || crate::electrochem::comps::echem_only(p)
+            || crate::mhd::comps::mhd_only(p)
+            || crate::pde::rf_topopt_comps::rf_topopt_only(p)
+            || crate::soft::cavity_link::soft_only(p)
+            || crate::am::am_only(p)
+    }
+
+    /// Whether `comp`'s attribute `key` is driven by a Case Setup parameter (`Value::Param`).
+    pub fn is_param_driven(comp: &Component, key: &str) -> bool {
+        matches!(comp.params.get(key), Some(Value::Param(_)))
+    }
+
+    /// Builds a [`ParamEnv`] for geometry expression evaluation at `case`.
+    pub fn param_env(project: &Project, case: usize) -> ParamEnv {
+        let mut env = ParamEnv::new();
+        for cp in &project.cases.params {
+            if let Some(&v) = cp.values.get(case).or_else(|| cp.values.first()) {
+                env.insert(cp.name.clone(), (v, cp.unit.clone()));
+            }
+        }
+        env
+    }
+
+    /// Returns all unique components directly on the same interface net as `(comp_id, iface)`.
+    pub fn connected_on_iface<'a>(
+        project: &'a Project,
+        comp_id: u32,
+        iface: &str,
+    ) -> Vec<&'a Component> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (c, _) in connected_components_on_iface(project, comp_id, iface) {
+            if c.id != comp_id && seen.insert(c.id) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Returns all non-analysis components reachable by traversing the component graph starting
+    /// from `(comp_id, iface)` without crossing back through `comp_id` or through any other
+    /// dedicated/TopOpt analysis component.
+    pub fn connected_subgraph<'a>(
+        project: &'a Project,
+        comp_id: u32,
+        iface: &str,
+    ) -> Vec<&'a Component> {
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        visited.insert(comp_id);
+        let mut out = Vec::new();
+        for c in connected_on_iface(project, comp_id, iface) {
+            if !is_any_analysis_comp(&c.kind) && visited.insert(c.id) {
+                out.push(c);
+                queue.push_back(c.id);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            for con in &project.connections {
+                let next = if con.a.comp == cur {
+                    Some(con.b.comp)
+                } else if con.b.comp == cur {
+                    Some(con.a.comp)
+                } else {
+                    None
+                };
+                if let Some(nid) = next
+                    && !visited.contains(&nid)
+                    && let Some(comp) = project.comp(nid)
+                    && !is_any_analysis_comp(&comp.kind)
+                    && visited.insert(nid)
+                {
+                    out.push(comp);
+                    queue.push_back(nid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects all unique components matching `kinds` reachable from any of `ifaces` on `comp_id`.
+    pub fn connected_by_kinds<'a>(
+        project: &'a Project,
+        comp_id: u32,
+        ifaces: &[&str],
+        kinds: &[&str],
+    ) -> Vec<&'a Component> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &iface in ifaces {
+            for c in connected_subgraph(project, comp_id, iface) {
+                if kinds.contains(&c.kind.as_str()) && seen.insert(c.id) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates a numeric attribute ONLY when explicitly present in `comp.params`.
+    pub fn eval_explicit_num(
+        project: &Project,
+        case: usize,
+        comp: &Component,
+        key: &str,
+    ) -> Option<f64> {
+        if !comp.params.contains_key(key) {
+            return None;
+        }
+        let p = P { comp, project, case };
+        match comp.params.get(key) {
+            Some(Value::Func(_)) => {
+                let v = p.func(key).eval(0.0);
+                v.is_finite().then_some(v)
+            }
+            _ => p.num(key).ok().filter(|v| v.is_finite()),
+        }
+    }
+
+    /// Evaluates a function-or-number attribute at `t = 0` (using library default if omitted).
+    pub fn eval_fn0(project: &Project, case: usize, comp: &Component, key: &str) -> Option<f64> {
+        eval_func_const(project, case, comp, key).or_else(|| eval_num(project, case, comp, key))
+    }
+
+    /// Evaluates a temperature [K] from a connected thermal, gas, or hydraulic boundary/source
+    /// component (`temperature_bc`, `th_temperature`, `convection_bc`, `th_convection`,
+    /// `gas_ambient`, `gas_volume`, `gas_combustor`, `gas_setup`, `hyd_ambient`, `hyd_tank`).
+    pub fn eval_comp_temp(project: &Project, case: usize, comp: &Component) -> Option<f64> {
+        let t = match comp.kind.as_str() {
+            "temperature_bc" | "th_temperature" => eval_fn0(project, case, comp, "T"),
+            "convection_bc" => eval_fn0(project, case, comp, "Tinf"),
+            "th_convection" => eval_fn0(project, case, comp, "Tf"),
+            "gas_ambient" => eval_fn0(project, case, comp, "T"),
+            "gas_volume" | "gas_combustor" => eval_num(project, case, comp, "T0"),
+            "gas_setup" => eval_num(project, case, comp, "T_amb"),
+            "hyd_ambient" => eval_fn0(project, case, comp, "T"),
+            "hyd_tank" => eval_num(project, case, comp, "T0"),
+            _ => None,
+        };
+        t.filter(|&v| v.is_finite() && v > 0.0)
+    }
+
+    /// Evaluates an explicitly assigned material property on `comp` (either explicitly present in
+    /// `comp.params` or resolved from `comp.material` via [`find_material`]).
+    ///
+    /// Supported keys: `"E"`, `"nu"`, `"rho"`, `"k"`, `"cp"`, `"alpha"`, `"eps_r"`, `"mu_r"`,
+    /// `"sigma_el"`, `"emissivity"`.
+    pub fn eval_part_material(
+        project: &Project,
+        case: usize,
+        comp: &Component,
+        key: &str,
+    ) -> Option<f64> {
+        let aliases: &[&str] = match key {
+            "E" | "e" => &["E", "e"],
+            "nu" => &["nu"],
+            "rho" => &["rho", "density"],
+            "k" | "k_th" => &["k", "k_th"],
+            "cp" => &["cp"],
+            "alpha" | "alpha_cte" => &["alpha", "alpha_cte"],
+            "eps_r" => &["eps_r"],
+            "mu_r" => &["mu_r"],
+            "sigma_el" | "sigma" => &["sigma_el", "sigma"],
+            "emissivity" => &["emissivity"],
+            _ => &[key],
+        };
+        for &a in aliases {
+            if let Some(v) = eval_explicit_num(project, case, comp, a) {
+                return Some(v);
+            }
+        }
+        let mat_id = comp.material.as_deref()?;
+        let mat = find_material(&project.materials, mat_id)?;
+        let r = mat.resolve(&MaterialState::default(), &project.tables);
+        let v = match key {
+            "E" | "e" => r.youngs,
+            "nu" => r.poisson,
+            "rho" => r.rho,
+            "k" | "k_th" => r.k_th,
+            "cp" => r.cp,
+            "alpha" | "alpha_cte" => r.alpha_cte,
+            "eps_r" => r.eps_r,
+            "mu_r" => r.mu_r,
+            "sigma_el" | "sigma" => r.sigma_el,
+            "emissivity" => r.emissivity,
+            _ => return None,
+        };
+        v.is_finite().then_some(v)
+    }
+
+    /// Extracts 3D axis-aligned bounding-box dimensions `[lx, ly, lz]` [m] from a connected part or
+    /// domain (`fe_solid`, `fe_shell`, `body`, `cfd_domain`) when it carries a bound
+    /// `GeometryAsset` or explicit `body` size parameters.
+    pub fn part_bbox_dims(project: &Project, case: usize, comp: &Component) -> Option<[f64; 3]> {
+        if let Some(gr) = comp.geom.as_ref()
+            && let Some(asset) = project.geometry(gr.asset_id)
+        {
+            let env = param_env(project, case);
+            if let Some((lo, hi)) = geom_asset_bounds_3d(asset, &env) {
+                let d = [
+                    (hi[0] - lo[0]).abs(),
+                    (hi[1] - lo[1]).abs(),
+                    (hi[2] - lo[2]).abs(),
+                ];
+                if d[0] > 1e-9 || d[1] > 1e-9 || d[2] > 1e-9 {
+                    return Some(d);
+                }
+            }
+        }
+        if comp.kind == "body" {
+            let p = P { comp, project, case };
+            if comp.params.contains_key("size")
+                && let Ok(s) = p.vec3("size")
+                && s.iter().all(|v| v.is_finite() && *v > 0.0)
+            {
+                return Some(s);
+            }
+            if let (Some(r), Some(l)) = (
+                eval_explicit_num(project, case, comp, "radius"),
+                eval_explicit_num(project, case, comp, "length"),
+            ) && r > 0.0
+                && l > 0.0
+            {
+                return Some([2.0 * r, 2.0 * r, l]);
+            }
+        }
+        None
+    }
+
+    /// Extracts `(radius_m, length_m)` from a cylindrical part (`fe_solid` / `body`) via its bound
+    /// `GeometryAsset` [`GeomOp::Cylinder`] feature, falling back to `body` params or bbox dims.
+    pub fn part_cylinder_dims(
+        project: &Project,
+        case: usize,
+        comp: &Component,
+    ) -> Option<(f64, f64)> {
+        if let Some(gr) = comp.geom.as_ref()
+            && let Some(asset) = project.geometry(gr.asset_id)
+        {
+            let env = param_env(project, case);
+            for f in &asset.features {
+                if !f.enabled || matches!(f.op, BoolOpOrMod::Subtract | BoolOpOrMod::Modify) {
+                    continue;
+                }
+                if let GeomOp::Cylinder { a, b, radius } = &f.shape
+                    && let (Ok(pa), Ok(pb), Ok(r)) = (
+                        eval_v3(a, &env, "m"),
+                        eval_v3(b, &env, "m"),
+                        radius.eval_unit(&env, "m"),
+                    )
+                {
+                    let len = ((pb[0] - pa[0]).powi(2)
+                        + (pb[1] - pa[1]).powi(2)
+                        + (pb[2] - pa[2]).powi(2))
+                    .sqrt();
+                    if r.abs() > 1e-9 && len > 1e-9 {
+                        return Some((r.abs(), len));
+                    }
+                }
+            }
+        }
+        if comp.kind == "body"
+            && let (Some(r), Some(l)) = (
+                eval_explicit_num(project, case, comp, "radius"),
+                eval_explicit_num(project, case, comp, "length"),
+            )
+            && r > 0.0
+            && l > 0.0
+        {
+            return Some((r, l));
+        }
+        if let Some([lx, ly, lz]) = part_bbox_dims(project, case, comp) {
+            let mut s = [lx, ly, lz];
+            s.sort_by(|a, b| a.total_cmp(b));
+            if s[0] > 1e-9 && s[2] > 1e-9 {
+                return Some((0.5 * s[0], s[2]));
+            }
+        }
+        None
+    }
+
+    /// Evaluates thermal conductance `UA` [W/K] from a connected `th_conduction`, `th_convection`,
+    /// or `convection_bc` component.
+    pub fn eval_thermal_ua(project: &Project, case: usize, comp: &Component) -> Option<f64> {
+        match comp.kind.as_str() {
+            "th_conduction" => {
+                let mode = eval_choice(project, case, comp, "mode");
+                let ua = if mode == "Thermal conductance" {
+                    eval_num(project, case, comp, "g")
+                } else if mode.starts_with("Geometry") {
+                    let k = eval_num(project, case, comp, "k")?;
+                    let a = eval_num(project, case, comp, "area")?;
+                    let l = eval_num(project, case, comp, "length")?;
+                    (l > 0.0).then_some(k * a / l)
+                } else {
+                    let r = eval_num(project, case, comp, "r")?;
+                    (r > 0.0).then_some(1.0 / r)
+                };
+                ua.filter(|&v| v.is_finite() && v > 0.0)
+            }
+            "th_convection" => {
+                let h = eval_num(project, case, comp, "h")?;
+                let a = eval_num(project, case, comp, "area")?;
+                let ua = h * a;
+                (ua.is_finite() && ua > 0.0).then_some(ua)
+            }
+            "convection_bc" => {
+                // Only h [W/(m^2*K)] is stored on convection_bc without area; return None unless
+                // combined with an area by the caller.
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates a `Component`'s choice attribute using `P`.
+    pub fn eval_comp_choice(project: &Project, case: usize, comp: &Component, key: &str) -> String {
+        eval_choice(project, case, comp, key)
+    }
+
+    /// Whether `comp` has `key` explicitly set in `comp.params` (ignoring library defaults).
+    pub fn has_explicit_param(comp: &Component, key: &str) -> bool {
+        comp.params.contains_key(key)
+    }
+
+    /// Checks whether `comp` has any interface wired in `project`.
+    pub fn has_any_connection(project: &Project, comp_id: u32) -> bool {
+        project
+            .connections
+            .iter()
+            .any(|c| c.a.comp == comp_id || c.b.comp == comp_id)
+    }
+
+    /// Returns all interfaces of `comp` as `(name, domain)` pairs (convenience wrapper).
+    pub fn iface_domains(comp: &Component) -> Vec<(String, library::Domain)> {
+        library::interfaces_of(comp)
+            .into_iter()
+            .map(|i| (i.name, i.domain))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_id(id: &str) -> Project {
+        (crate::demos::demos()
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap_or_else(|| panic!("demo '{id}' not found"))
+            .build)()
+    }
+
+    #[test]
+    fn transient_fast_switching_aliasing_warnings() {
+        // 1) Parametric 16 kHz switching inverter with out_dt = 2e-4 s (5 kHz < 32 kHz Nyquist) warns about aliasing.
+        let mut p = demo_id("opt_sic_edrive_inverter_motor_pareto");
+        p.study.out_dt = 2e-4;
+        let warns: Vec<String> = validate(&p).into_iter().filter(|i| !i.error).map(|i| i.text(&p)).collect();
+        assert!(
+            warns.iter().any(|w| w.contains("SiC_Inverter") && w.contains("Nyquist") && w.contains("alias")),
+            "expected Nyquist aliasing warning on SiC_Inverter, got: {warns:?}"
+        );
+
+        // 2) Setting fixed circuit step too coarse (1e-4 s for parametric 16 kHz) also warns on fixed circuit step.
+        p.study.circuit.step = 1e-4;
+        let warns_step: Vec<String> = validate(&p).into_iter().filter(|i| !i.error).map(|i| i.text(&p)).collect();
+        assert!(
+            warns_step.iter().any(|w| w.contains("SiC_Inverter") && w.contains("fixed circuit step") && w.contains("aliasing")),
+            "expected fixed circuit step aliasing warning on parametric f_sw, got: {warns_step:?}"
+        );
+
+        // 3) Refining dt & out_dt below Nyquist (2e-5 s -> 3.125 samples/period at 16 kHz) and auto step clears aliasing warnings.
+        p.study.circuit.step = 0.0;
+        p.study.dt = 2e-5;
+        p.study.out_dt = 2e-5;
+        let warns_fine: Vec<String> = validate(&p).into_iter().filter(|i| !i.error).map(|i| i.text(&p)).collect();
+        assert!(
+            !warns_fine.iter().any(|w| w.contains("SiC_Inverter") && w.contains("Nyquist")),
+            "unexpected Nyquist warning when out_dt resolves >= 2 samples/period: {warns_fine:?}"
+        );
+
+        // 4) Switching converter with adequate output sampling (el_buck: 100 kHz, out_dt = 2e-6 s -> 5 samples/period) has no aliasing warning.
+        let buck = demo_id("el_buck");
+        let buck_warns: Vec<String> = validate(&buck).into_iter().filter(|i| !i.error).map(|i| i.text(&buck)).collect();
+        assert!(
+            !buck_warns.iter().any(|w| w.contains("Nyquist") || w.contains("alias")),
+            "unexpected aliasing warning on well-resolved el_buck: {buck_warns:?}"
+        );
+    }
+
+    #[test]
+    fn check_connection_fast_local_rules() {
+        let mut p = Project::default();
+        let b1 = p.add("body", [0.0, 0.0]);
+        let b2 = p.add("body", [100.0, 0.0]);
+        let rev = p.add("revolute", [50.0, 0.0]);
+        let sh = p.add("shaft", [0.0, 100.0]);
+        let r1 = p.add("el_resistor", [200.0, 0.0]);
+        let gnd = p.add("ground", [0.0, -100.0]);
+        let supp = p.add("fixed_support", [100.0, -100.0]);
+
+        let iref = |comp: u32, iface: &str| InterfaceRef { comp, interface: iface.into() };
+
+        // Valid mechanical connection
+        assert!(check_connection(&p, &iref(b1, "frame"), &iref(rev, "A")).is_ok());
+
+        // Unknown interface rejected
+        assert!(check_connection(&p, &iref(b1, "nope"), &iref(rev, "A")).is_err());
+
+        // Self-loop rejected for mechanical, allowed between distinct electrical pins
+        assert!(check_connection(&p, &iref(b1, "frame"), &iref(b1, "frame")).is_err());
+        assert!(check_connection(&p, &iref(rev, "A"), &iref(rev, "B")).is_err());
+        assert!(check_connection(&p, &iref(r1, "p"), &iref(r1, "p")).is_err());
+        assert!(check_connection(&p, &iref(r1, "p"), &iref(r1, "n")).is_ok());
+
+        // Incompatible domains rejected (Mech vs Shaft, Mech vs Electric)
+        assert!(check_connection(&p, &iref(b1, "frame"), &iref(sh, "shaft")).is_err());
+        assert!(check_connection(&p, &iref(b1, "frame"), &iref(r1, "p")).is_err());
+
+        // Connect b1 -> rev.A, then duplicate wire and same-part joint loop rejected, b2 -> rev.B accepted
+        p.connect((b1, "frame"), (rev, "A"));
+        assert!(check_connection(&p, &iref(b1, "frame"), &iref(rev, "A")).is_err());
+        assert!(check_connection(&p, &iref(rev, "A"), &iref(b1, "frame")).is_err());
+        assert!(check_connection(&p, &iref(b1, "frame"), &iref(rev, "B")).is_err());
+        assert!(check_connection(&p, &iref(b2, "frame"), &iref(rev, "B")).is_ok());
+
+        // Boundary condition on ground-only rejected, on body accepted
+        assert!(check_connection(&p, &iref(supp, "to"), &iref(gnd, "frame")).is_err());
+        assert!(check_connection(&p, &iref(supp, "to"), &iref(b2, "frame")).is_ok());
     }
 }

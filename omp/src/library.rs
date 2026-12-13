@@ -1948,8 +1948,10 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::electrochem::comps::defs());
     v.extend(crate::mhd::comps::defs());
     v.extend(crate::soft::cavity_link::defs());
+    v.extend(crate::am::defs());
     v.extend(crate::control::defs());
     v.extend(crate::control_blocks::block_defs());
+    v.extend(crate::plc::defs());
     v.extend(crate::rom::couple::defs());
     v.extend(crate::life::defs());
     v.extend(crate::gas::defs());
@@ -1957,6 +1959,7 @@ fn build_library() -> Vec<CompDef> {
     v.extend(crate::valvetrain::defs());
     v.extend(crate::hydro::defs());
     v.extend(crate::sensors::defs());
+    v.extend(crate::robotics::localize::defs());
     v.extend(crate::tendon::defs());
     v.extend(crate::hydroelastic::defs());
     v.extend(crate::mpm::defs());
@@ -1983,7 +1986,18 @@ pub fn library() -> &'static [CompDef] {
 }
 
 pub fn def(kind: &str) -> Option<&'static CompDef> {
-    library().iter().find(|d| d.kind == kind)
+    static INDEX: OnceLock<std::collections::HashMap<&'static str, &'static CompDef>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let lib = library();
+            let mut map = std::collections::HashMap::with_capacity(lib.len());
+            for d in lib {
+                map.entry(d.kind).or_insert(d);
+            }
+            map
+        })
+        .get(kind)
+        .copied()
 }
 
 /// All interfaces of a placed component: the library interfaces plus geometry-projected interfaces
@@ -2135,7 +2149,7 @@ const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_b
 /// Physics libraries other than Chrono that compute components. The `chrono` text of such a
 /// component starts with "<library>: " followed by the primary object of that library
 /// (e.g. "Cantera: IdealGasReactor"); a text without such a prefix names a Chrono object.
-pub const PHYSICS_LIBS: &[&str] = &["Cantera", "Circuit engine", "Duct acoustics", "omp-lbm", "Gas network", "Hydraulic network", "Magnetics solver", "PDE solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
+pub const PHYSICS_LIBS: &[&str] = &["AM & Welding solver", "Cantera", "Circuit engine", "Duct acoustics", "omp-lbm", "Gas network", "Hydraulic network", "Magnetics solver", "PDE solver", "Refrigerant cycle", "Thermal network", "Valvetrain engine", "WBM"];
 
 /// Splits a `chrono` text into (library, object).
 pub fn split_physics_ref(text: &'static str) -> (&'static str, &'static str) {
@@ -2197,6 +2211,9 @@ impl CompDef {
         }
         if crate::soft::cavity_link::is_soft(k) {
             return crate::soft::cavity_link::physics(k);
+        }
+        if crate::am::is_am(k) {
+            return crate::am::physics(k);
         }
         if crate::wbm_link::is_wbm(k) || crate::wbm_link::is_acoustic(k) {
             return vec![Physics::Acoustics];
@@ -2323,6 +2340,60 @@ impl CompDef {
         vec![Physics::Mechanics]
     }
 
+    /// Whether this component belongs to the core Chrono mechanical / FE / vehicle help domain
+    /// where the generic mechanical attribute descriptions in [`crate::docs`] apply.
+    ///
+    /// Derived directly from the component's category, [`CompDef::physics`], and subsystem
+    /// membership instead of a manual prefix blocklist, so newly added non-mechanical domains
+    /// (`fvm_*`, `pde_*`, `hydro_*`, `rom_*`, `peri_*`, `solid_*`, etc.) never inherit
+    /// mismatched generic mechanical help text.
+    pub fn is_mechanical_help_domain(&self) -> bool {
+        let k = self.kind;
+        if !matches!(
+            self.cat,
+            Cat::Rigid | Cat::Flexible | Cat::Connection | Cat::Boundary | Cat::Analysis | Cat::Vehicle
+        ) {
+            return false;
+        }
+        // Core Chrono FE thermal & electrostatic boundary conditions live in Cat::Boundary and
+        // intentionally share the generic FE attribute help (T, Tinf, Tenv, emissivity, V, eps).
+        if THERMAL_KINDS.contains(&k)
+            || matches!(k, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" | "fe_solid")
+        {
+            return true;
+        }
+        // Exclude dedicated non-core solver / physics domains whose short attribute keys
+        // (`k`, `m`, `b`, `mode`, `ratio`, `l1`, ...) carry domain-specific meanings.
+        if crate::pde::field2d::is_pde(k)
+            || crate::pde::fvm::model::is_fvm(k)
+            || crate::pde::fvm::twofluid_model::is_twofluid(k)
+            || crate::pde::solid::model::is_solid(k)
+            || crate::pde::rf_topopt_comps::is_rf_topopt(k)
+            || crate::topopt::comps::is_topopt_comp(k)
+            || crate::electrochem::comps::is_echem(k)
+            || crate::mhd::comps::is_mhd(k)
+            || crate::soft::cavity_link::is_soft(k)
+            || crate::am::is_am(k)
+            || crate::wbm_link::is_wbm(k)
+            || crate::wbm_link::is_acoustic(k)
+            || crate::pde::vibroacoustic_cavity::is_cavity(k)
+            || crate::acoustics1d::is_acoustics1d(k)
+            || crate::control::is_control(k)
+            || crate::life::is_life(k)
+            || crate::sensors::is_sensor(k)
+            || crate::mpm::is_mpm(k)
+            || k == crate::vbd::VBD_BODY
+            || crate::hydro::is_hydro(k)
+            || k == "hydro_added_mass"
+            || crate::rom::couple::is_rom_coupled(k)
+            || k == "peri_solid"
+        {
+            return false;
+        }
+        let phys = self.physics();
+        phys.len() == 1 && phys[0] == Physics::Mechanics
+    }
+
     pub fn interface(&self, name: &str) -> Option<&InterfaceDef> {
         self.interfaces.iter().find(|p| p.name == name)
     }
@@ -2344,5 +2415,23 @@ impl CompDef {
     /// Joints and other connectors whose location uses [`LOC_MODES`].
     pub fn has_location(&self) -> bool {
         self.param("loc_mode").is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn def_index_matches_linear_scan_for_every_registered_component() {
+        let lib = library();
+        assert!(!lib.is_empty());
+        for d in lib {
+            let linear = lib.iter().find(|x| x.kind == d.kind).map(|x| x as *const CompDef);
+            let indexed = def(d.kind).map(|x| x as *const CompDef);
+            assert_eq!(indexed, linear, "def({:?}) diverged from linear scan", d.kind);
+        }
+        assert!(def("").is_none());
+        assert!(def("__nonexistent_component_kind__").is_none());
     }
 }

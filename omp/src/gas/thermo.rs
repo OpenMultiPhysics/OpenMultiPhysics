@@ -481,8 +481,8 @@ pub fn normalize(mut v: Vec<f64>) -> Vec<f64> {
 
 // ------------------------------------------------------------------------------------ loading
 
-const GRI30: &str = include_str!(concat!(env!("OUT_DIR"), "/gri30.yaml"));
-const H2O2: &str = include_str!(concat!(env!("OUT_DIR"), "/h2o2.yaml"));
+pub(crate) const GRI30: &str = include_str!(concat!(env!("OUT_DIR"), "/gri30.yaml"));
+pub(crate) const H2O2: &str = include_str!(concat!(env!("OUT_DIR"), "/h2o2.yaml"));
 
 /// Directories searched for mechanism files.
 pub fn data_dirs() -> Vec<std::path::PathBuf> {

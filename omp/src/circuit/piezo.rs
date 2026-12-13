@@ -192,7 +192,7 @@ fn cap(a: Node, b: Node, c: f64) -> Kind {
 
 fn vsrc(p: Node, n: Node, wave: Waveform) -> Kind {
     let last = wave.eval(0.0);
-    Kind::V(Src { p, n, wave, ac_mag: 0.0, ac_phase: 0.0, last })
+    Kind::V(Src { p, n, wave, ac_mag: 0.0, ac_phase: 0.0, last, e_del: 0.0, p_prev: 0.0 })
 }
 
 /// Elements of a stack `comp` between the pins `p`, `n`, with internal nodes from `first` on. Returns the elements

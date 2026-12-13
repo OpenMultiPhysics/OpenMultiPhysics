@@ -461,14 +461,37 @@ pub struct P<'a> {
 }
 
 impl<'a> P<'a> {
-    pub fn get(&self, key: &str) -> Value {
+    /// Optional/legacy parameter lookup: returns `None` when `key` is neither present in
+    /// `comp.params` nor defined on `library::def(&comp.kind)`.
+    pub fn get_opt(&self, key: &str) -> Option<Value> {
         if let Some(v) = self.comp.params.get(key) {
-            return v.clone();
+            return Some(v.clone());
         }
-        library::def(&self.comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()).unwrap_or(Value::Num(0.0))
+        library::def(&self.comp.kind)
+            .and_then(|d| d.param(key))
+            .map(|p| p.default.clone())
+    }
+    /// Strict parameter lookup: returns an error when `key` is neither present in `comp.params`
+    /// nor defined on `library::def(&comp.kind)`.
+    pub fn try_get(&self, key: &str) -> Result<Value, String> {
+        self.get_opt(key).ok_or_else(|| {
+            format!(
+                "internal error: unknown parameter '{}' on component '{}' (kind '{}')",
+                key, self.comp.name, self.comp.kind
+            )
+        })
+    }
+    pub fn get(&self, key: &str) -> Value {
+        match self.try_get(key) {
+            Ok(v) => v,
+            Err(e) => {
+                debug_assert!(false, "{e}");
+                Value::Num(0.0)
+            }
+        }
     }
     pub fn num(&self, key: &str) -> Result<f64, String> {
-        match self.get(key) {
+        match self.try_get(key)? {
             Value::Num(v) => Ok(v),
             Value::Int(i) => Ok(i as f64),
             Value::Param(name) => self.project.cases.eval_attr(&name, self.case, &crate::model::attr_unit(&self.comp.kind, key)).map_err(|e| format!("{}: [{}]: {e} (Case Setup)", self.comp.name, name)),
@@ -480,7 +503,7 @@ impl<'a> P<'a> {
         Ok(self.num(key)?.round() as i32)
     }
     pub fn vec3(&self, key: &str) -> Result<[f64; 3], String> {
-        match self.get(key) {
+        match self.try_get(key)? {
             Value::Vec3(v) => Ok(v),
             Value::Num(v) => Ok([v, v, v]),
             // a vector of expressions "x; y; z" over case parameters
@@ -1633,9 +1656,9 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
         cores
     };
     let mut sim = Sim::new_ex(nsc, multicore, threads)?;
-    // after the system is created (its constructor resets the defaults to those of its contact method) and before any
-    // collision shape is created (Chrono::Vehicle models create theirs when they are initialized, later)
-    crate::chrono::set_collision_envelope(project.study.collision_envelope, project.study.collision_margin);
+    // Store collision envelope and margin per-Sim (not in Chrono's global defaults) so concurrent assemblies
+    // cannot overwrite each other's settings.
+    sim.set_collision_envelope(project.study.collision_envelope, project.study.collision_margin);
     sim.set_collision_split(curved_contacts(project, case));
     if multicore {
         // SMC: no envelope; NSC: a small one so contacts are found before they penetrate
@@ -2326,9 +2349,25 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                         if prev.verts.is_empty() || prev.tris.is_empty() {
                             return Err(format!("{name}: Geometry Asset '{}' produced an empty surface mesh", asset.name));
                         }
-                        let obj_path = match outcome.brep_obj_path.clone() {
-                            Some(path) => path,
-                            None => crate::geom::eval::write_cached_obj(&prev.verts, &prev.tris, &prev.face_ids)?,
+                        let derived_unit_mp = if !spec.collide && mass_mode_str == "Given mass (scaled inertia)" {
+                            crate::geom::sync::derive_mass_props(prev, 1.0)
+                        } else {
+                            None
+                        };
+                        let needs_chrono_obj = spec.collide
+                            || (!spec.fixed
+                                && match mass_mode_str.as_str() {
+                                    "Given mass and inertia" | "Given mass, COM and inertia" => false,
+                                    "Given mass (scaled inertia)" => derived_unit_mp.is_none(),
+                                    _ => true,
+                                });
+                        let obj_path = if needs_chrono_obj {
+                            match outcome.brep_obj_path.clone() {
+                                Some(path) => path,
+                                None => crate::geom::eval::write_cached_obj(&prev.verts, &prev.tris, &prev.face_ids)?,
+                            }
+                        } else {
+                            String::new()
                         };
                         spec.shape = 5;
                         spec.path = obj_path;
@@ -2429,11 +2468,21 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
                 for (iname, anc) in extra_ifaces {
                     cx.body_iface_anchors.insert((comp.id, iname), anc);
                 }
-                let color = palette(comp.id as usize);
+                let color = comp
+                    .material
+                    .as_deref()
+                    .and_then(|mid| crate::materials::find_material(&p.project.materials, mid))
+                    .map(|m| [m.color[0], m.color[1], m.color[2]])
+                    .unwrap_or_else(|| palette(comp.id as usize));
                 cx.visuals.push(Visual::Body { id, comp: comp.id, shape: vshape, dims: vdims, offset: [0.0; 3], color, name: name.into(), surf });
                 cx.body_channels(name, id);
             }
             "fe_line" | "fe_shell" | "fe_solid" => {
+                // Hybrid AM/welding models (e.g. FabKit rigid fixtures + weld_process/am_lpbf/am_quench):
+                // skip Chrono FE assembly for the workpiece solved by the dedicated AM solver.
+                if crate::validate::analysis_map::is_wired_to_am_analysis(project, comp.id) {
+                    continue;
+                }
                 out = fe_part(&mut cx, comp, &p, cancel).map_err(|e| {
                     if e == crate::run::STOPPED { e } else { format!("{name}: {e}") }
                 })?;
@@ -2641,7 +2690,8 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     // ------------------------------------------------------------------ pass 2: connectors
     let mut vehicles_with_terrain: Vec<i32> = vec![];
     for comp in &project.components {
-        let def = library::def(&comp.kind).unwrap();
+        let def = library::def(&comp.kind)
+            .ok_or_else(|| format!("{}: unknown component kind '{}'", comp.name, comp.kind))?;
         let p = P { comp, project, case };
         let name = comp.name.as_str();
         let rf = |interface: &str| -> Option<Ref> { refs.get(&(comp.id, interface.to_string())).cloned() };
@@ -2662,8 +2712,35 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     let shaft_interfaces: HashMap<(u32, String), i32> = refs.iter().filter_map(|(k, r)| if let Ref::Shaft(s) = r { Some((k.clone(), *s)) } else { None }).collect();
     cx.frame_interfaces = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
     let mut circuit = crate::circuit::link::build(&mut cx, project, case, &shaft_interfaces)?;
+    // If a hybrid AM/welding model wires lumped thermal or magnetic items exclusively to an AM
+    // analysis component, strip those AM-owned items before building live Chrono thermal/mag networks.
+    let am_stripped: Option<Project> = if crate::am::has_standalone_am(project)
+        && project.components.iter().any(|c| {
+            crate::validate::analysis_map::is_wired_to_am_analysis(project, c.id)
+                && (crate::thermal_net::is_thermal(&c.kind) || crate::mag::is_magnetic(&c.kind))
+        })
+    {
+        let mut stripped = project.clone();
+        let drop_ids: std::collections::HashSet<u32> = project
+            .components
+            .iter()
+            .filter(|c| {
+                crate::validate::analysis_map::is_am_analysis_comp(&c.kind)
+                    || crate::validate::analysis_map::is_wired_to_am_analysis(project, c.id)
+            })
+            .map(|c| c.id)
+            .collect();
+        stripped.components.retain(|c| !drop_ids.contains(&c.id));
+        stripped
+            .connections
+            .retain(|con| !drop_ids.contains(&con.a.comp) && !drop_ids.contains(&con.b.comp));
+        Some(stripped)
+    } else {
+        None
+    };
+    let net_project = am_stripped.as_ref().unwrap_or(project);
     // lumped heat transfer network, coupled to the circuit losses and to painted FE surfaces
-    let mut thermal = crate::thermal_net::build(&mut cx, project, case, &targets, &mut circuit, &shaft_interfaces)?;
+    let mut thermal = crate::thermal_net::build(&mut cx, net_project, case, &targets, &mut circuit, &shaft_interfaces)?;
     // gas dynamics network, coupled to the shafts and the bodies of its mechanical interfaces
     let mech_interfaces: HashMap<(u32, String), FrameRef> = refs.iter().filter_map(|(k, r)| if let Ref::Frame(f) = r { Some((k.clone(), *f)) } else { None }).collect();
     let mut gas = crate::gas::link::build(&mut cx, project, case, &shaft_interfaces, &mech_interfaces, &mut thermal)?;
@@ -2692,7 +2769,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
     // magnetics solver (0D reluctance + 2D/axi/3D FEA), coupled to circuits, Chrono shafts/bodies/FEA, and thermal
     let mut mag = crate::mag::link::build(
         &mut cx,
-        project,
+        net_project,
         case,
         &shaft_interfaces,
         &mech_interfaces,
@@ -2744,7 +2821,7 @@ fn assemble_impl(project: &Project, case: usize, interactive: bool, cancel: Opti
             sph.as_ref(),
         );
     }
-    if (cfd.is_some() || sph.is_some() || mpm.is_some() || refrig.is_some() || hyd.is_some() || valvetrain.is_some() || mag.is_some() || hydro.is_some() || sensors.is_some() || tendon.is_some() || hydroelastic.is_some() || vbd.is_some()) && cx.max_body < 0 {
+    if (cfd.is_some() || sph.is_some() || mpm.is_some() || refrig.is_some() || hyd.is_some() || valvetrain.is_some() || mag.is_some() || hydro.is_some() || sensors.is_some() || tendon.is_some() || hydroelastic.is_some() || vbd.is_some() || control.is_some()) && cx.max_body < 0 {
         // keeps the Chrono clock running for a model without bodies
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
     }
@@ -3001,8 +3078,10 @@ fn fe_part(cx: &mut Ctx, comp: &crate::model::Component, p: &P, cancel: Option<&
         )?;
         (full_mesh, resolved)
     };
-    // Restore this study's Chrono global collision defaults after re-acquiring `assembly_lock`.
-    crate::chrono::set_collision_envelope(
+    // Restore this system's collision defaults after re-acquiring `assembly_lock` so Chrono's
+    // FEA ChContactSurfaceMesh sees this study's envelope/margin even if another thread assembled
+    // a different ChSystemNSC/SMC while FE meshing ran.
+    cx.sim.set_collision_envelope(
         p.project.study.collision_envelope,
         p.project.study.collision_margin,
     );
@@ -3566,7 +3645,17 @@ fn resolve_location(cx: &mut Ctx, p: &P, iface_a: &str, iface_b: &str, a: FrameR
     };
     let axis = if p.comp.params.contains_key("axis") || library::def(&p.comp.kind).and_then(|d| d.param("axis")).is_some() {
         let ax = p.vec3("axis")?;
-        match p.choice("axis_mode").as_str() {
+        let axis_mode = match p.get_opt("axis_mode") {
+            Some(Value::Choice(s) | Value::Text(s)) => s,
+            Some(Value::Param(name)) => p
+                .project
+                .cases
+                .choice_value(name.trim(), p.case)
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        match axis_mode.as_str() {
             "In A frame" => qrot(ea.quat, ax),
             "In B frame" => qrot(eb.quat, ax),
             _ => ax,
@@ -4239,7 +4328,10 @@ fn connector(cx: &mut Ctx, comp: &crate::model::Component, def: &library::CompDe
             }
         }
         // ---------------------------------------------------------------- boundary conditions
-        "fixed_support" | "prescribed_motion" | "force" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
+        "fixed_support" | "prescribed_motion" | "force" | "pressure" | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "heat_source_moving" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
+            if crate::validate::analysis_map::is_wired_to_am_analysis(p.project, comp.id) {
+                return Ok(());
+            }
             let interface = &def.interfaces[0].name;
             // supports of peridynamic regions are applied when the matter is created
             let on_peri = p.project.connections.iter().any(|c| {
@@ -4378,7 +4470,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
         "heat_flux_bc" => 'q',
         "convection_bc" => 'h',
         "radiation_bc" => '☀',
-        "heat_source" => '♨',
+        "heat_source" | "heat_source_moving" => '♨',
         _ => 'V',
     };
     let at = marker_at(cx, r);
@@ -4408,8 +4500,11 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                         fixed.push(*n);
                     } else if mask[..3].iter().all(|m| *m > 0.5) {
                         // translations only: a pin (ANCF slopes stay free)
-                        cx.sim.node_fix_pos(*n);
-                        fixed.push(*n);
+                        if let Some(id) = cx.sim.node_fix_pos(*n)? {
+                            items.push(id);
+                        } else {
+                            fixed.push(*n);
+                        }
                     } else {
                         items.push(cx.sim.node_support_add(*n, [mask[0], mask[1], mask[2]])?);
                     }
@@ -4436,8 +4531,11 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                                 cx.sim.node_fix(*n, true);
                                 fixed.push(*n);
                             } else if !s.rot && mask[..3].iter().all(|m| *m > 0.5) {
-                                cx.sim.node_fix_pos(*n);
-                                fixed.push(*n);
+                                if let Some(id) = cx.sim.node_fix_pos(*n)? {
+                                    items.push(id);
+                                } else {
+                                    fixed.push(*n);
+                                }
                             } else if s.rot {
                                 items.push(cx.sim.support_add(FrameRef::Node(*n), mask)?);
                             } else {
@@ -4640,7 +4738,7 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
             }
             cx.ch(name, "resultant force |F|", "N", Probe::Func(fid, norm(total)));
         }
-        "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
+        "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "heat_source_moving" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
             let Ref::Set(s) = r else { return Err(thermal_only("this boundary condition")) };
             if matches!(kind, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region") {
                 // electrostatics: collected on the part's builder, set up in Chrono once the part is complete
@@ -4751,6 +4849,72 @@ fn boundary_condition(cx: &mut Ctx, comp: &crate::model::Component, kind: &str, 
                     let vol: f64 = s.node_vol.iter().sum();
                     cx.ch(name, "applied heat generation", "W/m³", Probe::Func(f, 1.0));
                     cx.ch(name, "heat power", "W", Probe::Func(f, vol));
+                    cx.ch(name, "heated volume", "m³", Probe::Value(vol));
+                }
+                ("heat_source_moving", Some(m), _) => {
+                    let src = crate::am::heat_source_from_component(&p, p.project.study.t_end)?;
+                    let (src_kind, params) = match src.kind {
+                        crate::am::WeldHeatSourceKind::GoldakDoubleEllipsoid {
+                            a_front_m,
+                            a_rear_m,
+                            b_half_m,
+                            c_depth_m,
+                            f_front,
+                        } => {
+                            let ff = f_front.unwrap_or_else(|| 2.0 * a_front_m / (a_front_m + a_rear_m).max(1e-12));
+                            (0i32, vec![a_front_m, a_rear_m, b_half_m, c_depth_m, ff, 2.0 - ff, src.efficiency, 1.0])
+                        }
+                        crate::am::WeldHeatSourceKind::GaussianSurface { radius_m } => {
+                            (1i32, vec![radius_m, (radius_m * 0.5).max(1e-4), src.efficiency, 1.0])
+                        }
+                    };
+                    let mut wps = Vec::with_capacity(src.waypoints.len() * 8);
+                    for w in &src.waypoints {
+                        wps.extend_from_slice(&[w.t_s, w.pos_m[0], w.pos_m[1], w.pos_m[2], w.up[0], w.up[1], w.up[2], w.power_w]);
+                    }
+                    cx.sim.mp_moving_heat_source_add(m, &s.elems, src_kind, &params, &wps, 3)?;
+                    let vol = cx.sim.mp_volume(m, &s.elems);
+                    let p_pts: Vec<[f64; 2]> = src.waypoints.iter().map(|w| [w.t_s, w.power_w * src.efficiency]).collect();
+                    let f_p = cx.func_live(p.project, comp.id, name, kind, "power", "Effective heat power", "W", 0.0, 1e6, false, &FnSpec::Table { pts: p_pts })?;
+                    cx.ch(name, "heat power", "W", Probe::Func(f_p, 1.0));
+                    cx.ch(name, "heated volume", "m³", Probe::Value(vol));
+                }
+                ("heat_source_moving", None, true) => {
+                    let src = crate::am::heat_source_from_component(&p, p.project.study.t_end)?;
+                    let t_end = src
+                        .waypoints
+                        .last()
+                        .map(|w| w.t_s)
+                        .unwrap_or(p.project.study.t_end)
+                        .max(p.project.study.t_end)
+                        .max(1e-3);
+                    let n_samp = 81usize;
+                    let vol: f64 = s.node_vol.iter().sum();
+                    let mut step_p = vec![0.0; n_samp];
+                    for ((&node_id, &node_v), &pos) in s.nodes.iter().zip(&s.node_vol).zip(&s.pos) {
+                        let mut npts = Vec::with_capacity(n_samp);
+                        for k in 0..n_samp {
+                            let t = t_end * k as f64 / (n_samp - 1) as f64;
+                            let st = src.evaluate_at(t);
+                            let qv = match src.kind {
+                                crate::am::WeldHeatSourceKind::GoldakDoubleEllipsoid { .. } => {
+                                    src.goldak_density(&st, pos)
+                                }
+                                crate::am::WeldHeatSourceKind::GaussianSurface { radius_m } => {
+                                    src.gaussian_surface_flux(&st, pos, st.e_up) / radius_m.max(1e-5)
+                                }
+                            };
+                            step_p[k] += qv * node_v;
+                            npts.push([t, qv]);
+                        }
+                        let fn_id = cx.func(&FnSpec::Table { pts: npts })?;
+                        cx.sim.node_scalar_bc(node_id, false, node_v, fn_id)?;
+                    }
+                    let p_tot_pts: Vec<[f64; 2]> = (0..n_samp)
+                        .map(|k| [t_end * k as f64 / (n_samp - 1) as f64, step_p[k]])
+                        .collect();
+                    let f_tot = cx.func_live(p.project, comp.id, name, kind, "power", "Heat power", "W", 0.0, 1e5, false, &FnSpec::Table { pts: p_tot_pts })?;
+                    cx.ch(name, "heat power", "W", Probe::Func(f_tot, 1.0));
                     cx.ch(name, "heated volume", "m³", Probe::Value(vol));
                 }
                 _ => return Err(format!("{kind} is not available for scalar heat-conduction parts; use a multiphysics thermal part")),
@@ -4873,38 +5037,58 @@ pub fn palette(i: usize) -> [u8; 3] {
     P[i % P.len()]
 }
 
-/// Per-sample cache of bulk queries.
+/// Per-sample cache of bulk queries and borrowed domain output slices.
 #[derive(Default)]
-pub struct EvalCache {
-    /// circuit outputs of the sample (filled by the caller from `Built::circuit`)
-    pub circuit: Vec<f64>,
-    /// thermal network outputs of the sample (filled from `Built::thermal`)
-    pub thermal: Vec<f64>,
-    /// gas network outputs of the sample (filled from `Built::gas`)
-    pub gas: Vec<f64>,
-    /// CFD outputs of the sample (filled from `Built::cfd`)
-    pub cfd: Vec<f64>,
-    /// SPH outputs of the sample (filled from `Built::sph`)
-    pub sph: Vec<f64>,
-    /// refrigerant loop outputs of the sample (filled from `Built::refrig`)
-    pub refrig: Vec<f64>,
-    /// liquid hydraulic network outputs of the sample (filled from `Built::hyd`)
-    pub hyd: Vec<f64>,
-    /// magnetics solver outputs of the sample (filled from `Built::mag`)
-    pub mag: Vec<f64>,
-    mp: HashMap<i32, Vec<f64>>,
-    stress: HashMap<i32, Vec<f64>>,
-    energy: Option<[f64; 4]>,
-    solver: Option<[f64; 5]>,
-    contacts: Option<[f64; 5]>,
-    veh: HashMap<i32, Vec<f64>>,
+pub struct EvalCache<'a> {
+    /// circuit outputs of the sample (borrowed from `Built::circuit`)
+    pub circuit: &'a [f64],
+    /// thermal network outputs of the sample (borrowed from `Built::thermal`)
+    pub thermal: &'a [f64],
+    /// gas network outputs of the sample (borrowed from `Built::gas`)
+    pub gas: &'a [f64],
+    /// CFD outputs of the sample (borrowed from `Built::cfd`)
+    pub cfd: &'a [f64],
+    /// SPH outputs of the sample (borrowed from `Built::sph`)
+    pub sph: &'a [f64],
+    /// refrigerant loop outputs of the sample (borrowed from `Built::refrig`)
+    pub refrig: &'a [f64],
+    /// liquid hydraulic network outputs of the sample (borrowed from `Built::hyd`)
+    pub hyd: &'a [f64],
+    /// magnetics solver outputs of the sample (borrowed from `Built::mag`)
+    pub mag: &'a [f64],
+    pub(crate) bodies: HashMap<i32, [f64; 16]>,
+    pub(crate) bodies_ext: HashMap<i32, [f64; 12]>,
+    pub(crate) shafts: HashMap<i32, [f64; 3]>,
+    pub(crate) mp: HashMap<i32, Vec<f64>>,
+    pub(crate) stress: HashMap<i32, Vec<f64>>,
+    pub(crate) energy: Option<[f64; 4]>,
+    pub(crate) solver: Option<[f64; 5]>,
+    pub(crate) contacts: Option<[f64; 5]>,
+    pub(crate) veh: HashMap<i32, Vec<f64>>,
     /// per-element stress scalars by (part, kind) (`Sim::fe_part_stress_kind`)
-    stress_kind: HashMap<(i32, usize), Vec<f64>>,
+    pub(crate) stress_kind: HashMap<(i32, usize), Vec<f64>>,
     /// section resultants of line parts (`Sim::fe_part_section`)
-    section: HashMap<i32, [f64; 7]>,
+    pub(crate) section: HashMap<i32, [f64; 7]>,
 }
 
-fn set_pos(sim: &mut Sim, cache: &mut EvalCache, s: &SetRef, i: usize) -> [f64; 3] {
+impl<'a> EvalCache<'a> {
+    #[inline]
+    pub fn body(&mut self, sim: &mut Sim, id: i32) -> [f64; 16] {
+        *self.bodies.entry(id).or_insert_with(|| sim.body_get(id))
+    }
+
+    #[inline]
+    pub fn body_ext(&mut self, sim: &mut Sim, id: i32) -> [f64; 12] {
+        *self.bodies_ext.entry(id).or_insert_with(|| sim.body_get_ext(id))
+    }
+
+    #[inline]
+    pub fn shaft(&mut self, sim: &mut Sim, id: i32) -> [f64; 3] {
+        *self.shafts.entry(id).or_insert_with(|| sim.shaft_get(id))
+    }
+}
+
+fn set_pos(sim: &mut Sim, cache: &mut EvalCache<'_>, s: &SetRef, i: usize) -> [f64; 3] {
     match s.mp {
         Some(m) => {
             let v = cache.mp.entry(m).or_insert_with(|| sim.mp_nodes(m));
@@ -4919,7 +5103,7 @@ fn set_pos(sim: &mut Sim, cache: &mut EvalCache, s: &SetRef, i: usize) -> [f64; 
 }
 
 /// Evaluates a probe on the current Chrono state.
-pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
+pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache<'_>, p: &Probe) -> f64 {
     match p {
         Probe::Value(v) => *v,
         Probe::Scaled(q, k) => k * eval_probe(sim, cache, q),
@@ -4954,7 +5138,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Mag(i) => cache.mag.get(*i).copied().unwrap_or(0.0),
         Probe::Vt(buf, i) => buf.lock().map(|b| b.get(*i).copied().unwrap_or(0.0)).unwrap_or(0.0),
         Probe::Body(id, k) => {
-            let s = sim.body_get(*id);
+            let s = cache.body(sim, *id);
             match *k {
                 100 => (s[7] * s[7] + s[8] * s[8] + s[9] * s[9]).sqrt(),
                 101..=103 => quat_euler([s[3], s[4], s[5], s[6]])[k - 101],
@@ -4965,20 +5149,20 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
         Probe::Bodies(ids, k) => {
             let n = ids.len().max(1) as f64;
             match *k {
-                0 => ids.iter().map(|i| sim.body_get(*i)[2]).sum::<f64>() / n,
-                1 => ids.iter().map(|i| sim.body_get(*i)[2]).fold(f64::NEG_INFINITY, f64::max),
-                2 => ids.iter().map(|i| norm(sim.body_get(*i)[7..10].try_into().unwrap())).fold(0.0, f64::max),
-                3 => ids.iter().map(|i| sim.body_get_ext(*i)[9]).sum(),
-                _ => ids.iter().map(|i| norm(sim.body_get(*i)[7..10].try_into().unwrap())).sum::<f64>() / n,
+                0 => ids.iter().map(|i| cache.body(sim, *i)[2]).sum::<f64>() / n,
+                1 => ids.iter().map(|i| cache.body(sim, *i)[2]).fold(f64::NEG_INFINITY, f64::max),
+                2 => ids.iter().map(|i| { let s = cache.body(sim, *i); norm([s[7], s[8], s[9]]) }).fold(0.0, f64::max),
+                3 => ids.iter().map(|i| cache.body_ext(sim, *i)[9]).sum(),
+                _ => ids.iter().map(|i| { let s = cache.body(sim, *i); norm([s[7], s[8], s[9]]) }).sum::<f64>() / n,
             }
         }
         Probe::BodyExt(id, k) => {
-            let e = sim.body_get_ext(*id);
+            let e = cache.body_ext(sim, *id);
             if *k == 20 { norm([e[3], e[4], e[5]]) } else { e[*k] }
         }
         Probe::Point(id, lp, k, w0) => {
-            let s = sim.body_get(*id);
-            let e = sim.body_get_ext(*id);
+            let s = cache.body(sim, *id);
+            let e = cache.body_ext(sim, *id);
             let q = [s[3], s[4], s[5], s[6]];
             let r = qrot(q, *lp);
             let w = [s[10], s[11], s[12]];
@@ -4994,16 +5178,16 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
             }
         }
         Probe::Relative(a, pa, b, pb, k) => {
-            let pt = |sim: &mut Sim, id: i32, lp: [f64; 3]| -> ([f64; 3], [f64; 3]) {
+            let pt = |sim: &mut Sim, cache: &mut EvalCache<'_>, id: i32, lp: [f64; 3]| -> ([f64; 3], [f64; 3]) {
                 if id < 0 {
                     return (lp, [0.0; 3]);
                 }
-                let s = sim.body_get(id);
+                let s = cache.body(sim, id);
                 let r = qrot([s[3], s[4], s[5], s[6]], lp);
                 (add([s[0], s[1], s[2]], r), add([s[7], s[8], s[9]], cross([s[10], s[11], s[12]], r)))
             };
-            let (xa, va) = pt(sim, *a, *pa);
-            let (xb, vb) = pt(sim, *b, *pb);
+            let (xa, va) = pt(sim, cache, *a, *pa);
+            let (xb, vb) = pt(sim, cache, *b, *pb);
             let d = sub(xb, xa);
             let v = sub(vb, va);
             let l = norm(d);
@@ -5021,7 +5205,7 @@ pub fn eval_probe(sim: &mut Sim, cache: &mut EvalCache, p: &Probe) -> f64 {
             }
         }
         Probe::Shaft(id, k) => {
-            let s = sim.shaft_get(*id);
+            let s = cache.shaft(sim, *id);
             if *k == 3 { s[1] * 60.0 / (2.0 * std::f64::consts::PI) } else { s[*k] }
         }
         Probe::Item(id, k) => {
@@ -6121,4 +6305,106 @@ fn tessellate_capsule_or_cone(is_capsule: bool, r: f64, h: f64, ax: usize) -> Tr
         }
     }
     TriSurf { verts, tris }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_comp(kind: &str, name: &str) -> crate::model::Component {
+        crate::model::Component {
+            id: 1,
+            kind: kind.into(),
+            name: name.into(),
+            pos: [0.0, 0.0],
+            params: BTreeMap::new(),
+            note: String::new(),
+            legacy_fe: None,
+            interface_places: BTreeMap::new(),
+            size: None,
+            image: None,
+            units: BTreeMap::new(),
+            fn_exprs: BTreeMap::new(),
+            sub: None,
+            geom: None,
+            mag_regions: None,
+            material: None,
+            table_links: Default::default(),
+            cad_link: None,
+        }
+    }
+
+    #[test]
+    fn p_rejects_unknown_key_and_returns_valid_default() {
+        let project = Project::default();
+        let mut comp = test_comp("shaft", "Rotor");
+        let p = P { comp: &comp, project: &project, case: 0 };
+
+        // Valid library key returns default from CompDef.
+        let def_inertia = match library::def("shaft").unwrap().param("inertia").unwrap().default {
+            Value::Num(v) => v,
+            _ => panic!("expected numeric default for shaft.inertia"),
+        };
+        assert_eq!(p.try_get("inertia").unwrap(), Value::Num(def_inertia));
+        assert!((p.num("inertia").unwrap() - def_inertia).abs() < 1e-15);
+
+        // Unknown / typo keys fail loudly instead of silently returning 0.0.
+        let err = p.try_get("inretia_typo").unwrap_err();
+        assert!(err.contains("unknown parameter 'inretia_typo'"), "err = {err}");
+        assert!(err.contains("Rotor"), "err = {err}");
+        assert!(err.contains("shaft"), "err = {err}");
+        assert!(p.num("inretia_typo").is_err());
+        assert!(p.int("inretia_typo").is_err());
+        assert!(p.vec3("inretia_typo").is_err());
+        assert!(p.get_opt("inretia_typo").is_none());
+
+        // Explicitly populated component overrides (including legacy params) remain accessible.
+        comp.params.insert("legacy_key".into(), Value::Num(42.0));
+        let p2 = P { comp: &comp, project: &project, case: 0 };
+        assert_eq!(p2.get_opt("legacy_key"), Some(Value::Num(42.0)));
+        assert_eq!(p2.num("legacy_key").unwrap(), 42.0);
+    }
+
+    #[test]
+    fn eval_cache_reuses_cached_body_and_shaft_entries() {
+        let mut sim = Sim::new(false).expect("create sim");
+        let bid = sim
+            .body_add(&BodySpec {
+                pos: [1.25, -2.5, 3.75],
+                vel: [0.5, -0.25, 1.0],
+                mass: 2.0,
+                mass_mode: 2,
+                inertia: [0.1, 0.1, 0.1, 0.0, 0.0, 0.0],
+                ..Default::default()
+            })
+            .expect("add body");
+        let sid = sim.shaft_add(0.5, 0.25, 12.0, false).expect("add shaft");
+        sim.initialize().expect("init sim");
+
+        let mut cache = EvalCache::default();
+        assert!(cache.bodies.is_empty());
+        assert!(cache.bodies_ext.is_empty());
+        assert!(cache.shafts.is_empty());
+
+        // First queries populate the per-sample caches.
+        let x = eval_probe(&mut sim, &mut cache, &Probe::Body(bid, 0));
+        assert!((x - 1.25).abs() < 1e-12);
+        assert_eq!(cache.bodies.len(), 1);
+        let _ = eval_probe(&mut sim, &mut cache, &Probe::BodyExt(bid, 0));
+        assert_eq!(cache.bodies_ext.len(), 1);
+        let w = eval_probe(&mut sim, &mut cache, &Probe::Shaft(sid, 1));
+        assert!((w - 12.0).abs() < 1e-12);
+        assert_eq!(cache.shafts.len(), 1);
+
+        // Mutate the cached entries in-place and confirm subsequent probes read the cache
+        // rather than re-querying FFI.
+        cache.bodies.get_mut(&bid).unwrap()[1] = 99.5;
+        cache.bodies_ext.get_mut(&bid).unwrap()[3] = -77.25;
+        cache.shafts.get_mut(&sid).unwrap()[1] = 33.0;
+
+        assert!((eval_probe(&mut sim, &mut cache, &Probe::Body(bid, 1)) - 99.5).abs() < 1e-12);
+        assert!((eval_probe(&mut sim, &mut cache, &Probe::BodyExt(bid, 3)) - (-77.25)).abs() < 1e-12);
+        assert!((eval_probe(&mut sim, &mut cache, &Probe::Shaft(sid, 1)) - 33.0).abs() < 1e-12);
+    }
 }

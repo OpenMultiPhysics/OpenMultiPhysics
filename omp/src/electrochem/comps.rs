@@ -42,10 +42,10 @@ use super::dac::{DacBedConfig, DacColumnSolver, IsothermModel, SorbentMaterial};
 use super::fuel_cell::{FuelCellChannel1d, FuelCellConfig, FuelCellSolver, FuelCellTech};
 use super::p2d::{LiIonCellParams, P2dBatterySolver, SpmeBatterySolver};
 use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Physics, boolean, choice, int, num};
+use crate::library::{Cat, CompDef, Dim, Domain, Physics, Side, boolean, choice, int, interface, num};
 use crate::model::{Component, Project, Value};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const P2D_CELL: &str = "echem_p2d_cell";
@@ -77,9 +77,10 @@ pub fn has_echem(p: &Project) -> bool {
     p.components.iter().any(|c| is_echem(&c.kind))
 }
 
-/// Whether the model holds only electrochemistry / aftertreatment / DAC components.
+/// Whether the model is driven exclusively by `echem_*` components (standalone or wired to
+/// electrical bus elements, gas supplies/plenums, and thermal sources/sinks on the model map).
 pub fn echem_only(p: &Project) -> bool {
-    has_echem(p) && p.components.iter().all(|c| is_echem(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_echem)
 }
 
 /// Physics filter classification for library panels.
@@ -131,8 +132,11 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D0],
             icon: "Li+",
             chrono: "Electrochemistry: Doyle–Fuller–Newman P2D / SPMe Li-ion cell solver",
-            description: "1D Pseudo-2D (Newman P2D) and Single-Particle Model with Electrolyte (SPMe) lithium-ion cell discharge study. Computes terminal voltage, SOC, irreversible and entropic heat generation, total polarization overpotential, and temperature rise for Graphite/NMC and Graphite/LFP chemistries. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "1D Pseudo-2D (Newman P2D) and Single-Particle Model with Electrolyte (SPMe) lithium-ion cell discharge study. Computes terminal voltage, SOC, irreversible and entropic heat generation, total polarization overpotential, and temperature rise for Graphite/NMC and Graphite/LFP chemistries. Wire 'elec' to an electrical bus/load/fuel-cell stack and 'thermal' to a cooling boundary on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("elec", Domain::Electric, false, Side::Left),
+                interface("thermal", Domain::Heat, false, Side::Bottom),
+            ],
             params: vec![
                 choice("model", "Electrochemical model", "Cell", P2D_MODELS, P2D_MODELS[0])
                     .help("Full coupled 1D P2D porous-electrode model or reduced-order SPMe with 1D electrolyte transport."),
@@ -159,8 +163,12 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D1],
             icon: "FC",
             chrono: "Electrochemistry: PEMFC / SOFC / PEMWE polarization & BoP solver",
-            description: "Electrochemical stack polarization study for PEMFC, SOFC, and PEM water electrolyzers (PEMWE). Sweeps current density from j_min to j_max to compute cell voltage V(j), power density P(j), Faraday H2 mass flow, stack/BoP efficiency, and thermoneutral heat generation, with optional 1D along-channel reactant depletion. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "Electrochemical stack polarization study for PEMFC, SOFC, and PEM water electrolyzers (PEMWE). Sweeps current density from j_min to j_max to compute cell voltage V(j), power density P(j), Faraday H2 mass flow, stack/BoP efficiency, and thermoneutral heat generation, with optional 1D along-channel reactant depletion. Wire 'elec' to an electrical bus/battery, 'gas' to H2/air supply/storage, and 'thermal' to a thermal sink/source on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("elec", Domain::Electric, false, Side::Left),
+                interface("gas", Domain::Gas, false, Side::Top),
+                interface("thermal", Domain::Heat, false, Side::Bottom),
+            ],
             params: vec![
                 choice("tech", "Technology", "Stack", FC_TECHS, FC_TECHS[0])
                     .help("PEMFC (low-T Nafion fuel cell), SOFC (high-T YSZ ceramic fuel cell), or PEMWE (water electrolyzer)."),
@@ -189,8 +197,11 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D0],
             icon: "CAT",
             chrono: "Aftertreatment: 1D DOC / NH3-SCR monolith & wall-flow DPF solver",
-            description: "Exhaust aftertreatment light-off study for Diesel Oxidation Catalysts (DOC, Voltz kinetics), NH3-SCR deNOx monoliths, and wall-flow Diesel Particulate Filters (DPF, Darcy wall + soot cake pressure drop). Sweeps inlet gas temperature T_min..T_max to report CO conversion, NOx conversion, DPF pressure drop, and T50 light-off temperatures. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "Exhaust aftertreatment light-off study for Diesel Oxidation Catalysts (DOC, Voltz kinetics), NH3-SCR deNOx monoliths, and wall-flow Diesel Particulate Filters (DPF, Darcy wall + soot cake pressure drop). Sweeps inlet gas temperature T_min..T_max to report CO conversion, NOx conversion, DPF pressure drop, and T50 light-off temperatures. Wire 'gas' to an exhaust gas supply/plenum and 'thermal' to a thermal boundary on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("gas", Domain::Gas, false, Side::Left),
+                interface("thermal", Domain::Heat, false, Side::Bottom),
+            ],
             params: vec![
                 choice("mode", "Aftertreatment configuration", "Configuration", CAT_MODES, CAT_MODES[2]),
                 boolean("include_dpf", "Include downstream wall-flow DPF", "Configuration", true)
@@ -221,8 +232,11 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D0],
             icon: "DAC",
             chrono: "Carbon capture: 1D packed-bed LDF thermal-swing adsorption solver",
-            description: "Thermal-Swing Adsorption (TSA) Direct Air Capture packed-bed column study using Langmuir or Toth CO2 isotherms and Linear Driving Force (LDF) kinetics. Simulates an adsorption + thermal desorption cycle to compute CO2 loading, bed temperature, outlet breakthrough ppm, specific thermal energy (GJ/tCO2), and discrete mass balance closure. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "Thermal-Swing Adsorption (TSA) Direct Air Capture packed-bed column study using Langmuir or Toth CO2 isotherms and Linear Driving Force (LDF) kinetics. Simulates an adsorption + thermal desorption cycle to compute CO2 loading, bed temperature, outlet breakthrough ppm, specific thermal energy (GJ/tCO2), and discrete mass balance closure. Wire 'gas' to the ambient air supply and 'thermal' to the desorption heat source/sink on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("gas", Domain::Gas, false, Side::Left),
+                interface("thermal", Domain::Heat, false, Side::Bottom),
+            ],
             params: vec![
                 choice("isotherm", "Adsorption isotherm", "Sorbent", DAC_ISOTHERMS, DAC_ISOTHERMS[0])
                     .help("Toth (1971) heterogeneous solid-amine isotherm or classical Langmuir isotherm."),
@@ -301,7 +315,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             err(
                 out,
                 c.id,
-                "electrochemistry / aftertreatment / DAC study components run on their own: place them in a model without other component families".into(),
+                "electrochemistry / aftertreatment / DAC analysis components must either run standalone or have all other model components wired to them on the model map".into(),
             );
         }
         return;
@@ -503,13 +517,35 @@ fn run_p2d_cell(
     let is_spme = p_choice(p, "model").starts_with("SPMe");
     let is_lfp = p_choice(p, "chemistry").contains("LFP");
     let c_rate = p_num(p, "c_rate")?;
-    let temp = p_num(p, "temp")?;
+    let mut temp = p_num(p, "temp")?;
     let duration = p_num(p, "duration")?;
     let dt = p_num(p, "dt")?;
     let v_cutoff = p_num(p, "v_cutoff")?;
     let area = p_num(p, "area")?;
-    let h_cool = p_num(p, "h_cool")?;
+    let mut h_cool = p_num(p, "h_cool")?;
     let r_film = p_num(p, "r_film")?;
+
+    // Extract ambient temperature & convective cooling from wired thermal boundary (respecting Value::Param)
+    let th_bcs = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["thermal"],
+        &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
+    );
+    for bc in &th_bcs {
+        if !analysis_map::is_param_driven(p.comp, "temp")
+            && let Some(t_val) = analysis_map::eval_comp_temp(p.project, p.case, bc)
+        {
+            temp = t_val;
+        }
+        if matches!(bc.kind.as_str(), "th_convection" | "convection_bc")
+            && !analysis_map::is_param_driven(p.comp, "h_cool")
+            && let Some(hv) = analysis_map::eval_explicit_num(p.project, p.case, bc, "h")
+            && hv >= 0.0
+        {
+            h_cool = hv;
+        }
+    }
     let nx = p_int(p, "n_cells_x")?.clamp(2, 64) as usize;
     let nr = p_int(p, "n_radial")?.clamp(2, 32) as usize;
 
@@ -659,6 +695,62 @@ fn run_fuel_cell(
     cfg.j_lim_a_m2 = p_num(p, "j_lim")?;
     cfg.bop_parasitic_frac = p_num(p, "bop_parasitic")?;
 
+    // Extract operating temperature from wired thermal boundary (respecting Value::Param)
+    if !analysis_map::is_param_driven(p.comp, "temp") {
+        let th_bcs = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["thermal"],
+            &["th_temperature", "th_convection", "temperature_bc", "convection_bc"],
+        );
+        if let Some(tv) = th_bcs
+            .iter()
+            .find_map(|bc| analysis_map::eval_comp_temp(p.project, p.case, bc))
+        {
+            cfg.temp_k = tv;
+        }
+    }
+
+    // Extract anode / cathode supply pressure from wired gas components when explicitly matched
+    let gas_bcs = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["gas"],
+        &["gas_ambient", "gas_volume", "gas_source"],
+    );
+    for gc in &gas_bcs {
+        let p_val = match gc.kind.as_str() {
+            "gas_ambient" => analysis_map::eval_explicit_num(p.project, p.case, gc, "p"),
+            "gas_volume" => analysis_map::eval_explicit_num(p.project, p.case, gc, "p0"),
+            _ => None,
+        };
+        if let Some(pa) = p_val
+            && pa > 0.0
+        {
+            let nm = gc.name.to_ascii_lowercase();
+            if (nm.contains("cathode") || nm.contains("air") || nm.contains("o2"))
+                && !analysis_map::is_param_driven(p.comp, "p_cathode")
+            {
+                cfg.p_cathode_pa = pa;
+            } else if (nm.contains("anode") || nm.contains("h2") || nm.contains("fuel"))
+                && !analysis_map::is_param_driven(p.comp, "p_anode")
+            {
+                cfg.p_anode_pa = pa;
+            } else {
+                if !analysis_map::is_param_driven(p.comp, "p_anode")
+                    && !analysis_map::has_explicit_param(p.comp, "p_anode")
+                {
+                    cfg.p_anode_pa = pa;
+                }
+                if !analysis_map::is_param_driven(p.comp, "p_cathode")
+                    && !analysis_map::has_explicit_param(p.comp, "p_cathode")
+                {
+                    cfg.p_cathode_pa = pa;
+                }
+            }
+        }
+    }
+
     let j_min = p_num(p, "j_min")?;
     let j_max = p_num(p, "j_max")?;
     let n_pts = p_int(p, "n_points")?.clamp(2, 500) as usize;
@@ -754,8 +846,38 @@ fn run_catalyst_brick(
         ..MonolithGeometry::default()
     };
     let mass_flow = p_num(p, "mass_flow")?;
-    let t_min = p_num(p, "t_min")?;
-    let t_max = p_num(p, "t_max")?;
+    let mut t_min = p_num(p, "t_min")?;
+    let mut t_max = p_num(p, "t_max")?;
+
+    // Extract sweep bounds from wired gas/thermal boundaries if not explicitly set on the brick
+    if !analysis_map::is_param_driven(p.comp, "t_min")
+        && !analysis_map::has_explicit_param(p.comp, "t_min")
+        && let Some(t_g) = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["gas"],
+            &["gas_ambient", "gas_volume", "gas_combustor"],
+        )
+        .iter()
+        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        && t_g < t_max
+    {
+        t_min = t_g;
+    }
+    if !analysis_map::is_param_driven(p.comp, "t_max")
+        && !analysis_map::has_explicit_param(p.comp, "t_max")
+        && let Some(t_h) = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["thermal"],
+            &["th_temperature", "temperature_bc"],
+        )
+        .iter()
+        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        && t_h > t_min
+    {
+        t_max = t_h;
+    }
     let n_temps = p_int(p, "n_temps")?.clamp(2, 200) as usize;
     let y_co = p_num(p, "y_co_ppm")? * 1.0e-6;
     let y_no = p_num(p, "y_no_ppm")? * 1.0e-6;
@@ -897,8 +1019,36 @@ fn run_dac_sorbent(
     };
 
     let y_co2 = p_num(p, "y_co2_ppm")? * 1.0e-6;
-    let t_ads = p_num(p, "t_ads")?;
-    let t_des = p_num(p, "t_des")?;
+    let mut t_ads = p_num(p, "t_ads")?;
+    let mut t_des = p_num(p, "t_des")?;
+
+    // Extract adsorption ambient temperature from wired gas supply and desorption T from wired thermal source
+    if !analysis_map::is_param_driven(p.comp, "t_ads")
+        && let Some(t_g) = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["gas"],
+            &["gas_ambient", "gas_volume"],
+        )
+        .iter()
+        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        && t_g < t_des
+    {
+        t_ads = t_g;
+    }
+    if !analysis_map::is_param_driven(p.comp, "t_des")
+        && let Some(t_h) = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["thermal"],
+            &["th_temperature", "temperature_bc", "th_convection", "convection_bc"],
+        )
+        .iter()
+        .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        && t_h > t_ads
+    {
+        t_des = t_h;
+    }
     let t_ads_dur = p_num(p, "t_ads_dur")?;
     let t_des_dur = p_num(p, "t_des_dur")?;
     let dt = p_num(p, "dt")?;

@@ -4213,6 +4213,19 @@ pub fn launch_fs_finalize(
     );
 }
 
+/// Returns the number of GPU reduction workgroups needed by `fs_metrics_kernel` over `ibox`.
+#[inline]
+pub fn fs_metrics_groups(ibox: InteriorBox) -> u32 {
+    let n_sub = ibox.cells();
+    if n_sub == 0 {
+        0
+    } else {
+        (n_sub as u32)
+            .div_ceil(FS_METRICS_WORKGROUP)
+            .clamp(1, FS_METRICS_MAX_GROUPS)
+    }
+}
+
 /// Enqueues GPU partial-sum reduction `fs_metrics_kernel` over `ibox` into `out_red`
 /// (`3 * n_groups` `f32` elements: `[vol, mass, area]`), returning `n_groups`.
 #[allow(clippy::too_many_arguments)]
@@ -4232,9 +4245,7 @@ pub fn launch_fs_metrics_sub(
         return 0;
     }
     validate_ibox(cfg, ibox);
-    let n_groups = (n_sub as u32)
-        .div_ceil(FS_METRICS_WORKGROUP)
-        .clamp(1, FS_METRICS_MAX_GROUPS);
+    let n_groups = fs_metrics_groups(ibox);
     let dim2 = cfg.lattice_code() == LATTICE_D2Q9;
     unsafe {
         fs_metrics_kernel::launch_unchecked(

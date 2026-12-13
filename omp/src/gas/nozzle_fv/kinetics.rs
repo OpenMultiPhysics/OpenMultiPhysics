@@ -15,10 +15,7 @@
 //! second order with an approximate Jacobian), one step over the operator-splitting interval when its error
 //! estimate (embedded first-order solution) allows, else steps under error control.
 
-use crate::gas::thermo::{Mech, P_REF, RU};
-
-const H2O2_YAML: &str = include_str!(concat!(env!("OUT_DIR"), "/h2o2.yaml"));
-const GRI30_YAML: &str = include_str!(concat!(env!("OUT_DIR"), "/gri30.yaml"));
+use crate::gas::thermo::{GRI30, H2O2, Mech, P_REF, RU};
 
 #[derive(Clone, Debug)]
 enum Kind {
@@ -61,8 +58,8 @@ fn text(file: &str) -> Result<String, String> {
         return std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
     }
     match file {
-        "h2o2.yaml" if !H2O2_YAML.is_empty() => Ok(H2O2_YAML.to_string()),
-        "gri30.yaml" if !GRI30_YAML.is_empty() => Ok(GRI30_YAML.to_string()),
+        "h2o2.yaml" if !H2O2.is_empty() => Ok(H2O2.to_string()),
+        "gri30.yaml" if !GRI30.is_empty() => Ok(GRI30.to_string()),
         _ => Err(format!("mechanism file '{file}' not found")),
     }
 }

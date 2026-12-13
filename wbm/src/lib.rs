@@ -12,6 +12,7 @@ pub mod build2d;
 pub mod build3d;
 pub mod examples;
 pub mod fe;
+#[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod meshgen;
 pub mod geom;

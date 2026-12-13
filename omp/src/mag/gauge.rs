@@ -15,7 +15,7 @@ use crate::mag::fem3d_scalar::tet4_grad_vol;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
-use faer::{Mat, Side};
+use faer::{MatMut, Side};
 use std::collections::{HashMap, VecDeque};
 
 /// Local edge vertex pairs of a `Tet4` element (matching `ElemShape::Tet10.mid_edges()`).
@@ -379,31 +379,127 @@ pub struct SolenoidalCoilResult {
     pub max_div_residual: f64,
 }
 
+/// Reusable CSC value buffer and symbolic Cholesky / LU cache for repeated solenoidal coil
+/// Laplace solves on a fixed coil mesh topology.
+#[derive(Default)]
+pub struct CoilLaplaceCache {
+    n: usize,
+    csc: Option<SparseColMat<usize, f64>>,
+    slot_map: Vec<usize>,
+    slot_coords: Vec<(usize, usize)>,
+    sym_llt: Option<SymbolicLlt<usize>>,
+    sym_lu: Option<SymbolicLu<usize>>,
+}
+
+impl CoilLaplaceCache {
+    pub fn invalidate(&mut self) {
+        self.csc = None;
+        self.slot_map.clear();
+        self.slot_coords.clear();
+        self.sym_llt = None;
+        self.sym_lu = None;
+    }
+
+    /// Solves the SPD (or general fallback) coil Laplace system, reusing cached CSC storage and
+    /// symbolic factorization whenever the sparsity pattern is unchanged.
+    pub fn solve(
+        &mut self,
+        n: usize,
+        trips: &[Triplet<usize, usize, f64>],
+        rhs: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut reused = false;
+        if self.n == n
+            && let Some(csc) = self.csc.as_mut()
+        {
+            let (symbolic, vals) = csc.parts_mut();
+            vals.fill(0.0);
+            let mut ok = true;
+            let mut fallback_from = 0usize;
+            if trips.len() == self.slot_map.len() {
+                let mut matched = true;
+                for (k, t) in trips.iter().enumerate() {
+                    if (t.row, t.col) == self.slot_coords[k] {
+                        vals[self.slot_map[k]] += t.val;
+                    } else {
+                        fallback_from = k;
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    reused = true;
+                }
+            }
+            if !reused {
+                for t in &trips[fallback_from..] {
+                    if t.row >= n || t.col >= n {
+                        ok = false;
+                        break;
+                    }
+                    let range = symbolic.col_range(t.col);
+                    let rows = &symbolic.row_idx()[range.clone()];
+                    if let Ok(pos) = rows.binary_search(&t.row) {
+                        vals[range.start + pos] += t.val;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                reused = ok;
+            }
+        }
+        if !reused {
+            let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, trips)
+                .map_err(|e| format!("coil Laplace sparse assembly failed: {e:?}"))?;
+            let symbolic = mat.symbolic();
+            let mut slot_map = Vec::with_capacity(trips.len());
+            let mut slot_coords = Vec::with_capacity(trips.len());
+            for t in trips {
+                let range = symbolic.col_range(t.col);
+                let rows = &symbolic.row_idx()[range.clone()];
+                let pos = rows.binary_search(&t.row).expect("triplet present in freshly built CSC");
+                slot_map.push(range.start + pos);
+                slot_coords.push((t.row, t.col));
+            }
+            self.sym_llt = SymbolicLlt::try_new(mat.symbolic(), Side::Lower).ok();
+            self.sym_lu = None;
+            self.n = n;
+            self.csc = Some(mat);
+            self.slot_map = slot_map;
+            self.slot_coords = slot_coords;
+        }
+        let mat = self.csc.as_ref().unwrap();
+        let mut out = rhs.to_vec();
+        if let Some(s) = self.sym_llt.as_ref()
+            && let Ok(llt) = Llt::try_new_with_symbolic(s.clone(), mat.as_ref(), Side::Lower)
+        {
+            llt.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
+            return Ok(out);
+        }
+        if self.sym_lu.is_none() {
+            self.sym_lu = Some(
+                SymbolicLu::try_new(mat.symbolic())
+                    .map_err(|e| format!("coil Laplace symbolic LU failed: {e:?}"))?,
+            );
+        }
+        let lu = Lu::try_new_with_symbolic(self.sym_lu.as_ref().unwrap().clone(), mat.as_ref())
+            .map_err(|e| format!("coil Laplace LU failed: {e:?}"))?;
+        lu.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, n, 1));
+        Ok(out)
+    }
+}
+
 fn solve_spd_sparse(
     n: usize,
     trips: &[Triplet<usize, usize, f64>],
     rhs: &[f64],
 ) -> Result<Vec<f64>, String> {
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let mat = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, trips)
-        .map_err(|e| format!("coil Laplace sparse assembly failed: {e:?}"))?;
-    let b = Mat::<f64>::from_fn(n, 1, |i, _| rhs[i]);
-    let llt_res = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
-        .ok()
-        .and_then(|s| Llt::try_new_with_symbolic(s, mat.as_ref(), Side::Lower).ok());
-    let x_mat = match llt_res {
-        Some(llt) => Solve::solve(&llt, &b),
-        None => {
-            let sym = SymbolicLu::try_new(mat.symbolic())
-                .map_err(|e| format!("coil Laplace symbolic LU failed: {e:?}"))?;
-            let lu = Lu::try_new_with_symbolic(sym, mat.as_ref())
-                .map_err(|e| format!("coil Laplace LU failed: {e:?}"))?;
-            Solve::solve(&lu, &b)
-        }
-    };
-    Ok((0..n).map(|i| x_mat[(i, 0)]).collect())
+    let mut cache = CoilLaplaceCache::default();
+    cache.solve(n, trips, rhs)
 }
 
 fn compute_coil_div_residual(

@@ -215,14 +215,16 @@ OpenMultiPhysics provides both a structured-grid SIMP solver (`omp/src/pde/topop
 
 ### Model-map components and examples
 
-| Component kind | Solver core & capabilities | Examples |
-|---|---|---|
-| `topopt_simp_2d` | Structured 2D Q4 SIMP compliance minimization (OC vs. MMA, cone & Helmholtz filters) | `simp_topopt_mbb_bracket` |
-| `topopt_solid_adv` | Unstructured 2D `Tri3` multi-constraint MMA: KS stress, Langelaar AM overhang, compliant force inverter, modal cantilever, thermal heat spreader | `topopt_bracket_stress_am`, `topopt_compliant_gripper` |
-| `topopt_implicit_housing` | 3D implicit ribbed gearbox housing and spatially graded TPMS panels (Gyroid, Schwarz-P, Diamond) with conforming `Tet4` FE & watertight STL export | `topopt_implicit_gearbox_3d` |
-| `topopt_fluid_cht` | 2D staggered-MAC Darcy–Brinkman fluid & CHT (cold plate, 90° pipe bend, diffuser, implicit MMV channels) | `topopt_coldplate_cht` |
-| `topopt_ipm_motor` | Cascaded 4-stage IPM traction motor rotor (MMV capsules or B-spline level-set) | `topopt_ipm_motor_wltc` |
-| `topopt_wave` | 2D complex-Helmholtz UPML RF waveguide filters/bends/mode converters & acoustic mufflers/barriers | `topopt_wave_inverse_design` |
+All six `topopt_*` analysis components declare domain-typed interfaces and follow the standard OpenMultiPhysics model-map workflow (they do **not** run standalone): place the physics part or domain and its boundary conditions, loads, or excitations on the map, wire them together, and then wire the `topopt_*` component to the target part/domain being optimized.
+
+| Component kind | Required model-map wiring (`port` [Domain] $\to$ target) | Solver core & capabilities | Examples |
+|---|---|---|---|
+| `topopt_simp_2d` | `part` [Mech] $\to$ `fe_solid` / `fe_shell` with wired `fixed_support` + `force` | Structured 2D Q4 SIMP compliance minimization (OC vs. MMA, cone & Helmholtz filters) | `simp_topopt_mbb_bracket` |
+| `topopt_solid_adv` | `part` [Mech] $\to$ `fe_solid` / `fe_shell` with wired `fixed_support`, `force`, `tsda`, `temperature_bc`, `heat_source` | Unstructured 2D `Tri3` multi-constraint MMA: KS stress, Langelaar AM overhang, compliant force inverter, modal cantilever, thermal heat spreader | `topopt_bracket_stress_am`, `topopt_compliant_gripper` |
+| `topopt_implicit_housing` | `part` [Mech] $\to$ `fe_solid` with wired `fixed_support` + `force` (+ optional `cad_link`) | 3D implicit ribbed gearbox housing and spatially graded TPMS panels (Gyroid, Schwarz-P, Diamond) with conforming `Tet4` FE & watertight STL export | `topopt_implicit_gearbox_3d` |
+| `topopt_fluid_cht` | `fluid` [Fluid] $\to$ `cfd_domain`; optional `heat` [Heat] $\to$ `th_mass` / `th_heat_source` | 2D staggered-MAC Darcy–Brinkman fluid & CHT (cold plate, 90° pipe bend, diffuser, implicit MMV channels) | `topopt_coldplate_cht` |
+| `topopt_ipm_motor` | `machine` [Magnetic] $\to$ `mag_domain_2d`; optional `shaft` [Shaft] $\to$ `shaft` | Cascaded 4-stage IPM traction motor rotor (MMV capsules or B-spline level-set) | `topopt_ipm_motor_wltc` |
+| `topopt_wave` | `waveguide` [Magnetic] $\to$ `rf_waveguide_2d.domain` (RF) and/or `acoustic` [Acoustic] $\to$ `ac_domain.boundaries` (acoustic) | 2D complex-Helmholtz UPML RF waveguide filters/bends/mode converters & acoustic mufflers/barriers | `topopt_wave_inverse_design` |
 
 ---
 

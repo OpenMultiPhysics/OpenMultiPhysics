@@ -74,6 +74,37 @@ impl Reply {
     }
 }
 
+/// Flush and drain pipelined commands once queued stdin bytes exceed this threshold so pipe
+/// buffers on macOS/Linux/Windows never fill up and deadlock large binary payloads.
+const PIPELINE_FLUSH_BYTES: usize = 32 * 1024;
+
+/// Writes a slice of `f32` in little-endian wire order directly into `w` with zero intermediate
+/// allocation on little-endian hosts.
+pub(crate) fn write_f32_le<W: Write>(w: &mut W, data: &[f32]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_endian = "little")]
+    {
+        w.write_all(bytemuck::cast_slice(data))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in data {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+/// Wire size in bytes of one protocol command line (`line\n`) plus optional float32 binary payload.
+#[inline]
+fn command_wire_bytes(line: &str, payload: Option<&[f32]>) -> usize {
+    line.len()
+        .saturating_add(1)
+        .saturating_add(payload.map_or(0, |p| p.len().saturating_mul(4)))
+}
+
 pub struct Helper {
     pub name: &'static str,
     child: Child,
@@ -82,6 +113,8 @@ pub struct Helper {
     stderr: Arc<Mutex<Vec<String>>>,
     dead: bool,
     in_flight: bool,
+    pipelined: usize,
+    pipelined_bytes: usize,
 }
 
 /// Strips ANSI escapes and carriage returns of an `omp-lbm` console line.
@@ -138,7 +171,7 @@ impl Helper {
             cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", path.display()))?;
-        let stdin = std::io::BufWriter::new(child.stdin.take().ok_or("helper stdin")?);
+        let stdin = std::io::BufWriter::with_capacity(64 * 1024, child.stdin.take().ok_or("helper stdin")?);
         let mut out = BufReader::new(child.stdout.take().ok_or("helper stdout")?);
         let err = child.stderr.take().ok_or("helper stderr")?;
         let stderr = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -214,7 +247,17 @@ impl Helper {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Helper { name, child, stdin, rx, stderr, dead: false, in_flight: false })
+        Ok(Helper {
+            name,
+            child,
+            stdin,
+            rx,
+            stderr,
+            dead: false,
+            in_flight: false,
+            pipelined: 0,
+            pipelined_bytes: 0,
+        })
     }
 
     /// The last lines `omp-lbm` printed (stderr of the helper).
@@ -238,67 +281,155 @@ impl Helper {
         format!("{} {what}{}", self.name, if detail.is_empty() { String::new() } else { format!(": {detail}") })
     }
 
-    /// Sends a command line (and an optional float32 payload).
-    pub fn send(&mut self, line: &str, payload: Option<&[f32]>) -> Result<(), String> {
+    fn write_cmd(&mut self, line: &str, payload: Option<&[f32]>, flush: bool) -> Result<(), String> {
         if self.dead {
             return Err(format!("{} is not running", self.name));
         }
         let mut ok = writeln!(self.stdin, "{line}").is_ok();
-        if let Some(p) = payload {
-            let mut bytes = Vec::with_capacity(4 * p.len());
-            for v in p {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            ok = ok && self.stdin.write_all(&bytes).is_ok();
+        if ok
+            && let Some(p) = payload
+        {
+            ok = write_f32_le(&mut self.stdin, p).is_ok();
         }
-        ok = ok && self.stdin.flush().is_ok();
+        if ok && flush {
+            ok = self.stdin.flush().is_ok();
+        }
         if !ok {
             return Err(self.failure("stopped"));
         }
         Ok(())
     }
 
-    /// Waits for the reply block of the last command (up to `timeout`).
-    pub fn reply(&mut self, timeout: Duration) -> Result<Reply, String> {
-        let mut r = Reply::default();
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match self.rx.recv_timeout(left) {
-                Ok(Msg::Line(l)) => {
-                    if l == "END" {
-                        return Ok(r);
+    /// Sends a command line (and an optional float32 payload) and flushes stdin immediately.
+    pub fn send(&mut self, line: &str, payload: Option<&[f32]>) -> Result<(), String> {
+        self.write_cmd(line, payload, true)?;
+        self.pipelined_bytes = 0;
+        Ok(())
+    }
+
+    /// Queues a command line (and optional float32 payload) into the buffered stdin stream without
+    /// waiting for its reply, reducing IPC roundtrips before `STEP`.
+    ///
+    /// Automatically flushes and drains queued replies whenever buffered bytes would exceed
+    /// [`PIPELINE_FLUSH_BYTES`] (32 KB) so large binary payloads cannot fill OS pipe buffers.
+    /// Returns any replies drained during an automatic flush so callers can inspect lines such as
+    /// `TWALL`.
+    pub fn send_pipelined(
+        &mut self,
+        line: &str,
+        payload: Option<&[f32]>,
+        timeout: Duration,
+    ) -> Result<Vec<Reply>, String> {
+        if self.in_flight {
+            let _ = self.recv_async_timeout(timeout)?;
+        }
+        let wire_bytes = command_wire_bytes(line, payload);
+        let mut drained = Vec::new();
+        if self.pipelined > 0 && self.pipelined_bytes.saturating_add(wire_bytes) > PIPELINE_FLUSH_BYTES {
+            drained = self.drain_pipelined(timeout)?;
+        }
+        if wire_bytes >= PIPELINE_FLUSH_BYTES {
+            self.write_cmd(line, payload, true)?;
+            self.pipelined += 1;
+            self.pipelined_bytes = 0;
+            let more = self.drain_pipelined(timeout)?;
+            drained.extend(more);
+        } else {
+            self.write_cmd(line, payload, false)?;
+            self.pipelined += 1;
+            self.pipelined_bytes = self.pipelined_bytes.saturating_add(wire_bytes);
+        }
+        Ok(drained)
+    }
+
+    /// Flushes any queued pipelined commands and drains all of their replies in order.
+    pub fn drain_pipelined(&mut self, timeout: Duration) -> Result<Vec<Reply>, String> {
+        if self.pipelined == 0 {
+            return Ok(Vec::new());
+        }
+        if self.dead {
+            self.pipelined = 0;
+            self.pipelined_bytes = 0;
+            return Err(format!("{} is not running", self.name));
+        }
+        if self.stdin.flush().is_err() {
+            self.pipelined = 0;
+            self.pipelined_bytes = 0;
+            return Err(self.failure("stopped"));
+        }
+        self.pipelined_bytes = 0;
+        let n = self.pipelined;
+        self.drain_n_pipelined(n, timeout)
+    }
+
+    fn drain_n_pipelined(&mut self, n: usize, timeout: Duration) -> Result<Vec<Reply>, String> {
+        let mut replies = Vec::with_capacity(n);
+        let mut first_err: Option<String> = None;
+        for _ in 0..n {
+            self.pipelined = self.pipelined.saturating_sub(1);
+            match self.reply(timeout) {
+                Ok(r) => replies.push(r),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
-                    if let Some(e) = l.strip_prefix("ERR ") {
-                        return Err(format!("{}: {e}", self.name));
+                    if self.dead {
+                        self.pipelined = 0;
+                        break;
                     }
-                    r.lines.push(l);
                 }
-                Ok(Msg::Bin(tag, b)) => {
-                    if tag.starts_with("IBMF ") {
-                        r.ibm.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
-                    } else if tag.starts_with("PART ") {
-                        r.part.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
-                    } else if r.payload.is_none() {
-                        r.payload = Some(b);
-                    } else {
-                        r.more.push(b);
-                    }
-                }
-                Ok(Msg::Eof) | Err(RecvTimeoutError::Disconnected) => return Err(self.failure("ended unexpectedly")),
-                Err(RecvTimeoutError::Timeout) => return Err(self.failure(&format!("did not answer within {} s", timeout.as_secs()))),
             }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(replies)
         }
     }
 
-    /// Sends a command and waits for its reply. If a previous asynchronous command is still in
-    /// flight, drains its reply first so the stdin/stdout protocol stream stays synchronized.
-    pub fn call(&mut self, line: &str, payload: Option<&[f32]>, timeout: Duration) -> Result<Reply, String> {
+    /// Waits for the reply block of one command (up to `timeout`).
+    pub fn reply(&mut self, timeout: Duration) -> Result<Reply, String> {
+        recv_reply_from(&self.rx, self.name, timeout).map_err(|kind| match kind {
+            ReplyErr::Protocol(msg) => msg,
+            ReplyErr::Fatal(what) => self.failure(&what),
+        })
+    }
+
+    /// Sends a command, flushes any queued pipelined commands alongside it in one write, drains
+    /// the pipelined replies in order, and returns `(pipelined_replies, reply)`.
+    pub fn call_draining(
+        &mut self,
+        line: &str,
+        payload: Option<&[f32]>,
+        timeout: Duration,
+    ) -> Result<(Vec<Reply>, Reply), String> {
         if self.in_flight {
             let _ = self.recv_async_timeout(timeout)?;
         }
         self.send(line, payload)?;
-        self.reply(timeout)
+        let n_pipe = self.pipelined;
+        let pre_res = if n_pipe > 0 {
+            self.drain_n_pipelined(n_pipe, timeout)
+        } else {
+            Ok(Vec::new())
+        };
+        let main_res = if self.dead {
+            Err(format!("{} is not running", self.name))
+        } else {
+            self.reply(timeout)
+        };
+        match (pre_res, main_res) {
+            (Ok(pre), Ok(r)) => Ok((pre, r)),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
+    /// Sends a command and waits for its reply. If a previous asynchronous command is still in
+    /// flight or pipelined commands are queued, drains their replies first so the stdin/stdout
+    /// protocol stream stays synchronized.
+    pub fn call(&mut self, line: &str, payload: Option<&[f32]>, timeout: Duration) -> Result<Reply, String> {
+        self.call_draining(line, payload, timeout).map(|(_, r)| r)
     }
 
     /// Whether an asynchronous command sent via [`Helper::send_async`] has an uncollected reply.
@@ -306,11 +437,12 @@ impl Helper {
         self.in_flight
     }
 
-    /// Sends a command line asynchronously without blocking for its reply block.
+    /// Sends a command line asynchronously without blocking for its reply block, flushing any
+    /// queued pipelined commands together with `cmd` in one stdin flush.
     ///
     /// Fails if a previous asynchronous command is still in flight so pipelined callers cannot
     /// double-send and desynchronize the `omp-lbm` stdin/stdout stream. Collect the reply with
-    /// [`Helper::recv_async`] (or [`Helper::recv_async_timeout`]).
+    /// [`Helper::recv_async`], [`Helper::recv_async_timeout`], or [`Helper::recv_async_draining`].
     pub fn send_async(&mut self, cmd: &str) -> Result<(), String> {
         if self.in_flight {
             return Err(format!("{}: cannot send async command while a previous async command is still in flight", self.name));
@@ -325,28 +457,92 @@ impl Helper {
         self.recv_async_timeout(Duration::from_secs(4 * 3600))
     }
 
-    /// Collects the reply block of an in-flight asynchronous command with an explicit timeout.
-    pub fn recv_async_timeout(&mut self, timeout: Duration) -> Result<Reply, String> {
+    /// Collects any queued pipelined replies followed by the in-flight asynchronous command reply.
+    pub fn recv_async_draining(&mut self, timeout: Duration) -> Result<(Vec<Reply>, Reply), String> {
         if !self.in_flight {
             return Err(format!("{}: no async command is in flight", self.name));
         }
         self.in_flight = false;
-        self.reply(timeout)
+        let n_pipe = self.pipelined;
+        let pre_res = if n_pipe > 0 {
+            self.drain_n_pipelined(n_pipe, timeout)
+        } else {
+            Ok(Vec::new())
+        };
+        let main_res = if self.dead {
+            Err(format!("{} is not running", self.name))
+        } else {
+            self.reply(timeout)
+        };
+        match (pre_res, main_res) {
+            (Ok(pre), Ok(r)) => Ok((pre, r)),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
     }
 
-    /// Best-effort bounded drain used on `Drop` so a nearly-finished async reply completes cleanly
-    /// before `QUIT` without blocking teardown indefinitely.
-    fn drain_brief(&mut self, timeout: Duration) {
+    /// Collects the reply block of an in-flight asynchronous command with an explicit timeout.
+    pub fn recv_async_timeout(&mut self, timeout: Duration) -> Result<Reply, String> {
+        self.recv_async_draining(timeout).map(|(_, r)| r)
+    }
+
+    /// Best-effort bounded drain used on `Drop` so nearly-finished pipelined/async replies complete
+    /// cleanly before `QUIT` without blocking teardown indefinitely.
+    fn drain_brief(&mut self, count: usize, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        loop {
+        let mut remaining = count;
+        while remaining > 0 {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return;
             }
             match self.rx.recv_timeout(left) {
-                Ok(Msg::Line(l)) if l == "END" || l.starts_with("ERR ") => return,
+                Ok(Msg::Line(l)) if l == "END" || l.starts_with("ERR ") => {
+                    remaining -= 1;
+                }
                 Ok(Msg::Line(_)) | Ok(Msg::Bin(_, _)) => continue,
                 Ok(Msg::Eof) | Err(_) => return,
+            }
+        }
+    }
+}
+
+enum ReplyErr {
+    Protocol(String),
+    Fatal(String),
+}
+
+fn recv_reply_from(rx: &Receiver<Msg>, name: &str, timeout: Duration) -> Result<Reply, ReplyErr> {
+    let mut r = Reply::default();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Msg::Line(l)) => {
+                if l == "END" {
+                    return Ok(r);
+                }
+                if let Some(e) = l.strip_prefix("ERR ") {
+                    return Err(ReplyErr::Protocol(format!("{name}: {e}")));
+                }
+                r.lines.push(l);
+            }
+            Ok(Msg::Bin(tag, b)) => {
+                if tag.starts_with("IBMF ") {
+                    r.ibm.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
+                } else if tag.starts_with("PART ") {
+                    r.part.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
+                } else if r.payload.is_none() {
+                    r.payload = Some(b);
+                } else {
+                    r.more.push(b);
+                }
+            }
+            Ok(Msg::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                return Err(ReplyErr::Fatal("ended unexpectedly".to_string()));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(ReplyErr::Fatal(format!("did not answer within {} s", timeout.as_secs())));
             }
         }
     }
@@ -355,9 +551,13 @@ impl Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         if !self.dead {
-            if self.in_flight {
+            let pending = self.pipelined + usize::from(self.in_flight);
+            if pending > 0 {
+                let _ = self.stdin.flush();
+                self.pipelined = 0;
+                self.pipelined_bytes = 0;
                 self.in_flight = false;
-                self.drain_brief(Duration::from_millis(250));
+                self.drain_brief(pending, Duration::from_millis(250));
             }
             let _ = writeln!(self.stdin, "QUIT");
             let _ = self.stdin.flush();
@@ -489,5 +689,84 @@ pub fn devices() -> Result<Vec<(i32, u64, bool, String)>, String> {
 
 /// Decodes a little-endian float32 payload.
 pub fn f32s(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    let n = b.len() / 4;
+    if n == 0 {
+        return Vec::new();
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let mut out = vec![0.0_f32; n];
+        bytemuck::cast_slice_mut::<f32, u8>(&mut out).copy_from_slice(&b[..n * 4]);
+        out
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_f32_le_and_f32s_roundtrip_bit_exact() {
+        let input: [f32; 7] = [0.0, -0.0, 1.0, -3.25, 1.0e-30, 1.0e20, f32::MIN_POSITIVE];
+        let mut buf = Vec::new();
+        write_f32_le(&mut buf, &input).unwrap();
+        assert_eq!(buf.len(), input.len() * 4);
+        // Verify exact little-endian wire encoding against scalar to_le_bytes
+        let mut expected = Vec::new();
+        for v in input {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(buf, expected);
+
+        let decoded = f32s(&buf);
+        assert_eq!(decoded.len(), input.len());
+        for (a, b) in input.iter().zip(decoded.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Trailing partial bytes (<4) are ignored safely, empty slice returns empty Vec
+        buf.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(f32s(&buf).len(), input.len());
+        assert!(f32s(&[]).is_empty());
+        let mut empty_out = Vec::new();
+        write_f32_le(&mut empty_out, &[]).unwrap();
+        assert!(empty_out.is_empty());
+    }
+
+    #[test]
+    fn pipelined_reply_stream_drains_in_order_and_handles_err_blocks() {
+        let (tx, rx) = mpsc::channel();
+        // Reply 1: POSE -> END
+        tx.send(Msg::Line("END".into())).unwrap();
+        // Reply 2: TWALL -> TWALL 3 128 + END
+        tx.send(Msg::Line("TWALL 3 128".into())).unwrap();
+        tx.send(Msg::Line("END".into())).unwrap();
+        // Reply 3: PROBES -> ERR (terminates reply block without END)
+        tx.send(Msg::Line("ERR bad probe".into())).unwrap();
+        // Reply 4: STEP -> STEP 10 ... + END
+        tx.send(Msg::Line("STEP 10 0.05 1.0".into())).unwrap();
+        tx.send(Msg::Line("END".into())).unwrap();
+
+        let timeout = Duration::from_secs(1);
+        let r1 = recv_reply_from(&rx, "omp-lbm", timeout).ok().expect("r1 ok");
+        assert!(r1.lines.is_empty());
+        let r2 = recv_reply_from(&rx, "omp-lbm", timeout).ok().expect("r2 ok");
+        assert_eq!(r2.first("TWALL"), Some(vec!["3", "128"]));
+        let r3 = recv_reply_from(&rx, "omp-lbm", timeout);
+        assert!(matches!(r3, Err(ReplyErr::Protocol(msg)) if msg.contains("bad probe")));
+        // Stream remains synchronized for the subsequent STEP reply
+        let r4 = recv_reply_from(&rx, "omp-lbm", timeout).ok().expect("r4 ok");
+        assert_eq!(r4.first("STEP"), Some(vec!["10", "0.05", "1.0"]));
+
+        // Verify wire-byte threshold accounting triggers flush on large payloads (> 32 KB)
+        assert_eq!(command_wire_bytes("POSE 0", None), 7);
+        let big = vec![0.0_f32; 9000];
+        assert!(command_wire_bytes("IBM 0 900", Some(&big)) > PIPELINE_FLUSH_BYTES);
+    }
 }

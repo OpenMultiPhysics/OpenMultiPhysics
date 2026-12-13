@@ -165,11 +165,11 @@ struct StepBodyReq {
 }
 
 #[derive(Serialize)]
-struct StepReq {
+struct StepReq<'a> {
     cmd: &'static str,
     dt: f64,
     include_particles: bool,
-    bodies: Vec<StepBodyReq>,
+    bodies: &'a [StepBodyReq],
 }
 
 #[derive(Deserialize)]
@@ -402,6 +402,7 @@ enum DomainBackend {
 
 struct CoupledBody {
     chrono_id: i32,
+    body_idx: usize,
     kind: RigidKind,
     dims: [f64; 3],
     offset: [f64; 3],
@@ -417,6 +418,11 @@ struct MpmDomainItem {
     particle_radius: f64,
     backend: DomainBackend,
     bodies: Vec<CoupledBody>,
+    /// Persistent per-body kinematic scratch reused in-place each step (zero per-step
+    /// `Vec` allocations or `Arc<MeshSdfGrid>` refcount churn).
+    kin_buf: Vec<BodyKinState>,
+    /// Persistent helper RPC body payload reused in-place each step.
+    bodies_req_buf: Vec<StepBodyReq>,
     base: usize,
 }
 
@@ -424,7 +430,12 @@ struct MpmDomainItem {
 pub struct MpmRt {
     domains: Vec<MpmDomainItem>,
     body_ids: Vec<i32>,
-    body_loads: HashMap<i32, [i32; 6]>,
+    /// Dense body-load Chrono function handles indexed parallel to `body_ids`.
+    body_loads: Vec<Option<[i32; 6]>>,
+    /// Persistent dense kinematic snapshot buffer indexed parallel to `body_ids`.
+    body_states: Vec<[f64; 16]>,
+    /// Persistent dense reaction wrench accumulator `(force_w, torque_w)` indexed parallel to `body_ids`.
+    accum: Vec<([f64; 3], [f64; 3])>,
     out: Vec<f64>,
     pub buf: Arc<Mutex<Vec<f64>>>,
     warnings: Vec<String>,
@@ -637,6 +648,7 @@ fn resolve_body(
 
     Ok(CoupledBody {
         chrono_id,
+        body_idx: 0,
         kind,
         dims,
         offset,
@@ -895,6 +907,37 @@ pub(crate) fn build(
             backend_desc
         ));
 
+        let kin_buf: Vec<BodyKinState> = bodies
+            .iter()
+            .map(|cb| BodyKinState {
+                id: cb.chrono_id,
+                kind: cb.kind,
+                pos: [0.0; 3],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [0.0; 3],
+                angvel: [0.0; 3],
+                dims: cb.dims,
+                offset: cb.offset,
+                mu: cb.mu,
+                mesh_sdf: cb.mesh_sdf.clone(),
+            })
+            .collect();
+        let bodies_req_buf: Vec<StepBodyReq> = bodies
+            .iter()
+            .map(|cb| StepBodyReq {
+                id: cb.chrono_id,
+                kind: cb.kind.protocol_str(),
+                pos: [0.0; 3],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [0.0; 3],
+                angvel: [0.0; 3],
+                dims: cb.dims,
+                offset: cb.offset,
+                mu: cb.mu,
+                mesh_sdf_id: cb.mesh_sdf_id,
+            })
+            .collect();
+
         domains.push(MpmDomainItem {
             comp_id: c.id,
             name: c.name.clone(),
@@ -902,9 +945,28 @@ pub(crate) fn build(
             particle_radius,
             backend,
             bodies,
+            kin_buf,
+            bodies_req_buf,
             base,
         });
     }
+
+    let body_ids: Vec<i32> = body_set.into_iter().collect();
+    let body_index: HashMap<i32, usize> = body_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &bid)| (bid, idx))
+        .collect();
+    for dom in &mut domains {
+        for cb in &mut dom.bodies {
+            cb.body_idx = body_index[&cb.chrono_id];
+        }
+    }
+    let body_loads_dense: Vec<Option<[i32; 6]>> = body_ids
+        .iter()
+        .map(|bid| body_loads.get(bid).copied())
+        .collect();
+    let nb = body_ids.len();
 
     let buf = Arc::new(Mutex::new(out.clone()));
     for (name, base) in reg_channels {
@@ -915,8 +977,10 @@ pub(crate) fn build(
 
     Ok(Some(MpmRt {
         domains,
-        body_ids: body_set.into_iter().collect(),
-        body_loads,
+        body_ids,
+        body_loads: body_loads_dense,
+        body_states: vec![[0.0; 16]; nb],
+        accum: vec![([0.0; 3], [0.0; 3]); nb],
         out,
         buf,
         warnings,
@@ -927,51 +991,32 @@ impl MpmRt {
     /// Advances all MPM domains across `dt` [s] and pushes two-way rigid-body reaction wrenches
     /// into Chrono's local-frame body-load accumulators before the Chrono mechanical step.
     pub fn step(&mut self, sim: &mut Sim, dt: f64) -> Result<(), String> {
-        let mut body_states: HashMap<i32, [f64; 16]> = HashMap::with_capacity(self.body_ids.len());
-        for &bid in &self.body_ids {
-            body_states.insert(bid, sim.body_get(bid));
+        for (slot, &bid) in self.body_states.iter_mut().zip(&self.body_ids) {
+            *slot = sim.body_get(bid);
         }
-
-        let mut accum: HashMap<i32, ([f64; 3], [f64; 3])> =
-            HashMap::with_capacity(self.body_loads.len());
-        for &bid in self.body_loads.keys() {
-            accum.insert(bid, ([0.0; 3], [0.0; 3]));
-        }
+        self.accum.fill(([0.0; 3], [0.0; 3]));
 
         for dom in &mut self.domains {
-            let kin_list: Vec<BodyKinState> = dom
-                .bodies
-                .iter()
-                .map(|cb| {
-                    let s = body_states.get(&cb.chrono_id).copied().unwrap_or([0.0; 16]);
-                    BodyKinState {
-                        id: cb.chrono_id,
-                        kind: cb.kind,
-                        pos: [s[0], s[1], s[2]],
-                        quat: [s[3], s[4], s[5], s[6]],
-                        vel: [s[7], s[8], s[9]],
-                        angvel: [s[10], s[11], s[12]],
-                        dims: cb.dims,
-                        offset: cb.offset,
-                        mu: cb.mu,
-                        mesh_sdf: cb.mesh_sdf.clone(),
-                    }
-                })
-                .collect();
+            for (kin, cb) in dom.kin_buf.iter_mut().zip(&dom.bodies) {
+                let s = self.body_states[cb.body_idx];
+                kin.pos = [s[0], s[1], s[2]];
+                kin.quat = [s[3], s[4], s[5], s[6]];
+                kin.vel = [s[7], s[8], s[9]];
+                kin.angvel = [s[10], s[11], s[12]];
+            }
 
             let mut rigid_f_sum = [0.0_f64; 3];
             match &mut dom.backend {
                 DomainBackend::CpuFallback(cpu) => {
-                    let (st, wrenches) = cpu.step(dt, &kin_list);
+                    let (st, wrenches) = cpu.step(dt, &dom.kin_buf);
                     for (cb, (f, tq)) in dom.bodies.iter().zip(wrenches.iter()) {
                         for k in 0..3 {
                             rigid_f_sum[k] += f[k];
                         }
-                        if let Some(entry) = accum.get_mut(&cb.chrono_id) {
-                            for k in 0..3 {
-                                entry.0[k] += f[k];
-                                entry.1[k] += tq[k];
-                            }
+                        let entry = &mut self.accum[cb.body_idx];
+                        for k in 0..3 {
+                            entry.0[k] += f[k];
+                            entry.1[k] += tq[k];
                         }
                     }
                     let o = &mut self.out[dom.base..dom.base + CHANNELS.len()];
@@ -987,27 +1032,17 @@ impl MpmRt {
                     o[9] = rigid_f_sum[2];
                 }
                 DomainBackend::Helper(helper) => {
-                    let bodies_req: Vec<StepBodyReq> = kin_list
-                        .iter()
-                        .zip(dom.bodies.iter())
-                        .map(|(b, cb)| StepBodyReq {
-                            id: b.id,
-                            kind: b.kind.protocol_str(),
-                            pos: b.pos,
-                            quat: b.quat,
-                            vel: b.vel,
-                            angvel: b.angvel,
-                            dims: b.dims,
-                            offset: b.offset,
-                            mu: b.mu,
-                            mesh_sdf_id: cb.mesh_sdf_id,
-                        })
-                        .collect();
+                    for (req_b, kin) in dom.bodies_req_buf.iter_mut().zip(&dom.kin_buf) {
+                        req_b.pos = kin.pos;
+                        req_b.quat = kin.quat;
+                        req_b.vel = kin.vel;
+                        req_b.angvel = kin.angvel;
+                    }
                     let req = StepReq {
                         cmd: "step",
                         dt,
                         include_particles: false,
-                        bodies: bodies_req,
+                        bodies: &dom.bodies_req_buf,
                     };
                     let rep: StepReply = helper
                         .call(&req, T_STEP)
@@ -1019,11 +1054,10 @@ impl MpmRt {
                         for k in 0..3 {
                             rigid_f_sum[k] += f[k];
                         }
-                        if let Some(entry) = accum.get_mut(&cb.chrono_id) {
-                            for k in 0..3 {
-                                entry.0[k] += f[k];
-                                entry.1[k] += tq[k];
-                            }
+                        let entry = &mut self.accum[cb.body_idx];
+                        for k in 0..3 {
+                            entry.0[k] += f[k];
+                            entry.1[k] += tq[k];
                         }
                     }
                     let o = &mut self.out[dom.base..dom.base + CHANNELS.len()];
@@ -1042,10 +1076,11 @@ impl MpmRt {
         }
 
         // Push body reaction wrenches into Chrono local-frame accumulators
-        for (&bid, fns) in &self.body_loads {
-            let s = body_states.get(&bid).copied().unwrap_or([0.0; 16]);
+        for (bidx, fns_opt) in self.body_loads.iter().enumerate() {
+            let Some(fns) = fns_opt else { continue };
+            let s = self.body_states[bidx];
             let q_inv = qconj([s[3], s[4], s[5], s[6]]);
-            let (fw, tw) = accum.get(&bid).copied().unwrap_or(([0.0; 3], [0.0; 3]));
+            let (fw, tw) = self.accum[bidx];
             let fl = qrot(q_inv, fw);
             let tl = qrot(q_inv, tw);
             for k in 0..3 {
@@ -1055,7 +1090,7 @@ impl MpmRt {
         }
 
         if let Ok(mut b) = self.buf.lock() {
-            *b = self.out.clone();
+            b.clone_from(&self.out);
         }
         Ok(())
     }

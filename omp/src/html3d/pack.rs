@@ -13,8 +13,9 @@ use crate::mechviz::glyph::{self, GlyphKind, Side as GlyphSide, Tone as GlyphTon
 use crate::model::{StudyKind, base64_encode};
 use crate::run::{CaseResult, Snapshot, SoilAccum, TERRAIN_TILE};
 use crate::valvetrain::viz::Tone as VtTone;
-use serde_json::{Map as JsonMap, Value as JsonValue, json};
-use std::collections::{HashMap, HashSet};
+use serde::Serialize;
+use serde_json::{Value as JsonValue, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::PathBuf;
 
@@ -171,6 +172,122 @@ pub(crate) fn compute_smooth_normals(verts: &[[f32; 3]], tris: &[[u32; 3]]) -> V
         .collect()
 }
 
+/// Typed axis-aligned scene bounds serialized under `manifest.bounds`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ManifestBounds {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub size: f64,
+}
+
+/// Typed timeline metadata serialized under `manifest.timeline`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ManifestTimeline {
+    pub kind: &'static str,
+    pub values: Vec<f64>,
+    pub unit: String,
+    pub label: String,
+}
+
+/// Canonical colormap stop tables exported from [`crate::colormap`] under `manifest.colormaps`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManifestColormaps {
+    pub default_name: String,
+    pub stops: BTreeMap<&'static str, Vec<[f64; 3]>>,
+}
+
+/// Typed PBR material texture map data URLs serialized under `manifest.materials[].maps`.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestMaterialMaps {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    normal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roughness_metallic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opacity: Option<String>,
+}
+
+/// Typed PBR material record serialized under `manifest.materials[]`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManifestMaterial {
+    name: String,
+    color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    opacity: f32,
+    transmission: f32,
+    ior: f32,
+    emissive: [f32; 3],
+    emissive_strength: f32,
+    double_sided: bool,
+    uv_scale: f32,
+    maps: ManifestMaterialMaps,
+}
+
+/// Typed component registry entry serialized under `manifest.components[]`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ManifestComponent {
+    id: u32,
+    name: String,
+    kind: String,
+    anchor: [f64; 3],
+}
+
+/// Top-level `OMP3D v1` manifest payload consumed by `viewer.js`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Manifest {
+    pub version: u32,
+    pub title: String,
+    pub case_name: String,
+    pub study_kind: &'static str,
+    pub up_axis: &'static str,
+    pub bounds: ManifestBounds,
+    pub timeline: ManifestTimeline,
+    pub colormaps: ManifestColormaps,
+    pub materials: Vec<ManifestMaterial>,
+    pub components: Vec<ManifestComponent>,
+    pub bodies: Vec<JsonValue>,
+    pub fe_meshes: Vec<JsonValue>,
+    pub floors: Vec<JsonValue>,
+    pub terrains: Vec<JsonValue>,
+    pub links: Vec<JsonValue>,
+    pub joints: Vec<JsonValue>,
+    pub glyphs: Vec<JsonValue>,
+    pub markers: Vec<JsonValue>,
+    pub particles: Vec<JsonValue>,
+    pub valvetrains: Vec<JsonValue>,
+    pub arrows: JsonValue,
+    pub cfd: Vec<JsonValue>,
+    pub mag3d: Vec<JsonValue>,
+    pub mag2d: Vec<JsonValue>,
+    pub mag_devices: Vec<JsonValue>,
+    pub nozzles: Vec<JsonValue>,
+    pub wbm_fields: Vec<JsonValue>,
+    pub modes: Vec<JsonValue>,
+    pub harmonics: JsonValue,
+}
+
+/// Builds canonical colormap LUT stop tables from [`crate::colormap`] for the manifest.
+fn build_colormaps(default_name: &str) -> ManifestColormaps {
+    let active = crate::colormap::Colormap::parse(default_name)
+        .map(crate::colormap::Colormap::name)
+        .unwrap_or("default");
+    let mut stops = BTreeMap::new();
+    for cmap in crate::colormap::Colormap::ALL {
+        stops.insert(cmap.name(), crate::colormap::stops(cmap).to_vec());
+    }
+    ManifestColormaps {
+        default_name: active.to_string(),
+        stops,
+    }
+}
+
 /// Running axis-aligned bounding box in world meters.
 #[derive(Clone, Debug)]
 pub(crate) struct BoundsAcc {
@@ -209,7 +326,7 @@ impl BoundsAcc {
         }
     }
 
-    pub(crate) fn to_json(&self, fallback_size: f64) -> JsonValue {
+    pub(crate) fn to_bounds(&self, fallback_size: f64) -> ManifestBounds {
         let (min, max) = if self.min[0].is_finite() && self.max[0].is_finite() {
             (self.min, self.max)
         } else {
@@ -224,11 +341,7 @@ impl BoundsAcc {
         let dy = max[1] - min[1];
         let dz = max[2] - min[2];
         let size = dx.max(dy).max(dz).max(1e-4);
-        json!({
-            "min": [min[0], min[1], min[2]],
-            "max": [max[0], max[1], max[2]],
-            "size": size,
-        })
+        ManifestBounds { min, max, size }
     }
 }
 
@@ -236,7 +349,7 @@ impl BoundsAcc {
 
 struct MaterialRegistry<'a> {
     opts: &'a Html3dOptions,
-    materials: Vec<JsonValue>,
+    materials: Vec<ManifestMaterial>,
     comp_cache: HashMap<(u32, [u8; 3], bool), usize>,
     data_urls: HashMap<String, Option<String>>,
 }
@@ -272,29 +385,17 @@ impl<'a> MaterialRegistry<'a> {
         encoded
     }
 
-    fn build_maps(&mut self, app: &MaterialAppearance) -> JsonValue {
-        let mut obj = JsonMap::new();
-        if let Some(p) = app.maps.base_color.as_deref()
-            && let Some(u) = self.texture_data_url(p)
-        {
-            obj.insert("baseColor".into(), JsonValue::String(u));
+    fn build_maps(&mut self, app: &MaterialAppearance) -> ManifestMaterialMaps {
+        ManifestMaterialMaps {
+            base_color: app.maps.base_color.as_deref().and_then(|p| self.texture_data_url(p)),
+            normal: app.maps.normal.as_deref().and_then(|p| self.texture_data_url(p)),
+            roughness_metallic: app
+                .maps
+                .roughness_metallic
+                .as_deref()
+                .and_then(|p| self.texture_data_url(p)),
+            opacity: app.maps.opacity.as_deref().and_then(|p| self.texture_data_url(p)),
         }
-        if let Some(p) = app.maps.normal.as_deref()
-            && let Some(u) = self.texture_data_url(p)
-        {
-            obj.insert("normal".into(), JsonValue::String(u));
-        }
-        if let Some(p) = app.maps.roughness_metallic.as_deref()
-            && let Some(u) = self.texture_data_url(p)
-        {
-            obj.insert("roughnessMetallic".into(), JsonValue::String(u));
-        }
-        if let Some(p) = app.maps.opacity.as_deref()
-            && let Some(u) = self.texture_data_url(p)
-        {
-            obj.insert("opacity".into(), JsonValue::String(u));
-        }
-        JsonValue::Object(obj)
     }
 
     /// Returns index into `self.materials` for a visual component.
@@ -303,7 +404,7 @@ impl<'a> MaterialRegistry<'a> {
         if let Some(&idx) = self.comp_cache.get(&key) {
             return idx;
         }
-        let mat_json = if let Some(app) = self.opts.appearances.get(&comp).cloned() {
+        let mat = if let Some(app) = self.opts.appearances.get(&comp).cloned() {
             let trans = app.transmission.clamp(0.0, 1.0);
             let opacity = if trans > 0.0 {
                 1.0
@@ -313,77 +414,77 @@ impl<'a> MaterialRegistry<'a> {
                     .min(app.color[3] as f32 / 255.0)
             };
             let maps = self.build_maps(&app);
-            json!({
-                "name": name,
-                "color": [
+            ManifestMaterial {
+                name: name.to_string(),
+                color: [
                     app.color[0] as f32 / 255.0,
                     app.color[1] as f32 / 255.0,
                     app.color[2] as f32 / 255.0,
-                    opacity
+                    opacity,
                 ],
-                "metallic": app.metallic.clamp(0.0, 1.0),
-                "roughness": app.roughness.clamp(0.04, 1.0),
-                "opacity": opacity,
-                "transmission": trans,
-                "ior": if app.ior.is_finite() && app.ior >= 1.0 { app.ior } else { 1.5 },
-                "emissive": [
+                metallic: app.metallic.clamp(0.0, 1.0),
+                roughness: app.roughness.clamp(0.04, 1.0),
+                opacity,
+                transmission: trans,
+                ior: if app.ior.is_finite() && app.ior >= 1.0 { app.ior } else { 1.5 },
+                emissive: [
                     app.emissive[0] as f32 / 255.0,
                     app.emissive[1] as f32 / 255.0,
-                    app.emissive[2] as f32 / 255.0
+                    app.emissive[2] as f32 / 255.0,
                 ],
-                "emissiveStrength": sanitize_f32(app.emissive_strength).max(0.0),
-                "doubleSided": true,
-                "uvScale": if app.uv_scale.is_finite() && app.uv_scale > 1e-6 { app.uv_scale } else { 0.1 },
-                "maps": maps,
-            })
+                emissive_strength: sanitize_f32(app.emissive_strength).max(0.0),
+                double_sided: true,
+                uv_scale: if app.uv_scale.is_finite() && app.uv_scale > 1e-6 { app.uv_scale } else { 0.1 },
+                maps,
+            }
         } else {
-            json!({
-                "name": name,
-                "color": [
+            ManifestMaterial {
+                name: name.to_string(),
+                color: [
                     fallback_rgb[0] as f32 / 255.0,
                     fallback_rgb[1] as f32 / 255.0,
                     fallback_rgb[2] as f32 / 255.0,
-                    1.0
+                    1.0,
                 ],
-                "metallic": if is_fe { 0.12 } else { 0.22 },
-                "roughness": if is_fe { 0.55 } else { 0.45 },
-                "opacity": 1.0,
-                "transmission": 0.0,
-                "ior": 1.5,
-                "emissive": [0.0, 0.0, 0.0],
-                "emissiveStrength": 0.0,
-                "doubleSided": true,
-                "uvScale": 0.1,
-                "maps": {},
-            })
+                metallic: if is_fe { 0.12 } else { 0.22 },
+                roughness: if is_fe { 0.55 } else { 0.45 },
+                opacity: 1.0,
+                transmission: 0.0,
+                ior: 1.5,
+                emissive: [0.0, 0.0, 0.0],
+                emissive_strength: 0.0,
+                double_sided: true,
+                uv_scale: 0.1,
+                maps: ManifestMaterialMaps::default(),
+            }
         };
         let idx = self.materials.len();
-        self.materials.push(mat_json);
+        self.materials.push(mat);
         self.comp_cache.insert(key, idx);
         idx
     }
 
     fn custom_solid(&mut self, name: &str, rgb: [u8; 3], metallic: f32, roughness: f32) -> usize {
         let idx = self.materials.len();
-        self.materials.push(json!({
-            "name": name,
-            "color": [
+        self.materials.push(ManifestMaterial {
+            name: name.to_string(),
+            color: [
                 rgb[0] as f32 / 255.0,
                 rgb[1] as f32 / 255.0,
                 rgb[2] as f32 / 255.0,
-                1.0
+                1.0,
             ],
-            "metallic": metallic,
-            "roughness": roughness,
-            "opacity": 1.0,
-            "transmission": 0.0,
-            "ior": 1.5,
-            "emissive": [0.0, 0.0, 0.0],
-            "emissiveStrength": 0.0,
-            "doubleSided": true,
-            "uvScale": 0.1,
-            "maps": {},
-        }));
+            metallic,
+            roughness,
+            opacity: 1.0,
+            transmission: 0.0,
+            ior: 1.5,
+            emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 0.0,
+            double_sided: true,
+            uv_scale: 0.1,
+            maps: ManifestMaterialMaps::default(),
+        });
         idx
     }
 }
@@ -638,7 +739,7 @@ pub(crate) fn build_manifest(
     title: &str,
     res: &CaseResult,
     opts: &Html3dOptions,
-) -> Result<(JsonValue, BinPacker), String> {
+) -> Result<(Manifest, BinPacker), String> {
     let mut bin = BinPacker::new();
     let mut bounds = BoundsAcc::default();
     let mut mats = MaterialRegistry::new(opts);
@@ -661,15 +762,15 @@ pub(crate) fn build_manifest(
 
     // Component registry & first-seen anchor.
     let mut comp_seen: HashSet<u32> = HashSet::new();
-    let mut components: Vec<JsonValue> = Vec::new();
+    let mut components: Vec<ManifestComponent> = Vec::new();
     let mut record_comp = |id: u32, name: &str, kind: &str, anchor: [f64; 3]| {
         if id != u32::MAX && comp_seen.insert(id) {
-            components.push(json!({
-                "id": id,
-                "name": name,
-                "kind": kind,
-                "anchor": [sanitize_f64(anchor[0]), sanitize_f64(anchor[1]), sanitize_f64(anchor[2])],
-            }));
+            components.push(ManifestComponent {
+                id,
+                name: name.to_string(),
+                kind: kind.to_string(),
+                anchor: [sanitize_f64(anchor[0]), sanitize_f64(anchor[1]), sanitize_f64(anchor[2])],
+            });
         }
     };
 
@@ -1863,41 +1964,42 @@ pub(crate) fn build_manifest(
     // ---- 14. Harmonics (`CaseResult::harmonics`) ----
     let harmonics = pack_harmonics(res, &body_ids_in_order, &fe_visual_indices, &mut bin);
 
-    let manifest = json!({
-        "version": 1,
-        "title": title,
-        "caseName": res.case_name,
-        "studyKind": res.kind.key(),
-        "upAxis": "Z",
-        "bounds": bounds.to_json(res.size),
-        "timeline": {
-            "kind": tl_kind,
-            "values": tl_values,
-            "unit": tl_unit,
-            "label": tl_label,
+    let manifest = Manifest {
+        version: 1,
+        title: title.to_string(),
+        case_name: res.case_name.clone(),
+        study_kind: res.kind.key(),
+        up_axis: "Z",
+        bounds: bounds.to_bounds(res.size),
+        timeline: ManifestTimeline {
+            kind: tl_kind,
+            values: tl_values,
+            unit: tl_unit,
+            label: tl_label,
         },
-        "materials": mats.materials,
-        "components": components,
-        "bodies": bodies,
-        "feMeshes": fe_meshes,
-        "floors": floors,
-        "terrains": terrains,
-        "links": links,
-        "joints": joints,
-        "glyphs": glyphs,
-        "markers": markers,
-        "particles": particles,
-        "valvetrains": valvetrains,
-        "arrows": arrows,
-        "cfd": cfd,
-        "mag3d": mag3d,
-        "mag2d": mag2d,
-        "magDevices": mag_devices,
-        "nozzles": nozzles,
-        "wbmFields": wbm_fields,
-        "modes": modes,
-        "harmonics": harmonics,
-    });
+        colormaps: build_colormaps(&opts.colormap),
+        materials: mats.materials,
+        components,
+        bodies,
+        fe_meshes,
+        floors,
+        terrains,
+        links,
+        joints,
+        glyphs,
+        markers,
+        particles,
+        valvetrains,
+        arrows,
+        cfd,
+        mag3d,
+        mag2d,
+        mag_devices,
+        nozzles,
+        wbm_fields,
+        modes,
+        harmonics,
+    };
 
     Ok((manifest, bin))
 }
@@ -2572,5 +2674,108 @@ mod tests {
         let bmax = reparsed["bounds"]["max"].as_array().unwrap();
         assert!(bmin[0].as_f64().unwrap() <= -0.8 + 1e-6);
         assert!(bmax[0].as_f64().unwrap() >= 1.01 - 1e-6);
+    }
+
+    #[test]
+    fn html3d_manifest_schema_keys_and_colormap_luts() {
+        let res = synthetic_html3d_case();
+        let opts = Html3dOptions {
+            colormap: "viridis".into(),
+            ..Html3dOptions::default()
+        };
+        let (manifest, _bin) = build_manifest("Schema Test", &res, &opts)
+            .expect("build_manifest should succeed");
+        let v: JsonValue = serde_json::to_value(&manifest).expect("manifest must serialize");
+        let obj = v.as_object().expect("manifest root must be a JSON object");
+
+        // Exact top-level keys consumed by viewer.js plus typed colormaps section
+        for key in [
+            "version",
+            "title",
+            "caseName",
+            "studyKind",
+            "upAxis",
+            "bounds",
+            "timeline",
+            "colormaps",
+            "materials",
+            "components",
+            "bodies",
+            "feMeshes",
+            "floors",
+            "terrains",
+            "links",
+            "joints",
+            "glyphs",
+            "markers",
+            "particles",
+            "valvetrains",
+            "arrows",
+            "cfd",
+            "mag3d",
+            "mag2d",
+            "magDevices",
+            "nozzles",
+            "wbmFields",
+            "modes",
+            "harmonics",
+        ] {
+            assert!(obj.contains_key(key), "missing expected manifest key '{key}'");
+        }
+
+        // Bounds & timeline metadata keys
+        let bounds = obj["bounds"].as_object().expect("bounds object");
+        assert!(bounds.contains_key("min") && bounds.contains_key("max") && bounds.contains_key("size"));
+        assert!(bounds["size"].as_f64().is_some_and(|s| s.is_finite() && s > 0.0));
+
+        let tl = obj["timeline"].as_object().expect("timeline object");
+        for k in ["kind", "values", "unit", "label"] {
+            assert!(tl.contains_key(k), "missing timeline key '{k}'");
+        }
+
+        // Material camelCase keys match viewer.js expectations
+        let mat0 = obj["materials"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|m| m.as_object())
+            .expect("at least one material");
+        for k in [
+            "name",
+            "color",
+            "metallic",
+            "roughness",
+            "opacity",
+            "transmission",
+            "ior",
+            "emissive",
+            "emissiveStrength",
+            "doubleSided",
+            "uvScale",
+            "maps",
+        ] {
+            assert!(mat0.contains_key(k), "missing material key '{k}'");
+        }
+
+        // Colormap LUTs exported from crate::colormap are present and finite in [0, 1]
+        let cmaps = obj["colormaps"].as_object().expect("colormaps object");
+        assert_eq!(cmaps["defaultName"], "viridis");
+        let stops_map = cmaps["stops"].as_object().expect("colormaps.stops object");
+        for cmap in crate::colormap::Colormap::ALL {
+            let arr = stops_map
+                .get(cmap.name())
+                .and_then(|x| x.as_array())
+                .unwrap_or_else(|| panic!("missing colormap LUT '{}'", cmap.name()));
+            let canonical = crate::colormap::stops(cmap);
+            assert_eq!(arr.len(), canonical.len(), "stop count mismatch for {}", cmap.name());
+            for (stop_val, expected) in arr.iter().zip(canonical) {
+                let rgb = stop_val.as_array().expect("stop must be [r, g, b]");
+                assert_eq!(rgb.len(), 3);
+                for ch in 0..3 {
+                    let c = rgb[ch].as_f64().expect("channel must be f64");
+                    assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+                    assert!((c - expected[ch]).abs() < 1e-12);
+                }
+            }
+        }
     }
 }

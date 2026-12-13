@@ -921,11 +921,12 @@ impl HydroelasticRt {
             };
 
             if self.pairs.len() > 1 {
+                let parallel_tris = self.pairs.len() < rayon::current_num_threads();
                 self.pairs
                     .par_iter()
                     .zip(self.last_evals.par_iter_mut())
                     .for_each(|(pair, out_ev)| {
-                        *out_ev = eval_one(pair, false);
+                        *out_ev = eval_one(pair, parallel_tris);
                     });
             } else if let Some((pair, out_ev)) = self.pairs.first().zip(self.last_evals.first_mut()) {
                 *out_ev = eval_one(pair, true);

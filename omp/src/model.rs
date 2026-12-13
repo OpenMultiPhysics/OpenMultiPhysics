@@ -394,6 +394,28 @@ impl Value {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Provenance link binding a simulation [`Component`] or [`crate::geom::GeometryAsset`]
+/// back to an [`omp_cad::AssemblyAsset`] part instance or joint for surgical per-case
+/// parametric regeneration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CadLink {
+    pub assembly_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_mesh: bool,
+    #[serde(default = "default_true")]
+    pub sync_mass: bool,
+    #[serde(default = "default_true")]
+    pub sync_frames: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Component {
     pub id: u32,
@@ -446,6 +468,9 @@ pub struct Component {
     /// in `params` is the copy shown in the attribute editor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub table_links: BTreeMap<String, String>,
+    /// Optional provenance link back to a parametric CAD assembly instance or joint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_link: Option<CadLink>,
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -846,6 +871,9 @@ impl LinearSolver {
     /// NSC contact. The solver is never switched automatically, because it changes the factorization and
     /// so the last digits of existing results; this only reports the reason to the user.
     pub fn pardiso_advice(p: &Project) -> Option<String> {
+        if crate::topopt::map_extract::has_any_topopt_comp(p) {
+            return None;
+        }
         let st = &p.study;
         if !LinearSolver::PardisoMkl.available() || !matches!(st.linear_solver(), LinearSolver::SparseLU | LinearSolver::SparseQR) {
             return None;
@@ -2076,6 +2104,7 @@ impl Project {
             mag_regions: None,
             material: None,
             table_links: Default::default(),
+            cad_link: None,
         });
         // Do not auto-create an unused Geometry Asset on components whose default mode does not consume comp.geom.
         if !matches!(kind, "cfd_body" | "gas_rocket_nozzle")

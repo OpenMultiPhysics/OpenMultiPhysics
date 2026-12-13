@@ -31,10 +31,10 @@
 use super::nitinol::{NitinolParams, NitinolStent, simulate_uniaxial_cycle};
 use super::pneumatic_cavity::{HyperelasticModel, PneumaticBendingActuator, PneumaticEquilibrium};
 use crate::assemble::P;
-use crate::library::{Cat, CompDef, Dim, Physics, choice, int, num};
+use crate::library::{Cat, CompDef, Dim, Domain, Physics, Side, choice, int, interface, num};
 use crate::model::{Component, Project, Value};
 use crate::run::{CaseResult, ChannelMeta, Curve, CurveDomain};
-use crate::validate::Issue;
+use crate::validate::{Issue, analysis_map};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SOFT_PNEUMATIC: &str = "soft_pneumatic_actuator";
@@ -61,9 +61,10 @@ pub fn has_soft(p: &Project) -> bool {
     p.components.iter().any(|c| is_soft(&c.kind))
 }
 
-/// Whether the model holds only `soft_*` components.
+/// Whether the model is driven exclusively by `soft_*` analysis components (standalone or wired
+/// to physical parts, thermal BCs, gas sources, and fluid domains on the model map).
 pub fn soft_only(p: &Project) -> bool {
-    has_soft(p) && p.components.iter().all(|c| is_soft(&c.kind))
+    analysis_map::is_dedicated_family_only(p, is_soft)
 }
 
 /// Physics filter classification for library panels.
@@ -292,8 +293,11 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D3],
             icon: "PNU",
             chrono: "Soft mechanics: coupled ideal-gas cavity <-> hyperelastic bending shell",
-            description: "Coupled compressible pneumatic cavity and hyperelastic elastomeric bending actuator (PneuNet / fiber-reinforced soft finger). Solves simultaneous ideal-gas state P_abs * V(kappa) = m * R * T and follower-pressure Neo-Hookean bending equilibrium during either quasi-static pressure sweeps or transient orifice charging. Outputs gauge pressure, curvature, tip bending angle, deformed cavity volume, gas mass, and blocked tip force. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "Coupled compressible pneumatic cavity and hyperelastic elastomeric bending actuator (PneuNet / fiber-reinforced soft finger). Solves simultaneous ideal-gas state P_abs * V(kappa) = m * R * T and follower-pressure Neo-Hookean bending equilibrium during either quasi-static pressure sweeps or transient orifice charging. Wire 'part' to the elastomeric fe_solid/fe_shell/body and 'gas' to a gas_ambient/gas_volume/gas_source supply on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("part", Domain::Mech, false, Side::Left),
+                interface("gas", Domain::Gas, false, Side::Bottom),
+            ],
             params: vec![
                 choice("mode", "Analysis mode", "Study", PNEU_MODES, PNEU_MODES[0]),
                 choice("material", "Elastomer preset", "Material", ELASTOMER_PRESETS, ELASTOMER_PRESETS[0]),
@@ -327,8 +331,12 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D2],
             icon: "SMA",
             chrono: "Soft mechanics: Brinson / Auricchio superelastic NiTi stent radial deployment",
-            description: "Self-expanding superelastic Nitinol (NiTi) vascular stent radial crimping and deployment study. Integrates 1D Brinson / Auricchio SMA return-mapping across V-crown hinge fibers to compute Radial Resistive Force (RRF during crimping), Chronic Outward Force (COF during deployment), radial contact pressure, martensite transformation fraction, and uniaxial superelastic hysteresis dissipation. Runs on its own (no connections).",
-            interfaces: vec![],
+            description: "Self-expanding superelastic Nitinol (NiTi) vascular stent radial crimping and deployment study. Integrates 1D Brinson / Auricchio SMA return-mapping across V-crown hinge fibers to compute Radial Resistive Force (RRF during crimping), Chronic Outward Force (COF during deployment), radial contact pressure, martensite transformation fraction, and uniaxial superelastic hysteresis dissipation. Wire 'part' to the stent/vessel fe_solid/body, 'thermal' to a thermal source/sink, and 'fluid' to a flow domain on the model map (also runs standalone).",
+            interfaces: vec![
+                interface("part", Domain::Mech, false, Side::Left),
+                interface("thermal", Domain::Heat, false, Side::Bottom),
+                interface("fluid", Domain::Fluid, false, Side::Right),
+            ],
             params: vec![
                 num("nominal_diam", "Nominal expanded diameter D_nom", "Stent Geometry", "m", 0.008),
                 num("crimp_diam", "Crimped catheter diameter D_crimp", "Stent Geometry", "m", 0.0025),
@@ -397,7 +405,7 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
             err(
                 out,
                 c.id,
-                "soft pneumatic / Nitinol stent study components run on their own: place them in a model without other component families".into(),
+                "soft pneumatic / Nitinol stent analysis components must either run standalone or have all other model components wired to them on the model map".into(),
             );
         }
         return;
@@ -548,7 +556,113 @@ fn run_pneumatic_actuator(
     let comp = p.comp.name.as_str();
     let mode = p_choice(p, "mode");
     let mat_choice = p_choice(p, "material");
-    let material = if mat_choice.starts_with("Ecoflex") {
+
+    // Extract connected elastomeric part (fe_solid / fe_shell / body) and pneumatic supply (gas_*)
+    let part_comps = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["part"],
+        &["fe_solid", "fe_shell", "body"],
+    );
+    let gas_comps = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["gas"],
+        &["gas_ambient", "gas_volume", "gas_source"],
+    );
+    let press_bcs = analysis_map::connected_by_kinds(p.project, p.comp.id, &["part"], &["pressure"]);
+
+    let mut length_m = p_num(p, "length")?;
+    let mut width_m = p_num(p, "width")?;
+    let mut wall_thickness_m = p_num(p, "wall_thickness")?;
+    let mut rest_volume_m3 = p_num(p, "rest_volume")?;
+    let mut temp_k = p_num(p, "temp")?;
+    let mut p_supply = p_num(p, "p_supply")?;
+
+    // Elastomer material override from connected part (respecting Value::Param and explicit preset)
+    let mut mu_from_part: Option<f64> = None;
+    if let Some(part) = part_comps.first() {
+        if let Some([lx, ly, lz]) = analysis_map::part_bbox_dims(p.project, p.case, part) {
+            if !analysis_map::is_param_driven(p.comp, "length")
+                && !analysis_map::has_explicit_param(p.comp, "length")
+            {
+                let l_dim = lx.max(ly).max(lz);
+                if l_dim > 1e-4 {
+                    length_m = l_dim;
+                }
+            }
+            if !analysis_map::is_param_driven(p.comp, "width")
+                && !analysis_map::has_explicit_param(p.comp, "width")
+            {
+                let mut sorted = [lx, ly, lz];
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                if sorted[1] > 1e-4 {
+                    width_m = sorted[1];
+                }
+            }
+        }
+        if part.kind == "fe_shell"
+            && !analysis_map::is_param_driven(p.comp, "wall_thickness")
+            && !analysis_map::has_explicit_param(p.comp, "wall_thickness")
+            && let Some(t_sh) = analysis_map::eval_explicit_num(p.project, p.case, part, "thickness")
+            && t_sh > 1e-5
+        {
+            wall_thickness_m = t_sh;
+        }
+        if !analysis_map::is_param_driven(p.comp, "mu")
+            && (mat_choice.starts_with("Custom") || !analysis_map::has_explicit_param(p.comp, "material"))
+            && let Some(e_mod) = analysis_map::eval_part_material(p.project, p.case, part, "E")
+            && e_mod > 1e3
+            && e_mod < 5e7
+        {
+            let nu = analysis_map::eval_part_material(p.project, p.case, part, "nu")
+                .filter(|v| *v > 0.0 && *v < 0.5)
+                .unwrap_or(0.49);
+            mu_from_part = Some(e_mod / (2.0 * (1.0 + nu)));
+        }
+    }
+
+    // Pneumatic supply pressure, gas temperature, and rest cavity volume from connected gas_* / pressure
+    let p_atm = PneumaticBendingActuator::default().p_atm_pa;
+    for gc in &gas_comps {
+        if !analysis_map::is_param_driven(p.comp, "p_supply") {
+            let p_abs = match gc.kind.as_str() {
+                "gas_ambient" => analysis_map::eval_explicit_num(p.project, p.case, gc, "p"),
+                "gas_volume" => analysis_map::eval_explicit_num(p.project, p.case, gc, "p0"),
+                _ => None,
+            };
+            if let Some(pa) = p_abs
+                && pa > p_atm + 1.0
+            {
+                p_supply = pa - p_atm;
+            }
+        }
+        if !analysis_map::is_param_driven(p.comp, "temp")
+            && let Some(t_g) = analysis_map::eval_comp_temp(p.project, p.case, gc)
+        {
+            temp_k = t_g;
+        }
+        if gc.kind == "gas_volume"
+            && !analysis_map::is_param_driven(p.comp, "rest_volume")
+            && !analysis_map::has_explicit_param(p.comp, "rest_volume")
+            && let Some(v) = analysis_map::eval_explicit_num(p.project, p.case, gc, "v")
+            && v > 0.0
+        {
+            rest_volume_m3 = v;
+        }
+    }
+    if gas_comps.is_empty()
+        && !analysis_map::is_param_driven(p.comp, "p_supply")
+        && let Some(pr) = press_bcs.first()
+        && let Some(pg) = analysis_map::eval_explicit_num(p.project, p.case, pr, "p")
+        && pg > 0.0
+    {
+        p_supply = pg;
+    }
+
+    let material = if let Some(mu_p) = mu_from_part {
+        HyperelasticModel::NeoHookean { mu: mu_p }
+    } else if mat_choice.starts_with("Ecoflex") {
         HyperelasticModel::ecoflex_0030()
     } else if mat_choice.starts_with("Custom") {
         HyperelasticModel::NeoHookean { mu: p_num(p, "mu")? }
@@ -557,19 +671,18 @@ fn run_pneumatic_actuator(
     };
 
     let actuator = PneumaticBendingActuator {
-        length_m: p_num(p, "length")?,
-        width_m: p_num(p, "width")?,
+        length_m,
+        width_m,
         wall_offset_m: p_num(p, "wall_offset")?,
-        wall_thickness_m: p_num(p, "wall_thickness")?,
+        wall_thickness_m,
         cavity_area_m2: p_num(p, "cavity_area")?,
         pressure_moment_arm_m: p_num(p, "moment_arm")?,
         base_ei_nm2: p_num(p, "base_ei")?,
-        rest_volume_m3: p_num(p, "rest_volume")?,
+        rest_volume_m3,
         material,
-        temperature_k: p_num(p, "temp")?,
+        temperature_k: temp_k,
         ..PneumaticBendingActuator::default()
     };
-    let p_supply = p_num(p, "p_supply")?;
 
     if mode == PNEU_MODES[0] {
         let cd_a = p_num(p, "orifice_cd_a")?;
@@ -724,22 +837,72 @@ fn run_nitinol_stent(
     log: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     let comp = p.comp.name.as_str();
+    let mut e_austenite = p_num(p, "e_austenite")?;
+    let mut nominal_diam = p_num(p, "nominal_diam")?;
+    let mut length_m = p_num(p, "length")?;
+    let mut temp_k = p_num(p, "temp")?;
+
+    // Extract stent/vessel geometry & material from connected fe_solid / fe_shell / body on 'part'
+    let parts = analysis_map::connected_by_kinds(
+        p.project,
+        p.comp.id,
+        &["part"],
+        &["fe_solid", "fe_shell", "body"],
+    );
+    if let Some(part) = parts.first() {
+        if let Some((r_cyl, l_cyl)) = analysis_map::part_cylinder_dims(p.project, p.case, part) {
+            if !analysis_map::is_param_driven(p.comp, "nominal_diam")
+                && !analysis_map::has_explicit_param(p.comp, "nominal_diam")
+            {
+                nominal_diam = 2.0 * r_cyl;
+            }
+            if !analysis_map::is_param_driven(p.comp, "length")
+                && !analysis_map::has_explicit_param(p.comp, "length")
+            {
+                length_m = l_cyl;
+            }
+        }
+        if !analysis_map::is_param_driven(p.comp, "e_austenite")
+            && !analysis_map::has_explicit_param(p.comp, "e_austenite")
+            && let Some(e_mod) = analysis_map::eval_part_material(p.project, p.case, part, "E")
+            && e_mod > 1.0e9
+        {
+            e_austenite = e_mod;
+        }
+    }
+
+    // Extract body/deployment temperature from connected temperature_bc / th_temperature / convection_bc
+    if !analysis_map::is_param_driven(p.comp, "temp") {
+        let thermal_bcs = analysis_map::connected_by_kinds(
+            p.project,
+            p.comp.id,
+            &["part", "thermal"],
+            &["temperature_bc", "th_temperature", "convection_bc", "th_convection"],
+        );
+        if let Some(t_val) = thermal_bcs
+            .iter()
+            .find_map(|c| analysis_map::eval_comp_temp(p.project, p.case, c))
+        {
+            temp_k = t_val;
+        }
+    }
+
     let mat = NitinolParams {
-        e_a_pa: p_num(p, "e_austenite")?,
+        e_a_pa: e_austenite,
         e_m_pa: p_num(p, "e_martensite")?,
         eps_l: p_num(p, "eps_l")?,
         ..NitinolParams::default()
     };
     let stent = NitinolStent {
         material: mat,
-        nominal_diameter_m: p_num(p, "nominal_diam")?,
-        length_m: p_num(p, "length")?,
+        nominal_diameter_m: nominal_diam,
+        length_m,
         strut_thickness_m: p_num(p, "strut_thickness")?,
         strut_width_m: p_num(p, "strut_width")?,
         num_crowns: p_int(p, "num_crowns")?.max(3) as usize,
         num_rings: p_int(p, "num_rings")?.max(1) as usize,
         crown_arm_m: p_num(p, "crown_arm")?,
-        temp_k: p_num(p, "temp")?,
+        temp_k,
     };
     let crimp_d = p_num(p, "crimp_diam")?;
     let n_steps = p_int(p, "n_steps")?.clamp(12, 200) as usize;

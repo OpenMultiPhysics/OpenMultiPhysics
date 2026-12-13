@@ -35,7 +35,7 @@
 
 use crate::assemble::{Ctx, NodeSet, Probe, Target, P};
 use crate::circuit::engine::{self as eng, Circuit};
-use crate::circuit::linalg::{Lu, Mat};
+use crate::circuit::linalg::CircuitMatrix;
 use crate::library::{boolean, choice, func, int, num, interface, text, Cat, CompDef, Dim, Domain, ParamDef, InterfaceDef, Side};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 use crate::validate::Issue;
@@ -52,10 +52,84 @@ const C_MIN: f64 = 1e-9;
 const NEWTON_MAX: usize = 50;
 const T_FLOOR: f64 = 1.0;
 const T_CEIL: f64 = 1.0e5;
+/// Node count at or above which the thermal network switches from dense O(N³) LU to sparse `faer` CSC LU.
+const THERMAL_SPARSE_THRESHOLD: usize = 32;
 
-/// 2-norm of the residual A·t − rhs of an assembled step.
-fn residual(a: &Mat, rhs: &[f64], t: &[f64]) -> f64 {
-    a.mul_vec(t).iter().zip(rhs).map(|(x, b)| (x - b) * (x - b)).sum::<f64>().sqrt()
+/// 2-norm of the residual A·t − rhs of an assembled step using a reusable scratch buffer `ax`.
+fn residual_with_buf(a: &CircuitMatrix, rhs: &[f64], t: &[f64], ax: &mut [f64]) -> f64 {
+    a.mul_vec_into(t, ax);
+    ax.iter()
+        .zip(rhs)
+        .map(|(&y, &b)| {
+            let d = y - b;
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// Reusable linear-algebra and Newton/Armijo scratch buffers persisted on [`Runtime`] to avoid
+/// per-step / per-iteration heap allocations.
+#[derive(Clone, Default)]
+struct SolveScratch {
+    /// Override for sparse threshold (0 uses [`THERMAL_SPARSE_THRESHOLD`]; tests may set `usize::MAX`).
+    sparse_threshold: usize,
+    a_cur: Option<CircuitMatrix>,
+    a_trial: Option<CircuitMatrix>,
+    a_best: Option<CircuitMatrix>,
+    rhs_cur: Vec<f64>,
+    rhs_trial: Vec<f64>,
+    rhs_best: Vec<f64>,
+    q_in: Vec<f64>,
+    k0: Vec<f64>,
+    old: Vec<f64>,
+    tt: Vec<f64>,
+    trial: Vec<f64>,
+    best_trial: Vec<f64>,
+    ax: Vec<f64>,
+    neg_f: Vec<f64>,
+    x: Vec<f64>,
+    delta: Vec<f64>,
+    off_sums: Vec<f64>,
+    diag_saved: Vec<f64>,
+    ext_out: Vec<f64>,
+    flows: Vec<f64>,
+}
+
+impl SolveScratch {
+    fn ensure_size(&mut self, n: usize, n_sources: usize, n_ext: usize, n_links: usize) {
+        let thresh = if self.sparse_threshold == 0 {
+            THERMAL_SPARSE_THRESHOLD
+        } else {
+            self.sparse_threshold
+        };
+        let need_new = self
+            .a_cur
+            .as_ref()
+            .is_none_or(|m| m.dim() != n || m.sparse_threshold() != thresh);
+        if need_new {
+            self.a_cur = Some(CircuitMatrix::with_threshold(n, thresh));
+            self.a_trial = Some(CircuitMatrix::with_threshold(n, thresh));
+            self.a_best = Some(CircuitMatrix::with_threshold(n, thresh));
+        }
+        self.rhs_cur.resize(n, 0.0);
+        self.rhs_trial.resize(n, 0.0);
+        self.rhs_best.resize(n, 0.0);
+        self.q_in.resize(n, 0.0);
+        self.k0.resize(n_sources, 0.0);
+        self.old.resize(n, 0.0);
+        self.tt.resize(n, 0.0);
+        self.trial.resize(n, 0.0);
+        self.best_trial.resize(n, 0.0);
+        self.ax.resize(n, 0.0);
+        self.neg_f.resize(n, 0.0);
+        self.x.resize(n, 0.0);
+        self.delta.resize(n, 0.0);
+        self.off_sums.resize(n, 0.0);
+        self.diag_saved.resize(n, 0.0);
+        self.ext_out.resize(n_ext, 0.0);
+        self.flows.resize(n_links, 0.0);
+    }
 }
 
 /// Data of one network step shared by the assemblies of its Newton iteration.
@@ -548,6 +622,8 @@ pub struct Runtime {
     pub(crate) ext: Vec<Ext>,
     /// heat pipes: their link and operating data
     pub(crate) hp: Vec<HeatPipe>,
+    /// O(1) lookup from link index `li` to index into `hp` (built once at setup).
+    hp_for_link: Vec<Option<usize>>,
     /// shaft-driven pumps / fans of coolant streams
     pub(crate) pumps: Vec<Pump>,
     /// phase-change masses on nodes (PCM masses and the cells of PCM slabs), their groups (one per component) and the
@@ -566,6 +642,8 @@ pub struct Runtime {
     /// Sadjina (2017) power-bond mismatch [J] and transferred energy scale [J] of the last step.
     last_bond_err: f64,
     last_bond_scale: f64,
+    /// Reusable Newton / Armijo / sparse-LU scratch buffers.
+    scratch: SolveScratch,
 }
 
 /// A shaft-driven pump or fan (affinity laws): flow ∝ n, shaft power ∝ n³, load torque P/ω on its shaft.
@@ -884,7 +962,7 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             ends.insert(k.clone(), end(k.0, &k.1));
         }
     }
-    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, nonconv: 0, hp_unsettled: false, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::mag::is_magnetic(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::hyd::is_hyd(&c.kind) || crate::control::is_control(&c.kind) || crate::rom::couple::is_rom_thermal(&c.kind)), ends, ext: vec![], hp: vec![], pumps: vec![], pcms: vec![], pcm_groups: vec![], pcm_links: vec![], conv: vec![], saved_fn: HashMap::new(), saved_h: HashMap::new(), live_locked: std::collections::HashSet::new(), h_prev: 0.0, err_prev: 0.0, last_bond_err: 0.0, last_bond_scale: 0.0 };
+    let mut rt = Runtime { nodes, surfs, links: vec![], sources: vec![], fixed: vec![], attach: vec![], masses: vec![], out: vec![], t: 0.0, iterations: 0, nonconv: 0, hp_unsettled: false, pure: project.components.iter().all(|c| is_thermal(&c.kind) || crate::circuit::is_circuit(&c.kind) || crate::mag::is_magnetic(&c.kind) || crate::refrig::is_refrig(&c.kind) || crate::hyd::is_hyd(&c.kind) || crate::control::is_control(&c.kind) || crate::rom::couple::is_rom_thermal(&c.kind)), ends, ext: vec![], hp: vec![], hp_for_link: vec![], pumps: vec![], pcms: vec![], pcm_groups: vec![], pcm_links: vec![], conv: vec![], saved_fn: HashMap::new(), saved_h: HashMap::new(), live_locked: std::collections::HashSet::new(), h_prev: 0.0, err_prev: 0.0, last_bond_err: 0.0, last_bond_scale: 0.0, scratch: SolveScratch::default() };
     for s in rt.surfs.iter_mut() {
         s.refresh(&mut cx.sim);
     }
@@ -1399,6 +1477,8 @@ pub(crate) fn build(cx: &mut Ctx, project: &Project, case: usize, targets: &Hash
             n.t = 293.15;
         }
     }
+    // Build O(1) link -> heat pipe index lookup table once at setup.
+    rt.rebuild_hp_index();
     // keep the Chrono clock running for a model without Chrono parts
     if circuit.is_none() && rt.pure {
         cx.sim.shaft_add(1.0, 0.0, 0.0, false)?;
@@ -2253,16 +2333,41 @@ impl Runtime {
         }
     }
 
+    /// Builds the O(1) `hp_for_link` lookup table mapping link index `li` -> `Option<hp_idx>`.
+    fn rebuild_hp_index(&mut self) {
+        self.hp_for_link.clear();
+        self.hp_for_link.resize(self.links.len(), None);
+        for (hi, h) in self.hp.iter().enumerate() {
+            if h.link < self.hp_for_link.len() {
+                self.hp_for_link[h.link] = Some(hi);
+            }
+        }
+    }
+
+    #[inline]
+    fn hp_of(&self, li: usize) -> Option<&HeatPipe> {
+        if self.hp_for_link.len() == self.links.len() {
+            self.hp_for_link[li].map(|hi| &self.hp[hi])
+        } else {
+            self.hp.iter().find(|h| h.link == li)
+        }
+    }
+
     /// Exact Jacobian `J_T = ∂F/∂T` of the step residual `F(T) = 0` evaluated at node temperatures `tt`.
     /// Differs from `assemble` in two respects required for exact adjoints:
     /// 1) columns corresponding to `fixed` Dirichlet nodes are stamped into unknown heat-balance rows so
     ///    `J_T^T lambda = ∇_T J` recovers exact fixed-temperature sensitivities `dJ/dT_fixed`, and
     /// 2) capillary-limited heat pipes use the tangent conductance `dg_eff` (0 on the flat `q_max` plateau).
-    fn assemble_jacobian(&self, st: &Step, tt: &[f64]) -> (Mat, Vec<f64>) {
+    fn assemble_jacobian(&self, st: &Step, tt: &[f64]) -> (CircuitMatrix, Vec<f64>) {
         let n = self.nodes.len();
         let t1 = st.t1;
         let unknown = |i: usize| self.nodes[i].fixed.is_none();
-        let mut a = Mat::zeros(n);
+        let thresh = if self.scratch.sparse_threshold == 0 {
+            THERMAL_SPARSE_THRESHOLD
+        } else {
+            self.scratch.sparse_threshold
+        };
+        let mut a = CircuitMatrix::with_threshold(n, thresh);
         let mut rhs = vec![0.0; n];
         for i in 0..n {
             if !unknown(i) {
@@ -2332,7 +2437,7 @@ impl Runtime {
                 }
                 continue;
             }
-            let path = match self.hp.iter().find(|h| h.link == li) {
+            let path = match self.hp_of(li) {
                 Some(h) => Path::Lin(h.dg_eff(tv(l.a), tv(l.b))),
                 None => l.path,
             };
@@ -2397,7 +2502,7 @@ impl Runtime {
             }
         };
         for (li, l) in self.links.iter().enumerate() {
-            if let Some(h) = self.hp.iter().find(|h| h.link == li) {
+            if let Some(h) = self.hp_of(li) {
                 let ta = end_t(l, l.a);
                 let tb = end_t(l, l.b);
                 if (h.dg_eff(ta, tb) - h.g).abs() == 0.0 {
@@ -2457,11 +2562,11 @@ impl Runtime {
         let q_in = vec![0.0; n];
         let k0: Vec<f64> = self.sources.iter().map(|s| s.rx.as_ref().map_or(0.0, |rx| rx.k_at(self.temp(s.at, 0.0)))).collect();
         let st = Step { t1: 0.0, dt: None, old: &tt, q_in: &q_in, k0: &k0 };
-        let (a, _) = self.assemble_jacobian(&st, &tt);
-        let Some(lu) = Lu::factor(&a) else {
+        let (mut a, _) = self.assemble_jacobian(&st, &tt);
+        if a.factor().is_err() {
             return Err("the thermal network equations are singular".into());
-        };
-        Ok(lu.solve_transpose(dj_dt))
+        }
+        a.solve_transpose(dj_dt).map_err(|_| "the thermal network equations are singular".into())
     }
 
     /// Exact steady-state parameter sensitivities `dJ / dp` at the converged `steady()` solution.
@@ -2555,11 +2660,13 @@ impl Runtime {
             }
             let k0: Vec<f64> = step_rx[k - 1].iter().map(|x| x.1).collect();
             let st = Step { t1, dt: Some(dt), old: &temps[k - 1], q_in: &q_in, k0: &k0 };
-            let (a_k, _) = rt.assemble_jacobian(&st, &temps[k]);
-            let Some(lu) = Lu::factor(&a_k) else {
+            let (mut a_k, _) = rt.assemble_jacobian(&st, &temps[k]);
+            if a_k.factor().is_err() {
                 return Err("the thermal network equations are singular".into());
-            };
-            let lam = lu.solve_transpose(&rhs_adj);
+            }
+            let lam = a_k
+                .solve_transpose(&rhs_adj)
+                .map_err(|_| "the thermal network equations are singular".to_string())?;
             rt.accumulate_step_grads(&lam, &temps[k], t1, &mut grads);
             if k > 1 {
                 for i in 0..n {
@@ -2623,13 +2730,15 @@ impl Runtime {
 
     /// Assembles the linear system of the step linearized at the node temperatures `tt` (backward Euler, or the
     /// steady balance): A·x = rhs, with A·tt − rhs the residual of the nonlinear balance at `tt` (radiation
-    /// T⁴, reactions and capillary-limited heat pipes are linearized with their exact tangents at `tt`).
-    fn assemble(&self, st: &Step, tt: &[f64]) -> (Mat, Vec<f64>) {
+    /// T⁴, reactions and capillary-limited heat pipes are linearized with their exact tangents at `tt`),
+    /// reusing the pre-allocated matrix `a` (dense below `n = 32`, `faer` CSC sparse with cached `SymbolicLu`
+    /// above) and `rhs` buffer.
+    fn assemble_into(&self, st: &Step, tt: &[f64], a: &mut CircuitMatrix, rhs: &mut [f64]) {
         let n = self.nodes.len();
         let t1 = st.t1;
         let unknown = |i: usize| self.nodes[i].fixed.is_none();
-        let mut a = Mat::zeros(n);
-        let mut rhs = vec![0.0; n];
+        a.clear();
+        rhs.fill(0.0);
         for i in 0..n {
             if !unknown(i) {
                 a.add(i, i, 1.0);
@@ -2736,7 +2845,7 @@ impl Runtime {
             }
             // heat pipe: exact tangent linearization q(ΔT) = g·(T_a − T_b) + q_off
             // (zero tangent in A and explicit ±q_max in rhs when saturated on the capillary plateau)
-            if let Some(h) = self.hp.iter().find(|h| h.link == li) {
+            if let Some(h) = self.hp_of(li) {
                 let (g, q_off, _) = h.tangent(tv(l.a), tv(l.b));
                 let ta_known = match l.a {
                     End::Node(i) if unknown(i) => None,
@@ -2806,14 +2915,22 @@ impl Runtime {
                 rhs[j] -= g * (bb - ba);
             }
         }
-        (a, rhs)
+        let _ = a.ensure_csc();
     }
 
     /// Backward Euler step of length `dt` to `t1` (None: steady state). The nonlinear terms (radiation T⁴,
     /// reactions, the capillary limit of heat pipes) are solved by Newton iteration with backtracking line
     /// search on the residual of the heat balance; a step that does not converge is an error.
     pub(crate) fn solve(&mut self, t1: f64, dt: Option<f64>) -> Result<(), String> {
+        let mut sc = std::mem::take(&mut self.scratch);
+        let res = self.solve_with_scratch(t1, dt, &mut sc);
+        self.scratch = sc;
+        res
+    }
+
+    fn solve_with_scratch(&mut self, t1: f64, dt: Option<f64>, sc: &mut SolveScratch) -> Result<(), String> {
         let n = self.nodes.len();
+        sc.ensure_size(n, self.sources.len(), self.ext.len(), self.links.len());
         for nd in self.nodes.iter_mut() {
             if let Some(f) = &nd.fixed {
                 nd.t = f.eval(t1);
@@ -2828,25 +2945,27 @@ impl Runtime {
         }
         // heat input of sources and circuit components per node (reactions on lumped nodes follow in the iteration;
         // those on FE surfaces were advanced in `before`)
-        let mut q_in = vec![0.0; n];
+        sc.q_in.fill(0.0);
         for s in self.sources.iter_mut() {
             if s.rx.is_none() {
                 s.q = s.p.eval(t1);
                 if let End::Node(i) = s.at {
-                    q_in[i] += s.q;
+                    sc.q_in[i] += s.q;
                 }
             }
         }
-        let k0: Vec<f64> = self.sources.iter().map(|s| s.rx.as_ref().map_or(0.0, |rx| rx.k_at(self.temp(s.at, t1)))).collect();
+        for (dst, s) in sc.k0.iter_mut().zip(&self.sources) {
+            *dst = s.rx.as_ref().map_or(0.0, |rx| rx.k_at(self.temp(s.at, t1)));
+        }
         for a in &self.attach {
             if let End::Node(i) = a.at {
-                q_in[i] += a.p;
+                sc.q_in[i] += a.p;
             }
         }
         // pump losses heat the fluid leaving the stream
         for l in &self.links {
             if let (Path::Adv(_), End::Node(i)) = (l.path, l.b) {
-                q_in[i] += l.heat;
+                sc.q_in[i] += l.heat;
             }
         }
         // energy debts of the FE surfaces of the last step: the node gives up what the surface gained beyond it
@@ -2855,17 +2974,31 @@ impl Runtime {
                 for k in 0..2 {
                     let other = if k == 0 { l.b } else { l.a };
                     if let End::Node(j) = other {
-                        q_in[j] -= l.debt[k] / h;
+                        sc.q_in[j] -= l.debt[k] / h;
                     }
                     l.debt[k] = 0.0;
                 }
             }
         }
-        let old: Vec<f64> = self.nodes.iter().map(|x| x.t).collect();
+        for (dst, nd) in sc.old.iter_mut().zip(&self.nodes) {
+            *dst = nd.t;
+        }
+        sc.tt.copy_from_slice(&sc.old);
         let nonlinear = self.links.iter().any(|l| l.rad) || !self.hp.is_empty() || !self.pcms.is_empty() || self.sources.iter().any(|s| s.rx.is_some() && matches!(s.at, End::Node(_)));
-        let st = Step { t1, dt, old: &old, q_in: &q_in, k0: &k0 };
-        let mut tt = old.clone();
-        let (mut a, mut rhs) = self.assemble(&st, &tt);
+        let st = Step { t1, dt, old: &sc.old, q_in: &sc.q_in, k0: &sc.k0 };
+        let a_cur = sc.a_cur.as_mut().unwrap();
+        let a_trial = sc.a_trial.as_mut().unwrap();
+        let a_best = sc.a_best.as_mut().unwrap();
+        self.assemble_into(&st, &sc.tt, a_cur, &mut sc.rhs_cur);
+        if nonlinear && a_cur.is_sparse() {
+            // Share the freshly built CSC pattern and Arc-backed SymbolicLu with Armijo scratch matrices.
+            if !a_trial.has_pattern() {
+                a_trial.copy_pattern_from(a_cur);
+            }
+            if !a_best.has_pattern() {
+                a_best.copy_pattern_from(a_cur);
+            }
+        }
         let mut dev = 0.0;
         let mut converged = false;
         let mut stall_count: usize = 0;
@@ -2875,61 +3008,81 @@ impl Runtime {
         for _ in 0..NEWTON_MAX {
             self.iterations += 1;
             if !nonlinear {
-                let Some(lu) = Lu::factor(&a) else { return Err("the thermal network equations are singular".into()) };
-                let x = lu.solve(&rhs);
-                if x.iter().any(|v| !v.is_finite()) {
+                if a_cur.factor().is_err() {
+                    return Err("the thermal network equations are singular".into());
+                }
+                if a_cur.solve_into(&sc.rhs_cur, &mut sc.x).is_err() || sc.x.iter().any(|v| !v.is_finite()) {
                     return Err("the thermal network solution is not finite (check the heat inputs and conductances)".into());
                 }
-                tt = x;
+                sc.tt.copy_from_slice(&sc.x);
                 converged = true;
                 break;
             }
-            let ax = a.mul_vec(&tt);
-            let neg_f: Vec<f64> = rhs.iter().zip(&ax).map(|(b, y)| b - y).collect();
-            let r0 = neg_f.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let has_neg_diag = (0..n).any(|i| self.nodes[i].fixed.is_none() && a.at(i, i) <= 0.0);
-            let lu_exact = if !has_neg_diag && stall_count < 2 { Lu::factor(&a) } else { None };
-            let (x, delta, used_ptc) = if let Some(lu) = lu_exact {
-                let x = lu.solve(&rhs);
-                let delta: Vec<f64> = x.iter().zip(&tt).map(|(p, q)| p - q).collect();
-                (x, delta, false)
+            a_cur.mul_vec_into(&sc.tt, &mut sc.ax);
+            let mut r0_sq = 0.0;
+            for i in 0..n {
+                let d = sc.rhs_cur[i] - sc.ax[i];
+                sc.neg_f[i] = d;
+                r0_sq += d * d;
+            }
+            let r0 = r0_sq.sqrt();
+            let has_neg_diag = (0..n).any(|i| self.nodes[i].fixed.is_none() && a_cur.diag(i) <= 0.0);
+            let exact_ok = if !has_neg_diag && stall_count < 2 && a_cur.factor().is_ok() {
+                a_cur.solve_into(&sc.rhs_cur, &mut sc.x).is_ok()
+            } else {
+                false
+            };
+            let used_ptc = if exact_ok {
+                for i in 0..n {
+                    sc.delta[i] = sc.x[i] - sc.tt[i];
+                }
+                false
             } else {
                 // Pseudo-transient continuation (PTC) / M-matrix diagonal regularization:
                 // on the unstable negative-slope branch of an Arrhenius S-curve (A_ii <= 0),
                 // near a singular fold (F' = 0), or during a Newton limit cycle (stall_count >= 2),
                 // restoring positive diagonal dominance keeps delta aligned with the physical
                 // heat-balance direction -F(T) so the iterate smoothly crosses the fold.
-                let mut a_reg = a.clone();
+                a_cur.save_diag(&mut sc.diag_saved);
+                a_cur.row_off_diag_abs_sums(&mut sc.off_sums);
                 for i in 0..n {
                     if self.nodes[i].fixed.is_some() {
                         continue;
                     }
-                    let off_sum: f64 = (0..n).filter(|&j| j != i).map(|j| a.at(i, j).abs()).sum();
+                    let d_cur = sc.diag_saved[i];
                     let d_base = match st.dt {
                         Some(h) => (self.nodes[i].c + C_MIN) / h,
-                        None => a.at(i, i).abs().max(1.0),
+                        None => d_cur.abs().max(1.0),
                     };
-                    let d_cur = a_reg.at(i, i);
-                    let d_min = off_sum + 0.25 * d_base;
+                    let d_min = sc.off_sums[i] + 0.25 * d_base;
                     if d_cur < d_min {
-                        a_reg.set(i, i, d_min + ptc_alpha * d_base);
+                        a_cur.set(i, i, d_min + ptc_alpha * d_base);
                     } else if stall_count >= 2 {
-                        a_reg.set(i, i, d_cur + ptc_alpha.max(0.5) * d_base);
+                        a_cur.set(i, i, d_cur + ptc_alpha.max(0.5) * d_base);
                     }
                 }
-                let Some(lu) = Lu::factor(&a_reg) else { return Err("the thermal network equations are singular".into()) };
-                let delta = lu.solve(&neg_f);
-                let x: Vec<f64> = tt.iter().zip(&delta).map(|(t, d)| t + d).collect();
-                (x, delta, true)
+                if a_cur.factor().is_err() {
+                    a_cur.restore_diag(&sc.diag_saved);
+                    return Err("the thermal network equations are singular".into());
+                }
+                let solve_res = a_cur.solve_into(&sc.neg_f, &mut sc.delta);
+                a_cur.restore_diag(&sc.diag_saved);
+                if solve_res.is_err() {
+                    return Err("the thermal network solution is not finite (check the heat inputs and conductances)".into());
+                }
+                for i in 0..n {
+                    sc.x[i] = sc.tt[i] + sc.delta[i];
+                }
+                true
             };
-            if x.iter().any(|v| !v.is_finite()) || delta.iter().any(|v| !v.is_finite()) {
+            if sc.x.iter().any(|v| !v.is_finite()) || sc.delta.iter().any(|v| !v.is_finite()) {
                 return Err("the thermal network solution is not finite (check the heat inputs and conductances)".into());
             }
-            dev = delta.iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+            dev = sc.delta.iter().fold(0.0, |m: f64, d| m.max(d.abs()));
             last_used_ptc = used_ptc;
             last_r = r0;
             if dev < 1e-7 && (!used_ptc || r0 <= 1e-10) {
-                tt = x;
+                sc.tt.copy_from_slice(&sc.x);
                 converged = true;
                 break;
             }
@@ -2937,7 +3090,7 @@ impl Runtime {
             // Prevents steep T^4 radiation tangents (e.g. T_0 = 300 K -> T_eq = 20,000 K, raw step ~1.5e9 K)
             // from exhausting the backtracking budget above T_CEIL while still rejecting unreachable T > T_CEIL.
             let mut lam0 = 1.0_f64;
-            for (i, (&t, &d)) in tt.iter().zip(&delta).enumerate() {
+            for (i, (&t, &d)) in sc.tt.iter().zip(&sc.delta).enumerate() {
                 if d > 0.0 && t + lam0 * d > T_CEIL {
                     if t >= T_CEIL * (1.0 - 1e-6) && d > 1.0 {
                         return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", t + d));
@@ -2952,71 +3105,92 @@ impl Runtime {
             }
             // Backtracking Armijo line search on the residual of the balance starting from lam0.
             let mut lam = lam0;
-            let mut next = None;
-            let mut best: Option<(f64, Vec<f64>, Mat, Vec<f64>)> = None;
+            let mut accepted = false;
+            let mut have_best = false;
+            let mut best_r = f64::INFINITY;
             for _ in 0..16 {
-                let trial: Vec<f64> = tt
-                    .iter()
-                    .zip(&delta)
-                    .map(|(&t, &d)| {
-                        let v = t + lam * d;
-                        if t <= T_FLOOR + 1e-9 && d < 0.0 { v.max(T_FLOOR) } else { v }
-                    })
-                    .collect();
-                if trial.iter().all(|v| v.is_finite() && *v >= T_FLOOR && *v <= T_CEIL) {
-                    let (a2, rhs2) = self.assemble(&st, &trial);
-                    let r = residual(&a2, &rhs2, &trial);
+                let mut valid = true;
+                for i in 0..n {
+                    let t = sc.tt[i];
+                    let d = sc.delta[i];
+                    let v = t + lam * d;
+                    let tv = if t <= T_FLOOR + 1e-9 && d < 0.0 { v.max(T_FLOOR) } else { v };
+                    sc.trial[i] = tv;
+                    if !(tv.is_finite() && tv >= T_FLOOR && tv <= T_CEIL) {
+                        valid = false;
+                    }
+                }
+                if valid {
+                    self.assemble_into(&st, &sc.trial, a_trial, &mut sc.rhs_trial);
+                    let r = residual_with_buf(a_trial, &sc.rhs_trial, &sc.trial, &mut sc.ax);
                     if r.is_finite() {
                         if r <= (1.0 - 1e-4 * lam) * r0 {
-                            next = Some((trial, a2, rhs2));
+                            accepted = true;
                             break;
                         }
-                        if best.as_ref().is_none_or(|b| r < b.0) {
-                            best = Some((r, trial, a2, rhs2));
+                        if !have_best || r < best_r {
+                            best_r = r;
+                            have_best = true;
+                            std::mem::swap(&mut sc.trial, &mut sc.best_trial);
+                            std::mem::swap(a_trial, a_best);
+                            std::mem::swap(&mut sc.rhs_trial, &mut sc.rhs_best);
                         }
                     }
                 }
                 lam *= 0.5;
             }
-            let (trial, a2, rhs2) = if let Some(n) = next {
+            if accepted {
                 stall_count = 0;
                 ptc_alpha *= 0.5;
                 if ptc_alpha < 1e-3 {
                     ptc_alpha = 0.0;
                 }
-                n
+                std::mem::swap(&mut sc.tt, &mut sc.trial);
+                std::mem::swap(a_cur, a_trial);
+                std::mem::swap(&mut sc.rhs_cur, &mut sc.rhs_trial);
             } else if used_ptc && has_neg_diag {
                 // Crossing the negative-slope branch of an Arrhenius S-curve temporarily increases ||F||
                 // before reaching the upper burnout root; advance along the feasible PTC step.
-                let trial: Vec<f64> = tt.iter().zip(&delta).map(|(&t, &d)| (t + lam0 * d).max(T_FLOOR)).collect();
-                if let Some(i) = trial.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
-                    return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", trial[i]));
+                for i in 0..n {
+                    sc.trial[i] = (sc.tt[i] + lam0 * sc.delta[i]).max(T_FLOOR);
                 }
-                let (a2, rhs2) = self.assemble(&st, &trial);
-                (trial, a2, rhs2)
+                if let Some(i) = sc.trial.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
+                    return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", sc.trial[i]));
+                }
+                self.assemble_into(&st, &sc.trial, a_trial, &mut sc.rhs_trial);
+                std::mem::swap(&mut sc.tt, &mut sc.trial);
+                std::mem::swap(a_cur, a_trial);
+                std::mem::swap(&mut sc.rhs_cur, &mut sc.rhs_trial);
             } else {
                 stall_count += 1;
                 if stall_count >= 2 {
                     ptc_alpha = if ptc_alpha == 0.0 { 0.5 } else { (ptc_alpha * 2.0).min(1e4) };
                 }
-                if stall_count == 1 && !used_ptc && x.iter().all(|v| v.is_finite() && *v >= T_FLOOR && *v <= T_CEIL) {
-                    let (a2, rhs2) = self.assemble(&st, &x);
-                    (x, a2, rhs2)
-                } else if let Some((_, trial, a2, rhs2)) = best {
-                    (trial, a2, rhs2)
+                if stall_count == 1 && !used_ptc && sc.x.iter().all(|v| v.is_finite() && *v >= T_FLOOR && *v <= T_CEIL) {
+                    self.assemble_into(&st, &sc.x, a_trial, &mut sc.rhs_trial);
+                    sc.tt.copy_from_slice(&sc.x);
+                    std::mem::swap(a_cur, a_trial);
+                    std::mem::swap(&mut sc.rhs_cur, &mut sc.rhs_trial);
+                } else if have_best {
+                    std::mem::swap(&mut sc.tt, &mut sc.best_trial);
+                    std::mem::swap(a_cur, a_best);
+                    std::mem::swap(&mut sc.rhs_cur, &mut sc.rhs_best);
                 } else {
-                    let trial: Vec<f64> = tt.iter().zip(&delta).map(|(&t, &d)| t + lam0 * d).collect();
-                    if let Some(i) = trial.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
-                        return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", trial[i]));
+                    for i in 0..n {
+                        sc.trial[i] = sc.tt[i] + lam0 * sc.delta[i];
                     }
-                    let trial: Vec<f64> = trial.into_iter().map(|v| v.max(T_FLOOR)).collect();
-                    let (a2, rhs2) = self.assemble(&st, &trial);
-                    (trial, a2, rhs2)
+                    if let Some(i) = sc.trial.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
+                        return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", sc.trial[i]));
+                    }
+                    for v in sc.trial.iter_mut() {
+                        *v = v.max(T_FLOOR);
+                    }
+                    self.assemble_into(&st, &sc.trial, a_trial, &mut sc.rhs_trial);
+                    std::mem::swap(&mut sc.tt, &mut sc.trial);
+                    std::mem::swap(a_cur, a_trial);
+                    std::mem::swap(&mut sc.rhs_cur, &mut sc.rhs_trial);
                 }
-            };
-            tt = trial;
-            a = a2;
-            rhs = rhs2;
+            }
         }
         if !converged {
             if dev > 1e-3 || (last_used_ptc && last_r > 1e-6) {
@@ -3024,21 +3198,21 @@ impl Runtime {
             }
             self.nonconv += 1;
         }
-        if let Some(i) = tt.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
-            return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", tt[i]));
+        if let Some(i) = sc.tt.iter().position(|v| !v.is_finite() || *v > T_CEIL) {
+            return Err(format!("a thermal node reaches {:.3e} K at t = {t1:.4} s (node {i}): the heat input has no way out (add a heat sink or a heat capacity)", sc.tt[i]));
         }
-        for (nd, t) in self.nodes.iter_mut().zip(&tt) {
+        for (nd, t) in self.nodes.iter_mut().zip(&sc.tt) {
             nd.t = *t;
         }
         // phase-change masses: liquid fraction and enthalpy at the end of the step
         for pc in self.pcms.iter_mut() {
-            pc.commit(old[pc.node], tt[pc.node]);
+            pc.commit(sc.old[pc.node], sc.tt[pc.node]);
         }
         // reactions on lumped nodes: conversion advanced to the end of the step
         for (k, s) in self.sources.iter_mut().enumerate() {
             if let (Some(rx), End::Node(i)) = (s.rx.as_mut(), s.at) {
-                s.q = rx.commit(tt[i], k0[k], dt);
-                q_in[i] += s.q;
+                s.q = rx.commit(sc.tt[i], sc.k0[k], dt);
+                sc.q_in[i] += s.q;
             }
         }
         // heat pipes: state of the converged solution
@@ -3049,27 +3223,28 @@ impl Runtime {
             self.hp[k].limited = limited;
             self.links[li].path = Path::Lin(g);
         }
-        let ext_out: Vec<f64> = self
-            .ext
-            .iter()
-            .map(|e| e.g * (self.temp(e.at, t1) - e.t_f) + e.q + e.cross.iter().map(|&(j, g)| self.ext.get(j).map_or(0.0, |x| g * self.temp(x.at, t1))).sum::<f64>())
-            .collect();
-        for (e, q) in self.ext.iter_mut().zip(ext_out) {
+        for (dst, e) in sc.ext_out.iter_mut().zip(&self.ext) {
+            *dst = e.g * (self.temp(e.at, t1) - e.t_f)
+                + e.q
+                + e.cross
+                    .iter()
+                    .map(|&(j, g)| self.ext.get(j).map_or(0.0, |x| g * self.temp(x.at, t1)))
+                    .sum::<f64>();
+        }
+        for (e, &q) in self.ext.iter_mut().zip(&sc.ext_out) {
             e.out = q;
         }
         // heat flows of the paths at the new temperatures, reactions of fixed temperatures
-        let mut flows: Vec<f64> = vec![];
-        for l in &self.links {
-            let q = match l.path {
+        for (dst, l) in sc.flows.iter_mut().zip(&self.links) {
+            *dst = match l.path {
                 Path::Lin(g) => g * (self.end_temp(l, l.a, t1) - self.end_temp(l, l.b, t1)),
                 Path::Rad(k) => k * (self.end_t4(l, l.a, t1) - self.end_t4(l, l.b, t1)),
                 // enthalpy flow of the stream relative to 0 °C: ṁ·c_p·(T_in − 273.15 K)
                 Path::Adv(k) => k * l.speed.eval(t1).max(0.0) * (self.end_temp(l, l.a, t1) - K0),
             };
-            flows.push(q);
         }
-        for (l, q) in self.links.iter_mut().zip(&flows) {
-            l.q = *q;
+        for (l, &q) in self.links.iter_mut().zip(&sc.flows) {
+            l.q = q;
         }
         for f in self.fixed.iter_mut() {
             // heat absorbed by the fixed temperature: what the paths carry into its node minus what sources put in
@@ -3092,7 +3267,7 @@ impl Runtime {
                         f.q -= q;
                     }
                 }
-                f.q += q_in[i];
+                f.q += sc.q_in[i];
                 for e in &self.ext {
                     if e.at == End::Node(i) {
                         f.q -= e.out;
@@ -3382,8 +3557,8 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
                 // an open fluid / environment interface is a fixed temperature
                 "th_convection" if interface == "surface" && !nets.wired(*id, "fluid") => sink[g] = true,
                 "th_radiation" if interface == "surface" && !nets.wired(*id, "env") => sink[g] = true,
-                // CFD bodies exchange heat only in the Transient study
-                "cfd_body" => sink[g] |= transient,
+                // CFD bodies exchange heat in Transient studies, or in Static studies when driven by topopt_fluid_cht
+                "cfd_body" => sink[g] |= transient || crate::topopt::map_extract::is_wired_to_topopt(p, *id),
                 // a thermoelectric module with one open side conducts to the ambient of the circuit setup
                 "el_peltier" if (interface == "hot" && !nets.wired(*id, "cold")) || (interface == "cold" && !nets.wired(*id, "hot")) => {
                     heated[g] = true;
@@ -3680,5 +3855,169 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_grid_runtime(nx: usize, ny: usize) -> Runtime {
+        let n = nx * ny;
+        let mut nodes = Vec::with_capacity(n);
+        for i in 0..n {
+            let fixed = if i == 0 {
+                Some(FnSpec::Const { v: 300.0 })
+            } else if i == n - 1 {
+                Some(FnSpec::Const { v: 350.0 })
+            } else {
+                None
+            };
+            nodes.push(Node {
+                t: if i == 0 { 300.0 } else if i == n - 1 { 350.0 } else { 315.0 },
+                c: 50.0 + (i % 7) as f64 * 10.0,
+                fixed,
+            });
+        }
+        let make_link = |a: End, b: End, path: Path, rad: bool| Link {
+            comp: String::new(),
+            kind: if rad { "th_radiation" } else { "th_conduction" },
+            path,
+            a,
+            b,
+            free: FnSpec::Const { v: 295.0 },
+            fn_a: -1,
+            fn_b: -1,
+            q: 0.0,
+            e: 0.0,
+            rad,
+            speed: FnSpec::Const { v: 1.0 },
+            lpm: 0.0,
+            heat: 0.0,
+            leader: String::new(),
+            env: [0.0; 2],
+            debt: [0.0; 2],
+        };
+        let mut links = Vec::new();
+        let mut hp = Vec::new();
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = y * nx + x;
+                if x + 1 < nx {
+                    let j = i + 1;
+                    links.push(make_link(End::Node(i), End::Node(j), Path::Lin(2.5 + 0.1 * (i % 5) as f64), false));
+                }
+                if y + 1 < ny {
+                    let j = i + nx;
+                    if i == nx + 2 {
+                        let li = links.len();
+                        hp.push(HeatPipe {
+                            link: li,
+                            g: 40.0,
+                            g_off: 0.5,
+                            q_max: 25.0,
+                            t_min: 280.0,
+                            t_max: 600.0,
+                            limited: false,
+                            g_op: 40.0,
+                        });
+                        links.push(make_link(End::Node(i), End::Node(j), Path::Lin(40.0), false));
+                    } else {
+                        links.push(make_link(End::Node(i), End::Node(j), Path::Lin(1.8), false));
+                    }
+                }
+                if (x + y) % 4 == 0 && i > 0 && i + 1 < n {
+                    links.push(make_link(End::Node(i), End::Free, Path::Rad(0.8 * SIGMA * 0.05), true));
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        for idx in [5usize, 18, 31, 40] {
+            if idx < n {
+                sources.push(Source {
+                    comp: format!("src_{idx}"),
+                    at: End::Node(idx),
+                    p: FnSpec::Const { v: 12.0 + (idx as f64) * 0.5 },
+                    fn_q: -1,
+                    q: 0.0,
+                    rx: None,
+                });
+            }
+        }
+        let mut rt = Runtime {
+            nodes,
+            surfs: vec![],
+            links,
+            sources,
+            fixed: vec![],
+            attach: vec![],
+            masses: vec![],
+            out: vec![],
+            t: 0.0,
+            iterations: 0,
+            nonconv: 0,
+            hp_unsettled: false,
+            pure: true,
+            ends: HashMap::new(),
+            ext: vec![],
+            hp,
+            hp_for_link: vec![],
+            pumps: vec![],
+            pcms: vec![],
+            pcm_groups: vec![],
+            pcm_links: vec![],
+            conv: vec![],
+            saved_fn: HashMap::new(),
+            saved_h: HashMap::new(),
+            live_locked: std::collections::HashSet::new(),
+            h_prev: 0.0,
+            err_prev: 0.0,
+            last_bond_err: 0.0,
+            last_bond_scale: 0.0,
+            scratch: SolveScratch::default(),
+        };
+        rt.rebuild_hp_index();
+        rt
+    }
+
+    #[test]
+    fn sparse_thermal_net_matches_dense_reference() {
+        // 8x6 = 48-node nonlinear network (>= THERMAL_SPARSE_THRESHOLD = 32) with conduction,
+        // T^4 radiation, capillary-limited heat pipe, and fixed-T boundaries.
+        let mut rt_sparse = build_grid_runtime(8, 6);
+        let mut rt_dense = rt_sparse.clone();
+        rt_dense.scratch.sparse_threshold = usize::MAX;
+
+        // 1. Transient steps
+        for step in 1..=5 {
+            let t1 = step as f64 * 2.0;
+            rt_sparse.solve(t1, Some(2.0)).unwrap();
+            rt_dense.solve(t1, Some(2.0)).unwrap();
+            let max_diff = rt_sparse
+                .nodes
+                .iter()
+                .zip(&rt_dense.nodes)
+                .map(|(a, b)| (a.t - b.t).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_diff < 1e-11, "transient step {step} sparse vs dense diff {max_diff:e}");
+        }
+        assert!(rt_sparse.scratch.a_cur.as_ref().unwrap().is_sparse());
+        assert!(!rt_dense.scratch.a_cur.as_ref().unwrap().is_sparse());
+        // Symbolic factorization should be built once and reused across steps/Newton iters
+        let total_sym = rt_sparse.scratch.a_cur.as_ref().unwrap().symbolic_builds()
+            + rt_sparse.scratch.a_trial.as_ref().unwrap().symbolic_builds()
+            + rt_sparse.scratch.a_best.as_ref().unwrap().symbolic_builds();
+        assert_eq!(total_sym, 1);
+
+        // 2. Steady-state solve
+        rt_sparse.steady().unwrap();
+        rt_dense.steady().unwrap();
+        let max_ss_diff = rt_sparse
+            .nodes
+            .iter()
+            .zip(&rt_dense.nodes)
+            .map(|(a, b)| (a.t - b.t).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_ss_diff < 1e-11, "steady sparse vs dense diff {max_ss_diff:e}");
     }
 }

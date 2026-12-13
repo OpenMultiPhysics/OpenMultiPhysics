@@ -2529,6 +2529,143 @@ pub fn vbd_elem_metrics_kernel(
 
 // ------------------------------------------------------------------ GPU solver host wrapper
 
+/// Advances kinematic rigid-body collider poses from start-of-macro-step `base` to `t_sub` into
+/// `out` (24 floats/collider) on GPU so all VBD substeps execute in one uninterrupted command
+/// buffer without per-substep host uploads.
+#[cube(launch_unchecked)]
+pub fn vbd_advance_colliders_kernel(base: &[f32], out: &mut [f32], nc: u32, t_sub: f32) {
+    let cid_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(VBD_WORKGROUP) + UNIT_POS;
+    if cid_u32 >= nc {
+        terminate!();
+    }
+    let b = (cid_u32 as usize) * 24usize;
+    let cx0_hi = base[b];
+    let cy0_hi = base[b + 1usize];
+    let cz0_hi = base[b + 2usize];
+    let qw0 = base[b + 3usize];
+    let qx0 = base[b + 4usize];
+    let qy0 = base[b + 5usize];
+    let qz0 = base[b + 6usize];
+    let vx = base[b + 7usize];
+    let vy = base[b + 8usize];
+    let vz = base[b + 9usize];
+    let wx = base[b + 10usize];
+    let wy = base[b + 11usize];
+    let wz = base[b + 12usize];
+    let cx0_lo = base[b + 18usize];
+    let cy0_lo = base[b + 19usize];
+    let cz0_lo = base[b + 20usize];
+
+    let (cx_hi, cx_lo) = accum_hi_lo(cx0_hi, cx0_lo, vx * t_sub);
+    let (cy_hi, cy_lo) = accum_hi_lo(cy0_hi, cy0_lo, vy * t_sub);
+    let (cz_hi, cz_lo) = accum_hi_lo(cz0_hi, cz0_lo, vz * t_sub);
+
+    let mut qw = qw0;
+    let mut qx = qx0;
+    let mut qy = qy0;
+    let mut qz = qz0;
+    if t_sub != 0.0_f32 {
+        let w2 = wx * wx + wy * wy + wz * wz;
+        if w2 > 1.0e-20_f32 {
+            let wn = w2.sqrt();
+            let half_th = 0.5_f32 * wn * t_sub;
+            let c = if half_th.abs() < 1.0e-3_f32 {
+                let h2 = half_th * half_th;
+                1.0_f32 - 0.5_f32 * h2
+            } else {
+                half_th.cos()
+            };
+            let s_over_w = if half_th.abs() < 1.0e-3_f32 {
+                let h2 = half_th * half_th;
+                0.5_f32 * t_sub * (1.0_f32 - h2 / 6.0_f32)
+            } else {
+                half_th.sin() / wn
+            };
+            let dqw = c;
+            let dqx = s_over_w * wx;
+            let dqy = s_over_w * wy;
+            let dqz = s_over_w * wz;
+            let nqw = dqw * qw0 - dqx * qx0 - dqy * qy0 - dqz * qz0;
+            let nqx = dqw * qx0 + dqx * qw0 + dqy * qz0 - dqz * qy0;
+            let nqy = dqw * qy0 - dqx * qz0 + dqy * qw0 + dqz * qx0;
+            let nqz = dqw * qz0 + dqx * qy0 - dqy * qx0 + dqz * qw0;
+            let qn = (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz)
+                .sqrt()
+                .max(1.0e-12_f32);
+            let inv_q = 1.0_f32 / qn;
+            qw = nqw * inv_q;
+            qx = nqx * inv_q;
+            qy = nqy * inv_q;
+            qz = nqz * inv_q;
+        }
+    }
+
+    out[b] = cx_hi;
+    out[b + 1usize] = cy_hi;
+    out[b + 2usize] = cz_hi;
+    out[b + 3usize] = qw;
+    out[b + 4usize] = qx;
+    out[b + 5usize] = qy;
+    out[b + 6usize] = qz;
+    out[b + 7usize] = vx;
+    out[b + 8usize] = vy;
+    out[b + 9usize] = vz;
+    out[b + 10usize] = wx;
+    out[b + 11usize] = wy;
+    out[b + 12usize] = wz;
+    out[b + 13usize] = base[b + 13usize];
+    out[b + 14usize] = base[b + 14usize];
+    out[b + 15usize] = base[b + 15usize];
+    out[b + 16usize] = base[b + 16usize];
+    out[b + 17usize] = base[b + 17usize];
+    out[b + 18usize] = cx_lo;
+    out[b + 19usize] = cy_lo;
+    out[b + 20usize] = cz_lo;
+    out[b + 21usize] = 0.0_f32;
+    out[b + 22usize] = 0.0_f32;
+    out[b + 23usize] = 0.0_f32;
+}
+
+fn pack_colliders_base(colliders: &[Collider], origin: [f64; 3], out: &mut [f32]) {
+    for (cid, col) in colliders.iter().enumerate() {
+        let b = cid * 24;
+        let rx = col.pos[0] - origin[0];
+        let ry = col.pos[1] - origin[1];
+        let rz = col.pos[2] - origin[2];
+        let cx_hi = rx as f32;
+        let cy_hi = ry as f32;
+        let cz_hi = rz as f32;
+        let cx_lo = (rx - cx_hi as f64) as f32;
+        let cy_lo = (ry - cy_hi as f64) as f32;
+        let cz_lo = (rz - cz_hi as f64) as f32;
+        out[b] = cx_hi;
+        out[b + 1] = cy_hi;
+        out[b + 2] = cz_hi;
+        out[b + 3] = col.quat[0] as f32;
+        out[b + 4] = col.quat[1] as f32;
+        out[b + 5] = col.quat[2] as f32;
+        out[b + 6] = col.quat[3] as f32;
+        out[b + 7] = col.vel[0] as f32;
+        out[b + 8] = col.vel[1] as f32;
+        out[b + 9] = col.vel[2] as f32;
+        out[b + 10] = col.angvel[0] as f32;
+        out[b + 11] = col.angvel[1] as f32;
+        out[b + 12] = col.angvel[2] as f32;
+        out[b + 13] = (col.kind as u32) as f32;
+        out[b + 14] = col.dims[0] as f32;
+        out[b + 15] = col.dims[1] as f32;
+        out[b + 16] = col.dims[2] as f32;
+        out[b + 17] = col.friction as f32;
+        out[b + 18] = cx_lo;
+        out[b + 19] = cy_lo;
+        out[b + 20] = cz_lo;
+        out[b + 21] = 0.0;
+        out[b + 22] = 0.0;
+        out[b + 23] = 0.0;
+    }
+}
+
+#[cfg(test)]
 fn quat_advance_f64(q: [f64; 4], w: [f64; 3], dt: f64) -> [f64; 4] {
     let wn = vnorm(w);
     let th = wn * dt;
@@ -2565,6 +2702,7 @@ pub struct GpuVbdSolver {
     vert_static_h: Handle,
     topo_u32_h: Handle,
     elem_f32_h: Handle,
+    colliders_base_h: Handle,
     colliders_h: Handle,
     sc_u32_h: Handle,
     readback_h: Handle,
@@ -2776,6 +2914,8 @@ impl GpuVbdSolver {
         let colliders_cap = 4usize;
         let wrench_cap = 4usize;
         let sc_u32_cap = (nv + 1 + 16).max(32);
+        let colliders_base_h =
+            HostStaging::upload_slice(&client, &vec![0.0_f32; 24 * colliders_cap]);
         let colliders_h = HostStaging::upload_slice(&client, &vec![0.0_f32; 24 * colliders_cap]);
         let sc_u32_h = HostStaging::upload_slice(&client, &vec![0u32; sc_u32_cap]);
         let readback_h = HostStaging::upload_slice(&client, &vec![0u32; 8 + 6 * wrench_cap]);
@@ -2801,6 +2941,7 @@ impl GpuVbdSolver {
             vert_static_h,
             topo_u32_h,
             elem_f32_h,
+            colliders_base_h,
             colliders_h,
             sc_u32_h,
             readback_h,
@@ -2933,8 +3074,9 @@ impl GpuVbdSolver {
 
         if nc > self.colliders_cap {
             self.colliders_cap = nc.next_power_of_two();
-            self.colliders_h =
-                HostStaging::upload_slice(&self.client, &vec![0.0_f32; 24 * self.colliders_cap]);
+            let zeros = vec![0.0_f32; 24 * self.colliders_cap];
+            self.colliders_base_h = HostStaging::upload_slice(&self.client, &zeros);
+            self.colliders_h = HostStaging::upload_slice(&self.client, &zeros);
         }
         if nc > self.wrench_cap {
             self.wrench_cap = nc.next_power_of_two();
@@ -3038,52 +3180,41 @@ impl GpuVbdSolver {
             }
         }
 
+        let any_moving_col = nc > 0
+            && colliders
+                .iter()
+                .any(|c| vnorm(c.vel) > 0.0 || vnorm(c.angvel) > 0.0);
+        if nc > 0 {
+            pack_colliders_base(colliders, self.origin, &mut self.col_buf);
+            let dst = if any_moving_col {
+                &self.colliders_base_h
+            } else {
+                &self.colliders_h
+            };
+            HostStaging::write_bytes(&self.client, dst, f32::as_bytes(&self.col_buf[..24 * nc]));
+        }
+        let (nc_count, nc_dim) = linear_dispatch_64((nc.max(1)) as u32);
+
         for sub in 0..substeps {
-            let t_sub = ((sub + 1) as f64) * (h as f64);
-            if nc > 0 {
-                for (cid, col) in colliders.iter().enumerate() {
-                    let p_sub = vadd(col.pos, vscale(col.vel, t_sub));
-                    let q_sub = quat_advance_f64(col.quat, col.angvel, t_sub);
-                    let b = cid * 24;
-                    let rx = p_sub[0] - self.origin[0];
-                    let ry = p_sub[1] - self.origin[1];
-                    let rz = p_sub[2] - self.origin[2];
-                    let cx_hi = rx as f32;
-                    let cy_hi = ry as f32;
-                    let cz_hi = rz as f32;
-                    let cx_lo = (rx - cx_hi as f64) as f32;
-                    let cy_lo = (ry - cy_hi as f64) as f32;
-                    let cz_lo = (rz - cz_hi as f64) as f32;
-                    self.col_buf[b] = cx_hi;
-                    self.col_buf[b + 1] = cy_hi;
-                    self.col_buf[b + 2] = cz_hi;
-                    self.col_buf[b + 3] = q_sub[0] as f32;
-                    self.col_buf[b + 4] = q_sub[1] as f32;
-                    self.col_buf[b + 5] = q_sub[2] as f32;
-                    self.col_buf[b + 6] = q_sub[3] as f32;
-                    self.col_buf[b + 7] = col.vel[0] as f32;
-                    self.col_buf[b + 8] = col.vel[1] as f32;
-                    self.col_buf[b + 9] = col.vel[2] as f32;
-                    self.col_buf[b + 10] = col.angvel[0] as f32;
-                    self.col_buf[b + 11] = col.angvel[1] as f32;
-                    self.col_buf[b + 12] = col.angvel[2] as f32;
-                    self.col_buf[b + 13] = (col.kind as u32) as f32;
-                    self.col_buf[b + 14] = col.dims[0] as f32;
-                    self.col_buf[b + 15] = col.dims[1] as f32;
-                    self.col_buf[b + 16] = col.dims[2] as f32;
-                    self.col_buf[b + 17] = col.friction as f32;
-                    self.col_buf[b + 18] = cx_lo;
-                    self.col_buf[b + 19] = cy_lo;
-                    self.col_buf[b + 20] = cz_lo;
-                    self.col_buf[b + 21] = 0.0;
-                    self.col_buf[b + 22] = 0.0;
-                    self.col_buf[b + 23] = 0.0;
+            if any_moving_col {
+                let t_sub = ((sub + 1) as f32) * h;
+                unsafe {
+                    vbd_advance_colliders_kernel::launch_unchecked(
+                        &self.client,
+                        nc_count.clone(),
+                        nc_dim,
+                        BufferArg::from_raw_parts(
+                            self.colliders_base_h.clone(),
+                            24 * self.colliders_cap,
+                        ),
+                        BufferArg::from_raw_parts(
+                            self.colliders_h.clone(),
+                            24 * self.colliders_cap,
+                        ),
+                        nc as u32,
+                        t_sub,
+                    );
                 }
-                HostStaging::write_bytes(
-                    &self.client,
-                    &self.colliders_h,
-                    f32::as_bytes(&self.col_buf[..24 * nc]),
-                );
             }
 
             unsafe {
@@ -3588,6 +3719,142 @@ mod tests {
                 gpu_tw[0][2] + gpu_tw[1][2],
                 cpu_tw[0][2] + cpu_tw[1][2]
             );
+        }
+    }
+
+    fn two_sum_host(a: f32, b: f32) -> (f32, f32) {
+        let s = a + b;
+        let v = s - a;
+        let e = (a - (s - v)) + (b - v);
+        (s, e)
+    }
+
+    fn accum_hi_lo_host(hi: f32, lo: f32, delta: f32) -> (f32, f32) {
+        let (s, e1) = two_sum_host(hi, delta);
+        two_sum_host(s, lo + e1)
+    }
+
+    /// Host mirror of `vbd_advance_colliders_kernel` for parity regression testing.
+    fn advance_collider_pose_host_f32(base: &[f32; 24], t_sub: f32) -> [f32; 24] {
+        let mut out = *base;
+        let (cx_hi, cx_lo) = accum_hi_lo_host(base[0], base[18], base[7] * t_sub);
+        let (cy_hi, cy_lo) = accum_hi_lo_host(base[1], base[19], base[8] * t_sub);
+        let (cz_hi, cz_lo) = accum_hi_lo_host(base[2], base[20], base[9] * t_sub);
+        out[0] = cx_hi;
+        out[1] = cy_hi;
+        out[2] = cz_hi;
+        out[18] = cx_lo;
+        out[19] = cy_lo;
+        out[20] = cz_lo;
+
+        let (qw0, qx0, qy0, qz0) = (base[3], base[4], base[5], base[6]);
+        let (wx, wy, wz) = (base[10], base[11], base[12]);
+        if t_sub != 0.0_f32 {
+            let w2 = wx * wx + wy * wy + wz * wz;
+            if w2 > 1.0e-20_f32 {
+                let wn = w2.sqrt();
+                let half_th = 0.5_f32 * wn * t_sub;
+                let c = if half_th.abs() < 1.0e-3_f32 {
+                    let h2 = half_th * half_th;
+                    1.0_f32 - 0.5_f32 * h2
+                } else {
+                    half_th.cos()
+                };
+                let s_over_w = if half_th.abs() < 1.0e-3_f32 {
+                    let h2 = half_th * half_th;
+                    0.5_f32 * t_sub * (1.0_f32 - h2 / 6.0_f32)
+                } else {
+                    half_th.sin() / wn
+                };
+                let (dqw, dqx, dqy, dqz) = (c, s_over_w * wx, s_over_w * wy, s_over_w * wz);
+                let nqw = dqw * qw0 - dqx * qx0 - dqy * qy0 - dqz * qz0;
+                let nqx = dqw * qx0 + dqx * qw0 + dqy * qz0 - dqz * qy0;
+                let nqy = dqw * qy0 - dqx * qz0 + dqy * qw0 + dqz * qx0;
+                let nqz = dqw * qz0 + dqx * qy0 - dqy * qx0 + dqz * qw0;
+                let inv_q = 1.0_f32
+                    / (nqw * nqw + nqx * nqx + nqy * nqy + nqz * nqz)
+                        .sqrt()
+                        .max(1.0e-12_f32);
+                out[3] = nqw * inv_q;
+                out[4] = nqx * inv_q;
+                out[5] = nqy * inv_q;
+                out[6] = nqz * inv_q;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn vbd_kinematic_collider_advance_matches_host_f64() {
+        let origin = [1000.0, -500.0, 2500.0];
+        let colliders = [
+            // Static
+            Collider {
+                id: 1,
+                kind: ColliderKind::Box,
+                pos: [1000.25, -499.75, 2500.1],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                vel: [0.0; 3],
+                angvel: [0.0; 3],
+                dims: [0.1, 0.2, 0.3],
+                friction: 0.5,
+            },
+            // Small angular velocity (Taylor branch) + translation
+            Collider {
+                id: 2,
+                kind: ColliderKind::Sphere,
+                pos: [1001.5, -500.2, 2499.8],
+                quat: [0.9238795325, 0.0, 0.3826834324, 0.0],
+                vel: [1.25, -0.75, 0.4],
+                angvel: [1e-4, -2e-4, 1.5e-4],
+                dims: [0.15, 0.0, 0.0],
+                friction: 0.3,
+            },
+            // Large angular velocity (sin/cos branch) + translation
+            Collider {
+                id: 3,
+                kind: ColliderKind::Cylinder,
+                pos: [999.1, -498.9, 2501.2],
+                quat: [0.5, 0.5, -0.5, 0.5],
+                vel: [-2.0, 3.5, -1.2],
+                angvel: [12.0, -7.5, 18.0],
+                dims: [0.08, 0.25, 2.0],
+                friction: 0.8,
+            },
+        ];
+        let mut packed = vec![0.0_f32; 24 * colliders.len()];
+        pack_colliders_base(&colliders, origin, &mut packed);
+
+        let dt = 0.02_f64;
+        let substeps = 16usize;
+        let h = (dt / (substeps as f64)) as f32;
+        for sub in 0..substeps {
+            let t_sub_f32 = ((sub + 1) as f32) * h;
+            let t_sub_f64 = ((sub + 1) as f64) * (h as f64);
+            for (cid, col) in colliders.iter().enumerate() {
+                let mut base = [0.0_f32; 24];
+                base.copy_from_slice(&packed[cid * 24..(cid + 1) * 24]);
+                let adv = advance_collider_pose_host_f32(&base, t_sub_f32);
+
+                let p_ref = vadd(col.pos, vscale(col.vel, t_sub_f64));
+                let q_ref = quat_advance_f64(col.quat, col.angvel, t_sub_f64);
+                for a in 0..3 {
+                    let got_rel = (adv[a] as f64) + (adv[18 + a] as f64);
+                    let exp_rel = p_ref[a] - origin[a];
+                    assert!(
+                        (got_rel - exp_rel).abs() < 1e-5,
+                        "cid={cid} sub={sub} axis={a}: got={got_rel} exp={exp_rel}"
+                    );
+                }
+                let q_dot = (adv[3] as f64) * q_ref[0]
+                    + (adv[4] as f64) * q_ref[1]
+                    + (adv[5] as f64) * q_ref[2]
+                    + (adv[6] as f64) * q_ref[3];
+                assert!(
+                    (1.0 - q_dot.abs()) < 1e-6,
+                    "cid={cid} sub={sub}: quat mismatch dot={q_dot}"
+                );
+            }
         }
     }
 }

@@ -31,6 +31,19 @@ use super::{ElemShape, FePart, Mesh, MeshParams, Shape, tet_volume};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Compact decimal / scientific formatter for mesh warning diagnostics.
+fn fmt_num(v: f64) -> String {
+    if v == 0.0 {
+        "0".into()
+    } else if v.abs() >= 1e5 || v.abs() < 1e-3 {
+        format!("{v:.4e}")
+    } else {
+        let s = format!("{v:.6}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        s.to_string()
+    }
+}
+
 pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     // imported volume mesh replaces the mesher
     if let Some(f) = part.features.iter().find(|f| matches!(f.shape, Shape::VolumeMesh { .. })) {
@@ -119,13 +132,13 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
     if used_min < first_min {
         m.warnings.push(format!(
             "the boundary was refined automatically to follow the geometry: minimum element size {} → {} (set the minimum size to keep this mesh without the extra passes)",
-            crate::model::fmt_num(first_min),
-            crate::model::fmt_num(pp.min_size)
+            fmt_num(first_min),
+            fmt_num(pp.min_size)
         ));
     }
     if q.bad() {
-        let at = q.worst.map(|w| format!(" (worst near ({}, {}, {}))", crate::model::fmt_num(w[0]), crate::model::fmt_num(w[1]), crate::model::fmt_num(w[2]))).unwrap_or_default();
-        let suggest = crate::model::fmt_num(pp.min_size.min(pp.size) * 0.4);
+        let at = q.worst.map(|w| format!(" (worst near ({}, {}, {}))", fmt_num(w[0]), fmt_num(w[1]), fmt_num(w[2]))).unwrap_or_default();
+        let suggest = fmt_num(pp.min_size.min(pp.size) * 0.4);
         let mut what: Vec<String> = vec![];
         if q.jagged > 0 {
             what.push(format!("{} of {} surface nodes and faces lie off the true surface by up to {:.0} % of the local element size", q.jagged, q.boundary, 100.0 * q.max_dev));
@@ -139,7 +152,7 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
         m.warnings.push(format!(
             "jagged boundary{at}: {}. The elements are too large for small features of the geometry (holes, fillets, thin walls, edges meeting at a small angle). {}",
             what.join("; "),
-            if hex { format!("Hexahedra are uniform: reduce the element size (e.g. ≤ {}) or use tetrahedra, which refine towards the boundary.", crate::model::fmt_num(pp.size * 0.4)) } else { format!("Reduce the minimum size (e.g. ≤ {suggest}) and the growth rate, or the element size.") }
+            if hex { format!("Hexahedra are uniform: reduce the element size (e.g. ≤ {}) or use tetrahedra, which refine towards the boundary.", fmt_num(pp.size * 0.4)) } else { format!("Reduce the minimum size (e.g. ≤ {suggest}) and the growth rate, or the element size.") }
         ));
     }
     m.jagged = q.frac;
@@ -3123,7 +3136,7 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
             if out.is_some() {
                 continue;
             }
-            return Err(format!("the part is too thin for hexahedra of size {}: no grid cell lies deeper than 0.4 element sizes inside it. Reduce the element size or use tetrahedra.", crate::model::fmt_num(h)));
+            return Err(format!("the part is too thin for hexahedra of size {}: no grid cell lies deeper than 0.4 element sizes inside it. Reduce the element size or use tetrahedra.", fmt_num(h)));
         }
         let (mut b, grid_of, ncore) = pillow_layer(&g, &core, solid, h);
         if super::cancelled() {
@@ -3238,7 +3251,7 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
             at_flat = at_flat.or(Some(centre()));
         }
     }
-    let near = |at: Option<V3>| at.map(|x| format!(" near ({}, {}, {})", crate::model::fmt_num(x[0]), crate::model::fmt_num(x[1]), crate::model::fmt_num(x[2]))).unwrap_or_default();
+    let near = |at: Option<V3>| at.map(|x| format!(" near ({}, {}, {})", fmt_num(x[0]), fmt_num(x[1]), fmt_num(x[2]))).unwrap_or_default();
     // an element that is invalid at a Gauss point gives a wrong (or negative) stiffness and mass: the model check turns this warning into an error
     if invalid > 0 {
         m.warnings.push(format!("invalid hexahedra: {invalid} hexahedra of the boundary layer{} have a non-positive Jacobian determinant at a Gauss point (the layer cannot follow a curved edge of the solid): use tetrahedra, or a finer mesh (smaller element size)", near(at_invalid)));
@@ -3247,7 +3260,7 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
         m.warnings.push(format!("flat hexahedron corners: {flat} hexahedra of the boundary layer{} have a flat corner (strongly distorted, still valid at the Gauss points): use tetrahedra, or a smaller element size", near(at_flat)));
     }
     if thin > 0 {
-        let w = thin_at.map(|x| format!(" (near ({}, {}, {}))", crate::model::fmt_num(x[0]), crate::model::fmt_num(x[1]), crate::model::fmt_num(x[2]))).unwrap_or_default();
+        let w = thin_at.map(|x| format!(" (near ({}, {}, {}))", fmt_num(x[0]), fmt_num(x[1]), fmt_num(x[2]))).unwrap_or_default();
         m.warnings.push(format!("{thin} grid cells of the part{w} are too thin for the hexahedral core and are not meshed: use tetrahedra or a smaller element size"));
     }
     if p.min_size < 0.99 * h {

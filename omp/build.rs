@@ -11,7 +11,7 @@
 //! Portable packages (`scripts/package.sh`) keep their shared libraries below `lib/<group>/`, so the executables get
 //! one relative rpath per group (Linux, macOS). Windows has no rpath: the executables delay-load the non-system DLLs
 //! they import directly (`/DELAYLOAD`) and `omp::platform::init()` puts `lib/<group>` on `PATH` before the first call.
-//! The Windows executables also carry the application icon (`assets/omp.ico`) as a resource.
+//! The Windows executables also carry the application icon (`../assets/omp.ico`) as a resource.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -63,11 +63,11 @@ fn mkl_rt_dll() -> Option<String> {
     panic!("MKL import library {} found, but the name of its DLL (mkl_rt*.dll) could not be determined", lib.display());
 }
 
-/// Windows: embeds `assets/omp.ico` (taskbar, Explorer, Alt-Tab) and version information into `omp.exe`.
+/// Windows: embeds `../assets/omp.ico` (taskbar, Explorer, Alt-Tab) and version information into `omp.exe`.
 #[cfg(windows)]
 fn embed_icon(manifest: &Path, out_dir: &Path, version: &str) {
-    let ico = manifest.join("assets/omp.ico");
-    println!("cargo:rerun-if-changed=assets/omp.ico");
+    let ico = manifest.parent().expect("workspace root").join("assets/omp.ico");
+    println!("cargo:rerun-if-changed=../assets/omp.ico");
     // the icon path is absolute: rc.exe does not resolve it against the script's folder
     let ico = ico.display().to_string().replace('\\', "/");
     let ver = version;
@@ -164,7 +164,7 @@ fn lbm_versions(root: &Path) -> (Option<String>, Option<String>) {
         {
             if let Some(idx) = v.find("version") {
                 cubecl_ver = extract_quoted(&v[idx..]);
-            } else {
+            } else if !v.contains("workspace") {
                 cubecl_ver = extract_quoted(v);
             }
         }
@@ -223,7 +223,7 @@ fn chrono_ref(root: &Path) -> Option<String> {
 /// the newest `vX.Y.Z` tag, written `X.Y.Z-rolling` on the `rolling` tag and on every commit that has no version tag
 /// of its own (the rolling build), and plain `X.Y.Z` on a version tag. `OMP_VERSION` overrides it; without git the
 /// crate version is used. Keep in sync with the version lines of `scripts/package.sh`.
-fn omp_version(manifest: &Path) -> String {
+fn omp_version(manifest: &Path, watch_git: bool) -> String {
     println!("cargo:rerun-if-env-changed=OMP_VERSION");
     if let Some(v) = env::var("OMP_VERSION").ok().map(|v| v.trim().trim_start_matches('v').to_string()).filter(|v| !v.is_empty()) {
         return v;
@@ -232,13 +232,15 @@ fn omp_version(manifest: &Path) -> String {
         let out = Command::new("git").arg("-C").arg(manifest).args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    // rebuild when HEAD or the tags move (the file paths differ in a worktree, so ask git).
-    // Only watch paths that exist: a missing path like `packed-refs` in a fresh clone causes Cargo to treat the build script as permanently dirty.
-    for p in ["HEAD", "packed-refs", "refs/tags"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", p]) {
-            let full = manifest.join(path);
-            if full.exists() {
-                println!("cargo:rerun-if-changed={}", full.display());
+    if watch_git {
+        // rebuild when HEAD or the tags move (the file paths differ in a worktree, so ask git).
+        // Only watch paths that exist: a missing path like `packed-refs` in a fresh clone causes Cargo to treat the build script as permanently dirty.
+        for p in ["HEAD", "packed-refs", "refs/tags"] {
+            if let Some(path) = git(&["rev-parse", "--git-path", p]) {
+                let full = manifest.join(path);
+                if full.exists() {
+                    println!("cargo:rerun-if-changed={}", full.display());
+                }
             }
         }
     }
@@ -262,11 +264,23 @@ fn omp_version(manifest: &Path) -> String {
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.parent().unwrap().to_path_buf();
-    let version = omp_version(&manifest);
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out = out_dir.join("bridge");
+    // A build for distribution (the dist profile of the packages and CI, or OMP_PACKAGE=1) must not embed the data folders
+    // of this machine as run-time fallbacks: packages find their data next to the executable. Local release builds keep
+    // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out.
+    let package_build = env_flag("OMP_PACKAGE") || out_dir.ancestors().nth(3).and_then(|p| p.file_name()).is_some_and(|n| n == "dist");
+    // Only watch `.git/*` and `../Cargo.lock` when packaging or running in CI so local commits and unrelated lockfile
+    // edits do not force bridge CMake + full `omp` rebuilds.
+    let watch_release_meta = package_build || env::var_os("CI").is_some();
+    println!("cargo:rerun-if-env-changed=CI");
+    let version = omp_version(&manifest, watch_release_meta);
     println!("cargo:rustc-env=OMP_VERSION={version}");
     println!("cargo:rustc-env=OMP_CHRONO_REF={}", chrono_ref(&root).unwrap_or_default());
     // versions of the other bundled libraries (empty when the build does not use them), see omp::versions
-    println!("cargo:rerun-if-changed=../Cargo.lock");
+    if watch_release_meta {
+        println!("cargo:rerun-if-changed=../Cargo.lock");
+    }
     let (lbm_ver, cubecl_ver) = lbm_versions(&root);
     let cubecl_ver = lockfile_version(&root, "cubecl").or(cubecl_ver);
     let wgpu_ver = lockfile_version(&root, "wgpu");
@@ -287,7 +301,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
-    for f in ["bridge/omp_cantera.cpp", "bridge/omp_chrono.cpp", "bridge/omp_chrono_c1.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_fea_ext.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
+    for f in ["bridge/omp_cantera.cpp", "bridge/omp_chrono.cpp", "bridge/omp_bodies.cpp", "bridge/omp_links.cpp", "bridge/omp_fea.cpp", "bridge/omp_solvers.cpp", "bridge/omp_modal_freq.cpp", "bridge/omp_chrono_c1.cpp", "bridge/omp_vehicle.cpp", "bridge/omp_cad.cpp", "bridge/omp_peri.cpp", "bridge/omp_accel.cpp", "bridge/omp_fea_ext.cpp", "bridge/omp_internal.h", "bridge/omp_chrono.h", "bridge/CMakeLists.txt"] {
         println!("cargo:rerun-if-changed={f}");
     }
     for f in ["../cantera/data/gri30.yaml", "../cantera/data/h2o2.yaml"] {
@@ -315,13 +329,6 @@ fn main() {
     ] {
         let _ = std::fs::create_dir_all(chrono_dir.join(d));
     }
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out = out_dir.join("bridge");
-    // A build for distribution (the dist profile of the packages and CI, or OMP_PACKAGE=1) must not embed the data folders
-    // of this machine as run-time fallbacks: packages find their data next to the executable. Local release builds keep
-    // the fallbacks. OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out.
-    let package_build = env_flag("OMP_PACKAGE") || out_dir.ancestors().nth(3).and_then(|p| p.file_name()).is_some_and(|n| n == "dist");
 
     // Cantera (optional): install prefix from OMP_CANTERA_DIR or build/cantera, which holds either the prebuilt
     // conda-forge package (scripts/fetch_cantera.sh; Windows: headers and libs below Library/) or a from-source
@@ -512,16 +519,23 @@ fn main() {
             }
     }
     if target_os == "windows" {
+        let mkl_dll = mkl_rt_dll();
+        if let Some(dll) = &mkl_dll {
+            // dependents (omp-fmu) read this as DEP_OMP_BRIDGE_MKL_RT_DLL
+            println!("cargo:mkl_rt_dll={dll}");
+        }
         // Windows resolves import-time DLLs only in the executable's folder, the system folders and PATH, but a
         // package keeps its DLLs in lib/<group>/. Every non-system DLL the executables import directly is therefore
         // delay-loaded; omp::platform::init() (first statement of main) puts lib/<group> on PATH and loads them.
         let mut dlls = vec!["omp_chrono.dll".to_string(), "omp_cantera.dll".to_string()];
-        dlls.extend(mkl_rt_dll()); // the MKL runtime the wbm crate links (mkl_rt)
+        dlls.extend(mkl_dll); // the MKL runtime the wbm crate links (mkl_rt)
         for d in &dlls {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
         println!("cargo:rustc-env=OMP_DELAYLOAD_DLLS={}", dlls.join(";"));
-        embed_icon(&manifest, &out_dir, &version);
+        if env::var_os("CARGO_FEATURE_GUI").is_some() {
+            embed_icon(&manifest, &out_dir, &version);
+        }
     }
 }

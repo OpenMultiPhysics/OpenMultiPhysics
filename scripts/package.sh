@@ -526,8 +526,8 @@ PLIST
   local iconset="$ROOT/dist/OpenMultiPhysics.iconset" s
   rm -rf "$iconset"; mkdir -p "$iconset"
   for s in 16 32 128 256 512; do
-    sips -z $s $s "$ROOT/omp/assets/icon-1024.png" --out "$iconset/icon_${s}x${s}.png" >/dev/null
-    sips -z $((s*2)) $((s*2)) "$ROOT/omp/assets/icon-1024.png" --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
+    sips -z $s $s "$ROOT/assets/icon-1024.png" --out "$iconset/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s*2)) $((s*2)) "$ROOT/assets/icon-1024.png" --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
   done
   iconutil -c icns -o "$APP/Contents/Resources/OpenMultiPhysics.icns" "$iconset" || die "iconutil failed"
   rm -rf "$iconset"
@@ -767,8 +767,8 @@ if [ -n "$CT_DATA" ]; then
 elif [ "$REQUIRE_CT" = 1 ]; then
   die "no Cantera mechanism files found (looked in $CT_DIR/share/cantera/data and $ROOT/cantera/data)"
 fi
-cp "$ROOT/omp/assets/icon.png" "$PKG/data/icon.png"
-cp "$ROOT/omp/assets/logo-icon.svg" "$PKG/data/icon.svg"
+cp "$ROOT/assets/icon.png" "$PKG/data/icon.png"
+cp "$ROOT/assets/logo-icon.svg" "$PKG/data/icon.svg"
 mkdir -p "$PKG/models"
 cp "$ROOT"/wbm/models/* "$PKG/models/" 2>/dev/null || true
 # documentation: the READMEs, with their links rewritten to the flat names of the package

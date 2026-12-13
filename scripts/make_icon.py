@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Generates the OpenMultiPhysics application icons from omp/assets/logo-icon.svg.
+"""Generates the OpenMultiPhysics application icons from assets/logo-icon.svg.
 
 The icon is a rounded square (deep navy to ocean teal) framing the circular four-element
 multiphysics crest (Water, Earth, Fire, Air in clockwise order) on a transparent background.
 
 Outputs (committed, so a build does not need Python or an SVG rasterizer):
-  omp/assets/icon.png        512 x 512, used at run time (eframe window icon) and as Linux PNG fallback
-  omp/assets/icon-1024.png   1024 x 1024, source of the macOS .icns that scripts/package.sh builds with iconutil
-  omp/assets/omp.ico         16 .. 256 px, embedded into omp.exe by omp/build.rs (Windows taskbar / Explorer)
+  assets/icon.png        512 x 512, used at run time (eframe window icon) and as Linux PNG fallback
+  assets/icon-1024.png   1024 x 1024, source of the macOS .icns that scripts/package.sh builds with iconutil
+  assets/omp.ico         16 .. 256 px, embedded into omp.exe by omp/build.rs (Windows taskbar / Explorer)
 
-Linux packages also install omp/assets/logo-icon.svg directly into hicolor/scalable/apps/ so
+Linux packages also install assets/logo-icon.svg directly into hicolor/scalable/apps/ so
 freedesktop taskbars and launchers use the vector SVG natively.
 
 Supported SVG rasterizers (checked in order, no Python packages required):
@@ -26,10 +26,10 @@ import tempfile
 import zlib
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-OUT = os.path.join(ROOT, "omp", "assets")
+OUT = os.path.join(ROOT, "assets")
 SVG = os.path.join(OUT, "logo-icon.svg")
 
-# Normalized geometry of the rounded-square tile in omp/assets/logo-icon.svg (viewBox 512x512: x=24..488, rx=108).
+# Normalized geometry of the rounded-square tile in assets/logo-icon.svg (viewBox 512x512: x=24..488, rx=108).
 TILE_HALF = 232.0 / 512.0
 TILE_RADIUS = 108.0 / 512.0
 
@@ -251,7 +251,7 @@ def main():
         with open(os.path.join(OUT, "omp.ico"), "wb") as f:
             f.write(ico + body)
 
-    print("wrote", ", ".join(os.path.join("omp/assets", n) for n in ("icon.png", "icon-1024.png", "omp.ico")))
+    print("wrote", ", ".join(os.path.join("assets", n) for n in ("icon.png", "icon-1024.png", "omp.ico")))
 
 
 if __name__ == "__main__":

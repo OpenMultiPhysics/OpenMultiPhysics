@@ -23,7 +23,7 @@ compile_commands.json
 # Compiled object/binary files
 *.o
 *.obj
-!omp/assets/**/*.obj
+!assets/**/*.obj
 *.lo
 *.slo
 *.a
@@ -70,3 +70,6 @@ lbm/tests/reference/*
 /web/dist/
 /render_check/
 !wbm/models/*.obj
+
+### Downloaded external asset caches ###
+/assets/fabkit/

@@ -1,7 +1,45 @@
 # Contributing to OpenMultiPhysics
 
-Thank you for helping. This page lists what a contribution needs. The architecture and the manual are in
-[omp/README.md](omp/README.md).
+Thank you for helping! This page summarizes what a contribution needs and how to verify your work quickly.
+For a guided map of crates, physics modules, and the simulation pipeline, see [ARCHITECTURE.md](ARCHITECTURE.md);
+for the user manual, see [omp/README.md](omp/README.md).
+
+## Quick developer workflow
+
+Use the zero-dependency developer CLI (`scripts/dev.py`, Python 3 standard library only) to check your
+environment, enable commit hooks, build incrementally, and verify only the physics modules your change touches:
+
+```bash
+python3 scripts/dev.py doctor            # check toolchains, Chrono/Cantera, and build staleness
+python3 scripts/dev.py setup             # fetch prebuilt Chrono/Cantera and enable .githooks/
+python3 scripts/dev.py build --omp       # smart incremental build (rebuilds C++ bridge if stale)
+python3 scripts/dev.py impact            # map git diff -> affected test modules & scorecard domains
+python3 scripts/dev.py check             # run audit + affected tests + affected scorecard cases
+python3 scripts/dev.py audit             # fast zero-compile checks (test/demo registration, DCO, hygiene)
+```
+
+To check whether a solver edit changes simulation results, save and diff a local baseline:
+
+```bash
+python3 scripts/dev.py baseline save before --affected
+# ... edit solver and rebuild ...
+python3 scripts/dev.py baseline diff before --md --fail-on-regression
+```
+
+To scaffold a new validation test, example demo, or component checklist:
+
+```bash
+python3 scripts/dev.py new test thermal my_check
+python3 scripts/dev.py new demo my_example --topic "Heat transfer" --dim 0D
+python3 scripts/dev.py new component th_my_block --domain thermal
+```
+
+Opt-in git hooks (`.githooks/`) catch missing DCO sign-offs, non-conforming commit titles, unregistered tests
+or demos, and force-staged gitignored files before you push:
+
+```bash
+python3 scripts/dev.py hooks install     # or `hooks uninstall` / `hooks status`
+```
 
 ## License of contributions
 

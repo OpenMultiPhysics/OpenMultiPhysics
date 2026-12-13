@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Contribution Guidelines
+    url: https://github.com/OpenMultiPhysics/OpenMultiPhysics/blob/main/CONTRIBUTING.md
+    about: DCO sign-off, clean-room citation rules, commit style, and developer CLI usage.
+  - name: Repository Architecture & Contributor Map
+    url: https://github.com/OpenMultiPhysics/OpenMultiPhysics/blob/main/ARCHITECTURE.md
+    about: Crate layout, simulation lifecycle, domain-to-test mapping, and scaffolding recipes.
+  - name: Open V&V Scorecard & Benchmarks
+    url: https://github.com/OpenMultiPhysics/OpenMultiPhysics/blob/main/BENCHMARKS.md
+    about: Built-in analytical verification suite and reproduction commands.

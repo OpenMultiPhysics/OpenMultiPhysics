@@ -1,0 +1,30 @@
+name: Feature or Component Request
+description: Propose a new physics component, solver capability, example model, or workflow improvement.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation & Engineering Use Case
+      description: What multiphysics problem or workflow are you trying to model?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Component / Capability
+      description: Describe the interfaces/ports, key parameters (with SI units), result channels, or CLI/GUI behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: Open Literature / Reference Verification Case
+      description: List open peer-reviewed papers, textbooks, or public benchmarks that define the model and can verify its accuracy.
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in helping implement or test this feature.

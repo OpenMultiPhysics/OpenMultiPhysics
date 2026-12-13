@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a crash, build failure, CLI/GUI bug, or broken example model.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For physics accuracy or numerical discrepancy reports, please use the **Physics / Numerical Accuracy Issue** template instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command, demo ID, or `.omp.json` model snippet that reproduces the issue.
+      placeholder: |
+        1. Run `omp-cli run <demo_id>`
+        2. Observe ...
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - macOS (Apple Silicon arm64)
+        - Linux (x86_64)
+        - Windows (x86_64 MSVC)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment & `omp-cli info` output
+      description: Paste output from `omp-cli info` or `python3 scripts/dev.py doctor` if available.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / backtrace
+      render: shell

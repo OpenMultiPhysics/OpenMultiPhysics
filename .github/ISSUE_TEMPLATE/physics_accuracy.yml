@@ -1,0 +1,54 @@
+name: Physics / Numerical Accuracy Issue
+description: Report a disagreement with theory, conservation error, instability, or solver divergence.
+title: "[physics]: "
+labels: ["physics", "bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help us diagnose the physics layer quickly by providing the model setup, analytical or published reference value, and solver settings.
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Physics Domain
+      options:
+        - Multibody / Contact / Vehicle / Robotics
+        - Structural FEA / Composites / Fracture
+        - GPU CFD (LBM) / SPH / 2D FVM
+        - GPU MPM / VBD Continuum
+        - Electrical Circuits / PCB / Electrochemistry
+        - Magnetics / MHD / Optics / RF
+        - Heat Transfer / Radiation / AM / Bioheat
+        - Gas Dynamics / Combustion / Cantera
+        - Refrigeration / Real-Fluid EOS / Hydraulics
+        - Acoustics (WBM / 1D / Psychoacoustics)
+        - Optimization / TopOpt / Adjoints / ROM
+        - Cross-Domain Coupling
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Governing Equation / Reference Solution
+      description: State the closed-form formula, conservation law, or open peer-reviewed reference (Author, Year) and expected numerical value with units.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Simulated Result & Relative Error
+      description: Report the simulated channel name, value, units, and discrepancy (or divergence / NaN behavior).
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Minimal Model / Demo ID / Solver Settings
+      description: Demo ID or minimal `.omp.json`, plus study type, time step (`dt`), mesh size, integrator, and platform/GPU.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Output of `omp-cli info` (and `omp-cli cfd-devices` if GPU)
+      render: shell

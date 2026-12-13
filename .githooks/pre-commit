@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# OpenMultiPhysics pre-commit hook: fast (<1s) hygiene checks on staged files.
+# Enable with:  python3 scripts/dev.py hooks install
+# Bypass once:  OMP_SKIP_HOOKS=1 git commit ...
+# Strict fmt:   OMP_HOOK_RUSTFMT=1 git commit ...
+set -euo pipefail
+
+if [ "${OMP_SKIP_HOOKS:-0}" = "1" ]; then
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACMR || true)"
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+FAILED=0
+
+# 1. Block force-staged gitignored files
+IGNORED="$(printf '%s\n' "$STAGED" | git check-ignore --stdin 2>/dev/null || true)"
+if [ -n "$IGNORED" ]; then
+  echo "error: staged file(s) match .gitignore (avoid force-adding generated or local files):" >&2
+  printf '%s\n' "$IGNORED" | sed 's/^/  /' >&2
+  echo "  fix: git reset HEAD <file>" >&2
+  FAILED=1
+fi
+
+# 2. Check that new/modified integration test files are declared in omp/tests/<module>/main.rs
+while IFS= read -r f; do
+  case "$f" in
+    omp/tests/*/*.rs)
+      base="$(basename "$f" .rs)"
+      mod_dir="$(dirname "$f")"
+      mod_name="$(basename "$mod_dir")"
+      if [ "$mod_name" = "common" ] || [ "$base" = "main" ]; then
+        continue
+      fi
+      main_rs="$mod_dir/main.rs"
+      if [ -f "$main_rs" ]; then
+        if ! grep -Eq "^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+${base};" "$main_rs"; then
+          echo "error: $f is not declared in $main_rs (it will not compile or run)" >&2
+          echo "  fix: add \`mod ${base};\` to $main_rs" >&2
+          FAILED=1
+        fi
+      fi
+      ;;
+  esac
+done <<< "$STAGED"
+
+# 3. Check that new top-level demo files are registered in omp/src/demos/mod.rs
+DEMOS_MOD="omp/src/demos/mod.rs"
+if [ -f "$DEMOS_MOD" ]; then
+  while IFS= read -r f; do
+    case "$f" in
+      omp/src/demos/*.rs)
+        base="$(basename "$f" .rs)"
+        if [ "$base" = "mod" ]; then
+          continue
+        fi
+        if ! grep -Eq "(^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+${base};|^[[:space:]]*${base}[[:space:]]*:)" "$DEMOS_MOD"; then
+          echo "error: $f is not registered in $DEMOS_MOD" >&2
+          echo "  fix: add an entry for \`${base}\` inside \`demos! { ... }\` in $DEMOS_MOD" >&2
+          FAILED=1
+        fi
+        ;;
+    esac
+  done <<< "$STAGED"
+fi
+
+# 4. Non-blocking reminder when Cargo.toml changes
+if printf '%s\n' "$STAGED" | grep -Eq '(^|/)Cargo\.toml$'; then
+  echo "note: Cargo.toml modified — verify any new dependency uses a permissive license (MIT/Apache-2.0/BSD/ISC/MPL-2.0) and update THIRD_PARTY_NOTICES.md if needed." >&2
+fi
+
+# 5. Optional rustfmt check on staged Rust files (opt-in via OMP_HOOK_RUSTFMT=1)
+if [ "${OMP_HOOK_RUSTFMT:-0}" = "1" ] && command -v rustfmt >/dev/null 2>&1; then
+  RS_FILES=()
+  while IFS= read -r f; do
+    case "$f" in
+      *.rs) [ -f "$f" ] && RS_FILES+=("$f") ;;
+    esac
+  done <<< "$STAGED"
+  if [ "${#RS_FILES[@]}" -gt 0 ]; then
+    if ! rustfmt --edition 2024 --check "${RS_FILES[@]}" >/dev/null 2>&1; then
+      echo "error: staged Rust files need formatting (OMP_HOOK_RUSTFMT=1):" >&2
+      echo "  fix: rustfmt --edition 2024 ${RS_FILES[*]}" >&2
+      FAILED=1
+    fi
+  fi
+fi
+
+if [ "$FAILED" -ne 0 ]; then
+  echo "" >&2
+  echo "Pre-commit check failed (set OMP_SKIP_HOOKS=1 to bypass)." >&2
+  exit 1
+fi

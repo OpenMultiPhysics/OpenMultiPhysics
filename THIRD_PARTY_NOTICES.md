@@ -255,7 +255,7 @@ GCC runtime exception listed under "Math libraries and runtimes":
 
 The path tracer's environment presets embed four equirectangular HDR images (1024 x 512, Radiance
 `.hdr`) from Poly Haven (https://polyhaven.com), released under CC0 1.0 Universal (public domain
-dedication; https://creativecommons.org/publicdomain/zero/1.0/), in `omp/assets/hdri/`:
+dedication; https://creativecommons.org/publicdomain/zero/1.0/), in `assets/hdri/`:
 `studio_small_09` (Sergej Majboroda, https://polyhaven.com/a/studio_small_09),
 `kloofendal_overcast_puresky` (Greg Zaal, https://polyhaven.com/a/kloofendal_overcast_puresky),
 `qwantani_noon_puresky` (Greg Zaal, Jarod Guest, https://polyhaven.com/a/qwantani_noon_puresky) and
@@ -376,3 +376,10 @@ Project Chrono vehicle data: the vehicle models and meshes of Chrono (data/vehic
 real vehicles, for example Gator, Unimog, G-Class, Polaris and HMMWV. Those names are trademarks of their
 owners and are used only to identify the modeled vehicles; the models are generic simulation models that
 the manufacturers have not endorsed or supplied.
+
+FabKit SimReady OpenUSD factory assets (optional local cache fetched via `scripts/fetch_fabkit.sh` from
+https://huggingface.co/datasets/alaaeldakrory/fabkit, https://fabkit.dev): licensed under the Creative
+Commons Attribution 4.0 International License (CC BY 4.0; license text in `licenses/fabkit/LICENSE`).
+Attribution: "FabKit". All brand names on FabKit models are fictional. When the local FabKit cache is
+present, manufacturing demos load the downloaded OpenUSD SimReady rigid-body/joint hierarchies and meshes
+and fall back to OpenMultiPhysics' built-in parametric geometry kit when offline.

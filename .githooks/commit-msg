@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# OpenMultiPhysics commit-msg hook: verifies DCO sign-off and Conventional Commits.
+# Enable with: python3 scripts/dev.py hooks install
+# Bypass once: OMP_SKIP_HOOKS=1 git commit ...
+set -euo pipefail
+
+if [ "${OMP_SKIP_HOOKS:-0}" = "1" ]; then
+  exit 0
+fi
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  exit 0
+fi
+
+# Strip git comment lines and trailing whitespace
+CLEAN_MSG="$(grep -v '^#' "$MSG_FILE" || true)"
+SUBJECT="$(printf '%s\n' "$CLEAN_MSG" | head -n 1 | tr -d '\r')"
+
+# Skip empty messages (git aborts those itself) and auto-generated merge/revert/fixup commits
+if [ -z "$SUBJECT" ]; then
+  exit 0
+fi
+case "$SUBJECT" in
+  Merge\ *|Revert\ *|fixup!\ *|squash!\ *)
+    exit 0
+    ;;
+esac
+
+FAILED=0
+
+# 1. Developer Certificate of Origin sign-off
+if ! printf '%s\n' "$CLEAN_MSG" | grep -Eq '^Signed-off-by:[[:space:]]+.+<[^[:space:]>]+@[^[:space:]>]+>[[:space:]]*$'; then
+  echo "error: commit message is missing a DCO sign-off trailer:" >&2
+  echo "         Signed-off-by: Your Name <you@example.com>" >&2
+  echo "  fix: re-run with \`git commit -s\` (or \`git commit --amend -s\`)" >&2
+  FAILED=1
+fi
+
+# 2. Conventional Commits header: type(scope): summary
+if ! printf '%s\n' "$SUBJECT" | grep -Eq '^(feat|fix|perf|refactor|docs|test|build|ci|chore)(\([a-z0-9][a-z0-9._/-]*\))?!?: .+'; then
+  echo "error: commit subject must follow Conventional Commits: type(scope): summary" >&2
+  echo "       valid types: feat, fix, perf, refactor, docs, test, build, ci, chore" >&2
+  echo "       example:     fix(thermal): conserve flux at FE-lumped interface" >&2
+  echo "       got:         $SUBJECT" >&2
+  FAILED=1
+else
+  if [ "${#SUBJECT}" -gt 72 ]; then
+    echo "error: commit subject is ${#SUBJECT} characters (maximum is 72):" >&2
+    echo "       $SUBJECT" >&2
+    FAILED=1
+  fi
+  case "$SUBJECT" in
+    *.)
+      echo "error: commit subject should not end with a period:" >&2
+      echo "       $SUBJECT" >&2
+      FAILED=1
+      ;;
+  esac
+fi
+
+if [ "$FAILED" -ne 0 ]; then
+  echo "" >&2
+  echo "See CONTRIBUTING.md for commit guidelines (set OMP_SKIP_HOOKS=1 to bypass)." >&2
+  exit 1
+fi

@@ -1,8 +1,8 @@
 [package]
 name = "lbm"
-version = "0.6.1"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version = "0.6.0"
+edition.workspace = true
+license.workspace = true
 description = "OpenMultiPhysics lattice Boltzmann engine (omp-lbm)"
 
 [[bin]]
@@ -10,24 +10,17 @@ name = "omp-lbm"
 path = "src/bin/omp-lbm.rs"
 
 [dependencies]
-cubecl = { version = "=0.11.4", features = ["wgpu", "persistence"] }
+cubecl = { workspace = true, features = ["wgpu", "persistence"] }
 half = "2"
-bytemuck = "1"
-wgpu = "30"
-wgpu-hal = "30"
-pollster = "0.4"
+bytemuck.workspace = true
+wgpu.workspace = true
+wgpu-hal.workspace = true
+pollster.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-cubecl = { version = "=0.11.4", features = ["wgpu-msl"] }
-objc2-metal = { version = "0.3", features = ["MTLDevice"] }
+cubecl = { workspace = true, features = ["wgpu-msl"] }
+objc2-metal.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-cubecl = { version = "=0.11.4", features = ["cuda"] }
-cudarc = { version = "0.19.10", default-features = false, features = [
-    "std",
-    "driver",
-    "nvrtc",
-    "fallback-dynamic-loading",
-    "cuda-version-from-build-system",
-    "fallback-latest",
-] }
+cubecl = { workspace = true, features = ["cuda"] }
+cudarc.workspace = true

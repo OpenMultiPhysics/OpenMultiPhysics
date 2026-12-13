@@ -1,38 +1,42 @@
 [package]
 name = "omp"
-version = "0.6.1"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version = "0.6.0"
+edition.workspace = true
+license.workspace = true
 description = "OpenMultiPhysics: multiphysics system builder and post-processor"
 build = "build.rs"
 autobins = false
 # lets the FMU runtime (omp-fmu) and the Python SDK (pyomp) find the bridge / Chrono libraries through DEP_OMP_BRIDGE_* variables
 links = "omp_bridge"
 
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui_plot", "dep:rfd", "wbm/gpu"]
+
 [dependencies]
-eframe = { version = "0.37", features = ["glow"] }
-egui_plot = "0.38"
-rfd = "0.18"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-flate2 = "1.1"
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+eframe = { workspace = true, default-features = true, optional = true }
+egui_plot = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+serde = { workspace = true, features = ["rc"] }
+flate2.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 # hdr: Radiance .hdr environment maps of the renderer (omp::render)
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
-num-complex = "0.4"
-rayon = "1"
-wbm = { path = "../wbm" }
+image = { workspace = true, features = ["png", "jpeg", "hdr"] }
+num-complex.workspace = true
+rayon.workspace = true
+wbm = { path = "../wbm", default-features = false }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
-ureq = { version = "3", features = ["json"] }
+ureq = { workspace = true, features = ["json"] }
 serde_yaml = "0.9"
-faer = "0.24"
-rand = "0.9"
-rand_chacha = "0.9"
-rand_distr = "0.5"
+faer.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_distr.workspace = true
 # FMI: runtime loading of FMU shared libraries (import) and modelDescription.xml parsing
 libloading = "0.8"
-roxmltree = "0.21"
-# E8a user code: sandboxed WebAssembly plugins (ctl_wasm, material laws, correlations, sources, KPIs). Pure-Rust interpreter
+roxmltree.workspace = true
+# user code: sandboxed WebAssembly plugins (ctl_wasm, material laws, correlations, sources, KPIs). Pure-Rust interpreter
 # with fuel metering and memory limits (MIT OR Apache-2.0); the default features add the WAT text parser (`wat`)
 wasmi = "2.0.5"
 # live streaming (omp-stream): WebSocket server and MQTT client, both sync and without TLS
@@ -45,29 +49,30 @@ ed25519-dalek = "2"
 semver = "1"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 # GPU sparse linear algebra (omp::pde::gpu). wgpu 30 is already in Cargo.lock (CubeCL / omp-lbm); pollster blocks on
 # device init, no async runtime
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = "30"
-pollster = "0.4"
+wgpu.workspace = true
+pollster.workspace = true
 # GPU result rendering (omp::render): BVH construction for the path tracer, Pod buffers for the shaders
 obvhs = { version = "0.4", features = ["parallel"] }
 # OpenEXR stills with AOV layers (albedo, normal, depth, field value) of the offline renderer
 exr = "1"
 # colors and 2D points of the headless scene / raster (the egui types, without the windowing; same version as egui)
-ecolor = "0.37"
-emath = "0.37"
-bytemuck = { version = "1", features = ["derive"] }
+ecolor.workspace = true
+emath.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
 
-# Windows: embeds omp/assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
+# Windows: embeds assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 
 [[bin]]
 name = "omp"
 path = "src/main.rs"
+required-features = ["gui"]
 
 [[bin]]
 name = "omp-cli"

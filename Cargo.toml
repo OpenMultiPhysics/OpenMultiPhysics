@@ -4,9 +4,47 @@ members = ["wbm", "omp", "lbm", "mpm", "vbd", "cad", "omp-fmu", "pyomp", "web"]
 default-members = ["omp"]
 exclude = ["solidcraft"]
 
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytemuck = "1"
+cubecl = "=0.11.4"
+cudarc = { version = "0.19.10", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "fallback-dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }
+ecolor = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["glow"] }
+egui_plot = "0.38"
+emath = "0.37"
+faer = "0.24"
+flate2 = "1.1"
+image = { version = "0.25", default-features = false }
+libc = "0.2"
+num-complex = "0.4"
+objc2-metal = { version = "0.3", features = ["MTLDevice"] }
+pollster = "0.4"
+rand = "0.9"
+rand_chacha = "0.9"
+rand_distr = "0.5"
+rayon = "1.12.0"
+rfd = "0.18"
+roxmltree = "0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = "3"
+wgpu = "30"
+wgpu-hal = "30"
+
 # `--release` is the local development profile: incremental, no LTO and many codegen units, so an edit of a workspace
-# crate recompiles only what changed. Dependencies (and the numerics crates wbm / omp-cad, rarely edited) keep
-# opt-level 3. Packages and CI use the `dist` profile below (scripts/package.sh, .github/workflows/build.yml).
+# crate recompiles only what changed. Dependencies (and the numerics crates wbm / omp-cad / lbm / mpm / vbd, rarely
+# edited) keep opt-level 3. Packages and CI use the `dist` profile below (scripts/package.sh, .github/workflows/build.yml).
 [profile.release]
 opt-level = 1
 lto = false
@@ -20,6 +58,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.omp-cad]
+opt-level = 3
+
+[profile.release.package.lbm]
+opt-level = 3
+
+[profile.release.package.mpm]
+opt-level = 3
+
+[profile.release.package.vbd]
 opt-level = 3
 
 # the web portal (wasm) is only built for packages

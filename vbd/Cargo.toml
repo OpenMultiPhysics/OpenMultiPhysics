@@ -1,8 +1,8 @@
 [package]
 name = "vbd"
-version = "0.6.1"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version = "0.6.0"
+edition.workspace = true
+license.workspace = true
 description = "OpenMultiPhysics Unified Vertex Block Descent GPU/CPU engine (omp-vbd)"
 
 [[bin]]
@@ -10,26 +10,19 @@ name = "omp-vbd"
 path = "src/bin/omp-vbd.rs"
 
 [dependencies]
-cubecl = { version = "=0.11.4", features = ["wgpu", "persistence"] }
-bytemuck = "1"
-wgpu = "30"
-wgpu-hal = "30"
-pollster = "0.4"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-rayon = "1"
+cubecl = { workspace = true, features = ["wgpu", "persistence"] }
+bytemuck.workspace = true
+wgpu.workspace = true
+wgpu-hal.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-cubecl = { version = "=0.11.4", features = ["wgpu-msl"] }
-objc2-metal = { version = "0.3", features = ["MTLDevice"] }
+cubecl = { workspace = true, features = ["wgpu-msl"] }
+objc2-metal.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-cubecl = { version = "=0.11.4", features = ["cuda"] }
-cudarc = { version = "0.19.10", default-features = false, features = [
-    "std",
-    "driver",
-    "nvrtc",
-    "fallback-dynamic-loading",
-    "cuda-version-from-build-system",
-    "fallback-latest",
-] }
+cubecl = { workspace = true, features = ["cuda"] }
+cudarc.workspace = true

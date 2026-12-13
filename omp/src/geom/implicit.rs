@@ -2495,6 +2495,127 @@ pub fn ipm_rotor_sector_implicit(params: &IpmRotorParams) -> MultiRegionImplicit
     MultiRegionImplicit2D::new(regions)
 }
 
+/// Computes safe circular axial cooling / lightening duct placement `(r_duct_center, r_duct_radius)`
+/// [m] along each pole d-axis (`theta = 0` in the unrotated [`ipm_rotor_sector_implicit`] frame),
+/// or returns `None` if the inner rotor yoke lacks full structural margin.
+///
+/// Guards against overlaps with the shaft bore, keyway notch, permanent magnets, Mode A MMV
+/// capsules, and Mode B [`IpmBarrierMode::BSplinePocket`] level-set pockets (by sampling the
+/// compiled barrier SDF across the expanded safety disk `r_duct + safe_margin`).
+pub fn ipm_rotor_cooling_duct_circle(params: &IpmRotorParams) -> Option<(f64, f64)> {
+    let n_poles = params.n_poles.max(2);
+    let r_out = params.r_outer.abs().max(0.005);
+    let r_in = params.r_inner.abs().clamp(0.001, r_out * 0.85);
+    let half_sector = PI / n_poles as f64;
+    let key_depth = (0.065 * r_in).clamp(0.0012, 0.0042).min(0.18 * (r_out - r_in));
+
+    let mut r_mag_min = r_out;
+    for m in &params.magnets {
+        let (st, ct) = m.center_theta_rad.clamp(0.0, half_sector).sin_cos();
+        let c = [m.center_r * ct, m.center_r * st];
+        let (su, cu) = m.tilt_rad.sin_cos();
+        let hx = 0.5 * m.length.abs() + m.clearance.abs();
+        let hy = 0.5 * m.thickness.abs() + m.clearance.abs();
+        for &sx in &[-1.0, 1.0] {
+            for &sy in &[-1.0, 1.0] {
+                let px = c[0] + sx * hx * cu - sy * hy * su;
+                let py = c[1] + sx * hx * su + sy * hy * cu;
+                r_mag_min = r_mag_min.min(px.hypot(py));
+            }
+        }
+    }
+    if let IpmBarrierMode::MmvCapsules { capsules, .. } = &params.barrier_mode {
+        for cap in capsules {
+            let rc = cap.radius.abs();
+            for pt in [cap.a, cap.b] {
+                r_mag_min = r_mag_min.min((pt[0].hypot(pt[1]) - rc).max(r_in));
+            }
+        }
+    }
+
+    let safe_margin = params
+        .inner_bridge_min
+        .abs()
+        .max(0.0032)
+        .max(key_depth + 0.0015);
+    let yoke_span = r_mag_min - r_in - 2.0 * safe_margin;
+    if yoke_span <= 0.0045 {
+        return None;
+    }
+
+    let r_duct_center = r_in + safe_margin + 0.48 * yoke_span;
+    let max_circ_r = 0.30 * r_duct_center * half_sector;
+    let r_duct = (0.42 * yoke_span).min(max_circ_r).clamp(0.0018, 0.0068);
+
+    // For free-form B-spline barrier pockets, verify Euclidean clearance >= safe_margin around
+    // the candidate cooling duct by sampling the compiled barrier SDF across the expanded disk
+    // `r_duct + safe_margin` (independent of B-spline gradient scaling).
+    if matches!(params.barrier_mode, IpmBarrierMode::BSplinePocket { .. }) {
+        let multi = ipm_rotor_sector_implicit(params);
+        if let Some(bar_reg) = multi.regions.get(1) {
+            let bar_sdf = &bar_reg.sdf;
+            if bar_sdf.eval([r_duct_center, 0.0]) <= 0.0 {
+                return None;
+            }
+            let r_check = r_duct + safe_margin;
+            for &frac in &[0.5_f64, 1.0_f64] {
+                let rr = frac * r_check;
+                const N_RING: usize = 16;
+                for k in 0..N_RING {
+                    let ang = TAU * (k as f64) / (N_RING as f64);
+                    let pt = [r_duct_center + rr * ang.cos(), rr * ang.sin()];
+                    if bar_sdf.eval(pt) <= 0.0 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    Some((r_duct_center, r_duct))
+}
+
+/// Builds realistic non-magnetic rotor lamination engineering cutouts (shaft keyway notch and
+/// safe per-pole axial cooling / lightening ducts) as a 2D [`Implicit2D`] void SDF (`phi < 0`
+/// inside cutout) in the same unrotated rotor frame as [`ipm_rotor_sector_implicit`].
+///
+/// Cutout sizing is conservatively bounded against the shaft bore and innermost magnet/barrier
+/// envelope so structural web and bridge margins (`min_bridge`, `min_web`) are never compromised.
+/// If the inner rotor yoke is too narrow (or a B-spline barrier pocket encroaches within
+/// `safe_margin`), only the shaft keyway notch is emitted.
+pub fn ipm_rotor_engineering_cutouts_2d(params: &IpmRotorParams) -> Implicit2D {
+    let n_poles = params.n_poles.max(2);
+    let r_out = params.r_outer.abs().max(0.005);
+    let r_in = params.r_inner.abs().clamp(0.001, r_out * 0.85);
+
+    // 1. DIN/ISO-style rectangular shaft keyway notch at the inner bore (theta = 0 in unrotated frame)
+    //    with gently filleted corners to avoid sharp stress risers.
+    let key_half_w = (0.095 * r_in).clamp(0.0018, 0.0065);
+    let key_depth = (0.065 * r_in).clamp(0.0012, 0.0042).min(0.18 * (r_out - r_in));
+    let key_fillet = (0.28 * key_depth).min(0.45 * key_half_w);
+    let keyway = Implicit2D::RoundedRect {
+        center: [r_in + 0.35 * key_depth, 0.0],
+        half_extents: [0.65 * key_depth, key_half_w],
+        radius: key_fillet,
+        angle_rad: 0.0,
+    };
+
+    // 2. Per-pole axial cooling / lightening ducts when full radial & barrier clearance holds.
+    if let Some((r_duct_center, r_duct)) = ipm_rotor_cooling_duct_circle(params) {
+        let single_duct = Implicit2D::Circle {
+            center: [r_duct_center, 0.0],
+            radius: r_duct,
+        };
+        let ducts = Implicit2D::PolarArray {
+            inner: Box::new(single_duct),
+            n: n_poles,
+        };
+        keyway.union(ducts)
+    } else {
+        keyway
+    }
+}
+
 /// Parametric specification for a 3D cast/machined ribbed gearbox housing (SI meters `[m]`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GearboxHousingParams {
@@ -2558,14 +2679,21 @@ impl Default for GearboxHousingParams {
     }
 }
 
-/// Builds a 100% rebuild-safe 3D cast/machined ribbed gearbox housing multi-region implicit model.
+/// Builds a 100% rebuild-safe 3D cast/machined ribbed EV reduction gearbox housing multi-region
+/// implicit model.
 ///
 /// Features:
-/// - Outer rounded box shell with clamped interior cavity (never inverts even for extreme inputs).
-/// - Smooth-blended external stiffening ribs (`SmoothUnion`).
-/// - Smooth-blended dual parallel-shaft bearing bosses on the `+/-X` end walls.
-/// - Bottom mounting flange with smooth housing fillet and sharp machined bolt holes.
-/// - Sharp cylindrical bearing bores (`Subtract` / `PassiveVoid`) preserving exact bearing seats.
+/// - **Gear-contour-hugging dual intersecting cylindrical gear domes** around the input (`y0`) and
+///   larger output bull-gear (`y1`) axes blended smoothly via $C^2$ cubic `smin_cubic` with a
+///   draft-tapered upper crown arch and lower oil sump cradle (~2.5° cast draft silhouette).
+/// - **Matching contoured dual-gear interior cavity + lower oil sump pocket** with uniform wall
+///   thickness and direct opening through the bearing bores (zero trapped cavities).
+/// - **Split-case mid-plane (`z = 0`) horizontal mating flange** with cast bolt bosses.
+/// - **Contour-hugging external stiffening ribs** (`rib_count_x`, `rib_count_y`) and **diagonal
+///   gusset ribs** radiating from the bearing bosses down to the base mounting flange.
+/// - **Stepped bearing bore bosses** (outer structural collar, shoulder reinforcement ring, and
+///   optional outer seal counterbore shoulder) preserving exact bearing bore centers and radii.
+/// - **Bottom-front oil sump drain boss** and **bottom mounting flange** with sharp bolt holes.
 pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionImplicit3D {
     let lx = params.outer_size[0].abs().max(0.04);
     let ly = params.outer_size[1].abs().max(0.04);
@@ -2578,81 +2706,6 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     let wall = params.wall_thickness.abs().clamp(0.001, 0.4 * min_h);
     let fillet = params.outer_fillet.abs().clamp(0.0, 0.45 * min_h);
 
-    // 1. Outer housing envelope
-    let outer = Implicit3D::RoundedBox {
-        center: [0.0, 0.0, 0.0],
-        half_extents: [hx, hy, hz],
-        radius: fillet,
-    };
-
-    // 2. Interior cavity (always strictly positive half-extents)
-    let inner_hx = (hx - wall).max(0.002);
-    let inner_hy = (hy - wall).max(0.002);
-    let inner_hz = (hz - wall).max(0.002);
-    let inner_fillet = (fillet - wall).max(0.0).min(0.45 * inner_hx.min(inner_hy).min(inner_hz));
-    let cavity = Implicit3D::RoundedBox {
-        center: [0.0, 0.0, 0.0],
-        half_extents: [inner_hx, inner_hy, inner_hz],
-        radius: inner_fillet,
-    };
-
-    // 3. Stiffening ribs smoothly blended onto the outer housing
-    let rib_t = params.rib_thickness.abs().clamp(0.001, 0.25 * min_h);
-    let rib_h = params.rib_height.abs().clamp(0.0, 0.5 * min_h);
-    let rib_k = params.rib_blend_k.abs().clamp(0.0, 0.5 * min_h);
-    let rib_fillet = (0.25 * rib_t).min(0.4 * rib_h.max(0.001));
-
-    let mut housing = outer;
-    if rib_h > 1e-5 && params.rib_count_x > 0 {
-        let nx = params.rib_count_x.min(16);
-        let span_x = (lx - 2.0 * fillet - 2.0 * rib_t).max(0.0);
-        let mut ribs = Vec::with_capacity(nx);
-        for i in 0..nx {
-            let u = if nx == 1 {
-                0.5
-            } else {
-                i as f64 / (nx - 1) as f64
-            };
-            let rx = (u - 0.5) * span_x;
-            ribs.push(Implicit3D::RoundedBox {
-                center: [rx, 0.0, 0.0],
-                half_extents: [0.5 * rib_t, hy + rib_h, (hz - 0.5 * fillet).max(0.005)],
-                radius: rib_fillet,
-            });
-        }
-        let rib_union = Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 };
-        housing = if rib_k > 0.0 {
-            housing.smooth_union(rib_union, rib_k)
-        } else {
-            housing.union(rib_union)
-        };
-    }
-    if rib_h > 1e-5 && params.rib_count_y > 0 {
-        let ny = params.rib_count_y.min(16);
-        let span_y = (ly - 2.0 * fillet - 2.0 * rib_t).max(0.0);
-        let mut ribs = Vec::with_capacity(ny);
-        for j in 0..ny {
-            let v = if ny == 1 {
-                0.5
-            } else {
-                j as f64 / (ny - 1) as f64
-            };
-            let ry = (v - 0.5) * span_y;
-            ribs.push(Implicit3D::RoundedBox {
-                center: [0.0, ry, hz - 0.25 * wall + 0.5 * rib_h],
-                half_extents: [(hx - 0.5 * fillet).max(0.005), 0.5 * rib_t, 0.5 * rib_h + 0.25 * wall],
-                radius: rib_fillet,
-            });
-        }
-        let rib_union = Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 };
-        housing = if rib_k > 0.0 {
-            housing.smooth_union(rib_union, rib_k)
-        } else {
-            housing.union(rib_union)
-        };
-    }
-
-    // 4. Bearing bosses (smoothly blended) and sharp machined bearing bores
     let bore_r = params.bearing_bore_radius.abs().clamp(0.002, 0.45 * hy.min(hz));
     let boss_r = params
         .bearing_boss_radius
@@ -2662,21 +2715,303 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     let boss_ext = params.bearing_boss_protrusion.abs().clamp(0.0, 0.5 * hx);
     let boss_k = params.boss_blend_k.abs().clamp(0.0, 0.5 * min_h);
 
-    let mut boss_items = Vec::with_capacity(2);
-    let mut bore_items = Vec::with_capacity(2);
     let y_lim = (hy - boss_r * 0.5).max(0.0);
-    for &y_raw in &params.bearing_offsets_y {
-        let yc = y_raw.clamp(-y_lim, y_lim);
+    let y0 = params.bearing_offsets_y[0].clamp(-y_lim, y_lim);
+    let y1 = params.bearing_offsets_y[1].clamp(-y_lim, y_lim);
+
+    // Helper: X-aligned capped cylinder with exact C1-smooth circular end-edge fillet `edge_r`.
+    let rounded_x_cyl = |hx_len: f64, yc: f64, zc: f64, rad: f64, edge_r: f64| -> Implicit3D {
+        let r_safe = rad.max(0.002);
+        let h_safe = hx_len.max(0.002);
+        let e = edge_r.clamp(0.0, (r_safe - 0.001).min(h_safe - 0.001).max(0.0));
+        if e > 1e-5 {
+            Implicit3D::Offset {
+                inner: Box::new(Implicit3D::Cylinder {
+                    a: [-(h_safe - e), yc, zc],
+                    b: [h_safe - e, yc, zc],
+                    radius: r_safe - e,
+                }),
+                d: e,
+            }
+        } else {
+            Implicit3D::Cylinder {
+                a: [-h_safe, yc, zc],
+                b: [h_safe, yc, zc],
+                radius: r_safe,
+            }
+        }
+    };
+
+    // 1. Gear-contour-hugging outer shell: smaller input pinion dome (y0) + larger output
+    //    bull-gear dome (y1) blended smoothly with a draft-tapered upper crown & lower oil sump.
+    let r_out_0 = (0.62 * hz)
+        .min(hy - y0.abs() + 0.04 * hy)
+        .max(boss_r + 0.5 * wall)
+        .min(0.90 * hz);
+    let r_out_1 = (0.84 * hz)
+        .min(hy - y1.abs() + 0.14 * hy)
+        .max(boss_r + 0.8 * wall)
+        .min(0.95 * hz);
+    let dome_edge = fillet.min(0.32 * r_out_0).min(0.35 * hx);
+    let shell_k = (0.85 * fillet).clamp(0.004, 0.018).min(0.35 * min_h);
+
+    let pinion_dome = rounded_x_cyl(hx, y0, 0.0, r_out_0, dome_edge);
+    let bull_dome = rounded_x_cyl(hx, y1, 0.0, r_out_1, dome_edge);
+
+    // Subtle ~2.5-deg cast draft taper: upper structural crown is narrower in Y than the lower
+    // oil sump cradle, sculpting an organic cast aluminum silhouette while preserving the top wall
+    // at `z = +hz` and sump base at `z = -hz`.
+    let draft_inset = (2.5_f64).to_radians().tan() * hz;
+    let crown_hy = (0.50 * hy - 0.5 * draft_inset)
+        .max(wall + 0.010)
+        .min(0.72 * hy);
+    let sump_hy = (0.82 * hy + 0.35 * draft_inset)
+        .max(crown_hy + 0.004)
+        .min(0.94 * hy);
+    let crown_hz = 0.65 * hz;
+    let sump_hz = 0.55 * hz;
+    let crown_fillet = fillet.min(0.42 * hx.min(crown_hy).min(crown_hz));
+    let sump_fillet = fillet.min(0.42 * hx.min(sump_hy).min(sump_hz));
+
+    let upper_crown = Implicit3D::RoundedBox {
+        center: [0.0, 0.0, hz - crown_hz],
+        half_extents: [hx, crown_hy, crown_hz],
+        radius: crown_fillet,
+    };
+    let sump_outer = Implicit3D::RoundedBox {
+        center: [0.0, 0.0, -hz + sump_hz],
+        half_extents: [hx, sump_hy, sump_hz],
+        radius: sump_fillet,
+    };
+
+    let domes_outer = pinion_dome.smooth_union(bull_dome, shell_k);
+    let core_spine = upper_crown.smooth_union(sump_outer, shell_k);
+    let shell_core = domes_outer.smooth_union(core_spine, shell_k);
+
+    // 2. Matching gear-contour-hugging interior cavity + lower oil sump pocket (inset by `wall`
+    //    on every primitive with `cav_k <= shell_k` so uniform cast wall thickness is preserved).
+    let inner_hx = (hx - wall).max(0.002);
+    let r_in_0 = (r_out_0 - wall).max(bore_r + 0.001).max(0.004);
+    let r_in_1 = (r_out_1 - wall).max(bore_r + 0.001).max(0.004);
+    let inner_dome_edge = (dome_edge - wall).max(0.0);
+    // Bound `cav_k <= 1.5 * wall` so cubic smin expansion (`<= cav_k / 6 <= 0.25 * wall`)
+    // can never erode the nominal cast wall below 75% of `wall` even for large outer fillets.
+    let cav_k = (shell_k - 0.35 * wall).min(1.5 * wall).clamp(0.0012, shell_k);
+
+    let pinion_cav = rounded_x_cyl(inner_hx, y0, 0.0, r_in_0, inner_dome_edge);
+    let bull_cav = rounded_x_cyl(inner_hx, y1, 0.0, r_in_1, inner_dome_edge);
+
+    let crown_in_hy = (crown_hy - wall).max(0.002);
+    let crown_in_hz = (crown_hz - 0.5 * wall).max(0.002);
+    let crown_in_fillet =
+        (crown_fillet - wall).max(0.0).min(0.42 * inner_hx.min(crown_in_hy).min(crown_in_hz));
+    let crown_cav = Implicit3D::RoundedBox {
+        center: [0.0, 0.0, (hz - wall) - crown_in_hz],
+        half_extents: [inner_hx, crown_in_hy, crown_in_hz],
+        radius: crown_in_fillet,
+    };
+
+    let sump_in_hy = (sump_hy - wall).max(0.002);
+    let sump_in_hz = (sump_hz - 0.5 * wall).max(0.002);
+    let sump_in_fillet =
+        (sump_fillet - wall).max(0.0).min(0.42 * inner_hx.min(sump_in_hy).min(sump_in_hz));
+    let sump_cav = Implicit3D::RoundedBox {
+        center: [0.0, 0.0, (-hz + wall) + sump_in_hz],
+        half_extents: [inner_hx, sump_in_hy, sump_in_hz],
+        radius: sump_in_fillet,
+    };
+
+    let cavity = pinion_cav
+        .smooth_union(bull_cav, cav_k)
+        .smooth_union(crown_cav.smooth_union(sump_cav, cav_k), cav_k);
+
+    // 3. Bottom mounting flange parameters (needed for gussets and split-case sizing).
+    let fl_w = params.flange_width.abs().clamp(0.002, 0.6 * min_h);
+    let fl_t = params.flange_thickness.abs().clamp(0.002, 0.45 * hz);
+
+    // 4. Split-case mid-plane (`z = 0`) horizontal mating flange with cast perimeter bolt bosses.
+    let split_t = (1.15 * wall).clamp(0.0065, 0.016).min(0.28 * hz);
+    let split_w = (0.50 * fl_w).clamp(0.006, 0.014);
+    let y_env_min = (y0 - r_out_0).min(-sump_hy);
+    let y_env_max = (y1 + r_out_1).max(sump_hy);
+    let split_y_min = y_env_min - split_w;
+    let split_y_max = y_env_max + split_w;
+    let split_yc = 0.5 * (split_y_min + split_y_max);
+    let split_hy = 0.5 * (split_y_max - split_y_min);
+    let split_hx = hx + 0.42 * split_w;
+
+    let mut housing = shell_core.clone();
+    let split_flange = Implicit3D::RoundedBox {
+        center: [0.0, split_yc, 0.0],
+        half_extents: [split_hx, split_hy, 0.5 * split_t],
+        radius: (0.28 * split_t).min(0.45 * split_w),
+    };
+    let sb_r = (0.60 * split_w).clamp(0.005, 0.0095);
+    let sb_hz = 0.5 * split_t + 0.0015;
+    let mut split_bosses = Vec::with_capacity(6);
+    for &fx in &[-0.68, 0.0, 0.68] {
+        let bx = fx * hx;
+        for by in [split_y_min + 0.35 * split_w, split_y_max - 0.35 * split_w] {
+            split_bosses.push(Implicit3D::Cylinder {
+                a: [bx, by, -sb_hz],
+                b: [bx, by, sb_hz],
+                radius: sb_r,
+            });
+        }
+    }
+    let split_asm = split_flange.union(Implicit3D::SmoothUnionAll {
+        items: split_bosses,
+        k: 0.0,
+    });
+    let split_k = (0.45 * split_t).min(boss_k).min(0.006);
+    housing = if split_k > 0.0 {
+        housing.smooth_union(split_asm, split_k)
+    } else {
+        housing.union(split_asm)
+    };
+
+    // 5. Contour-hugging external stiffening ribs (`rib_count_x`, `rib_count_y`) and diagonal
+    //    gusset ribs radiating from bearing bosses down to the base mounting flange.
+    let rib_t = params.rib_thickness.abs().clamp(0.001, 0.25 * min_h);
+    let rib_h = params.rib_height.abs().clamp(0.0, 0.5 * min_h);
+    let rib_k = params.rib_blend_k.abs().clamp(0.0, 0.5 * min_h);
+    let rib_fillet = (0.25 * rib_t).min(0.4 * rib_h.max(0.001));
+    let max_dome_y = y_env_min.abs().max(y_env_max.abs()).max(hy);
+
+    if rib_h > 1e-5 && (params.rib_count_x > 0 || params.rib_count_y > 0) {
+        let rib_envelope = Implicit3D::Offset {
+            inner: Box::new(shell_core),
+            d: rib_h,
+        };
+        if params.rib_count_x > 0 {
+            let nx = params.rib_count_x.min(16);
+            let span_x = (lx - 2.0 * fillet - 2.0 * rib_t).max(0.0);
+            let mut ribs = Vec::with_capacity(nx);
+            for i in 0..nx {
+                let u = if nx == 1 {
+                    0.5
+                } else {
+                    i as f64 / (nx - 1) as f64
+                };
+                let rx = (u - 0.5) * span_x;
+                ribs.push(Implicit3D::RoundedBox {
+                    center: [rx, 0.0, 0.5 * fl_t],
+                    half_extents: [0.5 * rib_t, max_dome_y + rib_h + 0.01, hz - 0.5 * fl_t + rib_h],
+                    radius: rib_fillet,
+                });
+            }
+            let rib_union = Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 }
+                .intersect(rib_envelope.clone());
+            housing = if rib_k > 0.0 {
+                housing.smooth_union(rib_union, rib_k)
+            } else {
+                housing.union(rib_union)
+            };
+        }
+        if params.rib_count_y > 0 {
+            let ny = params.rib_count_y.min(16);
+            let span_y = (2.0 * crown_hy - 2.0 * rib_t).max(0.0);
+            let mut ribs = Vec::with_capacity(ny);
+            for j in 0..ny {
+                let v = if ny == 1 {
+                    0.5
+                } else {
+                    j as f64 / (ny - 1) as f64
+                };
+                let ry = (v - 0.5) * span_y;
+                ribs.push(Implicit3D::RoundedBox {
+                    center: [0.0, ry, 0.52 * hz + 0.5 * rib_h],
+                    half_extents: [
+                        (hx - 0.45 * fillet).max(0.005),
+                        0.5 * rib_t,
+                        0.48 * hz + 0.5 * rib_h,
+                    ],
+                    radius: rib_fillet,
+                });
+            }
+            let rib_union =
+                Implicit3D::SmoothUnionAll { items: ribs, k: 0.0 }.intersect(rib_envelope);
+            housing = if rib_k > 0.0 {
+                housing.smooth_union(rib_union, rib_k)
+            } else {
+                housing.union(rib_union)
+            };
+        }
+    }
+
+    let fl_hx = hx + fl_w;
+    let fl_hy = (hy + fl_w).max(split_y_max.abs().max(split_y_min.abs()) + 0.25 * fl_w);
+
+    // Diagonal cast gusset ribs from bearing bosses down to base mounting flange on +/-X end walls.
+    let gusset_r = (0.55 * rib_t).max(0.0032).min(0.32 * boss_r);
+    let z_flange_top = -hz + fl_t;
+    let mut gusset_items = Vec::with_capacity(8);
+    for &sx in &[-1.0_f64, 1.0_f64] {
+        for (shaft_idx, &yc) in [y0, y1].iter().enumerate() {
+            let dir_y = if shaft_idx == 0 { -1.0 } else { 1.0 };
+            let y_out_foot = (yc + dir_y * (0.28 * hy)).clamp(-(fl_hy - 0.5 * fl_w), fl_hy - 0.5 * fl_w);
+            let y_in_foot = 0.22 * yc;
+            gusset_items.push(Implicit3D::Capsule3D {
+                a: [sx * (hx + 0.28 * boss_ext), yc + dir_y * 0.25 * boss_r, -0.35 * boss_r],
+                b: [sx * (hx + 0.35 * fl_w), y_out_foot, z_flange_top],
+                radius: gusset_r,
+            });
+            gusset_items.push(Implicit3D::Capsule3D {
+                a: [sx * (hx + 0.22 * boss_ext), yc - dir_y * 0.20 * boss_r, -0.45 * boss_r],
+                b: [sx * (hx + 0.18 * fl_w), y_in_foot, z_flange_top],
+                radius: gusset_r,
+            });
+        }
+    }
+    let gussets = Implicit3D::SmoothUnionAll {
+        items: gusset_items,
+        k: 0.0,
+    };
+    let gusset_k = rib_k.max(0.0025).min(0.006);
+    housing = housing.smooth_union(gussets, gusset_k);
+
+    // 6. Stepped bearing bore bosses (outer collar + shoulder step + exact machined bearing bore
+    //    + optional outer bearing-seat seal recess when boss radial wall allows).
+    let mut boss_items = Vec::with_capacity(4);
+    let mut bore_items = Vec::with_capacity(6);
+    let shoulder_r = (boss_r + 0.25 * wall).min(0.84 * hy.min(hz));
+    let radial_wall = boss_r - bore_r;
+    let add_seal_recess = radial_wall >= 0.0085 && boss_ext >= 0.006;
+    let recess_r = bore_r + (0.22 * radial_wall).min((radial_wall - 0.0055).max(0.0));
+
+    for &yc in &[y0, y1] {
+        // Outer structural bearing collar
         boss_items.push(Implicit3D::Cylinder {
             a: [-(hx + boss_ext), yc, 0.0],
             b: [hx + boss_ext, yc, 0.0],
             radius: boss_r,
         });
+        // Stepped root reinforcement shoulder collar near end walls
+        boss_items.push(Implicit3D::Cylinder {
+            a: [-(hx + 0.42 * boss_ext), yc, 0.0],
+            b: [hx + 0.42 * boss_ext, yc, 0.0],
+            radius: shoulder_r,
+        });
+        // Exact machined through-bore
         bore_items.push(Implicit3D::Cylinder {
             a: [-(hx + boss_ext + 0.02), yc, 0.0],
             b: [hx + boss_ext + 0.02, yc, 0.0],
             radius: bore_r,
         });
+        // Recessed outer bearing seat / lip-seal shoulder on outer 30% of boss protrusion
+        if add_seal_recess && recess_r > bore_r + 0.0005 {
+            let x_step = hx + 0.70 * boss_ext;
+            bore_items.push(Implicit3D::Cylinder {
+                a: [x_step, yc, 0.0],
+                b: [hx + boss_ext + 0.02, yc, 0.0],
+                radius: recess_r,
+            });
+            bore_items.push(Implicit3D::Cylinder {
+                a: [-(hx + boss_ext + 0.02), yc, 0.0],
+                b: [-x_step, yc, 0.0],
+                radius: recess_r,
+            });
+        }
     }
     let bosses = Implicit3D::SmoothUnionAll {
         items: boss_items,
@@ -2688,11 +3023,18 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
         housing.union(bosses)
     };
 
-    // 5. Bottom mounting flange + sharp bolt holes
-    let fl_w = params.flange_width.abs().clamp(0.002, 0.6 * min_h);
-    let fl_t = params.flange_thickness.abs().clamp(0.002, 0.45 * hz);
-    let fl_hx = hx + fl_w;
-    let fl_hy = hy + fl_w;
+    // 7. Bottom-front oil sump drain plug boss (+X lower sump wall).
+    let z_drain = (z_flange_top + (0.20 * hz).max(0.010)).min(-0.14 * hz);
+    let r_drain = (0.0105_f64).min(0.16 * hz).min(0.26 * sump_hy).max(0.005);
+    let drain_ext = (0.55 * boss_ext).clamp(0.005, 0.011);
+    let drain_boss = Implicit3D::Cylinder {
+        a: [hx - 0.004, 0.0, z_drain],
+        b: [hx + drain_ext, 0.0, z_drain],
+        radius: r_drain,
+    };
+    housing = housing.smooth_union(drain_boss, (0.45 * boss_k).clamp(0.0015, 0.004));
+
+    // 8. Bottom mounting flange + sharp bolt holes.
     let fl_center_z = -hz + 0.5 * fl_t;
     let flange = Implicit3D::RoundedBox {
         center: [0.0, 0.0, fl_center_z],
@@ -2709,7 +3051,7 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
     let bolt_r = params.bolt_hole_radius.abs().clamp(0.001, 0.35 * fl_w);
     let n_bolts = params.bolt_count_per_side.clamp(1, 12);
     let mut bolt_items = Vec::with_capacity(2 * n_bolts);
-    let bolt_y = hy + 0.5 * fl_w;
+    let bolt_y = (fl_hy - 0.5 * fl_w).max(sump_hy + 0.25 * fl_w);
     let bolt_span_x = (2.0 * hx).max(0.01);
     for i in 0..n_bolts {
         let u = if n_bolts == 1 {
@@ -2727,8 +3069,14 @@ pub fn ribbed_gearbox_housing_3d(params: &GearboxHousingParams) -> MultiRegionIm
         }
     }
 
-    let max_x = (hx + boss_ext).max(fl_hx) + rib_h;
-    let max_y = (hy + rib_h).max(fl_hy);
+    let max_x = (hx + boss_ext)
+        .max(hx + drain_ext)
+        .max(fl_hx)
+        .max(split_hx + sb_r)
+        + rib_h;
+    let max_y = (max_dome_y + rib_h)
+        .max(fl_hy)
+        .max(split_y_max.abs().max(split_y_min.abs()) + sb_r);
     let max_z = hz + rib_h;
     let bbox = [[-max_x, -max_y, -hz], [max_x, max_y, max_z]];
 

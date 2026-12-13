@@ -2,12 +2,16 @@
 //! evaluation, conforming single- and multi-region meshing, conversions from legacy `FePart` /
 //! `Geom2D`, and model interface synchronization.
 
+pub mod asset_kit;
 pub mod cad_bridge;
 pub mod convert;
 pub mod dfm;
 pub mod eval;
+pub use eval::{cad_scripts_allowed, set_allow_cad_scripts};
 pub mod export_implicit;
+pub mod fabkit;
 pub mod implicit;
+pub mod kit;
 pub mod mesh;
 pub mod solidcraft_bridge;
 pub mod sync;
@@ -813,6 +817,29 @@ pub struct NodeOverride {
     pub remove_positions: Vec<[f64; 3]>,
 }
 
+/// Output exchange format produced by an opt-in [`ExternalScriptSource`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalCadFormat {
+    Step,
+    Usda,
+}
+
+/// Opt-in external parametric CAD script source producing STEP or USDA geometry.
+///
+/// Subprocess execution is disabled by default unless explicitly opted in via
+/// `--allow-cad-scripts` or `OMP_ALLOW_CAD_SCRIPTS=1`. Inline code strings are never
+/// executed; `script_path` must resolve to an existing file on disk. When disabled,
+/// evaluation falls back cleanly to `cached_bytes_b64`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalScriptSource {
+    pub script_path: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    pub format: ExternalCadFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_bytes_b64: Option<String>,
+}
+
 /// Project-level parametric geometry shared across mechanical, FE, thermal, EM, acoustic, and CFD components.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GeometryAsset {
@@ -834,6 +861,12 @@ pub struct GeometryAsset {
     pub node_overrides: Vec<NodeOverride>,
     #[serde(default)]
     pub next_feature_id: u32,
+    /// Optional provenance link back to a parametric CAD assembly instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_link: Option<crate::model::CadLink>,
+    /// Optional opt-in external parametric CAD script source (STEP or USDA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_script: Option<ExternalScriptSource>,
 }
 
 impl Default for GeometryAsset {
@@ -849,6 +882,8 @@ impl Default for GeometryAsset {
             mesh_spec: None,
             node_overrides: Vec::new(),
             next_feature_id: 0,
+            cad_link: None,
+            external_script: None,
         }
     }
 }

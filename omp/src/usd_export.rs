@@ -1952,7 +1952,7 @@ pub fn check(out_dir: &Path) -> serde_json::Value {
             }
         })
         .collect();
-    let src = StillSource { name: "usd-check".into(), visuals, frames, field_name: String::new(), has_results: true, mag_3d: None, cfd: None, warnings: vec![], appearances: Default::default(), base_dir: None };
+    let src = StillSource { name: "usd-check".into(), visuals, frames, field_name: String::new(), has_results: true, mag_3d: None, cfd: None, warnings: vec![], appearances: Default::default(), base_dir: None, extra_surfaces: None };
     let mut appearances = HashMap::new();
     appearances.insert(
         1,
@@ -3147,6 +3147,7 @@ mod tests {
             warnings: vec![],
             appearances: Default::default(),
             base_dir: None,
+            extra_surfaces: None,
         };
 
         let out_dir = std::env::temp_dir().join(format!("omp_usd_particles_test_{}", std::process::id()));

@@ -12,6 +12,7 @@ use crate::brep::{
     dot3, len3, norm3, scale3, sub3,
 };
 use crate::mates::{AssemblyJoint, JointKind};
+pub use crate::mates::{DetectedRelation, RelationKind, detect_assembly_relations};
 use crate::sketch::DimValue;
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
@@ -721,7 +722,12 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
                 let mut part = CadPart::new(pid.clone(), oname);
                 part.add_feature(
                     "3mf_mesh",
-                    CadFeatureKind::ImportedMesh { verts, tris, tag: "3mf_surface".into() },
+                    CadFeatureKind::ImportedMesh {
+                        verts,
+                        tris,
+                        tag: "3mf_surface".into(),
+                        face_ids: Vec::new(),
+                    },
                 );
                 asm.parts.push(part);
                 obj_part_ids.insert(oid, pid);

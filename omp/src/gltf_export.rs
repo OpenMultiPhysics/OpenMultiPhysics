@@ -56,102 +56,40 @@ pub enum Colormap {
 
 impl Colormap {
     pub fn name(self) -> &'static str {
+        self.to_unified().name()
+    }
+
+    /// Converts to the unified [`crate::colormap::Colormap`] enum.
+    pub fn to_unified(self) -> crate::colormap::Colormap {
         match self {
-            Colormap::Turbo => "turbo",
-            Colormap::Viridis => "viridis",
-            Colormap::Coolwarm => "coolwarm",
-            Colormap::Plasma => "plasma",
+            Colormap::Turbo => crate::colormap::Colormap::Turbo,
+            Colormap::Viridis => crate::colormap::Colormap::Viridis,
+            Colormap::Coolwarm => crate::colormap::Colormap::Coolwarm,
+            Colormap::Plasma => crate::colormap::Colormap::Plasma,
         }
+    }
+}
+
+impl From<Colormap> for crate::colormap::Colormap {
+    fn from(c: Colormap) -> Self {
+        c.to_unified()
     }
 }
 
 /// Samples a colormap at normalized parameter `t` in `[0, 1]`, returning sRGB `[r, g, b]` in `[0, 1]`.
 pub fn sample_colormap_srgb(cmap: Colormap, t: f32) -> [f32; 3] {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    match cmap {
-        Colormap::Turbo => {
-            // Turbo, 5th-order polynomial approximation by Anton Mikhailov (Google AI Blog, 2019): Apache License 2.0,
-            // Copyright 2019 Google LLC (see THIRD_PARTY_NOTICES.md)
-            let r = (0.13572138
-                + t * (4.61539260
-                    + t * (-42.66032258
-                        + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943)))))
-            .clamp(0.0, 1.0);
-            let g = (0.09140261
-                + t * (2.19418839
-                    + t * (4.84296658
-                        + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604)))))
-            .clamp(0.0, 1.0);
-            let b = (0.10667330
-                + t * (12.64194608
-                    + t * (-60.58204836
-                        + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973)))))
-            .clamp(0.0, 1.0);
-            [r, g, b]
-        }
-        Colormap::Viridis => {
-            // five samples of viridis (Stefan van der Walt and Nathaniel Smith, matplotlib 2015, CC0 1.0)
-            const STOPS: [[f32; 3]; 5] = [
-                [0.267004, 0.004874, 0.329415],
-                [0.229739, 0.322361, 0.545706],
-                [0.127568, 0.566949, 0.550556],
-                [0.369214, 0.788888, 0.382914],
-                [0.993248, 0.906157, 0.143936],
-            ];
-            lerp_stops(&STOPS, t)
-        }
-        Colormap::Coolwarm => {
-            // five samples of the Cool-Warm diverging map of K. Moreland, "Diverging Color Maps for Scientific Visualization",
-            // ISVC 2009
-            const STOPS: [[f32; 3]; 5] = [
-                [0.229805, 0.298717, 0.753683],
-                [0.553655, 0.690264, 0.995817],
-                [0.865395, 0.865410, 0.865396],
-                [0.958852, 0.602842, 0.481776],
-                [0.705673, 0.015556, 0.150232],
-            ];
-            lerp_stops(&STOPS, t)
-        }
-        Colormap::Plasma => {
-            // five samples of plasma (Stefan van der Walt and Nathaniel Smith, matplotlib 2015, CC0 1.0)
-            const STOPS: [[f32; 3]; 5] = [
-                [0.050383, 0.029803, 0.527975],
-                [0.494877, 0.011990, 0.657865],
-                [0.798216, 0.280197, 0.469538],
-                [0.973416, 0.585761, 0.251540],
-                [0.940015, 0.975158, 0.131326],
-            ];
-            lerp_stops(&STOPS, t)
-        }
-    }
-}
-
-fn lerp_stops(stops: &[[f32; 3]], t: f32) -> [f32; 3] {
-    let x = t * (stops.len() - 1) as f32;
-    let i = (x.floor() as usize).min(stops.len() - 2);
-    let f = x - i as f32;
-    [
-        stops[i][0] + f * (stops[i + 1][0] - stops[i][0]),
-        stops[i][1] + f * (stops[i + 1][1] - stops[i][1]),
-        stops[i][2] + f * (stops[i + 1][2] - stops[i][2]),
-    ]
+    crate::colormap::eval_srgb(cmap.to_unified(), t as f64)
 }
 
 /// Converts an sRGB color channel in `[0, 1]` to linear light space (glTF 2.0 `COLOR_0` convention).
 #[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    crate::colormap::srgb_to_linear(c)
 }
 
 /// Samples a colormap into linear RGBA `[r, g, b, 1.0]` for glTF 2.0 `COLOR_0` attributes.
 pub fn sample_colormap_linear(cmap: Colormap, t: f32) -> [f32; 4] {
-    let [r, g, b] = sample_colormap_srgb(cmap, t);
-    [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), 1.0]
+    crate::colormap::eval_linear(cmap.to_unified(), t as f64)
 }
 
 // --------------------------------------------------------------------------- scene data structures

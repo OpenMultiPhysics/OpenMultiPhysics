@@ -1019,6 +1019,7 @@ fn make_instance(p: &mut Project, def: &str, pos: [f32; 2], name: &str) -> Resul
         mag_regions: None,
         material: None,
         table_links: Default::default(),
+        cad_link: None,
     });
     Ok(id)
 }
@@ -1529,6 +1530,7 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
         mag_regions: None,
         material: None,
         table_links: Default::default(),
+        cad_link: None,
     });
     sync_instances(p);
     Ok(Grouped { def: def_name, instance: inst_id, ports: port_names, notes })

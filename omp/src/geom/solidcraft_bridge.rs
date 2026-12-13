@@ -21,7 +21,10 @@ use omp_cad::{
     ExposedCadParam, JointKind, PartInstance, PhysicsRole, Transform3D, build_evaluated_solid,
 };
 use serde_json::{Value, json};
-use solidcraft_embed::{BodyTessSi, JointSummarySi, M_TO_MM, SolidCraftHost};
+use solidcraft_embed::{
+    BatchReport, BodyTessSi, BodyTopologySi, JointSummarySi, M_TO_MM, MeasureSummarySi,
+    RouteFeatureSummarySi, SolidCraftHost, WeldFeatureSummarySi,
+};
 use std::collections::{BTreeMap, HashSet};
 
 /// Convert an evaluated SolidCraft B-rep body (`BodyTessSi`, SI metres) into an OMP [`PreviewMesh`]
@@ -224,6 +227,7 @@ pub fn host_to_assembly_asset(
             CadFeatureKind::ImportedMesh {
                 verts: body.verts_m.clone(),
                 tris: body.tris.clone(),
+                face_ids: body.tri_face.clone(),
                 tag: body.name.clone(),
             },
         );
@@ -356,22 +360,101 @@ pub fn apply_casesetup_to_solidcraft(
     Ok(updated)
 }
 
-/// Re-evaluate an [`AssemblyAsset`] whose `solidcraft_json` is populated using the live `CaseSetup`
-/// parameter overrides for `case_index`, returning updated SI [`BodyTessSi`] solids directly from
-/// SolidCraft's `solidcore` kernel.
+/// Evaluated SolidCraft assembly snapshot for a specific simulation case or parameter override set.
+#[derive(Clone, Debug)]
+pub struct EvaluatedSolidCraftAssembly {
+    /// Per-instance SI [`PreviewMesh`] keyed by stable instance ID (or body name fallback).
+    pub instances: BTreeMap<String, PreviewMesh>,
+    /// Evaluated SolidCraft assembly joints converted to SI units (`m` / `rad`).
+    pub joints: Vec<JointSummarySi>,
+    /// Aggregate SI mass/geometry measurement summary across all bodies.
+    pub measure: MeasureSummarySi,
+}
+
+/// Re-evaluate an [`AssemblyAsset`] whose `solidcraft_json` is populated using a map of SI
+/// parameter overrides (`name -> value_si`), converting SI metres/radians back to SolidCraft's
+/// native parameter unit (`ParamSummary::unit`) before triggering a live `solidcore` rebuild.
 pub fn evaluate_solidcraft_assembly_for_case(
     asm: &AssemblyAsset,
-    cases: &CaseSetup,
-    case_index: usize,
-) -> Result<(SolidCraftHost, Vec<BodyTessSi>), String> {
+    overrides: &BTreeMap<String, f64>,
+) -> Result<EvaluatedSolidCraftAssembly, String> {
     let json_str = asm
         .solidcraft_json
         .as_deref()
         .ok_or_else(|| format!("assembly '{}' has no embedded CAD document", asm.name))?;
     let mut host = SolidCraftHost::from_design_json(json_str)?;
-    let _ = apply_casesetup_to_solidcraft(&mut host, cases, case_index)?;
+
+    // Map exposed assembly parameter aliases (`ExposedCadParam::name -> param_name`) so callers can
+    // override by either exposed assembly name or native SolidCraft parameter name.
+    let mut alias_to_sc: BTreeMap<&str, &str> = BTreeMap::new();
+    for ep in &asm.exposed_params {
+        alias_to_sc.insert(ep.param_name.as_str(), ep.name.as_str());
+    }
+
+    let sc_params = host.parameters();
+    for sp in sc_params {
+        let override_val = overrides.get(&sp.name).copied().or_else(|| {
+            alias_to_sc
+                .get(sp.name.as_str())
+                .and_then(|exposed| overrides.get(*exposed).copied())
+        });
+        if let Some(val_si) = override_val {
+            let expr = format_si_param_expr(val_si, &sp.unit);
+            host.set_parameter(&sp.name, &expr)?;
+        }
+    }
+
     let bodies = host.bodies_si();
-    Ok((host, bodies))
+    let joints = host.joints_si();
+    let measure = host.measure_si();
+
+    let mut used_keys = HashSet::new();
+    let mut instances = BTreeMap::new();
+    for (idx, body) in bodies.iter().enumerate() {
+        let base_san = sanitize_id(&body.name);
+        let matched_id = asm
+            .instances
+            .iter()
+            .find(|inst| {
+                !used_keys.contains(&inst.id)
+                    && (inst.name == body.name
+                        || (!base_san.is_empty() && (inst.id == base_san || inst.part_id == base_san)))
+            })
+            .map(|inst| inst.id.clone());
+
+        let mut key = matched_id.unwrap_or_else(|| {
+            if !base_san.is_empty() {
+                base_san
+            } else if !body.name.is_empty() {
+                body.name.clone()
+            } else {
+                format!("body_{}", idx + 1)
+            }
+        });
+        while !used_keys.insert(key.clone()) {
+            key.push_str(&format!("_{}", idx + 1));
+        }
+
+        instances.insert(key, body_to_preview_mesh(body));
+    }
+
+    Ok(EvaluatedSolidCraftAssembly {
+        instances,
+        joints,
+        measure,
+    })
+}
+
+fn format_si_param_expr(val_si: f64, unit: &str) -> String {
+    match unit {
+        "mm" => format!("{:.9} mm", val_si * M_TO_MM),
+        "cm" => format!("{:.9} cm", val_si * 100.0),
+        "m" => format!("{:.9} m", val_si),
+        "in" => format!("{:.9} in", val_si / 0.0254),
+        "deg" => format!("{:.9} deg", val_si.to_degrees()),
+        "rad" => format!("{:.9} rad", val_si),
+        _ => format!("{:.9}", val_si),
+    }
 }
 
 /// Build a parametric SolidCraft starter bracket using real SolidCraft commands (`parameters.add`,
@@ -415,9 +498,192 @@ pub fn import_step_to_assembly(path: &str, name: &str, material_id: Option<&str>
     Ok(host_to_assembly_asset(&mut host, name, material_id))
 }
 
+/// Non-destructively merge an evaluated [`SolidCraftHost`] into an existing [`AssemblyAsset`].
+///
+/// Matches bodies/parts/instances by stable name or ID so existing `PhysicsRole`, `material_id` /
+/// `material_override`, `transform` overrides, `fixed` flags, user/custom joints, and
+/// `exposed_params` bounds (`min`/`max`) are preserved across SolidCraft edits and batch rebuilds.
+fn merge_host_into_assembly(host: &mut SolidCraftHost, asm: &mut AssemblyAsset) {
+    let default_mat = asm.parts.first().and_then(|p| p.material_id.clone());
+    let refreshed = host_to_assembly_asset(host, &asm.name, default_mat.as_deref());
+    asm.solidcraft_json = refreshed.solidcraft_json;
+
+    // 1. Non-destructively merge parts & instances by matching stable body/part name or id.
+    let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+    if !refreshed.parts.is_empty() {
+        let old_parts = std::mem::take(&mut asm.parts);
+        let old_instances = std::mem::take(&mut asm.instances);
+        let mut used_old_parts = vec![false; old_parts.len()];
+        let mut used_old_insts = vec![false; old_instances.len()];
+
+        let mut merged_parts = Vec::with_capacity(refreshed.parts.len());
+        let mut merged_instances = Vec::with_capacity(refreshed.instances.len());
+
+        for (mut new_part, mut new_inst) in refreshed
+            .parts
+            .into_iter()
+            .zip(refreshed.instances.into_iter())
+        {
+            let new_pid = new_part.id.clone();
+
+            let matched_part_idx = old_parts
+                .iter()
+                .enumerate()
+                .find(|(i, p)| !used_old_parts[*i] && (p.name == new_part.name || p.id == new_part.id))
+                .map(|(i, _)| i);
+
+            let canonical_pid = if let Some(pi) = matched_part_idx {
+                used_old_parts[pi] = true;
+                let old_p = &old_parts[pi];
+                let kept_id = old_p.id.clone();
+                if kept_id != new_pid {
+                    id_remap.insert(new_pid.clone(), kept_id.clone());
+                }
+                new_part.id = kept_id.clone();
+                if old_p.material_id.is_some() {
+                    new_part.material_id = old_p.material_id.clone();
+                }
+                // Merge parameters: preserve min/max/exposed_to_omp and any custom parameters.
+                let mut merged_params = old_p.parameters.clone();
+                for (k, np) in new_part.parameters {
+                    if let Some(existing) = merged_params.get_mut(&k) {
+                        existing.value = np.value;
+                        if !np.unit.is_empty() {
+                            existing.unit = np.unit;
+                        }
+                    } else {
+                        merged_params.insert(k, np);
+                    }
+                }
+                new_part.parameters = merged_params;
+                kept_id
+            } else {
+                new_pid.clone()
+            };
+
+            let matched_inst_idx = old_instances
+                .iter()
+                .enumerate()
+                .find(|(i, inst)| {
+                    !used_old_insts[*i]
+                        && (inst.name == new_inst.name
+                            || inst.id == new_inst.id
+                            || inst.part_id == canonical_pid)
+                })
+                .map(|(i, _)| i);
+
+            if let Some(ii) = matched_inst_idx {
+                used_old_insts[ii] = true;
+                let old_i = &old_instances[ii];
+                if old_i.id != new_inst.id {
+                    id_remap.insert(new_inst.id.clone(), old_i.id.clone());
+                }
+                new_inst.id = old_i.id.clone();
+                new_inst.part_id = canonical_pid;
+                new_inst.transform = old_i.transform;
+                new_inst.fixed = old_i.fixed;
+                new_inst.material_override = old_i.material_override.clone();
+                new_inst.physics_role = old_i.physics_role;
+            } else {
+                new_inst.part_id = canonical_pid;
+            }
+
+            merged_parts.push(new_part);
+            merged_instances.push(new_inst);
+        }
+
+        // Preserve any non-SolidCraft native OMP parts (those with no `ImportedMesh` feature)
+        // and their instances so mixed assemblies remain intact.
+        let mut kept_native_part_ids = HashSet::new();
+        for (i, p) in old_parts.into_iter().enumerate() {
+            if !used_old_parts[i] {
+                let is_imported_mesh = p
+                    .features
+                    .iter()
+                    .any(|f| matches!(f.kind, CadFeatureKind::ImportedMesh { .. }));
+                if !is_imported_mesh {
+                    kept_native_part_ids.insert(p.id.clone());
+                    merged_parts.push(p);
+                }
+            }
+        }
+        for (i, inst) in old_instances.into_iter().enumerate() {
+            if !used_old_insts[i] && kept_native_part_ids.contains(&inst.part_id) {
+                merged_instances.push(inst);
+            }
+        }
+
+        asm.parts = merged_parts;
+        asm.instances = merged_instances;
+    }
+
+    // 2. Non-destructively merge joints: preserve all custom/user joints (`!id.starts_with("sc_joint_")`)
+    //    and preserve user-configured motor/limits/offset_param on refreshed SolidCraft joints.
+    let remap_id = |id: String| -> String { id_remap.get(&id).cloned().unwrap_or(id) };
+    let old_joints = std::mem::take(&mut asm.joints);
+    let mut old_sc_joints: Vec<AssemblyJoint> = Vec::new();
+    let mut merged_joints: Vec<AssemblyJoint> = Vec::new();
+    for j in old_joints {
+        if j.id.starts_with("sc_joint_") {
+            old_sc_joints.push(j);
+        } else {
+            merged_joints.push(j);
+        }
+    }
+    for mut nj in refreshed.joints {
+        nj.part_a = nj.part_a.map(&remap_id);
+        nj.part_b = remap_id(nj.part_b);
+        if let Some(old_j) = old_sc_joints.iter().find(|o| o.id == nj.id || o.name == nj.name) {
+            if nj.limits.is_none() {
+                nj.limits = old_j.limits;
+            }
+            if nj.motor.is_none() {
+                nj.motor = old_j.motor.clone();
+            }
+            if nj.offset_param.is_none() {
+                nj.offset_param = old_j.offset_param.clone();
+            }
+            if nj.axis_b.is_none() {
+                nj.axis_b = old_j.axis_b;
+            }
+        }
+        merged_joints.push(nj);
+    }
+    asm.joints = merged_joints;
+
+    // 3. Non-destructively merge exposed_params: preserve min/max bounds and custom exposed params.
+    let valid_part_ids: HashSet<String> = asm.parts.iter().map(|p| p.id.clone()).collect();
+    let fallback_part = asm
+        .parts
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "part_1".to_string());
+    for mut rp in refreshed.exposed_params {
+        rp.part_id = remap_id(rp.part_id);
+        if !valid_part_ids.contains(&rp.part_id) {
+            rp.part_id = fallback_part.clone();
+        }
+        if let Some(ep) = asm
+            .exposed_params
+            .iter_mut()
+            .find(|e| e.name == rp.name || e.param_name == rp.param_name)
+        {
+            ep.value = rp.value;
+            if !rp.unit.is_empty() {
+                ep.unit = rp.unit;
+            }
+            if !valid_part_ids.contains(&ep.part_id) {
+                ep.part_id = rp.part_id;
+            }
+        } else {
+            asm.exposed_params.push(rp);
+        }
+    }
+}
+
 /// Execute an arbitrary SolidCraft command on an [`AssemblyAsset`]'s embedded SolidCraft document
-/// (creating a fresh SolidCraft document if none is attached yet), refreshing `parts`, `instances`,
-/// `joints`, `exposed_params`, and `solidcraft_json`.
+/// (creating a fresh SolidCraft document if none is attached yet), non-destructively merging
+/// updated `parts`, `instances`, `joints`, `exposed_params`, and `solidcraft_json`.
 pub fn run_solidcraft_command_on_assembly(
     asm: &mut AssemblyAsset,
     cmd_id: &str,
@@ -429,20 +695,83 @@ pub fn run_solidcraft_command_on_assembly(
     };
     let reply = host.execute(cmd_id, params)?;
     let bodies = host.bodies_si();
-    let default_mat = asm.parts.first().and_then(|p| p.material_id.clone());
-    let refreshed = host_to_assembly_asset(&mut host, &asm.name, default_mat.as_deref());
-    asm.solidcraft_json = refreshed.solidcraft_json;
-    if !refreshed.parts.is_empty() {
-        asm.parts = refreshed.parts;
-        asm.instances = refreshed.instances;
-    }
-    if !refreshed.joints.is_empty() {
-        asm.joints = refreshed.joints;
-    }
-    if !refreshed.exposed_params.is_empty() {
-        asm.exposed_params = refreshed.exposed_params;
-    }
+    merge_host_into_assembly(&mut host, asm);
     Ok((reply, bodies))
+}
+
+/// Execute a transactional SolidCraft batch (`vars`, `repeat`, `$select`, `assertions`) on an
+/// [`AssemblyAsset`]'s embedded SolidCraft document, updating `solidcraft_json` and
+/// non-destructively merging into `asm`.
+pub fn run_solidcraft_batch_on_assembly(
+    asm: &mut AssemblyAsset,
+    batch_json: &Value,
+) -> Result<BatchReport, String> {
+    let mut host = match asm.solidcraft_json.as_deref() {
+        Some(js) => SolidCraftHost::from_design_json(js)?,
+        None => SolidCraftHost::new(&asm.name),
+    };
+    let report = host.execute_batch(batch_json)?;
+    if !report.rolled_back {
+        merge_host_into_assembly(&mut host, asm);
+    }
+    Ok(report)
+}
+
+/// Return aggregate SI measurements for an [`AssemblyAsset`]'s embedded SolidCraft document.
+pub fn measure_solidcraft_assembly(asm: &AssemblyAsset) -> Result<MeasureSummarySi, String> {
+    let js = asm
+        .solidcraft_json
+        .as_deref()
+        .ok_or_else(|| format!("assembly '{}' has no embedded CAD document", asm.name))?;
+    let mut host = SolidCraftHost::from_design_json(js)?;
+    Ok(host.measure_si())
+}
+
+/// Return per-body SI face and edge topology summaries for an [`AssemblyAsset`]'s embedded
+/// SolidCraft document.
+pub fn topology_solidcraft_assembly(asm: &AssemblyAsset) -> Result<Vec<BodyTopologySi>, String> {
+    let js = asm
+        .solidcraft_json
+        .as_deref()
+        .ok_or_else(|| format!("assembly '{}' has no embedded CAD document", asm.name))?;
+    let mut host = SolidCraftHost::from_design_json(js)?;
+    Ok(host.topology_summary_si())
+}
+
+/// Run a semantic SI topology query (`top_face`, `bottom_face`, `largest_planar_face`,
+/// `coplanar_with`, `cylindrical_faces`, `edges_along_axis`, `nearest_face`, `nearest_edge`)
+/// against an [`AssemblyAsset`]'s embedded SolidCraft document.
+pub fn query_solidcraft_topology(asm: &AssemblyAsset, query: &Value) -> Result<Value, String> {
+    let js = asm
+        .solidcraft_json
+        .as_deref()
+        .ok_or_else(|| format!("assembly '{}' has no embedded CAD document", asm.name))?;
+    let mut host = SolidCraftHost::from_design_json(js)?;
+    host.query_topology_si(query)
+}
+
+/// Extract SolidCraft `feature-weld` seam, fillet, butt, and spot weld paths from an
+/// [`AssemblyAsset`]'s embedded SolidCraft document in SI metres (`m`).
+///
+/// Returns an empty `Vec` if the assembly has no embedded SolidCraft document or defines no welds.
+pub fn extract_weld_paths(asm: &AssemblyAsset) -> Result<Vec<WeldFeatureSummarySi>, String> {
+    let Some(js) = asm.solidcraft_json.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let host = SolidCraftHost::from_design_json(js)?;
+    Ok(host.weld_features_si())
+}
+
+/// Extract SolidCraft `feature-route` cable/hose routes (world anchors, diameter, min bend radius,
+/// length, and max turn angle) from an [`AssemblyAsset`]'s embedded SolidCraft document in SI units.
+///
+/// Returns an empty `Vec` if the assembly has no embedded SolidCraft document or defines no routes.
+pub fn extract_cable_routes(asm: &AssemblyAsset) -> Result<Vec<RouteFeatureSummarySi>, String> {
+    let Some(js) = asm.solidcraft_json.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let host = SolidCraftHost::from_design_json(js)?;
+    Ok(host.route_features_si())
 }
 
 /// Helper: convert a SolidCraft body into a standalone minimal [`GeometryAsset`] with `MeshSpec`
@@ -474,6 +803,8 @@ pub fn body_to_minimal_asset(body: &BodyTessSi) -> GeometryAsset {
             }),
             node_overrides: Vec::new(),
             next_feature_id: 2,
+            cad_link: None,
+            external_script: None,
         };
     }
     body_to_geometry_asset(body, None)

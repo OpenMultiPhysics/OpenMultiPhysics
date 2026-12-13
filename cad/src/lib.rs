@@ -26,6 +26,8 @@ pub mod brep;
 pub mod mates;
 pub mod mjcf;
 pub mod prep;
+pub mod routing;
+pub mod simready;
 pub mod sketch;
 
 pub use assembly::{
@@ -39,8 +41,9 @@ pub use brep::{
     PartEvalCache, build_evaluated_solid, compute_mass_props, evaluate_part, param_hash,
 };
 pub use mates::{
-    AssemblyJoint, JointKind, JointMotorKind, JointMotorSpec, MateMigrationReport, MateSuggestion,
-    OmpJointMapping, migrate_joints,
+    AssemblyJoint, DetectedRelation, JointKind, JointMotorKind, JointMotorSpec,
+    MateMigrationReport, MateSuggestion, OmpJointMapping, RelationKind, detect_assembly_relations,
+    migrate_joints,
 };
 pub use mjcf::{
     MjcfModel, import_mjcf_file, import_mjcf_str, is_mjcf_xml, mjcf_to_assembly,
@@ -50,6 +53,8 @@ pub use prep::{
     MidsurfaceResult, defeature_solid, extract_beam_centerline, extract_fluid_volume,
     extract_midsurface, heal_mesh,
 };
+pub use routing::*;
+pub use simready::*;
 pub use sketch::{
     ConstraintStatus, DimValue, EntityId, PointAnchor, PointRef, Sketch2D, SketchConstraint,
     SketchEntity, SketchEntityKind, SketchPlane, SolveReport, eval_expr, extract_closed_loops,

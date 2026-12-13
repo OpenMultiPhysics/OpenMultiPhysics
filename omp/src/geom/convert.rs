@@ -125,6 +125,8 @@ pub fn from_fe_part(part: &FePart, mp: &MeshParams, name: impl Into<String>) -> 
         }),
         node_overrides,
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     }
 }
 
@@ -618,6 +620,8 @@ pub fn from_geom2d(g: &Geom2D, name: impl Into<String>) -> GeometryAsset {
         mesh_spec: Some(MeshSpec::default_for(GeomDim::D2)),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     }
 }
 
@@ -702,6 +706,8 @@ fn single_feature_asset(
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     }
 }
 

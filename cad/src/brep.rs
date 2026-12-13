@@ -219,11 +219,13 @@ pub enum CadFeatureKind {
         op: BoolOp,
         target: BooleanTarget,
     },
-    /// Imported watertight triangle mesh (used by STL/OBJ/3MF importers).
+    /// Imported watertight triangle mesh (used by STL/OBJ/3MF/SolidCraft importers).
     ImportedMesh {
         verts: Vec<[f64; 3]>,
         tris: Vec<[u32; 3]>,
         tag: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_ids: Vec<u32>,
     },
 }
 
@@ -706,13 +708,19 @@ pub fn evaluate_part(
                 let target_mb = MeshBuilder::from_evaluated(&target_solid);
                 current = Some(bsp_boolean(&base, &target_mb, *op));
             }
-            CadFeatureKind::ImportedMesh { verts, tris, tag } => {
+            CadFeatureKind::ImportedMesh { verts, tris, tag, face_ids } => {
                 let mut mb = MeshBuilder::new();
-                let fid = CadEntityId::face(feat.id, tag.clone());
                 let base_idx = mb.verts.len() as u32;
                 mb.verts.extend_from_slice(verts);
-                for &[a, b, c] in tris {
-                    mb.push_tri(base_idx + a, base_idx + b, base_idx + c, fid.clone());
+                let has_per_tri = face_ids.len() == tris.len() && !face_ids.is_empty();
+                let default_fid = CadEntityId::face(feat.id, tag.clone());
+                for (ti, &[a, b, c]) in tris.iter().enumerate() {
+                    let fid = if has_per_tri {
+                        CadEntityId::face(feat.id, format!("{tag}_f{:04}", face_ids[ti]))
+                    } else {
+                        default_fid.clone()
+                    };
+                    mb.push_tri(base_idx + a, base_idx + b, base_idx + c, fid);
                 }
                 current = Some(combine_feature(current, mb, FeatureOp::NewBody));
             }

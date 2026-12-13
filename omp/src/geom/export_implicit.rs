@@ -17,9 +17,13 @@
 
 use super::implicit::{Implicit2D, Implicit3D};
 use crate::fe::geom::{V2, V3};
+use crate::gltf_export::{
+    Colormap, GlbMaterial, GlbMesh, GlbScene, sample_colormap_linear, srgb_to_linear, write_glb,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
+use std::io::Write as IoWrite;
 
 // ============================================================================
 // 2D Marching Squares & Contour Extraction
@@ -360,6 +364,251 @@ pub fn smooth_contour_taubin(contour: &mut Contour2D, iters: usize, lambda: f64,
             }
             contour.points.copy_from_slice(&buf);
         }
+    }
+}
+
+/// Applies non-shrinking Taubin smoothing (`lambda > 0`, `mu < -lambda`; Taubin 1995) to a 2D
+/// contour while pinning vertices within `pin_tol` [m] of the bounding-box edges
+/// `bbox[0][0]`, `bbox[1][0]`, `bbox[0][1]`, or `bbox[1][1]` along the pinned axis (and fixing
+/// corner vertices in both axes).
+///
+/// Preserves crisp straight boundary-condition, support, and mounting faces instead of rounding
+/// them off during smoothing.
+pub fn smooth_contour_taubin_pinned(
+    contour: &mut Contour2D,
+    iters: usize,
+    lambda: f64,
+    mu: f64,
+    bbox: [V2; 2],
+    pin_tol: f64,
+) {
+    let n = contour.points.len();
+    if n < 3 || iters == 0 {
+        return;
+    }
+    let xmin = bbox[0][0].min(bbox[1][0]);
+    let xmax = bbox[0][0].max(bbox[1][0]);
+    let ymin = bbox[0][1].min(bbox[1][1]);
+    let ymax = bbox[0][1].max(bbox[1][1]);
+    let tol = pin_tol.abs();
+
+    let mut pin_x = vec![false; n];
+    let mut pin_y = vec![false; n];
+    for i in 0..n {
+        let p = contour.points[i];
+        let is_end = !contour.closed && (i == 0 || i + 1 == n);
+        pin_x[i] = is_end || (p[0] - xmin).abs() <= tol || (p[0] - xmax).abs() <= tol;
+        pin_y[i] = is_end || (p[1] - ymin).abs() <= tol || (p[1] - ymax).abs() <= tol;
+    }
+
+    let mut buf = vec![[0.0; 2]; n];
+    for _ in 0..iters {
+        for &w in &[lambda, mu] {
+            for i in 0..n {
+                if pin_x[i] && pin_y[i] {
+                    buf[i] = contour.points[i];
+                    continue;
+                }
+                let prev = contour.points[(i + n - 1) % n];
+                let cur = contour.points[i];
+                let next = contour.points[(i + 1) % n];
+                let avg = [0.5 * (prev[0] + next[0]), 0.5 * (prev[1] + next[1])];
+                let nx = if pin_x[i] {
+                    cur[0]
+                } else {
+                    (cur[0] + w * (avg[0] - cur[0])).clamp(xmin, xmax)
+                };
+                let ny = if pin_y[i] {
+                    cur[1]
+                } else {
+                    (cur[1] + w * (avg[1] - cur[1])).clamp(ymin, ymax)
+                };
+                buf[i] = [nx, ny];
+            }
+            contour.points.copy_from_slice(&buf);
+        }
+    }
+}
+
+#[inline]
+fn point_seg_dist2_2d(p: V2, a: V2, b: V2) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let apx = p[0] - a[0];
+    let apy = p[1] - a[1];
+    let l2 = abx * abx + aby * aby;
+    let t = if l2 > 1e-30 {
+        ((apx * abx + apy * aby) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = apx - t * abx;
+    let dy = apy - t * aby;
+    dx * dx + dy * dy
+}
+
+fn rdp_open_indices(pts: &[V2], eps2: f64) -> Vec<usize> {
+    let n = pts.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((s, e)) = stack.pop() {
+        if e <= s + 1 {
+            continue;
+        }
+        let pa = pts[s];
+        let pb = pts[e];
+        let mut best_d2 = -1.0;
+        let mut best_i = s;
+        for (i, &p) in pts.iter().enumerate().take(e).skip(s + 1) {
+            let d2 = point_seg_dist2_2d(p, pa, pb);
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best_i = i;
+            }
+        }
+        if best_d2 > eps2 {
+            keep[best_i] = true;
+            stack.push((s, best_i));
+            stack.push((best_i, e));
+        }
+    }
+    keep.into_iter()
+        .enumerate()
+        .filter_map(|(i, k)| k.then_some(i))
+        .collect()
+}
+
+/// Simplifies an open or closed 2D contour using the Ramer–Douglas–Peucker algorithm
+/// (Douglas & Peucker 1973) with chord tolerance `eps` [m].
+///
+/// For closed contours, splits at two approximately diametral vertices so the start/end seam is
+/// never arbitrarily pinched, guarantees at least 4 vertices on valid closed loops (when the
+/// input has at least 4 vertices), and preserves non-zero signed area orientation.
+pub fn simplify_contour_rdp(contour: &Contour2D, eps: f64) -> Contour2D {
+    if !eps.is_finite() || eps <= 0.0 || contour.points.len() <= 2 {
+        return contour.clone();
+    }
+    if !contour.closed {
+        let idxs = rdp_open_indices(&contour.points, eps * eps);
+        return Contour2D {
+            points: idxs.into_iter().map(|i| contour.points[i]).collect(),
+            closed: false,
+        };
+    }
+
+    // Deduplicate trailing wrap-around vertex if present.
+    let mut pts = contour.points.clone();
+    while pts.len() > 1 {
+        let a = pts[0];
+        let b = pts[pts.len() - 1];
+        if (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) < 1e-24 {
+            pts.pop();
+        } else {
+            break;
+        }
+    }
+    let n = pts.len();
+    if n <= 4 {
+        return Contour2D {
+            points: pts,
+            closed: true,
+        };
+    }
+
+    let orig_area = Contour2D {
+        points: pts.clone(),
+        closed: true,
+    }
+    .signed_area();
+
+    // Find approximately diametral pair (i0, i1) on the closed loop.
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for p in &pts {
+        cx += p[0];
+        cy += p[1];
+    }
+    cx /= n as f64;
+    cy /= n as f64;
+    let mut i0 = 0usize;
+    let mut best_d2 = -1.0;
+    for (i, p) in pts.iter().enumerate() {
+        let d2 = (p[0] - cx).powi(2) + (p[1] - cy).powi(2);
+        if d2 > best_d2 {
+            best_d2 = d2;
+            i0 = i;
+        }
+    }
+    let mut i1 = i0;
+    best_d2 = -1.0;
+    for (i, p) in pts.iter().enumerate() {
+        let d2 = (p[0] - pts[i0][0]).powi(2) + (p[1] - pts[i0][1]).powi(2);
+        if d2 > best_d2 {
+            best_d2 = d2;
+            i1 = i;
+        }
+    }
+    if i1 == i0 {
+        return Contour2D {
+            points: pts,
+            closed: true,
+        };
+    }
+
+    // Build two open chains: i0 -> ... -> i1 and i1 -> ... -> i0.
+    let mut chain_a = Vec::new();
+    let mut cur = i0;
+    loop {
+        chain_a.push(pts[cur]);
+        if cur == i1 {
+            break;
+        }
+        cur = (cur + 1) % n;
+    }
+    let mut chain_b = Vec::new();
+    let mut cur = i1;
+    loop {
+        chain_b.push(pts[cur]);
+        if cur == i0 {
+            break;
+        }
+        cur = (cur + 1) % n;
+    }
+
+    let mut cur_eps = eps;
+    for _ in 0..12 {
+        let eps2 = cur_eps * cur_eps;
+        let ka = rdp_open_indices(&chain_a, eps2);
+        let kb = rdp_open_indices(&chain_b, eps2);
+        let mut out = Vec::with_capacity(ka.len() + kb.len());
+        for &idx in &ka {
+            out.push(chain_a[idx]);
+        }
+        // Skip first (== i1) and last (== i0) of chain_b to avoid duplicate seam vertices.
+        for &idx in kb.iter().skip(1).take(kb.len().saturating_sub(2)) {
+            out.push(chain_b[idx]);
+        }
+        if out.len() >= 4 {
+            let cand = Contour2D {
+                points: out,
+                closed: true,
+            };
+            let new_area = cand.signed_area();
+            if orig_area.abs() <= 1e-18 || new_area * orig_area > 0.0 {
+                return cand;
+            }
+        }
+        cur_eps *= 0.5;
+    }
+
+    Contour2D {
+        points: pts,
+        closed: true,
     }
 }
 
@@ -1074,6 +1323,832 @@ pub fn extract_surface_3d(
 }
 
 // ============================================================================
+// Smooth Normals, Taubin Surface Fairing & Watertight 2D-to-3D Extrusion
+// ============================================================================
+
+/// Computes area-weighted smooth unit vertex normals (`[f32; 3]`) from `verts` and `tris`.
+///
+/// Each triangle contributes its unnormalized cross product $(\mathbf{b}-\mathbf{a})\times(\mathbf{c}-\mathbf{a})
+/// = 2 A\,\hat{\mathbf{n}}$ to its three vertices. Degenerate or isolated vertices fall back to
+/// `[0.0, 0.0, 1.0]`.
+pub fn compute_smooth_vertex_normals(verts: &[V3], tris: &[[u32; 3]]) -> Vec<[f32; 3]> {
+    let mut acc = vec![[0.0f64; 3]; verts.len()];
+    for t in tris {
+        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+            continue;
+        }
+        let n = cross3(sub3(verts[i1], verts[i0]), sub3(verts[i2], verts[i0]));
+        if !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite() {
+            continue;
+        }
+        for &idx in &[i0, i1, i2] {
+            acc[idx][0] += n[0];
+            acc[idx][1] += n[1];
+            acc[idx][2] += n[2];
+        }
+    }
+    acc.into_iter()
+        .map(|n| {
+            let l = norm3(n);
+            if l.is_finite() && l > 1e-15 {
+                [(n[0] / l) as f32, (n[1] / l) as f32, (n[2] / l) as f32]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        })
+        .collect()
+}
+
+fn recompute_face_normals(verts: &[V3], tris: &[[u32; 3]]) -> Vec<V3> {
+    tris.iter()
+        .map(|t| {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                return [0.0, 0.0, 1.0];
+            }
+            let n = cross3(sub3(verts[i1], verts[i0]), sub3(verts[i2], verts[i0]));
+            let l = norm3(n);
+            if l.is_finite() && l > 1e-30 {
+                [n[0] / l, n[1] / l, n[2] / l]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        })
+        .collect()
+}
+
+/// Applies non-shrinking Taubin surface fairing (`lambda > 0`, `mu < -lambda`; Taubin 1995) to a
+/// [`SurfaceMesh3D`] while locking boundary vertices and sharp-crease vertices whose incident
+/// faces satisfy $\hat{\mathbf{n}}_a \cdot \hat{\mathbf{n}}_b < \text{crease\_cos}$.
+///
+/// Each vertex displacement uses local backtracking (`alpha in [1.0, 0.5, 0.25]`) with a
+/// triangle-flip and area-collapse guard so no triangles invert. Recomputes `mesh.normals`.
+pub fn fair_surface_taubin(
+    mesh: &mut SurfaceMesh3D,
+    iters: usize,
+    lambda: f64,
+    mu: f64,
+    crease_cos: f64,
+) {
+    let nv = mesh.verts.len();
+    let nt = mesh.tris.len();
+    if nv == 0 || nt == 0 || iters == 0 {
+        if nt > 0 {
+            mesh.normals = recompute_face_normals(&mesh.verts, &mesh.tris);
+        }
+        return;
+    }
+
+    let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut v_nbrs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nt * 3 / 2);
+    let mut face_unit = vec![[0.0, 0.0, 1.0]; nt];
+
+    for (ti, t) in mesh.tris.iter().enumerate() {
+        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            continue;
+        }
+        v_tris[i0].push(ti);
+        v_tris[i1].push(ti);
+        v_tris[i2].push(ti);
+
+        let n = cross3(sub3(mesh.verts[i1], mesh.verts[i0]), sub3(mesh.verts[i2], mesh.verts[i0]));
+        let l = norm3(n);
+        if l.is_finite() && l > 1e-30 {
+            face_unit[ti] = [n[0] / l, n[1] / l, n[2] / l];
+        }
+
+        let pairs = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+        for (u, v) in pairs {
+            v_nbrs[u as usize].push(v as usize);
+            v_nbrs[v as usize].push(u as usize);
+            let key = (u.min(v), u.max(v));
+            edge_tris.entry(key).or_default().push(ti);
+        }
+    }
+    for nbrs in &mut v_nbrs {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+
+    let mut locked = vec![false; nv];
+    for (vi, nbrs) in v_nbrs.iter().enumerate() {
+        if nbrs.len() < 2 {
+            locked[vi] = true;
+        }
+    }
+    for (&(u, v), inc) in &edge_tris {
+        let is_locked = if inc.len() != 2 {
+            true
+        } else {
+            dot3(face_unit[inc[0]], face_unit[inc[1]]) < crease_cos
+        };
+        if is_locked {
+            locked[u as usize] = true;
+            locked[v as usize] = true;
+        }
+    }
+
+    for _ in 0..iters {
+        for &w in &[lambda, mu] {
+            let snap_verts = mesh.verts.clone();
+            let mut ref_normals: Vec<(V3, f64)> = Vec::with_capacity(nt);
+            for t in &mesh.tris {
+                let a = snap_verts[t[0] as usize];
+                let b = snap_verts[t[1] as usize];
+                let c = snap_verts[t[2] as usize];
+                let n = cross3(sub3(b, a), sub3(c, a));
+                ref_normals.push((n, norm3(n)));
+            }
+
+            for vi in 0..nv {
+                if locked[vi] {
+                    continue;
+                }
+                let nbrs = &v_nbrs[vi];
+                let mut avg = [0.0; 3];
+                for &nj in nbrs {
+                    let p = snap_verts[nj];
+                    avg[0] += p[0];
+                    avg[1] += p[1];
+                    avg[2] += p[2];
+                }
+                let inv = 1.0 / nbrs.len() as f64;
+                avg[0] *= inv;
+                avg[1] *= inv;
+                avg[2] *= inv;
+
+                let orig = mesh.verts[vi];
+                let dv = [
+                    w * (avg[0] - snap_verts[vi][0]),
+                    w * (avg[1] - snap_verts[vi][1]),
+                    w * (avg[2] - snap_verts[vi][2]),
+                ];
+                if !dv[0].is_finite() || !dv[1].is_finite() || !dv[2].is_finite() {
+                    continue;
+                }
+                if dot3(dv, dv) <= 1e-30 {
+                    continue;
+                }
+
+                let mut committed = false;
+                for alpha in [1.0, 0.5, 0.25] {
+                    mesh.verts[vi] = [
+                        orig[0] + alpha * dv[0],
+                        orig[1] + alpha * dv[1],
+                        orig[2] + alpha * dv[2],
+                    ];
+                    let mut ok = true;
+                    for &ti in &v_tris[vi] {
+                        let t = mesh.tris[ti];
+                        let a = mesh.verts[t[0] as usize];
+                        let b = mesh.verts[t[1] as usize];
+                        let c = mesh.verts[t[2] as usize];
+                        let n_new = cross3(sub3(b, a), sub3(c, a));
+                        let l_new = norm3(n_new);
+                        let (n_ref, l_ref) = ref_normals[ti];
+                        if !l_new.is_finite()
+                            || (l_ref > 1e-24
+                                && (l_new < 0.05 * l_ref
+                                    || dot3(n_new, n_ref) <= 0.1 * l_new * l_ref))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        committed = true;
+                        break;
+                    }
+                }
+                if !committed {
+                    mesh.verts[vi] = orig;
+                }
+            }
+        }
+    }
+
+    mesh.normals = recompute_face_normals(&mesh.verts, &mesh.tris);
+}
+
+// ---- 2D polygon / hole-bridging / ear-clipping helpers for extrude_contours_2d_to_mesh ----
+
+#[inline]
+fn orient2(a: V2, b: V2, c: V2) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_in_poly_2d(p: V2, poly: &[V2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x_int = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn clean_closed_loop_2d(raw: &[V2]) -> Vec<V2> {
+    let mut pts: Vec<V2> = Vec::with_capacity(raw.len());
+    for &p in raw {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        if let Some(&last) = pts.last() {
+            if (p[0] - last[0]).powi(2) + (p[1] - last[1]).powi(2) < 1e-24 {
+                continue;
+            }
+        }
+        pts.push(p);
+    }
+    while pts.len() > 1 {
+        let a = pts[0];
+        let b = pts[pts.len() - 1];
+        if (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) < 1e-24 {
+            pts.pop();
+        } else {
+            break;
+        }
+    }
+    pts
+}
+
+fn loop_signed_area_2d(pts: &[V2]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let n = pts.len();
+    let mut s = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        s += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * s
+}
+
+/// Returns `true` if segment `ab` and segment `cd` properly intersect (interior crossing).
+fn segs_properly_intersect_2d(a: V2, b: V2, c: V2, d: V2) -> bool {
+    let eps = 1e-12;
+    let o1 = orient2(a, b, c);
+    let o2 = orient2(a, b, d);
+    let o3 = orient2(c, d, a);
+    let o4 = orient2(c, d, b);
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+}
+
+/// Returns `true` if point `q` lies inside or on the boundary of CCW triangle `(a, b, c)`.
+#[inline]
+fn point_in_tri_ccw_2d(q: V2, a: V2, b: V2, c: V2) -> bool {
+    let eps = -1e-14;
+    orient2(a, b, q) >= eps && orient2(b, c, q) >= eps && orient2(c, a, q) >= eps
+}
+
+/// Returns `true` if ray `cur -> target` lies inside the interior cone of CCW polygon vertex
+/// `(prev, cur, next)`.
+#[inline]
+fn in_polygon_cone_ccw(prev: V2, cur: V2, next: V2, target: V2) -> bool {
+    let eps = -1e-12;
+    if orient2(prev, cur, next) >= 0.0 {
+        // Convex vertex: target lies in the intersection of both left half-planes.
+        orient2(prev, cur, target) >= eps && orient2(cur, next, target) >= eps
+    } else {
+        // Reflex vertex: target lies in the union of both left half-planes.
+        orient2(prev, cur, target) >= eps || orient2(cur, next, target) >= eps
+    }
+}
+
+/// Bridges a CW hole loop `hole` into a CCW outer loop `poly` (both storing `(point, local_id)`),
+/// returning the spliced simple CCW polygon whose boundary preserves all outer and hole half-edges
+/// plus one cancelling bridge pair `(pv -> hv)` / `(hv -> pv)`.
+fn bridge_hole_into_poly(poly: &mut Vec<(V2, u32)>, hole: &[(V2, u32)]) {
+    if poly.len() < 3 || hole.len() < 3 {
+        return;
+    }
+    // 1. Pick rightmost vertex M of the hole (tie-break: max y).
+    let mut h_idx = 0usize;
+    for i in 1..hole.len() {
+        let a = hole[i].0;
+        let b = hole[h_idx].0;
+        if a[0] > b[0] || ((a[0] - b[0]).abs() <= 1e-15 && a[1] > b[1]) {
+            h_idx = i;
+        }
+    }
+    let m = hole[h_idx].0;
+
+    let pn = poly.len();
+    // Helper checking visibility of segment (m -> poly[idx]) against all edges of `poly` and `hole`.
+    let is_visible = |idx: usize| -> bool {
+        let p_cand = poly[idx].0;
+        let pid = poly[idx].1;
+        let prev = poly[(idx + pn - 1) % pn].0;
+        let next = poly[(idx + 1) % pn].0;
+        if !in_polygon_cone_ccw(prev, p_cand, next, m) {
+            return false;
+        }
+        for i in 0..pn {
+            let j = (i + 1) % pn;
+            if poly[i].1 == pid || poly[j].1 == pid {
+                continue;
+            }
+            if segs_properly_intersect_2d(m, p_cand, poly[i].0, poly[j].0) {
+                return false;
+            }
+        }
+        let hn = hole.len();
+        let hid = hole[h_idx].1;
+        for i in 0..hn {
+            let j = (i + 1) % hn;
+            if hole[i].1 == hid || hole[j].1 == hid {
+                continue;
+            }
+            if segs_properly_intersect_2d(m, p_cand, hole[i].0, hole[j].0) {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 2. Eberly (2002) horizontal +X ray cast from M to find closest visible boundary point.
+    let mut best_ix = f64::INFINITY;
+    let mut hit_edge: Option<(usize, usize, bool)> = None; // (i, j, is_vertex_hit)
+    for i in 0..pn {
+        let j = (i + 1) % pn;
+        let a = poly[i].0;
+        let b = poly[j].0;
+        let dy = b[1] - a[1];
+        if dy.abs() < 1e-15 {
+            if (a[1] - m[1]).abs() <= 1e-12 {
+                for &(cand_idx, pt) in &[(i, a), (j, b)] {
+                    if pt[0] >= m[0] - 1e-12 && pt[0] < best_ix {
+                        best_ix = pt[0];
+                        hit_edge = Some((cand_idx, cand_idx, true));
+                    }
+                }
+            }
+            continue;
+        }
+        // Restrict non-horizontal +X ray hits to upward-going edges (dy > 0) so the ray always
+        // selects the front-facing half-edge of any existing zero-width bridge pair.
+        if dy > 0.0 && a[1] <= m[1] && b[1] >= m[1] {
+            let t = (m[1] - a[1]) / dy;
+            let ix = a[0] + t * (b[0] - a[0]);
+            if ix >= m[0] - 1e-12 && ix < best_ix - 1e-13 {
+                let is_vert = t <= 1e-12 || t >= 1.0 - 1e-12;
+                let v_idx = if t <= 1e-12 { i } else { j };
+                best_ix = ix;
+                hit_edge = Some(if is_vert {
+                    (v_idx, v_idx, true)
+                } else {
+                    (i, j, false)
+                });
+            }
+        }
+    }
+
+    let mut chosen_idx: Option<usize> = None;
+    if let Some((ei, ej, is_vert)) = hit_edge {
+        if is_vert {
+            // If vertex appears multiple times (prior bridge), pick the copy whose cone contains M.
+            let target_id = poly[ei].1;
+            for k in 0..pn {
+                if poly[k].1 == target_id && is_visible(k) {
+                    chosen_idx = Some(k);
+                    break;
+                }
+            }
+        } else {
+            let p_cand_idx = if poly[ei].0[0] >= poly[ej].0[0] { ei } else { ej };
+            let p_cand = poly[p_cand_idx].0;
+            let ix_pt = [best_ix, m[1]];
+
+            // Search for reflex vertices of `poly` inside triangle (m, ix_pt, p_cand).
+            let mut best_reflex: Option<(usize, f64, f64)> = None; // (idx, tan_angle, dist2)
+            let area_tri = orient2(m, ix_pt, p_cand);
+            for k in 0..pn {
+                if poly[k].1 == poly[p_cand_idx].1 {
+                    continue;
+                }
+                let prev = poly[(k + pn - 1) % pn].0;
+                let cur = poly[k].0;
+                let next = poly[(k + 1) % pn].0;
+                if orient2(prev, cur, next) >= 0.0 {
+                    continue; // not reflex
+                }
+                let in_tri = if area_tri >= 0.0 {
+                    point_in_tri_ccw_2d(cur, m, ix_pt, p_cand)
+                } else {
+                    point_in_tri_ccw_2d(cur, m, p_cand, ix_pt)
+                };
+                if in_tri && is_visible(k) {
+                    let dx = (cur[0] - m[0]).max(1e-15);
+                    let ang = (cur[1] - m[1]).abs() / dx;
+                    let d2 = (cur[0] - m[0]).powi(2) + (cur[1] - m[1]).powi(2);
+                    let better = match best_reflex {
+                        None => true,
+                        Some((_, ba, bd)) => ang < ba - 1e-12 || ((ang - ba).abs() <= 1e-12 && d2 < bd),
+                    };
+                    if better {
+                        best_reflex = Some((k, ang, d2));
+                    }
+                }
+            }
+            if let Some((rk, _, _)) = best_reflex {
+                chosen_idx = Some(rk);
+            } else {
+                let target_id = poly[p_cand_idx].1;
+                for k in 0..pn {
+                    if poly[k].1 == target_id && is_visible(k) {
+                        chosen_idx = Some(k);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Robust fallback: closest visible vertex of `poly` (guaranteed to exist for simple polygons).
+    let pv_idx = chosen_idx.unwrap_or_else(|| {
+        let mut order: Vec<(usize, f64)> = (0..pn)
+            .map(|k| {
+                let d2 = (poly[k].0[0] - m[0]).powi(2) + (poly[k].0[1] - m[1]).powi(2);
+                (k, d2)
+            })
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for &(k, _) in &order {
+            if is_visible(k) {
+                return k;
+            }
+        }
+        order[0].0
+    });
+
+    // 4. Splice `hole` starting & ending at `h_idx` right after `pv_idx`, returning to `pv_idx`.
+    let hn = hole.len();
+    let mut spliced = Vec::with_capacity(pn + hn + 2);
+    spliced.extend_from_slice(&poly[..=pv_idx]);
+    for step in 0..=hn {
+        spliced.push(hole[(h_idx + step) % hn]);
+    }
+    spliced.push(poly[pv_idx]);
+    spliced.extend_from_slice(&poly[pv_idx + 1..]);
+    *poly = spliced;
+}
+
+/// Ear-clipping triangulation of a simple (possibly hole-bridged) CCW 2D polygon storing
+/// `(point, vertex_id)`. Returns CCW triangles `[i0, i1, i2]` in terms of `vertex_id`.
+fn ear_clip_ccw(mut poly: Vec<(V2, u32)>) -> Vec<[u32; 3]> {
+    let mut tris = Vec::with_capacity(poly.len().saturating_sub(2));
+    if poly.len() < 3 {
+        return tris;
+    }
+
+    while poly.len() > 3 {
+        let n = poly.len();
+        let mut best_ear: Option<(usize, f64)> = None;
+
+        // Pass 1: strict convex ears with empty interior and non-crossing diagonal, maximizing shape quality.
+        for i in 0..n {
+            let ip = (i + n - 1) % n;
+            let inx = (i + 1) % n;
+            let (pa, ia) = poly[ip];
+            let (pb, ib) = poly[i];
+            let (pc, ic) = poly[inx];
+            if ia == ib || ib == ic || ic == ia {
+                continue;
+            }
+            let area2 = orient2(pa, pb, pc);
+            if area2 <= 1e-18 {
+                continue;
+            }
+            let mut blocked = false;
+            for &(q, qid) in &poly {
+                if qid == ia || qid == ib || qid == ic {
+                    continue;
+                }
+                if point_in_tri_ccw_2d(q, pa, pb, pc) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                // Ensure diagonal (pa, pc) does not cross any non-incident polygon edge (bridge safety).
+                for e in 0..n {
+                    let en = (e + 1) % n;
+                    let ea = poly[e].1;
+                    let eb = poly[en].1;
+                    if ea == ia || ea == ic || eb == ia || eb == ic {
+                        continue;
+                    }
+                    if segs_properly_intersect_2d(pa, pc, poly[e].0, poly[en].0) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if !blocked {
+                let l0 = (pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2);
+                let l1 = (pc[0] - pb[0]).powi(2) + (pc[1] - pb[1]).powi(2);
+                let l2 = (pa[0] - pc[0]).powi(2) + (pa[1] - pc[1]).powi(2);
+                let quality = area2 / (l0 + l1 + l2).max(1e-30);
+                if best_ear.is_none_or(|(_, bq)| quality > bq) {
+                    best_ear = Some((i, quality));
+                }
+            }
+        }
+
+        // Pass 2 (robust fallback for near-collinear / nearly degenerate corners):
+        let clip_i = if let Some((idx, _)) = best_ear {
+            idx
+        } else {
+            let mut fallback: Option<(usize, f64)> = None;
+            for i in 0..n {
+                let ip = (i + n - 1) % n;
+                let inx = (i + 1) % n;
+                let (pa, ia) = poly[ip];
+                let (pb, ib) = poly[i];
+                let (pc, ic) = poly[inx];
+                if ia == ib || ib == ic || ic == ia {
+                    continue;
+                }
+                let area2 = orient2(pa, pb, pc);
+                if area2 >= -1e-14 {
+                    let d2 = (pa[0] - pc[0]).powi(2) + (pa[1] - pc[1]).powi(2);
+                    let score = area2.max(0.0) - 1e-6 * d2;
+                    if fallback.is_none_or(|(_, bs)| score > bs) {
+                        fallback = Some((i, score));
+                    }
+                }
+            }
+            fallback.map(|(idx, _)| idx).unwrap_or_else(|| {
+                // Absolute termination guarantee: pick any vertex with distinct neighbors.
+                (0..n)
+                    .find(|&i| {
+                        let ip = (i + n - 1) % n;
+                        let inx = (i + 1) % n;
+                        poly[ip].1 != poly[inx].1
+                            && poly[ip].1 != poly[i].1
+                            && poly[i].1 != poly[inx].1
+                    })
+                    .unwrap_or(0)
+            })
+        };
+
+        let ip = (clip_i + n - 1) % n;
+        let inx = (clip_i + 1) % n;
+        let ia = poly[ip].1;
+        let ib = poly[clip_i].1;
+        let ic = poly[inx].1;
+        if ia != ib && ib != ic && ic != ia {
+            tris.push([ia, ib, ic]);
+        }
+        poly.remove(clip_i);
+    }
+
+    if poly.len() == 3 {
+        let (ia, ib, ic) = (poly[0].1, poly[1].1, poly[2].1);
+        if ia != ib && ib != ic && ic != ia {
+            tris.push([ia, ib, ic]);
+        }
+    }
+    tris
+}
+
+/// Extrudes closed 2D contours (CCW outer boundaries and nested CW hole cutouts) along the Z axis
+/// from `z0` to `z1` [m] into an exact watertight manifold [`SurfaceMesh3D`].
+///
+/// # Algorithm & Guarantees
+/// - Uses point-in-polygon nesting to pair each odd-depth hole loop (oriented CW) with its smallest
+///   enclosing even-depth outer loop (oriented CCW), supporting nested islands inside holes.
+/// - Bridges holes into their enclosing outer loop via closest-visible-vertex hole bridging
+///   (Eberly 2002) and triangulates caps via ear clipping over shared canonical vertex indices,
+///   so interior bridge half-edges cancel identically.
+/// - Emits bottom cap at `min(z0, z1)` (normal `-Z`), top cap at `max(z0, z1)` (normal `+Z`), and
+///   outward-oriented side wall quads (2 triangles per contour edge) on both outer and hole walls.
+/// - Exact volume $V = \bigl(\sum A_{\text{outer}} - \sum A_{\text{hole}}\bigr)\,|z_1 - z_0|$ and
+///   zero open edges (`is_watertight_manifold() == true`) for valid non-intersecting closed loops.
+pub fn extrude_contours_2d_to_mesh(contours: &[Contour2D], z0: f64, z1: f64) -> SurfaceMesh3D {
+    let z_lo = z0.min(z1);
+    let z_hi = z0.max(z1);
+    if !z_lo.is_finite() || !z_hi.is_finite() || (z_hi - z_lo) <= 1e-30 {
+        return SurfaceMesh3D::default();
+    }
+
+    // Compute overall 2D bounding box across closed contours and normalize to [0, 1]^2 so
+    // bridging and ear-clipping tolerances remain scale-invariant from micrometer photonics
+    // waveguides to meter-scale structural components.
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for c in contours {
+        if !c.closed {
+            continue;
+        }
+        for &p in &c.points {
+            if p[0].is_finite() && p[1].is_finite() {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
+        }
+    }
+    if !min_x.is_finite() {
+        return SurfaceMesh3D::default();
+    }
+    let scale = (max_x - min_x).hypot(max_y - min_y);
+    if !scale.is_finite() || scale <= 1e-30 {
+        return SurfaceMesh3D::default();
+    }
+    let inv_scale = 1.0 / scale;
+
+    // Clean valid closed loops in normalized [0, 1]^2 coordinates.
+    let mut loops: Vec<(Vec<V2>, f64)> = Vec::new();
+    for c in contours {
+        if !c.closed {
+            continue;
+        }
+        let norm_raw: Vec<V2> = c
+            .points
+            .iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| [(p[0] - min_x) * inv_scale, (p[1] - min_y) * inv_scale])
+            .collect();
+        let pts = clean_closed_loop_2d(&norm_raw);
+        if pts.len() < 3 {
+            continue;
+        }
+        let area = loop_signed_area_2d(&pts);
+        if area.abs() <= 1e-18 {
+            continue;
+        }
+        loops.push((pts, area));
+    }
+    if loops.is_empty() {
+        return SurfaceMesh3D::default();
+    }
+
+    // Determine nesting depth and direct parent for each loop.
+    let n_loops = loops.len();
+    let mut depth = vec![0usize; n_loops];
+    let mut parent: Vec<Option<usize>> = vec![None; n_loops];
+
+    for i in 0..n_loops {
+        let rep = loops[i].0[0];
+        let area_i = loops[i].1.abs();
+        let mut best_parent: Option<(usize, f64)> = None;
+        let mut enc_count = 0usize;
+        for j in 0..n_loops {
+            if i == j {
+                continue;
+            }
+            let area_j = loops[j].1.abs();
+            if area_j <= area_i {
+                continue;
+            }
+            if point_in_poly_2d(rep, &loops[j].0) {
+                enc_count += 1;
+                if best_parent.is_none_or(|(_, ba)| area_j < ba) {
+                    best_parent = Some((j, area_j));
+                }
+            }
+        }
+        depth[i] = enc_count;
+        parent[i] = best_parent.map(|(j, _)| j);
+    }
+
+    // Enforce CCW on even-depth outer loops and CW on odd-depth hole loops.
+    for i in 0..n_loops {
+        let want_ccw = depth[i] % 2 == 0;
+        let is_ccw = loops[i].1 > 0.0;
+        if want_ccw != is_ccw {
+            loops[i].0.reverse();
+            loops[i].1 = -loops[i].1;
+        }
+    }
+
+    // Group odd-depth holes under their direct even-depth parent outer loop.
+    let mut holes_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n_loops {
+        if depth[i] % 2 == 1 {
+            if let Some(p) = parent[i] {
+                holes_of.entry(p).or_default().push(i);
+            }
+        }
+    }
+
+    let mut verts: Vec<V3> = Vec::new();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+
+    for outer_i in 0..n_loops {
+        if depth[outer_i] % 2 != 0 {
+            continue;
+        }
+        let outer_pts = &loops[outer_i].0;
+        let mut hole_indices = holes_of.remove(&outer_i).unwrap_or_default();
+
+        // Sort holes by rightmost vertex x descending so bridges never cross unbridged holes.
+        hole_indices.sort_by(|&a, &b| {
+            let max_a = loops[a]
+                .0
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let max_b = loops[b]
+                .0
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            max_b.total_cmp(&max_a)
+        });
+
+        // Allocate canonical bottom & top vertices in physical SI coordinates while tagging
+        // normalized [0, 1]^2 coordinates for bridging and ear-clipping.
+        let mut bot_ids: Vec<u32> = Vec::new();
+        let mut top_ids: Vec<u32> = Vec::new();
+        let mut alloc_loop = |pts: &[V2]| -> Vec<(V2, u32)> {
+            let mut tagged = Vec::with_capacity(pts.len());
+            for &p in pts {
+                let x_si = min_x + p[0] * scale;
+                let y_si = min_y + p[1] * scale;
+                let lid = bot_ids.len() as u32;
+                let bi = verts.len() as u32;
+                verts.push([x_si, y_si, z_lo]);
+                let ti = verts.len() as u32;
+                verts.push([x_si, y_si, z_hi]);
+                bot_ids.push(bi);
+                top_ids.push(ti);
+                tagged.push((p, lid));
+            }
+            tagged
+        };
+
+        let mut poly_tagged = alloc_loop(outer_pts);
+        let outer_tagged_copy = poly_tagged.clone();
+
+        let mut holes_tagged: Vec<Vec<(V2, u32)>> = Vec::with_capacity(hole_indices.len());
+        for &hi in &hole_indices {
+            let ht = alloc_loop(&loops[hi].0);
+            holes_tagged.push(ht);
+        }
+
+        // Bridge each hole into the outer polygon.
+        for ht in &holes_tagged {
+            bridge_hole_into_poly(&mut poly_tagged, ht);
+        }
+
+        // Triangulate cap in local vertex indices (CCW -> +Z normal).
+        let cap_tris = ear_clip_ccw(poly_tagged);
+        for [a, b, c] in cap_tris {
+            // Top cap (+Z normal)
+            tris.push([top_ids[a as usize], top_ids[b as usize], top_ids[c as usize]]);
+            // Bottom cap (-Z normal, reversed winding)
+            tris.push([bot_ids[a as usize], bot_ids[c as usize], bot_ids[b as usize]]);
+        }
+
+        // Emit outward-oriented side wall quads for outer loop (CCW) and every hole loop (CW).
+        let emit_walls = |loop_tagged: &[(V2, u32)], tris: &mut Vec<[u32; 3]>| {
+            let m = loop_tagged.len();
+            for i in 0..m {
+                let u = loop_tagged[i].1 as usize;
+                let v = loop_tagged[(i + 1) % m].1 as usize;
+                let ub = bot_ids[u];
+                let vb = bot_ids[v];
+                let ut = top_ids[u];
+                let vt = top_ids[v];
+                tris.push([ub, vb, vt]);
+                tris.push([ub, vt, ut]);
+            }
+        };
+        emit_walls(&outer_tagged_copy, &mut tris);
+        for ht in &holes_tagged {
+            emit_walls(ht, &mut tris);
+        }
+    }
+
+    let normals = recompute_face_normals(&verts, &tris);
+    SurfaceMesh3D {
+        verts,
+        tris,
+        normals,
+    }
+}
+
+// ============================================================================
 // 3D STL, 3MF & VTU Exporters
 // ============================================================================
 
@@ -1157,17 +2232,33 @@ pub enum ThreeMfUnit {
     Meter,
 }
 
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generates a 3MF Core Specification (`3D/3dmodel.model`) XML document for a [`SurfaceMesh3D`].
 pub fn export_3mf_model_xml(mesh: &SurfaceMesh3D, object_name: &str, unit: ThreeMfUnit) -> String {
     let (unit_attr, scale) = match unit {
         ThreeMfUnit::Millimeter => ("millimeter", 1000.0),
         ThreeMfUnit::Meter => ("meter", 1.0),
     };
-    let name = if object_name.trim().is_empty() {
+    let raw_name = if object_name.trim().is_empty() {
         "implicit_part"
     } else {
         object_name.trim()
     };
+    let name = xml_escape_attr(raw_name);
     let mut out = String::with_capacity(mesh.verts.len() * 48 + mesh.tris.len() * 40 + 512);
     let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     let _ = writeln!(
@@ -1205,6 +2296,756 @@ pub fn export_3mf_model_xml(mesh: &SurfaceMesh3D, object_name: &str, unit: Three
     let _ = writeln!(out, "  </build>");
     let _ = writeln!(out, "</model>");
     out
+}
+
+/// Packages a [`SurfaceMesh3D`] into a valid OPC-ZIP `.3mf` archive byte buffer using pure-Rust
+/// Deflate compression (`flate2`) and IEEE CRC-32.
+///
+/// Bundles `[Content_Types].xml`, `_rels/.rels`, and `3D/3dmodel.model` (generated by
+/// [`export_3mf_model_xml`]), ready to write directly to a `.3mf` file for AM slicers or
+/// re-import via `omp_cad::import_3mf`.
+pub fn export_3mf_zip_bytes(mesh: &SurfaceMesh3D, unit: ThreeMfUnit, name: &str) -> Vec<u8> {
+    const CONTENT_TYPES_XML: &str = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n",
+        "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n",
+        "  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n",
+        "</Types>\n",
+    );
+    const RELS_XML: &str = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
+        "  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n",
+        "</Relationships>\n",
+    );
+
+    let model_xml = export_3mf_model_xml(mesh, name, unit);
+    let entries: [(&str, &[u8]); 3] = [
+        ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+        ("_rels/.rels", RELS_XML.as_bytes()),
+        ("3D/3dmodel.model", model_xml.as_bytes()),
+    ];
+
+    struct CentralEntry<'a> {
+        name: &'a [u8],
+        crc: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: u32,
+        method: u16,
+    }
+
+    let mut out = Vec::with_capacity(model_xml.len() / 2 + 1024);
+    let mut central = Vec::with_capacity(entries.len());
+    // Reproducible MS-DOS timestamp (1980-01-01 00:00:00).
+    let dos_time: u16 = 0;
+    let dos_date: u16 = (1 << 5) | 1;
+
+    for (entry_name, data) in entries {
+        let mut crc_hasher = flate2::Crc::new();
+        crc_hasher.update(data);
+        let crc = crc_hasher.sum();
+
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        let deflated = if enc.write_all(data).is_ok() {
+            enc.finish().ok()
+        } else {
+            None
+        };
+        let (method, payload): (u16, &[u8]) = match deflated.as_deref() {
+            Some(c) if c.len() < data.len() => (8u16, c),
+            _ => (0u16, data),
+        };
+
+        let name_bytes = entry_name.as_bytes();
+        let local_offset = out.len() as u32;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(payload);
+
+        central.push(CentralEntry {
+            name: name_bytes,
+            crc,
+            comp_size: payload.len() as u32,
+            uncomp_size: data.len() as u32,
+            local_offset,
+            method,
+        });
+    }
+
+    let cd_offset = out.len() as u32;
+    for c in &central {
+        // Central directory file header (PK\x01\x02)
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        out.extend_from_slice(&c.method.to_le_bytes());
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
+        out.extend_from_slice(&c.crc.to_le_bytes());
+        out.extend_from_slice(&c.comp_size.to_le_bytes());
+        out.extend_from_slice(&c.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(c.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal file attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external file attrs
+        out.extend_from_slice(&c.local_offset.to_le_bytes());
+        out.extend_from_slice(c.name);
+    }
+    let cd_size = (out.len() as u32).saturating_sub(cd_offset);
+
+    // End of Central Directory record (PK\x05\x06)
+    let count = central.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk with central dir
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment length
+
+    out
+}
+
+/// Exports a [`SurfaceMesh3D`] to Wavefront `.obj` text (SI meters) with `o <name>`, vertex
+/// positions `v`, area-weighted smooth vertex normals `vn`, and indexed faces `f v//vn`.
+pub fn export_obj_3d(mesh: &SurfaceMesh3D, name: &str) -> String {
+    let obj_name: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let obj_name = if obj_name.is_empty() {
+        "implicit_solid".to_string()
+    } else {
+        obj_name
+    };
+    let smooth_n = compute_smooth_vertex_normals(&mesh.verts, &mesh.tris);
+    let mut out = String::with_capacity(mesh.verts.len() * 64 + mesh.tris.len() * 32 + 128);
+    let _ = writeln!(out, "# OpenMultiPhysics 3D Surface Mesh (SI meters)");
+    let _ = writeln!(out, "o {obj_name}");
+    for p in &mesh.verts {
+        let _ = writeln!(out, "v {:.8} {:.8} {:.8}", p[0], p[1], p[2]);
+    }
+    for n in &smooth_n {
+        let _ = writeln!(out, "vn {:.7} {:.7} {:.7}", n[0], n[1], n[2]);
+    }
+    for t in &mesh.tris {
+        let i0 = t[0] + 1;
+        let i1 = t[1] + 1;
+        let i2 = t[2] + 1;
+        let _ = writeln!(out, "f {i0}//{i0} {i1}//{i1} {i2}//{i2}");
+    }
+    out
+}
+
+/// Exports a [`SurfaceMesh3D`] to a binary glTF 2.0 (`.glb`) archive with area-weighted smooth
+/// vertex normals and optional linear-space Turbo colormap vertex colors when `vertex_scalars` is
+/// supplied (`len == mesh.verts.len()`).
+pub fn export_glb_3d(
+    mesh: &SurfaceMesh3D,
+    color: [u8; 4],
+    vertex_scalars: Option<&[f32]>,
+    name: &str,
+) -> Vec<u8> {
+    let mesh_name = if name.trim().is_empty() {
+        "implicit_solid".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let positions: Vec<[f32; 3]> = mesh
+        .verts
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+    let normals = compute_smooth_vertex_normals(&mesh.verts, &mesh.tris);
+    let mut indices = Vec::with_capacity(mesh.tris.len() * 3);
+    for t in &mesh.tris {
+        indices.push(t[0]);
+        indices.push(t[1]);
+        indices.push(t[2]);
+    }
+
+    let alpha = (color[3] as f32) / 255.0;
+    let mut colors = Vec::new();
+    let mut scalar_range = None;
+    let mut material = GlbMaterial {
+        name: format!("{mesh_name}_mat"),
+        base_color: [
+            srgb_to_linear(color[0] as f32 / 255.0),
+            srgb_to_linear(color[1] as f32 / 255.0),
+            srgb_to_linear(color[2] as f32 / 255.0),
+            alpha,
+        ],
+        alpha_blend: color[3] < 255,
+        ..GlbMaterial::default()
+    };
+
+    if let Some(scalars) = vertex_scalars
+        && scalars.len() == positions.len()
+        && !scalars.is_empty()
+    {
+        let mut smin = f32::INFINITY;
+        let mut smax = f32::NEG_INFINITY;
+        for &s in scalars {
+            if s.is_finite() {
+                smin = smin.min(s);
+                smax = smax.max(s);
+            }
+        }
+        if smin.is_finite() && smax.is_finite() {
+            let span = (smax - smin).max(1e-12);
+            colors.reserve(scalars.len());
+            for &s in scalars {
+                let t = if s.is_finite() {
+                    ((s - smin) / span).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut rgba = sample_colormap_linear(Colormap::Turbo, t);
+                rgba[3] = alpha;
+                colors.push(rgba);
+            }
+            material.base_color = [1.0, 1.0, 1.0, alpha];
+            scalar_range = Some((smin, smax));
+        }
+    }
+
+    let scene = GlbScene {
+        name: mesh_name.clone(),
+        meshes: vec![GlbMesh {
+            name: mesh_name,
+            positions,
+            normals,
+            colors,
+            indices,
+            uvs: Vec::new(),
+            material,
+            morph_frames: Vec::new(),
+        }],
+        frame_times: Vec::new(),
+        scalar_label: None,
+        scalar_range,
+        colormap: Colormap::Turbo,
+        warnings: Vec::new(),
+    };
+    write_glb(&scene).unwrap_or_default()
+}
+
+// ============================================================================
+// BVH-Accelerated Triangle Mesh -> Exact Signed Distance Field Bridge
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct TriPrim {
+    a: V3,
+    b: V3,
+    c: V3,
+    centroid: V3,
+    bmin: V3,
+    bmax: V3,
+}
+
+struct BvhNode {
+    bmin: V3,
+    bmax: V3,
+    left: u32,
+    right: u32,
+    start: u32,
+    count: u32,
+}
+
+struct MeshBvh {
+    prims: Vec<TriPrim>,
+    nodes: Vec<BvhNode>,
+}
+
+impl MeshBvh {
+    fn build(verts: &[V3], tris: &[[u32; 3]]) -> Self {
+        let mut prims = Vec::with_capacity(tris.len());
+        for t in tris {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                continue;
+            }
+            let a = verts[i0];
+            let b = verts[i1];
+            let c = verts[i2];
+            let bmin = [
+                a[0].min(b[0]).min(c[0]),
+                a[1].min(b[1]).min(c[1]),
+                a[2].min(b[2]).min(c[2]),
+            ];
+            let bmax = [
+                a[0].max(b[0]).max(c[0]),
+                a[1].max(b[1]).max(c[1]),
+                a[2].max(b[2]).max(c[2]),
+            ];
+            let centroid = [
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            ];
+            prims.push(TriPrim {
+                a,
+                b,
+                c,
+                centroid,
+                bmin,
+                bmax,
+            });
+        }
+        let n = prims.len();
+        let mut nodes = Vec::with_capacity((2 * n).max(1));
+        if n > 0 {
+            Self::build_node(&mut prims, &mut nodes, 0, n);
+        }
+        Self { prims, nodes }
+    }
+
+    fn build_node(prims: &mut [TriPrim], nodes: &mut Vec<BvhNode>, start: usize, end: usize) -> u32 {
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        for p in &prims[start..end] {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p.bmin[k]);
+                bmax[k] = bmax[k].max(p.bmax[k]);
+                cmin[k] = cmin[k].min(p.centroid[k]);
+                cmax[k] = cmax[k].max(p.centroid[k]);
+            }
+        }
+        let count = end - start;
+        let idx = nodes.len() as u32;
+        if count <= 4 {
+            nodes.push(BvhNode {
+                bmin,
+                bmax,
+                left: 0,
+                right: 0,
+                start: start as u32,
+                count: count as u32,
+            });
+            return idx;
+        }
+        let ex = cmax[0] - cmin[0];
+        let ey = cmax[1] - cmin[1];
+        let ez = cmax[2] - cmin[2];
+        let axis = if ex >= ey && ex >= ez {
+            0
+        } else if ey >= ez {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        prims[start..end].select_nth_unstable_by(mid - start, |u, v| {
+            u.centroid[axis].total_cmp(&v.centroid[axis])
+        });
+        nodes.push(BvhNode {
+            bmin,
+            bmax,
+            left: 0,
+            right: 0,
+            start: 0,
+            count: 0,
+        });
+        let left = Self::build_node(prims, nodes, start, mid);
+        let right = Self::build_node(prims, nodes, mid, end);
+        nodes[idx as usize].left = left;
+        nodes[idx as usize].right = right;
+        idx
+    }
+
+    #[inline]
+    fn aabb_dist2(p: V3, bmin: V3, bmax: V3) -> f64 {
+        let mut d2 = 0.0;
+        for k in 0..3 {
+            let v = if p[k] < bmin[k] {
+                bmin[k] - p[k]
+            } else if p[k] > bmax[k] {
+                p[k] - bmax[k]
+            } else {
+                0.0
+            };
+            d2 += v * v;
+        }
+        d2
+    }
+
+    /// Exact squared distance from `p` to triangle `(a, b, c)` via Voronoi regions
+    /// (Ericson, *Real-Time Collision Detection*, 2004, §5.1.5).
+    #[inline]
+    fn point_tri_dist2(p: V3, a: V3, b: V3, c: V3) -> f64 {
+        let ab = sub3(b, a);
+        let ac = sub3(c, a);
+        let ap = sub3(p, a);
+        let d1 = dot3(ab, ap);
+        let d2 = dot3(ac, ap);
+        if d1 <= 0.0 && d2 <= 0.0 {
+            return dot3(ap, ap);
+        }
+
+        let bp = sub3(p, b);
+        let d3 = dot3(ab, bp);
+        let d4 = dot3(ac, bp);
+        if d3 >= 0.0 && d4 <= d3 {
+            return dot3(bp, bp);
+        }
+
+        let vc = d1 * d4 - d3 * d2;
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            let denom = d1 - d3;
+            let v = if denom.abs() > 1e-30 { d1 / denom } else { 0.0 };
+            let q = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+            let d = sub3(p, q);
+            return dot3(d, d);
+        }
+
+        let cp = sub3(p, c);
+        let d5 = dot3(ab, cp);
+        let d6 = dot3(ac, cp);
+        if d6 >= 0.0 && d5 <= d6 {
+            return dot3(cp, cp);
+        }
+
+        let vb = d5 * d2 - d1 * d6;
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            let denom = d2 - d6;
+            let w = if denom.abs() > 1e-30 { d2 / denom } else { 0.0 };
+            let q = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+            let d = sub3(p, q);
+            return dot3(d, d);
+        }
+
+        let va = d3 * d6 - d5 * d4;
+        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+            let denom = (d4 - d3) + (d5 - d6);
+            let w = if denom.abs() > 1e-30 {
+                (d4 - d3) / denom
+            } else {
+                0.0
+            };
+            let bc = sub3(c, b);
+            let q = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
+            let d = sub3(p, q);
+            return dot3(d, d);
+        }
+
+        let sum = va + vb + vc;
+        let denom = if sum.abs() > 1e-30 { 1.0 / sum } else { 0.0 };
+        let v = vb * denom;
+        let w = vc * denom;
+        let q = [
+            a[0] + ab[0] * v + ac[0] * w,
+            a[1] + ab[1] * v + ac[1] * w,
+            a[2] + ab[2] * v + ac[2] * w,
+        ];
+        let d = sub3(p, q);
+        dot3(d, d)
+    }
+
+    fn nearest_dist(&self, p: V3) -> f64 {
+        if self.nodes.is_empty() {
+            return f64::INFINITY;
+        }
+        let mut best_d2 = f64::INFINITY;
+        let mut stack = [(0u32, Self::aabb_dist2(p, self.nodes[0].bmin, self.nodes[0].bmax)); 64];
+        let mut sp = 1usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let (ni, nd2) = stack[sp];
+            if nd2 >= best_d2 {
+                continue;
+            }
+            let node = &self.nodes[ni as usize];
+            if node.count > 0 {
+                let s = node.start as usize;
+                let e = s + node.count as usize;
+                for prim in &self.prims[s..e] {
+                    let d2 = Self::point_tri_dist2(p, prim.a, prim.b, prim.c);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                    }
+                }
+            } else {
+                let dl = Self::aabb_dist2(p, self.nodes[node.left as usize].bmin, self.nodes[node.left as usize].bmax);
+                let dr = Self::aabb_dist2(p, self.nodes[node.right as usize].bmin, self.nodes[node.right as usize].bmax);
+                // Push farther child first so nearer child is popped first.
+                if dl <= dr {
+                    if dr < best_d2 && sp < stack.len() {
+                        stack[sp] = (node.right, dr);
+                        sp += 1;
+                    }
+                    if dl < best_d2 && sp < stack.len() {
+                        stack[sp] = (node.left, dl);
+                        sp += 1;
+                    }
+                } else {
+                    if dl < best_d2 && sp < stack.len() {
+                        stack[sp] = (node.left, dl);
+                        sp += 1;
+                    }
+                    if dr < best_d2 && sp < stack.len() {
+                        stack[sp] = (node.right, dr);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best_d2.sqrt()
+    }
+
+    #[inline]
+    fn ray_hits_aabb(orig: V3, inv_dir: V3, bmin: V3, bmax: V3) -> bool {
+        let mut tmin = 0.0f64;
+        let mut tmax = f64::INFINITY;
+        for k in 0..3 {
+            let t0 = (bmin[k] - orig[k]) * inv_dir[k];
+            let t1 = (bmax[k] - orig[k]) * inv_dir[k];
+            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            tmin = tmin.max(lo);
+            tmax = tmax.min(hi);
+            if tmax < tmin {
+                return false;
+            }
+        }
+        tmax >= 0.0
+    }
+
+    /// Counts ray-mesh intersections along `dir` (returns `(hits, grazing_or_edge_hit)`).
+    fn ray_parity(&self, orig: V3, dir: V3) -> (usize, bool) {
+        if self.nodes.is_empty() {
+            return (0, false);
+        }
+        let inv_dir = [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]];
+        let mut stack = [0u32; 64];
+        let mut sp = 0usize;
+        if Self::ray_hits_aabb(orig, inv_dir, self.nodes[0].bmin, self.nodes[0].bmax) {
+            stack[0] = 0;
+            sp = 1;
+        }
+        let mut hits = 0usize;
+        let mut ambiguous = false;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if node.count > 0 {
+                let s = node.start as usize;
+                let e = s + node.count as usize;
+                for prim in &self.prims[s..e] {
+                    // Möller–Trumbore ray-triangle intersection
+                    let e1 = sub3(prim.b, prim.a);
+                    let e2 = sub3(prim.c, prim.a);
+                    let h = cross3(dir, e2);
+                    let det = dot3(e1, h);
+                    if det.abs() < 1e-14 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let s_vec = sub3(orig, prim.a);
+                    let u = inv_det * dot3(s_vec, h);
+                    if !(-1e-12..=1.0 + 1e-12).contains(&u) {
+                        continue;
+                    }
+                    let q = cross3(s_vec, e1);
+                    let v = inv_det * dot3(dir, q);
+                    if v < -1e-12 || u + v > 1.0 + 1e-12 {
+                        continue;
+                    }
+                    let t = inv_det * dot3(e2, q);
+                    if t > 1e-12 {
+                        if u < 1e-8 || v < 1e-8 || (1.0 - u - v) < 1e-8 {
+                            ambiguous = true;
+                        }
+                        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                            hits += 1;
+                        }
+                    }
+                }
+            } else {
+                let l = node.left;
+                let r = node.right;
+                if Self::ray_hits_aabb(orig, inv_dir, self.nodes[l as usize].bmin, self.nodes[l as usize].bmax)
+                    && sp < stack.len()
+                {
+                    stack[sp] = l;
+                    sp += 1;
+                }
+                if Self::ray_hits_aabb(orig, inv_dir, self.nodes[r as usize].bmin, self.nodes[r as usize].bmax)
+                    && sp < stack.len()
+                {
+                    stack[sp] = r;
+                    sp += 1;
+                }
+            }
+        }
+        (hits, ambiguous)
+    }
+
+    fn is_inside(&self, p: V3) -> bool {
+        // Fast AABB rejection outside mesh bounds.
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let root = &self.nodes[0];
+        if p[0] < root.bmin[0]
+            || p[0] > root.bmax[0]
+            || p[1] < root.bmin[1]
+            || p[1] > root.bmax[1]
+            || p[2] < root.bmin[2]
+            || p[2] > root.bmax[2]
+        {
+            return false;
+        }
+        // Perturbed non-axis-aligned primary ray avoiding mesh edge/vertex alignments.
+        const R0: V3 = [0.9731, 0.1637, 0.1619];
+        let (h0, amb) = self.ray_parity(p, R0);
+        let in0 = (h0 & 1) == 1;
+        if !amb {
+            return in0;
+        }
+        // On a near-edge hit, resolve cleanly by 3-ray majority vote.
+        const R1: V3 = [-0.5173, 0.8129, 0.2671];
+        const R2: V3 = [0.2317, -0.4913, 0.8397];
+        let (h1, _) = self.ray_parity(p, R1);
+        let (h2, _) = self.ray_parity(p, R2);
+        let votes = usize::from(in0) + usize::from((h1 & 1) == 1) + usize::from((h2 & 1) == 1);
+        votes >= 2
+    }
+
+    fn signed_distance(&self, p: V3) -> f64 {
+        let d = self.nearest_dist(p);
+        if !d.is_finite() {
+            return f64::INFINITY;
+        }
+        if self.is_inside(p) { -d } else { d }
+    }
+}
+
+/// Computes a BVH-accelerated exact signed distance grid [`SdfGrid3D`] (`phi < 0` inside,
+/// `phi > 0` outside, `[m]`) from any closed triangle mesh `(verts, tris)` over `bbox = [min, max]`.
+///
+/// Uses a median-split AABB BVH with exact Voronoi closest-point triangle distance (Ericson 2004)
+/// and perturbed non-axis-aligned BVH ray parity (`[0.9731, 0.1637, 0.1619]`, with 3-ray majority
+/// vote fallback on near-edge hits). Parallelized across X slices via `rayon`.
+pub fn mesh_to_sdf_grid_3d(
+    verts: &[V3],
+    tris: &[[u32; 3]],
+    bbox: [V3; 2],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> SdfGrid3D {
+    let nx = nx.max(3);
+    let ny = ny.max(3);
+    let nz = nz.max(3);
+    let dx = (bbox[1][0] - bbox[0][0]) / (nx - 1) as f64;
+    let dy = (bbox[1][1] - bbox[0][1]) / (ny - 1) as f64;
+    let dz = (bbox[1][2] - bbox[0][2]) / (nz - 1) as f64;
+    let total = nx * ny * nz;
+
+    if verts.is_empty() || tris.is_empty() {
+        return SdfGrid3D {
+            bbox,
+            nx,
+            ny,
+            nz,
+            dx,
+            dy,
+            dz,
+            phi: vec![f64::INFINITY; total],
+        };
+    }
+
+    let bvh = MeshBvh::build(verts, tris);
+    let stride_i = ny * nz;
+    let mut phi = vec![0.0f64; total];
+
+    let fill_slice = |i: usize, slice: &mut [f64]| {
+        let x = bbox[0][0] + i as f64 * dx;
+        for j in 0..ny {
+            let y = bbox[0][1] + j as f64 * dy;
+            let base = j * nz;
+            for k in 0..nz {
+                let z = bbox[0][2] + k as f64 * dz;
+                slice[base + k] = bvh.signed_distance([x, y, z]);
+            }
+        }
+    };
+
+    if rayon::current_thread_index().is_none() && total >= 512 {
+        use rayon::prelude::*;
+        phi.par_chunks_exact_mut(stride_i)
+            .enumerate()
+            .for_each(|(i, slice)| fill_slice(i, slice));
+    } else {
+        for (i, slice) in phi.chunks_exact_mut(stride_i).enumerate() {
+            fill_slice(i, slice);
+        }
+    }
+
+    SdfGrid3D {
+        bbox,
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        phi,
+    }
+}
+
+/// Samples a closed triangle mesh `(verts, tris)` into an [`Implicit3D::DensityGrid3D`] signed
+/// distance field over `bbox = [min, max]` [m] at node resolution `res = [nx, ny, nz]`.
+///
+/// Stores `rho = -phi` with `iso = 0.0` so [`Implicit3D::eval`] returns `iso - rho(p) = phi(p)`
+/// directly (`< 0` inside solid, `> 0` outside).
+pub fn mesh_to_implicit_3d(
+    verts: &[V3],
+    tris: &[[u32; 3]],
+    bbox: [V3; 2],
+    res: [usize; 3],
+) -> Implicit3D {
+    let grid = mesh_to_sdf_grid_3d(
+        verts,
+        tris,
+        bbox,
+        res[0].max(3),
+        res[1].max(3),
+        res[2].max(3),
+    );
+    Implicit3D::DensityGrid3D {
+        origin: grid.bbox[0],
+        dx: grid.dx,
+        dy: grid.dy,
+        dz: grid.dz,
+        nx: grid.nx,
+        ny: grid.ny,
+        nz: grid.nz,
+        rho: grid.phi.into_iter().map(|v| -v).collect(),
+        iso: 0.0,
+    }
 }
 
 /// Exports a 3D sampled scalar field (e.g. SDF `phi` or density `rho`) on an `(nx+1) x (ny+1) x (nz+1)`
@@ -1245,11 +3086,12 @@ pub fn export_vtu_scalar_field(
         }
     }
 
-    let name = if field_name.trim().is_empty() {
+    let raw_name = if field_name.trim().is_empty() {
         "phi"
     } else {
         field_name.trim()
     };
+    let name = xml_escape_attr(raw_name);
 
     let mut out = String::with_capacity(n_pts * 32 + n_cells * 36 + 512);
     let _ = writeln!(out, "<?xml version=\"1.0\"?>");
@@ -1275,9 +3117,10 @@ pub fn export_vtu_scalar_field(
         if evals.len() != n_pts {
             continue;
         }
+        let esc_ename = xml_escape_attr(ename);
         let _ = writeln!(
             out,
-            "        <DataArray type=\"Float64\" Name=\"{ename}\" format=\"ascii\">"
+            "        <DataArray type=\"Float64\" Name=\"{esc_ename}\" format=\"ascii\">"
         );
         for v in evals {
             let _ = write!(out, "{v:.7e} ");
@@ -1372,11 +3215,12 @@ pub fn export_vtu_scalar_field_2d(
     let n_pts = (nx + 1) * (ny + 1);
     let n_cells = nx * ny;
     let pid = |i: usize, j: usize| i * (ny + 1) + j;
-    let name = if field_name.trim().is_empty() {
+    let raw_name = if field_name.trim().is_empty() {
         "phi"
     } else {
         field_name.trim()
     };
+    let name = xml_escape_attr(raw_name);
 
     let mut out = String::with_capacity(n_pts * 32 + n_cells * 24 + 512);
     let _ = writeln!(out, "<?xml version=\"1.0\"?>");
@@ -1558,5 +3402,211 @@ mod tests {
         assert!(vtu.contains("Name=\"phi\""));
         assert!(vtu.contains("NumberOfCells=\"216\""));
         assert!(vtu.contains("</VTKFile>"));
+    }
+
+    #[test]
+    fn extrude_2d_with_hole_watertight_exact_volume_and_exporters() {
+        // 0.10 x 0.06 m CCW outer plate with 0.04 x 0.02 m CW centered hole, extruded 0.02 m.
+        let outer = Contour2D {
+            points: vec![[0.0, 0.0], [0.10, 0.0], [0.10, 0.06], [0.0, 0.06]],
+            closed: true,
+        };
+        let hole = Contour2D {
+            points: vec![[0.03, 0.02], [0.03, 0.04], [0.07, 0.04], [0.07, 0.02]],
+            closed: true,
+        };
+        let mesh = extrude_contours_2d_to_mesh(&[outer, hole], 0.0, 0.02);
+        assert!(
+            mesh.is_watertight_manifold(),
+            "extruded plate with hole must be watertight manifold"
+        );
+        let expected_vol = (0.10 * 0.06 - 0.04 * 0.02) * 0.02;
+        let vol = mesh.volume();
+        assert!(
+            (vol - expected_vol).abs() < 1e-12,
+            "volume {vol} vs expected {expected_vol}"
+        );
+
+        // OPC-ZIP 3MF check (local header PK\x03\x04, EOCD PK\x05\x06, and omp_cad::import_3mf round-trip)
+        let zip_3mf = export_3mf_zip_bytes(&mesh, ThreeMfUnit::Millimeter, "plate_with_hole");
+        assert!(zip_3mf.starts_with(b"PK\x03\x04"), "3MF must start with ZIP local header");
+        assert!(
+            zip_3mf.windows(4).any(|w| w == b"PK\x05\x06"),
+            "3MF must contain ZIP EOCD record"
+        );
+        assert!(
+            zip_3mf.windows(19).any(|w| w == b"[Content_Types].xml"),
+            "3MF must contain [Content_Types].xml"
+        );
+        assert!(
+            zip_3mf.windows(16).any(|w| w == b"3D/3dmodel.model"),
+            "3MF must contain 3D/3dmodel.model"
+        );
+        let reimported = omp_cad::import_3mf(&zip_3mf).expect("omp_cad::import_3mf should parse exported 3MF");
+        assert_eq!(reimported.parts.len(), 1);
+
+        // Wavefront OBJ check
+        let obj = export_obj_3d(&mesh, "plate_with_hole");
+        assert!(obj.contains("o plate_with_hole"));
+        assert!(obj.contains("\nv "));
+        assert!(obj.contains("\nvn "));
+        assert!(obj.contains("\nf "));
+
+        // Binary glTF 2.0 GLB check (magic "glTF" = 0x46546C67, version 2)
+        let scalars: Vec<f32> = mesh.verts.iter().map(|v| v[0] as f32).collect();
+        let glb = export_glb_3d(&mesh, [70, 140, 210, 255], Some(&scalars), "plate_with_hole");
+        assert!(glb.len() > 28);
+        assert_eq!(&glb[0..4], b"glTF");
+        let glb_ver = u32::from_le_bytes([glb[4], glb[5], glb[6], glb[7]]);
+        assert_eq!(glb_ver, 2);
+    }
+
+    #[test]
+    fn taubin_pinned_rdp_fairing_and_bvh_mesh_to_sdf() {
+        // Boundary-pinned Taubin smoothing must keep boundary vertices flat on bbox edges.
+        let bbox = [[0.0, 0.0], [0.10, 0.05]];
+        let mut rect = Contour2D {
+            points: vec![
+                [0.0, 0.0],
+                [0.05, 0.0],
+                [0.10, 0.0],
+                [0.10, 0.025],
+                [0.10, 0.05],
+                [0.05, 0.05],
+                [0.0, 0.05],
+                [0.0, 0.025],
+            ],
+            closed: true,
+        };
+        smooth_contour_taubin_pinned(&mut rect, 5, 0.35, -0.36, bbox, 1e-4);
+        assert!((rect.points[1][1] - 0.0).abs() < 1e-12);
+        assert!((rect.points[3][0] - 0.10).abs() < 1e-12);
+
+        // RDP simplification on dense circle preserves closed loop with >= 4 vertices.
+        let n = 64;
+        let circle = Contour2D {
+            points: (0..n)
+                .map(|i| {
+                    let a = 2.0 * PI * (i as f64) / (n as f64);
+                    [0.02 * a.cos(), 0.02 * a.sin()]
+                })
+                .collect(),
+            closed: true,
+        };
+        let simp = simplify_contour_rdp(&circle, 5e-4);
+        assert!(simp.closed);
+        assert!(simp.points.len() >= 4 && simp.points.len() < n);
+
+        // BVH mesh_to_sdf_grid_3d & mesh_to_implicit_3d accuracy on an axis-aligned box [0,0.04] x [0,0.04] x [0,0.04]
+        let box_c = Contour2D {
+            points: vec![[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]],
+            closed: true,
+        };
+        let mut box_mesh = extrude_contours_2d_to_mesh(&[box_c], 0.0, 0.04);
+        assert!(box_mesh.is_watertight_manifold());
+
+        // Taubin surface fairing on sharp box must lock all 90-deg crease vertices and preserve volume.
+        let vol_before = box_mesh.volume();
+        fair_surface_taubin(&mut box_mesh, 4, 0.35, -0.36, 0.5);
+        assert!((box_mesh.volume() - vol_before).abs() < 1e-12);
+
+        let sdf_bbox = [[-0.02, -0.02, -0.02], [0.06, 0.06, 0.06]];
+        let grid = mesh_to_sdf_grid_3d(&box_mesh.verts, &box_mesh.tris, sdf_bbox, 9, 9, 9);
+        // Center node (4, 4, 4) is at [0.02, 0.02, 0.02] -> exact distance to box face is -0.02 m.
+        let phi_center = grid.phi[grid.idx(4, 4, 4)];
+        assert!(
+            (phi_center - (-0.02)).abs() < 1e-9,
+            "box center SDF {phi_center} vs -0.02"
+        );
+        // Corner node (0, 0, 0) is at [-0.02, -0.02, -0.02] -> exact distance to [0,0,0] is sqrt(3)*0.02.
+        let phi_corner = grid.phi[grid.idx(0, 0, 0)];
+        let expected_corner = (3.0_f64).sqrt() * 0.02;
+        assert!(
+            (phi_corner - expected_corner).abs() < 1e-9,
+            "box corner SDF {phi_corner} vs {expected_corner}"
+        );
+
+        let imp = mesh_to_implicit_3d(&box_mesh.verts, &box_mesh.tris, sdf_bbox, [9, 9, 9]);
+        assert!((imp.eval([0.02, 0.02, 0.02]) - (-0.02)).abs() < 1e-9);
+        assert!(imp.eval([0.05, 0.02, 0.02]) > 0.009);
+    }
+
+    #[test]
+    fn extrude_concave_c_shape_multi_holes_and_micrometer_photonics() {
+        // Concave C-shaped CCW outer loop with two reflex corners at (0.04, 0.03) and (0.04, 0.07)
+        // plus three CW holes (including one in the spine whose +X ray passes past the reflex notch).
+        let outer = Contour2D {
+            points: vec![
+                [0.00, 0.00],
+                [0.10, 0.00],
+                [0.10, 0.03],
+                [0.04, 0.03],
+                [0.04, 0.07],
+                [0.10, 0.07],
+                [0.10, 0.10],
+                [0.00, 0.10],
+            ],
+            closed: true,
+        };
+        let hole_spine = Contour2D {
+            points: vec![[0.01, 0.04], [0.01, 0.06], [0.03, 0.06], [0.03, 0.04]],
+            closed: true,
+        };
+        let hole_lower = Contour2D {
+            points: vec![[0.06, 0.01], [0.06, 0.02], [0.08, 0.02], [0.08, 0.01]],
+            closed: true,
+        };
+        let hole_upper = Contour2D {
+            points: vec![[0.05, 0.08], [0.05, 0.09], [0.08, 0.09], [0.08, 0.08]],
+            closed: true,
+        };
+        let height = 0.015;
+        let mesh = extrude_contours_2d_to_mesh(
+            &[outer.clone(), hole_spine.clone(), hole_lower.clone(), hole_upper.clone()],
+            0.0,
+            height,
+        );
+        assert!(
+            mesh.is_watertight_manifold(),
+            "concave C-shape with multiple holes must extrude watertightly"
+        );
+        // Area of C = 0.10*0.10 - 0.06*0.04 = 0.0076; holes = 0.0004 + 0.0002 + 0.0003 = 0.0009
+        let expected_vol = (outer.signed_area().abs()
+            - hole_spine.signed_area().abs()
+            - hole_lower.signed_area().abs()
+            - hole_upper.signed_area().abs())
+            * height;
+        assert!(
+            (mesh.volume() - expected_vol).abs() < 1e-12,
+            "concave C-shape volume {} vs expected {}",
+            mesh.volume(),
+            expected_vol
+        );
+
+        // Micrometer-scale photonic waveguide (4 um x 2 um with 1 um x 0.8 um cutout, 0.22 um slab)
+        let wg_outer = Contour2D {
+            points: vec![[0.0, 0.0], [4e-6, 0.0], [4e-6, 2e-6], [0.0, 2e-6]],
+            closed: true,
+        };
+        let wg_hole = Contour2D {
+            points: vec![[1.5e-6, 0.6e-6], [1.5e-6, 1.4e-6], [2.5e-6, 1.4e-6], [2.5e-6, 0.6e-6]],
+            closed: true,
+        };
+        let wg_mesh = extrude_contours_2d_to_mesh(&[wg_outer, wg_hole], 0.0, 0.22e-6);
+        assert!(
+            wg_mesh.is_watertight_manifold(),
+            "micrometer-scale photonic waveguide must extrude watertightly"
+        );
+        let wg_expected = (4e-6 * 2e-6 - 1e-6 * 0.8e-6) * 0.22e-6;
+        assert!(
+            (wg_mesh.volume() - wg_expected).abs() / wg_expected < 1e-10,
+            "waveguide volume {:e} vs {:e}",
+            wg_mesh.volume(),
+            wg_expected
+        );
+
+        // XML attribute escaping in 3MF & VTU
+        let xml = export_3mf_model_xml(&mesh, "Bracket <A&B> \"1\"", ThreeMfUnit::Millimeter);
+        assert!(xml.contains("name=\"Bracket &lt;A&amp;B&gt; &quot;1&quot;\""));
     }
 }

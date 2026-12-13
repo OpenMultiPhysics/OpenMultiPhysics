@@ -4,8 +4,9 @@
 //! crease edge detection, and divergence-theorem mass/inertia fallback.
 
 use super::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset, ImportSource,
-    MeshSpec, ParamEnv, ParamNum, PreviewMesh, Sha256, eval_v2, eval_v3, sha256_hex,
+    BoolOpOrMod, ExternalCadFormat, ExternalScriptSource, ExtrudeTarget, GeomDim, GeomFeature,
+    GeomOp, GeometryAsset, ImportSource, MeshSpec, ParamEnv, ParamNum, PreviewMesh, Sha256,
+    eval_v2, eval_v3, sha256_hex,
 };
 use crate::chrono::cad::{CadBoolOp, CadMassProps, CadShape};
 use crate::chrono::cad_available;
@@ -25,13 +26,245 @@ use crate::geom2d::{
 use crate::model::CaseSetup;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub type V2 = [f64; 2];
 
 const MAX_CURVE_SAMPLES: usize = 100_000;
 const MAX_GEOM_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+static ALLOW_CAD_SCRIPTS: AtomicBool = AtomicBool::new(false);
+
+/// Explicitly enable or disable opt-in execution of [`ExternalScriptSource`] generators.
+///
+/// External CAD scripts are disabled by default; pass `--allow-cad-scripts` to `omp-cli`
+/// or set `OMP_ALLOW_CAD_SCRIPTS=1` in the environment to opt in.
+pub fn set_allow_cad_scripts(allow: bool) {
+    ALLOW_CAD_SCRIPTS.store(allow, Ordering::Relaxed);
+}
+
+/// Returns `true` when external CAD script execution has been explicitly opted into via
+/// [`set_allow_cad_scripts`] or `OMP_ALLOW_CAD_SCRIPTS=1|true|yes`.
+pub fn cad_scripts_allowed() -> bool {
+    if ALLOW_CAD_SCRIPTS.load(Ordering::Relaxed) {
+        return true;
+    }
+    std::env::var("OMP_ALLOW_CAD_SCRIPTS").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// Evaluates `src.params` against `env` and either runs the external script file on disk
+/// (only when [`cad_scripts_allowed`] is `true`) or falls back cleanly to `cached_bytes_b64`.
+///
+/// Security invariants:
+/// - Inline code strings from JSON are never executed (`script_path` must be an existing file).
+/// - No shell (`sh -c` / `cmd /C`) is ever invoked; arguments are passed directly via `Command`.
+pub fn resolve_external_script_source(
+    src: &ExternalScriptSource,
+    env: &ParamEnv,
+) -> Result<(Vec<u8>, &'static str, Vec<String>), String> {
+    let ext = match src.format {
+        ExternalCadFormat::Step => "step",
+        ExternalCadFormat::Usda => "usda",
+    };
+
+    let decode_cache = || -> Result<Option<Vec<u8>>, String> {
+        let Some(ref b64) = src.cached_bytes_b64 else {
+            return Ok(None);
+        };
+        let bytes = crate::model::base64_decode(b64).ok_or_else(|| {
+            format!(
+                "invalid base64 payload in cached_bytes_b64 for external CAD script '{}'",
+                src.script_path
+            )
+        })?;
+        Ok(Some(bytes))
+    };
+
+    if !cad_scripts_allowed() {
+        if let Some(bytes) = decode_cache()? {
+            return Ok((
+                bytes,
+                ext,
+                vec![format!(
+                    "external CAD script '{}' skipped (disabled; pass --allow-cad-scripts or set OMP_ALLOW_CAD_SCRIPTS=1); using cached_bytes_b64",
+                    src.script_path
+                )],
+            ));
+        }
+        return Err(format!(
+            "external CAD script '{}' is disabled (pass --allow-cad-scripts or set OMP_ALLOW_CAD_SCRIPTS=1) and no cached_bytes_b64 fallback is present",
+            src.script_path
+        ));
+    }
+
+    let script_path = src.script_path.trim();
+    if script_path.is_empty() || script_path.contains('\n') || script_path.contains('\r') {
+        return Err("external CAD script_path must be a single-line file path on disk".into());
+    }
+    let path = Path::new(script_path);
+    if !path.is_file() {
+        if let Some(bytes) = decode_cache()? {
+            return Ok((
+                bytes,
+                ext,
+                vec![format!(
+                    "external CAD script '{}' not found on disk; falling back to cached_bytes_b64",
+                    script_path
+                )],
+            ));
+        }
+        return Err(format!(
+            "external CAD script '{}' does not exist on disk",
+            script_path
+        ));
+    }
+
+    // Resolve parameter map expressions against active CaseSetup environment.
+    let mut resolved_params: BTreeMap<String, String> = BTreeMap::new();
+    for (k, raw_v) in &src.params {
+        let pnum = ParamNum::from(raw_v.as_str());
+        match pnum.eval(env) {
+            Ok(v) if v.is_finite() => {
+                resolved_params.insert(k.clone(), format!("{v:.15e}"));
+            }
+            _ => {
+                resolved_params.insert(k.clone(), raw_v.clone());
+            }
+        }
+    }
+
+    let params_json = serde_json::to_string(&resolved_params)
+        .map_err(|e| format!("serialize external CAD script params: {e}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(script_path.as_bytes());
+    hasher.update(ext.as_bytes());
+    hasher.update(params_json.as_bytes());
+    if let Ok(meta) = std::fs::metadata(path) {
+        hasher.update(&meta.len().to_le_bytes());
+        if let Ok(mod_t) = meta.modified()
+            && let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH)
+        {
+            hasher.update(&dur.as_secs().to_le_bytes());
+            hasher.update(&dur.subsec_nanos().to_le_bytes());
+        }
+    }
+    let key = hasher.finish_hex();
+    let out_path = geom_cache_dir()?.join(format!("ext_cad_{}.{}", &key[..24], ext));
+    if out_path.is_file()
+        && let Ok(bytes) = std::fs::read(&out_path)
+        && !bytes.is_empty()
+    {
+        return Ok((bytes, ext, Vec::new()));
+    }
+
+    let out_str = out_path.to_string_lossy().to_string();
+    let file_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let run_cmd = |program: &str, args: &[String]| -> Result<std::process::Output, String> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .env("OMP_CAD_OUT", &out_str)
+            .env("OMP_CAD_FORMAT", ext)
+            .env("OMP_CAD_PARAMS_JSON", &params_json);
+        for (k, v) in &resolved_params {
+            if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                cmd.env(format!("OMP_CAD_PARAM_{k}"), v);
+            }
+        }
+        cmd.output()
+            .map_err(|e| format!("failed to launch '{program}' for '{script_path}': {e}"))
+    };
+
+    let output_res = match file_ext.as_str() {
+        "py" => {
+            let py_args = vec![
+                script_path.to_string(),
+                "--out".to_string(),
+                out_str.clone(),
+                "--params-json".to_string(),
+                params_json.clone(),
+            ];
+            run_cmd("python3", &py_args).or_else(|_| run_cmd("python", &py_args))
+        }
+        "scad" => {
+            let mut scad_args = vec!["-o".to_string(), out_str.clone()];
+            for (k, v) in &resolved_params {
+                scad_args.push("-D".to_string());
+                scad_args.push(format!("{k}={v}"));
+            }
+            scad_args.push(script_path.to_string());
+            run_cmd("openscad", &scad_args)
+        }
+        _ => {
+            let direct_args = vec![
+                "--out".to_string(),
+                out_str.clone(),
+                "--params-json".to_string(),
+                params_json.clone(),
+            ];
+            run_cmd(script_path, &direct_args)
+        }
+    };
+
+    match output_res {
+        Ok(out) if out.status.success() && out_path.is_file() => {
+            let bytes = std::fs::read(&out_path).map_err(|e| {
+                format!("read external CAD script output '{}': {e}", out_path.display())
+            })?;
+            if bytes.is_empty() {
+                if let Some(cached) = decode_cache()? {
+                    return Ok((
+                        cached,
+                        ext,
+                        vec![format!(
+                            "external CAD script '{script_path}' produced empty output; falling back to cached_bytes_b64"
+                        )],
+                    ));
+                }
+                return Err(format!(
+                    "external CAD script '{script_path}' produced empty output file"
+                ));
+            }
+            Ok((bytes, ext, Vec::new()))
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err_msg = format!(
+                "external CAD script '{script_path}' failed (status {}){}",
+                out.status,
+                if stderr.is_empty() { String::new() } else { format!(": {stderr}") }
+            );
+            if let Some(cached) = decode_cache()? {
+                return Ok((
+                    cached,
+                    ext,
+                    vec![format!("{err_msg}; falling back to cached_bytes_b64")],
+                ));
+            }
+            Err(err_msg)
+        }
+        Err(err_msg) => {
+            if let Some(cached) = decode_cache()? {
+                return Ok((
+                    cached,
+                    ext,
+                    vec![format!("{err_msg}; falling back to cached_bytes_b64")],
+                ));
+            }
+            Err(err_msg)
+        }
+    }
+}
 
 /// Single evaluated geometric primitive extracted without running full CSG / OCCT evaluation.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +334,11 @@ pub fn referenced_params_with_assets(
     let mut visited = HashSet::new();
     visited.insert(asset.id);
     collect_params_in_features(&asset.features, all_assets, &mut visited, &mut out);
+    if let Some(ref ext) = asset.external_script {
+        for raw_v in ext.params.values() {
+            out.extend(ParamNum::from(raw_v.as_str()).param_names());
+        }
+    }
     out.sort();
     out.dedup();
     out
@@ -774,6 +1012,21 @@ pub(crate) fn asset_eval_fingerprint(
     let mut file_stamps = Vec::new();
     collect_import_file_stamps(&asset.features, all_assets, &mut visited_stamps, &mut file_stamps);
 
+    let ext_script_stamp = asset.external_script.as_ref().map(|es| {
+        let mtime = std::fs::metadata(&es.script_path)
+            .ok()
+            .and_then(|m| {
+                let (s, ns) = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                Some((m.len(), s, ns))
+            });
+        (es, cad_scripts_allowed(), mtime)
+    });
+
     let payload = serde_json::to_string(&(
         asset.dim,
         asset.plane,
@@ -783,6 +1036,7 @@ pub(crate) fn asset_eval_fingerprint(
         &resolved,
         &prof_payload,
         &file_stamps,
+        &ext_script_stamp,
     ))
     .map_err(|e| format!("failed to serialize geometry cache key: {e}"))?;
     Ok(sha256_hex(payload.as_bytes()))
@@ -847,6 +1101,88 @@ fn eval_asset_mode(
     all_assets: Option<&[GeometryAsset]>,
     need_solids: bool,
 ) -> Result<EvalOutcome, String> {
+    if let Some(ref ext_src) = asset.external_script {
+        let (bytes, ext, mut ext_warnings) = resolve_external_script_source(ext_src, env)?;
+        let mut synth = asset.clone();
+        synth.external_script = None;
+        match ext_src.format {
+            ExternalCadFormat::Step => {
+                let hint = format!("external_script.{ext}");
+                let step_src = ImportSource::from_embedded(hint, &bytes);
+                let step_path = materialize_import_file(&step_src)?;
+                let import_src = if cad_available() {
+                    step_src
+                } else {
+                    // Fallback through SolidCraft STEP reader when OCCT is not available.
+                    let asm = crate::geom::solidcraft_bridge::import_step_to_assembly(
+                        &step_path,
+                        &asset.name,
+                        None,
+                    )?;
+                    let first_part = asm.parts.first().ok_or_else(|| {
+                        format!(
+                            "external STEP script '{}' produced no solid bodies",
+                            ext_src.script_path
+                        )
+                    })?;
+                    let solid = omp_cad::evaluate_part(first_part, &BTreeMap::new())?;
+                    let ga = crate::geom::cad_bridge::solid_to_geometry_asset(
+                        first_part, &solid, None,
+                    );
+                    match ga.features.into_iter().next().map(|f| f.shape) {
+                        Some(GeomOp::SurfaceImport { src }) => src,
+                        _ => step_src,
+                    }
+                };
+                let fid = synth.alloc_feature_id();
+                synth.features.insert(
+                    0,
+                    GeomFeature {
+                        id: fid,
+                        name: "external_script".into(),
+                        enabled: true,
+                        op: BoolOpOrMod::Union,
+                        region: None,
+                        shape: GeomOp::SurfaceImport { src: import_src },
+                    },
+                );
+                let mut outcome = match synth.dim {
+                    GeomDim::D1 => eval_1d(&synth, env)?,
+                    GeomDim::D2 => eval_2d(&synth, env)?,
+                    GeomDim::D3 => eval_3d(&synth, env, all_assets, need_solids)?,
+                };
+                outcome.warnings.append(&mut ext_warnings);
+                return Ok(outcome);
+            }
+            ExternalCadFormat::Usda => {
+                let usda_text = std::str::from_utf8(&bytes).map_err(|e| {
+                    format!(
+                        "external USDA script '{}' output is not valid UTF-8: {e}",
+                        ext_src.script_path
+                    )
+                })?;
+                let usd_proj = crate::usd_import::import_usd_physics_str(usda_text)?;
+                let mut usd_asset = usd_proj.geometries.into_iter().next().ok_or_else(|| {
+                    format!(
+                        "external USDA script '{}' produced no geometry assets",
+                        ext_src.script_path
+                    )
+                })?;
+                usd_asset.external_script = None;
+                // Preserve any user-authored modifiers/regions/interfaces on the host asset.
+                if !asset.features.is_empty() {
+                    usd_asset.features.extend(asset.features.clone());
+                }
+                let mut outcome = match usd_asset.dim {
+                    GeomDim::D1 => eval_1d(&usd_asset, env)?,
+                    GeomDim::D2 => eval_2d(&usd_asset, env)?,
+                    GeomDim::D3 => eval_3d(&usd_asset, env, all_assets, need_solids)?,
+                };
+                outcome.warnings.append(&mut ext_warnings);
+                return Ok(outcome);
+            }
+        }
+    }
     match asset.dim {
         GeomDim::D1 => eval_1d(asset, env),
         GeomDim::D2 => eval_2d(asset, env),

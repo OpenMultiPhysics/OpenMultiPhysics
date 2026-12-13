@@ -1,20 +1,30 @@
-//! Pure-Rust ASCII `.usda` OpenUSD `UsdPhysics` importer (zero C++ OpenUSD SDK dependency).
+//! Pure-Rust OpenUSD (`.usda`, `.usdc`, `.usdz`) `UsdPhysics`, `UsdGeom`, and `UsdShade` importer
+//! (zero C++ OpenUSD SDK dependency).
 //!
-//! Parses ASCII `.usda` layers (`#usda 1.0`) via a recursive-descent tokenizer and AST parser and
-//! converts `UsdPhysics` scenes into an OpenMultiPhysics [`crate::model::Project`].
+//! Parses ASCII `.usda` layers (`#usda 1.0`), binary Crate `.usdc` layers (`PXR-USDC`, via
+//! [`crate::usd_crate`]), and `.usdz` ZIP archives, resolves `subLayers` and `references` /
+//! `payload` composition arcs (with cycle detection and depth cap), and converts scenes into an
+//! OpenMultiPhysics [`crate::model::Project`].
 //!
-//! # Supported OpenUSD `UsdPhysics` schema
+//! # Supported OpenUSD schemas
 //!
 //! * Stage metadata: `upAxis` (`"Z"`, `"Y"`, `"X"`), `metersPerUnit` (default `1.0` when omitted),
-//!   `kilogramsPerUnit` (default `1.0`), `defaultPrim`, `doc`, `customLayerData`.
+//!   `kilogramsPerUnit` (default `1.0`), `defaultPrim`, `doc`, `subLayers`, `customLayerData`.
+//! * Composition: `subLayers`, `references` / `prepend references`, `payload` (relative disk paths,
+//!   in-archive `.usdz` paths, and internal prim references), cycle-safe up to depth 16.
 //! * `PhysicsScene`: `physics:gravityDirection`, `physics:gravityMagnitude` -> `project.study.gravity`.
 //! * Rigid bodies: `PhysicsRigidBodyAPI` (`physics:rigidBodyEnabled`, `physics:kinematicEnabled`,
 //!   `physics:velocity`, `physics:angularVelocity` [deg/s -> rad/s]), `PhysicsMassAPI`
 //!   (`physics:mass`, `physics:density`, `physics:diagonalInertia`, `physics:centerOfMass`,
 //!   `physics:principalAxes`).
-//! * Colliders: `PhysicsCollisionAPI` and `PhysicsMaterialAPI` (direct or via
-//!   `rel material:binding:physics`) on `Cube`, `Sphere`, `Cylinder`, `Capsule`, and `Mesh`
-//!   (bounding-box fallback).
+//! * Geometry & Colliders: `PhysicsCollisionAPI` and `PhysicsMaterialAPI` (direct or via
+//!   `rel material:binding:physics`) on `Cube`, `Sphere`, `Cylinder`, `Capsule`, and real
+//!   `UsdGeom::Mesh` polygon geometry (fan-triangulated from `faceVertexCounts` +
+//!   `faceVertexIndices` + `points`, emitted as embedded `SurfaceImport` [`GeometryAsset`]s).
+//! * Shading: `UsdShade::Material` / `UsdPreviewSurface` (`inputs:diffuseColor` linear -> sRGB,
+//!   `inputs:metallic`, `inputs:roughness`, `inputs:opacity`, `inputs:ior`, `inputs:emissiveColor`)
+//!   bound via `rel material:binding` -> OMP [`crate::materials::MaterialDef`] +
+//!   [`crate::materials::MaterialAppearance`].
 //! * Joints: `PhysicsRevoluteJoint`, `PhysicsPrismaticJoint`, `PhysicsSphericalJoint`,
 //!   `PhysicsFixedJoint`, `PhysicsDistanceJoint` (`physics:body0`/`body1`,
 //!   `physics:localPos0`/`1`, `physics:localRot0`/`1`, `physics:axis`, `physics:lowerLimit`/
@@ -40,26 +50,56 @@
 //!   `principalAxes` quaternion `q_p` as `J = R(q_p) diag(I_p) R(q_p)^T`.
 
 use crate::assemble::{euler_quat, qmul, qrot, quat_euler};
+use crate::chrono::cad::CadMassProps;
+use crate::fmu_export::zipio::{self, ZipEntry};
 use crate::geom::convert::{box3d, cylinder, sphere};
-use crate::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, ParamNum, v3_num};
+use crate::geom::eval::{format_obj_string, mass_props_from_tris};
+use crate::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, ImportSource, ParamNum, v3_num};
+use crate::materials::{MaterialAppearance, MaterialCategory, MaterialDef, PropLaw};
 use crate::model::{FnSpec, Project, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::FRAC_1_SQRT_2;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum recursion depth for OpenUSD `subLayers` and `references` / `payload` composition.
+const MAX_COMPOSITION_DEPTH: usize = 16;
+
+/// Options controlling how OpenUSD scenes and asset packs are imported into an OMP [`Project`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsdImportOptions {
+    /// When `Some(dir)`, extracted triangle meshes are written once as binary `.stl` files under
+    /// `dir/<safe_body_name>.stl` (atomically via temp file + rename) and referenced via
+    /// `ImportSource::from_path` instead of base64-encoding ASCII `.obj` payloads into the `Project`.
+    pub mesh_cache_dir: Option<PathBuf>,
+    /// When `Some(c)`, overrides the `"collide"` parameter of all imported rigid bodies.
+    pub default_collide: Option<bool>,
+    /// When `true`, omits companion `*_Limits` passive joints on `PhysicsDriveAPI`-actuated joints.
+    pub drop_driven_limits: bool,
+}
 
 // --------------------------------------------------------------------------- AST
 
-/// Parsed value in an ASCII `.usda` layer.
+/// Parsed value in an OpenUSD layer (`.usda` or `.usdc`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UsdValue {
     Bool(bool),
     Num(f64),
     Str(String),
     Asset(String),
+    /// External asset reference with optional target prim path (`@./part.usda@</Part>`).
+    AssetRef {
+        asset: String,
+        prim_path: Option<String>,
+    },
     Path(String),
     Tuple(Vec<UsdValue>),
     Array(Vec<UsdValue>),
+    /// Compact flat 32-bit integer array (`int[]` such as `faceVertexCounts` / `faceVertexIndices`).
+    IntArray(Vec<i32>),
+    /// Compact flat 3D float vector array (`point3f[]` / `color3f[]` such as `points` / `displayColor`).
+    Vec3Array(Vec<[f32; 3]>),
     Dict(BTreeMap<String, UsdValue>),
     NoneVal,
 }
@@ -83,13 +123,39 @@ impl UsdValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             UsdValue::Str(s) | UsdValue::Asset(s) | UsdValue::Path(s) => Some(s.as_str()),
+            UsdValue::AssetRef { asset, .. } => Some(asset.as_str()),
             _ => None,
+        }
+    }
+
+    /// Extracts `(asset_path, optional_prim_path)` from an `Asset`, `AssetRef`, `Path`, or `Str`.
+    pub fn as_asset_ref(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            UsdValue::AssetRef { asset, prim_path } => Some((asset.as_str(), prim_path.as_deref())),
+            UsdValue::Asset(a) | UsdValue::Str(a) => Some((a.as_str(), None)),
+            UsdValue::Path(p) => Some(("", Some(p.as_str()))),
+            _ => None,
+        }
+    }
+
+    /// Collects all `(asset_path, optional_prim_path)` entries from a single value or array.
+    pub fn as_asset_refs(&self) -> Vec<(String, Option<String>)> {
+        match self {
+            UsdValue::Array(items) => items
+                .iter()
+                .filter_map(|v| v.as_asset_ref().map(|(a, p)| (a.to_string(), p.map(str::to_string))))
+                .collect(),
+            other => other
+                .as_asset_ref()
+                .map(|(a, p)| vec![(a.to_string(), p.map(str::to_string))])
+                .unwrap_or_default(),
         }
     }
 
     pub fn as_vec3(&self) -> Option<[f64; 3]> {
         match self {
             UsdValue::Tuple(v) if v.len() == 3 => Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]),
+            UsdValue::Vec3Array(v) if v.len() == 1 => Some([v[0][0] as f64, v[0][1] as f64, v[0][2] as f64]),
             _ => None,
         }
     }
@@ -196,6 +262,9 @@ enum TokKind<'a> {
     Asset(&'a str),
     Path(&'a str),
     Num(f64),
+    FastIntArray(Vec<i32>),
+    FastVec3Array(Vec<[f32; 3]>),
+    FastSkippedArray,
     LParen,
     RParen,
     LBrace,
@@ -214,12 +283,273 @@ struct Token<'a> {
     line: usize,
 }
 
+#[inline]
+fn skip_ws_and_comments(bytes: &[u8], i: &mut usize, line: &mut usize) {
+    let len = bytes.len();
+    while *i < len {
+        let b = bytes[*i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                *line += 1;
+            }
+            *i += 1;
+        } else if b == b'#' {
+            while *i < len && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else if b == b'/' && *i + 1 < len && bytes[*i + 1] == b'/' {
+            while *i < len && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Skips a bracketed `[ ... ]` slice starting at `bytes[start] == b'['` in O(bytes) with zero heap allocations.
+fn skip_bracket_array(bytes: &[u8], start: usize, line: &mut usize) -> Result<usize, String> {
+    let start_line = *line;
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            b'\n' => {
+                *line += 1;
+                i += 1;
+            }
+            b'#' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let q = b;
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
+                            *line += 1;
+                        }
+                        i += 2;
+                    } else if c == q {
+                        i += 1;
+                        break;
+                    } else {
+                        if c == b'\n' {
+                            *line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Err(format!("line {start_line}: unclosed '[' array"))
+}
+
+/// Parses an integer array `[i32, ...]` directly from `&[u8]` starting at `bytes[start] == b'['`.
+/// Returns `None` on unexpected non-integer tokens so the caller can fall back to standard tokenizing.
+fn parse_fast_int_array(bytes: &[u8], start: usize, line: &mut usize) -> Option<(Vec<i32>, usize)> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut out: Vec<i32> = Vec::new();
+    loop {
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i >= len {
+            return None;
+        }
+        if bytes[i] == b']' {
+            return Some((out, i + 1));
+        }
+        let mut neg = false;
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+        if i >= len || !bytes[i].is_ascii_digit() {
+            return None;
+        }
+        let mut acc: i64 = 0;
+        while i < len && bytes[i].is_ascii_digit() {
+            acc = acc.checked_mul(10)?.checked_add((bytes[i] - b'0') as i64)?;
+            i += 1;
+        }
+        // Reject floats / exponents so standard tokenizer handles them
+        if i < len && matches!(bytes[i], b'.' | b'e' | b'E') {
+            return None;
+        }
+        let val = if neg { -acc } else { acc };
+        if val < i32::MIN as i64 || val > i32::MAX as i64 {
+            return None;
+        }
+        out.push(val as i32);
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i < len && bytes[i] == b',' {
+            i += 1;
+        } else if i < len && bytes[i] == b']' {
+            return Some((out, i + 1));
+        } else {
+            return None;
+        }
+    }
+}
+
+#[inline]
+fn parse_fast_f32(src: &str, bytes: &[u8], i: &mut usize) -> Option<f32> {
+    let len = bytes.len();
+    let start = *i;
+    if start >= len {
+        return None;
+    }
+    let b = bytes[start];
+    if (b == b'-' || b == b'+') && start + 3 < len && &bytes[start + 1..start + 4] == b"inf" {
+        *i = start + 4;
+        return Some(if b == b'-' { f32::NEG_INFINITY } else { f32::INFINITY });
+    }
+    if b == b'i' && start + 2 < len && &bytes[start..start + 3] == b"inf" {
+        *i = start + 3;
+        return Some(f32::INFINITY);
+    }
+    if b == b'n' && start + 2 < len && &bytes[start..start + 3] == b"nan" {
+        *i = start + 3;
+        return Some(f32::NAN);
+    }
+    if b == b'-' || b == b'+' {
+        *i += 1;
+    }
+    let mut any_digit = false;
+    while *i < len && bytes[*i].is_ascii_digit() {
+        any_digit = true;
+        *i += 1;
+    }
+    if *i < len && bytes[*i] == b'.' {
+        *i += 1;
+        while *i < len && bytes[*i].is_ascii_digit() {
+            any_digit = true;
+            *i += 1;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    if *i < len && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+        *i += 1;
+        if *i < len && (bytes[*i] == b'-' || bytes[*i] == b'+') {
+            *i += 1;
+        }
+        let exp_start = *i;
+        while *i < len && bytes[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        if *i == exp_start {
+            return None;
+        }
+    }
+    src[start..*i].parse::<f32>().ok()
+}
+
+/// Parses a `point3f[]` / `color3f[]` array `[(x, y, z), ...]` directly from `&[u8]` into `Vec<[f32; 3]>`.
+/// When `first_only` is `true` (used for `primvars:displayColor`), parses the first element and skips the remainder.
+/// Returns `None` on unexpected tokens so the caller can fall back cleanly to standard tokenizing.
+fn parse_fast_vec3_array(
+    src: &str,
+    bytes: &[u8],
+    start: usize,
+    line: &mut usize,
+    first_only: bool,
+) -> Option<(Vec<[f32; 3]>, usize)> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    loop {
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i >= len {
+            return None;
+        }
+        if bytes[i] == b']' {
+            return Some((out, i + 1));
+        }
+        if bytes[i] != b'(' {
+            return None;
+        }
+        i += 1;
+        skip_ws_and_comments(bytes, &mut i, line);
+        let x = parse_fast_f32(src, bytes, &mut i)?;
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i >= len || bytes[i] != b',' {
+            return None;
+        }
+        i += 1;
+        skip_ws_and_comments(bytes, &mut i, line);
+        let y = parse_fast_f32(src, bytes, &mut i)?;
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i >= len || bytes[i] != b',' {
+            return None;
+        }
+        i += 1;
+        skip_ws_and_comments(bytes, &mut i, line);
+        let z = parse_fast_f32(src, bytes, &mut i)?;
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i < len && bytes[i] == b',' {
+            i += 1;
+            skip_ws_and_comments(bytes, &mut i, line);
+        }
+        if i >= len || bytes[i] != b')' {
+            return None;
+        }
+        i += 1;
+        out.push([x, y, z]);
+
+        if first_only {
+            skip_ws_and_comments(bytes, &mut i, line);
+            if i < len && bytes[i] == b']' {
+                return Some((out, i + 1));
+            }
+            // Fast-skip remaining elements inside the already-opened '[' array
+            let end = skip_bracket_array(bytes, i.saturating_sub(1), line).ok()?;
+            return Some((out, end));
+        }
+
+        skip_ws_and_comments(bytes, &mut i, line);
+        if i < len && bytes[i] == b',' {
+            i += 1;
+        } else if i < len && bytes[i] == b']' {
+            return Some((out, i + 1));
+        } else {
+            return None;
+        }
+    }
+}
+
 fn tokenize<'a>(src: &'a str) -> Result<Vec<Token<'a>>, String> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut out = Vec::with_capacity(len / 6 + 16);
+    let mut out = Vec::with_capacity((len / 6 + 16).min(65_536));
 
     while i < len {
         let b = bytes[i];
@@ -264,6 +594,58 @@ fn tokenize<'a>(src: &'a str) -> Result<Vec<Token<'a>>, String> {
                 i += 1;
             }
             b'[' => {
+                // Direct zero-token fast path for large mesh array attributes (`attr = [...]`)
+                let prev_attr = if out.len() >= 2
+                    && out[out.len() - 1].kind == TokKind::Eq
+                {
+                    match out[out.len() - 2].kind {
+                        TokKind::Ident(name) => Some(name),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match prev_attr {
+                    Some(
+                        "normals"
+                        | "primvars:st"
+                        | "primvars:st:indices"
+                        | "velocities"
+                        | "primvars:ial_wear",
+                    ) => {
+                        i = skip_bracket_array(bytes, i, &mut line)?;
+                        out.push(Token { kind: TokKind::FastSkippedArray, line: tok_line });
+                        continue;
+                    }
+                    Some("faceVertexCounts" | "faceVertexIndices" | "indices") => {
+                        let saved_line = line;
+                        if let Some((vals, next_i)) = parse_fast_int_array(bytes, i, &mut line) {
+                            i = next_i;
+                            out.push(Token { kind: TokKind::FastIntArray(vals), line: tok_line });
+                            continue;
+                        }
+                        line = saved_line;
+                    }
+                    Some("points") => {
+                        let saved_line = line;
+                        if let Some((vals, next_i)) = parse_fast_vec3_array(src, bytes, i, &mut line, false) {
+                            i = next_i;
+                            out.push(Token { kind: TokKind::FastVec3Array(vals), line: tok_line });
+                            continue;
+                        }
+                        line = saved_line;
+                    }
+                    Some("primvars:displayColor") => {
+                        let saved_line = line;
+                        if let Some((vals, next_i)) = parse_fast_vec3_array(src, bytes, i, &mut line, true) {
+                            i = next_i;
+                            out.push(Token { kind: TokKind::FastVec3Array(vals), line: tok_line });
+                            continue;
+                        }
+                        line = saved_line;
+                    }
+                    _ => {}
+                }
                 out.push(Token { kind: TokKind::LBracket, line: tok_line });
                 i += 1;
             }
@@ -676,12 +1058,19 @@ impl<'a> Parser<'a> {
             })?;
             self.expect(&TokKind::Eq, "'=' in metadata")?;
             let val = self.parse_value()?;
-            // Merge list-op `apiSchemas` if specified more than once
-            if key == "apiSchemas"
-                && let Some(UsdValue::Array(existing)) = map.get_mut("apiSchemas")
-                && let UsdValue::Array(more) = val
+            // Merge list-op metadata keys (`apiSchemas`, `references`, `payload`, `subLayers`) if specified more than once
+            if matches!(key.as_str(), "apiSchemas" | "references" | "payload" | "subLayers")
+                && let Some(existing) = map.get_mut(&key)
             {
-                existing.extend(more);
+                let mut merged = match std::mem::replace(existing, UsdValue::NoneVal) {
+                    UsdValue::Array(v) => v,
+                    other => vec![other],
+                };
+                match val {
+                    UsdValue::Array(more) => merged.extend(more),
+                    other => merged.push(other),
+                }
+                *existing = UsdValue::Array(merged);
             } else {
                 map.insert(key, val);
             }
@@ -888,6 +1277,9 @@ impl<'a> Parser<'a> {
             TokKind::Str(cow) => Step::Val(UsdValue::Str(take_cow(cow))),
             TokKind::Asset(a) => Step::Val(UsdValue::Asset((*a).to_string())),
             TokKind::Path(p) => Step::Val(UsdValue::Path((*p).to_string())),
+            TokKind::FastIntArray(v) => Step::Val(UsdValue::IntArray(std::mem::take(v))),
+            TokKind::FastVec3Array(v) => Step::Val(UsdValue::Vec3Array(std::mem::take(v))),
+            TokKind::FastSkippedArray => Step::Val(UsdValue::NoneVal),
             TokKind::Ident(id) => Step::Val(match *id {
                 "true" => UsdValue::Bool(true),
                 "false" => UsdValue::Bool(false),
@@ -904,6 +1296,15 @@ impl<'a> Parser<'a> {
         match step {
             Step::Val(v) => {
                 self.pos += 1;
+                // Handle `@./part.usda@</TargetPrim>` reference syntax where a path immediately follows an asset literal
+                if let UsdValue::Asset(asset) = v {
+                    if let Some(Token { kind: TokKind::Path(p), .. }) = self.peek() {
+                        let prim_path = (*p).to_string();
+                        self.pos += 1;
+                        return Ok(UsdValue::AssetRef { asset, prim_path: Some(prim_path) });
+                    }
+                    return Ok(UsdValue::Asset(asset));
+                }
                 Ok(v)
             }
             Step::LParen => {
@@ -997,6 +1398,486 @@ pub fn parse_usda(usda: &str) -> Result<UsdStage, String> {
     parser.parse_stage()
 }
 
+/// Parses raw OpenUSD layer bytes (either binary Crate `.usdc` or ASCII `.usda`) into a [`UsdStage`].
+pub fn parse_usd_bytes(bytes: &[u8]) -> Result<UsdStage, String> {
+    if crate::usd_crate::is_usdc_bytes(bytes) {
+        return crate::usd_crate::parse_usdc(bytes);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "USD layer is neither binary Crate ('PXR-USDC') nor valid UTF-8 ASCII '.usda'".to_string())?;
+    parse_usda(text)
+}
+
+/// Returns `true` when `bytes` begins with a ZIP local-file-header signature (`PK\x03\x04`).
+pub fn is_zip_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[0..4] == [0x50, 0x4b, 0x03, 0x04]
+}
+
+// --------------------------------------------------------------------------- Layer Composition (Sublayers & References)
+
+#[derive(Clone)]
+enum LayerSource<'a> {
+    None,
+    Disk(PathBuf),
+    Zip {
+        entries: &'a HashMap<String, &'a [u8]>,
+        cur_dir: String,
+    },
+}
+
+fn normalize_zip_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn zip_parent_dir(entry_name: &str) -> String {
+    let norm = normalize_zip_path(entry_name);
+    match norm.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
+}
+
+fn resolve_zip_rel(cur_dir: &str, rel: &str) -> String {
+    let cleaned = rel.trim().trim_start_matches("./");
+    if cur_dir.is_empty() || cleaned.starts_with('/') {
+        normalize_zip_path(cleaned)
+    } else {
+        normalize_zip_path(&format!("{cur_dir}/{cleaned}"))
+    }
+}
+
+impl<'a> LayerSource<'a> {
+    /// Loads a referenced asset path relative to this layer source, returning
+    /// `(canonical_key, bytes, child_source)`.
+    fn load(&self, asset_path: &str) -> Option<(String, Cow<'a, [u8]>, LayerSource<'a>)> {
+        let trimmed = asset_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match self {
+            LayerSource::None => None,
+            LayerSource::Disk(base_dir) => {
+                let candidate = if Path::new(trimmed).is_absolute() {
+                    PathBuf::from(trimmed)
+                } else {
+                    base_dir.join(trimmed)
+                };
+                if !candidate.is_file() {
+                    return None;
+                }
+                let canon = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+                let bytes = std::fs::read(&canon).ok()?;
+                let key = format!("disk:{}", canon.display());
+                let next_dir = canon.parent().map(Path::to_path_buf).unwrap_or_else(|| base_dir.clone());
+                Some((key, Cow::Owned(bytes), LayerSource::Disk(next_dir)))
+            }
+            LayerSource::Zip { entries, cur_dir } => {
+                let key_path = resolve_zip_rel(cur_dir, trimmed);
+                let data: &'a [u8] = entries.get(&key_path).copied().or_else(|| {
+                    let lc = key_path.to_ascii_lowercase();
+                    entries.iter().find(|(k, _)| k.to_ascii_lowercase() == lc).map(|(_, &v)| v)
+                })?;
+                let next_dir = zip_parent_dir(&key_path);
+                Some((format!("zip:{key_path}"), Cow::Borrowed(data), LayerSource::Zip { entries, cur_dir: next_dir }))
+            }
+        }
+    }
+}
+
+/// Selects the root USD entry inside a ZIP/USDZ asset pack, preferring shallowest path depth,
+/// archive-stem / scene-like filenames, and `.usda` > `.usdc` > `.usd` > `.usdz`.
+fn select_pack_root_usd(entries: &[ZipEntry], archive_stem: Option<&str>) -> Option<String> {
+    let stem_lc = archive_stem.map(|s| s.to_ascii_lowercase());
+    let mut candidates: Vec<(usize, usize, usize, String)> = Vec::new();
+    for e in entries {
+        let norm = normalize_zip_path(&e.name);
+        if norm.is_empty() || norm.ends_with('/') || norm.starts_with("__MACOSX/") {
+            continue;
+        }
+        let fname = norm.rsplit('/').next().unwrap_or(&norm);
+        if fname.starts_with("._") {
+            continue;
+        }
+        let lc = fname.to_ascii_lowercase();
+        let ext_rank = if lc.ends_with(".usda") {
+            0usize
+        } else if lc.ends_with(".usdc") {
+            1usize
+        } else if lc.ends_with(".usd") {
+            2usize
+        } else if lc.ends_with(".usdz") {
+            3usize
+        } else {
+            continue;
+        };
+        let depth = norm.matches('/').count();
+        let fstem = Path::new(&lc).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let name_rank = if stem_lc.as_deref() == Some(fstem) {
+            0usize
+        } else if matches!(fstem, "scene" | "main" | "root" | "physics" | "robot" | "asset" | "model")
+            || fstem.contains("physics")
+            || fstem.contains("scene")
+        {
+            1usize
+        } else {
+            2usize
+        };
+        candidates.push((depth, name_rank, ext_rank, norm));
+    }
+    candidates.sort();
+    candidates.into_iter().next().map(|(_, _, _, name)| name)
+}
+
+/// Finds the default root USD entry inside a ZIP/USDZ archive (shallowest `.usda`/`.usdc`/`.usd` entry).
+fn find_usdz_root_entry(entries: &[ZipEntry]) -> Option<String> {
+    select_pack_root_usd(entries, None)
+}
+
+/// Rewrites `prim.path` and all descendant paths from `old_prefix` to `new_prefix`,
+/// also remapping any relationship/attribute `UsdValue::Path` pointing inside `old_prefix`.
+fn remap_prim_paths(prim: &mut UsdPrim, old_prefix: &str, new_prefix: &str) {
+    fn remap_path_str(p: &str, old_p: &str, new_p: &str) -> String {
+        if p == old_p {
+            new_p.to_string()
+        } else if let Some(rest) = p.strip_prefix(old_p)
+            && (rest.starts_with('/') || rest.starts_with('.'))
+        {
+            format!("{new_p}{rest}")
+        } else {
+            p.to_string()
+        }
+    }
+
+    fn remap_val(v: &mut UsdValue, old_p: &str, new_p: &str) {
+        match v {
+            UsdValue::Path(p) => *p = remap_path_str(p, old_p, new_p),
+            UsdValue::AssetRef { prim_path: Some(p), .. } => *p = remap_path_str(p, old_p, new_p),
+            UsdValue::Array(items) | UsdValue::Tuple(items) => {
+                for item in items {
+                    remap_val(item, old_p, new_p);
+                }
+            }
+            UsdValue::Dict(map) => {
+                for val in map.values_mut() {
+                    remap_val(val, old_p, new_p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    prim.path = remap_path_str(&prim.path, old_prefix, new_prefix);
+    prim.name = prim.path.rsplit('/').next().unwrap_or(&prim.name).to_string();
+    for val in prim.metadata.values_mut() {
+        remap_val(val, old_prefix, new_prefix);
+    }
+    for attr in prim.attrs.values_mut() {
+        if let Some(ref mut v) = attr.value {
+            remap_val(v, old_prefix, new_prefix);
+        }
+        for val in attr.metadata.values_mut() {
+            remap_val(val, old_prefix, new_prefix);
+        }
+    }
+    for c in &mut prim.children {
+        remap_prim_paths(c, old_prefix, new_prefix);
+    }
+}
+
+/// Merges `weaker` prim opinions underneath `stronger` prim (stronger attributes, metadata,
+/// and child prim opinions win; missing entries are inherited from `weaker`).
+fn merge_prim_under(stronger: &mut UsdPrim, weaker: UsdPrim) {
+    if stronger.specifier == "over" && weaker.specifier == "def" {
+        stronger.specifier = "def".to_string();
+    }
+    if stronger.type_name.is_empty() && !weaker.type_name.is_empty() {
+        stronger.type_name = weaker.type_name;
+    }
+    for api in weaker.api_schemas {
+        if !stronger.api_schemas.contains(&api) {
+            stronger.api_schemas.push(api);
+        }
+    }
+    for (k, v) in weaker.metadata {
+        stronger.metadata.entry(k).or_insert(v);
+    }
+    for (k, v) in weaker.attrs {
+        stronger.attrs.entry(k).or_insert(v);
+    }
+    for wchild in weaker.children {
+        if let Some(schild) = stronger.children.iter_mut().find(|c| c.name == wchild.name) {
+            merge_prim_under(schild, wchild);
+        } else {
+            stronger.children.push(wchild);
+        }
+    }
+}
+
+/// Merges a weaker `UsdStage` underneath a stronger `UsdStage` (OpenUSD sublayer composition).
+fn merge_stage_under(stronger: &mut UsdStage, weaker: UsdStage) {
+    if !stronger.metadata.contains_key("upAxis") && weaker.metadata.contains_key("upAxis") {
+        stronger.up_axis = weaker.up_axis;
+    }
+    if !stronger.metadata.contains_key("metersPerUnit") && weaker.metadata.contains_key("metersPerUnit") {
+        stronger.meters_per_unit = weaker.meters_per_unit;
+    }
+    if !stronger.metadata.contains_key("kilogramsPerUnit") && weaker.metadata.contains_key("kilogramsPerUnit") {
+        stronger.kilograms_per_unit = weaker.kilograms_per_unit;
+    }
+    if stronger.default_prim.is_none() {
+        stronger.default_prim = weaker.default_prim;
+    }
+    if stronger.doc.is_none() {
+        stronger.doc = weaker.doc;
+    }
+    for (k, v) in weaker.metadata {
+        stronger.metadata.entry(k).or_insert(v);
+    }
+    for wprim in weaker.prims {
+        if let Some(sprim) = stronger.prims.iter_mut().find(|p| p.name == wprim.name) {
+            merge_prim_under(sprim, wprim);
+        } else {
+            stronger.prims.push(wprim);
+        }
+    }
+}
+
+fn find_prim_by_path<'a>(prims: &'a [UsdPrim], target_path: &str) -> Option<&'a UsdPrim> {
+    let clean = target_path.trim();
+    for p in prims {
+        if p.path == clean {
+            return Some(p);
+        }
+        if let Some(found) = find_prim_by_path(&p.children, clean) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn take_target_prim(mut stage: UsdStage, prim_path: Option<&str>) -> Option<UsdPrim> {
+    if let Some(pp) = prim_path.filter(|s| !s.is_empty()) {
+        let clean = pp.trim();
+        if let Some(idx) = stage.prims.iter().position(|p| p.path == clean) {
+            return Some(stage.prims.swap_remove(idx));
+        }
+        if let Some(found) = find_prim_by_path(&stage.prims, clean) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(dp) = &stage.default_prim {
+        let dp_path = if dp.starts_with('/') { dp.clone() } else { format!("/{dp}") };
+        if let Some(idx) = stage.prims.iter().position(|p| p.path == dp_path) {
+            return Some(stage.prims.swap_remove(idx));
+        }
+        if let Some(found) = find_prim_by_path(&stage.prims, &dp_path) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(idx) = stage.prims.iter().position(|p| p.specifier == "def") {
+        return Some(stage.prims.swap_remove(idx));
+    }
+    stage.prims.into_iter().next()
+}
+
+fn has_internal_reference(prims: &[UsdPrim]) -> bool {
+    for p in prims {
+        for key in ["references", "payload"] {
+            if let Some(v) = p.metadata.get(key)
+                && v.as_asset_refs().iter().any(|(a, pp)| a.is_empty() && pp.is_some())
+            {
+                return true;
+            }
+        }
+        if has_internal_reference(&p.children) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Loads and composes `subLayers` and prim-level `references` / `payload` arcs recursively
+/// with cycle detection and `MAX_COMPOSITION_DEPTH` cap.
+fn compose_stage(
+    mut stage: UsdStage,
+    source: &LayerSource<'_>,
+    active_layers: &mut HashSet<String>,
+    depth: usize,
+) -> Result<UsdStage, String> {
+    if depth >= MAX_COMPOSITION_DEPTH {
+        return Ok(stage);
+    }
+
+    // 1. Sublayers (earlier sublayer is stronger; all sublayers are weaker than local stage)
+    if let Some(sub_val) = stage.metadata.get("subLayers").cloned() {
+        let sub_refs = sub_val.as_asset_refs();
+        for (asset_path, _) in sub_refs {
+            if asset_path.is_empty() {
+                continue;
+            }
+            if let Some((canon_key, bytes, child_src)) = source.load(&asset_path) {
+                if !active_layers.insert(canon_key.clone()) {
+                    continue; // cycle detected
+                }
+                let loaded = load_and_compose_bytes(&bytes, &child_src, active_layers, depth + 1);
+                active_layers.remove(&canon_key);
+                if let Ok(sub_stage) = loaded {
+                    merge_stage_under(&mut stage, sub_stage);
+                }
+            }
+        }
+    }
+
+    // 2. Prim-level `references` and `payload` arcs (avoid cloning large stages when no internal refs exist)
+    let stage_mpu = stage.meters_per_unit;
+    let stage_snapshot = if has_internal_reference(&stage.prims) {
+        stage.prims.clone()
+    } else {
+        Vec::new()
+    };
+    for prim in &mut stage.prims {
+        resolve_prim_references(prim, &stage_snapshot, stage_mpu, source, active_layers, depth)?;
+    }
+
+    Ok(stage)
+}
+
+fn load_and_compose_bytes(
+    bytes: &[u8],
+    source: &LayerSource<'_>,
+    active_layers: &mut HashSet<String>,
+    depth: usize,
+) -> Result<UsdStage, String> {
+    if is_zip_bytes(bytes) {
+        let entries = zipio::read_zip(bytes)?;
+        let root_name = find_usdz_root_entry(&entries)
+            .ok_or_else(|| "USDZ archive contains no .usda/.usdc/.usd root layer".to_string())?;
+        let mut map: HashMap<String, &[u8]> = HashMap::with_capacity(entries.len());
+        for e in &entries {
+            let norm = normalize_zip_path(&e.name);
+            if !norm.is_empty() && !norm.ends_with('/') {
+                map.insert(norm, e.data.as_slice());
+            }
+        }
+        let root_bytes = map
+            .get(&root_name)
+            .copied()
+            .ok_or_else(|| format!("missing root layer '{root_name}' in USDZ"))?;
+        let raw_stage = parse_usd_bytes(root_bytes)?;
+        let zip_src = LayerSource::Zip { entries: &map, cur_dir: zip_parent_dir(&root_name) };
+        return compose_stage(raw_stage, &zip_src, active_layers, depth);
+    }
+    let raw_stage = parse_usd_bytes(bytes)?;
+    compose_stage(raw_stage, source, active_layers, depth)
+}
+
+fn resolve_prim_references(
+    prim: &mut UsdPrim,
+    stage_snapshot: &[UsdPrim],
+    stage_mpu: f64,
+    source: &LayerSource<'_>,
+    active_layers: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth >= MAX_COMPOSITION_DEPTH {
+        return Ok(());
+    }
+
+    let mut refs: Vec<(String, Option<String>)> = Vec::new();
+    for key in ["references", "payload"] {
+        if let Some(v) = prim.metadata.get(key) {
+            refs.extend(v.as_asset_refs());
+        }
+    }
+
+    for (asset_path, prim_path) in refs {
+        if asset_path.is_empty() {
+            // Internal reference within the same stage
+            if let Some(tp) = prim_path.as_deref() {
+                if tp == prim.path || prim.path.starts_with(&format!("{tp}/")) {
+                    continue; // prevent self-containment cycle
+                }
+                if let Some(target) = find_prim_by_path(stage_snapshot, tp) {
+                    let mut cloned = target.clone();
+                    let old_p = cloned.path.clone();
+                    let new_p = prim.path.clone();
+                    remap_prim_paths(&mut cloned, &old_p, &new_p);
+                    merge_prim_under(prim, cloned);
+                }
+            }
+        } else if let Some((canon_key, bytes, child_src)) = source.load(&asset_path) {
+            let visit_key = match &prim_path {
+                Some(pp) => format!("{canon_key}#{pp}"),
+                None => canon_key.clone(),
+            };
+            if !active_layers.insert(visit_key.clone()) {
+                continue; // cycle detected
+            }
+            let loaded = load_and_compose_bytes(&bytes, &child_src, active_layers, depth + 1);
+            active_layers.remove(&visit_key);
+            if let Ok(ref_stage) = loaded {
+                let ref_mpu = ref_stage.meters_per_unit;
+                if let Some(mut target) = take_target_prim(ref_stage, prim_path.as_deref()) {
+                    let old_p = target.path.clone();
+                    let new_p = prim.path.clone();
+                    if old_p != new_p {
+                        remap_prim_paths(&mut target, &old_p, &new_p);
+                    }
+                    // Preserve unit scale when referenced layer uses different metersPerUnit
+                    let unit_ratio = ref_mpu / stage_mpu;
+                    if (unit_ratio - 1.0).abs() > 1e-6 && unit_ratio.is_finite() && unit_ratio > 0.0 {
+                        let scale_key = "xformOp:scale:ompUnitRef".to_string();
+                        target.attrs.insert(
+                            scale_key.clone(),
+                            UsdAttr {
+                                type_name: "float3".into(),
+                                is_rel: false,
+                                value: Some(UsdValue::Tuple(vec![
+                                    UsdValue::Num(unit_ratio),
+                                    UsdValue::Num(unit_ratio),
+                                    UsdValue::Num(unit_ratio),
+                                ])),
+                                metadata: BTreeMap::new(),
+                            },
+                        );
+                        let mut ord = target
+                            .attr_val("xformOpOrder")
+                            .map(UsdValue::as_str_array)
+                            .unwrap_or_default();
+                        ord.push(scale_key);
+                        target.attrs.insert(
+                            "xformOpOrder".into(),
+                            UsdAttr {
+                                type_name: "token[]".into(),
+                                is_rel: false,
+                                value: Some(UsdValue::Array(ord.into_iter().map(UsdValue::Str).collect())),
+                                metadata: BTreeMap::new(),
+                            },
+                        );
+                    }
+                    merge_prim_under(prim, target);
+                }
+            }
+        }
+    }
+
+    for c in &mut prim.children {
+        resolve_prim_references(c, stage_snapshot, stage_mpu, source, active_layers, depth + 1)?;
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------- Transform & Inertia Math
 
 fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -1035,6 +1916,23 @@ fn qnorm(q: [f64; 4]) -> [f64; 4] {
     }
     let s = if q[0] < 0.0 { -1.0 / n } else { 1.0 / n };
     [q[0] * s, q[1] * s, q[2] * s, q[3] * s]
+}
+
+fn qconj(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+fn wrap_pi(mut a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    while a > std::f64::consts::PI {
+        a -= std::f64::consts::TAU;
+    }
+    while a < -std::f64::consts::PI {
+        a += std::f64::consts::TAU;
+    }
+    a
 }
 
 fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
@@ -1346,6 +2244,106 @@ struct PhysMaterial {
     restitution: f64,
 }
 
+/// Visual PBR surface extracted from `UsdShade::Material` / `UsdPreviewSurface`.
+#[derive(Clone, Debug)]
+struct ShadeMaterial {
+    name: String,
+    diffuse_srgb: [u8; 4],
+    metallic: f32,
+    roughness: f32,
+    opacity: f32,
+    transmission: f32,
+    ior: f32,
+    emissive_srgb: [u8; 3],
+}
+
+fn is_transparent_shade(shade: &ShadeMaterial) -> bool {
+    shade.opacity < 0.99 || shade.transmission > 0.05
+}
+
+/// Converts a linear-light RGB channel in `[0, 1]` to 8-bit sRGB (IEC 61966-2-1).
+fn linear_to_srgb_u8(c: f64) -> u8 {
+    let x = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+    let s = if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn linear_rgb_to_srgb(rgb: [f64; 3], alpha: f64) -> [u8; 4] {
+    [
+        linear_to_srgb_u8(rgb[0]),
+        linear_to_srgb_u8(rgb[1]),
+        linear_to_srgb_u8(rgb[2]),
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn sanitize_mat_id(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    let s = s.trim_matches('_').to_string();
+    if s.is_empty() { "usd_mat".into() } else { format!("usd_{s}") }
+}
+
+fn make_pbr_material_def(id: String, shade: &ShadeMaterial) -> MaterialDef {
+    MaterialDef {
+        id,
+        name: shade.name.clone(),
+        category: if shade.metallic > 0.5 {
+            MaterialCategory::StructuralAlloy
+        } else if is_transparent_shade(shade) {
+            MaterialCategory::OpticalGlass
+        } else {
+            MaterialCategory::Custom
+        },
+        description: "Imported from OpenUSD UsdShade::UsdPreviewSurface".into(),
+        color: shade.diffuse_srgb,
+        appearance: Some(MaterialAppearance {
+            color: shade.diffuse_srgb,
+            metallic: shade.metallic,
+            roughness: shade.roughness,
+            opacity: shade.opacity,
+            transmission: shade.transmission,
+            ior: shade.ior,
+            emissive: shade.emissive_srgb,
+            ..Default::default()
+        }),
+        rho: PropLaw::Const(1000.0),
+        youngs: PropLaw::Const(1.0e9),
+        poisson: PropLaw::Const(0.3),
+        yield_stress: None,
+        hardening_modulus: None,
+        orthotropic: None,
+        constitutive: None,
+        k_th: PropLaw::Const(1.0),
+        k_th_ortho: None,
+        cp: PropLaw::Const(1000.0),
+        alpha_cte: PropLaw::Const(1e-5),
+        emissivity: PropLaw::Const(0.8),
+        pcm: None,
+        sigma_el: PropLaw::Const(1e-12),
+        eps_r: PropLaw::Const(1.0),
+        tan_delta: PropLaw::Const(0.0),
+        mu_r: PropLaw::Const(1.0),
+        bh_table: None,
+        bh_inline: None,
+        curie_temp: None,
+        br_remanence: None,
+        steinmetz: None,
+        n_refractive: None,
+        sellmeier: None,
+        dn_dt: None,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ImportedBody {
     comp_id: u32,
@@ -1360,15 +2358,53 @@ struct ColliderExtract {
     collide: bool,
     friction: f64,
     restitution: f64,
+    shade_mat_path: Option<String>,
+    display_color: Option<[u8; 4]>,
+    /// Unit-density mass properties computed in-memory from mesh triangles (avoids re-reading STL/OBJ).
+    in_memory_props: Option<CadMassProps>,
 }
 
-fn collect_materials(prim: &UsdPrim, out: &mut HashMap<String, PhysMaterial>) {
+fn find_preview_surface_shader<'a>(mat_prim: &'a UsdPrim, all_prims: &'a [UsdPrim]) -> Option<&'a UsdPrim> {
+    // 1. Follow `outputs:surface` connection (e.g. `</World/Looks/Steel/Surface.outputs:surface>`)
+    if let Some(conn) = mat_prim.attr_val("outputs:surface").and_then(UsdValue::as_path) {
+        let shader_path = conn.split('.').next().unwrap_or(conn);
+        if let Some(shd) = find_prim_by_path(all_prims, shader_path) {
+            return Some(shd);
+        }
+    }
+    // 2. Direct child Shader with `info:id == "UsdPreviewSurface"`
+    fn walk_child(p: &UsdPrim) -> Option<&UsdPrim> {
+        if p.type_name == "Shader"
+            && p.attr_val("info:id").and_then(UsdValue::as_str) == Some("UsdPreviewSurface")
+        {
+            return Some(p);
+        }
+        for c in &p.children {
+            if let Some(found) = walk_child(c) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    if let Some(found) = walk_child(mat_prim) {
+        return Some(found);
+    }
+    // 3. Fallback: any child Shader authoring `inputs:diffuseColor`
+    mat_prim.children.iter().find(|c| c.type_name == "Shader" && c.attrs.contains_key("inputs:diffuseColor"))
+}
+
+fn collect_materials(
+    prim: &UsdPrim,
+    all_prims: &[UsdPrim],
+    phys_out: &mut HashMap<String, PhysMaterial>,
+    shade_out: &mut HashMap<String, ShadeMaterial>,
+) {
     if prim.has_api("PhysicsMaterialAPI") || prim.type_name == "Material" {
         let df = prim.attr_val("physics:dynamicFriction").and_then(UsdValue::as_f64);
         let sf = prim.attr_val("physics:staticFriction").and_then(UsdValue::as_f64);
         let re = prim.attr_val("physics:restitution").and_then(UsdValue::as_f64);
         if df.is_some() || sf.is_some() || re.is_some() {
-            out.insert(
+            phys_out.insert(
                 prim.path.clone(),
                 PhysMaterial {
                     friction: df.or(sf).unwrap_or(0.4).max(0.0),
@@ -1377,13 +2413,605 @@ fn collect_materials(prim: &UsdPrim, out: &mut HashMap<String, PhysMaterial>) {
             );
         }
     }
+    if prim.type_name == "Material" {
+        let shd = find_preview_surface_shader(prim, all_prims);
+        let ial_look = match prim.custom_data("ial_look") {
+            Some(UsdValue::Dict(d)) => Some(d),
+            _ => None,
+        };
+        if shd.is_some() || ial_look.is_some() {
+            let diffuse = shd
+                .and_then(|s| s.attr_val("inputs:diffuseColor"))
+                .and_then(UsdValue::as_vec3)
+                .or_else(|| ial_look.and_then(|d| d.get("linear")).and_then(UsdValue::as_vec3))
+                .or_else(|| ial_look.and_then(|d| d.get("bare")).and_then(UsdValue::as_vec3))
+                .unwrap_or([0.6, 0.6, 0.6]);
+            let mut metallic = shd
+                .and_then(|s| s.attr_val("inputs:metallic"))
+                .and_then(UsdValue::as_f64)
+                .or_else(|| ial_look.and_then(|d| d.get("metallic")).and_then(UsdValue::as_f64))
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0) as f32;
+            let roughness = shd
+                .and_then(|s| s.attr_val("inputs:roughness"))
+                .and_then(UsdValue::as_f64)
+                .or_else(|| ial_look.and_then(|d| d.get("roughness")).and_then(UsdValue::as_f64))
+                .or_else(|| ial_look.and_then(|d| d.get("bare_roughness")).and_then(UsdValue::as_f64))
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0) as f32;
+            let mut opacity = shd
+                .and_then(|s| s.attr_val("inputs:opacity"))
+                .and_then(UsdValue::as_f64)
+                .or_else(|| ial_look.and_then(|d| d.get("opacity")).and_then(UsdValue::as_f64))
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let mut ior = shd
+                .and_then(|s| s.attr_val("inputs:ior"))
+                .and_then(UsdValue::as_f64)
+                .unwrap_or(1.5)
+                .clamp(1.0, 4.0) as f32;
+            let name_lc = prim.name.to_ascii_lowercase();
+            let ial_kind = ial_look
+                .and_then(|d| d.get("kind"))
+                .and_then(UsdValue::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Exclude dark HMI display backgrounds and opaque ruby CMM tips from glass transmission
+            let is_opaque_display_or_gem = name_lc.contains("ui_bg")
+                || name_lc.contains("ruby")
+                || (name_lc.contains("screen") && !name_lc.contains("amber_screen"));
+            let transmission = if name_lc.contains("glass_laser_tint") {
+                opacity = 0.25;
+                ior = 1.52;
+                metallic = metallic.min(0.05);
+                0.78
+            } else if name_lc.contains("amber_screen") {
+                opacity = 0.35;
+                ior = 1.50;
+                metallic = metallic.min(0.05);
+                0.65
+            } else if name_lc.contains("clear_pc") || name_lc.contains("polycarbonate") {
+                opacity = opacity.clamp(0.22, 0.35);
+                ior = 1.585;
+                metallic = metallic.min(0.05);
+                0.85
+            } else if name_lc.contains("glass_dark") {
+                opacity = if opacity >= 0.99 { 0.32 } else { opacity.clamp(0.22, 0.85) };
+                ior = 1.52;
+                metallic = metallic.min(0.05);
+                (1.0 - opacity).clamp(0.35, 0.92)
+            } else if name_lc.contains("wireglass") {
+                opacity = if opacity >= 0.99 { 0.35 } else { opacity.clamp(0.22, 0.85) };
+                ior = 1.52;
+                metallic = metallic.min(0.05);
+                (1.0 - opacity).clamp(0.35, 0.92)
+            } else if name_lc == "glass" || name_lc.contains("glass") {
+                opacity = if opacity >= 0.99 { 0.28 } else { opacity.clamp(0.20, 0.85) };
+                ior = 1.52;
+                metallic = metallic.min(0.05);
+                (1.0 - opacity).clamp(0.35, 0.92)
+            } else if ial_kind == "glass" && !is_opaque_display_or_gem {
+                opacity = if opacity >= 0.99 { 0.28 } else { opacity.clamp(0.20, 0.90) };
+                if (ior - 1.5).abs() < 1e-4 {
+                    ior = 1.52;
+                }
+                metallic = metallic.min(0.05);
+                (1.0 - opacity).clamp(0.35, 0.92)
+            } else if metallic < 0.2 && opacity < 0.99 {
+                (1.0 - opacity).clamp(0.35, 0.92)
+            } else {
+                0.0
+            };
+            let emissive = shd
+                .and_then(|s| s.attr_val("inputs:emissiveColor"))
+                .and_then(UsdValue::as_vec3)
+                .map(|e| [linear_to_srgb_u8(e[0]), linear_to_srgb_u8(e[1]), linear_to_srgb_u8(e[2])])
+                .or_else(|| {
+                    let em = ial_look.and_then(|d| d.get("emissive")).and_then(UsdValue::as_f64)?;
+                    if em.is_finite() && em > 0.0 {
+                        Some([
+                            linear_to_srgb_u8(diffuse[0]),
+                            linear_to_srgb_u8(diffuse[1]),
+                            linear_to_srgb_u8(diffuse[2]),
+                        ])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or([0, 0, 0]);
+            shade_out.insert(
+                prim.path.clone(),
+                ShadeMaterial {
+                    name: prim.name.clone(),
+                    diffuse_srgb: linear_rgb_to_srgb(diffuse, opacity as f64),
+                    metallic,
+                    roughness,
+                    opacity,
+                    transmission,
+                    ior,
+                    emissive_srgb: emissive,
+                },
+            );
+        }
+    }
     for c in &prim.children {
-        collect_materials(c, out);
+        collect_materials(c, all_prims, phys_out, shade_out);
     }
 }
 
 fn is_geom_shape(ty: &str) -> bool {
     matches!(ty, "Cube" | "Sphere" | "Cylinder" | "Capsule" | "Mesh")
+}
+
+fn extract_mesh_ints(v: &UsdValue) -> Option<Cow<'_, [i32]>> {
+    match v {
+        UsdValue::IntArray(a) => Some(Cow::Borrowed(a.as_slice())),
+        UsdValue::Array(items) => Some(Cow::Owned(
+            items.iter().map(|it| it.as_f64().unwrap_or(-1.0).round() as i32).collect(),
+        )),
+        _ => None,
+    }
+}
+
+fn prim_direct_shade_mat(prim: &UsdPrim) -> Option<&str> {
+    prim.attr_val("material:binding")
+        .or_else(|| prim.attr_val("material:binding:preview"))
+        .and_then(UsdValue::as_path)
+}
+
+/// Compacts a triangle subset of `verts` so only referenced vertices are retained.
+fn compact_mesh(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let mut remap = vec![u32::MAX; verts.len()];
+    let mut out_v: Vec<[f64; 3]> = Vec::new();
+    let mut out_t: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
+    for &[a, b, c] in tris {
+        let mut map_v = |old: u32| -> u32 {
+            let idx = old as usize;
+            let cur = remap[idx];
+            if cur != u32::MAX {
+                cur
+            } else {
+                let ni = out_v.len() as u32;
+                out_v.push(verts[idx]);
+                remap[idx] = ni;
+                ni
+            }
+        };
+        out_t.push([map_v(a), map_v(b), map_v(c)]);
+    }
+    (out_v, out_t)
+}
+
+struct PartitionedMesh {
+    verts: Vec<[f64; 3]>,
+    opaque_tris: Vec<[u32; 3]>,
+    opaque_mat_counts: BTreeMap<String, usize>,
+    trans_tris: BTreeMap<String, Vec<[u32; 3]>>,
+}
+
+/// Extracts fan-triangulated 3D surface vertices (body-local SI meters) from a `UsdGeom::Mesh`
+/// prim and partitions triangles into opaque faces vs transparent/glass faces grouped by USD
+/// material path (honoring both mesh-level `material:binding` and `GeomSubset` face bindings).
+fn extract_mesh_geometry_partitioned(
+    prim: &UsdPrim,
+    rel_mat: [[f64; 4]; 4],
+    unit_scale: f64,
+    inherited_mat: Option<&str>,
+    shade_materials: &HashMap<String, ShadeMaterial>,
+) -> Option<PartitionedMesh> {
+    let verts: Vec<[f64; 3]> = match prim.attr_val("points")? {
+        UsdValue::Vec3Array(pts) => {
+            if pts.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pts.len());
+            for &[vx, vy, vz] in pts {
+                let (vx, vy, vz) = (vx as f64, vy as f64, vz as f64);
+                let x = (rel_mat[0][0] * vx + rel_mat[0][1] * vy + rel_mat[0][2] * vz + rel_mat[0][3]) * unit_scale;
+                let y = (rel_mat[1][0] * vx + rel_mat[1][1] * vy + rel_mat[1][2] * vz + rel_mat[1][3]) * unit_scale;
+                let z = (rel_mat[2][0] * vx + rel_mat[2][1] * vy + rel_mat[2][2] * vz + rel_mat[2][3]) * unit_scale;
+                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                    return None;
+                }
+                out.push([x, y, z]);
+            }
+            out
+        }
+        UsdValue::Array(pts_val) => {
+            if pts_val.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pts_val.len());
+            for p in pts_val {
+                let v = p.as_vec3()?;
+                let x = (rel_mat[0][0] * v[0] + rel_mat[0][1] * v[1] + rel_mat[0][2] * v[2] + rel_mat[0][3]) * unit_scale;
+                let y = (rel_mat[1][0] * v[0] + rel_mat[1][1] * v[1] + rel_mat[1][2] * v[2] + rel_mat[1][3]) * unit_scale;
+                let z = (rel_mat[2][0] * v[0] + rel_mat[2][1] * v[1] + rel_mat[2][2] * v[2] + rel_mat[2][3]) * unit_scale;
+                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                    return None;
+                }
+                out.push([x, y, z]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    if verts.is_empty() {
+        return None;
+    }
+
+    let c0 = [rel_mat[0][0], rel_mat[1][0], rel_mat[2][0]];
+    let c1 = [rel_mat[0][1], rel_mat[1][1], rel_mat[2][1]];
+    let c2 = [rel_mat[0][2], rel_mat[1][2], rel_mat[2][2]];
+    let neg_det = v3_dot(v3_cross(c0, c1), c2) < 0.0;
+    let left_handed = prim.attr_val("orientation").and_then(UsdValue::as_str) == Some("leftHanded");
+    let flip = neg_det ^ left_handed;
+
+    let n_verts = verts.len();
+    let fvc = extract_mesh_ints(prim.attr_val("faceVertexCounts")?)?;
+    let fvi = extract_mesh_ints(prim.attr_val("faceVertexIndices")?)?;
+
+    // Build per-face material assignment from child `GeomSubset` face bindings
+    let mut face_mat: Vec<Option<&str>> = vec![None; fvc.len()];
+    for c in &prim.children {
+        if c.type_name != "GeomSubset" {
+            continue;
+        }
+        if let Some(et) = c.attr_val("elementType").and_then(UsdValue::as_str)
+            && et != "face"
+        {
+            continue;
+        }
+        let Some(mpath) = prim_direct_shade_mat(c) else { continue };
+        let Some(indices) = c.attr_val("indices").and_then(extract_mesh_ints) else { continue };
+        for &fi_raw in indices.iter() {
+            if fi_raw >= 0 && (fi_raw as usize) < face_mat.len() {
+                face_mat[fi_raw as usize] = Some(mpath);
+            }
+        }
+    }
+    let mesh_mat = prim_direct_shade_mat(prim).or(inherited_mat);
+
+    let mut opaque_tris: Vec<[u32; 3]> = Vec::new();
+    let mut opaque_mat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut trans_tris: BTreeMap<String, Vec<[u32; 3]>> = BTreeMap::new();
+
+    let mut cursor = 0usize;
+    for (fi, &cnt_raw) in fvc.iter().enumerate() {
+        if cnt_raw < 0 {
+            continue;
+        }
+        let cnt = cnt_raw as usize;
+        if cursor + cnt > fvi.len() {
+            break;
+        }
+        if cnt >= 3 {
+            let mat_opt = face_mat[fi].or(mesh_mat);
+            let is_trans = mat_opt
+                .and_then(|p| shade_materials.get(p))
+                .is_some_and(is_transparent_shade);
+            let idx0 = fvi[cursor];
+            if idx0 >= 0 && (idx0 as usize) < n_verts {
+                let i0 = idx0 as u32;
+                let mut emitted = 0usize;
+                for k in 1..(cnt - 1) {
+                    let idx1 = fvi[cursor + k];
+                    let idx2 = fvi[cursor + k + 1];
+                    if idx1 >= 0 && idx2 >= 0 && (idx1 as usize) < n_verts && (idx2 as usize) < n_verts {
+                        let (i1, i2) = (idx1 as u32, idx2 as u32);
+                        if i0 != i1 && i1 != i2 && i0 != i2 {
+                            let tri = if flip { [i0, i2, i1] } else { [i0, i1, i2] };
+                            if is_trans {
+                                trans_tris.entry(mat_opt.unwrap().to_string()).or_default().push(tri);
+                            } else {
+                                opaque_tris.push(tri);
+                                emitted += 1;
+                            }
+                        }
+                    }
+                }
+                if !is_trans && emitted > 0
+                    && let Some(mp) = mat_opt
+                {
+                    *opaque_mat_counts.entry(mp.to_string()).or_insert(0) += emitted;
+                }
+            }
+        }
+        cursor += cnt;
+    }
+
+    if opaque_tris.is_empty() && trans_tris.is_empty() {
+        return None;
+    }
+    Some(PartitionedMesh { verts, opaque_tris, opaque_mat_counts, trans_tris })
+}
+
+/// Extracts fan-triangulated 3D surface vertices (body-local SI meters) and triangle indices
+/// from a `UsdGeom::Mesh` prim transformed by `rel_mat` and scaled by `unit_scale`.
+fn extract_mesh_geometry(
+    prim: &UsdPrim,
+    rel_mat: [[f64; 4]; 4],
+    unit_scale: f64,
+) -> Option<(Vec<[f64; 3]>, Vec<[u32; 3]>)> {
+    let mut verts: Vec<[f64; 3]> = match prim.attr_val("points")? {
+        UsdValue::Vec3Array(pts) => {
+            if pts.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pts.len());
+            for &[vx, vy, vz] in pts {
+                let (vx, vy, vz) = (vx as f64, vy as f64, vz as f64);
+                let x = (rel_mat[0][0] * vx + rel_mat[0][1] * vy + rel_mat[0][2] * vz + rel_mat[0][3]) * unit_scale;
+                let y = (rel_mat[1][0] * vx + rel_mat[1][1] * vy + rel_mat[1][2] * vz + rel_mat[1][3]) * unit_scale;
+                let z = (rel_mat[2][0] * vx + rel_mat[2][1] * vy + rel_mat[2][2] * vz + rel_mat[2][3]) * unit_scale;
+                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                    return None;
+                }
+                out.push([x, y, z]);
+            }
+            out
+        }
+        UsdValue::Array(pts_val) => {
+            if pts_val.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pts_val.len());
+            for p in pts_val {
+                let v = p.as_vec3()?;
+                let x = (rel_mat[0][0] * v[0] + rel_mat[0][1] * v[1] + rel_mat[0][2] * v[2] + rel_mat[0][3]) * unit_scale;
+                let y = (rel_mat[1][0] * v[0] + rel_mat[1][1] * v[1] + rel_mat[1][2] * v[2] + rel_mat[1][3]) * unit_scale;
+                let z = (rel_mat[2][0] * v[0] + rel_mat[2][1] * v[1] + rel_mat[2][2] * v[2] + rel_mat[2][3]) * unit_scale;
+                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                    return None;
+                }
+                out.push([x, y, z]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    if verts.is_empty() {
+        return None;
+    }
+
+    let c0 = [rel_mat[0][0], rel_mat[1][0], rel_mat[2][0]];
+    let c1 = [rel_mat[0][1], rel_mat[1][1], rel_mat[2][1]];
+    let c2 = [rel_mat[0][2], rel_mat[1][2], rel_mat[2][2]];
+    let neg_det = v3_dot(v3_cross(c0, c1), c2) < 0.0;
+    let left_handed = prim.attr_val("orientation").and_then(UsdValue::as_str) == Some("leftHanded");
+    let flip = neg_det ^ left_handed;
+
+    let n_verts = verts.len();
+    fn extract_ints(v: &UsdValue) -> Option<Cow<'_, [i32]>> {
+        match v {
+            UsdValue::IntArray(a) => Some(Cow::Borrowed(a.as_slice())),
+            UsdValue::Array(items) => Some(Cow::Owned(
+                items.iter().map(|it| it.as_f64().unwrap_or(-1.0).round() as i32).collect(),
+            )),
+            _ => None,
+        }
+    }
+    let fvc = extract_ints(prim.attr_val("faceVertexCounts")?)?;
+    let fvi = extract_ints(prim.attr_val("faceVertexIndices")?)?;
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(fvc.len().saturating_mul(2));
+    let mut cursor = 0usize;
+    for &cnt_raw in fvc.iter() {
+        if cnt_raw < 0 {
+            continue;
+        }
+        let cnt = cnt_raw as usize;
+        if cursor + cnt > fvi.len() {
+            break;
+        }
+        if cnt >= 3 {
+            let idx0 = fvi[cursor];
+            if idx0 >= 0 && (idx0 as usize) < n_verts {
+                let i0 = idx0 as u32;
+                for k in 1..(cnt - 1) {
+                    let idx1 = fvi[cursor + k];
+                    let idx2 = fvi[cursor + k + 1];
+                    if idx1 >= 0 && idx2 >= 0 && (idx1 as usize) < n_verts && (idx2 as usize) < n_verts {
+                        let (i1, i2) = (idx1 as u32, idx2 as u32);
+                        if i0 != i1 && i1 != i2 && i0 != i2 {
+                            tris.push(if flip { [i0, i2, i1] } else { [i0, i1, i2] });
+                        }
+                    }
+                }
+            }
+        }
+        cursor += cnt;
+    }
+
+    verts.shrink_to_fit();
+    tris.shrink_to_fit();
+    if tris.is_empty() { None } else { Some((verts, tris)) }
+}
+
+static STL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sanitize_mesh_filename(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    let s = s.trim_matches('_').to_string();
+    if s.is_empty() { "mesh".into() } else { s }
+}
+
+/// Writes a triangle mesh as a binary STL file (`80-byte header + u32 count + 50 bytes/tri`)
+/// into `dir/<safe_name>.stl` if missing, using an atomic temp-file + rename write.
+fn write_binary_stl_cached(dir: &Path, body_name: &str, verts: &[[f64; 3]], tris: &[[u32; 3]]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create mesh cache dir {}: {e}", dir.display()))?;
+    let safe = sanitize_mesh_filename(body_name);
+    let mut name_hash: u64 = 0xcbf29ce484222325;
+    for b in body_name.as_bytes() {
+        name_hash ^= *b as u64;
+        name_hash = name_hash.wrapping_mul(0x100000001b3);
+    }
+    let stl_path = dir.join(format!("{safe}_{:08x}.stl", (name_hash & 0xffff_ffff) as u32));
+    let n_tris = tris.len().min(u32::MAX as usize);
+    let expected_bytes = 84u64 + (n_tris as u64) * 50u64;
+    if std::fs::metadata(&stl_path).is_ok_and(|m| m.is_file() && m.len() == expected_bytes) {
+        return Ok(stl_path);
+    }
+    let mut buf = Vec::with_capacity(84 + n_tris * 50);
+    let mut header = [0u8; 80];
+    let tag = b"OMP binary STL (OpenUSD)";
+    header[..tag.len()].copy_from_slice(tag);
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(&(n_tris as u32).to_le_bytes());
+    for &[i0, i1, i2] in tris.iter().take(n_tris) {
+        let v0 = verts[i0 as usize];
+        let v1 = verts[i1 as usize];
+        let v2 = verts[i2 as usize];
+        let n = v3_unit(v3_cross(v3_sub(v1, v0), v3_sub(v2, v0)), [0.0, 0.0, 1.0]);
+        for c in n {
+            buf.extend_from_slice(&(c as f32).to_le_bytes());
+        }
+        for v in [v0, v1, v2] {
+            for c in v {
+                buf.extend_from_slice(&(c as f32).to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let seq = STL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{safe}.{}.{seq}.stl.tmp", std::process::id()));
+    std::fs::write(&tmp_path, &buf)
+        .map_err(|e| format!("cannot write temp STL {}: {e}", tmp_path.display()))?;
+    if std::fs::rename(&tmp_path, &stl_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        if !stl_path.is_file() {
+            return Err(format!("failed to move STL cache into {}", stl_path.display()));
+        }
+    }
+    Ok(stl_path)
+}
+
+/// Computes unit-density [`CadMassProps`] from a triangle mesh in-memory, falling back to a
+/// bounding-box approximation if the surface is open or degenerate.
+fn compute_in_memory_mesh_props(verts: &[[f64; 3]], tris: &[[u32; 3]]) -> Option<CadMassProps> {
+    if verts.is_empty() || tris.is_empty() {
+        return None;
+    }
+    let mp = mass_props_from_tris(verts, tris);
+    if mp.volume > 1e-15
+        && mp.inertia[0].is_finite()
+        && mp.inertia[1].is_finite()
+        && mp.inertia[2].is_finite()
+        && mp.inertia[0] > 0.0
+        && mp.inertia[1] > 0.0
+        && mp.inertia[2] > 0.0
+    {
+        return Some(mp);
+    }
+    // Fallback for open/thin shells: uniform-density bounding-box inertia
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    if !lo[0].is_finite() {
+        return None;
+    }
+    let dx = (hi[0] - lo[0]).max(1e-3);
+    let dy = (hi[1] - lo[1]).max(1e-3);
+    let dz = (hi[2] - lo[2]).max(1e-3);
+    let vol = dx * dy * dz;
+    Some(CadMassProps {
+        volume: vol,
+        area: mp.area,
+        centroid: [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])],
+        inertia: [
+            vol * (dy * dy + dz * dz) / 12.0,
+            vol * (dx * dx + dz * dz) / 12.0,
+            vol * (dx * dx + dy * dy) / 12.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+    })
+}
+
+/// Wraps a body-local triangle mesh into a `SurfaceImport` [`GeometryAsset`].
+/// When `mesh_cache_dir` is `Some(dir)`, writes a binary STL file once and references it by path;
+/// otherwise embeds ASCII OBJ bytes directly in the asset.
+fn mesh_surface_asset(
+    label: &str,
+    body_name: &str,
+    verts: &[[f64; 3]],
+    tris: &[[u32; 3]],
+    mesh_cache_dir: Option<&Path>,
+) -> GeometryAsset {
+    let src = if let Some(dir) = mesh_cache_dir
+        && let Ok(stl_path) = write_binary_stl_cached(dir, body_name, verts, tris)
+    {
+        ImportSource::from_path(stl_path.to_string_lossy().into_owned())
+    } else {
+        let obj_text = format_obj_string(verts, tris, &[]);
+        let safe_file = sanitize_mesh_filename(label);
+        ImportSource::from_embedded(format!("{safe_file}.obj"), obj_text.as_bytes())
+    };
+    let mut asset = GeometryAsset {
+        id: 1,
+        name: label.to_string(),
+        dim: GeomDim::D3,
+        ..Default::default()
+    };
+    let fid = asset.alloc_feature_id();
+    asset.features.push(GeomFeature {
+        id: fid,
+        name: label.to_string(),
+        enabled: true,
+        op: BoolOpOrMod::Union,
+        region: None,
+        shape: GeomOp::SurfaceImport { src },
+    });
+    asset
+}
+
+fn extract_display_color(prim: &UsdPrim) -> Option<[u8; 4]> {
+    let col_val = prim.attr_val("primvars:displayColor")?;
+    let rgb = match col_val {
+        UsdValue::Vec3Array(pts) => pts.first().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])?,
+        UsdValue::Array(items) => items.first().and_then(UsdValue::as_vec3)?,
+        other => other.as_vec3()?,
+    };
+    let alpha = match prim.attr_val("primvars:displayOpacity") {
+        Some(UsdValue::Array(items)) => items.first().and_then(UsdValue::as_f64).unwrap_or(1.0),
+        Some(v) => v.as_f64().unwrap_or(1.0),
+        None => 1.0,
+    };
+    Some(linear_rgb_to_srgb(rgb, alpha))
+}
+
+fn bound_shade_material_path(prim: &UsdPrim) -> Option<String> {
+    if let Some(p) = prim
+        .attr_val("material:binding")
+        .or_else(|| prim.attr_val("material:binding:preview"))
+        .and_then(UsdValue::as_path)
+    {
+        return Some(p.to_string());
+    }
+    for c in &prim.children {
+        if c.type_name == "GeomSubset"
+            && let Some(p) = c
+                .attr_val("material:binding")
+                .or_else(|| c.attr_val("material:binding:preview"))
+                .and_then(UsdValue::as_path)
+        {
+            return Some(p.to_string());
+        }
+    }
+    None
 }
 
 /// Builds a capsule `GeometryAsset` as the union of a cylinder and two endcap spheres.
@@ -1420,6 +3048,8 @@ fn extract_collider(
     unit_scale: f64,
     materials: &HashMap<String, PhysMaterial>,
     label: &str,
+    body_name: &str,
+    mesh_cache_dir: Option<&Path>,
 ) -> Option<ColliderExtract> {
     if !is_geom_shape(&prim.type_name) {
         return None;
@@ -1429,6 +3059,7 @@ fn extract_collider(
     let sx = local_scale[0].abs();
     let sy = local_scale[1].abs();
     let sz = local_scale[2].abs();
+    let mut in_memory_props: Option<CadMassProps> = None;
 
     let asset = match prim.type_name.as_str() {
         "Cube" => {
@@ -1487,31 +3118,59 @@ fn extract_collider(
             if is_cap { capsule_asset(label, a, b, r) } else { cylinder(label, a, b, r) }
         }
         "Mesh" => {
-            // Axis-aligned bounding-box fallback from `points`
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            if let Some(UsdValue::Array(pts)) = prim.attr_val("points") {
-                for p in pts {
-                    if let Some(v) = p.as_vec3() {
-                        let q = v3_add(center, qrot(local_q, [v[0] * sx * unit_scale, v[1] * sy * unit_scale, v[2] * sz * unit_scale]));
-                        for k in 0..3 {
-                            lo[k] = lo[k].min(q[k]);
-                            hi[k] = hi[k].max(q[k]);
+            if let Some((verts, tris)) = extract_mesh_geometry(prim, rel_mat, unit_scale) {
+                in_memory_props = compute_in_memory_mesh_props(&verts, &tris);
+                mesh_surface_asset(label, body_name, &verts, &tris, mesh_cache_dir)
+            } else {
+                // Fallback when a Mesh prim carries points without face topology
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                let mut accum = |v: [f64; 3]| {
+                    let q = [
+                        (rel_mat[0][0] * v[0] + rel_mat[0][1] * v[1] + rel_mat[0][2] * v[2] + rel_mat[0][3]) * unit_scale,
+                        (rel_mat[1][0] * v[0] + rel_mat[1][1] * v[1] + rel_mat[1][2] * v[2] + rel_mat[1][3]) * unit_scale,
+                        (rel_mat[2][0] * v[0] + rel_mat[2][1] * v[1] + rel_mat[2][2] * v[2] + rel_mat[2][3]) * unit_scale,
+                    ];
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                };
+                match prim.attr_val("points") {
+                    Some(UsdValue::Vec3Array(pts)) => {
+                        for &[vx, vy, vz] in pts {
+                            accum([vx as f64, vy as f64, vz as f64]);
                         }
                     }
+                    Some(UsdValue::Array(pts)) => {
+                        for p in pts {
+                            if let Some(v) = p.as_vec3() {
+                                accum(v);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+                if !lo[0].is_finite() {
+                    lo = [-0.05; 3];
+                    hi = [0.05; 3];
+                }
+                let c = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+                let sz_box = [(hi[0] - lo[0]).max(1e-4), (hi[1] - lo[1]).max(1e-4), (hi[2] - lo[2]).max(1e-4)];
+                box3d(label, c, sz_box, [0.0; 3])
             }
-            if !lo[0].is_finite() {
-                lo = [-0.05; 3];
-                hi = [0.05; 3];
-            }
-            let c = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
-            let sz_box = [(hi[0] - lo[0]).max(1e-4), (hi[1] - lo[1]).max(1e-4), (hi[2] - lo[2]).max(1e-4)];
-            box3d(label, c, sz_box, [0.0; 3])
         }
         _ => return None,
     };
 
+    let (collide, friction, restitution) = extract_collider_contact(prim, materials);
+    let shade_mat_path = bound_shade_material_path(prim);
+    let display_color = extract_display_color(prim);
+
+    Some(ColliderExtract { asset, collide, friction, restitution, shade_mat_path, display_color, in_memory_props })
+}
+
+fn extract_collider_contact(prim: &UsdPrim, materials: &HashMap<String, PhysMaterial>) -> (bool, f64, f64) {
     let collide = if prim.has_api("PhysicsCollisionAPI") || prim.attrs.contains_key("physics:collisionEnabled") {
         prim.attr_val("physics:collisionEnabled").and_then(UsdValue::as_bool).unwrap_or(true)
     } else {
@@ -1536,8 +3195,32 @@ fn extract_collider(
         .or_else(|| bound_mat.map(|m| m.restitution))
         .unwrap_or(0.5)
         .clamp(0.0, 1.0);
+    (collide, friction, restitution)
+}
 
-    Some(ColliderExtract { asset, collide, friction, restitution })
+/// Collects all descendant `Mesh` prims belonging to one rigid body (stopping at nested rigid bodies),
+/// along with any material binding inherited from ancestor Xforms.
+fn collect_body_meshes<'a>(
+    prim: &'a UsdPrim,
+    rel_mat: [[f64; 4]; 4],
+    is_root: bool,
+    inherited_mat: Option<&'a str>,
+    out: &mut Vec<(&'a UsdPrim, [[f64; 4]; 4], Option<&'a str>)>,
+) {
+    if !is_root && prim.has_api("PhysicsRigidBodyAPI") {
+        return;
+    }
+    let cur_mat = prim_direct_shade_mat(prim).or(inherited_mat);
+    if prim.type_name == "Mesh" {
+        out.push((prim, rel_mat, cur_mat));
+    }
+    for c in &prim.children {
+        if c.has_api("PhysicsRigidBodyAPI") {
+            continue;
+        }
+        let (cl, _) = local_xform_mat(c);
+        collect_body_meshes(c, mat4_mul(rel_mat, cl), false, cur_mat, out);
+    }
 }
 
 /// Finds the first collider prim on `body_prim` itself or among its descendants (stopping at nested rigid bodies).
@@ -1579,19 +3262,136 @@ fn find_body_collider<'a>(
     None
 }
 
+struct PendingGlassCompanion {
+    parent_cid: u32,
+    parent_unique_name: String,
+    mat_path: String,
+    mat_short: String,
+    multiple_for_parent: bool,
+    pos_z: [f64; 3],
+    rot_deg: [f64; 3],
+    asset: GeometryAsset,
+    canvas_pos: [f32; 2],
+}
+
 struct ImportCtx<'a> {
     proj: &'a mut Project,
+    opts: &'a UsdImportOptions,
     q_stage: [f64; 4],
     unit_scale: f64,
     mass_scale: f64,
     materials: HashMap<String, PhysMaterial>,
+    shade_materials: HashMap<String, ShadeMaterial>,
+    /// USD material path -> OMP `MaterialDef::id` already added to `proj.materials`
+    mat_id_map: HashMap<String, String>,
     bodies: HashMap<String, ImportedBody>,
+    used_body_names: HashSet<String>,
+    pending_companions: Vec<PendingGlassCompanion>,
+    world_ground_id: Option<u32>,
     body_count: usize,
     joint_count: usize,
     up_axis: String,
+    /// When `true`, import standalone visual geometry prims as fixed rigid bodies (for pure visual USD assets).
+    visual_only: bool,
 }
 
 impl<'a> ImportCtx<'a> {
+    /// Allocates a deterministic unique name starting from `desired` against `self.used_body_names`.
+    fn alloc_unique_name(&mut self, desired: &str) -> String {
+        if self.used_body_names.insert(desired.to_string()) {
+            return desired.to_string();
+        }
+        let mut k = 2usize;
+        loop {
+            let cand = format!("{desired}_{k}");
+            if self.used_body_names.insert(cand.clone()) {
+                return cand;
+            }
+            k += 1;
+        }
+    }
+    /// Allocates a deterministic unique component name for an imported body prim.
+    /// When a leaf `prim.name` is already taken, qualifies it as `<Parent>_<Name>` (or appends `_2`, `_3`, ...).
+    fn alloc_unique_body_name(&mut self, prim: &UsdPrim) -> String {
+        if self.used_body_names.insert(prim.name.clone()) {
+            return prim.name.clone();
+        }
+        let qualified = prim
+            .path
+            .rsplit_once('/')
+            .and_then(|(parent_path, _)| parent_path.rsplit('/').next())
+            .filter(|p| !p.is_empty())
+            .map(|parent| format!("{parent}_{}", prim.name))
+            .unwrap_or_else(|| prim.name.clone());
+        if self.used_body_names.insert(qualified.clone()) {
+            return qualified;
+        }
+        let mut k = 2usize;
+        loop {
+            let cand = format!("{qualified}_{k}");
+            if self.used_body_names.insert(cand.clone()) {
+                return cand;
+            }
+            k += 1;
+        }
+    }
+
+    /// Lazily creates (or reuses) a single `ground` component (`"UsdWorld"`) for world-anchored joints.
+    fn ensure_world_ground(&mut self) -> u32 {
+        if let Some(gid) = self.world_ground_id {
+            return gid;
+        }
+        let cid = self.proj.add("ground", [100.0, 20.0]);
+        self.proj.rename(cid, "UsdWorld");
+        self.used_body_names.insert("UsdWorld".to_string());
+        self.world_ground_id = Some(cid);
+        cid
+    }
+    fn ensure_shade_material(&mut self, mat_path: &str) -> Option<String> {
+        if let Some(id) = self.mat_id_map.get(mat_path) {
+            return Some(id.clone());
+        }
+        let shade = self.shade_materials.get(mat_path)?.clone();
+        let base_id = sanitize_mat_id(&shade.name);
+        let mut id = base_id.clone();
+        let mut k = 2usize;
+        while self.proj.materials.iter().any(|m| m.id == id) {
+            id = format!("{base_id}_{k}");
+            k += 1;
+        }
+        self.proj.materials.push(make_pbr_material_def(id.clone(), &shade));
+        self.mat_id_map.insert(mat_path.to_string(), id.clone());
+        Some(id)
+    }
+
+    fn ensure_display_color_material(&mut self, name: &str, rgba: [u8; 4]) -> String {
+        let key = format!("__display_{:02x}{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2], rgba[3]);
+        if let Some(id) = self.mat_id_map.get(&key) {
+            return id.clone();
+        }
+        let base_id = sanitize_mat_id(&format!("{name}_color"));
+        let mut id = base_id.clone();
+        let mut k = 2usize;
+        while self.proj.materials.iter().any(|m| m.id == id) {
+            id = format!("{base_id}_{k}");
+            k += 1;
+        }
+        let opacity = rgba[3] as f32 / 255.0;
+        let shade = ShadeMaterial {
+            name: format!("{name} Color"),
+            diffuse_srgb: rgba,
+            metallic: 0.0,
+            roughness: 0.6,
+            opacity,
+            transmission: if opacity < 0.99 { (1.0 - opacity).clamp(0.35, 0.92) } else { 0.0 },
+            ior: 1.5,
+            emissive_srgb: [0, 0, 0],
+        };
+        self.proj.materials.push(make_pbr_material_def(id.clone(), &shade));
+        self.mat_id_map.insert(key, id.clone());
+        id
+    }
+
     fn walk_scene_and_bodies(&mut self, prim: &UsdPrim, parent_mat: [[f64; 4]; 4], inside_rigid_body: bool) {
         let (local_mat, reset_stack) = local_xform_mat(prim);
         let world_mat = if reset_stack { local_mat } else { mat4_mul(parent_mat, local_mat) };
@@ -1617,7 +3417,10 @@ impl<'a> ImportCtx<'a> {
         }
 
         let is_rb = prim.has_api("PhysicsRigidBodyAPI");
-        let is_static_collider = !inside_rigid_body && !is_rb && prim.has_api("PhysicsCollisionAPI") && is_geom_shape(&prim.type_name);
+        let is_static_collider = !inside_rigid_body
+            && !is_rb
+            && is_geom_shape(&prim.type_name)
+            && (prim.has_api("PhysicsCollisionAPI") || self.visual_only);
 
         if is_rb || is_static_collider {
             self.import_body(prim, world_mat, is_rb);
@@ -1641,23 +3444,125 @@ impl<'a> ImportCtx<'a> {
         let canvas_pos = [100.0 + (self.body_count as f32) * 180.0, 120.0];
         self.body_count += 1;
 
+        let unique_name = self.alloc_unique_body_name(prim);
+
         // Explicit ground tag
         if prim.custom_data("omp:kind").and_then(UsdValue::as_str) == Some("ground") {
             let cid = self.proj.add("ground", canvas_pos);
-            self.proj.rename(cid, &prim.name);
+            self.proj.rename(cid, &unique_name);
             self.bodies.insert(prim.path.clone(), ImportedBody { comp_id: cid, pos_z, quat_z, scale: body_scale });
             return;
         }
 
-        // Collider extraction (include any scale on the body Xform itself into the local collider transform)
+        // Collider extraction (include any scale on the body Xform itself into the local collider transform).
+        // Partition Mesh faces into opaque faces (for the main body, picking the dominant opaque material
+        // by triangle count) vs transparent/glass faces grouped by USD material path (emitted as companion
+        // visual-only bodies so steel frames never turn invisible and polycarbonate/glass windows stay clear).
         let root_scale_mat = mat4_scale(body_scale);
-        let collider = find_body_collider(prim, root_scale_mat, true)
-            .and_then(|(cprim, rmat)| extract_collider(cprim, rmat, self.unit_scale, &self.materials, &format!("{} Geometry", prim.name)));
+        let geom_label = format!("{unique_name} Geometry");
+        let cache_dir = self.opts.mesh_cache_dir.as_deref();
+        let primary_hit = find_body_collider(prim, root_scale_mat, true);
+        let mut pending_trans: Vec<(String, Vec<[f64; 3]>, Vec<[u32; 3]>)> = Vec::new();
+        let collider: Option<ColliderExtract> = if let Some((cprim, _)) = primary_hit
+            && cprim.type_name == "Mesh"
+        {
+            let mut all_meshes = Vec::new();
+            collect_body_meshes(prim, root_scale_mat, true, None, &mut all_meshes);
+            let mut opaque_verts: Vec<[f64; 3]> = Vec::new();
+            let mut opaque_tris: Vec<[u32; 3]> = Vec::new();
+            let mut opaque_mat_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut trans_buckets: BTreeMap<String, (Vec<[f64; 3]>, Vec<[u32; 3]>)> = BTreeMap::new();
+            let (mut any_collide, friction, restitution) = extract_collider_contact(cprim, &self.materials);
+            let mut disp_hit: Option<[u8; 4]> = extract_display_color(cprim);
+            for (mp, rmat, inh_mat) in all_meshes {
+                if let Some(pm) = extract_mesh_geometry_partitioned(mp, rmat, self.unit_scale, inh_mat, &self.shade_materials) {
+                    if !pm.opaque_tris.is_empty() {
+                        let (cv, ct) = compact_mesh(&pm.verts, &pm.opaque_tris);
+                        let base = opaque_verts.len() as u32;
+                        opaque_verts.extend(cv);
+                        opaque_tris.extend(ct.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+                        for (mpath, cnt) in pm.opaque_mat_counts {
+                            *opaque_mat_counts.entry(mpath).or_insert(0) += cnt;
+                        }
+                    }
+                    for (mpath, ttris) in pm.trans_tris {
+                        if ttris.is_empty() {
+                            continue;
+                        }
+                        let (cv, ct) = compact_mesh(&pm.verts, &ttris);
+                        let (bv, bt) = trans_buckets.entry(mpath).or_default();
+                        let base = bv.len() as u32;
+                        bv.extend(cv);
+                        bt.extend(ct.into_iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+                    }
+                    if mp.has_api("PhysicsCollisionAPI")
+                        && mp.attr_val("physics:collisionEnabled").and_then(UsdValue::as_bool).unwrap_or(true)
+                    {
+                        any_collide = true;
+                    }
+                    if disp_hit.is_none() {
+                        disp_hit = extract_display_color(mp);
+                    }
+                }
+            }
+            if !opaque_tris.is_empty() {
+                let best_opaque_mat = opaque_mat_counts
+                    .into_iter()
+                    .max_by_key(|(_, cnt)| *cnt)
+                    .map(|(mpath, _)| mpath);
+                let in_memory_props = compute_in_memory_mesh_props(&opaque_verts, &opaque_tris);
+                let asset = mesh_surface_asset(&geom_label, &unique_name, &opaque_verts, &opaque_tris, cache_dir);
+                for (mpath, (tv, tt)) in trans_buckets {
+                    if !tt.is_empty() {
+                        pending_trans.push((mpath, tv, tt));
+                    }
+                }
+                Some(ColliderExtract {
+                    asset,
+                    collide: any_collide,
+                    friction,
+                    restitution,
+                    shade_mat_path: best_opaque_mat,
+                    display_color: disp_hit,
+                    in_memory_props,
+                })
+            } else if !trans_buckets.is_empty() {
+                // Entire rigid body is transparent: keep dominant transparent bucket on main body
+                let best_key = trans_buckets
+                    .iter()
+                    .max_by_key(|(_, (_, tt))| tt.len())
+                    .map(|(k, _)| k.clone())
+                    .unwrap();
+                let (main_v, main_t) = trans_buckets.remove(&best_key).unwrap();
+                let in_memory_props = compute_in_memory_mesh_props(&main_v, &main_t);
+                let asset = mesh_surface_asset(&geom_label, &unique_name, &main_v, &main_t, cache_dir);
+                for (mpath, (tv, tt)) in trans_buckets {
+                    if !tt.is_empty() {
+                        pending_trans.push((mpath, tv, tt));
+                    }
+                }
+                Some(ColliderExtract {
+                    asset,
+                    collide: any_collide,
+                    friction,
+                    restitution,
+                    shade_mat_path: Some(best_key),
+                    display_color: disp_hit,
+                    in_memory_props,
+                })
+            } else {
+                extract_collider(cprim, primary_hit.unwrap().1, self.unit_scale, &self.materials, &geom_label, &unique_name, cache_dir)
+            }
+        } else {
+            primary_hit.and_then(|(cprim, rmat)| {
+                extract_collider(cprim, rmat, self.unit_scale, &self.materials, &geom_label, &unique_name, cache_dir)
+            })
+        };
 
         // Explicit floor tag
         if prim.custom_data("omp:kind").and_then(UsdValue::as_str) == Some("floor") {
             let cid = self.proj.add("floor", canvas_pos);
-            self.proj.rename(cid, &prim.name);
+            self.proj.rename(cid, &unique_name);
             if let Some(col) = collider {
                 self.proj.set(cid, "friction", Value::Num(col.friction));
                 self.proj.set(cid, "restitution", Value::Num(col.restitution));
@@ -1683,7 +3588,7 @@ impl<'a> ImportCtx<'a> {
 
         // Standard OMP rigid body
         let cid = self.proj.add("body", canvas_pos);
-        self.proj.rename(cid, &prim.name);
+        self.proj.rename(cid, &unique_name);
         self.proj.set(cid, "pos", Value::Vec3(pos_z));
         self.proj.set(cid, "rot", Value::Vec3(rot_deg));
 
@@ -1703,8 +3608,23 @@ impl<'a> ImportCtx<'a> {
         // Bind extracted collider geometry (replacing the default asset created by `proj.add`)
         let old_gid = self.proj.comp(cid).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
         let mut bound_asset_id: Option<u32> = None;
+        let shade_mat_path = collider
+            .as_ref()
+            .and_then(|c| c.shade_mat_path.clone())
+            .or_else(|| {
+                if pending_trans.is_empty() {
+                    bound_shade_material_path(prim)
+                } else {
+                    bound_shade_material_path(prim)
+                        .filter(|p| !self.shade_materials.get(p).is_some_and(is_transparent_shade))
+                }
+            });
+        let display_color = extract_display_color(prim)
+            .or_else(|| collider.as_ref().and_then(|c| c.display_color));
+        let in_memory_props = collider.as_ref().and_then(|c| c.in_memory_props);
         let has_geom = if let Some(col) = collider {
-            self.proj.set(cid, "collide", Value::Bool(col.collide));
+            let collide = self.opts.default_collide.unwrap_or(col.collide);
+            self.proj.set(cid, "collide", Value::Bool(collide));
             self.proj.set(cid, "friction", Value::Num(col.friction));
             self.proj.set(cid, "restitution", Value::Num(col.restitution));
             let aid = self.proj.add_geometry(col.asset);
@@ -1715,6 +3635,9 @@ impl<'a> ImportCtx<'a> {
             bound_asset_id = Some(aid);
             true
         } else {
+            if let Some(c) = self.opts.default_collide {
+                self.proj.set(cid, "collide", Value::Bool(c));
+            }
             if let Some(c) = self.proj.comp_mut(cid) {
                 c.geom = None;
             }
@@ -1723,6 +3646,17 @@ impl<'a> ImportCtx<'a> {
             }
             false
         };
+
+        // Bind UsdShade PBR material (or primvars:displayColor fallback) to the body component
+        let assigned_mat_id = shade_mat_path
+            .as_deref()
+            .and_then(|p| self.ensure_shade_material(p))
+            .or_else(|| display_color.map(|rgba| self.ensure_display_color_material(&unique_name, rgba)));
+        if let Some(mid) = assigned_mat_id
+            && let Some(c) = self.proj.comp_mut(cid)
+        {
+            c.material = Some(mid);
+        }
 
         // Mass properties from PhysicsMassAPI
         let s = self.unit_scale;
@@ -1744,9 +3678,18 @@ impl<'a> ImportCtx<'a> {
         });
         let prin_q = prim.attr_val("physics:principalAxes").and_then(UsdValue::as_quat).map(qnorm).unwrap_or([1.0, 0.0, 0.0, 0.0]);
 
-        // Helper to compute unit-density (volume, diag_I, xy_I) from the bound collider asset when an explicit
-        // `centerOfMass` is authored without `diagonalInertia`, so `com` is preserved across all mass modes.
+        // Helper to compute unit-density (volume, diag_I, xy_I) from in-memory mesh props first
+        // (zero disk re-read for cached STL meshes) or from the bound primitive collider asset.
         let unit_props_from_geom = |proj: &Project| -> Option<(f64, [f64; 3], [f64; 3])> {
+            if let Some(mp) = in_memory_props
+                && mp.volume > 1e-15
+            {
+                return Some((
+                    mp.volume,
+                    [mp.inertia[0].max(1e-12), mp.inertia[1].max(1e-12), mp.inertia[2].max(1e-12)],
+                    [mp.inertia[3], mp.inertia[4], mp.inertia[5]],
+                ));
+            }
             let aid = bound_asset_id?;
             let asset = proj.geometry(aid)?;
             let env = crate::geom::eval::case_env(&proj.cases, 0);
@@ -1839,6 +3782,92 @@ impl<'a> ImportCtx<'a> {
         }
 
         self.bodies.insert(prim.path.clone(), ImportedBody { comp_id: cid, pos_z, quat_z, scale: body_scale });
+
+        // Queue transparent/glass face buckets for companion visual-only bodies (finalized after
+        // `walk_joints` so `PhysicsFixedJoint` FixedToWorld anchors are known before deciding fixed vs welded).
+        let multiple_for_parent = pending_trans.len() > 1;
+        for (mat_path, tv, tt) in pending_trans {
+            let mat_short = mat_path.rsplit('/').next().unwrap_or("Glass").to_string();
+            let stl_key = if multiple_for_parent {
+                format!("{unique_name}_{mat_short}")
+            } else {
+                format!("{unique_name}_Glass")
+            };
+            let glass_label = format!("{stl_key} Geometry");
+            let asset = mesh_surface_asset(&glass_label, &stl_key, &tv, &tt, self.opts.mesh_cache_dir.as_deref());
+            let comp_canvas = [100.0 + (self.body_count as f32) * 180.0, 120.0];
+            self.body_count += 1;
+            self.pending_companions.push(PendingGlassCompanion {
+                parent_cid: cid,
+                parent_unique_name: unique_name.clone(),
+                mat_path,
+                mat_short,
+                multiple_for_parent,
+                pos_z,
+                rot_deg,
+                asset,
+                canvas_pos: comp_canvas,
+            });
+        }
+    }
+
+    /// Emits queued companion visual-only transparent/glass rigid bodies after joints have been
+    /// imported. Fixed parents get `fixed = true` companions (zero Chrono DOFs); moving parents
+    /// get low-inertia companions rigidly welded to the parent via a `fixed_joint`.
+    fn finalize_glass_companions(&mut self) {
+        let companions = std::mem::take(&mut self.pending_companions);
+        for comp in companions {
+            let desired = if comp.multiple_for_parent {
+                format!("{}_{}", comp.parent_unique_name, comp.mat_short)
+            } else {
+                format!("{}_Glass", comp.parent_unique_name)
+            };
+            let glass_name = self.alloc_unique_name(&desired);
+            let parent_fixed = self
+                .proj
+                .comp(comp.parent_cid)
+                .and_then(|c| c.params.get("fixed"))
+                .is_some_and(|v| matches!(v, Value::Bool(true)));
+
+            let gcid = self.proj.add("body", comp.canvas_pos);
+            self.proj.rename(gcid, &glass_name);
+            self.proj.set(gcid, "pos", Value::Vec3(comp.pos_z));
+            self.proj.set(gcid, "rot", Value::Vec3(comp.rot_deg));
+            self.proj.set(gcid, "collide", Value::Bool(false));
+            self.proj.set(gcid, "fixed", Value::Bool(parent_fixed));
+            self.proj.set(gcid, "mass_mode", Value::Choice("Given mass and inertia".into()));
+            self.proj.set(gcid, "mass", Value::Num(0.01));
+            self.proj.set(gcid, "inertia", Value::Vec3([1e-4, 1e-4, 1e-4]));
+            self.proj.set(gcid, "inertia_xy", Value::Vec3([0.0; 3]));
+
+            let old_gid = self.proj.comp(gcid).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
+            let aid = self.proj.add_geometry(comp.asset);
+            self.proj.bind_geometry(gcid, aid, None, None);
+            if let Some(old) = old_gid {
+                self.proj.geometries.retain(|g| g.id != old);
+            }
+
+            let mat_id = self.ensure_shade_material(&comp.mat_path);
+            if let Some(c) = self.proj.comp_mut(gcid) {
+                c.material = mat_id;
+                c.note = "usd_glass_companion".into();
+            }
+
+            if !parent_fixed {
+                let jpos = [140.0 + (self.joint_count as f32) * 180.0, 280.0];
+                self.joint_count += 1;
+                let jcid = self.proj.add("fixed_joint", jpos);
+                let jname = self.alloc_unique_name(&format!("{glass_name}_Weld"));
+                self.proj.rename(jcid, &jname);
+                self.proj.set(jcid, "loc_mode", Value::Choice("Absolute".into()));
+                self.proj.set(jcid, "pos", Value::Vec3(comp.pos_z));
+                if let Some(jc) = self.proj.comp_mut(jcid) {
+                    jc.note = "usd_glass_companion".into();
+                }
+                self.proj.connect((jcid, "A"), (gcid, "frame"));
+                self.proj.connect((jcid, "B"), (comp.parent_cid, "frame"));
+            }
+        }
     }
 
     /// Resolves a USD body target path (walking up ancestor paths if targeting a child collider prim).
@@ -1873,6 +3902,26 @@ impl<'a> ImportCtx<'a> {
         }
         let b0 = prim.attr_val("physics:body0").and_then(UsdValue::as_path).and_then(|p| self.resolve_body(p)).cloned();
         let b1 = prim.attr_val("physics:body1").and_then(UsdValue::as_path).and_then(|p| self.resolve_body(p)).cloned();
+        if b0.is_none() && b1.is_none() {
+            return;
+        }
+
+        // FixedToWorld (fixed joint anchored to world stage): mark the body fixed directly
+        // instead of emitting a dangling fixed_joint with an unconnected port.
+        if prim.type_name == "PhysicsFixedJoint" {
+            if b0.is_none()
+                && let Some(b1_ref) = &b1
+            {
+                self.proj.set(b1_ref.comp_id, "fixed", Value::Bool(true));
+                return;
+            }
+            if b1.is_none()
+                && let Some(b0_ref) = &b0
+            {
+                self.proj.set(b0_ref.comp_id, "fixed", Value::Bool(true));
+                return;
+            }
+        }
 
         // When a body relationship is omitted, UsdPhysics anchors that side to the world stage frame.
         let (p0_z, q0_z, s0) = b0.as_ref().map_or(([0.0; 3], self.q_stage, [1.0; 3]), |b| (b.pos_z, b.quat_z, b.scale));
@@ -1899,12 +3948,31 @@ impl<'a> ImportCtx<'a> {
         // OpenUSD UsdPhysics default joint axis is "X"
         let axis_tok = prim.attr_val("physics:axis").and_then(UsdValue::as_str).unwrap_or("X");
         let ax_local = basis_axis(axis_tok);
-        let q_joint_z = if lr0_opt.is_some() || b0.is_some() {
-            qnorm(qmul(q0_z, lr0))
-        } else {
-            qnorm(qmul(q1_z, lr1))
-        };
+        let q0_joint = qnorm(qmul(q0_z, lr0));
+        let q1_joint = qnorm(qmul(q1_z, lr1));
+        let q_joint_z = if lr0_opt.is_some() || b0.is_some() { q0_joint } else { q1_joint };
         let joint_axis = v3_unit(qrot(q_joint_z, ax_local), [0.0, 0.0, 1.0]);
+
+        // Initial relative joint coordinates at t = 0:
+        //   Revolute: signed twist angle q0 [rad] of frame1 relative to frame0 about ax_local
+        //             (when the two joint frames' hinge axes coincide).
+        //   Prismatic: signed offset d0 [m] of frame1 relative to frame0 along joint_axis.
+        // OMP motors and joint limits measure relative to the assembled t = 0 pose, so setpoints
+        // and limits authored in UsdPhysics absolute joint coordinates are shifted by q0 / d0.
+        let q0 = if v3_dot(qrot(q0_joint, ax_local), qrot(q1_joint, ax_local)) > 0.999 {
+            let q_rel = qnorm(qmul(qconj(q0_joint), q1_joint));
+            wrap_pi(2.0 * v3_dot([q_rel[1], q_rel[2], q_rel[3]], ax_local).atan2(q_rel[0]))
+        } else {
+            0.0
+        };
+        let d0 = if (b0.is_none() && lp0_opt.is_none()) || (b1.is_none() && lp1_opt.is_none()) {
+            0.0
+        } else {
+            v3_dot(v3_sub(p1_w, p0_w), joint_axis)
+        };
+
+        let b0_cid = b0.as_ref().map(|b| b.comp_id).unwrap_or_else(|| self.ensure_world_ground());
+        let b1_cid = b1.as_ref().map(|b| b.comp_id).unwrap_or_else(|| self.ensure_world_ground());
 
         let canvas_pos = [140.0 + (self.joint_count as f32) * 180.0, 280.0];
         self.joint_count += 1;
@@ -1914,8 +3982,15 @@ impl<'a> ImportCtx<'a> {
         //   physics:body1 = child / moving body     -> OMP `A` / `rotor` / `slider`
         match prim.type_name.as_str() {
             "PhysicsRevoluteJoint" => {
-                if let Some((mode, setpoint)) = self.detect_drive(prim, "angular", true) {
-                    let lims = self.finite_limits(prim, true);
+                if let Some((mode, setpoint_raw)) = self.detect_drive(prim, "angular", true) {
+                    let setpoint = if mode == "Angle" { wrap_pi(setpoint_raw - q0) } else { setpoint_raw };
+                    let lims = if self.opts.drop_driven_limits {
+                        None
+                    } else {
+                        self.finite_limits(prim, true, q0).filter(|&(lo, hi)| {
+                            lo < -1e-4 && hi > 1e-4 && (hi - lo) < 359.0_f64.to_radians()
+                        })
+                    };
                     let cid = self.proj.add("motor_rot", canvas_pos);
                     self.proj.rename(cid, &prim.name);
                     self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
@@ -1927,12 +4002,8 @@ impl<'a> ImportCtx<'a> {
                     if lims.is_some() {
                         self.proj.set(cid, "guide", Value::Choice("Free".into()));
                     }
-                    if let Some(b) = &b1 {
-                        self.proj.connect((cid, "rotor"), (b.comp_id, "frame"));
-                    }
-                    if let Some(b) = &b0 {
-                        self.proj.connect((cid, "stator"), (b.comp_id, "frame"));
-                    }
+                    self.proj.connect((cid, "rotor"), (b1_cid, "frame"));
+                    self.proj.connect((cid, "stator"), (b0_cid, "frame"));
                     if let Some((lo, hi)) = lims {
                         let lcid = self.proj.add("revolute", [canvas_pos[0], canvas_pos[1] + 95.0]);
                         self.proj.rename(lcid, &format!("{}_Limits", prim.name));
@@ -1943,12 +4014,8 @@ impl<'a> ImportCtx<'a> {
                         self.proj.set(lcid, "limits", Value::Bool(true));
                         self.proj.set(lcid, "lim_min", Value::Num(lo));
                         self.proj.set(lcid, "lim_max", Value::Num(hi));
-                        if let Some(b) = &b1 {
-                            self.proj.connect((lcid, "A"), (b.comp_id, "frame"));
-                        }
-                        if let Some(b) = &b0 {
-                            self.proj.connect((lcid, "B"), (b.comp_id, "frame"));
-                        }
+                        self.proj.connect((lcid, "A"), (b1_cid, "frame"));
+                        self.proj.connect((lcid, "B"), (b0_cid, "frame"));
                     }
                     return;
                 }
@@ -1958,17 +4025,18 @@ impl<'a> ImportCtx<'a> {
                 self.proj.set(cid, "pos", Value::Vec3(joint_pos));
                 self.proj.set(cid, "axis_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "axis", Value::Vec3(joint_axis));
-                self.apply_limits(prim, cid, true);
-                if let Some(b) = &b1 {
-                    self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                }
-                if let Some(b) = &b0 {
-                    self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                }
+                self.apply_limits(prim, cid, true, q0);
+                self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                self.proj.connect((cid, "B"), (b0_cid, "frame"));
             }
             "PhysicsPrismaticJoint" => {
-                if let Some((mode, setpoint)) = self.detect_drive(prim, "linear", false) {
-                    let lims = self.finite_limits(prim, false);
+                if let Some((mode, setpoint_raw)) = self.detect_drive(prim, "linear", false) {
+                    let setpoint = if mode == "Position" { setpoint_raw - d0 } else { setpoint_raw };
+                    let lims = if self.opts.drop_driven_limits {
+                        None
+                    } else {
+                        self.finite_limits(prim, false, d0).filter(|&(lo, hi)| lo < -1e-4 && hi > 1e-4)
+                    };
                     let cid = self.proj.add("motor_lin", canvas_pos);
                     self.proj.rename(cid, &prim.name);
                     self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
@@ -1980,12 +4048,8 @@ impl<'a> ImportCtx<'a> {
                     if lims.is_some() {
                         self.proj.set(cid, "guide", Value::Choice("Free".into()));
                     }
-                    if let Some(b) = &b1 {
-                        self.proj.connect((cid, "slider"), (b.comp_id, "frame"));
-                    }
-                    if let Some(b) = &b0 {
-                        self.proj.connect((cid, "guide"), (b.comp_id, "frame"));
-                    }
+                    self.proj.connect((cid, "slider"), (b1_cid, "frame"));
+                    self.proj.connect((cid, "guide"), (b0_cid, "frame"));
                     if let Some((lo, hi)) = lims {
                         let lcid = self.proj.add("prismatic", [canvas_pos[0], canvas_pos[1] + 95.0]);
                         self.proj.rename(lcid, &format!("{}_Limits", prim.name));
@@ -1996,12 +4060,8 @@ impl<'a> ImportCtx<'a> {
                         self.proj.set(lcid, "limits", Value::Bool(true));
                         self.proj.set(lcid, "lim_min", Value::Num(lo));
                         self.proj.set(lcid, "lim_max", Value::Num(hi));
-                        if let Some(b) = &b1 {
-                            self.proj.connect((lcid, "A"), (b.comp_id, "frame"));
-                        }
-                        if let Some(b) = &b0 {
-                            self.proj.connect((lcid, "B"), (b.comp_id, "frame"));
-                        }
+                        self.proj.connect((lcid, "A"), (b1_cid, "frame"));
+                        self.proj.connect((lcid, "B"), (b0_cid, "frame"));
                     }
                     return;
                 }
@@ -2011,37 +4071,25 @@ impl<'a> ImportCtx<'a> {
                 self.proj.set(cid, "pos", Value::Vec3(joint_pos));
                 self.proj.set(cid, "axis_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "axis", Value::Vec3(joint_axis));
-                self.apply_limits(prim, cid, false);
-                if let Some(b) = &b1 {
-                    self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                }
-                if let Some(b) = &b0 {
-                    self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                }
+                self.apply_limits(prim, cid, false, d0);
+                self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                self.proj.connect((cid, "B"), (b0_cid, "frame"));
             }
             "PhysicsSphericalJoint" => {
                 let cid = self.proj.add("spherical", canvas_pos);
                 self.proj.rename(cid, &prim.name);
                 self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "pos", Value::Vec3(joint_pos));
-                if let Some(b) = &b1 {
-                    self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                }
-                if let Some(b) = &b0 {
-                    self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                }
+                self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                self.proj.connect((cid, "B"), (b0_cid, "frame"));
             }
             "PhysicsFixedJoint" => {
                 let cid = self.proj.add("fixed_joint", canvas_pos);
                 self.proj.rename(cid, &prim.name);
                 self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
                 self.proj.set(cid, "pos", Value::Vec3(joint_pos));
-                if let Some(b) = &b1 {
-                    self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                }
-                if let Some(b) = &b0 {
-                    self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                }
+                self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                self.proj.connect((cid, "B"), (b0_cid, "frame"));
             }
             "PhysicsDistanceJoint" => {
                 // `body0` <-> `B` (anchor `p0_w` -> `pb`), `body1` <-> `A` (anchor `p1_w` -> `pa`).
@@ -2061,12 +4109,8 @@ impl<'a> ImportCtx<'a> {
                     proj.set(cid, "pt_mode", Value::Choice("Absolute".into()));
                     proj.set(cid, "pa", Value::Vec3(p1_w));
                     proj.set(cid, "pb", Value::Vec3(p0_w));
-                    if let Some(b) = &b1 {
-                        proj.connect((cid, "A"), (b.comp_id, "frame"));
-                    }
-                    if let Some(b) = &b0 {
-                        proj.connect((cid, "B"), (b.comp_id, "frame"));
-                    }
+                    proj.connect((cid, "A"), (b1_cid, "frame"));
+                    proj.connect((cid, "B"), (b0_cid, "frame"));
                 };
 
                 match (d_min, d_max) {
@@ -2078,12 +4122,8 @@ impl<'a> ImportCtx<'a> {
                             self.proj.rename(cid, &prim.name);
                             self.proj.set(cid, "loc_mode", Value::Choice("Absolute".into()));
                             self.proj.set(cid, "pos", Value::Vec3(p0_w));
-                            if let Some(b) = &b1 {
-                                self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                            }
-                            if let Some(b) = &b0 {
-                                self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                            }
+                            self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                            self.proj.connect((cid, "B"), (b0_cid, "frame"));
                         } else if (d_init - target).abs() <= 1e-6 * target.max(1.0) {
                             emit_rigid_distance(self.proj);
                         } else {
@@ -2097,12 +4137,8 @@ impl<'a> ImportCtx<'a> {
                             self.proj.set(cid, "k", Value::Num(1.0e5));
                             self.proj.set(cid, "c", Value::Num(50.0));
                             self.proj.set(cid, "l0", Value::Num(target));
-                            if let Some(b) = &b1 {
-                                self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                            }
-                            if let Some(b) = &b0 {
-                                self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                            }
+                            self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                            self.proj.connect((cid, "B"), (b0_cid, "frame"));
                         }
                     }
                     (lo_opt, hi_opt) => {
@@ -2151,12 +4187,8 @@ impl<'a> ImportCtx<'a> {
                         self.proj.set(cid, "c", Value::Num(5.0));
                         self.proj.set(cid, "l0", Value::Num(0.0));
                         self.proj.set(cid, "f_defl", Value::Func(FnSpec::Table { pts }));
-                        if let Some(b) = &b1 {
-                            self.proj.connect((cid, "A"), (b.comp_id, "frame"));
-                        }
-                        if let Some(b) = &b0 {
-                            self.proj.connect((cid, "B"), (b.comp_id, "frame"));
-                        }
+                        self.proj.connect((cid, "A"), (b1_cid, "frame"));
+                        self.proj.connect((cid, "B"), (b0_cid, "frame"));
                     }
                 }
             }
@@ -2164,7 +4196,7 @@ impl<'a> ImportCtx<'a> {
         }
     }
 
-    fn finite_limits(&self, prim: &UsdPrim, is_angular: bool) -> Option<(f64, f64)> {
+    fn finite_limits(&self, prim: &UsdPrim, is_angular: bool, offset: f64) -> Option<(f64, f64)> {
         let lo_raw = prim.attr_val("physics:lowerLimit").and_then(UsdValue::as_f64);
         let hi_raw = prim.attr_val("physics:upperLimit").and_then(UsdValue::as_f64);
         let lo_fin = lo_raw.filter(|v| v.is_finite());
@@ -2173,13 +4205,23 @@ impl<'a> ImportCtx<'a> {
             return None;
         }
         let conv = |v: f64| if is_angular { v.to_radians() } else { v * self.unit_scale };
-        let lo = lo_fin.map(conv).unwrap_or(if is_angular { -std::f64::consts::TAU } else { -1e3 });
-        let hi = hi_fin.map(conv).unwrap_or(if is_angular { std::f64::consts::TAU } else { 1e3 });
+        let mut lo = lo_fin.map(|v| conv(v) - offset).unwrap_or(if is_angular { -std::f64::consts::TAU } else { -1e3 });
+        let mut hi = hi_fin.map(|v| conv(v) - offset).unwrap_or(if is_angular { std::f64::consts::TAU } else { 1e3 });
+        if is_angular && lo <= hi && (lo > 0.0 || hi < 0.0) {
+            let tau = std::f64::consts::TAU;
+            if lo - tau <= 0.0 && hi - tau >= 0.0 {
+                lo -= tau;
+                hi -= tau;
+            } else if lo + tau <= 0.0 && hi + tau >= 0.0 {
+                lo += tau;
+                hi += tau;
+            }
+        }
         (lo <= hi).then_some((lo, hi))
     }
 
-    fn apply_limits(&mut self, prim: &UsdPrim, cid: u32, is_angular: bool) {
-        if let Some((lo, hi)) = self.finite_limits(prim, is_angular) {
+    fn apply_limits(&mut self, prim: &UsdPrim, cid: u32, is_angular: bool, offset: f64) {
+        if let Some((lo, hi)) = self.finite_limits(prim, is_angular, offset) {
             self.proj.set(cid, "limits", Value::Bool(true));
             self.proj.set(cid, "lim_min", Value::Num(lo));
             self.proj.set(cid, "lim_max", Value::Num(hi));
@@ -2225,9 +4267,20 @@ impl<'a> ImportCtx<'a> {
     }
 }
 
-/// Parses an ASCII `.usda` `UsdPhysics` string and converts it into an OMP [`Project`].
-pub fn import_usd_physics_str(usda: &str) -> Result<Project, String> {
-    let stage = parse_usda(usda)?;
+fn stage_has_physics_bodies(prims: &[UsdPrim]) -> bool {
+    for p in prims {
+        if p.has_api("PhysicsRigidBodyAPI") || p.has_api("PhysicsCollisionAPI") {
+            return true;
+        }
+        if stage_has_physics_bodies(&p.children) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Converts a composed [`UsdStage`] into an OpenMultiPhysics [`Project`] with custom [`UsdImportOptions`].
+pub fn stage_to_project_with_options(stage: &UsdStage, opts: &UsdImportOptions) -> Result<Project, String> {
     let mut proj = Project::default();
     if let Some(UsdValue::Dict(d)) = stage.metadata.get("customLayerData")
         && let Some(src) = d.get("source").and_then(UsdValue::as_str)
@@ -2242,21 +4295,30 @@ pub fn import_usd_physics_str(usda: &str) -> Result<Project, String> {
     }
 
     let mut materials = HashMap::new();
+    let mut shade_materials = HashMap::new();
     for p in &stage.prims {
-        collect_materials(p, &mut materials);
+        collect_materials(p, &stage.prims, &mut materials, &mut shade_materials);
     }
 
+    let visual_only = !stage_has_physics_bodies(&stage.prims);
     let q_stage = stage_to_zup_quat(&stage.up_axis);
     let mut ctx = ImportCtx {
         proj: &mut proj,
+        opts,
         q_stage,
         unit_scale: stage.meters_per_unit,
         mass_scale: stage.kilograms_per_unit,
         materials,
+        shade_materials,
+        mat_id_map: HashMap::new(),
         bodies: HashMap::new(),
+        used_body_names: HashSet::new(),
+        pending_companions: Vec::new(),
+        world_ground_id: None,
         body_count: 0,
         joint_count: 0,
         up_axis: stage.up_axis.clone(),
+        visual_only,
     };
 
     for p in &stage.prims {
@@ -2265,14 +4327,144 @@ pub fn import_usd_physics_str(usda: &str) -> Result<Project, String> {
     for p in &stage.prims {
         ctx.walk_joints(p);
     }
+    ctx.finalize_glass_companions();
 
     Ok(proj)
 }
 
-/// Reads an ASCII `.usda` `UsdPhysics` file from disk and converts it into an OMP [`Project`].
+/// Converts a composed [`UsdStage`] into an OpenMultiPhysics [`Project`].
+pub fn stage_to_project(stage: &UsdStage) -> Result<Project, String> {
+    stage_to_project_with_options(stage, &UsdImportOptions::default())
+}
+
+/// Parses an ASCII `.usda` `UsdPhysics` string (resolving internal references) and converts it
+/// into an OMP [`Project`].
+pub fn import_usd_physics_str(usda: &str) -> Result<Project, String> {
+    let raw = parse_usda(usda)?;
+    let mut active = HashSet::new();
+    let stage = compose_stage(raw, &LayerSource::None, &mut active, 0)?;
+    stage_to_project(&stage)
+}
+
+/// Parses raw OpenUSD bytes (`.usda`, `.usdc`, or `.usdz`), composes `subLayers` and
+/// `references` relative to `base_dir` (or inside a `.usdz` archive), and converts into a [`Project`].
+pub fn import_usd_physics_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Project, String> {
+    if is_zip_bytes(bytes) {
+        return import_usdz_bytes(bytes);
+    }
+    let source = match base_dir {
+        Some(d) => LayerSource::Disk(d.to_path_buf()),
+        None => LayerSource::None,
+    };
+    let mut active = HashSet::new();
+    let stage = load_and_compose_bytes(bytes, &source, &mut active, 0)?;
+    stage_to_project(&stage)
+}
+
+/// Imports an OpenUSD scene from unpacked ZIP archive entries starting at `root_entry_name`
+/// with custom [`UsdImportOptions`], resolving relative `subLayers` and `references` inside the
+/// archive without cloning entry payloads, and returning both the built [`Project`] and [`UsdStage`].
+pub fn import_usd_from_zip_entries_with_options(
+    entries: &[ZipEntry],
+    root_entry_name: &str,
+    opts: &UsdImportOptions,
+) -> Result<(Project, UsdStage), String> {
+    let mut map: HashMap<String, &[u8]> = HashMap::with_capacity(entries.len());
+    for e in entries {
+        let norm = normalize_zip_path(&e.name);
+        if !norm.is_empty() && !norm.ends_with('/') {
+            map.insert(norm, e.data.as_slice());
+        }
+    }
+    let norm_root = normalize_zip_path(root_entry_name);
+    let root_bytes = map
+        .get(&norm_root)
+        .copied()
+        .ok_or_else(|| format!("root USD entry '{root_entry_name}' not found in archive"))?;
+
+    let mut active = HashSet::new();
+    active.insert(format!("zip:{norm_root}"));
+    let stage = if is_zip_bytes(root_bytes) {
+        // Nested .usdz inside a zip asset pack
+        load_and_compose_bytes(root_bytes, &LayerSource::None, &mut active, 0)?
+    } else {
+        let raw = parse_usd_bytes(root_bytes)?;
+        let src = LayerSource::Zip { entries: &map, cur_dir: zip_parent_dir(&norm_root) };
+        compose_stage(raw, &src, &mut active, 0)?
+    };
+    let proj = stage_to_project_with_options(&stage, opts)?;
+    Ok((proj, stage))
+}
+
+/// Imports an OpenUSD scene from unpacked ZIP archive entries starting at `root_entry_name`,
+/// resolving relative `subLayers` and `references` inside the archive, and returning both the
+/// built [`Project`] and the composed [`UsdStage`] (so callers can inspect root metadata).
+pub fn import_usd_from_zip_entries(entries: &[ZipEntry], root_entry_name: &str) -> Result<(Project, UsdStage), String> {
+    import_usd_from_zip_entries_with_options(entries, root_entry_name, &UsdImportOptions::default())
+}
+
+/// Imports an in-memory OpenUSD asset pack ZIP (or `.usdz`) with custom [`UsdImportOptions`],
+/// automatically selecting the shallowest root `.usda`/`.usdc`/`.usd`/`.usdz` entry.
+pub fn import_usd_pack_bytes_with_options(
+    bytes: &[u8],
+    archive_name: Option<&str>,
+    opts: &UsdImportOptions,
+) -> Result<Project, String> {
+    let entries = zipio::read_zip(bytes)?;
+    let stem = archive_name.and_then(|n| Path::new(n).file_stem().and_then(|s| s.to_str()));
+    let root_entry = select_pack_root_usd(&entries, stem)
+        .ok_or_else(|| "USD pack archive contains no .usda, .usdc, .usd, or .usdz scene file".to_string())?;
+    let (mut proj, _) = import_usd_from_zip_entries_with_options(&entries, &root_entry, opts)?;
+    if proj.name == "untitled" || proj.name == "World" {
+        if let Some(s) = stem.filter(|s| !s.trim().is_empty()) {
+            proj.name = s.to_string();
+        }
+    }
+    Ok(proj)
+}
+
+/// Imports an in-memory `.usdz` ZIP archive into an OMP [`Project`].
+pub fn import_usdz_bytes(bytes: &[u8]) -> Result<Project, String> {
+    let entries = zipio::read_zip(bytes)?;
+    let root_name = find_usdz_root_entry(&entries)
+        .ok_or_else(|| "USDZ archive contains no .usda, .usdc, or .usd root layer".to_string())?;
+    let (proj, _) = import_usd_from_zip_entries(&entries, &root_name)?;
+    Ok(proj)
+}
+
+/// Reads a `.usdz` archive from disk and converts it into an OMP [`Project`].
+pub fn import_usdz_file(path: &Path) -> Result<Project, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut proj = import_usdz_bytes(&bytes)?;
+    if proj.name == "untitled" || proj.name == "World" {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            proj.name = stem.to_string();
+        }
+    }
+    Ok(proj)
+}
+
+/// Reads an OpenUSD file (`.usda`, `.usdc`, or `.usdz`) from disk, resolving relative sublayers
+/// and references, and converts it into an OMP [`Project`].
 pub fn import_usd_physics_file(path: &Path) -> Result<Project, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut proj = import_usd_physics_str(&text)?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut proj = if is_zip_bytes(&bytes)
+        || path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("usdz"))
+    {
+        import_usdz_bytes(&bytes)?
+    } else {
+        let base_dir = path.parent();
+        let mut active = HashSet::new();
+        if let Ok(canon) = path.canonicalize() {
+            active.insert(format!("disk:{}", canon.display()));
+        }
+        let src = match base_dir {
+            Some(d) => LayerSource::Disk(d.to_path_buf()),
+            None => LayerSource::None,
+        };
+        let stage = load_and_compose_bytes(&bytes, &src, &mut active, 0)?;
+        stage_to_project(&stage)?
+    };
     if proj.name == "untitled" || proj.name == "World" {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             proj.name = stem.to_string();
@@ -2685,15 +4877,23 @@ def Xform "Scene"
         let bob_asset = proj.geometry(bob.geom.as_ref().unwrap().asset_id).unwrap();
         assert_eq!(bob_asset.features.len(), 3);
 
-        // StaticRamp Mesh bbox fallback -> fixed body with Box asset
+        // StaticRamp real UsdGeom::Mesh -> fixed body with embedded SurfaceImport GeometryAsset
         assert!(get_bool(&proj, "StaticRamp", "fixed"));
         let ramp = proj.components.iter().find(|c| c.name == "StaticRamp").unwrap();
         let ramp_asset = proj.geometry(ramp.geom.as_ref().unwrap().asset_id).unwrap();
+        assert!(matches!(ramp_asset.features.first().map(|f| &f.shape), Some(GeomOp::SurfaceImport { .. })));
         let env = case_env(&proj.cases, 0);
-        match ramp_asset.single_primitive(&env).unwrap() {
-            Some(EvaluatedPrimitive::Box { size, .. }) => assert_v3_close(size, [2.0, 0.2, 2.0], 1e-6, "Mesh bbox size"),
-            other => panic!("expected Box bbox fallback, got {other:?}"),
+        let outcome = crate::geom::eval::eval_asset_cached(ramp_asset, &env, Some(&proj.geometries)).expect("eval ramp mesh");
+        assert_eq!(outcome.preview.tris.len(), 2, "2 triangles in StaticRamp Mesh");
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for v in &outcome.preview.verts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
         }
+        assert_v3_close([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], [2.0, 0.2, 2.0], 1e-5, "Mesh extents");
 
         // Hinge: localPos0 (0, 0.5, 0) in Bob -> (0, 1.5, 0.5)_Y -> (0, -0.5, 1.5)_Z; axis X -> X; limits ±45° -> ±π/4
         assert_v3_close(get_vec3(&proj, "Hinge", "pos"), [0.0, -0.5, 1.5], 1e-6, "Hinge pos");
@@ -2826,5 +5026,471 @@ def Xform "World" {
         let tether = proj.components.iter().find(|c| c.name == "Tether").expect("Tether");
         assert_eq!(tether.kind, "tsda");
         assert_eq!(get_choice(&proj, "Tether", "law"), "Nonlinear table");
+    }
+
+    #[test]
+    fn sublayers_references_cycle_guard_pbr_and_usdz_import() {
+        // Build an in-memory .usdz with a root layer referencing a sublayer + part layer + cycle back-ref
+        let part_usda = r#"#usda 1.0
+(
+    defaultPrim = "Block"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "Block" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+)
+{
+    float physics:mass = 2.5
+    def Mesh "Hull" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [
+            0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+            2, 3, 7, 6, 0, 4, 7, 3, 1, 2, 6, 5
+        ]
+        point3f[] points = [
+            (-0.1, -0.1, -0.1), (0.1, -0.1, -0.1), (0.1, 0.1, -0.1), (-0.1, 0.1, -0.1),
+            (-0.1, -0.1,  0.1), (0.1, -0.1,  0.1), (0.1, 0.1,  0.1), (-0.1, 0.1,  0.1)
+        ]
+    }
+}
+"#;
+        let mats_usda = r#"#usda 1.0
+(
+    upAxis = "Z"
+    subLayers = [@./root.usda@]
+)
+def Scope "Looks"
+{
+    def Material "Copper"
+    {
+        token outputs:surface.connect = </Looks/Copper/Surface.outputs:surface>
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.9, 0.35, 0.15)
+            float inputs:metallic = 0.92
+            float inputs:roughness = 0.22
+            float inputs:opacity = 1.0
+        }
+    }
+}
+"#;
+        let root_usda = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Z"
+    metersPerUnit = 1
+    subLayers = [@./mats.usda@]
+)
+def Xform "World"
+{
+    def Xform "PartA" (
+        prepend references = @./parts/block.usda@</Block>
+    )
+    {
+        double3 xformOp:translate = (0.4, 0.0, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </Looks/Copper>
+    }
+}
+"#;
+        let mut zw = zipio::ZipWriter::new();
+        zw.add("root.usda", root_usda.as_bytes(), 0o644).unwrap();
+        zw.add("mats.usda", mats_usda.as_bytes(), 0o644).unwrap();
+        zw.add("parts/block.usda", part_usda.as_bytes(), 0o644).unwrap();
+        let usdz_bytes = zw.finish().unwrap();
+
+        let proj = import_usdz_bytes(&usdz_bytes).expect("import usdz with sublayers, refs, cycle, and PBR");
+        let part = proj.components.iter().find(|c| c.name == "PartA").expect("PartA body");
+        assert!((get_num(&proj, "PartA", "mass") - 2.5).abs() < 1e-6);
+        assert_v3_close(get_vec3(&proj, "PartA", "pos"), [0.4, 0.0, 0.2], 1e-6, "PartA pos");
+
+        // Verify PBR material from sublayer was created and bound
+        let mat_id = part.material.as_deref().expect("Copper material bound");
+        let mat = proj.materials.iter().find(|m| m.id == mat_id).expect("Copper MaterialDef");
+        let app = mat.appearance.as_ref().expect("MaterialAppearance");
+        assert!((app.metallic - 0.92).abs() < 1e-4);
+        assert!((app.roughness - 0.22).abs() < 1e-4);
+        assert!(app.color[0] > 230 && app.color[2] < 130, "expected warm copper sRGB, got {:?}", app.color);
+
+        // Verify real quad mesh fan-triangulated to 12 triangles
+        let asset = proj.geometry(part.geom.as_ref().unwrap().asset_id).unwrap();
+        let env = case_env(&proj.cases, 0);
+        let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&proj.geometries)).unwrap();
+        assert_eq!(outcome.preview.tris.len(), 12);
+    }
+
+    #[test]
+    fn fast_arrays_ial_look_geomsubset_unique_names_q0_d0_fixed_to_world_and_stl_cache() {
+        let visual_usda = r#"#usda 1.0
+(
+    defaultPrim = "Machine"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "Machine" {
+    def Xform "ForkA" {
+        double3 xformOp:translate = (0.2, 0.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Xform "Wheel" {
+            float3 xformOp:rotateXYZ = (0, -90, 0)
+            double3 xformOp:translate = (0, 0, 0.1)
+            double3 xformOp:translate:motion = (0, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ", "xformOp:translate:motion"]
+            def Mesh "Geom" {
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [
+                    0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+                    2, 3, 7, 6, 0, 4, 7, 3, 1, 2, 6, 5
+                ]
+                normal3f[] normals = [(0, 0, -1), (0, 0, -1), (0, 0, 1), (0, 0, 1)] (
+                    interpolation = "faceVarying"
+                )
+                point3f[] points = [
+                    (-0.05, -0.05, -0.05), (0.05, -0.05, -0.05), (0.05, 0.05, -0.05), (-0.05, 0.05, -0.05),
+                    (-0.05, -0.05,  0.05), (0.05, -0.05,  0.05), (0.05, 0.05,  0.05), (-0.05, 0.05,  0.05)
+                ]
+                color3f[] primvars:displayColor = [(0.1, 0.2, 0.3), (0.1, 0.2, 0.3)] (
+                    interpolation = "uniform"
+                )
+                float[] primvars:ial_wear = [0.5, 0.5, 0.5, 0.5]
+                texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)]
+                def GeomSubset "painted_blue" {
+                    int[] indices = [0, 1, 2, 3, 4, 5]
+                    rel material:binding = </Machine/Looks/powder_blue>
+                }
+            }
+        }
+    }
+    def Xform "ForkB" {
+        double3 xformOp:translate = (-0.2, 0.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Xform "Wheel" {
+            double3 xformOp:translate = (0, 0, -0.2)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            def Mesh "Geom" {
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                point3f[] points = [(0, 0, 0), (0.1, 0, 0), (0, 0.1, 0)]
+            }
+        }
+    }
+    def Scope "Looks" {
+        def Material "powder_blue" (
+            customData = {
+                dictionary ial_look = {
+                    float3 bare = (0.3, 0.31, 0.33)
+                    double bare_roughness = 0.32
+                    double emissive = 0
+                    float3 linear = (0.005, 0.08, 0.27)
+                    double metallic = 0.15
+                    double opacity = 1
+                    double roughness = 0.42
+                }
+            }
+        ) {
+            token outputs:surface.connect = </Machine/Looks/powder_blue/Preview.outputs:surface>
+            def Shader "Preview" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </Machine/Looks/powder_blue/albedo.outputs:rgb>
+                float inputs:metallic = 0.15
+                float inputs:roughness.connect = </Machine/Looks/powder_blue/rough.outputs:r>
+            }
+        }
+    }
+}
+"#;
+        let root_usda = r#"#usda 1.0
+(
+    defaultPrim = "Machine"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "Machine" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "SemanticsLabelsAPI:class"]
+    customData = {
+        string[] ial_linkages = ['{"driver": "A", "driven": "B"}']
+    }
+    prepend references = @./geometry/machine_visual.usda@
+    prepend variantSets = "PhysX"
+) {
+    float physics:mass = 20.0
+    point3f physics:centerOfMass = (0, 0, 0)
+    def Scope "Physics" {
+        def Scope "Joints" {
+            def PhysicsFixedJoint "FixedToWorld" {
+                rel physics:body1 = </Machine>
+            }
+            def PhysicsRevoluteJoint "UpperArm" (
+                prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+            ) {
+                rel physics:body0 = </Machine>
+                rel physics:body1 = </Machine/ForkA/Wheel>
+                point3f physics:localPos0 = (0.2, 0.0, 0.1)
+                point3f physics:localPos1 = (0, 0, 0)
+                uniform token physics:axis = "Y"
+                float physics:lowerLimit = -360
+                float physics:upperLimit = 360
+                float drive:angular:physics:stiffness = 50.0
+                float drive:angular:physics:targetPosition = -90
+            }
+            def PhysicsPrismaticJoint "Quill" (
+                prepend apiSchemas = ["PhysicsDriveAPI:linear"]
+            ) {
+                rel physics:body0 = </Machine>
+                rel physics:body1 = </Machine/ForkB/Wheel>
+                point3f physics:localPos0 = (-0.2, 0.0, 0.0)
+                point3f physics:localPos1 = (0, 0, 0)
+                uniform token physics:axis = "Z"
+                float physics:lowerLimit = -0.6
+                float physics:upperLimit = 0.0
+                float drive:linear:physics:stiffness = 500.0
+                float drive:linear:physics:targetPosition = -0.2
+            }
+        }
+    }
+    over "ForkA" {
+        over "Wheel" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        ) {
+            float physics:mass = 2.0
+            point3f physics:centerOfMass = (0, 0, 0)
+            over "Geom" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {}
+        }
+    }
+    over "ForkB" {
+        over "Wheel" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        ) {
+            float physics:mass = 1.5
+            point3f physics:centerOfMass = (0, 0, 0)
+            over "Geom" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {}
+        }
+    }
+    variantSet "PhysX" = {
+        "Disabled" {}
+    }
+}
+"#;
+        let mut zw = zipio::ZipWriter::new();
+        // Put visual.usda BEFORE root.usda alphabetically to verify shallowest-depth root selection
+        zw.add("machine_simready/geometry/machine_visual.usda", visual_usda.as_bytes(), 0o644).unwrap();
+        zw.add("machine_simready/machine.usda", root_usda.as_bytes(), 0o644).unwrap();
+        let zip_bytes = zw.finish().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!("omp_usd_stl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let opts = UsdImportOptions {
+            mesh_cache_dir: Some(tmp_dir.clone()),
+            default_collide: Some(false),
+            drop_driven_limits: false,
+        };
+        let proj = import_usd_pack_bytes_with_options(&zip_bytes, Some("machine_simready.zip"), &opts)
+            .expect("import fabkit-like zip");
+
+        // FixedToWorld sets Machine.fixed = true directly with no dangling fixed_joint
+        assert!(get_bool(&proj, "Machine", "fixed"));
+        assert!(!proj.components.iter().any(|c| c.name == "FixedToWorld"));
+
+        // Unique body names: first Wheel keeps "Wheel", second becomes "ForkB_Wheel"
+        let w1 = proj.components.iter().find(|c| c.name == "Wheel").expect("Wheel");
+        let w2 = proj.components.iter().find(|c| c.name == "ForkB_Wheel").expect("ForkB_Wheel");
+        assert!(!get_bool(&proj, "Wheel", "collide"));
+        assert!(!get_bool(&proj, "ForkB_Wheel", "collide"));
+
+        // PBR material extracted from ial_look via GeomSubset binding
+        let mid = w1.material.as_deref().expect("powder_blue bound via GeomSubset");
+        let mat = proj.materials.iter().find(|m| m.id == mid).expect("MaterialDef");
+        let app = mat.appearance.as_ref().expect("MaterialAppearance");
+        assert!((app.metallic - 0.15).abs() < 1e-4);
+        assert!((app.roughness - 0.42).abs() < 1e-4);
+        assert!(app.color[2] > app.color[0] + 80, "expected blue sRGB, got {:?}", app.color);
+
+        // Cached binary STL written to disk and referenced by path (not embedded base64)
+        let w1_asset = proj.geometry(w1.geom.as_ref().unwrap().asset_id).unwrap();
+        let GeomOp::SurfaceImport { src } = &w1_asset.features[0].shape else {
+            panic!("expected SurfaceImport");
+        };
+        assert!(src.embedded_b64.is_none());
+        assert!(Path::new(&src.path).is_file());
+        let stl_bytes = std::fs::read(&src.path).unwrap();
+        assert_eq!(stl_bytes.len(), 84 + 12 * 50);
+
+        // In-memory cube inertia: m=2 kg, side=0.1 m -> I = m * s^2 / 6 = 0.003333...
+        let inertia = get_vec3(&proj, "Wheel", "inertia");
+        assert!((inertia[0] - 2.0 * 0.01 / 6.0).abs() < 1e-5, "got {inertia:?}");
+        let _ = w2;
+
+        // UpperArm starts at -90 deg and targetPosition = -90 deg -> target_delta = 0; continuous [-360,360] -> no _Limits
+        let ua = proj.components.iter().find(|c| c.name == "UpperArm").expect("UpperArm");
+        if let Some(Value::Func(f)) = ua.params.get("fn") {
+            assert!(f.eval(0.0).abs() < 1e-5, "expected 0 target_delta, got {}", f.eval(0.0));
+        } else {
+            panic!("missing UpperArm.fn");
+        }
+        assert!(!proj.components.iter().any(|c| c.name == "UpperArm_Limits"));
+
+        // Quill starts at d0 = -0.2 m, targetPosition = -0.2 m -> target_delta = 0; shifted limits [-0.4, +0.2] strictly contain 0
+        let quill = proj.components.iter().find(|c| c.name == "Quill").expect("Quill");
+        if let Some(Value::Func(f)) = quill.params.get("fn") {
+            assert!(f.eval(0.0).abs() < 1e-5, "expected 0 target_delta, got {}", f.eval(0.0));
+        } else {
+            panic!("missing Quill.fn");
+        }
+        assert_eq!(get_choice(&proj, "Quill", "guide"), "Free");
+        assert!((get_num(&proj, "Quill_Limits", "lim_min") - (-0.4)).abs() < 1e-5);
+        assert!((get_num(&proj, "Quill_Limits", "lim_max") - 0.2).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multi_material_mesh_partitions_opaque_and_transparent_companions() {
+        let usda = r#"#usda 1.0
+(
+    defaultPrim = "Cell"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "Cell" {
+    def Xform "BaseFrame" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    ) {
+        float physics:mass = 250.0
+        # Small polycarbonate guard mesh listed FIRST before the large steel frame mesh
+        def Mesh "GuardMesh" {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(0, 0, 0), (0.4, 0, 0), (0.4, 0, 0.4), (0, 0, 0.4)]
+            rel material:binding = </Cell/Looks/ial_clear_pc>
+        }
+        def Mesh "SteelFrame" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        ) {
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [
+                0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+                2, 3, 7, 6, 0, 4, 7, 3, 1, 2, 6, 5
+            ]
+            point3f[] points = [
+                (-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0),
+                (-0.5, -0.5, 1.0), (0.5, -0.5, 1.0), (0.5, 0.5, 1.0), (-0.5, 0.5, 1.0)
+            ]
+            rel material:binding = </Cell/Looks/steel_frame>
+        }
+    }
+    def Xform "SlidingDoor" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    ) {
+        double3 xformOp:translate = (0.0, -0.55, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float physics:mass = 18.0
+        def Mesh "DoorMesh" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        ) {
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [
+                0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4,
+                2, 3, 7, 6, 0, 4, 7, 3, 1, 2, 6, 5
+            ]
+            point3f[] points = [
+                (-0.3, -0.02, -0.4), (0.3, -0.02, -0.4), (0.3, 0.02, -0.4), (-0.3, 0.02, -0.4),
+                (-0.3, -0.02,  0.4), (0.3, -0.02,  0.4), (0.3, 0.02,  0.4), (-0.3, 0.02,  0.4)
+            ]
+            def GeomSubset "frame_metal" {
+                uniform token elementType = "face"
+                int[] indices = [0, 1, 2, 3]
+                rel material:binding = </Cell/Looks/steel_frame>
+            }
+            def GeomSubset "window_pc" {
+                uniform token elementType = "face"
+                int[] indices = [4, 5]
+                rel material:binding = </Cell/Looks/vmc_polycarbonate>
+            }
+        }
+    }
+    def PhysicsFixedJoint "FixedToWorld" {
+        rel physics:body1 = </Cell/BaseFrame>
+    }
+    def PhysicsPrismaticJoint "DoorSlide" {
+        rel physics:body0 = </Cell/BaseFrame>
+        rel physics:body1 = </Cell/SlidingDoor>
+        uniform token physics:axis = "X"
+    }
+    def Scope "Looks" {
+        def Material "steel_frame" (
+            customData = {
+                dictionary ial_look = {
+                    float3 linear = (0.25, 0.28, 0.32)
+                    double metallic = 0.75
+                    double opacity = 1.0
+                    double roughness = 0.38
+                }
+            }
+        ) {}
+        def Material "ial_clear_pc" (
+            customData = {
+                dictionary ial_look = {
+                    string kind = "glass"
+                    float3 linear = (0.87, 0.91, 0.93)
+                    double metallic = 0.0
+                    double opacity = 0.05
+                    double roughness = 0.08
+                }
+            }
+        ) {}
+        def Material "vmc_polycarbonate" (
+            customData = {
+                dictionary ial_look = {
+                    string kind = "pvc"
+                    float3 linear = (0.60, 0.71, 0.75)
+                    double metallic = 0.0
+                    double opacity = 0.12
+                    double roughness = 0.10
+                }
+            }
+        ) {}
+    }
+}
+"#;
+        let proj = import_usd_physics_str(usda).expect("import multi-material scene");
+
+        // BaseFrame stays opaque steel (not hijacked by first ial_clear_pc mesh)
+        let base = proj.components.iter().find(|c| c.name == "BaseFrame").expect("BaseFrame");
+        assert!(get_bool(&proj, "BaseFrame", "fixed"));
+        let base_mat_id = base.material.as_deref().expect("BaseFrame material");
+        let base_mat = proj.materials.iter().find(|m| m.id == base_mat_id).unwrap();
+        let base_app = base_mat.appearance.as_ref().unwrap();
+        assert!((base_app.opacity - 1.0).abs() < 1e-4, "BaseFrame must remain opaque");
+        assert!(base_app.metallic > 0.5);
+
+        // BaseFrame_Glass companion is fixed, non-colliding, and clamped polycarbonate
+        let base_glass = proj.components.iter().find(|c| c.name == "BaseFrame_Glass").expect("BaseFrame_Glass");
+        assert!(get_bool(&proj, "BaseFrame_Glass", "fixed"));
+        assert!(!get_bool(&proj, "BaseFrame_Glass", "collide"));
+        let bg_mat = proj.materials.iter().find(|m| Some(m.id.as_str()) == base_glass.material.as_deref()).unwrap();
+        let bg_app = bg_mat.appearance.as_ref().unwrap();
+        assert!((0.22..=0.35).contains(&bg_app.opacity), "opacity={}", bg_app.opacity);
+        assert!((bg_app.transmission - 0.85).abs() < 1e-4);
+        assert!((bg_app.ior - 1.585).abs() < 1e-4);
+
+        // SlidingDoor stays opaque steel (8 triangles), SlidingDoor_Glass (4 triangles) is welded & non-fixed
+        let door = proj.components.iter().find(|c| c.name == "SlidingDoor").expect("SlidingDoor");
+        assert!(!get_bool(&proj, "SlidingDoor", "fixed"));
+        let door_glass = proj.components.iter().find(|c| c.name == "SlidingDoor_Glass").expect("SlidingDoor_Glass");
+        assert!(!get_bool(&proj, "SlidingDoor_Glass", "fixed"));
+        assert!(!get_bool(&proj, "SlidingDoor_Glass", "collide"));
+        let weld = proj.components.iter().find(|c| c.name == "SlidingDoor_Glass_Weld").expect("SlidingDoor_Glass_Weld");
+        assert_eq!(weld.kind, "fixed_joint");
+        assert!(proj.connections.iter().any(|cn| (cn.a.comp == weld.id && cn.b.comp == door_glass.id) || (cn.b.comp == weld.id && cn.a.comp == door_glass.id)));
+        assert!(proj.connections.iter().any(|cn| (cn.a.comp == weld.id && cn.b.comp == door.id) || (cn.b.comp == weld.id && cn.a.comp == door.id)));
     }
 }

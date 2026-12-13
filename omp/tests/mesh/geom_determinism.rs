@@ -70,6 +70,8 @@ fn geom_multiregion_determinism() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 2,
+        cad_link: None,
+        external_script: None,
     };
 
     let spec_2d = asset_2d.effective_mesh_spec();
@@ -150,6 +152,8 @@ fn geom_multiregion_determinism() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 2,
+        cad_link: None,
+        external_script: None,
     };
 
     let spec_3d = asset_3d.effective_mesh_spec();

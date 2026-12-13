@@ -21,7 +21,7 @@ fn describe_component_new_kinds_channels() {
         ("bolt_pretension", "bolt force"),
         ("ctl_life_fatigue", "damage"),
         ("th_pcm", "liquid fraction"),
-        ("sens_camera", "not stored"),
+        ("sens_camera", "store_raw=true"),
         ("sens_radar", "detections"),
     ];
     let mut fails = vec![];

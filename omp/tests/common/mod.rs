@@ -62,6 +62,25 @@ pub fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()
 }
 
+/// Asserts that `got` and `expected` are finite and within absolute tolerance `tol`.
+pub fn close(got: f64, expected: f64, tol: f64, label: &str) {
+    assert!(
+        got.is_finite() && expected.is_finite() && (got - expected).abs() <= tol,
+        "{label}: got = {got:.12e}, expected = {expected:.12e}, abs_err = {:.3e} > {tol:.1e}",
+        (got - expected).abs(),
+    );
+}
+
+/// Asserts that `got` and `expected` are finite and within relative tolerance `tol` (with floor `1e-12` when `expected` is near zero).
+pub fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
+    let denom = expected.abs().max(1e-12);
+    let err = (got - expected).abs() / denom;
+    assert!(
+        got.is_finite() && expected.is_finite() && err <= tol,
+        "{label}: got = {got:.12e}, expected = {expected:.12e}, rel_err = {err:.3e} > {tol:.1e}",
+    );
+}
+
 // ---- mesher helpers ----
 pub fn part(dim: PartDim, features: Vec<Feature>) -> FePart {
     FePart { dim, features, plane: Plane::default(), areas: vec![] }

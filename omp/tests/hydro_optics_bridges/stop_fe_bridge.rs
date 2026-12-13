@@ -206,6 +206,7 @@ fn parabolic_fe_projection_recovers_exact_z4_defocus_and_focal_shift() {
         mag_3d: None,
         sensor_raw: vec![],
         audit: None,
+        topopt: None,
     };
 
     let mut opts = StopFeOptions::default();

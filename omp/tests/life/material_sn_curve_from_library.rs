@@ -1,4 +1,4 @@
-//! S-N curves from E1 material presets (ultimate strength from an alloy table, yield stress at 20 C from the material).
+//! S-N curves from built-in material presets (ultimate strength from an alloy table, yield stress at 20 C from the material).
 //! S355: S_u = 510 MPa, S_e = 0.5 S_u = 255 MPa at 1e6 cycles, f = 0.9 - 0.00014 (510 - 483) = 0.89622,
 //! 457.07 MPa at 1e3 cycles, S_y = 355 MPa. Aluminium 6061-T6: S_u = 310 MPa, no knee, 0.4 S_u = 124 MPa at 5e8 cycles.
 

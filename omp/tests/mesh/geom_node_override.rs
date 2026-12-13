@@ -76,6 +76,8 @@ fn geom_node_override() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
 
     let prev = eval_preview(&asset, &env, None).unwrap();
@@ -211,6 +213,8 @@ fn geom_node_override_preset_uses_mean_edge() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
 
     let m_big = mesh_asset(&big, &env).unwrap();
@@ -290,6 +294,8 @@ fn geom_node_override_preset_uses_mean_edge() {
             remove_positions: Vec::new(),
         }],
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m_small = mesh_asset(&small, &env).unwrap();
     assert!(m_small.mean_edge() < 0.005, "expected small preset mean_edge < 5 mm, got {}", m_small.mean_edge());
@@ -374,6 +380,8 @@ fn geom_node_override_multiregion() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
 
     let m1 = mesh_asset(&asset, &env).unwrap();

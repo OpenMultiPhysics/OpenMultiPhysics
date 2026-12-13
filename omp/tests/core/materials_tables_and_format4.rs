@@ -1,4 +1,4 @@
-//! E1 validation: `FORMAT = 4` lossless v3 migration and JSON roundtrip, unified engineering
+//! Materials and lookup-table validation: `FORMAT = 4` lossless v3 migration and JSON roundtrip, unified engineering
 //! material presets (Sellmeier dispersion, Curie ferromagnetic transition, latent-heat PCM
 //! enthalpy conservation), 1D/2D/3D Akima & PCHIP lookup tables with analytical gradients, DOE-to-LUT
 //! construction, and `Project::eval_attr_with_assets` (`table(...)` / `mat(...)`) with dimensional
@@ -89,9 +89,9 @@ fn custom_material_def() -> MaterialDef {
 
 #[test]
 fn format4_lossless_v3_migration_and_roundtrip() {
-    assert_eq!(FORMAT, 4, "expected FORMAT = 4 for E1 unified materials & tables");
+    assert_eq!(FORMAT, 4, "expected FORMAT = 4 for unified materials & tables");
 
-    // Build a legacy format-3 project with components and a connection, without E1 assets.
+    // Build a legacy format-3 project with components and a connection, without project-level material/table assets.
     let mut bld = B::new("v3_thermal_legacy", "v3 format migration check");
     let m1 = bld.add("th_mass", "BlockA", 0.0, 0.0, &[("c", n(250.0)), ("T0", n(310.0))]);
     let cond = bld.add(
@@ -190,7 +190,7 @@ fn format4_lossless_v3_migration_and_roundtrip() {
 }
 
 #[test]
-fn e1_builtin_presets_sellmeier_curie_pcm_and_luts() {
+fn builtin_presets_sellmeier_curie_pcm_and_luts() {
     // 1. All built-in engineering material presets (>= 30; currently 32) have unique IDs and finite physical properties.
     let mats = builtin_materials();
     assert!(
@@ -427,7 +427,7 @@ fn e1_builtin_presets_sellmeier_curie_pcm_and_luts() {
 }
 
 #[test]
-fn e1_expr_table_and_mat_eval() {
+fn expr_table_and_mat_eval() {
     let mut p = Project::default();
     p.cases.params.push(CaseParam {
         name: "x".into(),

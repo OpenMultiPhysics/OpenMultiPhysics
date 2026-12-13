@@ -29,7 +29,7 @@ fn build_dc_circuit(v1: f64, r1: f64, r2: f64, i1: f64) -> Circuit {
         omp::circuit::engine::Elem::new(
             "V1",
             "",
-            Kind::V(Src { p: 1, n: 0, wave: Waveform::Dc(v1), ac_mag: 0.0, ac_phase: 0.0, last: v1 }),
+            Kind::V(Src { p: 1, n: 0, wave: Waveform::Dc(v1), ac_mag: 0.0, ac_phase: 0.0, last: v1, e_del: 0.0, p_prev: 0.0 }),
         ),
         omp::circuit::engine::Elem::new("R1", "", Kind::R { a: 1, b: 2, r: r1, r0: r1, heat: None }),
         omp::circuit::engine::Elem::new(
@@ -41,7 +41,7 @@ fn build_dc_circuit(v1: f64, r1: f64, r2: f64, i1: f64) -> Circuit {
         omp::circuit::engine::Elem::new(
             "I1",
             "",
-            Kind::I(Src { p: 3, n: 0, wave: Waveform::Dc(i1), ac_mag: 0.0, ac_phase: 0.0, last: i1 }),
+            Kind::I(Src { p: 3, n: 0, wave: Waveform::Dc(i1), ac_mag: 0.0, ac_phase: 0.0, last: i1, e_del: 0.0, p_prev: 0.0 }),
         ),
     ];
     Circuit::new(4, elems, vec![], vec![], Options::default()).expect("construct DC circuit")
@@ -65,7 +65,7 @@ fn build_ac_circuit(v_mag: f64, r1: f64, rw: f64, l_val: f64, c_val: f64, r_load
         omp::circuit::engine::Elem::new(
             "Vac",
             "",
-            Kind::V(Src { p: 1, n: 0, wave: Waveform::Dc(0.0), ac_mag: v_mag, ac_phase: 15.0, last: 0.0 }),
+            Kind::V(Src { p: 1, n: 0, wave: Waveform::Dc(0.0), ac_mag: v_mag, ac_phase: 15.0, last: 0.0, e_del: 0.0, p_prev: 0.0 }),
         ),
         omp::circuit::engine::Elem::new("R1", "", Kind::R { a: 1, b: 2, r: r1, r0: r1, heat: None }),
         omp::circuit::engine::Elem::new("L1", "", Kind::Ind(ind)),

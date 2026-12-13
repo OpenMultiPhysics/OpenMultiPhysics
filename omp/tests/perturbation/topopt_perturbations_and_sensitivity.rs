@@ -172,10 +172,11 @@ fn build_small_rect_tri3_mesh(nx: usize, ny: usize, lx: f64, ly: f64) -> fe::Mes
 /// and filter-radius / penalty / updater perturbations on `simp_topopt_mbb_bracket`.
 ///
 /// Analytic references (Bendsøe & Sigmund 2003; Svanberg 1987):
-/// - Scaling `e0 * 10` leaves the normalized OC/MMA density trajectory invariant because
-///   `e_min = 1e-9 * e0`, scaling `final compliance` by exact `0.1` (`rel < 1e-4`).
-/// - Scaling `load_mag * 2` scales nodal displacements by `2` and `final compliance` by exact
-///   `4.0` (`rel < 1e-4`) with identical `volume fraction`.
+/// - Scaling `E * 10` on the connected `MBB_Design_Domain` (`fe_solid`) leaves the normalized
+///   OC/MMA density trajectory invariant because `e_min = 1e-9 * E`, scaling `final compliance`
+///   by exact `0.1` (`rel < 1e-4`).
+/// - Doubling the applied force `dir` on the wired `Tip_Load` (`force`) scales nodal displacements
+///   by `2` and `final compliance` by exact `4.0` (`rel < 1e-4`) with identical `volume fraction`.
 /// - Tightening/relaxing `vol_frac` (`0.30`, `0.50`, `0.70`) gives strictly decreasing optimal
 ///   compliance `C(0.30) > C(0.50) > C(0.70) > 0` while hitting each target within `1e-2`.
 #[test]
@@ -183,7 +184,8 @@ fn build_small_rect_tri3_mesh(nx: usize, ny: usize, lx: f64, ly: f64) -> fe::Mes
 fn simp_mbb_bracket_scaling_and_parameter_sensitivity() {
     let comp = "SIMP_MBB_Bracket";
 
-    // 1. Exact linear-elasticity scaling laws on case 0 (Helmholtz PDE + OC) and case 1 (Cone + MMA).
+    // 1. Exact linear-elasticity scaling laws on case 0 (Connected Part from map: Helmholtz PDE + OC)
+    //    and case 1 (Pin-Loaded Clevis: Cone + MMA), driven through the wired fe_solid and force.
     for case_idx in [0usize, 1usize] {
         let base_p = demo_id("simp_topopt_mbb_bracket");
         let base_r = run(&base_p, case_idx);
@@ -200,12 +202,12 @@ fn simp_mbb_bracket_scaling_and_parameter_sensitivity() {
             "{base_label}: expected strict compliance reduction ({c_base:.4e} vs init {c_init:.4e})"
         );
 
-        // Stiffness scaling: E_0 * 10 -> C * 0.1, V_f unchanged.
+        // Stiffness scaling on connected MBB_Design_Domain (fe_solid): E * 10 -> C * 0.1, V_f unchanged.
         // Tolerance 1e-4 covers iterative OC/MMA bisection rounding (~1e-6) without masking scaling errors.
         let mut p_stiff = demo_id("simp_topopt_mbb_bracket");
-        scale_param_keys(&mut p_stiff, &["e0"], 10.0);
+        scale_param_keys(&mut p_stiff, &["E"], 10.0);
         let r_stiff = run(&p_stiff, case_idx);
-        let lbl_s = format!("simp_mbb/case{case_idx}/e0_x10");
+        let lbl_s = format!("simp_mbb/case{case_idx}/E_x10");
         assert_all_finite(&lbl_s, &r_stiff);
         assert_audit_pass(&lbl_s, &p_stiff, &r_stiff);
         let c_stiff = metric(&r_stiff, comp, "final compliance");
@@ -218,12 +220,12 @@ fn simp_mbb_bracket_scaling_and_parameter_sensitivity() {
         );
         assert!(
             (vf_stiff - vf_base).abs() < 1e-4,
-            "{lbl_s}: volume fraction drifted under E_0 scaling ({vf_stiff:.6} vs {vf_base:.6})"
+            "{lbl_s}: volume fraction drifted under E scaling ({vf_stiff:.6} vs {vf_base:.6})"
         );
 
-        // Load scaling: F * 2 -> C * 4, V_f unchanged.
+        // Load scaling on wired Tip_Load (force): dir [0, -1000, 0] -> [0, -2000, 0] => C * 4, V_f unchanged.
         let mut p_load = demo_id("simp_topopt_mbb_bracket");
-        scale_param_keys(&mut p_load, &["load_mag"], 2.0);
+        set_comp_attr(&mut p_load, "Tip_Load", "dir", Value::Vec3([0.0, -2000.0, 0.0]));
         let r_load = run(&p_load, case_idx);
         let lbl_f = format!("simp_mbb/case{case_idx}/load_x2");
         assert_all_finite(&lbl_f, &r_load);

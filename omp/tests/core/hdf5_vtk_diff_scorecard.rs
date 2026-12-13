@@ -1,4 +1,4 @@
-//! Tier 1 HDF5 `.ompr` / `.vtkhdf`, `.vtu` mesh import, KPI diff, and V&V scorecard tests:
+//! HDF5 `.ompr` / `.vtkhdf`, `.vtu` mesh import, KPI diff, and V&V scorecard tests:
 //!
 //! 1. **HDF5 `.ompr` + `.vtkhdf` round-trip** on `csg_bracket`: verifies the 8-byte HDF5 magic
 //!    signature (`\x89HDF\r\n\x1a\n`) on both outputs and lossless project, channel, time, frame,
@@ -46,8 +46,8 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     let r = run(&p, 0);
 
     // ---- 1. HDF5 .ompr + .vtkhdf round-trip ----
-    let ompr_file = TempFile::new("tier1_csg_base.ompr");
-    let vtkhdf_file = TempFile::new("tier1_csg.vtkhdf");
+    let ompr_file = TempFile::new("csg_base.ompr");
+    let vtkhdf_file = TempFile::new("csg.vtkhdf");
 
     omp::run::save_file(ompr_file.path(), &p, Some(std::slice::from_ref(&r)))
         .expect("save HDF5 .ompr");
@@ -96,7 +96,7 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     );
 
     // ---- 2. .vtu export -> fe::io::read_volume_mesh import round-trip ----
-    let vtu_file = TempFile::new("tier1_csg.vtu");
+    let vtu_file = TempFile::new("csg.vtu");
     let vtu_summary = export_vtk(vtu_file.path(), &r, &VtkOptions::default()).expect("export .vtu");
     assert!(vtu_summary.records > 0, "expected non-zero exported VTU cells");
 
@@ -167,7 +167,7 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     for v in &mut r_pert.data[rf_idx] {
         *v *= 1.10;
     }
-    let pert_file = TempFile::new("tier1_csg_pert.ompr");
+    let pert_file = TempFile::new("csg_pert.ompr");
     omp::run::save_file(pert_file.path(), &p, Some(std::slice::from_ref(&r_pert)))
         .expect("save perturbed .ompr");
     let pert = load_target(pert_file.path().to_str().expect("UTF-8 temp path"))

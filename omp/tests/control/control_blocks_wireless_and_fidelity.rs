@@ -1,9 +1,9 @@
-//! E2 validation: live wired control / signal / wireless bus / LUT / state-space closed-loop
+//! Control block validation: live wired control / signal / wireless bus / LUT / state-space closed-loop
 //! transient control, 3-phase grid fault LVRT + SRF-PLL + Clarke-Park (`dq0`) tracking, and
 //! per-case swappable-fidelity subassemblies.
 //!
 //! Independent references:
-//! * Closed-loop thermal plant (`e2_wired_filter_delay_statespace_and_lut_end_to_end`):
+//! * Closed-loop thermal plant (`wired_filter_delay_statespace_and_lut_end_to_end`):
 //!   Thermal mass $C = 100\text{ J/K}$ with conductance $G = 10\text{ W/K}$ to $T_{\text{amb}} = 300\text{ K}$
 //!   and LUT feedback law $P(\Delta T) = 400 - 10\,\Delta T$ [W] (from `Project::tables["heater_lut"]`).
 //!   At steady state, all unity-DC-gain dynamic blocks (`ctl_filter` LP1 $\tau = 0.5\text{ s}$,
@@ -13,13 +13,13 @@
 //!   $T_{\text{tank}}^* = 320.0\text{ K}$, $P^* = 200.0\text{ W}$.
 //!   Closed-loop time constant $\tau_{\text{cl}} \approx C / (G + 10) = 5\text{ s}$; at $t = 50\text{ s}$
 //!   ($10\tau_{\text{cl}}$), finite-horizon residual $e^{-10} < 5 \times 10^{-5}$.
-//! * 3-phase LVRT + SRF-PLL + `dq0` (`e2_grid_fault_pll_and_dq0_lvrt`):
+//! * 3-phase LVRT + SRF-PLL + `dq0` (`grid_fault_pll_and_dq0_lvrt`):
 //!   Balanced 60 Hz positive-sequence source $V_{\text{peak}} = 325\text{ V}$ with a 50% voltage sag
 //!   ($v_{\text{rem}} = 0.5 \implies v_d = 162.5\text{ V}$) on $t \in [0.15, 0.30]\text{ s}$.
 //!   Normalized SRF-PLL ($K_p = 180$, $K_i = 16000 \implies \omega_n \approx 126.5\text{ rad/s}$,
 //!   $\zeta \approx 0.71$, 2% settling $\approx 44\text{ ms}$) locks to $60.0\text{ Hz}$ ($< 0.1\text{ Hz}$),
 //!   regulating $v_q \to 0$ and tracking $v_d = 325\text{ V} \to 162.5\text{ V} \to 325\text{ V}$.
-//! * Swappable-fidelity thermal subassembly (`e2_swappable_fidelity_subassembly_per_case`):
+//! * Swappable-fidelity thermal subassembly (`swappable_fidelity_subassembly_per_case`):
 //!   `"default"` (detailed 2-node series RC: $R_1 = R_2 = 0.5\text{ K/W}$) and `"lumped"` (1-node
 //!   fast RC: $R_{\text{eq}} = 1.0\text{ K/W}$) both have total resistance $R_{\text{tot}} = 1.0\text{ K/W}$.
 //!   Under $P = 50\text{ W}$ to $T_{\text{sink}} = 300\text{ K}$, exact steady-state hot-side
@@ -53,6 +53,7 @@ fn make_inner_comp(id: u32, kind: &str, name: &str, pos: [f32; 2], params: &[(&s
         mag_regions: None,
         material: None,
         table_links: Default::default(),
+        cad_link: None,
     }
 }
 
@@ -68,8 +69,8 @@ fn wire_inner(a: u32, ai: &str, b: u32, bi: &str) -> Connection {
 }
 
 #[test]
-fn e2_wired_filter_delay_statespace_and_lut_end_to_end() {
-    let mut bld = B::new("E2 closed-loop wired + wireless control", "");
+fn wired_filter_delay_statespace_and_lut_end_to_end() {
+    let mut bld = B::new("Closed-loop wired + wireless control", "");
 
     // Thermal plant: C = 100 J/K, G = 10 W/K to 300 K ambient, heater driven by ctl_actuator.
     let tank = bld.add("th_mass", "Tank", 0.0, 0.0, &[("c", n(100.0)), ("T0", n(300.0))]);
@@ -86,7 +87,7 @@ fn e2_wired_filter_delay_statespace_and_lut_end_to_end() {
     bld.con(loss, "b", amb, "node");
     bld.con(heater, "node", tank, "node");
 
-    // E2 wired + wireless control chain:
+    // Wired + wireless control chain:
     // Sensor (T - 300) -> LP1 (tau=0.5s) -> Delay (tau=0.2s) -> WirelessTx("dt_meas")
     //   ~> WirelessRx("dt_meas") -> Lut1d("heater_lut") -> StateSpace(tau=0.2s, DC=1)
     //   -> RateLimit(+-100 W/s) -> Saturate([0, 300] W) -> Actuator("Heater | P").
@@ -320,8 +321,8 @@ fn e2_wired_filter_delay_statespace_and_lut_end_to_end() {
 }
 
 #[test]
-fn e2_grid_fault_pll_and_dq0_lvrt() {
-    let mut bld = B::new("E2 3-phase grid fault LVRT + PLL + dq0", "");
+fn grid_fault_pll_and_dq0_lvrt() {
+    let mut bld = B::new("3-phase grid fault LVRT + PLL + dq0", "");
 
     // Inert 1-DOF shaft provides a Chrono time-stepping clock alongside the pure signal graph.
     bld.add("shaft", "Clock", 0.0, 220.0, &[("inertia", n(1.0))]);
@@ -460,7 +461,7 @@ fn e2_grid_fault_pll_and_dq0_lvrt() {
 }
 
 #[test]
-fn e2_swappable_fidelity_subassembly_per_case() {
+fn swappable_fidelity_subassembly_per_case() {
     // Base "default" variant: detailed 2-node thermal RC (R1 = 0.5 K/W + R2 = 0.5 K/W = 1.0 K/W).
     let detailed_comps = vec![
         make_inner_comp(1, "th_mass", "Entry", [-160.0, 0.0], &[("c", n(20.0)), ("T0", n(300.0))]),

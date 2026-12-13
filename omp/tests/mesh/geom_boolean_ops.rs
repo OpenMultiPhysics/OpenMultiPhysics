@@ -51,6 +51,8 @@ fn make_asset(name: &str, feats: Vec<(BoolOpOrMod, GeomOp)>) -> GeometryAsset {
         mesh_spec: None,
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     }
 }
 

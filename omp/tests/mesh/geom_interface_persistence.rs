@@ -101,6 +101,8 @@ fn geom_interface_persistence() {
         mesh_spec: None,
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
 
     // Step 1 preview to discover persistent B-rep/patch face ID for the x = 0.4 face
@@ -340,6 +342,8 @@ fn geom_interface_multiregion_selectors() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
 
     let m3 = mesh_asset(&asset_3d, &env).unwrap();
@@ -431,6 +435,8 @@ fn geom_interface_multiregion_selectors() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m2 = mesh_asset(&asset_2d, &env).unwrap();
     let res2 = resolve_interfaces(&m2, &asset_2d, None).unwrap();
@@ -480,6 +486,8 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
         mesh_spec: None,
         node_overrides: Vec::new(),
         next_feature_id: 1,
+        cad_link: None,
+        external_script: None,
     };
 
     let solid_id = bld.add("fe_solid", "SolidPart", 200.0, 100.0, &[]);
@@ -549,6 +557,8 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
             remove_positions: Vec::new(),
         }],
         next_feature_id: 1,
+        cad_link: None,
+        external_script: None,
     };
 
     let solid_aid = p.add_geometry(solid_asset);

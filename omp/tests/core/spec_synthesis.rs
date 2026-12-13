@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-const E8_TOOLS: [&str; 11] = ["validate_spec", "synthesize_from_spec", "train_rom", "predict_rom", "train_field_rom", "save_rom", "export_rom", "attest_model", "pkg_search", "pkg_install", "run_on_workers"];
+const PLATFORM_TOOLS: [&str; 11] = ["validate_spec", "synthesize_from_spec", "train_rom", "predict_rom", "train_field_rom", "save_rom", "export_rom", "attest_model", "pkg_search", "pkg_install", "run_on_workers"];
 
 fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
     call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
@@ -187,8 +187,8 @@ fn criterion_checks_use_tolerances() {
 }
 
 #[test]
-fn e8_tools_have_well_formed_schemas() {
-    for name in E8_TOOLS {
+fn platform_tools_have_well_formed_schemas() {
+    for name in PLATFORM_TOOLS {
         let d = tool_def(name).unwrap_or_else(|| panic!("tool {name} is not registered"));
         assert!(d.description.len() > 40, "{name}: description too short");
         assert_eq!(d.schema["type"], "object", "{name}");
@@ -213,7 +213,7 @@ fn e8_tools_have_well_formed_schemas() {
 }
 
 #[test]
-fn e8_tool_arguments_are_checked() {
+fn platform_tool_arguments_are_checked() {
     let d = tool_def("train_rom").unwrap();
     assert!(check_args(d, &json!({"name": "r"})).is_ok());
     assert!(check_args(d, &json!({})).unwrap_err().contains("missing required argument 'name'"));

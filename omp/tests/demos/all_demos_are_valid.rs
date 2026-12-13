@@ -48,6 +48,11 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // bolt pretension: the head and nut halves are compressed axially by the clamp load (no bending), and the clamped-member spring and the guide act on the FE nodes through a rigid connector frame, as in the other FE-coupled examples
     ("fea_bolt_pretension", "shear (parasitic bending) locking"),
     ("fea_bolt_pretension", "acts on FEA nodes through an automatic rigid connector frame"),
+    // axial bolt-pretension shanks under pure tension with prismatic flange/frame guide (no bending, same as fea_bolt_pretension)
+    ("mfg_bolted_flange_step_assembly", "shear (parasitic bending) locking"),
+    ("mfg_battery_module_assembly_station", "shear (parasitic bending) locking"),
+    // AMR LiDAR intentionally scans rigid aisle walls and obstacles while the FE weld plate is observed by WeldCamera with render_fe_thermal = true
+    ("mfg_virtual_welding_cell_flagship", "FE parts and particle clouds are not visible to cameras, lidars and radars"),
     // RBE2 / RBE3 comparison of a thin plate: the RBE2 plate is in uniaxial strain (no bending), its tip deflection equals P t / (M A) to 4 digits;
     // both plates share the mesh, and a 5-element thickness on the 100 x 100 mm face would mean 12 500 elements per plate for no gain
     ("fea_rbe2_rigid_pad", "shear (parasitic bending) locking"),
@@ -92,6 +97,12 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("gas_chemistry_models_closed_reactors", "both ends are closed and nothing is connected"),
     // two-fluid heated-wall case study includes an unheated reference case (Heated side walls = None) in case 0
     ("twofluid_heated_wall_side_fixed_bubble_cases", "boiling without heated walls"),
+    // switching-converter demos whose output interval intentionally tracks mechanical / grid-frequency / NVH envelope timescales
+    // while the circuit solver substeps internally at >= 30 steps per PWM period (efficiency/losses use micro-step integrated energy channels)
+    ("el_pmsm_switching", "exceeds the Nyquist limit"),
+    ("grid_sic_sst_bess_hum_fault", "exceeds the Nyquist limit"),
+    ("sic_edrive_800v_nvh_life", "exceeds the Nyquist limit"),
+    ("opt_sic_edrive_inverter_motor_pareto", "exceeds the Nyquist limit"),
 ];
 
 #[test]

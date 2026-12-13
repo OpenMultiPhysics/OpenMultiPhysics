@@ -8,5 +8,6 @@ mod geometry_outputs_all_study_types;
 mod implicit_lights_out_rebuild;
 mod ipm_motor_wltc_cascade;
 mod lame_cyclic_centrifugal_stress;
+mod map_workflow_wiring;
 mod mma_filters_and_langelaar_am;
 mod wave_wirtinger_adjoint;

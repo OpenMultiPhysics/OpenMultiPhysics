@@ -47,6 +47,7 @@ pub fn single_comp_project(
         mag_regions: None,
         material: None,
         table_links: BTreeMap::new(),
+        cad_link: None,
     });
     p
 }

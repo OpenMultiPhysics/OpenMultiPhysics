@@ -67,6 +67,7 @@ fn harmonic_case_result() -> CaseResult {
         mag_3d: None,
         sensor_raw: vec![],
         audit: None,
+        topopt: None,
     }
 }
 

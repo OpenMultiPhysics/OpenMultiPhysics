@@ -56,7 +56,7 @@ fn solid_toolkit_misuse() {
     // mixed with a component of another kind
     let mut b = with("solid_elastic_2d", StudyKind::Static, &[]);
     b.add("body", "Body", 200.0, 0.0, &[]);
-    expect("solid_elastic_2d next to a body", &b.p, true, "run on their own");
+    expect("solid_elastic_2d next to a body", &b.p, true, "must either run standalone or have all other model components wired");
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn twofluid_flow_misuse() {
     expect("two-phase flow in a Static study", &with("fvm_twofluid_2d", StudyKind::Static, &[]).p, true, "needs a Transient study");
     let mut b = with("fvm_twofluid_2d", StudyKind::Transient, &[]);
     b.add("body", "Body", 200.0, 0.0, &[]);
-    expect("two-phase flow next to a body", &b.p, true, "runs on its own");
+    expect("two-phase flow next to a body", &b.p, true, "must either run standalone or have all other model components wired");
 }
 
 #[test]

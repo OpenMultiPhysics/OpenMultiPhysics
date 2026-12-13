@@ -42,6 +42,7 @@ mod gpu_texture_triplanar_lookup;
 mod gpu_volume_delta_tracking_matches_analytic;
 mod gpu_white_furnace;
 mod hdri_importance_sampling_cpu;
+mod hud_compositor_and_impact_audio_export;
 mod materials_appearance_serde_back_compat;
 mod mesh_shader_vs_compute_geometry;
 mod octasphere_watertight_no_leaks;

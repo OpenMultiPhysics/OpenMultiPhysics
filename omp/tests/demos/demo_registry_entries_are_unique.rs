@@ -10,7 +10,7 @@ use std::collections::HashSet;
 const TOPICS: &[&str] = &[
     "Acoustics", "Acoustics (WBM)", "Applications", "Combustion", "Composites", "Contact", "Control systems", "Convective heat transfer", "Electrical circuits", "Electrical drives", "Electrostatics",
     "Engines", "Equilibrium", "Exhaust acoustics", "FEA beams", "FEA shells", "FEA solids", "Flames", "Flow past bodies", "Fluid–structure interaction",
-    "Free surface and particles", "Frequency response", "Gas dynamics", "Heat transfer", "Hydraulics", "Ignition", "Internal flow (finite volume)", "Joints", "Magnetics", "Mechanisms", "Modal", "Peridynamics", "Power-train",
+    "Free surface and particles", "Frequency response", "Gas dynamics", "Heat transfer", "Hydraulics", "Ignition", "Internal flow (finite volume)", "Joints", "Magnetics", "Manufacturing", "Mechanisms", "Modal", "Peridynamics", "Power-train",
     "Propellers and rotors", "Propulsion", "Reactive heat transfer", "Reactors", "Refrigeration", "Reliability & fatigue", "Robotics", "Semiconductors", "Springs", "Thermo-elastic",
     "Thermodynamic properties", "Transport properties", "Vehicle", "Vibro-acoustics",
 ];

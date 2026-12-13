@@ -24,12 +24,15 @@ fn fmi3_model_description_uses_float64_start_children_and_output_references() {
     let mv = root.children().find(|n| n.has_tag_name("ModelVariables")).unwrap();
     assert!(mv.children().all(|n| !n.has_tag_name("ScalarVariable")), "FMI 3 variables are typed elements");
     let vars: Vec<_> = mv.children().filter(|n| n.is_element()).collect();
-    assert_eq!(vars.len(), 6);
+    assert_eq!(vars.len(), 7);
     let vrs: BTreeSet<u32> = vars.iter().map(|v| v.attribute("valueReference").unwrap().parse().unwrap()).collect();
-    assert_eq!(vrs.len(), 6, "value references are unique");
-    assert_eq!(vars.iter().filter(|v| v.has_tag_name("Float64")).count(), 5);
+    assert_eq!(vrs.len(), 7, "value references are unique");
+    assert_eq!(vars.iter().filter(|v| v.has_tag_name("Float64")).count(), 6);
 
     let find = |name: &str| vars.iter().find(|v| v.attribute("name") == Some(name)).unwrap();
+    let time_var = find("time");
+    assert_eq!(time_var.tag_name().name(), "Float64");
+    assert_eq!(time_var.attribute("causality"), Some("independent"));
     let heater_in = find("Heater | P");
     assert_eq!(heater_in.tag_name().name(), "Float64");
     assert_eq!((heater_in.attribute("causality"), heater_in.attribute("start"), heater_in.attribute("unit")), (Some("input"), Some("0"), Some("W")));

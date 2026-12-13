@@ -1,8 +1,9 @@
 //! Reusable registry-wide perturbation sweep across `omp::demos::demos()`.
 //!
 //! Each sweep applies one systematic numerical or physical perturbation (`dt/2`, `AutoAdaptive`,
-//! `SparseLU`, `stiff x10`, `inertia x0.1`, `damp_zero`) to every eligible example in the registry,
-//! bounding per-demo work so sweeps finish in practical wall time.
+//! `SparseLU`, `stiff x10`, `inertia x0.1`, `damp_zero`, `time x5`) to every eligible example in
+//! the registry, bounding per-demo work for parameter/solver sweeps while running `time x5` for
+//! the full 5x extended transient duration.
 //!
 //! Environment controls:
 //! - `OMP_PERTURB_FILTER=<substr>`: restrict the sweep to demo IDs containing `<substr>` (case-insensitive).
@@ -13,14 +14,18 @@
 //! 1. Either `omp::validate::validate` cleanly rejects the perturbed model with an explicit error
 //!    (e.g., an explicit CFL or parameter-domain guard), OR
 //! 2. `run_case` finishes with `error.is_none()`, all channels/metrics/curves/spectra/modes are finite,
-//!    and `audit_case` does not return `AuditStatus::Fail`.
+//!    all energy-efficiency channels/metrics stay within `[-0.1%, 100.1%]`, and `audit_case` does
+//!    not return `AuditStatus::Fail`.
 
 use crate::common::*;
-use crate::{scale_param_keys, validation_error_texts, zero_param_keys};
+use crate::{
+    check_energy_efficiencies_le_100, extend_transient_5x, scale_param_keys,
+    validation_error_texts, zero_param_keys,
+};
 use omp::audit::{AuditStatus, audit_case};
 use omp::model::{ContactMethod, LinearSolver, SteppingMode};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Perturbation {
     DtHalf,
     AutoAdaptive,
@@ -28,6 +33,7 @@ enum Perturbation {
     StiffX10,
     InertiaX01,
     DampZero,
+    TimeExtend5x,
 }
 
 impl Perturbation {
@@ -39,6 +45,7 @@ impl Perturbation {
             Perturbation::StiffX10 => "stiff x10",
             Perturbation::InertiaX01 => "inertia x0.1",
             Perturbation::DampZero => "damp_zero",
+            Perturbation::TimeExtend5x => "time x5",
         }
     }
 }
@@ -141,6 +148,13 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
             zero_param_keys(p, KEYS);
             true
         }
+        Perturbation::TimeExtend5x => {
+            if p.study.kind != StudyKind::Transient || !(p.study.t_end > 0.0 && p.study.dt > 0.0) {
+                return false;
+            }
+            extend_transient_5x(p);
+            true
+        }
     }
 }
 
@@ -235,7 +249,9 @@ fn run_registry_sweep(pert: Perturbation) {
             skipped += 1;
             continue;
         }
-        bound_demo_work(&mut p);
+        if pert != Perturbation::TimeExtend5x {
+            bound_demo_work(&mut p);
+        }
 
         let errs = validation_error_texts(&p);
         if !errs.is_empty() {
@@ -255,6 +271,10 @@ fn run_registry_sweep(pert: Perturbation) {
             continue;
         }
         if let Some(msg) = check_finite(&r) {
+            failures.push(format!("{} [{}]: {msg}", d.id, pert.label()));
+            continue;
+        }
+        if let Some(msg) = check_energy_efficiencies_le_100(&r) {
             failures.push(format!("{} [{}]: {msg}", d.id, pert.label()));
             continue;
         }
@@ -319,4 +339,10 @@ fn sweep_inertia_x01() {
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn sweep_damp_zero() {
     run_registry_sweep(Perturbation::DampZero);
+}
+
+#[test]
+#[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
+fn sweep_time_extend_5x() {
+    run_registry_sweep(Perturbation::TimeExtend5x);
 }

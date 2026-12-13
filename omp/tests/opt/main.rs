@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod cad_shape_fd_and_workcell_kpis;
 mod cal_lut_export_tables;
 mod cal_rc_recovers_parameters;
 mod cal_thermal_demo_project;

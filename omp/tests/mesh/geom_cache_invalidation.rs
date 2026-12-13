@@ -111,6 +111,8 @@ fn geom_cache_invalidates_on_case_sweep() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 1,
+        cad_link: None,
+        external_script: None,
     };
 
     let env0 = case_env(&cases, 0);
@@ -195,6 +197,8 @@ fn geom_cache_invalidates_on_case_sweep() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 1,
+        cad_link: None,
+        external_script: None,
     };
     let mut beam_asset = beam_asset;
     // end B at x >= 0.39 using Box selector covering both L=0.4 and L=0.8 tips (wait: Plane wouldn't match L=0.8!)
@@ -249,6 +253,8 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
             mesh_spec: None,
             node_overrides: Vec::new(),
             next_feature_id: 1,
+            cad_link: None,
+            external_script: None,
         },
         GeometryAsset {
             id: extrude_id,
@@ -286,6 +292,8 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
             }),
             node_overrides: Vec::new(),
             next_feature_id: 1,
+            cad_link: None,
+            external_script: None,
         },
     ];
 

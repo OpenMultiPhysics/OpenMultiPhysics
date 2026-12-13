@@ -513,7 +513,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
-    let m0_oil = 835.0 * 864.0 * 0.012_f64.powi(3); // 1.246648 kg
+    let m0_oil = 835.0 * 812.0 * 0.012_f64.powi(3); // 1.171619 kg (812 oil particles after spur-gear tooth displacement)
 
     // 3a. Rotor angular velocity sweep (omega = 3.0, 6.0, 12.0 rad/s, t_end = 0.25 s).
     let mut ke_churn_by_w = Vec::new();
@@ -537,8 +537,8 @@ fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
         );
         let n_part = channel(&r, "Oil sump", "active particles");
         assert!(
-            n_part.iter().all(|&np| (np - 864.0).abs() < 1e-6),
-            "{label}: oil particle count drifted from 864"
+            n_part.iter().all(|&np| (np - 812.0).abs() < 1e-6),
+            "{label}: oil particle count drifted from 812"
         );
 
         // Post-settling mean churning kinetic energy (t >= 0.20 s, after the initial 10 mm gravity bath drop

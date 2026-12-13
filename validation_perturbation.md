@@ -89,15 +89,44 @@ The remaining non-`ok` outcomes observed in the post-fix and varied-setting swee
 
 ---
 
-## 5. How to Run Periodic Perturbation Checks
+## 5. Round 5 — 5× Extended-Duration Sweep, Efficiency ≤ 100% Audit & Switching Aliasing Warnings
 
-### 5.1 On-Demand Rust Integration Suite (`omp/tests/perturbation/`)
+### 5.1 5× Extended-Duration Campaign (No Max Timer, All 448 Transient Demos)
 
-All 28 targeted nonstandard tests and 6 registry-wide sweeps are marked `#[ignore]` so routine module test runs remain fast:
+Every transient example across the full 628-demo registry (`407` non-CFD + `41` GPU CFD = `448` transient demos) was executed with `t_end` scaled `5×` at its nominal `dt` and no wall-clock timeout:
+
+| Campaign | Valid Runs | Crashes / Panics | Runtime Errors | Non-Finite | Audit Fails | Audit Warns (Pre-Fix → Post-Fix) |
+|---|---:|---:|---:|---:|---:|---:|
+| **5× Extended Duration (Non-CFD)** | 407 | **0** | **0** | **0** | **0** | 5 → **0** |
+| **5× Extended Duration (GPU CFD)** | 41 | **0** | **0** | **0** | **0** | **0** |
+
+Root causes discovered and resolved:
+
+1. **Chrono `ChLinkNodeFrameGeneric::GetConstraintViolation()` (`chrono/src/chrono/fea/ChLinkNodeFrame.cpp`):** Returned all 3 Cartesian displacement components even when only a subset of `(c_x, c_y, c_z)` was constrained, polluting constraint violation norms with free tangential symmetry-plane deformation (`1.08e-3–3.81e-3 m` vs `< 1e-27 m` true normal residual) across `fe_drucker_prager_triaxial`, `fe_drucker_prager_uniaxial_tension_cases`, and `fe_drucker_prager_cap_compaction`. Fixed to pack only active constrained axes; verified with upstream GoogleTest `utest_FEA_link_node_frame_generic_violation` (`PASS`).
+2. **Hydraulics `Net::newton` quadratic-orifice inflection overshoot (`omp/src/hyd/net.rs`):** When check-valve seating dropped target flow to leakage levels, full Newton steps (`α = 1`) oscillated symmetrically across `Δp = 0` with `5e-6 kg/s` per-iteration reduction (passing Armijo without probing `α = 0.5`), leaving periodic non-convergence residuals (`1.14e-3–4.57e-3 kg/s`) in `hyd_plunger_pump` and `hyd_plunger_shaft_driven_cycloidal_cam_table`. Probing `α *= 0.5` on weak-reduction accepted steps (`n2 > 0.5 * nr`) eliminated all non-convergence warnings (`0` warnings, max residual `< 1e-10 kg/s`, `audit: PASS`).
+3. **MPM thin-blade particle tunneling at 2.0 s (`mpm/src/gpu.rs`, `mpm/src/cpu.rs`, `omp/src/mpm/cpu_fallback.rs`, `omp/src/mpm/link.rs`, `omp/src/demos/mpm_bucket_mesh_excavation.rs`):** Added post-G2P particle-level SDF collision with medial-axis thin-wall guard and exact action-reaction wrench impulse accumulation across GPU and CPU engines, refined mesh-SDF voxel resolution, and extended the bucket excavation domain (`box_max.x = 2.0 m`). Verified zero deep blade penetration across `t ∈ [0, 2.0 s]` on GPU and CPU with exact force parity (`mpm_curved_bucket_2s_no_tunneling_and_gpu_cpu_parity`).
+
+### 5.2 Energy Efficiency ≤ 100% Audit & Switching-Frequency Aliasing Warnings
+
+- **Anti-aliased micro-step source energy (`omp/src/circuit/engine.rs`, `omp/src/circuit/link.rs`, `omp/src/circuit/piezo.rs`):** Added trapezoidal micro-step integrated `"energy delivered"` [J] (snapshot/restore safe across adaptive retries and event restarts) on `el_vsource` and `el_isource`.
+- **Converter optimization objectives (`opt_sic_edrive_inverter_motor_pareto`, `opt_sst_dab_design`, `opt_ev_charger_dab`):** Replaced aliased sampled `mean("...power delivered")` with exact micro-step `energy delivered` window differences (and corrected the `/ 0.015` → `/ 0.016667` window divisor in `opt_sst_dab_design`). On `opt_sic_edrive_inverter_motor_pareto`, `Net drive efficiency` dropped from aliased `78.8–105.9%` (`GP LOO Q² = -0.181`) to physical **`94.13–95.17%`** (`GP LOO Q² = 0.912`) across all 24 candidates.
+- **Component efficiency guards (`omp/src/electrochem/fuel_cell.rs`, `omp/src/cfd/link.rs`, `omp/src/gas/{link,net}.rs`, `omp/src/turbo/pd_compressor.rs`, `omp/src/apps/datacenter.rs`):** Corrected PEMFC/SOFC `faraday_eff` fuel-crossover stoichiometry (`/` instead of `*`), added endothermic ambient heat input to PEMWE First-Law efficiency, clamped `cfd_rotor` propulsive efficiency, `gas_compressor`/`gas_turbine` `eta_max` (preventing `eta_max < 0.3` clamp panics), `gas_cylinder` indicated efficiency, Scroll `adiabatic_efficiency`, and Carnot-bounded datacenter heat-pump COP (`heat_reuse_exergy_eff <= 1.0`).
+- **Audit & model-check hardening (`omp/src/audit.rs`, `omp/src/validate.rs`, `omp/src/circuit/link.rs`):** Tightened `audit_case` energy-efficiency bounds to fail above `100.1%` (excluding non-energy ratios such as acoustic `radiation efficiency`, `volumetric efficiency`, and `stroke efficiency`), and added transient Nyquist aliasing warnings in `omp::validate` whenever fast switching components (`el_inverter3`/`el_hbridge`/`el_half_bridge` Switching, `el_pwm`, `el_vsource`/`el_isource` Pulse, `el_clock`, `el_pattern`, including `Value::Param`) exceed the Nyquist rate of the output interval or fixed circuit timestep.
+
+---
+
+## 6. How to Run Periodic Perturbation Checks
+
+### 6.1 On-Demand Rust Integration Suite (`omp/tests/perturbation/`)
+
+All targeted nonstandard tests (including `time_extend_5x_*`, `efficiency_*`, and `mpm_*`) and 7 registry-wide sweeps (including `sweep_time_extend_5x`) are marked `#[ignore]` so routine module test runs remain fast:
 
 ```bash
-# Run all 28 targeted nonstandard perturbation tests (~27 s)
+# Run all targeted nonstandard perturbation tests
 cargo test --release -p omp --test perturbation -- --ignored --skip sweep_
+
+# Run 5x extended-duration and efficiency <= 100% perturbation suites
+cargo test --release -p omp --test perturbation -- --ignored time_extend_5x_ efficiency_ --nocapture
 
 # Run a single domain category
 cargo test --release -p omp --test perturbation -- --ignored run_setup_solvers --nocapture
@@ -108,24 +137,28 @@ cargo test --release -p omp --test perturbation -- --ignored thermal_and_refrig_
 cargo test --release -p omp --test perturbation -- --ignored contact_fea_and_mechanics_extremes --nocapture
 cargo test --release -p omp --test perturbation -- --ignored electrochem_fluids_and_verticals --nocapture
 
-# Run a filtered registry-wide sweep across built-in demos
+# Run a filtered registry-wide sweep across built-in demos (including 5x time extension)
 OMP_PERTURB_FILTER=bearing cargo test --release -p omp --test perturbation -- --ignored sweep_dt_half --nocapture
+OMP_PERTURB_FILTER=hyd_plunger cargo test --release -p omp --test perturbation -- --ignored sweep_time_extend_5x --nocapture
 ```
 
-### 5.2 Upstream Chrono Unit Tests
+### 6.2 Upstream Chrono Unit Tests
 
 ```bash
 ctest --test-dir build/chrono --output-on-failure \
-  -R "utest_CH_(admm_boxed_clutch|speed_motor_hht_startup|link_mate_orthogonal_hht|direct_solver_empty_and_damped_modal)"
+  -R "utest_(CH_(admm_boxed_clutch|speed_motor_hht_startup|link_mate_orthogonal_hht|direct_solver_empty_and_damped_modal)|FEA_link_node_frame_generic_violation)"
 ```
 
-### 5.3 Process-Isolated CLI Perturbation Harness (`scripts/perturbation_study.py`)
+### 6.3 Process-Isolated CLI Perturbation Harness (`scripts/perturbation_study.py`)
 
-For full cross-demo sweeps in isolated `omp-cli` subprocesses (capturing native C++ signals and hard per-run timeouts):
+For full cross-demo sweeps in isolated `omp-cli` subprocesses (capturing native C++ signals, efficiency `> 100%` violations, and optional timeouts):
 
 ```bash
-# Full sweep across run-setup, parameter, and determinism perturbations
+# Full sweep across run-setup, parameter, determinism, and 5x time-extend perturbations
 python3 scripts/perturbation_study.py --mode all --out-dir /tmp/omp_perturb --workers 12
+
+# 5x extended-duration sweep across all transient demos (no timeout)
+python3 scripts/perturbation_study.py --mode time_extend --time-scale 5.0 --timeout 0 --workers 8 --out-dir /tmp/omp_time_extend
 
 # Targeted domain sweep
 python3 scripts/perturbation_study.py --mode setup --filter bearing --workers 8 --timeout 30

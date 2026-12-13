@@ -328,8 +328,9 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
         .expect("read static divider channels");
     let v_r2 = dc_vals["v_r2"].as_f64().unwrap();
     let i_r2 = dc_vals["i_r2"].as_f64().unwrap();
-    assert!((v_r2 - 5.0).abs() < 1e-9, "V_R2 = {v_r2} V vs analytic 5.0 V");
-    assert!((i_r2 - 5e-3).abs() < 1e-12, "I_R2 = {i_r2} A vs analytic 5e-3 A");
+    // MNA adds gmin = 1e-12 S to ground on every node, shifting a 1 kOhm / 1 kOhm divider by 2.5e-9 V.
+    assert!((v_r2 - 5.0).abs() < 1e-8, "V_R2 = {v_r2} V vs analytic 5.0 V");
+    assert!((i_r2 - 5e-3).abs() < 1e-11, "I_R2 = {i_r2} A vs analytic 5e-3 A");
 
     let loaded = load_trace(guard.dir(), &tid).expect("load trace after run_study");
     let run_link = loaded

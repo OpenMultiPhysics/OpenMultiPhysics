@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod control_blocks_wireless_and_fidelity;
 mod control_cascade_order_independent;
 mod control_log_reaches_run_log;
 mod control_math_custom_expr_functions;
@@ -32,4 +33,4 @@ mod control_pid_thermal;
 mod control_sampling_time_warning;
 mod ctl_wasm_fuel_exhaustion_is_a_clean_error;
 mod ctl_wasm_pi_matches_native_pid;
-mod e2_control_blocks_wireless_and_fidelity;
+mod plc_virtual_commissioning_and_lidar;

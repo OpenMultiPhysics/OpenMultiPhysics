@@ -19,8 +19,8 @@ fn applied(method: ContactMethod, envelope: f64, margin: f64) -> (f64, f64) {
     p.study.contact_method = method;
     p.study.collision_envelope = envelope;
     p.study.collision_margin = margin;
-    let _built = omp::assemble::assemble(&p, 0).expect("assembly");
-    omp::chrono::collision_envelope()
+    let built = omp::assemble::assemble(&p, 0).expect("assembly");
+    built.sim.collision_envelope()
 }
 
 #[test]

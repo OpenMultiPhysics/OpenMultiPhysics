@@ -43,6 +43,8 @@ NONCONV_RE = re.compile(
     r"(?:did not converge|not converged|diverged|singular|constraint drift|blew up|step-halving failed|failed to converge)",
     re.IGNORECASE,
 )
+EFF_NAME_RE = re.compile(r"(?:\befficiency\b|eff_pct)", re.IGNORECASE)
+EFF_EXCL_RE = re.compile(r"(?:inefficiency|radiation efficiency|volumetric efficiency|stroke efficiency)", re.IGNORECASE)
 
 STIFF_KEYS = {"k", "stiffness", "young", "E", "G", "r", "R", "resistance", "k_th", "h", "htc", "ua", "UA", "g", "conductance", "bulk_modulus", "kv", "kp"}
 INERTIA_KEYS = {"mass", "m", "inertia", "J", "density", "rho", "c", "C", "capacitance", "l", "L", "inductance", "cp", "c_th", "volume", "V"}
@@ -66,6 +68,7 @@ def parse_run_output(stdout, stderr, returncode, elapsed):
     audit_detail = ""
     nonconv_lines = []
     error_lines = []
+    eff_violations = []
     has_nonfinite = False
 
     combined = stdout + "\n" + stderr
@@ -74,9 +77,16 @@ def parse_run_output(stdout, stderr, returncode, elapsed):
         if m:
             key = f"{m.group(1).strip()}/{m.group(2).strip()}"
             fin, lo, hi = parse_float(m.group(3)), parse_float(m.group(5)), parse_float(m.group(6))
+            unit = m.group(4).strip()
             if not (math.isfinite(fin) and math.isfinite(lo) and math.isfinite(hi)):
                 has_nonfinite = True
-            channels[key] = {"final": fin, "min": lo, "max": hi, "unit": m.group(4).strip()}
+            channels[key] = {"final": fin, "min": lo, "max": hi, "unit": unit}
+            if unit in ("-", "%", "") and EFF_NAME_RE.search(m.group(2)) and not EFF_EXCL_RE.search(m.group(2)):
+                sc = 0.01 if unit == "%" else 1.0
+                if math.isfinite(hi) and hi * sc > 1.001:
+                    eff_violations.append(f"{key} max={hi} {unit}")
+                elif math.isfinite(lo) and lo * sc < -0.05:
+                    eff_violations.append(f"{key} min={lo} {unit}")
             continue
         mm = MODE_LINE_RE.search(line)
         if mm:
@@ -106,6 +116,8 @@ def parse_run_output(stdout, stderr, returncode, elapsed):
         status = f"exit_{returncode}"
     elif has_nonfinite:
         status = "nonfinite"
+    elif eff_violations:
+        status = "eff_gt_100"
     elif audit_status == "FAIL":
         status = "audit_fail"
 
@@ -119,6 +131,7 @@ def parse_run_output(stdout, stderr, returncode, elapsed):
         "modes": modes,
         "nonconv": nonconv_lines[:8],
         "errors": error_lines[:8],
+        "eff_violations": eff_violations[:8],
     }
 
 
@@ -127,11 +140,13 @@ def run_cli(cli, model_path, case_idx=0, timeout=20, check_first=True, threads_e
     if threads_env is not None:
         env["OMP_NUM_THREADS"] = str(threads_env)
         env["RAYON_NUM_THREADS"] = str(threads_env)
+    eff_timeout = None if (timeout is None or timeout <= 0) else timeout
+    check_timeout = None if eff_timeout is None else max(15, min(eff_timeout, 60))
     if check_first:
         try:
-            rc = subprocess.run([cli, "check", model_path], capture_output=True, text=True, timeout=15, env=env)
+            rc = subprocess.run([cli, "check", model_path], capture_output=True, text=True, timeout=check_timeout, env=env)
         except subprocess.TimeoutExpired:
-            return {"status": "check_timeout", "elapsed": 15.0}
+            return {"status": "check_timeout", "elapsed": float(check_timeout or 0)}
         if rc.returncode != 0:
             if rc.returncode == 2 and "panicked at" not in rc.stderr:
                 return {"status": "invalid", "check_out": (rc.stdout + rc.stderr).strip()[:300]}
@@ -139,7 +154,7 @@ def run_cli(cli, model_path, case_idx=0, timeout=20, check_first=True, threads_e
 
     t0 = time.time()
     try:
-        r = subprocess.run([cli, "run", model_path, "--case", str(case_idx)], capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run([cli, "run", model_path, "--case", str(case_idx)], capture_output=True, text=True, timeout=eff_timeout, env=env)
         return parse_run_output(r.stdout, r.stderr, r.returncode, time.time() - t0)
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -383,19 +398,48 @@ def gen_param_perts(d, info):
     return perts
 
 
+def gen_time_extend_perts(d, info, time_scale=5.0):
+    st = d.get("study", {})
+    if st.get("kind", "") != "Transient":
+        return []
+    t_end = float(st.get("t_end", 0.0))
+    dt = float(st.get("dt", 0.0))
+    if not (t_end > 0.0 and dt > 0.0):
+        return []
+    p2 = copy.deepcopy(d)
+    new_t_end = t_end * time_scale
+    p2["study"]["t_end"] = new_t_end
+    # Disable early periodic steady-state stop so the full extended horizon runs.
+    if p2["study"].get("auto_stop_periodic"):
+        p2["study"]["auto_stop_periodic"] = False
+    if p2["study"].get("periodic_stop"):
+        p2["study"]["periodic_stop"] = False
+    # Cap recorded frame count only for heavy 3D field/particle domains to avoid OOM
+    # while leaving the physics time step `dt` completely unchanged.
+    out_dt = float(p2["study"].get("out_dt", 0.0))
+    heavy_3d = any(
+        k.startswith(("cfd_", "sph_", "mpm_", "vbd_")) or k in ("fe_solid", "dem_cloud", "particle_cloud")
+        for k in info.get("kinds", [])
+    )
+    if heavy_3d and (out_dt <= 0.0 or new_t_end / out_dt > 600.0):
+        p2["study"]["out_dt"] = max(out_dt, dt, new_t_end / 500.0)
+    tag = f"time_x{int(time_scale) if float(time_scale).is_integer() else time_scale}"
+    return [(tag, p2)]
+
+
 def main():
     ap = argparse.ArgumentParser(description="OpenMultiPhysics periodic perturbation study runner")
     ap.add_argument("--cli", default=DEFAULT_CLI, help="Path to omp-cli binary")
-    ap.add_argument("--mode", choices=["baseline", "setup", "params", "determinism", "cfd", "all"], default="all")
+    ap.add_argument("--mode", choices=["baseline", "setup", "params", "determinism", "cfd", "time_extend", "all"], default="all")
     ap.add_argument("--out-dir", default=os.path.join(tempfile.gettempdir(), "omp_perturbation_study"))
     ap.add_argument("--filter", default="", help="Substring filter on demo id/topic/name")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     ap.add_argument("--max-base-time", type=float, default=5.0, help="Max baseline wall time [s] for setup/params sweeps")
-    ap.add_argument("--timeout", type=int, default=20, help="Per-run timeout [s] (max 300)")
+    ap.add_argument("--timeout", type=int, default=0, help="Per-run timeout [s] (0 = no timeout)")
+    ap.add_argument("--time-scale", type=float, default=5.0, help="End-time multiplier for time_extend mode (default: 5.0)")
+    ap.add_argument("--skip-cfd", action="store_true", help="Skip GPU CFD demos in time_extend mode")
     args = ap.parse_args()
 
-    if args.timeout > 300:
-        sys.exit("error: per-run timeout must be <= 300 s")
     if not os.path.isfile(args.cli):
         sys.exit(f"error: omp-cli not found at {args.cli}")
     os.makedirs(args.out_dir, exist_ok=True)
@@ -406,7 +450,7 @@ def main():
     print(f"Loaded {len(demos)} demos ({len(non_cfd)} non-CFD, {len(cfd)} CFD)", flush=True)
 
     base_path = os.path.join(args.out_dir, "baseline.json")
-    modes = ["baseline", "setup", "params", "determinism"] if args.mode == "all" else [args.mode]
+    modes = ["baseline", "setup", "params", "determinism", "time_extend"] if args.mode == "all" else [args.mode]
 
     if "baseline" in modes or (any(m in modes for m in ("setup", "params", "determinism")) and not os.path.isfile(base_path)):
         t0 = time.time()
@@ -420,9 +464,11 @@ def main():
             json.dump(base, f)
         cnt = collections.Counter(v["result"]["status"] for v in base.values())
         print(f"Baseline ({len(base)} demos, {time.time()-t0:.1f}s): {dict(cnt)}", flush=True)
-    else:
+    elif os.path.isfile(base_path):
         with open(base_path) as f:
             base = json.load(f)
+    else:
+        base = {}
 
     summary_lines = [f"# OpenMultiPhysics Perturbation Study Summary\n", f"- Demos loaded: {len(demos)} ({len(non_cfd)} non-CFD, {len(cfd)} CFD)\n"]
 
@@ -453,7 +499,7 @@ def main():
             if r["status"] == "invalid":
                 return {"idx": v["idx"], "id": v["id"], "tag": tag, "status": "invalid"}
             diffs = compare_results(v["result"], r) if (m == "setup" and r["status"] == "ok") else []
-            return {"idx": v["idx"], "id": v["id"], "tag": tag, "status": r["status"], "elapsed": r.get("elapsed"), "audit": r.get("audit"), "audit_detail": r.get("audit_detail", ""), "errors": r.get("errors", [])[:2], "diffs": diffs[:4]}
+            return {"idx": v["idx"], "id": v["id"], "tag": tag, "status": r["status"], "elapsed": r.get("elapsed"), "audit": r.get("audit"), "audit_detail": r.get("audit_detail", ""), "errors": r.get("errors", [])[:2], "eff_violations": r.get("eff_violations", [])[:4], "diffs": diffs[:4]}
 
         out = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -495,12 +541,100 @@ def main():
         print(line, flush=True)
         summary_lines.append(f"- {line}\n")
 
+    if "time_extend" in modes:
+        tmp = os.path.join(args.out_dir, "tmp_time_extend")
+        os.makedirs(tmp, exist_ok=True)
+        non_cfd_jobs = []
+        cfd_jobs = []
+        for d in demos:
+            if d["has_cfd"] and args.skip_cfd:
+                continue
+            with open(d["path"]) as f:
+                dj = json.load(f)
+            for tag, p2 in gen_time_extend_perts(dj, d, time_scale=args.time_scale):
+                if d["has_cfd"]:
+                    cfd_jobs.append((d, tag, p2))
+                else:
+                    non_cfd_jobs.append((d, tag, p2))
+
+        t0 = time.time()
+        te_out = []
+        jsonl_path = os.path.join(args.out_dir, "time_extend_progress.jsonl")
+        total_jobs = len(non_cfd_jobs) + len(cfd_jobs)
+        print(f"Time-extend ({args.time_scale}x): {len(non_cfd_jobs)} non-CFD + {len(cfd_jobs)} CFD = {total_jobs} transient demos (timeout={'none' if args.timeout <= 0 else f'{args.timeout}s'})", flush=True)
+
+        def exec_te(item, threads_env):
+            d, tag, p2 = item
+            mp = os.path.join(tmp, f"{d['idx']:04d}_{tag}.omp.json")
+            with open(mp, "w") as f:
+                json.dump(p2, f)
+            r = run_cli(args.cli, mp, 0, args.timeout, True, threads_env)
+            try:
+                os.remove(mp)
+            except OSError:
+                pass
+            rec = {
+                "idx": d["idx"],
+                "id": d["id"],
+                "topic": d["topic"],
+                "has_cfd": d["has_cfd"],
+                "tag": tag,
+                "t_end": p2["study"]["t_end"],
+                "dt": p2["study"]["dt"],
+                "status": r["status"],
+                "elapsed": r.get("elapsed"),
+                "audit": r.get("audit"),
+                "audit_detail": r.get("audit_detail", ""),
+                "errors": r.get("errors", [])[:4],
+                "nonconv": r.get("nonconv", [])[:4],
+                "eff_violations": r.get("eff_violations", [])[:4],
+            }
+            if r["status"] == "invalid":
+                rec["check_out"] = r.get("check_out", "")
+            return rec
+
+        done = 0
+        with open(jsonl_path, "w") as jf:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+                futs = [ex.submit(exec_te, item, 1) for item in non_cfd_jobs]
+                for fut in concurrent.futures.as_completed(futs):
+                    rec = fut.result()
+                    te_out.append(rec)
+                    jf.write(json.dumps(rec) + "\n")
+                    jf.flush()
+                    done += 1
+                    if rec["status"] != "ok" or rec.get("nonconv") or rec.get("audit") == "WARN" or rec.get("eff_violations"):
+                        print(f"  [{done}/{total_jobs}] {rec['status'].upper()} {rec['id']} ({rec['topic']}, {rec['elapsed']}s) audit={rec['audit']} {rec['audit_detail']} eff={rec['eff_violations']} err={rec['errors'][:1]} nc={len(rec['nonconv'])}", flush=True)
+                    elif done % 25 == 0 or done == len(non_cfd_jobs):
+                        print(f"  [{done}/{total_jobs}] progress ({time.time()-t0:.1f}s elapsed)", flush=True)
+
+            # Run GPU/CFD jobs sequentially with full threads so GPU contention does not occur.
+            for item in cfd_jobs:
+                rec = exec_te(item, None)
+                te_out.append(rec)
+                jf.write(json.dumps(rec) + "\n")
+                jf.flush()
+                done += 1
+                print(f"  [{done}/{total_jobs}] CFD {rec['status'].upper()} {rec['id']} ({rec['topic']}, {rec['elapsed']}s) audit={rec['audit']} {rec['audit_detail']} err={rec['errors'][:1]}", flush=True)
+
+        te_out.sort(key=lambda r: r["idx"])
+        with open(os.path.join(args.out_dir, "time_extend_results.json"), "w") as f:
+            json.dump(te_out, f, indent=2)
+        valid = [r for r in te_out if r["status"] != "invalid"]
+        cnt = collections.Counter(r["status"] for r in valid)
+        n_warn = sum(1 for r in valid if r.get("audit") == "WARN")
+        n_nc = sum(1 for r in valid if r.get("nonconv"))
+        line = f"Campaign `time_extend` ({args.time_scale}x, {len(valid)} valid / {len(te_out)} queued, {time.time()-t0:.1f}s): {dict(cnt)}, audit_warn={n_warn}, nonconv={n_nc}"
+        print(line, flush=True)
+        summary_lines.append(f"- {line}\n")
+
     if "cfd" in modes:
         tmp = os.path.join(args.out_dir, "tmp_cfd")
         os.makedirs(tmp, exist_ok=True)
         cfd_out = []
+        cfd_to = 0 if args.timeout <= 0 else max(args.timeout, 30)
         for d in cfd:
-            rb = run_cli(args.cli, d["path"], 0, max(args.timeout, 30), False, None)
+            rb = run_cli(args.cli, d["path"], 0, cfd_to, False, None)
             entry = {"idx": d["idx"], "id": d["id"], "base": rb["status"], "elapsed": rb["elapsed"], "perts": []}
             if rb["status"] == "ok" and rb["elapsed"] <= 15.0:
                 with open(d["path"]) as f: dj = json.load(f)
@@ -512,7 +646,7 @@ def main():
                     fn(p2)
                     mp = os.path.join(tmp, f"cfd_{d['idx']:04d}_{tag}.omp.json")
                     with open(mp, "w") as f: json.dump(p2, f)
-                    rp = run_cli(args.cli, mp, 0, max(args.timeout, 30), True, None)
+                    rp = run_cli(args.cli, mp, 0, cfd_to, True, None)
                     try: os.remove(mp)
                     except OSError: pass
                     entry["perts"].append({"tag": tag, "status": rp["status"], "audit": rp.get("audit")})

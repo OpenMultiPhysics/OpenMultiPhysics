@@ -14,3 +14,4 @@ mod echem_p2d_faraday_conservation;
 mod echem_pemfc_pemwe_nernst;
 mod mhd_hartmann_shercliff_hunt;
 mod mhd_point_kinetics_thermosyphon;
+mod welding_element_birth_contact3d_and_am_components;

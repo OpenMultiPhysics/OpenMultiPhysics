@@ -342,6 +342,8 @@ fn geom_multiregion_mesh() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m2_tri = mesh_asset(&asset_2d, &env).unwrap();
     check_2d_conformity("2D Tri3 mesh_asset", &m2_tri, 0.3, r2, 0.005, [a_outer_2d, a_core_2d], 0.04);
@@ -431,6 +433,8 @@ fn geom_multiregion_mesh() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m3_tet = mesh_asset(&asset_3d, &env).unwrap();
     // Chord error of piecewise-linear tet facets on r = 0.1 sphere at min_size = 0.02 is O(h^2/r^2) <= 4-5%
@@ -585,6 +589,8 @@ fn geom_multiregion_mesh() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m2_3reg = mesh_asset(&asset_2d_3reg, &env).unwrap();
     check_2d_conformity_n("2D 3-region triple junction", &m2_3reg, 0.3, &[a_half, a_half, a_disk], 0.05, &|p, ra, rb| {
@@ -648,6 +654,8 @@ fn geom_multiregion_mesh() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m3_3reg = mesh_asset(&asset_3d_3reg, &env).unwrap();
     check_3d_conformity_n("3D 3-region triple junction", &m3_3reg, 0.2, &[v_half, v_half, v_sph], 0.05, &|p, ra, rb| {
@@ -719,6 +727,8 @@ fn geom_multiregion_mesh() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     };
     let m3_4reg = mesh_asset(&asset_3d_4reg, &env).unwrap();
     check_3d_conformity_n(

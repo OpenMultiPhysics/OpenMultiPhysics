@@ -1,4 +1,4 @@
-//! Tier 1 core solver lifecycle features:
+//! Core solver lifecycle features:
 //!
 //! 1. **Periodic steady-state auto-stop**: sine-driven RC circuit ($V_0 = 5\text{ V}$,
 //!    $f = 100\text{ Hz}$, $T = 0.01\text{ s}$, $R = 100\,\Omega$, $C = 10\,\mu\text{F}$,
@@ -124,7 +124,7 @@ fn periodic_steady_state_auto_stop() {
 
 #[test]
 fn checkpoint_omps_save_and_restart() {
-    let cp_file = TempFile::new("tier1_rc_checkpoint.omps");
+    let cp_file = TempFile::new("rc_checkpoint.omps");
     let cp_str = cp_file.path().to_string_lossy().into_owned();
 
     // Run 1: el_rc_step (tau = 1 ms, t_end = 5 ms = 5*tau) saving checkpoint to .omps

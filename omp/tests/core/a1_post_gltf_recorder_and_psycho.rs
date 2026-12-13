@@ -96,6 +96,7 @@ fn synthetic_case(name: &str, values: Vec<f64>, metric_val: f64) -> CaseResult {
         mag_3d: None,
         sensor_raw: Vec::new(),
         audit: None,
+        topopt: None,
     }
 }
 

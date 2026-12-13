@@ -141,6 +141,12 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn mpm_mesh_excavation_dt_and_friction_sensitivity() {
+    let mean_active_drag = |r: &CaseResult| -> f64 {
+        let fx = channel(r, "Sand", "rigid_fx");
+        let start = r.time.iter().position(|&t| t >= 0.25).unwrap_or(0);
+        let slice = &fx[start..];
+        -slice.iter().sum::<f64>() / slice.len().max(1) as f64
+    };
     let mut drag_by_phi = Vec::new();
     for phi in [22.0_f64, 30.0, 40.0] {
         let mut p = demo_id("mpm_bucket_mesh_excavation");
@@ -162,14 +168,14 @@ fn mpm_mesh_excavation_dt_and_friction_sensitivity() {
             rel(last(&r, "Sand", "total_mass"), 60.8256) < 1.0e-4,
             "{label}: sand mass drift"
         );
-        drag_by_phi.push(-sand_fx);
+        drag_by_phi.push(mean_active_drag(&r));
     }
     assert!(
         drag_by_phi[2] > drag_by_phi[0],
         "mpm_excavation: excavation drag must increase with friction angle (22/30/40 deg = {drag_by_phi:?})"
     );
 
-    // dt/2 convergence and wall_friction = 0.0 perturbation.
+    // dt/2 convergence check on steady active-cut mean drag (avoids single-frame shear-band phase jitter).
     let mut p_dt2 = demo_id("mpm_bucket_mesh_excavation");
     p_dt2.study.dt *= 0.5;
     let r_dt2 = run(&p_dt2, 0);
@@ -181,9 +187,10 @@ fn mpm_mesh_excavation_dt_and_friction_sensitivity() {
         "mpm_excavation/dt_half: lag mismatch ({drive_dt2:.4} vs {:.4})",
         -sand_dt2
     );
+    let drag_dt2 = mean_active_drag(&r_dt2);
     assert!(
-        rel(drive_dt2, drag_by_phi[1]) < 0.10,
-        "mpm_excavation/dt_half: drag {drive_dt2:.2} vs baseline {:.2} N",
+        rel(drag_dt2, drag_by_phi[1]) < 0.10,
+        "mpm_excavation/dt_half: mean drag {drag_dt2:.2} vs baseline {:.2} N",
         drag_by_phi[1]
     );
 }

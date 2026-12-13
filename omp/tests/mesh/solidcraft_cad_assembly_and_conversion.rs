@@ -209,9 +209,13 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
     });
 
     // Verify CaseSetup live SolidCraft parametric rebuild on Case 0 vs Case 1
-    let (_, b_case0) = evaluate_solidcraft_assembly_for_case(&asm, &setup_proj.cases, 0).expect("case 0");
-    let (_, b_case1) = evaluate_solidcraft_assembly_for_case(&asm, &setup_proj.cases, 1).expect("case 1");
-    let ratio = b_case1[0].volume_m3 / b_case0[0].volume_m3;
+    let mut ov0 = std::collections::BTreeMap::new();
+    ov0.insert(setup_proj.cases.params[0].name.clone(), 0.40);
+    let mut ov1 = std::collections::BTreeMap::new();
+    ov1.insert(setup_proj.cases.params[0].name.clone(), 0.60);
+    let eval0 = evaluate_solidcraft_assembly_for_case(&asm, &ov0).expect("case 0");
+    let eval1 = evaluate_solidcraft_assembly_for_case(&asm, &ov1).expect("case 1");
+    let ratio = eval1.measure.total_volume_m3 / eval0.measure.total_volume_m3;
     assert!(
         (ratio - 1.5).abs() < 1e-3,
         "Case 1 (L=0.60) / Case 0 (L=0.40) volume ratio expected 1.5, got {ratio:.6}"

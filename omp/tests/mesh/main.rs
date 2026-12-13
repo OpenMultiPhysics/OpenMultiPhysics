@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod cad_batch_topology_relations_and_sweeps;
 mod cad_step_import;
 mod csg_bracket_mesh_cases_and_cancel;
 mod geom_boolean_ops;

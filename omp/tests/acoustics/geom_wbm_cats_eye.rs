@@ -53,6 +53,8 @@ fn geom_wbm_cats_eye() {
         mesh_spec: None,
         node_overrides: Vec::new(),
         next_feature_id: 0,
+        cad_link: None,
+        external_script: None,
     });
 
     let dom = bld.add(

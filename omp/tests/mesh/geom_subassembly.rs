@@ -61,6 +61,8 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         mesh_spec: None,
         node_overrides: Vec::new(),
         next_feature_id: 1,
+        cad_link: None,
+        external_script: None,
     };
 
     // Feature IDs 10 and 20 match an unrelated dummy asset ID (10) to catch feature-vs-asset ID confusion.
@@ -130,6 +132,8 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         }),
         node_overrides: Vec::new(),
         next_feature_id: 30,
+        cad_link: None,
+        external_script: None,
     };
 
     let unrelated_asset = GeometryAsset {

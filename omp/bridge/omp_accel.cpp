@@ -67,19 +67,48 @@ class AccelFactor {
             Clear();
             return true;
         }
-        if (m_ldlt)
-            m_csc = M.triangularView<Eigen::Lower>();
-        else
-            m_csc = M;  // Eigen: row-major -> column-major
-        m_csc.makeCompressed();
-        if (m_csc.nonZeros() == 0) {
-            Release();
-            m_n = (long)m_csc.rows();
-            m_nnz = 0;
-            m_status = SparseMatrixIsSingular;
-            return false;
+        bool reused_pattern = false;
+        if (!analyze && m_have_sym && m_val_map_valid && M.isCompressed() &&
+            (long)M.rows() == m_n && M.cols() == m_csc.cols() &&
+            (size_t)M.nonZeros() == m_src_inner.size() &&
+            m_src_outer.size() == (size_t)M.rows() + 1 &&
+            std::memcmp(M.outerIndexPtr(), m_src_outer.data(), m_src_outer.size() * sizeof(int)) == 0 &&
+            (m_src_inner.empty() ||
+             std::memcmp(M.innerIndexPtr(), m_src_inner.data(), m_src_inner.size() * sizeof(int)) == 0)) {
+            // Pattern unchanged: scatter RowMajor values directly into existing CSC value buffer in O(nnz)
+            // with zero makeCompressed() or m_starts allocations.
+            const double* src = M.valuePtr();
+            double* dst = m_csc.valuePtr();
+            const size_t src_nnz = m_val_map.size();
+            if (!m_ldlt) {
+                for (size_t k = 0; k < src_nnz; ++k)
+                    dst[m_val_map[k]] = src[k];
+            } else {
+                for (size_t k = 0; k < src_nnz; ++k) {
+                    const int d = m_val_map[k];
+                    if (d >= 0)
+                        dst[d] = src[k];
+                }
+            }
+            reused_pattern = true;
         }
-        m_starts.assign(m_csc.outerIndexPtr(), m_csc.outerIndexPtr() + m_csc.cols() + 1);
+        if (!reused_pattern) {
+            if (m_ldlt)
+                m_csc = M.triangularView<Eigen::Lower>();
+            else
+                m_csc = M;  // Eigen: row-major -> column-major
+            m_csc.makeCompressed();
+            if (m_csc.nonZeros() == 0) {
+                Release();
+                m_val_map_valid = false;
+                m_n = (long)m_csc.rows();
+                m_nnz = 0;
+                m_status = SparseMatrixIsSingular;
+                return false;
+            }
+            m_starts.assign(m_csc.outerIndexPtr(), m_csc.outerIndexPtr() + m_csc.cols() + 1);
+            BuildValueMap(M);
+        }
         SparseAttributes_t att{};
         att.kind = m_ldlt ? SparseSymmetric : SparseOrdinary;
         att.triangle = SparseLowerTriangle;
@@ -93,7 +122,7 @@ class AccelFactor {
         SparseMatrix_Double A{};
         A.structure = st;
         A.data = m_csc.valuePtr();
-        if (analyze || !m_have_sym || m_nnz != (long)m_csc.nonZeros() || m_n != (long)m_csc.rows()) {
+        if (!reused_pattern || analyze || !m_have_sym || m_nnz != (long)m_csc.nonZeros() || m_n != (long)m_csc.rows()) {
             Release();
             if (m_type == kLU && m_type != SparseFactorizationQR) {
                 std::lock_guard<std::mutex> lock(g_lu_symbolic);
@@ -104,8 +133,10 @@ class AccelFactor {
             m_have_sym = m_sym.status == SparseStatusOK;
             m_nnz = (long)m_csc.nonZeros();
             m_n = (long)m_csc.rows();
-            if (!m_have_sym)
+            if (!m_have_sym) {
+                m_val_map_valid = false;
                 return false;
+            }
         }
         if (m_have_num) {
             SparseRefactor(A, &m_num);
@@ -138,6 +169,10 @@ class AccelFactor {
 
     void Clear() {
         Release();
+        m_val_map_valid = false;
+        m_val_map.clear();
+        m_src_outer.clear();
+        m_src_inner.clear();
         m_n = 0;
         m_nnz = 0;
         m_status = SparseStatusOK;
@@ -149,6 +184,51 @@ class AccelFactor {
     int Status() const { return (int)m_status; }
 
   private:
+    void BuildValueMap(const Eigen::SparseMatrix<double, Eigen::RowMajor, int>& M) {
+        m_val_map_valid = false;
+        if (!M.isCompressed())
+            return;
+        const int nrows = (int)M.rows();
+        const int ncols = (int)M.cols();
+        const int src_nnz = (int)M.nonZeros();
+        const int* so = M.outerIndexPtr();
+        const int* si = M.innerIndexPtr();
+        const int* co = m_csc.outerIndexPtr();
+        const int* ci = m_csc.innerIndexPtr();
+        m_src_outer.assign(so, so + nrows + 1);
+        m_src_inner.assign(si, si + src_nnz);
+        m_val_map.assign((size_t)src_nnz, -1);
+        m_col_pos.assign(co, co + ncols);
+        bool ok = true;
+        for (int i = 0; i < nrows && ok; ++i) {
+            for (int k = so[i]; k < so[i + 1]; ++k) {
+                const int j = si[k];
+                if (m_ldlt && i < j) {
+                    m_val_map[k] = -1;
+                    continue;
+                }
+                int& p = m_col_pos[j];
+                while (p < co[j + 1] && ci[p] < i)
+                    ++p;
+                if (p < co[j + 1] && ci[p] == i) {
+                    m_val_map[k] = p++;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            for (int j = 0; j < ncols; ++j) {
+                if (m_col_pos[j] != co[j + 1]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        m_val_map_valid = ok;
+    }
+
     void Release() {
         if (m_have_num) {
             SparseCleanup(m_num);
@@ -164,6 +244,11 @@ class AccelFactor {
     SparseFactorization_t m_type;
     Eigen::SparseMatrix<double, Eigen::ColMajor, int> m_csc;
     std::vector<long> m_starts;
+    std::vector<int> m_src_outer;
+    std::vector<int> m_src_inner;
+    std::vector<int> m_val_map;
+    std::vector<int> m_col_pos;
+    bool m_val_map_valid = false;
     std::vector<double> m_b;
     SparseOpaqueSymbolicFactorization m_sym{};
     SparseOpaqueFactorization_Double m_num{};
@@ -257,31 +342,16 @@ bool AccelerateHasLU() {
 
 namespace {
 
-// Validates 0-based CSC structure before indexing into row_idx/vals or invoking native solvers:
-// monotonic col_ptr starting at 0, nnz > 0, row indices strictly increasing within each column and
-// in [0, n), and row >= col when sym_lower is true.
-bool ValidateCsc(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals, bool sym_lower,
-                 int64_t& out_nnz) {
+// Fast O(1) header/pointer sanity check for 0-based CSC input; full structural validation
+// (monotonic col_ptr, strictly increasing in-bounds row_idx, lower triangle for symmetric modes)
+// is performed once on the Rust side in `pde/accel.rs` to avoid scanning O(nnz) twice.
+inline bool CheckCscHeader(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
+                           int64_t& out_nnz) {
     if (n <= 0 || !col_ptr || col_ptr[0] != 0)
         return false;
-    for (int32_t j = 0; j < n; ++j) {
-        if (col_ptr[j + 1] < col_ptr[j])
-            return false;
-    }
     const int64_t nnz = col_ptr[n];
     if (nnz <= 0 || !row_idx || !vals)
         return false;
-    for (int32_t j = 0; j < n; ++j) {
-        int32_t prev_row = -1;
-        for (int64_t k = col_ptr[j]; k < col_ptr[j + 1]; ++k) {
-            const int32_t r = row_idx[k];
-            if (r < 0 || r >= n || r <= prev_row)
-                return false;
-            if (sym_lower && r < j)
-                return false;
-            prev_row = r;
-        }
-    }
     out_nnz = nnz;
     return true;
 }
@@ -296,6 +366,7 @@ namespace {
 
 struct OmpPdeAccelHandle {
     int32_t n = 0;
+    bool sym_lower = false;
     std::vector<long> starts;
     std::vector<int> rows;
     std::vector<double> vals;
@@ -354,11 +425,12 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
         }
 
         int64_t nnz = 0;
-        if (!ValidateCsc(n, col_ptr, row_idx, vals, sym_lower, nnz))
+        if (!CheckCscHeader(n, col_ptr, row_idx, vals, nnz))
             return nullptr;
 
         auto h = std::make_unique<OmpPdeAccelHandle>();
         h->n = n;
+        h->sym_lower = sym_lower;
         h->starts.resize(static_cast<size_t>(n) + 1);
         for (int32_t j = 0; j <= n; ++j)
             h->starts[static_cast<size_t>(j)] = static_cast<long>(col_ptr[j]);
@@ -404,13 +476,58 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
     }
 }
 
+extern "C" int omp_pde_sparse_refactor(void* handle, const double* vals, int nnz) {
+    try {
+        if (!handle || !vals || nnz <= 0)
+            return -1;
+        auto* h = static_cast<OmpPdeAccelHandle*>(handle);
+        if (!h->have_sym || static_cast<size_t>(nnz) != h->vals.size())
+            return -1;
+
+        std::memcpy(h->vals.data(), vals, static_cast<size_t>(nnz) * sizeof(double));
+
+        SparseAttributes_t att{};
+        att.kind = h->sym_lower ? SparseSymmetric : SparseOrdinary;
+        att.triangle = SparseLowerTriangle;
+
+        SparseMatrixStructure st{};
+        st.rowCount = h->n;
+        st.columnCount = h->n;
+        st.columnStarts = h->starts.data();
+        st.rowIndices = h->rows.data();
+        st.attributes = att;
+        st.blockSize = 1;
+
+        SparseMatrix_Double A{};
+        A.structure = st;
+        A.data = h->vals.data();
+
+        // Numeric-only refactorization: reuses symbolic ordering and factor storage without
+        // touching `g_lu_symbolic` or repeating CSC validation.
+        if (h->have_num) {
+            SparseRefactor(A, &h->num);
+        } else {
+            h->num = SparseFactor(h->sym, A);
+            h->have_num = true;
+        }
+        if (h->num.status != SparseStatusOK) {
+            SparseCleanup(h->num);
+            h->have_num = false;
+            return -2;
+        }
+        return 0;
+    } catch (...) {
+        return -3;
+    }
+}
+
 extern "C" int32_t omp_pde_sparse_solve(void* handle, int32_t n, int32_t nrhs, const double* rhs_col_major,
                                         double* sol_col_major) {
     try {
         if (!handle || n <= 0 || nrhs <= 0 || !rhs_col_major || !sol_col_major)
             return -1;
         auto* h = static_cast<OmpPdeAccelHandle*>(handle);
-        if (n != h->n)
+        if (n != h->n || !h->have_num)
             return -2;
 
         const size_t total = static_cast<size_t>(n) * static_cast<size_t>(nrhs);
@@ -509,11 +626,13 @@ namespace {
 struct OmpPdeMklHandle {
     MKL_INT n = 0;
     MKL_INT mtype = 11;
+    int64_t orig_nnz = 0;
     void* pt[64]{};
     MKL_INT iparm[64]{};
     std::vector<MKL_INT> ia;
     std::vector<MKL_INT> ja;
     std::vector<double> a;
+    std::vector<MKL_INT> csc_to_csr;
     std::vector<MKL_INT> perm;
     bool initialized = false;
     std::mutex solve_mu;
@@ -557,7 +676,7 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
         }
 
         int64_t nnz = 0;
-        if (!ValidateCsc(n, col_ptr, row_idx, vals, sym, nnz))
+        if (!CheckCscHeader(n, col_ptr, row_idx, vals, nnz))
             return nullptr;
         if (nnz > std::numeric_limits<MKL_INT>::max())
             return nullptr;
@@ -565,7 +684,9 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
         auto h = std::make_unique<OmpPdeMklHandle>();
         h->n = static_cast<MKL_INT>(n);
         h->mtype = mtype;
+        h->orig_nnz = nnz;
         h->perm.assign(static_cast<size_t>(n), 0);
+        h->csc_to_csr.resize(static_cast<size_t>(nnz));
 
         if (sym) {
             // Lower-triangle CSC (row >= col, strictly sorted by row) of a symmetric matrix is
@@ -594,6 +715,7 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
                     h->a.push_back(0.0);
                 }
                 for (int64_t k = s; k < e; ++k) {
+                    h->csc_to_csr[static_cast<size_t>(k)] = static_cast<MKL_INT>(h->a.size());
                     h->ja.push_back(static_cast<MKL_INT>(row_idx[k]));
                     h->a.push_back(vals[k]);
                 }
@@ -613,6 +735,7 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
                 for (int64_t k = col_ptr[j]; k < col_ptr[j + 1]; ++k) {
                     const int32_t r = row_idx[k];
                     const MKL_INT dst = next[static_cast<size_t>(r)]++;
+                    h->csc_to_csr[static_cast<size_t>(k)] = dst;
                     h->ja[static_cast<size_t>(dst)] = static_cast<MKL_INT>(j);
                     h->a[static_cast<size_t>(dst)] = vals[k];
                 }
@@ -649,6 +772,29 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
         return h.release();
     } catch (...) {
         return nullptr;
+    }
+}
+
+extern "C" int omp_pde_sparse_refactor(void* handle, const double* vals, int nnz) {
+    try {
+        if (!handle || !vals || nnz <= 0)
+            return -1;
+        auto* h = static_cast<OmpPdeMklHandle*>(handle);
+        if (!h->initialized || static_cast<int64_t>(nnz) != h->orig_nnz)
+            return -1;
+
+        std::lock_guard<std::mutex> lock(h->solve_mu);
+        for (size_t k = 0; k < static_cast<size_t>(nnz); ++k)
+            h->a[static_cast<size_t>(h->csc_to_csr[k])] = vals[k];
+
+        // Phase 22 performs numerical factorization only, reusing the symbolic analysis from phase 12
+        // (phase 23 would additionally execute a solve requiring non-null B/X and nrhs >= 1).
+        MKL_INT maxfct = 1, mnum = 1, phase = 22, nrhs = 0, msglvl = 0, error = 0;
+        pardiso(h->pt, &maxfct, &mnum, &h->mtype, &phase, &h->n, h->a.data(), h->ia.data(), h->ja.data(),
+                h->perm.data(), &nrhs, h->iparm, &msglvl, nullptr, nullptr, &error);
+        return static_cast<int>(error);
+    } catch (...) {
+        return -3;
     }
 }
 
@@ -739,6 +885,10 @@ extern "C" int omp_pde_matrix_backend(void) {
 
 extern "C" void* omp_pde_sparse_factor(int32_t, const int64_t*, const int32_t*, const double*, int32_t, int32_t*) {
     return nullptr;
+}
+
+extern "C" int omp_pde_sparse_refactor(void*, const double*, int) {
+    return -1;
 }
 
 extern "C" int32_t omp_pde_sparse_solve(void*, int32_t, int32_t, const double*, double*) {

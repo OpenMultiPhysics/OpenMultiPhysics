@@ -169,16 +169,19 @@ TopoDS_Shape read_cad_file(const char* path, bool fix_shape) {
     TopoDS_Shape shape;
     if (ext == "step" || ext == "stp") {
         std::lock_guard<std::mutex> lk(g_io_mtx);
-        Interface_Static::SetCVal("xstep.cascade.unit", "M");
+        // Construct STEPControl_Reader first so STEPControl_Controller::Init() registers
+        // xstep.cascade.unit before SetCVal; also enforce 1000 mm/m on the loaded model.
         STEPControl_Reader r;
+        Interface_Static::SetCVal("xstep.cascade.unit", "M");
         if (r.ReadFile(p.c_str()) != IFSelect_RetDone)
             throw std::runtime_error("cannot read STEP file " + p);
+        r.SetSystemLengthUnit(1000.0);
         r.TransferRoots();
         shape = r.OneShape();
     } else if (ext == "iges" || ext == "igs") {
         std::lock_guard<std::mutex> lk(g_io_mtx);
-        Interface_Static::SetCVal("xstep.cascade.unit", "M");
         IGESControl_Reader r;
+        Interface_Static::SetCVal("xstep.cascade.unit", "M");
         if (r.ReadFile(p.c_str()) != IFSelect_RetDone)
             throw std::runtime_error("cannot read IGES file " + p);
         r.TransferRoots();

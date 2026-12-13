@@ -26,6 +26,9 @@
 #include "chrono/fea/ChNodeFEAxyzrot.h"
 #include "chrono/fea/multiphysics/ChFEModelDeformation.h"
 #include "chrono/fea/multiphysics/ChFEModelThermoDeformation.h"
+#include "chrono/fea/multiphysics/ChFieldElementLoadableVolume.h"
+#include "chrono/fea/multiphysics/ChLoaderHeatMovingSource.h"
+#include "chrono/fea/multiphysics/ChMaterial3DThermalStress.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressOgden.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressPlasticJ2.h"
 #include "chrono/functions/ChFunctionConst.h"
@@ -103,6 +106,8 @@ int omp_mp_material_set(OmpSys* s, int solid, int kind, const double* p, int np)
     } else {
         throw std::runtime_error("this multiphysics part has no deformation field");
     }
+    if (kind == 0)
+        s->has_plasticity = true;
     return 0;
     OMP_CATCH(-1)
 }
@@ -271,5 +276,78 @@ int omp_bolt_pretension_add(OmpSys* s, const int* nodes_a, int na, const int* no
             scaled->SetConstant(force * fpre->GetVal(t));
     });
     return id;
+    OMP_CATCH(-1)
+}
+
+// ---------------------------------------------------------------------------- 4. moving 3D heat source & alpha(T)
+
+int omp_mp_moving_heat_source_add(OmpSys* s, int solid, const int* elems, int ne, int kind, const double* params,
+                                  int np, const double* waypoints, int n_wp, int int_pts) {
+    OMP_TRY
+    auto& ms = MpPart(s, solid);
+    if (!ms.tf)
+        throw std::runtime_error("moving heat source requires a temperature field");
+    auto lc = s->Loads();
+
+    std::vector<ChLoaderHeatMovingSource::Waypoint> path;
+    if (waypoints && n_wp > 0) {
+        path.reserve(n_wp);
+        for (int k = 0; k < n_wp; ++k) {
+            const double* w = waypoints + 8 * k;
+            path.push_back({w[0], ChVector3d(w[1], w[2], w[3]), ChVector3d(w[4], w[5], w[6]), w[7]});
+        }
+    }
+
+    auto loaders = std::make_shared<std::vector<std::shared_ptr<ChLoaderHeatMovingSource>>>();
+    for (int i = 0; i < ne; ++i) {
+        int ei = elems ? elems[i] : i;
+        if (ei < 0 || ei >= (int)ms.elems.size())
+            continue;
+        auto vol = std::dynamic_pointer_cast<ChFieldElementVolume>(ms.elems[ei]);
+        if (!vol)
+            continue;
+        auto lv = chrono_types::make_shared<ChFieldElementLoadableVolume>(vol, ms.tf);
+        auto l = chrono_types::make_shared<ChLoaderHeatMovingSource>(lv, vol, ms.tf, ms.df);
+        if (kind == 0) {
+            if (np < 7)
+                throw std::runtime_error("Goldak heat source needs at least 7 parameters");
+            l->SetGoldak(params[0], params[1], params[2], params[3], params[4], params[5], params[6],
+                         np > 7 ? (params[7] > 0.5) : true);
+        } else if (kind == 1) {
+            if (np < 3)
+                throw std::runtime_error("Gaussian heat source needs at least 3 parameters");
+            l->SetGaussian(params[0], params[1], params[2], np > 3 ? (params[3] > 0.5) : true);
+        } else {
+            throw std::runtime_error("unknown moving heat source kind");
+        }
+        if (int_pts >= 1)
+            l->SetIntegrationPoints(int_pts);
+        if (!path.empty())
+            l->SetPath(path);
+        lc->Add(l);
+        loaders->push_back(l);
+    }
+
+    s->prestep.push_back([loaders](double t) {
+        for (auto& l : *loaders)
+            l->SetTime(t);
+    });
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_set_alpha_table(OmpSys* s, int solid, const double* temps, const double* alphas, int n, int mode,
+                           double secant_ref_temp) {
+    OMP_TRY
+    auto& ms = MpPart(s, solid);
+    auto td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+    if (!td || !td->material_thermalstress)
+        throw std::runtime_error("alpha table requires a ChFEModelThermoDeformation part");
+    std::vector<double> tv(temps, temps + n), av(alphas, alphas + n);
+    if (mode == 1)
+        td->material_thermalstress->SetSecantAlphaTable(tv, av, secant_ref_temp);
+    else
+        td->material_thermalstress->SetAlphaTable(tv, av);
+    return 0;
     OMP_CATCH(-1)
 }

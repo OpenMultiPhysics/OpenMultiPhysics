@@ -123,6 +123,8 @@ unsafe extern "C" {
         spinning: c_double,
     ) -> c_int;
     fn omp_body_get(s: *mut OmpSys, body: c_int, out: *mut c_double);
+    fn omp_bodies_get_batch(s: *mut OmpSys, ids: *const c_int, count: c_int, out16: *mut c_double) -> c_int;
+    fn omp_num_contacts(s: *mut OmpSys) -> c_int;
     fn omp_nodes_set_vel(s: *mut OmpSys, first: c_int, count: c_int, vel: D) -> c_int;
     fn omp_body_set_com(s: *mut OmpSys, body: c_int, com: D) -> c_int;
     fn omp_beam_stress(s: *mut OmpSys, part: c_int, c: c_double, area: c_double, inertia: c_double) -> c_double;
@@ -192,6 +194,8 @@ unsafe extern "C" {
     fn omp_peri_get(s: *mut OmpSys, peri: c_int, out: *mut c_double) -> c_int;
     fn omp_solver_available(kind: c_int) -> c_int;
     fn omp_set_contact(s: *mut OmpSys, stiff: c_int, model: c_int);
+    fn omp_sys_set_collision_envelope(s: *mut OmpSys, envelope: c_double, margin: c_double);
+    fn omp_sys_get_collision_envelope(s: *const OmpSys, out: *mut c_double);
     fn omp_set_collision_envelope(envelope: c_double, margin: c_double);
     fn omp_get_collision_envelope(out: *mut c_double);
     fn omp_body_collision(s: *mut OmpSys, body: c_int, out: *mut c_double);
@@ -199,7 +203,7 @@ unsafe extern "C" {
     fn omp_node_slope_add(s: *mut OmpSys, nodes: *const c_int, n: c_int, body: c_int, dir: *const c_double) -> c_int;
     fn omp_node_face_tie(s: *mut OmpSys, node: c_int, n1: c_int, n2: c_int, n3: c_int) -> c_int;
     fn omp_beam_sleeve_add(s: *mut OmpSys, nodes: *const c_int, n: c_int, body: c_int, pos: *const c_double) -> c_int;
-    fn omp_node_fix_pos(s: *mut OmpSys, node: c_int);
+    fn omp_node_fix_pos(s: *mut OmpSys, node: c_int) -> c_int;
     fn omp_bst_clamp_edges(s: *mut OmpSys, nodes: *const c_int, n: c_int) -> c_int;
     fn omp_terrain_heights(s: *mut OmpSys, vehicle: c_int, x0: c_double, y0: c_double, dx: c_double, dy: c_double, nx: c_int, ny: c_int, out: *mut c_double) -> c_int;
     fn omp_cad_available() -> c_int;
@@ -271,6 +275,8 @@ unsafe extern "C" {
     fn omp_mp_node_load(s: *mut OmpSys, solid: c_int, node: c_int, f: D, fun: c_int) -> c_int;
     fn omp_mp_faces_bc(s: *mut OmpSys, solid: c_int, elems: *const c_int, corners: *const c_int, nf: c_int, nc: c_int, ty: c_int, p: D, np: c_int, fun: c_int) -> c_int;
     fn omp_mp_volume_bc(s: *mut OmpSys, solid: c_int, elems: *const c_int, ne: c_int, fun: c_int) -> c_int;
+    fn omp_mp_moving_heat_source_add(s: *mut OmpSys, solid: c_int, elems: *const c_int, ne: c_int, kind: c_int, params: D, np: c_int, waypoints: D, n_wp: c_int, int_pts: c_int) -> c_int;
+    fn omp_mp_set_alpha_table(s: *mut OmpSys, solid: c_int, temps: D, alphas: D, n: c_int, mode: c_int, secant_ref_temp: c_double) -> c_int;
     fn omp_mp_node_count(s: *mut OmpSys, solid: c_int) -> c_int;
     fn omp_mp_nodes_get(s: *mut OmpSys, solid: c_int, out: *mut c_double);
     fn omp_set_integrator(s: *mut OmpSys, ty: c_int, max_iters: c_int, tol: c_double);
@@ -378,6 +384,7 @@ unsafe extern "C" {
     fn omp_sensor_get_camera_rgba(s: *mut OmpSys, sid: c_int, rgba_out: *mut u8, max_bytes: c_int, width: *mut c_int, height: *mut c_int, timestamp: *mut c_double) -> c_int;
     fn omp_sensor_get_camera_depth(s: *mut OmpSys, sid: c_int, depth_out: *mut f32, max_pixels: c_int, width: *mut c_int, height: *mut c_int, timestamp: *mut c_double) -> c_int;
     fn omp_sensor_get_lidar(s: *mut OmpSys, sid: c_int, out: *mut f32, max_pts: c_int, ts: *mut c_double) -> c_int;
+    fn omp_sensor_get_lidar_ts(s: *mut OmpSys, sid: c_int, ts: *mut c_double) -> c_int;
     fn omp_sensor_get_radar(s: *mut OmpSys, sid: c_int, out: *mut f32, max_targets: c_int, ts: *mut c_double) -> c_int;
     fn omp_sensor_get_imu(s: *mut OmpSys, sid: c_int, out: *mut c_double) -> c_int;
     fn omp_sensor_get_gps(s: *mut OmpSys, sid: c_int, out: *mut c_double) -> c_int;
@@ -556,6 +563,8 @@ pub struct Sim {
     p: *mut OmpSys,
     /// Newton solves accepted without convergence so far (implicit integrators), as reported by the last step
     terminated: i32,
+    /// Keeps an `Arc<AtomicBool>` cancel flag alive while `OmpSys::cancel` holds its raw pointer.
+    cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 // The bridge object is only ever used from one thread at a time.
@@ -565,7 +574,11 @@ pub type R<T> = Result<T, String>;
 
 impl Drop for Sim {
     fn drop(&mut self) {
-        unsafe { omp_destroy(self.p) }
+        unsafe {
+            omp_set_cancel(self.p, std::ptr::null());
+            omp_destroy(self.p);
+        }
+        self.cancel_arc = None;
     }
 }
 
@@ -591,19 +604,42 @@ impl Sim {
             let d = cs(&data_dir());
             unsafe { omp_set_data_path(d.as_ptr()) };
         });
-        Ok(Sim { p, terminated: 0 })
+        Ok(Sim { p, terminated: 0, cancel_arc: None })
     }
 
-    /// Cancel flag polled by long solves (frequency response), which then fail with
-    /// [`crate::run::STOPPED`]. The flag must outlive this system or be cleared with `None`.
-    pub fn set_cancel(&mut self, flag: Option<&std::sync::atomic::AtomicBool>) {
-        let p = flag.map(|f| f.as_ptr() as *const u8).unwrap_or(std::ptr::null());
-        unsafe { omp_set_cancel(self.p, p) }
+    /// Sets a cancel flag polled by long solves (e.g. frequency response), keeping the `Arc` alive
+    /// inside this `Sim` until replaced or cleared via [`Sim::clear_cancel`].
+    pub fn set_cancel_arc(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        let p = flag.as_ref().map(|f| f.as_ptr() as *const u8).unwrap_or(std::ptr::null());
+        unsafe { omp_set_cancel(self.p, p) };
+        self.cancel_arc = flag;
+    }
+
+    /// Sets a borrowed cancel flag polled by long solves without transferring ownership to `Sim`.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `flag` outlives its use on this `Sim`, or call
+    /// [`Sim::clear_cancel`] before dropping `flag`.
+    pub unsafe fn set_cancel_raw(&mut self, flag: Option<&std::sync::atomic::AtomicBool>) {
+        unsafe { omp_set_cancel(self.p, std::ptr::null()) };
+        self.cancel_arc = None;
+        if let Some(f) = flag {
+            unsafe { omp_set_cancel(self.p, f.as_ptr() as *const u8) };
+        }
+    }
+
+    /// Clears any installed cancel flag (owned or raw) and detaches its pointer from Chrono.
+    pub fn clear_cancel(&mut self) {
+        unsafe { omp_set_cancel(self.p, std::ptr::null()) };
+        self.cancel_arc = None;
     }
 
     /// Steady-state frequency response at `freqs` (Hz) with structural loss factor `eta`;
     /// returns the number of DOF. Loads must be A·sin(2πt + φ) (see `P::func`).
     pub fn freq_response(&mut self, freqs: &[f64], eta: f64) -> R<usize> {
+        if freqs.is_empty() {
+            return Err("frequency response: no frequencies given".into());
+        }
         let r = unsafe { omp_freq_response(self.p, freqs.as_ptr(), freqs.len() as c_int, eta) };
         self.check(r).map(|n| n as usize)
     }
@@ -611,6 +647,9 @@ impl Sim {
     /// First half of [`Sim::freq_response`]: linearizes the system and allocates the responses at
     /// `freqs`; returns the number of DOF. [`Sim::freq_solve`] then fills them in chunks.
     pub fn freq_prepare(&mut self, freqs: &[f64], eta: f64) -> R<usize> {
+        if freqs.is_empty() {
+            return Err("frequency response: no frequencies given".into());
+        }
         let r = unsafe { omp_freq_prepare(self.p, freqs.as_ptr(), freqs.len() as c_int, eta) };
         self.check(r).map(|n| n as usize)
     }
@@ -769,6 +808,20 @@ impl Sim {
         self.check(r)
     }
 
+    /// Per-system collision envelope and safe margin for collision models created afterwards on this `Sim`.
+    /// Values `<= 0` keep the contact-method defaults (SMC: envelope 0, NSC: 0.03 m; margin 0.01 m)
+    /// and enable automatic size-relative margin/envelope scaling. Thread-safe across concurrent `Sim` instances.
+    pub fn set_collision_envelope(&mut self, envelope: f64, margin: f64) {
+        unsafe { omp_sys_set_collision_envelope(self.p, envelope, margin) }
+    }
+
+    /// Per-system collision envelope and safe margin now in force on this `Sim`: `(envelope, margin)`.
+    pub fn collision_envelope(&self) -> (f64, f64) {
+        let mut o = [0.0f64; 2];
+        unsafe { omp_sys_get_collision_envelope(self.p, o.as_mut_ptr()) };
+        (o[0], o[1])
+    }
+
     /// Collision model of a body as applied: [envelope, safe margin, number of collision shapes, 1 if enabled].
     pub fn body_collision(&mut self, body: i32) -> [f64; 4] {
         let mut o = [0.0; 4];
@@ -786,6 +839,35 @@ impl Sim {
         let mut o = [0.0; 16];
         unsafe { omp_body_get(self.p, body, o.as_mut_ptr()) };
         o
+    }
+
+    /// Batched rigid-body state readout into `out` (`pos[3], quat[4], vel[3], angvel[3], acc[3]` per body).
+    /// Requires `out.len() >= ids.len()`.
+    pub fn bodies_get_batch(&self, ids: &[i32], out: &mut [[f64; 16]]) -> R<()> {
+        if out.len() < ids.len() {
+            return Err(format!(
+                "bodies_get_batch: output slice too short ({} < {})",
+                out.len(),
+                ids.len()
+            ));
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let r = unsafe {
+            omp_bodies_get_batch(
+                self.p,
+                ids.as_ptr(),
+                ids.len() as c_int,
+                out.as_mut_ptr() as *mut c_double,
+            )
+        };
+        self.check(r).map(|_| ())
+    }
+
+    /// Lightweight O(1) active contact count of the system.
+    pub fn num_contacts(&self) -> usize {
+        unsafe { omp_num_contacts(self.p).max(0) as usize }
     }
 
     /// Initial velocity of `count` FE nodes starting at global node `first`.
@@ -1218,8 +1300,15 @@ impl Sim {
     }
 
     /// Fixes the position of a node (ANCF nodes keep their slope free).
-    pub fn node_fix_pos(&mut self, node: i32) {
-        unsafe { omp_node_fix_pos(self.p, node) }
+    pub fn node_fix_pos(&mut self, node: i32) -> R<Option<i32>> {
+        let r = unsafe { omp_node_fix_pos(self.p, node) };
+        if r == -2 {
+            self.check(-1).map(|_| None)
+        } else if r >= 0 {
+            Ok(Some(r))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Clamps the boundary edges of BST shells whose two nodes are in `nodes`; returns how many.
@@ -1409,6 +1498,49 @@ impl Sim {
 
     pub fn mp_volume_bc(&mut self, solid: i32, elems: &[i32], fun: i32) -> R<()> {
         let r = unsafe { omp_mp_volume_bc(self.p, solid, elems.as_ptr(), elems.len() as c_int, fun) };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn mp_moving_heat_source_add(
+        &mut self,
+        solid: i32,
+        elems: &[i32],
+        kind: i32,
+        params: &[f64],
+        waypoints: &[f64],
+        int_pts: i32,
+    ) -> R<()> {
+        let n_wp = (waypoints.len() / 8) as c_int;
+        let wp_ptr = if n_wp > 0 { waypoints.as_ptr() } else { std::ptr::null() };
+        let r = unsafe {
+            omp_mp_moving_heat_source_add(
+                self.p,
+                solid,
+                elems.as_ptr(),
+                elems.len() as c_int,
+                kind,
+                params.as_ptr(),
+                params.len() as c_int,
+                wp_ptr,
+                n_wp,
+                int_pts,
+            )
+        };
+        self.check(r).map(|_| ())
+    }
+
+    pub fn mp_set_alpha_table(
+        &mut self,
+        solid: i32,
+        temps: &[f64],
+        alphas: &[f64],
+        mode: i32,
+        secant_ref_temp: f64,
+    ) -> R<()> {
+        let n = temps.len().min(alphas.len()) as c_int;
+        let r = unsafe {
+            omp_mp_set_alpha_table(self.p, solid, temps.as_ptr(), alphas.as_ptr(), n, mode, secant_ref_temp)
+        };
         self.check(r).map(|_| ())
     }
 
@@ -2196,6 +2328,13 @@ impl Sim {
         Ok((pts, ts))
     }
 
+    /// Latest LiDAR scan buffer timestamp without copying the point cloud (`f64::NAN` if no scan yet).
+    pub fn sensor_get_lidar_ts(&self, sid: i32) -> R<f64> {
+        let mut ts = f64::NAN;
+        self.check(unsafe { omp_sensor_get_lidar_ts(self.p, sid, &mut ts) })?;
+        Ok(ts)
+    }
+
     /// Detections of the last radar scan (x, y, z [m] in the sensor frame, velocity relative to the sensor [m/s],
     /// amplitude, object id) and the time stamp of the scan; the time stamp is NaN while there is no scan yet.
     pub fn sensor_get_radar(&self, sid: i32, max_targets: usize) -> R<(Vec<[f32; 8]>, f64)> {
@@ -2295,5 +2434,186 @@ impl FmiInstance {
 impl Drop for FmiInstance {
     fn drop(&mut self) {
         unsafe { omp_fmi_free(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn cancel_arc_and_clear_cancel() {
+        let mut sim = Sim::new(false).expect("create SMC sim");
+        let flag = Arc::new(AtomicBool::new(false));
+        assert_eq!(Arc::strong_count(&flag), 1);
+
+        sim.set_cancel_arc(Some(Arc::clone(&flag)));
+        assert_eq!(Arc::strong_count(&flag), 2, "Sim must hold its own Arc clone");
+
+        // Replacing with a new Arc drops the previous one safely after detaching its pointer.
+        let flag2 = Arc::new(AtomicBool::new(true));
+        sim.set_cancel_arc(Some(Arc::clone(&flag2)));
+        assert_eq!(Arc::strong_count(&flag), 1);
+        assert_eq!(Arc::strong_count(&flag2), 2);
+
+        // Clearing releases the held Arc and nulls the bridge pointer.
+        sim.clear_cancel();
+        assert_eq!(Arc::strong_count(&flag2), 1);
+
+        // Re-installing and dropping Sim releases the Arc before omp_destroy runs.
+        flag.store(true, Ordering::Relaxed);
+        sim.set_cancel_arc(Some(Arc::clone(&flag)));
+        assert_eq!(Arc::strong_count(&flag), 2);
+        drop(sim);
+        assert_eq!(Arc::strong_count(&flag), 1);
+    }
+
+    #[test]
+    fn bodies_get_batch_matches_body_get() {
+        let mut sim = Sim::new(false).expect("create SMC sim");
+        sim.set_gravity([0.0, 0.0, -9.81]);
+
+        let b_box = sim
+            .body_add(&BodySpec {
+                shape: 0,
+                dims: [0.2, 0.3, 0.4],
+                pos: [0.0, 0.0, 1.0],
+                vel: [0.5, -0.2, 0.0],
+                angvel: [0.1, 0.2, 0.3],
+                ..BodySpec::default()
+            })
+            .expect("add box");
+        let b_sph = sim
+            .body_add(&BodySpec {
+                shape: 1,
+                dims: [0.15, 0.0, 0.0],
+                pos: [1.0, 2.0, 3.0],
+                vel: [-0.3, 0.4, 0.1],
+                ..BodySpec::default()
+            })
+            .expect("add sphere");
+        // Shape 8 (cone) constructs a ChBodyAuxRef so both ChBody and ChBodyAuxRef paths are covered.
+        let b_cone = sim
+            .body_add(&BodySpec {
+                shape: 8,
+                dims: [0.1, 0.3, 2.0],
+                pos: [-1.0, 0.5, 2.0],
+                vel: [0.2, 0.1, -0.1],
+                angvel: [0.4, -0.3, 0.2],
+                ..BodySpec::default()
+            })
+            .expect("add cone");
+
+        for _ in 0..5 {
+            sim.step(0.005).expect("step");
+        }
+
+        let ids = [b_box, b_sph, b_cone, -1];
+        let mut batch = [[0.0f64; 16]; 4];
+        sim.bodies_get_batch(&ids, &mut batch).expect("bodies_get_batch");
+
+        for (i, &id) in ids.iter().enumerate() {
+            let single = sim.body_get(id);
+            for k in 0..16 {
+                assert!(
+                    (batch[i][k] - single[k]).abs() <= 1e-15,
+                    "mismatch for body {id} channel {k}: batch={} vs single={}",
+                    batch[i][k],
+                    single[k]
+                );
+            }
+        }
+
+        // Empty slice succeeds; undersized buffer and out-of-range id return Err.
+        sim.bodies_get_batch(&[], &mut []).expect("empty batch");
+        assert!(sim.bodies_get_batch(&ids, &mut batch[..2]).is_err());
+        let mut bad = [[0.0f64; 16]; 1];
+        assert!(sim.bodies_get_batch(&[999], &mut bad).is_err());
+    }
+
+    #[test]
+    fn num_contacts_tracks_active_contacts() {
+        let mut sim = Sim::new(false).expect("create SMC sim");
+        sim.set_gravity([0.0, 0.0, -9.81]);
+
+        sim.body_add(&BodySpec {
+            shape: 0,
+            dims: [4.0, 4.0, 0.2],
+            pos: [0.0, 0.0, -0.1],
+            fixed: true,
+            collide: true,
+            ..BodySpec::default()
+        })
+        .expect("add floor");
+        sim.body_add(&BodySpec {
+            shape: 1,
+            dims: [0.1, 0.0, 0.0],
+            pos: [0.0, 0.0, 0.15],
+            collide: true,
+            ..BodySpec::default()
+        })
+        .expect("add sphere");
+
+        // Initially separated (0.05 m clearance): zero contacts.
+        sim.step(0.001).expect("initial step");
+        assert_eq!(sim.num_contacts(), 0);
+
+        // After falling under gravity onto the floor, active contacts appear.
+        let mut saw_contact = false;
+        for _ in 0..150 {
+            sim.step(0.002).expect("step");
+            if sim.num_contacts() > 0 {
+                saw_contact = true;
+                break;
+            }
+        }
+        assert!(saw_contact, "expected num_contacts() > 0 after sphere hits floor");
+    }
+
+    #[test]
+    fn collision_envelope_isolated_per_sim() {
+        let mut sim_nsc = Sim::new(true).expect("create NSC sim");
+        sim_nsc.set_collision_envelope(0.004, 0.003);
+
+        // Creating an SMC system afterwards invokes ChSystemSMC() which overwrites Chrono's static global
+        // default envelope to 0; per-OmpSys storage must keep sim_nsc completely unaffected.
+        let mut sim_smc = Sim::new(false).expect("create SMC sim");
+        sim_smc.set_collision_envelope(0.0, 0.0);
+
+        let mut sim_nsc_other = Sim::new(true).expect("create second NSC sim");
+        sim_nsc_other.set_collision_envelope(0.015, 0.002);
+
+        let (e1, m1) = sim_nsc.collision_envelope();
+        let (e2, m2) = sim_smc.collision_envelope();
+        let (e3, m3) = sim_nsc_other.collision_envelope();
+        assert!((e1 - 0.004).abs() < 1e-12 && (m1 - 0.003).abs() < 1e-12, "sim_nsc: ({e1}, {m1})");
+        assert!(e2.abs() < 1e-12 && (m2 - 0.01).abs() < 1e-12, "sim_smc: ({e2}, {m2})");
+        assert!((e3 - 0.015).abs() < 1e-12 && (m3 - 0.002).abs() < 1e-12, "sim_nsc_other: ({e3}, {m3})");
+
+        let spec = BodySpec {
+            shape: 0,
+            dims: [0.2, 0.2, 0.2],
+            pos: [0.0, 0.0, 0.2],
+            collide: true,
+            ..BodySpec::default()
+        };
+        let b1 = sim_nsc.body_add(&spec).expect("box in sim_nsc");
+        let b2 = sim_smc.body_add(&spec).expect("box in sim_smc");
+        let b3 = sim_nsc_other.body_add(&spec).expect("box in sim_nsc_other");
+
+        let c1 = sim_nsc.body_collision(b1);
+        let c2 = sim_smc.body_collision(b2);
+        let c3 = sim_nsc_other.body_collision(b3);
+
+        // sim_nsc must keep its explicit (0.004, 0.003) despite sim_smc and sim_nsc_other created in between.
+        assert!((c1[0] - 0.004).abs() < 1e-6 && (c1[1] - 0.003).abs() < 1e-6, "sim_nsc body_collision: {c1:?}");
+        // sim_smc has automatic margin min(0.01, max(0.02 * 0.1, 1e-4)) = 0.002 and envelope 0.0.
+        assert!(c2[0].abs() < 1e-6 && (c2[1] - 0.002).abs() < 1e-6, "sim_smc body_collision: {c2:?}");
+        // sim_nsc_other keeps its own explicit (0.015, 0.002).
+        assert!((c3[0] - 0.015).abs() < 1e-6 && (c3[1] - 0.002).abs() < 1e-6, "sim_nsc_other body_collision: {c3:?}");
     }
 }

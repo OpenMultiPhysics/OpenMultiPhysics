@@ -27,6 +27,86 @@ typedef struct OmpSys OmpSys;
 
 enum { OMP_REF_GROUND = -1, OMP_REF_BODY = 0, OMP_REF_NODE = 1 };
 
+// Named C ABI enums matching the integer discriminants passed across the FFI boundary.
+// All C API function signatures continue taking `int` for 100% ABI and source compatibility.
+
+enum OmpJointType {
+    OMP_JOINT_REVOLUTE = 0,
+    OMP_JOINT_SPHERICAL = 1,
+    OMP_JOINT_PRISMATIC = 2,
+    OMP_JOINT_CYLINDRICAL = 3,
+    OMP_JOINT_UNIVERSAL = 4,
+    OMP_JOINT_FIXED = 5,
+    OMP_JOINT_DISTANCE = 6,
+    OMP_JOINT_PLANAR = 7,
+    OMP_JOINT_PARALLEL = 8,
+    OMP_JOINT_ORTHOGONAL = 9,
+    OMP_JOINT_DISTANCE_Z = 10,
+    OMP_JOINT_POINT_LINE = 11,
+    OMP_JOINT_POINT_PLANE = 12,
+    OMP_JOINT_OLDHAM = 13,
+    OMP_JOINT_REVOLUTE_PRISMATIC = 14,
+    OMP_JOINT_ALIGN = 15,
+    OMP_JOINT_GENERIC = 16,
+    OMP_JOINT_REVOLUTE_LIMITS = 17,
+    OMP_JOINT_PRISMATIC_LIMITS = 18,
+    OMP_JOINT_REVOLUTE_SPHERICAL = 19,
+    OMP_JOINT_REVOLUTE_TRANSLATIONAL = 20,
+};
+
+enum OmpSolverKind {
+    OMP_SOLVER_SPARSE_LU = 0,
+    OMP_SOLVER_SPARSE_QR = 1,
+    OMP_SOLVER_BB = 2,
+    OMP_SOLVER_APGD = 3,
+    OMP_SOLVER_PSOR = 4,
+    OMP_SOLVER_ADMM = 5,
+    OMP_SOLVER_PARDISO_MKL = 6,
+    OMP_SOLVER_MUMPS = 7,
+};
+
+enum OmpElemCode {
+    OMP_ELEM_BEAM_EULER = 0,
+    OMP_ELEM_BEAM_IGA = 1,
+    OMP_ELEM_BEAM_TIMOSHENKO = 2,
+    OMP_ELEM_BEAM_TIMOSHENKO_FPM = 3,
+    OMP_ELEM_BEAM_ANCF_3243 = 4,
+    OMP_ELEM_BEAM_ANCF_3333 = 5,
+    OMP_ELEM_CABLE_ANCF = 6,
+    OMP_ELEM_BAR = 7,
+    OMP_ELEM_SPRING = 8,
+    OMP_ELEM_SHELL_REISSNER4 = 20,
+    OMP_ELEM_SHELL_ANCF_3423 = 21,
+    OMP_ELEM_SHELL_ANCF_3443 = 22,
+    OMP_ELEM_SHELL_ANCF_3833 = 23,
+    OMP_ELEM_SHELL_BST = 24,
+    OMP_ELEM_TETRA_4 = 40,
+    OMP_ELEM_TETRA_10 = 41,
+    OMP_ELEM_HEXA_8 = 42,
+    OMP_ELEM_HEXA_20 = 43,
+    OMP_ELEM_HEXA_ANCF_3813 = 44,
+    OMP_ELEM_HEXA_ANCF_3813_9 = 45,
+    OMP_ELEM_HEXA_ANCF_3843 = 46,
+    OMP_ELEM_TETRA_4_P = 47,
+};
+
+enum OmpIntegratorKind {
+    OMP_INTEGRATOR_EULER_IMPLICIT_LINEARIZED = 0,
+    OMP_INTEGRATOR_EULER_IMPLICIT = 1,
+    OMP_INTEGRATOR_HHT = 2,
+    OMP_INTEGRATOR_NEWMARK = 3,
+    OMP_INTEGRATOR_LEAPFROG = 4,
+    OMP_INTEGRATOR_EULER_EXPLICIT_II = 5,
+    OMP_INTEGRATOR_EULER_SEMI_IMPLICIT = 6,
+};
+
+enum OmpContactModel {
+    OMP_CONTACT_HERTZ = 0,
+    OMP_CONTACT_HOOKE = 1,
+    OMP_CONTACT_FLORES = 2,
+    OMP_CONTACT_PLAIN_COULOMB = 3,
+};
+
 // ---- system ------------------------------------------------------------------
 // nsc != 0: ChSystemNSC (non-smooth complementarity contact), else ChSystemSMC (smooth penalty contact)
 OmpSys* omp_create(int nsc);
@@ -99,6 +179,11 @@ int omp_body_add_heightfield(OmpSys* s, int nx, int ny, double lx, double ly, co
                              double friction, double restitution, double young, double rolling, double spinning);
 // out: pos[3], quat[4] (w,x,y,z), vel[3], angvel_abs[3], acc[3]   (16 values)
 void omp_body_get(OmpSys* s, int body, double out[16]);
+// Batched rigid-body state readout: writes 16 doubles per body (same layout as omp_body_get) into out16.
+// Returns 0 on success, -1 on invalid arguments or body id.
+int omp_bodies_get_batch(OmpSys* s, const int* ids, int count, double* out16);
+// Lightweight O(1) active contact count of the system (0 if s is null).
+int omp_num_contacts(OmpSys* s);
 // Collision model of a body as applied: out = envelope [m], safe margin [m], number of collision shapes (a long cylinder or
 // slender box collides as a compound of segments), 1 if collision is enabled
 void omp_body_collision(OmpSys* s, int body, double out[4]);
@@ -271,7 +356,12 @@ void omp_nodes_pos(OmpSys* s, int first, int count, double* out);
 void omp_nodes_field(OmpSys* s, int first, int count, double* out);
 void omp_node_fix(OmpSys* s, int node, int fixed);
 // fixes the position of a node only (ANCF nodes keep a free slope)
-void omp_node_fix_pos(OmpSys* s, int node);
+// Fixes position of a translational node. For plain ChNodeFEAxyz nodes this disables the
+// position DOFs directly and returns -1. For ANCF slope nodes (ChNodeFEAxyzD/DD/DDD),
+// disabling position while leaving slopes free causes a state-vs-descriptor DOF offset
+// mismatch in Chrono's LoadResidual_CqL, so a 3-DOF ChLinkNodeFrameGeneric pin to ground
+// is added instead and its item id (>= 0) is returned. Returns -2 on error.
+int omp_node_fix_pos(OmpSys* s, int node);
 // Clamps the boundary edges of BST shell elements whose two nodes are all in the node list (the slope across the
 // edge keeps its reference orientation). Returns the number of clamped edges, -1 on error.
 int omp_bst_clamp_edges(OmpSys* s, const int* nodes, int n);
@@ -323,6 +413,12 @@ int omp_mp_faces_bc(OmpSys* s, int solid, const int* elems, const int* corners, 
                     const double* p, int np, int fn);
 // Volumetric heat source q = fn(t) on the given elements.
 int omp_mp_volume_bc(OmpSys* s, int solid, const int* elems, int ne, int fn);
+// Moving 3D volumetric heat source (kind 0=Goldak, 1=Gaussian) along piecewise-linear waypoints [t, px, py, pz, ux, uy, uz, power].
+int omp_mp_moving_heat_source_add(OmpSys* s, int solid, const int* elems, int ne, int kind, const double* params,
+                                  int np, const double* waypoints, int n_wp, int int_pts);
+// Temperature-dependent CTE table on a ChFEModelThermoDeformation solid (mode 0=tangent, 1=secant).
+int omp_mp_set_alpha_table(OmpSys* s, int solid, const double* temps, const double* alphas, int n, int mode,
+                           double secant_ref_temp);
 int omp_mp_node_count(OmpSys* s, int solid);
 // 4 values per node: x, y, z, T (T = 0 when the model has no temperature field)
 void omp_mp_nodes_get(OmpSys* s, int solid, double* out);
@@ -564,10 +660,14 @@ int omp_peri_nodes(OmpSys* s, int peri, double* out, int max);
 int omp_peri_get(OmpSys* s, int peri, double out[5]);
 // SMC contact: stiff (implicit contact Jacobians) and force model 0 Hertz, 1 Hooke, 2 Flores, 3 plain Coulomb
 void omp_set_contact(OmpSys* s, int stiff, int model);
-// default collision envelope / margin of the collision models created afterwards (> 0 values replace the defaults of the
-// system's contact method: SMC envelope 0, NSC 0.03, margin 0.01; call after the system is created)
+// Per-system collision envelope / margin applied to collision models created afterwards on `s`
+// (values <= 0 keep the contact-method defaults: SMC envelope 0, NSC 0.03 m, margin 0.01 m, and
+// enable automatic size-relative margin/envelope scaling). Thread-safe across concurrent OmpSys instances.
+void omp_sys_set_collision_envelope(OmpSys* s, double envelope, double margin);
+// Per-system collision envelope and margin now in force on `s`: out[0] envelope, out[1] margin
+void omp_sys_get_collision_envelope(const OmpSys* s, double out[2]);
+// Legacy no-op / read-only wrappers kept for source compatibility; prefer omp_sys_set_collision_envelope.
 void omp_set_collision_envelope(double envelope, double margin);
-// the defaults now in force: out[0] envelope, out[1] margin
 void omp_get_collision_envelope(double out[2]);
 // 1 if the linear solver kind (omp_set_solver) is available in this build
 int omp_solver_available(int kind);
@@ -626,6 +726,9 @@ int omp_sensor_get_camera_summary(OmpSys* s, int sid, double out[8]);
 int omp_sensor_get_camera_rgba(OmpSys* s, int sid, uint8_t* rgba_out, int max_bytes, int* width, int* height, double* timestamp);
 int omp_sensor_get_camera_depth(OmpSys* s, int sid, float* depth_out, int max_pixels, int* width, int* height, double* timestamp);
 int omp_sensor_get_lidar(OmpSys* s, int sid, float* xyzi_out, int max_pts, double* timestamp);
+// Latest LiDAR scan buffer timestamp without copying the point cloud (*timestamp = NaN if no scan yet).
+// Returns 1 if a scan buffer is available, 0 if no scan yet, -1 on error.
+int omp_sensor_get_lidar_ts(OmpSys* s, int sid, double* timestamp);
 int omp_sensor_get_radar(OmpSys* s, int sid, float* targets_out, int max_targets, double* timestamp);
 int omp_sensor_get_imu(OmpSys* s, int sid, double out[4]);
 int omp_sensor_get_gps(OmpSys* s, int sid, double out[4]);
@@ -652,9 +755,13 @@ int omp_pde_matrix_backend(void);
 // Sparse direct factorization of an n x n 0-based CSC matrix.
 // kind: 0 = SPD Cholesky (lower triangle only), 1 = symmetric indefinite LDL^T (lower triangle only),
 //       2 = unsymmetric LU (or QR fallback on older macOS).
+// Precondition: col_ptr/row_idx form a valid 0-based CSC matrix (validated once by the caller).
 // Sets *out_actual_kind to 0 (Cholesky), 1 (LDLT), 2 (LU), or 3 (QR) on success; returns NULL on failure.
 void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
                             int32_t kind, int32_t* out_actual_kind);
+// Updates numeric CSC values in place and refactorizes reusing the cached symbolic factorization.
+// vals must have length nnz matching the original omp_pde_sparse_factor call. Returns 0 on success.
+int omp_pde_sparse_refactor(void* handle, const double* vals, int nnz);
 // Multi-RHS solve A * X = B for column-major B and X of shape (n x nrhs). Returns 0 on success.
 int32_t omp_pde_sparse_solve(void* handle, int32_t n, int32_t nrhs, const double* rhs_col_major,
                              double* sol_col_major);

@@ -41,7 +41,7 @@ if(CHRONO_FSI_TDPF_FOUND AND TARGET Chrono::Chrono_fsitdpf)
 endif()
 list(REMOVE_DUPLICATES OMP_CHRONO_TARGETS)
 
-add_library(omp_chrono SHARED omp_chrono.cpp omp_chrono_c1.cpp omp_vehicle.cpp omp_cad.cpp omp_peri.cpp omp_accel.cpp omp_fea_ext.cpp omp_chrono.h omp_internal.h)
+add_library(omp_chrono SHARED omp_chrono.cpp omp_bodies.cpp omp_links.cpp omp_fea.cpp omp_solvers.cpp omp_modal_freq.cpp omp_chrono_c1.cpp omp_vehicle.cpp omp_cad.cpp omp_peri.cpp omp_accel.cpp omp_fea_ext.cpp omp_chrono.h omp_internal.h)
 target_compile_features(omp_chrono PRIVATE cxx_std_17)
 target_link_libraries(omp_chrono PRIVATE ${OMP_CHRONO_TARGETS})
 target_compile_definitions(omp_chrono PRIVATE ${OMP_DEFS})

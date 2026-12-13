@@ -1,10 +1,12 @@
-// Internal state of the omp_chrono bridge, shared by omp_chrono.cpp and omp_vehicle.cpp.
+// Internal state of the omp_chrono bridge, shared across its translation units.
 #ifndef OMP_INTERNAL_H
 #define OMP_INTERNAL_H
 
 #include "omp_chrono.h"
 
 #include <atomic>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -29,6 +31,7 @@
 #include "chrono/fea/multiphysics/ChNodeFEAfieldXYZ.h"
 #include "chrono_modal/ChCmsAssembly.h"
 #include "chrono/physics/ChParticleCloud.h"
+#include "chrono/input_output/ChCheckpointBlock.h"
 
 namespace chrono {
 namespace peridynamics {
@@ -41,6 +44,13 @@ namespace omp {
 
 using namespace chrono;
 using namespace chrono::fea;
+
+enum class NodeKind : uint8_t {
+    Other = 0,
+    Xyz = 1,     // ChNodeFEAxyz and subclasses (ChNodeFEAxyzD / DD / DDD)
+    XyzRot = 2,  // ChNodeFEAxyzrot
+    XyzP = 3,    // ChNodeFEAxyzP (scalar field)
+};
 
 enum class ItemKind {
     Joint,
@@ -123,7 +133,37 @@ class OmpChSystemNSC : public ChSystemNSC {
 
 }  // namespace omp
 
-struct OmpFreqJob;  // linearized matrices of a frequency response in progress (omp_freq_prepare)
+struct OmpFreqJob;  // linearized matrices of a frequency response in progress (omp_modal_freq.cpp)
+
+// Fast in-memory binary checkpoint (ChState / ChStateDelta / reactions / internal state blocks)
+// replacing ASCII string serialization for strong-FSI sub-iterations.
+struct OmpFastState {
+    bool valid = false;
+    double time = 0.0;
+    unsigned int np = 0;
+    unsigned int nv = 0;
+    chrono::ChState x;
+    chrono::ChStateDelta v;
+    chrono::ChStateDelta a;
+    chrono::ChVectorDynamic<double> L_saved;
+    int ts_type = -1;
+    std::vector<chrono::ChCheckpointEntry> internal_entries;
+    std::vector<chrono::ChCheckpointEntry> ts_entries;
+};
+
+// Per-OmpSys adaptive-stepping, frozen-Jacobian, plasticity-tracking, and fast-checkpoint state.
+// Owned directly by OmpSys via std::unique_ptr<OmpAdaptState> (zero global mutex / map lookup per step).
+struct OmpAdaptState {
+    bool auto_jacobian = false;
+    bool step_control = false;
+    double last_jac_h = 0.0;
+    uint64_t total_steps = 0;
+    uint64_t total_factorizations = 0;
+    double curr_max_peeq = 0.0;
+    double last_plastic_inc = 0.0;
+    std::map<int, double> mp_contact_radius;
+    OmpFastState fast_state;
+};
 
 struct OmpSys {
     // the Chrono system (smooth SMC or non-smooth NSC contact, chosen at creation)
@@ -135,11 +175,24 @@ struct OmpSys {
     // Chrono::Multicore system (ChSystemMulticoreSMC / NSC): parallel collision detection and
     // iterative solver for rigid-body / contact dominated models
     bool multicore = false;
+    // worker thread budget of this system (initialized from omp_create_ex; >= 1)
+    int threads = 1;
+    // per-system collision envelope / margin configuration (avoids mutating Chrono's static global defaults)
+    bool user_envelope = false;
+    bool user_margin = false;
+    double default_envelope = 0.0;  // SMC: 0.0 m, NSC: 0.03 m (matches ChSystemSMC / ChSystemNSC)
+    double default_margin = 0.01;   // 0.01 m for both SMC and NSC
+    // true if any multiphysics FEA part has a J2 elastoplastic material (gates per-step ComputeMaxPlasticStrain)
+    bool has_plasticity = false;
+    bool plasticity_checked = false;
+    // per-system adaptive stepping, frozen-Jacobian, plasticity tracking, and binary checkpoint state
+    std::unique_ptr<OmpAdaptState> adapt;
     // Chrono::Multicore NSC: the time at which the per-body contact forces (Fc) were computed last
     double nsc_forces_time = -1e300;
     std::string err;
     std::vector<std::shared_ptr<chrono::ChFunction>> funcs;
     std::vector<std::shared_ptr<chrono::ChBody>> bodies;
+    std::vector<uint8_t> body_is_aux_ref;  // parallel to bodies: 1 if ChBodyAuxRef, 0 otherwise
     std::shared_ptr<chrono::ChBody> ground;
     std::vector<std::shared_ptr<chrono::ChShaft>> shafts;
     std::vector<omp::Item> items;
@@ -147,6 +200,7 @@ struct OmpSys {
     std::vector<int> mesh_modal;  // index into modal or -1
     std::vector<omp::ModalMesh> modal;
     std::vector<std::shared_ptr<chrono::fea::ChNodeFEAbase>> nodes;
+    std::vector<omp::NodeKind> node_kinds;  // parallel to nodes: pre-classified concrete node type
     std::vector<omp::FePart> parts;
     std::vector<omp::MpSolid> mp;
     std::vector<omp::Monitor> monitors;
@@ -165,8 +219,9 @@ struct OmpSys {
     int vi_iterations = 0;
     // upper limit of the iterations per step of a VI solver (0: none); set by models that need fewer (tracked vehicles)
     int vi_iteration_cap = 0;
-    // which factorization the default direct solver used and why (omp_solver_note)
-    std::string solver_note;
+    // which factorization the default direct solver used and why (omp_solver_note; formatted lazily)
+    mutable std::string solver_note;
+    mutable std::string solver_note_suffix;
     // one-sided end-stop constraints of the joints with limits (lower, upper), and those that
     // carried a reaction in the last static solve (kept in a following modal / frequency analysis)
     std::vector<chrono::ChConstraint*> limits;
@@ -215,6 +270,7 @@ struct OmpSys {
     bool Cancelled() const { return cancel && cancel->load(std::memory_order_relaxed) != 0; }
 
     OmpSys(bool nsc, bool multicore);
+    ~OmpSys();
     // contact material of the system's contact method (friction, restitution, SMC Young's modulus; rolling and spinning
     // friction coefficients [m], 0 = off)
     std::shared_ptr<chrono::ChContactMaterial> Mat(double friction, double restitution, double young, double rolling = 0,
@@ -229,6 +285,11 @@ struct OmpSys {
     std::shared_ptr<chrono::ChLoadContainer> Loads();
     int AddItem(omp::ItemKind k, int sub, std::shared_ptr<chrono::ChPhysicsItem> obj);
     int AddBody(std::shared_ptr<chrono::ChBody> b);
+    void SyncBodyFlags();
+    bool BodyIsAuxRef(int id);
+    int AddNode(std::shared_ptr<chrono::fea::ChNodeFEAbase> n, omp::NodeKind kind);
+    void SyncNodeKinds();
+    omp::NodeKind NodeKindOf(int id);
     void ApplyTimeLoads(double t);
     void VehicleSync(double t);
     void VehicleAdvance(double h);
@@ -257,16 +318,99 @@ void PeriSetup(OmpSys* s);
 // solver set-up shared by every dynamics step (joint-limit solver wrapper, VI iteration count)
 void PrepareStepSolver(OmpSys* s);
 
+// Shared internal helpers across bridge translation units (declarations only; defined in the
+// corresponding .cpp files to avoid ODR violations).
+namespace omp {
+
+inline chrono::ChVector3d V(const double* p) {
+    return chrono::ChVector3d(p[0], p[1], p[2]);
+}
+inline OmpAdaptState* AdaptState(OmpSys* s) noexcept {
+    return s ? s->adapt.get() : nullptr;
+}
+
+// Core geometry / material / body helpers (omp_chrono.cpp)
+chrono::ChQuaterniond QuatZ(const chrono::ChVector3d& axis_in);
+std::shared_ptr<chrono::ChContactMaterialSMC> SmcMat(double friction, double restitution, double young, double rolling,
+                                                     double spinning);
+std::shared_ptr<chrono::ChBody> AsBody(std::shared_ptr<chrono::ChBodyFrame> f, const char* what);
+bool Immovable(const std::shared_ptr<chrono::ChBodyFrame>& a, const std::shared_ptr<chrono::ChBodyFrame>& b);
+
+// Adaptive stepping & plasticity helpers (omp_chrono.cpp)
+bool CheckPlasticity(OmpSys* s);
+bool IsMultiIterImplicit(const std::shared_ptr<chrono::ChTimestepper>& ts);
+void ApplyImplicitAdaptSettings(OmpSys* s, const OmpAdaptState& st);
+double ComputeMaxPlasticStrain(OmpSys* s);
+
+// Collision envelope & splitting helpers (omp_bodies.cpp)
+double BoxExtentMin(const std::vector<chrono::ChVector3d>& v);
+int SplitCount(double length, double thickness);
+void ApplyCollisionModel(const OmpSys* s, chrono::ChCollisionModel* cm, double hmin);
+void AutoCollisionSize(OmpSys* s, chrono::ChBody& b, double hmin);
+
+// FEA & multiphysics helpers shared with monitors (omp_fea.cpp)
+MpSolid& GetMp(OmpSys* s, int id);
+bool MpElementLoads(MpSolid& ms, const std::shared_ptr<chrono::fea::ChFieldElement>& el, chrono::ChVectorDynamic<>& Fi);
+void LinearEval(OmpSys* s, int n, double* out, const std::function<void(double*)>& eval);
+
+// Solver, joint-limit, spring-stiffening, modal-reduction & free-motion helpers (omp_solvers.cpp)
+std::vector<int> RedundantConstraintRows(const chrono::ChSparseMatrix& A, int row0, int m, int col0, int nv);
+chrono::ChSparseMatrix WithoutRowsCols(const chrono::ChSparseMatrix& A, const std::vector<int>& rows,
+                                       const std::vector<int>& cols);
+void WrapLimitSolver(OmpSys* s);
+void SetViIterations(OmpSys* s);
+void StiffenSprings(OmpSys* s);
+void StiffenStiffSpringsForStep(OmpSys* s, double h);
+void ReduceModal(OmpSys* s);
+void FlushSolverNote(const OmpSys* s);
+void CheckFreeMotion(OmpSys* s);
+void CheckFreeMotionIfRefused(OmpSys* s);
+
+}  // namespace omp
+
+inline void omp_set_err(OmpSys* s, const char* msg) noexcept {
+    if (!s)
+        return;
+    try {
+        s->err = msg ? msg : "unknown Chrono error";
+    } catch (...) {
+    }
+}
+
+template <typename Ret, typename Fn>
+Ret omp_guarded(OmpSys* s, Ret fallback, Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        omp_set_err(s, e.what());
+        return fallback;
+    } catch (...) {
+        omp_set_err(s, "unknown Chrono error");
+        return fallback;
+    }
+}
+
+template <typename Fn>
+void omp_guarded(OmpSys* s, Fn&& fn) noexcept {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        omp_set_err(s, e.what());
+    } catch (...) {
+        omp_set_err(s, "unknown Chrono error");
+    }
+}
+
 #define OMP_TRY try {
-#define OMP_CATCH(ret)                    \
-    }                                     \
-    catch (const std::exception& e) {     \
-        s->err = e.what();                \
-        return ret;                       \
-    }                                     \
-    catch (...) {                         \
-        s->err = "unknown Chrono error"; \
-        return ret;                       \
+#define OMP_CATCH(ret)                          \
+    }                                           \
+    catch (const std::exception& e) {           \
+        omp_set_err(s, e.what());               \
+        return ret;                             \
+    }                                           \
+    catch (...) {                               \
+        omp_set_err(s, "unknown Chrono error"); \
+        return ret;                             \
     }
 
 #endif

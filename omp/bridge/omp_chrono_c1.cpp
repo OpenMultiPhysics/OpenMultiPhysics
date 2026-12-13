@@ -653,7 +653,7 @@ int omp_fe_shell_laminate_add(OmpSys* s,
             bmesh->AddNode(nd[i]);
         else
             m->AddNode(nd[i]);
-        s->nodes.push_back(nd[i]);
+        s->AddNode(nd[i], code == 20 ? omp::NodeKind::XyzRot : omp::NodeKind::Xyz);
     }
 
     // Build per-ply material objects
@@ -828,23 +828,27 @@ int omp_fe_shell_laminate_add(OmpSys* s,
 }
 
 int omp_fe_shell_num_layers(OmpSys* s, int part) {
-    if (!s || part < 0 || part >= static_cast<int>(s->parts.size()))
+    if (!s)
         return -1;
-    const auto& p = s->parts[part];
-    if (p.elems.empty())
+    return omp_guarded(s, -1, [&]() -> int {
+        if (part < 0 || part >= static_cast<int>(s->parts.size()))
+            return -1;
+        const auto& p = s->parts[part];
+        if (p.elems.empty())
+            return 0;
+        const auto& el = p.elems[0];
+        if (auto x = std::dynamic_pointer_cast<ChElementShellReissner4>(el))
+            return static_cast<int>(x->GetNumLayers());
+        if (auto x = std::dynamic_pointer_cast<ChElementShellANCF_3423>(el))
+            return static_cast<int>(x->GetNumLayers());
+        if (auto x = std::dynamic_pointer_cast<ChElementShellANCF_3443>(el))
+            return static_cast<int>(x->GetNumLayers());
+        if (auto x = std::dynamic_pointer_cast<ChElementShellANCF_3833>(el))
+            return static_cast<int>(x->GetNumLayers());
+        if (auto x = std::dynamic_pointer_cast<ChElementShellBST>(el))
+            return static_cast<int>(x->GetNumLayers());
         return 0;
-    const auto& el = p.elems[0];
-    if (auto x = std::dynamic_pointer_cast<ChElementShellReissner4>(el))
-        return static_cast<int>(x->GetNumLayers());
-    if (auto x = std::dynamic_pointer_cast<ChElementShellANCF_3423>(el))
-        return static_cast<int>(x->GetNumLayers());
-    if (auto x = std::dynamic_pointer_cast<ChElementShellANCF_3443>(el))
-        return static_cast<int>(x->GetNumLayers());
-    if (auto x = std::dynamic_pointer_cast<ChElementShellANCF_3833>(el))
-        return static_cast<int>(x->GetNumLayers());
-    if (auto x = std::dynamic_pointer_cast<ChElementShellBST>(el))
-        return static_cast<int>(x->GetNumLayers());
-    return 0;
+    });
 }
 
 int omp_fe_shell_plasticity_eval(int kind,
@@ -1147,13 +1151,11 @@ int omp_tdpf_body_force(OmpSys* s, int tdpf_body_idx, double out[6]) {
 }
 
 double omp_tdpf_wave_elevation(OmpSys* s, double x, double y) {
-    if (!s || !s->tdpf || !s->tdpf->fluid || !s->tdpf->initialized)
-        return 0.0;
-    try {
+    return omp_guarded(s, 0.0, [&]() -> double {
+        if (!s || !s->tdpf || !s->tdpf->fluid || !s->tdpf->initialized)
+            return 0.0;
         return s->tdpf->fluid->GetWaveElevation(ChVector3d(x, y, 0.0));
-    } catch (...) {
-        return 0.0;
-    }
+    });
 }
 
 int omp_tdpf_wave_velocity(OmpSys* s, double x, double y, double z, double out[3]) {
@@ -1170,10 +1172,10 @@ int omp_tdpf_wave_velocity(OmpSys* s, double x, double y, double z, double out[3
 
 #else  // !OMP_HAVE_FSI_TDPF
 
-static int tdpf_unavailable(OmpSys* s) {
-    if (s)
-        s->err = "OpenMultiPhysics was built without Chrono::FSI-TDPF "
-                 "(rebuild Chrono with CH_ENABLE_MODULE_FSI=ON and CH_ENABLE_MODULE_FSI_TDPF=ON)";
+static int tdpf_unavailable(OmpSys* s) noexcept {
+    omp_set_err(s,
+                "OpenMultiPhysics was built without Chrono::FSI-TDPF "
+                "(rebuild Chrono with CH_ENABLE_MODULE_FSI=ON and CH_ENABLE_MODULE_FSI_TDPF=ON)");
     return -1;
 }
 
@@ -1730,6 +1732,32 @@ int omp_sensor_get_lidar(OmpSys* s, int sid, float* xyzi_out, int max_pts, doubl
     OMP_CATCH(-1)
 }
 
+int omp_sensor_get_lidar_ts(OmpSys* s, int sid, double* timestamp) {
+    if (timestamp)
+        *timestamp = std::numeric_limits<double>::quiet_NaN();
+    if (!s || !s->sensor)
+        return -1;
+    OMP_TRY
+#ifdef CHRONO_HAS_SENSOR_RENDER
+    if (sid < 0 || sid >= static_cast<int>(s->sensor->sensors.size()))
+        throw std::out_of_range("omp_sensor_get_lidar_ts: invalid sensor id");
+    const auto& entry = s->sensor->sensors[sid];
+    if (entry.kind != omp::SensorState::Kind::Lidar)
+        throw std::invalid_argument("omp_sensor_get_lidar_ts: sensor is not a LiDAR");
+    auto buf = entry.sensor->GetMostRecentBuffer<chrono::sensor::UserXYZIBufferPtr>();
+    if (!buf || !buf->Buffer)
+        return 0;
+    if (timestamp)
+        *timestamp = static_cast<double>(buf->TimeStamp);
+    return 1;
+#else
+    (void)sid;
+    s->err = "Chrono::Sensor LiDAR requires a ray-tracing render backend";
+    return -1;
+#endif
+    OMP_CATCH(-1)
+}
+
 int omp_sensor_get_radar(OmpSys* s, int sid, float* targets_out, int max_targets, double* timestamp) {
     if (!s || !s->sensor)
         return -1;
@@ -1835,10 +1863,10 @@ int omp_sensor_get_gps(OmpSys* s, int sid, double out[4]) {
 
 #else  // !OMP_HAVE_SENSOR
 
-static int sensor_unavailable(OmpSys* s) {
-    if (s)
-        s->err = "OpenMultiPhysics was built without Chrono::Sensor "
-                 "(rebuild Chrono with CH_ENABLE_MODULE_SENSOR=ON)";
+static int sensor_unavailable(OmpSys* s) noexcept {
+    omp_set_err(s,
+                "OpenMultiPhysics was built without Chrono::Sensor "
+                "(rebuild Chrono with CH_ENABLE_MODULE_SENSOR=ON)");
     return -1;
 }
 
@@ -1881,6 +1909,11 @@ int omp_sensor_get_camera_depth(OmpSys* s, int, float*, int, int* w, int* h, dou
     return sensor_unavailable(s);
 }
 int omp_sensor_get_lidar(OmpSys* s, int, float*, int, double*) { return sensor_unavailable(s); }
+int omp_sensor_get_lidar_ts(OmpSys* s, int, double* ts) {
+    if (ts)
+        *ts = std::numeric_limits<double>::quiet_NaN();
+    return sensor_unavailable(s);
+}
 int omp_sensor_get_radar(OmpSys* s, int, float*, int, double*) { return sensor_unavailable(s); }
 int omp_sensor_get_imu(OmpSys* s, int, double[4]) { return sensor_unavailable(s); }
 int omp_sensor_get_gps(OmpSys* s, int, double[4]) { return sensor_unavailable(s); }
@@ -2107,16 +2140,19 @@ int omp_fmi_create(OmpSys* s,
 int omp_fmi_set_param_real(int handle, const char* name, double value, char* err, int errlen) {
     if (err && errlen > 0)
         err[0] = 0;
-    FmiEntry* e = get_fmi(handle);
-    if (!e) {
-        put_err(err, errlen, "invalid FMI handle");
-        return -1;
-    }
     try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e) {
+            put_err(err, errlen, "invalid FMI handle");
+            return -1;
+        }
         e->fmu->SetRealParameterValue(name ? name : "", value);
         return 0;
     } catch (const std::exception& ex) {
         put_err(err, errlen, ex.what());
+        return -1;
+    } catch (...) {
+        put_err(err, errlen, "unknown Chrono::FMI error");
         return -1;
     }
 }
@@ -2124,16 +2160,19 @@ int omp_fmi_set_param_real(int handle, const char* name, double value, char* err
 int omp_fmi_set_initial_state(int handle, const char* name, double value, char* err, int errlen) {
     if (err && errlen > 0)
         err[0] = 0;
-    FmiEntry* e = get_fmi(handle);
-    if (!e) {
-        put_err(err, errlen, "invalid FMI handle");
-        return -1;
-    }
     try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e) {
+            put_err(err, errlen, "invalid FMI handle");
+            return -1;
+        }
         e->fmu->SetInitialCondition(name ? name : "", value);
         return 0;
     } catch (const std::exception& ex) {
         put_err(err, errlen, ex.what());
+        return -1;
+    } catch (...) {
+        put_err(err, errlen, "unknown Chrono::FMI error");
         return -1;
     }
 }
@@ -2141,12 +2180,12 @@ int omp_fmi_set_initial_state(int handle, const char* name, double value, char* 
 int omp_fmi_initialize(int handle, char* err, int errlen) {
     if (err && errlen > 0)
         err[0] = 0;
-    FmiEntry* e = get_fmi(handle);
-    if (!e) {
-        put_err(err, errlen, "invalid FMI handle");
-        return -1;
-    }
     try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e) {
+            put_err(err, errlen, "invalid FMI handle");
+            return -1;
+        }
         if (!e->initialized) {
             e->fmu->Initialize();
             e->initialized = true;
@@ -2155,22 +2194,28 @@ int omp_fmi_initialize(int handle, char* err, int errlen) {
     } catch (const std::exception& ex) {
         put_err(err, errlen, ex.what());
         return -1;
+    } catch (...) {
+        put_err(err, errlen, "unknown Chrono::FMI error");
+        return -1;
     }
 }
 
 int omp_fmi_set_real(int handle, const char* name, double value, char* err, int errlen) {
     if (err && errlen > 0)
         err[0] = 0;
-    FmiEntry* e = get_fmi(handle);
-    if (!e) {
-        put_err(err, errlen, "invalid FMI handle");
-        return -1;
-    }
     try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e) {
+            put_err(err, errlen, "invalid FMI handle");
+            return -1;
+        }
         e->fmu->SetRealVariable(name ? name : "", value);
         return 0;
     } catch (const std::exception& ex) {
         put_err(err, errlen, ex.what());
+        return -1;
+    } catch (...) {
+        put_err(err, errlen, "unknown Chrono::FMI error");
         return -1;
     }
 }
@@ -2178,16 +2223,19 @@ int omp_fmi_set_real(int handle, const char* name, double value, char* err, int 
 int omp_fmi_get_real(int handle, const char* name, double* value, char* err, int errlen) {
     if (err && errlen > 0)
         err[0] = 0;
-    FmiEntry* e = get_fmi(handle);
-    if (!e || !value) {
-        put_err(err, errlen, "invalid FMI handle or null output");
-        return -1;
-    }
     try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e || !value) {
+            put_err(err, errlen, "invalid FMI handle or null output");
+            return -1;
+        }
         *value = e->fmu->GetRealVariable(name ? name : "");
         return 0;
     } catch (const std::exception& ex) {
         put_err(err, errlen, ex.what());
+        return -1;
+    } catch (...) {
+        put_err(err, errlen, "unknown Chrono::FMI error");
         return -1;
     }
 }
@@ -2195,12 +2243,12 @@ int omp_fmi_get_real(int handle, const char* name, double* value, char* err, int
 int omp_fmi_step(int handle, double dt, char* err, int errlen) {
     if (err && errlen > 0)
         err[0] = 0;
-    FmiEntry* e = get_fmi(handle);
-    if (!e) {
-        put_err(err, errlen, "invalid FMI handle");
-        return -1;
-    }
     try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e) {
+            put_err(err, errlen, "invalid FMI handle");
+            return -1;
+        }
         if (!e->initialized) {
             e->fmu->Initialize();
             e->initialized = true;
@@ -2214,41 +2262,52 @@ int omp_fmi_step(int handle, double dt, char* err, int errlen) {
     } catch (const std::exception& ex) {
         put_err(err, errlen, ex.what());
         return -1;
+    } catch (...) {
+        put_err(err, errlen, "unknown Chrono::FMI error");
+        return -1;
     }
 }
 
 int omp_fmi_num_states(int handle) {
-    FmiEntry* e = get_fmi(handle);
-    return e ? static_cast<int>(e->fmu->GetNumStates()) : -1;
+    try {
+        FmiEntry* e = get_fmi(handle);
+        return e ? static_cast<int>(e->fmu->GetNumStates()) : -1;
+    } catch (...) {
+        return -1;
+    }
 }
 
 int omp_fmi_get_states(int handle, double* out, int max_n) {
-    FmiEntry* e = get_fmi(handle);
-    if (!e)
+    try {
+        FmiEntry* e = get_fmi(handle);
+        if (!e)
+            return -1;
+        const auto& y = e->fmu->GetStates();
+        int n = static_cast<int>(y.size());
+        if (out && max_n > 0) {
+            int m = std::min(n, max_n);
+            for (int i = 0; i < m; ++i)
+                out[i] = y(i);
+        }
+        return n;
+    } catch (...) {
         return -1;
-    const auto& y = e->fmu->GetStates();
-    int n = static_cast<int>(y.size());
-    if (out && max_n > 0) {
-        int m = std::min(n, max_n);
-        for (int i = 0; i < m; ++i)
-            out[i] = y(i);
     }
-    return n;
 }
 
 void omp_fmi_free(int handle) {
-    std::unique_ptr<FmiEntry> dead;
-    {
-        std::lock_guard<std::mutex> lk(g_fmi_mu);
-        if (handle < 0 || static_cast<size_t>(handle) >= g_fmus.size())
-            return;
-        dead = std::move(g_fmus[static_cast<size_t>(handle)]);
-    }
-    if (dead && dead->parent_sys && dead->fmu) {
-        try {
-            dead->parent_sys->sys.Remove(dead->fmu);
-        } catch (...) {
+    try {
+        std::unique_ptr<FmiEntry> dead;
+        {
+            std::lock_guard<std::mutex> lk(g_fmi_mu);
+            if (handle < 0 || static_cast<size_t>(handle) >= g_fmus.size())
+                return;
+            dead = std::move(g_fmus[static_cast<size_t>(handle)]);
         }
+        if (dead && dead->parent_sys && dead->fmu) {
+            dead->parent_sys->sys.Remove(dead->fmu);
+        }
+    } catch (...) {
     }
 }
 

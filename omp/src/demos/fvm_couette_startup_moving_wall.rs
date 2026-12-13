@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Start-up of plane Couette flow between a plate that moves at U = 1 m/s from t = 0 and a fixed plate, in a gap
 /// H = 10 mm of a bound 2D rectangle (`fvm_flow_2d`, shape Geometry, triangle mesh): bottom side 'Moving wall',
@@ -26,10 +26,27 @@ the gap centre is about 0.396 m/s with Euler and 0.401 m/s with BDF2 (the remain
 impulsive start: with dt = 0.125 ms both approach 0.407 m/s); the steady state is the linear profile u = 0.5 m/s at mid-gap. Mass is conserved \
 in every cell to round-off.",
     );
+    let probe = b.add("cfd_probe", "GapProbe", 100.0, 160.0, &[("pos", v3(0.01, 0.005, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "ShearGap",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1000.0)),
+            ("nu", n(1e-3)),
+            ("u_inf", f(FnSpec::Const { v: 1.0 })),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("ShearGap", [0.01, 0.005], [0.02, 0.01], 0.0));
+    b.con(probe, "domain", dom, "objects");
     let flow = b.add(
         "fvm_flow_2d",
         "Couette",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Geometry")),
@@ -52,7 +69,8 @@ in every cell to round-off.",
         ],
     );
     b.set_geom(flow, rect_asset("Gap", [0.01, 0.005], [0.02, 0.01], 0.0));
-    b.note(200.0, 60.0, "Bottom wall moves at 1 m/s from t = 0. At t = 0.02 s: u(mid-gap) = 0.4116 m/s (series solution).");
+    b.con(flow, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Bottom wall moves at 1 m/s from t = 0. At t = 0.02 s: u(mid-gap) = 0.4116 m/s (series solution).");
     b.p.cases.cases = vec![Case { name: "Euler (1st order)".into(), active: true }, Case { name: "BDF2 (2nd order)".into(), active: true }];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "time_scheme".into(),

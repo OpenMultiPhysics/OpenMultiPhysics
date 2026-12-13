@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Pad sliding on a disc: Coulomb mortar contact, frictional heat μNv split by effusivity, contact conductance.
 ///
@@ -10,10 +11,39 @@ pub fn build() -> Project {
         "Brake pad on a disc - Coulomb sliding contact with frictional heating (plane strain FE)",
         "A resin brake pad (40 mm x 10 mm, E = 10 GPa, k = 5 W/(m K), rho cp = 2.5 MJ/(m^3 K)) pressed by 2 MPa on a cast-iron disc segment (k = 50 W/(m K), rho cp = 3.6 MJ/(m^3 K)), 50 mm wide, mu = 0.4, sliding at 0.1 m/s (Contact 2D, mortar, Coulomb friction, non-matching meshes). Checks: in full slip the tangential force is T = mu N = 0.4 x 4000 N = 1600 N ('T / N' = 0.400); the frictional power Q = mu N v = 160 W is split by the effusivity ratio sqrt(k rho cp): 20.9 % into the pad (Blok 1937); with a contact conductance of 5e4 W/(m^2 K) and both outer faces at 300 K the heat leaves through the pad back (14.7 W) and the disc (145.3 W), which add up to Q (metric 'energy balance' ~1e-13). Interface temperature about 325 K (curve and field 'temperature T').",
     );
-    b.add(
+    let part = b.add(
+        "fe_solid",
+        "PadDisc",
+        280.0,
+        160.0,
+        &[("element", ch("Tetra 10 (corotational)")), ("E", n(10.0e9)), ("nu", n(0.25))],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset(
+            [0.0, 0.0, 0.0],
+            [0.04, 0.02, 0.05],
+            vec![
+                all_iface("domain"),
+                plane_iface("base", [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+                plane_iface("top", [0.0, 0.02, 0.0], [0.0, 1.0, 0.0]),
+            ],
+            0.01,
+        ),
+        ElemShape::Tet10,
+        0.01,
+        0.01,
+        1.3,
+    );
+    let sup = b.add("fixed_support", "DiscSupport", 100.0, 110.0, &[]);
+    let load = b.add("force", "ClampLoad", 100.0, 220.0, &[("dir", v3(0.0, -4000.0, 0.0))]);
+    b.con(sup, "to", part, "base");
+    b.con(load, "to", part, "top");
+    let sink = b.add("th_temperature", "AmbientSink", 500.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
+    let analysis = b.add(
         "solid_contact_2d",
         "Pad on disc",
-        200.0,
+        500.0,
         160.0,
         &[
             ("config", ch("Block on block (sliding)")),
@@ -46,7 +76,9 @@ pub fn build() -> Project {
             ("n_mesh", i(20)),
         ],
     );
-    b.note(200.0, 60.0, "mu = 0.4, p = 2 MPa, v = 0.1 m/s: Q = mu N v = 160 W, 21 % into the pad.");
+    b.con(analysis, "part", part, "domain");
+    b.con(analysis, "thermal", sink, "node");
+    b.note(280.0, 50.0, "mu = 0.4, p = 2 MPa, v = 0.1 m/s: Q = mu N v = 160 W, 21 % into the pad.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

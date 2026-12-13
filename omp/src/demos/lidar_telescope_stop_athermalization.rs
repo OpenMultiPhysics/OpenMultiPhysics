@@ -38,9 +38,9 @@ fn compound_asset(name: &str, mat_id: &str, color: [u8; 3], ops: Vec<(&str, Bool
 
 /// Thermo-elastic LiDAR / telescope optical barrel metering segment (`100 x 32 x 32 mm`,
 /// `Hexa 8` thermo-elastic multiphysics elements, 4 layers across thickness) undergoing asymmetric
-/// solar/laser bezel heating (`18 kW/m^2`), front optical-cell ambient convection (`h = 25 W/(m^2*K)`
+/// solar/laser bezel heating (`28 kW/m^2`), front optical-cell ambient convection (`h = 25 W/(m^2*K)`
 /// to `328.15 K`), lower-shell ambient convection (`h = 8 W/(m^2*K)` to `303.15 K`), and cold rear
-/// flange clamping (`293.15 K` at `x = 0`).
+/// flange clamping (`293.15 K` at `x = 0`) over a `120 s` thermal soak.
 ///
 /// Cases compare passive barrel materials for Structural-Thermal-Optical Performance (STOP)
 /// athermalization:
@@ -57,10 +57,10 @@ pub fn build() -> Project {
         "Thermo-elastic Structural-Thermal-Optical Performance (STOP) study of a 100 x 32 x 32 mm LiDAR / \
 telescope optical metering barrel (Hexa 8 thermo-elastic multiphysics, 8 mm mesh giving 4 elements across \
 thickness, T0 = 293.15 K, no gravity). The rear flange (x = 0) is structurally clamped and held at a cold \
-mount temperature of 293.15 K while asymmetric solar/laser absorption (18 kW/m^2) heats the upper bezel (+z), \
+mount temperature of 293.15 K while asymmetric solar/laser absorption (28 kW/m^2) heats the upper bezel (+z), \
 hot ambient air (h = 25 W/(m^2*K), T_inf = 328.15 K) convects over the front optical cell (x = 0.10 m), \
-and cooler housing air (h = 8 W/(m^2*K), T_inf = 303.15 K) cools the lower shell (-z) over a 30 s thermal \
-soak (L-stable implicit Euler, dt = 1 s). Four optical-aperture probes record front lens-seat axial despace, \
+and cooler housing air (h = 8 W/(m^2*K), T_inf = 303.15 K) cools the lower shell (-z) over a 120 s thermal \
+soak (L-stable implicit Euler, dt = 4 s). Four optical-aperture probes record front lens-seat axial despace, \
 upper bezel-rim differential tilt, barrel mid-plane sag, and near-mount rear mirror-seat drift. Cases compare \
 an Aluminum 6061-T6 barrel (alpha = 23.1 ppm/K, k = 167 W/(m*K)) against a passively athermalized Invar-36 \
 barrel (alpha = 1.2 ppm/K, k = 10.5 W/(m*K)). Analytic check: axial defocus scales as dx ~ alpha * dT_avg * L \
@@ -161,8 +161,10 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
     b.set_geom_mesh(barrel, barrel_asset, ElemShape::Hex8, 0.008, 0.008, 1.3);
     b.p.comp_mut(barrel).unwrap().material = Some("optical_baffle_black".into());
 
-    // Fixed visual optical elements framing the live thermo-elastic OpticalBarrel (0 DOFs, no FE coupling):
-    // 1) Revolved plano-convex N-BK7 objective singlet lens at the front cell (x = 0.102 m, R = 14 mm)
+    // Connected optical elements framing the live thermo-elastic OpticalBarrel:
+    let bench = b.add("ground", "OpticalBench", 20.0, 220.0, &[]);
+
+    // 1) Revolved plano-convex N-BK7 objective singlet lens guided along the optical axis and coupled to front_lens_seat
     let lens_xr: Vec<[f64; 2]> = vec![
         [0.0, 0.0],
         [0.0, 0.014],
@@ -178,7 +180,6 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
         660.0,
         40.0,
         &[
-            ("fixed", yes()),
             ("collide", no()),
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(0.015)),
@@ -193,32 +194,55 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
             "ObjectiveLens",
             "nbk7_optical_lens",
             [190, 225, 255],
-            vec![(
-                "PlanoConvexSinglet",
-                BoolOpOrMod::Union,
-                GeomOp::Revolve2D {
-                    profile: Box::new(ExtrudeTarget::Inline {
-                        features: vec![GeomFeature {
-                            id: 1,
-                            name: "LensProfile".into(),
-                            enabled: true,
-                            op: BoolOpOrMod::Union,
-                            region: None,
-                            shape: GeomOp::Polygon { pts: lens_xr.iter().map(|&p| pv2(p)).collect() },
-                        }],
-                    }),
-                    origin: pv3([0.0, 0.0, 0.0]),
-                    rot_deg: pv3([0.0, 0.0, 0.0]),
-                    axis_origin: pv3([0.0, 0.0, 0.0]),
-                    axis_dir: pv3([1.0, 0.0, 0.0]),
-                    angle_deg: pnum(360.0),
-                },
-            )],
+            vec![
+                (
+                    "PlanoConvexSinglet",
+                    BoolOpOrMod::Union,
+                    GeomOp::Revolve2D {
+                        profile: Box::new(ExtrudeTarget::Inline {
+                            features: vec![GeomFeature {
+                                id: 1,
+                                name: "LensProfile".into(),
+                                enabled: true,
+                                op: BoolOpOrMod::Union,
+                                region: None,
+                                shape: GeomOp::Polygon { pts: lens_xr.iter().map(|&p| pv2(p)).collect() },
+                            }],
+                        }),
+                        origin: pv3([0.0, 0.0, 0.0]),
+                        rot_deg: pv3([0.0, 0.0, 0.0]),
+                        axis_origin: pv3([0.0, 0.0, 0.0]),
+                        axis_dir: pv3([1.0, 0.0, 0.0]),
+                        angle_deg: pnum(360.0),
+                    },
+                ),
+                (
+                    "LensRetainerRing",
+                    BoolOpOrMod::Union,
+                    GeomOp::Torus {
+                        center: pv3([0.001, 0.0, 0.0]),
+                        axis: pv3([1.0, 0.0, 0.0]),
+                        major: pnum(0.0155),
+                        minor: pnum(0.0020),
+                    },
+                ),
+            ],
         ),
     );
     b.p.comp_mut(obj_lens).unwrap().material = Some("nbk7_optical_lens".into());
+    // Axial prismatic rail to OpticalBench + point attachment to OpticalBarrel center seat (preserves front_cell sag)
+    let lens_guide = b.add(
+        "prismatic",
+        "LensAxialGuide",
+        560.0,
+        40.0,
+        &[("pos", v3(0.102, 0.016, 0.016)), ("axis", v3(1.0, 0.0, 0.0))],
+    );
+    b.con(lens_guide, "A", obj_lens, "frame");
+    b.con(lens_guide, "B", bench, "frame");
+    b.con(obj_lens, "frame", barrel, "front_lens_seat");
 
-    // 2) Gold-coated primary mirror cell & kinematic mount behind rear flange (x = -0.008 m)
+    // 2) Gold-coated primary mirror cell & kinematic mount welded to OpticalBench behind rear flange (x = -0.008 m)
     let mirror_xr: Vec<[f64; 2]> = vec![
         [-0.006, 0.0],
         [-0.006, 0.022],
@@ -234,7 +258,6 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
         120.0,
         40.0,
         &[
-            ("fixed", yes()),
             ("collide", no()),
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(0.08)),
@@ -277,15 +300,17 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
         ),
     );
     b.p.comp_mut(mirror_cell).unwrap().material = Some("optical_gold_mirror".into());
+    let mirror_weld = b.add("fixed_joint", "MirrorBenchMount", 20.0, 40.0, &[]);
+    b.con(mirror_weld, "A", mirror_cell, "frame");
+    b.con(mirror_weld, "B", bench, "frame");
 
-    // 3) Satin-silver Invar-36 metering truss rods & optical baffle rings framing the outside of OpticalBarrel
+    // 3) Satin-silver Invar-36 metering truss rods & clearance rings (inner R >= 25.0 mm > 22.63 mm barrel diagonal)
     let metering = b.add(
         "body",
         "MeteringTruss",
         120.0,
         380.0,
         &[
-            ("fixed", yes()),
             ("collide", no()),
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(0.25)),
@@ -301,17 +326,20 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
             "invar_metering_silver",
             [204, 212, 220],
             vec![
-                ("FrontLensBezel", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.054, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.019), minor: pnum(0.0035) }),
-                ("MidBaffleRing", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.025), minor: pnum(0.0022) }),
-                ("RearMountFlange", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([-0.050, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.026), minor: pnum(0.0040) }),
-                ("MeteringStrutPP", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.052, 0.021, 0.021]), b: pv3([0.055, 0.018, 0.018]), radius: pnum(0.0022) }),
-                ("MeteringStrutPN", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.052, 0.021, -0.021]), b: pv3([0.055, 0.018, -0.018]), radius: pnum(0.0022) }),
-                ("MeteringStrutNP", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.052, -0.021, 0.021]), b: pv3([0.055, -0.018, 0.018]), radius: pnum(0.0022) }),
-                ("MeteringStrutNN", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.052, -0.021, -0.021]), b: pv3([0.055, -0.018, -0.018]), radius: pnum(0.0022) }),
+                ("FrontLensBezel", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.048, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.028), minor: pnum(0.0028) }),
+                ("MidBaffleRing", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.028), minor: pnum(0.0025) }),
+                ("RearMountFlange", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([-0.050, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.029), minor: pnum(0.0035) }),
+                ("MeteringStrutPP", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.050, 0.0205, 0.0205]), b: pv3([0.048, 0.0205, 0.0205]), radius: pnum(0.0022) }),
+                ("MeteringStrutPN", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.050, 0.0205, -0.0205]), b: pv3([0.048, 0.0205, -0.0205]), radius: pnum(0.0022) }),
+                ("MeteringStrutNP", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.050, -0.0205, 0.0205]), b: pv3([0.048, -0.0205, 0.0205]), radius: pnum(0.0022) }),
+                ("MeteringStrutNN", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.050, -0.0205, -0.0205]), b: pv3([0.048, -0.0205, -0.0205]), radius: pnum(0.0022) }),
             ],
         ),
     );
     b.p.comp_mut(metering).unwrap().material = Some("invar_metering_silver".into());
+    let truss_weld = b.add("fixed_joint", "TrussBenchMount", 20.0, 380.0, &[]);
+    b.con(truss_weld, "A", metering, "frame");
+    b.con(truss_weld, "B", bench, "frame");
 
     // Structural clamp + cold-mount temperature on rear flange (left)
     b.fix(barrel, "rear_mount", 120.0, 140.0);
@@ -319,7 +347,7 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
     b.con(mount_t, "surface", barrel, "rear_mount");
 
     // Thermal loads: solar bezel heating (top) + ambient convection (bottom & front cell)
-    let solar = b.add("heat_flux_bc", "SolarAbsorbedFlux", 300.0, 50.0, &[("q", fc(18_000.0))]);
+    let solar = b.add("heat_flux_bc", "SolarAbsorbedFlux", 300.0, 50.0, &[("q", fc(28_000.0))]);
     b.con(solar, "surface", barrel, "top_bezel");
 
     let lower_conv = b.add(
@@ -410,9 +438,9 @@ and 2D FFT MTF recovery are evaluated via crate::optics::fe_bridge on OpticalBar
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 30.0;
-    s.dt = 1.0;
-    s.out_dt = 2.0;
+    s.t_end = 120.0;
+    s.dt = 4.0;
+    s.out_dt = 8.0;
     s.integrator = Integrator::EulerImplicit;
     s.max_iters = 20;
     s.tol = 1e-6;

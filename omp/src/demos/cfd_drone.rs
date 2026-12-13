@@ -144,6 +144,8 @@ pub fn build() -> Project {
             ("cells", i(128)),
             ("u_inf", f(FnSpec::Const { v: 0.0 })),
             ("bc_z", ch("Far field (free stream)")),
+            ("passive_t", yes()),
+            ("T0", n(293.15)),
         ],
     );
     b.set_geom(dom, box_asset("Air", [0.0, 0.0, -0.12], [0.8, 0.8, 1.0], [0.0; 3]));

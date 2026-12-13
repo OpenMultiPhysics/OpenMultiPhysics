@@ -208,13 +208,14 @@ P_mech = 50.27 kW, P_inv ≈ 560 W, T_j ≈ 128 °C (≤ 135 °C), and net drive
         },
     ];
 
-    // Windowed steady-state [0.03, 0.06] s inverter total & switching losses (exact integral difference)
+    // Windowed steady-state [0.03, 0.06] s DC bus power and inverter total & switching losses (exact micro-step integral differences)
+    let p_bus_win = "((at_time(\"BatteryBus800V.energy delivered\", 0.06) - at_time(\"BatteryBus800V.energy delivered\", 0.03)) / 0.03)";
     let p_inv_win = "((0.06 * at_time(\"SiC_Inverter.total total loss (average)\", 0.06) - 0.03 * at_time(\"SiC_Inverter.total total loss (average)\", 0.03)) / 0.03)";
     let p_sw_win = "((0.06 * at_time(\"SiC_Inverter.total switching loss (average)\", 0.06) - 0.03 * at_time(\"SiC_Inverter.total switching loss (average)\", 0.03)) / 0.03)";
     let p_pump_expr = "(30.0 * pow(coolant_ua / 150.0, 2.5))";
 
     let eff_expr = format!(
-        "100.0 * mean(\"IPM_Motor.mechanical power\", 0.03, 0.06) / (mean(\"BatteryBus800V.power delivered\", 0.03, 0.06) + {p_sw_win} + {p_pump_expr})"
+        "100.0 * mean(\"IPM_Motor.mechanical power\", 0.03, 0.06) / ({p_bus_win} + {p_sw_win} + {p_pump_expr})"
     );
     let tj_ss_expr = format!(
         "45.0 + ({p_inv_win} + mean(\"IPM_Motor.copper loss\", 0.03, 0.06)) / coolant_ua + {p_inv_win} * (0.009722 + r_tim_inv)"
@@ -289,7 +290,7 @@ P_mech = 50.27 kW, P_inv ≈ 560 W, T_j ≈ 128 °C (≤ 135 °C), and net drive
     s.gravity = [0.0; 3];
     s.circuit.step = 2e-6;
     s.t_end = 0.06;
-    s.dt = 1e-4;
-    s.out_dt = 2e-4;
+    s.dt = 2e-5;
+    s.out_dt = 2e-5;
     b.p
 }

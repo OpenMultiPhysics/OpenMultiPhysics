@@ -4,6 +4,8 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::biomed::bioreactor::{BioreactorSpec, evaluate_bioreactor_steady};
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
+use crate::materials::{MaterialAppearance, find_builtin_material};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 
 pub fn build() -> Project {
@@ -42,6 +44,23 @@ pub fn build() -> Project {
     );
 
     let mut b = B::new("3D baffled pharmaceutical bioreactor - Rushton CFD mixing, tracers and jacket CHT", &desc);
+
+    // Transparent borosilicate glass vessel wall material (enclosing baffles, coil, and Rushton impeller)
+    if let Some(mut m) = find_builtin_material("nbk7") {
+        m.id = "bioreactor_borosilicate".into();
+        m.name = "Borosilicate Glass Bioreactor Vessel Wall".into();
+        m.color = [212, 236, 248, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [212, 236, 248, 255],
+            metallic: 0.02,
+            roughness: 0.06,
+            opacity: 0.26,
+            transmission: 0.90,
+            ior: 1.47,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
 
     b.note(
         40.0,
@@ -130,8 +149,95 @@ pub fn build() -> Project {
     );
     b.con(imp, "shaft", shaft, "shaft");
     b.con(imp, "domain", tank, "objects");
+    b.p.comp_mut(imp).unwrap().material = Some("steel_aisi304".into());
 
-    // Four symmetric wall baffles inside the 0.50 m vessel to suppress vortexing & promote axial circulation
+    // Transparent borosilicate glass cylindrical bioreactor vessel wall + stainless headplate & drive shaft
+    let vessel_gnd = b.add("ground", "VesselStand", 860.0, 440.0, &[]);
+    let glass_vessel = b.add(
+        "body",
+        "BorosilicateVessel",
+        1040.0,
+        440.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(8.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.4, 0.4, 0.4)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        glass_vessel,
+        GeometryAsset {
+            name: "BorosilicateVessel".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, -0.258]),
+                    b: pv3([0.0, 0.0, 0.252]),
+                    radius: pnum(0.258),
+                }),
+                geom_sub(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, -0.244]),
+                    b: pv3([0.0, 0.0, 0.258]),
+                    radius: pnum(0.244),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(glass_vessel).unwrap().material = Some("bioreactor_borosilicate".into());
+    let glass_mount = b.add("fixed_joint", "VesselBaseMount", 950.0, 440.0, &[]);
+    b.con(glass_mount, "A", glass_vessel, "frame");
+    b.con(glass_mount, "B", vessel_gnd, "frame");
+
+    let headplate = b.add(
+        "body",
+        "StainlessHeadplateShaft",
+        1040.0,
+        540.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(4.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.1, 0.1, 0.1)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        headplate,
+        GeometryAsset {
+            name: "StainlessHeadplateShaft".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Torus {
+                    center: pv3([0.0, 0.0, 0.254]),
+                    axis: pv3([0.0, 0.0, 1.0]),
+                    major: pnum(0.256),
+                    minor: pnum(0.014),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, -0.10]),
+                    b: pv3([0.0, 0.0, 0.34]),
+                    radius: pnum(0.014),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.255]),
+                    b: pv3([0.0, 0.0, 0.34]),
+                    radius: pnum(0.048),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(headplate).unwrap().material = Some("steel_aisi304".into());
+    let head_mount = b.add("fixed_joint", "HeadplateMount", 950.0, 540.0, &[]);
+    b.con(head_mount, "A", headplate, "frame");
+    b.con(head_mount, "B", vessel_gnd, "frame");
+
+    // Four symmetric stainless steel wall baffles inside the 0.50 m vessel to suppress vortexing & promote axial circulation
     let baffles = [
         ("BaffleE", [0.205, 0.0, 0.0], [0.04, 0.02, 0.42], 640.0, 350.0),
         ("BaffleW", [-0.205, 0.0, 0.0], [0.04, 0.02, 0.42], 760.0, 350.0),
@@ -141,6 +247,7 @@ pub fn build() -> Project {
     for (name, ctr, sz, px, py) in baffles {
         let bf = b.add("cfd_body", name, px, py, &[("source", ch("Geometry asset")), ("gravity", no())]);
         b.set_geom(bf, box_asset(name, ctr, sz, [0.0; 3]));
+        b.p.comp_mut(bf).unwrap().material = Some("steel_aisi304".into());
         b.con(bf, "domain", tank, "objects");
     }
 
@@ -183,6 +290,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(coil_cfd, cyl_asset("CoolingCoilCFD", [0.15, 0.15, -0.18], [0.15, 0.15, 0.18], 0.02));
+    b.p.comp_mut(coil_cfd).unwrap().material = Some("cu_c11000".into());
     b.con(coil_cfd, "domain", tank, "objects");
 
     // ------------------------------------------------------------------ broth energy balance + pumped jacket CHT loop

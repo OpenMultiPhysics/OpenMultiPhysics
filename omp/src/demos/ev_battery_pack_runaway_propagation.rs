@@ -65,10 +65,11 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 /// - Total exothermic reaction enthalpy per 45 g 18650 cell = 3.5 kJ (SEI/early anode) +
 ///   16.8 kJ (cathode/anode/electrolyte) = 20.3 kJ -> adiabatic rise ΔT_ad = 20300 / (0.045 * 1100) = 410 K
 ///   (matching `KineticsParams::nmc_18650()` from Hatchard et al. 2001 / Kim et al. 2007).
-/// - Case 0 (`r_cc = 1.2 K/W`, touching cells): internal short on Cell 1 drives runaway (~700 °C) and
-///   cell-to-cell conduction exceeds cold-plate heat rejection, propagating sequentially across the module.
+/// - Case 0 (`r_cc = 0.45 K/W`, touching cells): internal short on Cell 1 drives runaway (~600 °C) and
+///   cell-to-cell conduction exceeds bottom-TIM cold-plate heat rejection (`R_tim = 4.5 K/W`), propagating
+///   sequentially across multiple cells (`Cell 1 -> Cell 2 -> Cell 3+`) within 600 s.
 /// - Case 1 (`r_cc = 35.0 K/W`, insulating aerogel spacer): Cell 1 runs away while Cell 2 stays well below
-///   the SEI onset (~90–140 °C), meeting the no-propagation design criterion.
+///   the SEI onset (~90–140 °C, peak < 65 °C), meeting the no-propagation design criterion.
 /// - Pack vent burst disc (`BurstDiscFSM`): ruptures `PackPRV` dynamically when `PackVolume` pressure
 ///   reaches 112 kPa (~10.7 kPa gauge) during the 9 g hot NMC vent-gas release.
 /// - 3D Al 6061-T6 module top lid (`0.40 × 0.30 m`, `t = 2.5 mm`, clamped on all 4 edges,
@@ -92,7 +93,8 @@ PackPressureSensor and BurstDiscFSM dynamically rupture PackPRV (25 mm orifice) 
 VentOverpressure (15 kPa gauge) deflects the 0.40 × 0.30 m × 2.5 mm Al 6061-T6 ModuleTopLid (3D Reissner \
 shell, analytic Timoshenko center deflection 2.31 mm at LidCenterProbe). Cell2Health (ctl_life_battery) \
 monitors neighbor-cell thermal exposure. Case sweep on cell-to-cell resistance [r_cc]: Case 0 touching \
-cells (1.2 K/W) propagate along the module; Case 1 aerogel spacer (35 K/W) confines runaway to Cell 1.",
+cells (0.45 K/W, bottom TIM 4.5 K/W) propagate sequentially across Cells 1..6; Case 1 aerogel spacer \
+(35 K/W) confines runaway cleanly to Cell 1 (< 65 °C on Cell 2).",
     );
 
     let t0 = 298.15;
@@ -201,7 +203,7 @@ cells (1.2 K/W) propagate along the module; Case 1 aerogel spacer (35 K/W) confi
             270.0,
             &[("q_total", n(16800.0)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))],
         );
-        let tim = b.add("th_conduction", &format!("TIM{}", k + 1), x, 410.0, &[("r", n(2.8))]);
+        let tim = b.add("th_conduction", &format!("TIM{}", k + 1), x, 410.0, &[("r", n(4.5))]);
 
         b.con(cell, "heat", mass, "node");
         b.con(rx_sei, "node", mass, "node");
@@ -376,7 +378,22 @@ cells (1.2 K/W) propagate along the module; Case 1 aerogel spacer (35 K/W) confi
     b.con(lid_probe, "at", lid, "center");
 
     // ------------------------------------------------------------------ PBR materials & 3D EV module CAD assembly
-    push_pbr_mat(&mut b, "al_6061_t6", "ev_al_lid", "Brushed Al 6061-T6 Top Lid", [198, 206, 216, 255], 0.86, 0.26);
+    // Translucent polycarbonate inspection lid over the 18 internal 18650 cells (preserving Al 6061-T6 FE shell stiffness)
+    if let Some(mut m) = find_builtin_material("al_6061_t6") {
+        m.id = "ev_al_lid".into();
+        m.name = "Translucent Inspection Cutaway Module Top Lid".into();
+        m.color = [206, 224, 240, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [206, 224, 240, 255],
+            metallic: 0.05,
+            roughness: 0.12,
+            opacity: 0.28,
+            transmission: 0.75,
+            ior: 1.58,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
     push_pbr_mat(&mut b, "al_6061_t6", "ev_al_blue", "Anodized Cobalt-Blue Al Casing", [36, 102, 196, 255], 0.78, 0.28);
     push_pbr_mat(&mut b, "steel_s355", "ev_cell_can", "Nickel-Plated 18650 Cell Steel", [188, 198, 212, 255], 0.90, 0.22);
     push_pbr_mat(&mut b, "al_6061_t6", "ev_cold_plate_teal", "Teal Anodized Liquid Cold Plate", [32, 148, 138, 255], 0.62, 0.30);
@@ -495,16 +512,16 @@ cells (1.2 K/W) propagate along the module; Case 1 aerogel spacer (35 K/W) confi
         name: "r_cc".into(),
         unit: "K/W".into(),
         description: "cell-to-cell thermal contact resistance".into(),
-        values: vec![1.2, 35.0],
+        values: vec![0.45, 35.0],
     }];
 
     b.note(120.0, -170.0, "6-Cell EV Module + Liquid Cold Plate + Dynamic Burst-Disc Vent Gas + 3D Al Top Lid");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 500.0;
-    s.dt = 0.1;
-    s.out_dt = 1.0;
+    s.t_end = 600.0;
+    s.dt = 0.15;
+    s.out_dt = 1.5;
     s.integrator = Integrator::Hht;
     s.gravity = [0.0; 3];
     b.p

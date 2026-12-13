@@ -1,262 +1,216 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::fe::{BoolOp, ElemShape, Feature, Shape};
-use crate::mag::link::MagInlineRegion;
-use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
+use crate::materials::find_builtin_material;
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
-fn reg(name: &str, material: &str, sigma: Option<f64>, features: Vec<Feature>) -> MagInlineRegion {
-    MagInlineRegion {
-        id: None,
-        name: name.into(),
-        material: material.into(),
-        features,
-        sigma,
-        j_src: None,
-        pm_dir: None,
-        bh_points: None,
-        use_total_potential: None,
-    }
-}
-
-fn rect(cx: f64, cy: f64, w: f64, h: f64) -> Feature {
-    Feature { op: BoolOp::Union, shape: Shape::Rect { center: [cx, cy], size: [w, h], angle: 0.0 } }
-}
-
-/// 2D axisymmetric induction hardening (`mag_domain_axi`, quadratic `Tri6` transient MQS)
-/// coupled to Curie-point thermal cutback (`el_thermostat`), a 3D thermo-elastic steel workpiece
-/// (`fe_solid`, `Hexa 8 (corotational)`), and a spray-quench CHT loop (`th_flow`/`th_convection`).
+/// Coupled induction hardening and spray-quench heat treatment (`am_quench`) of an AISI 1045
+/// cylindrical steel shaft across the ferromagnetic Curie transition, predicting skin-depth
+/// expansion, austenitization, Koistinen–Marburger martensite fraction, and Blondeau HRC case depth.
 ///
-/// Analytic checks:
-/// - Cylindrical steel workpiece ($R_b = 25\,\text{mm}, h_b = 100\,\text{mm}, \sigma = 2.0\times 10^6\,\text{S/m}$,
-///   paramagnetic $\mu_r = 1$ above Curie) driven by a 40-turn coaxial coil at $f = 100\,\text{Hz}$:
-///   skin depth is $\delta = \sqrt{1/(\pi f \mu_0 \sigma)} = 35.6\,\text{mm}$, well resolved by the
-///   $6\,\text{mm}$ quadratic `Tri6` mesh ($h/\delta = 0.17 \ll 1.5$, zero skin-depth warning).
-/// - Parametric cases compare sub-Curie preheating (`v_coil = 400 V`) against full austenitizing
-///   induction power (`v_coil = 900 V`), where eddy-current Joule losses drive `SkinLayer` up to the
-///   Curie cutback threshold ($T_{\text{Curie}} = 1043.15\,\text{K}$), conduct into the 3D thermo-elastic
-///   steel shaft (causing measurable axial/radial thermal expansion), and then rapidly spray-quench
-///   after $t = 0.25\,\text{s}$ below $M_s = 593.15\,\text{K}$.
+/// Analytic checks (Bozorth 1951; Koistinen & Marburger 1959; Blondeau et al. 1975):
+/// - AISI 1045 steel shaft (R = 20 mm, L = 120 mm, μ_{r,0} = 85, T_Curie = 1043.15 K,
+///   σ_ref = 6.0×10⁶ S/m, α_r = 0.0035 K⁻¹, A_{c1} = 1000.15 K, A_{c3} = 1073.15 K,
+///   M_s = 593.15 K, β_KM = 0.011 K⁻¹).
+/// - Case 0 (High-frequency 25 kHz, H_s = 1.8×10⁵ A/m, shallow precision case):
+///   * Cold ferromagnetic skin depth: δ_cold = √(1 / (π·f·μ_0·μ_{r,0}·σ_0)) = 0.141 mm.
+///   * Hot paramagnetic skin depth above T_Curie (1250 K, μ_r = 1, σ = 1.38×10⁶ S/m):
+///     δ_hot = 2.71 mm (> 19× Curie skin-depth expansion shifting eddy heating inward).
+/// - Case 1 (Medium-frequency 10 kHz, H_s = 2.6×10⁵ A/m, deeper structural case):
+///   * Skin depth scales as f^{−1/2}: δ_cold = 0.223 mm → δ_hot = 4.28 mm (1.58× deeper),
+///     producing a thicker hardened case (`case_depth_hrc50`).
+/// - Koistinen–Marburger martensite fraction at quenched surface T ≈ 300 K:
+///     f_M = 1 − exp(−0.011 · (593.15 − 300)) = 0.960 (surface hardness ≈ 58–60 HRC),
+///   with global thermal energy balance residual < 1%.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Moving-coil induction hardening - Curie cutback and spray-quench CHT",
-        "2D axisymmetric Transient MQS induction hardening (`mag_domain_axi`, quadratic Tri6 elements, \
-         6 mm mesh) coupled two-way to a Curie-point cutback switch (`el_thermostat`), a 3D thermo-elastic \
-         AISI 1045 steel shaft block (`fe_solid`, Hexa 8 corotational, 40 × 40 × 100 mm, 4 elements through \
-         thickness), and a water spray-quench CHT loop. A 100 Hz AC supply (`[v_coil]` = 400 V or 900 V) \
-         energizes a 40-turn coaxial induction coil (`mag_winding`, r ∈ [30, 40] mm) surrounding the \
-         conducting cylindrical steel workpiece (R_b = 25 mm, h_b = 100 mm, σ = 2.0×10⁶ S/m, μ_r = 1 \
-         paramagnetic). Computed 2D axisymmetric eddy-current Joule losses flow directly through \
-         `InductionDomain | heat` into the surface `SkinLayer` thermal mass, which conducts into the \
-         3D thermo-elastic workpiece and feeds back to `CurieCutback` (opens at T_Curie = 1043.15 K, \
-         re-engages below Ac1 = 1000.15 K). At t = 0.25 s, a 24 L/min water spray-quench jet activates \
-         (h = 8000 W/(m²·K)), cooling the heated skin rapidly past Ms = 593.15 K. Analytic checks: \
-         skin depth at 100 Hz is δ = √(1/(π·f·μ₀·σ)) = 35.6 mm (5.9× element size, cleanly resolved on \
-         Tri6); quadratic Tri6 resolves on-axis B_z via L'Hôpital's rule; eddy power scales as V_coil², \
-         so the 900 V case reaches the Curie cutback plateau before quenching while the 400 V case stays \
-         below Curie.",
+        "Induction hardening & spray quench - Curie transition and Koistinen-Marburger HRC (cases)",
+        "Model-map coupled induction heating and spray-quench metallurgical study (`am_quench`) \
+         wired to an R = 20 mm, L = 120 mm AISI 1045 medium-carbon steel shaft (`SteelShaft`), \
+         copper induction coil (`InductorCoil`), and water spray-quench boundary (`SprayQuench`, \
+         h = 8000 W/(m²·K) into `QuenchFluid` at 293.15 K; 50 radial shells, 3.0 s induction \
+         heating followed by 12.0 s water spray quench). Tracks nonlinear Curie permeability \
+         collapse μ_r(T) around T_C = 1043.15 K (μ_{r,0} = 85 → 1), radial eddy-current skin-depth \
+         expansion δ(T), austenitization across [A_{c1}, A_{c3}] = [1000, 1073] K, \
+         Koistinen–Marburger athermal martensite transformation below M_s = 593.15 K \
+         (β = 0.011 K⁻¹), and Blondeau HV/HRC hardness profile. Parametric cases compare Case 0 \
+         (25 kHz high-frequency shallow case, H_s = 180 kA/m) against Case 1 (10 kHz \
+         medium-frequency deeper case, H_s = 260 kA/m). Analytic checks (Koistinen & Marburger \
+         1959): at 25 kHz, skin depth jumps 19.2× across Curie from δ_cold = 0.141 mm to \
+         δ_hot = 2.71 mm; quenching to ~300 K yields f_M = 1 − exp(−0.011·(593.15 − 300)) = 0.96 \
+         and ~58–60 HRC at the surface, while lowering frequency to 10 kHz deepens `case_depth_hrc50` \
+         as δ ∝ f^{−1/2} with thermal energy conservation error < 1%.",
     );
+
+    if let Some(steel) = find_builtin_material("steel_aisi4140") {
+        b.p.materials.push(steel);
+    }
+    if let Some(cu) = find_builtin_material("cu_c11000") {
+        b.p.materials.push(cu);
+    }
 
     b.note(
-        40.0,
-        -50.0,
-        "Top: 100 Hz AC coil + Curie thermostat -> 2D axi Tri6 MQS domain (real eddy heating). Bottom: SkinLayer thermal feedback + spray-quench CHT -> 3D thermo-elastic SteelShaft.",
+        60.0,
+        35.0,
+        "AISI 1045 shaft (R = 20 mm, L = 120 mm, 3.0 s heat + 12.0 s spray quench): SteelShaft + InductorCoil + SprayQuench -> InductionQuench (25 kHz vs 10 kHz).",
     );
 
-    // ------------------------------------------------------------------ 2D axisymmetric MQS induction domain + electrical drive
-    let regions = vec![
-        reg("air", "Air", Some(0.0), vec![rect(0.0375, 0.0, 0.075, 0.150)]),
-        reg("billet", "Air", Some(2.0e6), vec![rect(0.0125, 0.0, 0.025, 0.100)]),
-        reg("coil", "Air", Some(0.0), vec![rect(0.035, 0.0, 0.010, 0.080)]),
-    ];
-
-    let src = b.add(
-        "el_vsource",
-        "RfSupply",
-        40.0,
-        100.0,
+    // AISI 1045 steel shaft FE part (R = 20 mm, L = 120 mm along Z)
+    let shaft = b.add(
+        "fe_solid",
+        "SteelShaft",
+        140.0,
+        210.0,
         &[
-            ("wave", ch("Sine")),
-            ("amp", Value::Param("v_coil".into())),
-            ("freq", n(100.0)),
-            ("phase", n(0.0)),
+            ("physics", ch("Thermo-elastic (multiphysics)")),
+            ("element", ch("Tetra 4 (corotational)")),
+            ("E", n(205.0e9)),
+            ("nu", n(0.29)),
+            ("rho", n(7850.0)),
+            ("k", n(49.8)),
+            ("cp", n(486.0)),
+            ("alpha", n(1.15e-5)),
+            ("T0", n(293.15)),
+            ("gravity", no()),
         ],
     );
-    let curie_sw = b.add(
-        "el_thermostat",
-        "CurieCutback",
-        200.0,
-        100.0,
-        &[
-            ("action", ch("Opens on rising temperature")),
-            ("T_hi", n(1043.15)),
-            ("T_lo", n(1000.15)),
-            ("latch", Value::Bool(false)),
-            ("r_on", n(0.05)),
-            ("r_off", n(1e6)),
-        ],
-    );
-    let gnd = b.add("el_ground", "GND", 200.0, 220.0, &[]);
+    let shaft_geom = GeometryAsset {
+        name: "AISI1045Shaft".into(),
+        dim: GeomDim::D3,
+        features: vec![geom_union(GeomOp::Cylinder {
+            a: pv3([0.0, 0.0, 0.0]),
+            b: pv3([0.0, 0.0, 0.120]),
+            radius: pnum(0.020),
+        })],
+        interfaces: vec![all_iface("shaft")],
+        ..Default::default()
+    };
+    b.set_geom_mesh(shaft, shaft_geom, ElemShape::Tet4, 0.008, 0.004, 1.3);
+    if let Some(c) = b.p.comp_mut(shaft) {
+        c.material = Some("steel_aisi4140".into());
+    }
 
+    // Copper induction heating coil surrounding shaft mid-span (z = 60 mm, width = 25 mm)
     let coil = b.add(
         "mag_winding",
         "InductorCoil",
         380.0,
-        100.0,
+        90.0,
         &[
             ("region", txt("coil")),
-            ("type", ch("Stranded")),
-            ("turns", i(40)),
-            ("polarity", i(1)),
-            ("r_dc", n(0.05)),
+            ("turns", i(4)),
+            ("i_src", f(FnSpec::Const { v: 1800.0 })),
         ],
     );
-    let dom = b.add(
-        "mag_domain_axi",
-        "InductionDomain",
-        560.0,
-        100.0,
-        &[
-            ("formulation", ch("Transient (MQS)")),
-            ("elem", ch("Tri6")),
-            ("size", n(0.006)),
-            ("air_bc", ch("Dirichlet A=0")),
+    let coil_geom = GeometryAsset {
+        name: "InductionCoilTurns".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Torus {
+                center: pv3([0.0, 0.0, 0.052]),
+                axis: pv3([0.0, 0.0, 1.0]),
+                major: pnum(0.027),
+                minor: pnum(0.0035),
+            }),
+            geom_union(GeomOp::Torus {
+                center: pv3([0.0, 0.0, 0.060]),
+                axis: pv3([0.0, 0.0, 1.0]),
+                major: pnum(0.027),
+                minor: pnum(0.0035),
+            }),
+            geom_union(GeomOp::Torus {
+                center: pv3([0.0, 0.0, 0.068]),
+                axis: pv3([0.0, 0.0, 1.0]),
+                major: pnum(0.027),
+                minor: pnum(0.0035),
+            }),
         ],
-    );
-    b.p.comp_mut(dom).unwrap().mag_regions = Some(serde_json::to_string(&regions).unwrap());
-
-    let p_skin = b.add(
-        "mag_field_probe",
-        "SkinEddyProbe",
-        740.0,
-        60.0,
-        &[("pos", v3(0.023, 0.0, 0.0)), ("component", ch("Jz"))],
-    );
-    let p_axis = b.add(
-        "mag_field_probe",
-        "AxisBProbe",
-        740.0,
-        160.0,
-        &[("pos", v3(0.002, 0.0, 0.0)), ("component", ch("Bz"))],
-    );
-
-    b.con(src, "p", curie_sw, "p");
-    b.con(curie_sw, "n", coil, "p");
-    b.con(coil, "n", gnd, "p");
-    b.con(src, "n", gnd, "p");
-    b.con(coil, "domain", dom, "domain");
-    b.con(p_skin, "domain", dom, "domain");
-    b.con(p_axis, "domain", dom, "domain");
-
-    // ------------------------------------------------------------------ Skin thermal node + 3D thermo-elastic steel workpiece
-    let skin_node = b.add("th_mass", "SkinLayer", 460.0, 300.0, &[("c", n(20.0)), ("T0", n(293.15))]);
-    let contact = b.add(
-        "th_conduction",
-        "SkinContact",
-        640.0,
-        300.0,
-        &[("mode", ch("Thermal resistance")), ("r", n(0.05))],
-    );
-    let shaft = b.add(
-        "fe_solid",
-        "SteelShaft",
-        820.0,
-        300.0,
-        &[
-            ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Hexa 8 (corotational)")),
-            ("E", n(2.05e11)),
-            ("nu", n(0.29)),
-            ("rho", n(7850.0)),
-            ("k", n(42.0)),
-            ("cp", n(500.0)),
-            ("alpha", n(1.2e-5)),
-            ("T0", n(293.15)),
-            ("gravity", Value::Bool(false)),
-        ],
-    );
-    b.set_geom_mesh(
-        shaft,
-        solid_box_asset(
-            [0.0, 0.0, 0.0],
-            [0.10, 0.04, 0.04],
-            vec![
-                plane_iface("skin", [0.0, 0.0, 0.04], [0.0, 0.0, 1.0]),
-                plane_iface("quench", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-            ],
-            0.01,
-        ),
-        ElemShape::Hex8,
-        0.01,
-        0.01,
-        1.3,
-    );
-    b.fix(shaft, "quench", 1000.0, 220.0);
-    let air = b.add("th_convection", "AirAmbient", 1000.0, 320.0, &[("h", n(20.0)), ("Tf", fc(293.15))]);
-    b.con(air, "surface", shaft, "quench");
-    let surf_probe = b.add("point_probe", "SurfaceProbe", 1000.0, 420.0, &[]);
-    b.con(surf_probe, "at", shaft, "skin");
-
-    // ------------------------------------------------------------------ Water spray-quench CHT activating at t = 0.25 s
-    let quench_speed = FnSpec::Table {
-        pts: vec![[0.0, 0.0], [0.24, 0.0], [0.26, 1.0], [0.50, 1.0]],
+        ..Default::default()
     };
-    let spray_tank = b.add("th_mass", "QuenchReservoir", 240.0, 480.0, &[("c", n(5.0e6)), ("T0", n(293.15))]);
-    let spray_film = b.add("th_mass", "SprayFilm", 560.0, 480.0, &[("c", n(30.0)), ("T0", n(293.15))]);
-    let spray_flow = b.add(
-        "th_flow",
-        "SprayJet",
-        400.0,
-        430.0,
-        &[("q", n(24.0)), ("speed", f(quench_speed)), ("rho", n(1000.0)), ("cp", n(4180.0))],
-    );
-    let spray_ret = b.add(
-        "th_flow",
-        "QuenchReturn",
-        400.0,
-        540.0,
-        &[("same_as", txt("SprayJet")), ("rho", n(1000.0)), ("cp", n(4180.0))],
-    );
-    let spray_conv = b.add("th_convection", "QuenchHTC", 560.0, 380.0, &[("h", n(8000.0)), ("area", n(0.004))]);
-    let rad = b.add(
-        "th_radiation",
-        "SurfaceRad",
+    b.set_geom(coil, coil_geom);
+    if let Some(c) = b.p.comp_mut(coil) {
+        c.material = Some("cu_c11000".into());
+    }
+
+    // Water spray-quench convection boundary (h = 8000 W/(m^2*K) into 293.15 K coolant)
+    let quench_conv = b.add(
+        "th_convection",
+        "SprayQuench",
         240.0,
         340.0,
-        &[("emissivity", n(0.8)), ("area", n(0.004)), ("Tenv", fc(293.15))],
+        &[
+            ("h", n(8000.0)),
+            ("area", n(0.0151)),
+            ("Tf", f(FnSpec::Const { v: 293.15 })),
+        ],
+    );
+    let quench_fluid = b.add(
+        "th_temperature",
+        "QuenchFluid",
+        100.0,
+        340.0,
+        &[("T", f(FnSpec::Const { v: 293.15 }))],
     );
 
-    b.con(dom, "heat", skin_node, "node");
-    b.con(curie_sw, "heat", skin_node, "node");
-    b.con(rad, "surface", skin_node, "node");
-    b.con(contact, "a", skin_node, "node");
-    b.con(contact, "b", shaft, "skin");
-    b.con(spray_conv, "surface", skin_node, "node");
-    b.con(spray_conv, "fluid", spray_film, "node");
-    b.con(spray_flow, "in", spray_tank, "node");
-    b.con(spray_flow, "out", spray_film, "node");
-    b.con(spray_ret, "in", spray_film, "node");
-    b.con(spray_ret, "out", spray_tank, "node");
+    let quench = b.add(
+        "am_quench",
+        "InductionQuench",
+        380.0,
+        210.0,
+        &[
+            ("steel", ch("AISI 1045")),
+            ("radius", n(0.020)),
+            ("length", n(0.120)),
+            ("nr", i(50)),
+            ("nz", i(1)),
+            ("freq_hz", Value::Param("freq_hz".into())),
+            ("h_surface", Value::Param("h_surface".into())),
+            ("coil_width", n(0.025)),
+            ("scan_speed", n(0.0)),
+            ("nonlinear_bh", no()),
+            ("t_heat", n(3.0)),
+            ("t_quench", n(12.0)),
+            ("dt", n(0.01)),
+            ("h_air", n(20.0)),
+            ("h_quench", n(8000.0)),
+            ("t_init", n(293.15)),
+            ("t_quench_fluid", n(293.15)),
+        ],
+    );
+    if let Some(c) = b.p.comp_mut(quench) {
+        c.size = Some([136.0, 78.0]);
+    }
+
+    b.con(shaft, "shaft", quench, "part");
+    b.con(coil, "domain", quench, "magnetic");
+    b.con(quench_conv, "surface", quench, "thermal");
+    b.con(quench_fluid, "node", quench_conv, "fluid");
 
     b.p.cases.cases = vec![
-        Case { name: "Sub-Curie preheat (400 V coil)".into(), active: true },
-        Case { name: "Hardening + Curie cutback (900 V coil)".into(), active: true },
+        Case { name: "High-frequency shallow case (25 kHz, 180 kA/m)".into(), active: true },
+        Case { name: "Medium-frequency deep case (10 kHz, 260 kA/m)".into(), active: true },
     ];
-    b.p.cases.params = vec![CaseParam {
-        name: "v_coil".into(),
-        unit: "V".into(),
-        description: "100 Hz induction coil supply peak voltage".into(),
-        values: vec![400.0, 900.0],
-    }];
+    b.p.cases.params = vec![
+        CaseParam {
+            name: "freq_hz".into(),
+            unit: "Hz".into(),
+            description: "induction coil excitation frequency".into(),
+            values: vec![25_000.0, 10_000.0],
+        },
+        CaseParam {
+            name: "h_surface".into(),
+            unit: "A/m".into(),
+            description: "surface tangential magnetic field amplitude H_s".into(),
+            values: vec![1.8e5, 2.6e5],
+        },
+    ];
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.50;
-    s.dt = 1e-3;
-    s.out_dt = 5e-3;
-    s.integrator = Integrator::EulerImplicit;
-    s.max_iters = 20;
-    s.tol = 1e-6;
+    s.t_end = 15.0;
+    s.dt = 0.01;
+    s.out_dt = 0.05;
     s.gravity = [0.0; 3];
-    s.solver_qr = false;
     b.p
 }

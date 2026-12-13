@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Unified Vertex Block Descent (`vbd_body`, `Soft Tet Block`) hyperelastic Neo-Hookean elastomer
@@ -53,19 +54,66 @@ pub fn build() -> Project {
         "Carriage",
         420.0,
         260.0,
-        &[("mass", n(2.0)), ("pos", v3(0.0, 0.0, 0.22))],
+        &[("mass", n(2.0)), ("pos", v3(0.0, 0.0, 0.145))],
     );
     b.set_geom(
         carriage,
-        box_asset("Carriage", [0.0; 3], [0.24, 0.05, 0.04], [0.0; 3]),
+        GeometryAsset {
+            name: "Carriage".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.24, 0.05, 0.03]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, -0.08, 0.0]),
+                    size: pv3([0.06, 0.14, 0.03]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
     );
+    b.p.comp_mut(carriage).unwrap().material = Some("al_6061_t6".into());
+
+    // Grounded vertical gantry column and base plate behind the gripper carriage
+    let gantry = b.add(
+        "body",
+        "GantryColumn",
+        80.0,
+        140.0,
+        &[("fixed", yes()), ("pos", v3(0.0, -0.15, 0.0))],
+    );
+    b.set_geom(
+        gantry,
+        GeometryAsset {
+            name: "GantryColumn".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.21]),
+                    size: pv3([0.05, 0.05, 0.42]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.01]),
+                    size: pv3([0.18, 0.12, 0.02]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(gantry).unwrap().material = Some("steel_s355".into());
 
     let lift_rail = b.add(
         "prismatic",
         "LiftRail",
         240.0,
         200.0,
-        &[("pos", v3(0.0, 0.0, 0.22)), ("axis", v3(0.0, 0.0, 1.0))],
+        &[("pos", v3(0.0, 0.0, 0.145)), ("axis", v3(0.0, 0.0, 1.0))],
     );
     let lift_drive = b.add(
         "motor_lin",
@@ -75,7 +123,7 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Position")),
             ("guide", ch("Free")),
-            ("pos", v3(0.0, 0.0, 0.22)),
+            ("pos", v3(0.0, 0.0, 0.145)),
             ("axis", v3(0.0, 0.0, 1.0)),
             (
                 "fn",
@@ -93,13 +141,14 @@ pub fn build() -> Project {
     b.con(lift_drive, "slider", carriage, "frame");
     b.con(lift_drive, "guide", gnd, "frame");
 
-    // Opposing gripper pads: 24 mm thick in X, 140 mm wide in Y, 100 mm tall in Z centered at
-    // z = 0.065 m (15 mm clearance above floor z = 0). Inner faces start at x = +-0.065 m
+    // Opposing gripper pads: 24 mm thick in X, 140 mm wide in Y, 120 mm tall in Z centered at
+    // z = 0.075 m (bottom at z = 0.015 m clearing floor, top at z = 0.135 m seating cleanly into
+    // Carriage rail z = 0.130..0.160 m with zero air gap). Inner faces start at x = +-0.065 m
     // (5 mm gap from the 0.12 m cube faces at x = +-0.060 m).
     let pad_geom = b.add_geom(box_asset(
         "GripperPad",
         [0.0; 3],
-        [0.024, 0.14, 0.10],
+        [0.024, 0.14, 0.12],
         [0.0; 3],
     ));
 
@@ -110,13 +159,14 @@ pub fn build() -> Project {
         155.0,
         &[
             ("mass", n(0.5)),
-            ("pos", v3(-0.077, 0.0, 0.065)),
+            ("pos", v3(-0.077, 0.0, 0.075)),
             ("collide", yes()),
             ("friction", n(0.80)),
             ("restitution", n(0.05)),
         ],
     );
     b.bind_geom(left_pad, pad_geom);
+    b.p.comp_mut(left_pad).unwrap().material = Some("natural_rubber_mr".into());
 
     let right_pad = b.add(
         "body",
@@ -125,13 +175,14 @@ pub fn build() -> Project {
         365.0,
         &[
             ("mass", n(0.5)),
-            ("pos", v3(0.077, 0.0, 0.065)),
+            ("pos", v3(0.077, 0.0, 0.075)),
             ("collide", yes()),
             ("friction", n(0.80)),
             ("restitution", n(0.05)),
         ],
     );
     b.bind_geom(right_pad, pad_geom);
+    b.p.comp_mut(right_pad).unwrap().material = Some("natural_rubber_mr".into());
 
     let grip_stroke = FnSpec::Step {
         t0: 0.05,
@@ -146,7 +197,7 @@ pub fn build() -> Project {
         600.0,
         110.0,
         &[
-            ("pos", v3(-0.077, 0.0, 0.065)),
+            ("pos", v3(-0.077, 0.0, 0.075)),
             ("axis", v3(1.0, 0.0, 0.0)),
         ],
     );
@@ -158,7 +209,7 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Position")),
             ("guide", ch("Free")),
-            ("pos", v3(-0.077, 0.0, 0.065)),
+            ("pos", v3(-0.077, 0.0, 0.075)),
             ("axis", v3(1.0, 0.0, 0.0)),
             ("fn", f(grip_stroke.clone())),
         ],
@@ -174,7 +225,7 @@ pub fn build() -> Project {
         600.0,
         320.0,
         &[
-            ("pos", v3(0.077, 0.0, 0.065)),
+            ("pos", v3(0.077, 0.0, 0.075)),
             ("axis", v3(-1.0, 0.0, 0.0)),
         ],
     );
@@ -186,7 +237,7 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Position")),
             ("guide", ch("Free")),
-            ("pos", v3(0.077, 0.0, 0.065)),
+            ("pos", v3(0.077, 0.0, 0.075)),
             ("axis", v3(-1.0, 0.0, 0.0)),
             ("fn", f(grip_stroke)),
         ],

@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Lid-driven square cavity at Re = 100 with the native finite-volume flow solver (`fvm_flow_2d`,
 /// steady SIMPLEC, linear-upwind convection, 64 × 64 quadrilaterals).
@@ -18,10 +18,28 @@ about 0.004 and 0.009 (curves 'u / U on the vertical centreline' with the Ghia p
 velocity is -0.213 U (Ghia -0.211 U); every cell conserves mass to about 1e-11 of its throughput. The Fields view shows speed, \
 velocity components and pressure: the primary vortex sits at about (0.062, 0.074) m.",
     );
-    b.add(
+    let dom = b.add(
+        "cfd_domain",
+        "CavityFluid",
+        260.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1000.0)),
+            ("nu", n(1e-3)),
+            ("u_inf", f(FnSpec::Const { v: 1.0 })),
+            ("bc_x", ch("No-slip walls")),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("CavityFluid", [0.05, 0.05], [0.1, 0.1], 0.0));
+    let probe = b.add("cfd_probe", "CenterProbe", 100.0, 160.0, &[("pos", v3(0.05, 0.05, 0.0))]);
+    b.con(probe, "domain", dom, "objects");
+    let fvm = b.add(
         "fvm_flow_2d",
         "Cavity",
-        200.0,
+        480.0,
         160.0,
         &[
             ("shape", ch("Lid-driven cavity")),
@@ -42,7 +60,8 @@ velocity components and pressure: the primary vortex sits at about (0.062, 0.074
             ("profile_x", n(0.05)),
         ],
     );
-    b.note(200.0, 60.0, "Top wall slides at 1 m/s, Re = 100. Centreline velocities within 0.01 U of Ghia et al. (1982).");
+    b.con(fvm, "fluid", dom, "objects");
+    b.note(260.0, 60.0, "Top wall slides at 1 m/s, Re = 100. Centreline velocities within 0.01 U of Ghia et al. (1982).");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

@@ -74,7 +74,7 @@ torsion mode f_alpha = 26.0 Hz, finite-wing static divergence estimate U_div ~ 2
 bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional lift oscillation.",
     );
 
-    // Aerospace wind-tunnel flutter PBR materials (anodized blue-gray wing skin, gunmetal turntable, orange pitot rake)
+    // Aerospace wind-tunnel flutter PBR materials (anodized blue-gray wing skin, gunmetal turntable)
     b.p.materials.extend([
         custom_mat(
             "al_6061_t6",
@@ -95,17 +95,6 @@ bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional
                 color: [58, 66, 76, 255],
                 metallic: 0.82,
                 roughness: 0.34,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
-            "aero_wake_rake_orange",
-            "High-Visibility Instrumentation Pitot Rake",
-            MaterialAppearance {
-                color: [235, 92, 24, 255],
-                metallic: 0.38,
-                roughness: 0.26,
                 ..Default::default()
             },
         ),
@@ -162,14 +151,14 @@ bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional
     b.p.comp_mut(wing).unwrap().material = Some("aero_wing_anodized".into());
     b.fix(wing, "root", 40.0, 260.0);
 
-    // Fixed visual wind-tunnel floor splitter turntable & wing-root balance clamp at z <= 0 (0 DOFs, not wired to CFD)
+    // Wind-tunnel floor splitter turntable & wing-root balance clamp mounted to TunnelFloor at z <= 0
+    let tunnel_floor = b.add("ground", "TunnelFloor", 40.0, 500.0, &[]);
     let turntable = b.add(
         "body",
         "RootTurntable",
         40.0,
         390.0,
         &[
-            ("fixed", yes()),
             ("collide", no()),
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(25.0)),
@@ -194,61 +183,9 @@ bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional
         ),
     );
     b.p.comp_mut(turntable).unwrap().material = Some("aero_tunnel_turntable".into());
-
-    // Fixed visual wake pitot-static instrumentation rake positioned at WakeProbe (x = 0.25, y = -0.02, z = 0.20)
-    let rake = b.add(
-        "body",
-        "WakePitotRake",
-        760.0,
-        100.0,
-        &[
-            ("fixed", yes()),
-            ("collide", no()),
-            ("mass_mode", ch("Given mass, COM and inertia")),
-            ("mass", n(2.0)),
-            ("com", v3(0.0, 0.0, 0.0)),
-            ("inertia", v3(0.02, 0.02, 0.01)),
-            ("pos", v3(0.25, -0.02, 0.0)),
-        ],
-    );
-    let rake_strut = GeomOp::Extrude2D {
-        profile: Box::new(ExtrudeTarget::Inline {
-            features: vec![GeomFeature {
-                id: 1,
-                name: "Naca0015Strut".into(),
-                enabled: true,
-                op: BoolOpOrMod::Union,
-                region: None,
-                shape: GeomOp::AirfoilNaca {
-                    code: "0015".into(),
-                    chord: pnum(0.045),
-                    origin: pv2([0.025, 0.0]),
-                    angle_deg: pnum(0.0),
-                    n_pts: 24,
-                },
-            }],
-        }),
-        origin: pv3([0.0, 0.0, -0.015]),
-        rot_deg: pv3([0.0, 0.0, 0.0]),
-        dir: pv3([0.0, 0.0, 0.36]),
-    };
-    b.set_geom(
-        rake,
-        compound_asset(
-            "WakePitotRake",
-            "aero_wake_rake_orange",
-            [235, 92, 24],
-            vec![
-                ("AeroRakeStrut", BoolOpOrMod::Union, rake_strut),
-                ("RakeFloorBase", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.045, 0.0, -0.024]), b: pv3([0.045, 0.0, -0.008]), radius: pnum(0.032) }),
-                ("PitotTubeMid", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.015, 0.0, 0.20]), b: pv3([0.035, 0.0, 0.20]), radius: pnum(0.004) }),
-                ("PitotTipMid", BoolOpOrMod::Union, GeomOp::Cone { a: pv3([-0.015, 0.0, 0.20]), b: pv3([-0.030, 0.0, 0.20]), ra: pnum(0.004), rb: pnum(0.0012) }),
-                ("PitotTubeUpper", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.010, 0.0, 0.28]), b: pv3([0.035, 0.0, 0.28]), radius: pnum(0.0035) }),
-                ("PitotTubeLower", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.010, 0.0, 0.12]), b: pv3([0.035, 0.0, 0.12]), radius: pnum(0.0035) }),
-            ],
-        ),
-    );
-    b.p.comp_mut(rake).unwrap().material = Some("aero_wake_rake_orange".into());
+    let tt_mount = b.add("fixed_joint", "TurntableBaseMount", 140.0, 445.0, &[]);
+    b.con(tt_mount, "A", turntable, "frame");
+    b.con(tt_mount, "B", tunnel_floor, "frame");
 
     let dom = b.add(
         "cfd_domain",
@@ -328,7 +265,7 @@ bending-torsion coupling peaks near 11 cm tip deflection with ~24.6 Hz torsional
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];
-    s.t_end = 0.6;
+    s.t_end = 1.10;
     s.dt = 1.0e-3;
     s.out_dt = 0.01;
     s.integrator = Integrator::Hht;

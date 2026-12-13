@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Water in a 0.2 m x 40 mm channel with a 15 mm bump on the bottom wall (a venturi-like throat; `fvm_flow_2d`, k-omega SST,
 /// shape morph 'Bump on the bottom wall'), solved once and post-processed with the one-way vapour transport of the Schnerr-Sauer
@@ -23,10 +23,29 @@ inlet (computed 5.3 kPa, 3.49 kPa below the outlet), and cavitation sets in once
 depth (Schnerr-Sauer 7.85e-4, Zwart-Gerber-Belamri 7.41e-4, about 10 % of the 8e-3 m^3 domain) with a maximum vapour fraction of 1. The flow is the same in the three cases \
 (one-way coupling: the model prints a warning when the vapour fraction exceeds 0.1 and the flow would change).",
     );
-    b.add(
+    let inlet = b.add("cfd_inlet", "WaterInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 998.0 * 2.0 * 0.04 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let probe = b.add("cfd_probe", "ThroatProbe", 100.0, 230.0, &[("pos", v3(0.08, 0.03, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "VenturiDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(998.0)),
+            ("nu", n(1e-3 / 998.0)),
+            ("u_inf", f(FnSpec::Const { v: 2.0 })),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("VenturiDomain", [0.1, 0.02], [0.2, 0.04], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let fvm = b.add(
         "fvm_flow_2d",
         "Venturi",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Channel")),
@@ -65,7 +84,8 @@ depth (Schnerr-Sauer 7.85e-4, Zwart-Gerber-Belamri 7.41e-4, about 10 % of the 8e
             ("profile_x", n(0.08)),
         ],
     );
-    b.note(200.0, 60.0, "Ambient 4 kPa abs, p_v = 2.339 kPa. Bernoulli: cavitation inception below p_ref = 5.83 kPa.");
+    b.con(fvm, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Ambient 4 kPa abs, p_v = 2.339 kPa. Bernoulli: cavitation inception below p_ref = 5.83 kPa.");
     b.p.cases.cases = vec![
         Case { name: "No cavitation".into(), active: true },
         Case { name: "Schnerr-Sauer".into(), active: true },

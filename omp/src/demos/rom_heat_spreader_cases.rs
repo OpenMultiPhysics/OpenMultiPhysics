@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Training set for a parametric field ROM: steady conduction in a heat-spreader plate (0.1 m × 0.05 m,
 /// 1 m deep) with a uniform volumetric source `q` [W/m³], conductivity `k` [W/(m K)], the left edge held at
@@ -28,6 +29,28 @@ q = 2e6, 320 K for k = 250, q = 1e6 and 380 K for k = 250, q = 4e6 (case 16); th
 -q L H = -5000 W per MW/m^3 of source (energy balance). Every field is 300 K + (q/k) g(x): the centered POD of the cases has \
 rank 1.",
     );
+    let part = b.add(
+        "fe_solid",
+        "HeatSpreader",
+        140.0,
+        160.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("k", n(100.0)),
+            ("rho", n(2700.0)),
+            ("cp", n(897.0)),
+        ],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset([0.0, 0.0, 0.0], [0.1, 0.05, 0.02], vec![all_iface("domain")], 0.02),
+        ElemShape::Tet4,
+        0.02,
+        0.02,
+        1.3,
+    );
+    let sink = b.add("th_temperature", "HeatSink", 280.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
+    let qsrc = b.add("th_heat_source", "VolumetricHeat", 480.0, 310.0, &[("P", f(FnSpec::Const { v: 5000.0 }))]);
     let mut params: Vec<(&str, Value)> = vec![
         ("shape", ch("Rectangle")),
         ("lx", n(0.1)),
@@ -47,8 +70,11 @@ rank 1.",
     for bc in ["bc_right", "bc_bottom", "bc_top"] {
         params.push((bc, ch("Zero flux")));
     }
-    b.add("pde_field_2d", "Plate", 260.0, 160.0, &params);
-    b.note(260.0, 60.0, "Heat sink (300 K) on the left edge, insulated elsewhere, uniform source q. T max = 300 K + q L^2/(2k): 350 K in case 1, 380 K in case 16.");
+    let pde = b.add("pde_field_2d", "Plate", 380.0, 160.0, &params);
+    b.con(pde, "part", part, "domain");
+    b.con(pde, "thermal", sink, "node");
+    b.con(pde, "thermal", qsrc, "node");
+    b.note(260.0, 50.0, "Heat sink (300 K) on the left edge, insulated elsewhere, uniform source q. T max = 300 K + q L^2/(2k): 350 K in case 1, 380 K in case 16.");
     let ks = [100.0, 150.0, 200.0, 250.0];
     let qs = [1e6, 2e6, 3e6, 4e6];
     let mut kv = vec![];

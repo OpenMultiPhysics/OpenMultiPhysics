@@ -1,7 +1,10 @@
 //! Coupled compressible pneumatic cavity and hyperelastic soft gripper bending actuator (PneuNet).
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset};
+use crate::materials::find_builtin_material;
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Coupled compressible pneumatic cavity (`P_abs * V(kappa) = m * R * T`) and Neo-Hookean
 /// hyperelastic elastomeric bending finger (`soft_pneumatic_actuator`, `L = 100 mm`, `b = 20 mm`,
@@ -35,11 +38,76 @@ in Dragon Skin 10 and substantially higher curvature in softer Ecoflex 00-30, wi
 residual < 1e-11 and positive boundary PV work.",
     );
 
-    b.add(
+    if let Some(sil) = find_builtin_material("silicone_elastomer") {
+        b.p.materials.push(sil);
+    }
+
+    // PneuNet elastomeric finger FE solid (L = 100 mm, b = 20 mm, ribbed pleated bellows on strain-limiting base)
+    let finger = b.add(
+        "fe_solid",
+        "SoftFinger",
+        180.0,
+        200.0,
+        &[
+            ("physics", ch("Linear elastic (3D solid)")),
+            ("element", ch("Tetra 4 (corotational)")),
+            ("E", n(4.47e5)),
+            ("nu", n(0.49)),
+            ("rho", n(1070.0)),
+            ("gravity", no()),
+        ],
+    );
+    let mut finger_feats = vec![geom_union(GeomOp::Box {
+        center: pv3([0.050, 0.0, 0.002]),
+        size: pv3([0.100, 0.020, 0.004]),
+        rot_deg: pv3([0.0; 3]),
+    })];
+    // 8 pleated PneuNet pneumatic chambers along the 100 mm finger
+    for k in 0..8 {
+        let cx = 0.008 + (k as f64) * 0.012;
+        finger_feats.push(geom_union(GeomOp::Box {
+            center: pv3([cx, 0.0, 0.010]),
+            size: pv3([0.0085, 0.020, 0.012]),
+            rot_deg: pv3([0.0; 3]),
+        }));
+    }
+    let finger_geom = GeometryAsset {
+        name: "PneuNetSoftFinger".into(),
+        dim: GeomDim::D3,
+        features: finger_feats,
+        interfaces: vec![
+            all_iface("finger"),
+            plane_iface("mount", [0.0, 0.0, 0.008], [-1.0, 0.0, 0.0]),
+        ],
+        ..Default::default()
+    };
+    b.set_geom_mesh(finger, finger_geom, ElemShape::Tet4, 0.006, 0.003, 1.3);
+    if let Some(c) = b.p.comp_mut(finger) {
+        c.material = Some("silicone_elastomer".into());
+    }
+
+    let mount = b.add(
+        "fixed_support",
+        "FingerMount",
+        60.0,
+        200.0,
+        &[("cx", yes()), ("cy", yes()), ("cz", yes())],
+    );
+
+    // Regulated compressed air supply: 40 kPa gauge = 141 325 Pa absolute at 293.15 K
+    let air_supply = b.add(
+        "gas_ambient",
+        "AirSupply",
+        420.0,
+        340.0,
+        &[("p", fc(141_325.0)), ("T", fc(293.15))],
+    );
+
+    let act = b.add(
         "soft_pneumatic_actuator",
         "PneuNetFinger",
-        280.0,
-        180.0,
+        420.0,
+        200.0,
         &[
             ("mode", Value::Param("pneu_mode".into())),
             ("material", Value::Param("elastomer".into())),
@@ -59,11 +127,18 @@ residual < 1e-11 and positive boundary PV work.",
             ("n_points", i(25)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(act) {
+        c.size = Some([140.0, 78.0]);
+    }
+
+    b.con(mount, "to", finger, "mount");
+    b.con(finger, "finger", act, "part");
+    b.con(air_supply, "node", act, "gas");
 
     b.note(
-        280.0,
         60.0,
-        "Coupled P*V(kappa) = mRT + Neo-Hookean follower bending (40 kPa): Dragon Skin 10 vs Ecoflex 00-30 & sweep.",
+        35.0,
+        "Coupled P*V(kappa) = mRT + Neo-Hookean bending (40 kPa gauge): FingerMount -> SoftFinger + AirSupply -> PneuNetFinger.",
     );
 
     b.p.cases.cases = vec![

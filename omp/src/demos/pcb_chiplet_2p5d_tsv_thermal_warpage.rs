@@ -372,10 +372,26 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
     push_pbr_mat(&mut b, "silicon", "chiplet_si_indigo", "Metallic-Indigo Silicon Interposer & Dies", [48, 58, 78, 255], 0.65, 0.15);
     push_pbr_mat(&mut b, "fr4_tg170", "pcb_emerald_fr4", "Emerald-Green FR-4 PCB Substrate", [24, 112, 62, 255], 0.05, 0.42);
     push_pbr_mat(&mut b, "cu_c11000", "microbump_gold", "Gold Micro-Bump & Bondpad Array", [228, 184, 58, 255], 0.95, 0.18);
+    if let Some(mut m) = find_builtin_material("cu_c11000") {
+        m.id = "copper_ihs_cutaway".into();
+        m.name = "Semi-Transparent Cutaway Copper IHS Cold Plate".into();
+        m.color = [214, 128, 86, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [214, 128, 86, 255],
+            metallic: 0.72,
+            roughness: 0.22,
+            opacity: 0.42,
+            transmission: 0.45,
+            ior: 1.50,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
 
     b.p.comp_mut(interposer_3d).unwrap().material = Some("chiplet_si_indigo".into());
 
-    let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
+    let board_gnd = b.add("ground", "PackageBoardMount", 780.0, 520.0, &[]);
+    let add_stack_body = |b: &mut B, name: &str, parent: u32, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
         let id = b.add(
             "body",
             name,
@@ -387,12 +403,14 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
                 ("com", v3(0.0, 0.0, 0.0)),
                 ("inertia", v3(1e-5, 1e-5, 1e-5)),
                 ("pos", v3(0.0, 0.0, 0.0)),
-                ("fixed", yes()),
                 ("collide", no()),
             ],
         );
         b.set_geom(id, asset);
         b.p.comp_mut(id).unwrap().material = Some(mat.into());
+        let fj = b.add("fixed_joint", &format!("{name}Weld"), px - 60.0, py, &[]);
+        b.con(fj, "A", id, "frame");
+        b.con(fj, "B", parent, "frame");
         id
     };
 
@@ -405,9 +423,9 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
         ("Standoff3", GeomOp::Cylinder { a: pv3([-0.007, 0.031, -0.007]), b: pv3([-0.007, 0.031, -0.002]), radius: pnum(0.0022) }),
         ("Standoff4", GeomOp::Cylinder { a: pv3([0.031, 0.031, -0.007]), b: pv3([0.031, 0.031, -0.002]), radius: pnum(0.0022) }),
     ];
-    add_cad_body(&mut b, "MotherboardPCB3D", 860.0, 520.0, "pcb_emerald_fr4", cad_union("MotherboardPCB3D", pcb_feats));
+    let pcb_body = add_stack_body(&mut b, "MotherboardPCB3D", board_gnd, 900.0, 520.0, "pcb_emerald_fr4", cad_union("MotherboardPCB3D", pcb_feats));
 
-    // SAC305 BGA solder ball grid under SiInterposer3D
+    // SAC305 BGA solder ball grid welded onto carrier PCB beneath SiInterposer3D
     let mut bga_feats: Vec<(&str, GeomOp)> = Vec::new();
     for ix in 0..4usize {
         for iy in 0..4usize {
@@ -416,9 +434,9 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
             bga_feats.push(("BGABall", GeomOp::Sphere { center: pv3([x, y, -0.001]), radius: pnum(0.00105) }));
         }
     }
-    add_cad_body(&mut b, "BGASolderBalls3D", 860.0, 600.0, "solder_sac305", cad_union("BGASolderBalls3D", bga_feats));
+    let bga_body = add_stack_body(&mut b, "BGASolderBalls3D", pcb_body, 900.0, 600.0, "solder_sac305", cad_union("BGASolderBalls3D", bga_feats));
 
-    // Bright gold C4 micro-bump pillars & perimeter bondpad frame atop SiInterposer3D
+    // Bright gold C4 micro-bump pillars & perimeter bondpad frame above SiInterposer3D
     let mut bump_feats: Vec<(&str, GeomOp)> = vec![
         ("BondpadRailY0", GeomOp::Box { center: pv3([0.012, 0.0015, 0.0103]), size: pv3([0.022, 0.0012, 0.0006]), rot_deg: pv3([0.0; 3]) }),
         ("BondpadRailY1", GeomOp::Box { center: pv3([0.012, 0.0225, 0.0103]), size: pv3([0.022, 0.0012, 0.0006]), rot_deg: pv3([0.0; 3]) }),
@@ -433,18 +451,18 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
             ));
         }
     }
-    add_cad_body(&mut b, "MicroBumpArray3D", 860.0, 680.0, "microbump_gold", cad_union("MicroBumpArray3D", bump_feats));
+    let bump_body = add_stack_body(&mut b, "MicroBumpArray3D", bga_body, 900.0, 680.0, "microbump_gold", cad_union("MicroBumpArray3D", bump_feats));
 
-    // Heterogeneous 2.5D silicon chiplets: central Compute die + twin flanking HBM memory stacks
+    // Heterogeneous 2.5D silicon chiplets welded onto micro-bump array: central Compute die + twin HBM stacks
     let die_feats = vec![
         ("ComputeDie", GeomOp::Box { center: pv3([0.012, 0.012, 0.0120]), size: pv3([0.0095, 0.0110, 0.0022]), rot_deg: pv3([0.0; 3]) }),
         ("ComputeDieCap", GeomOp::Box { center: pv3([0.012, 0.012, 0.0133]), size: pv3([0.0085, 0.0100, 0.0005]), rot_deg: pv3([0.0; 3]) }),
         ("HBMStackLeft", GeomOp::Box { center: pv3([0.0042, 0.012, 0.0121]), size: pv3([0.0044, 0.0105, 0.0024]), rot_deg: pv3([0.0; 3]) }),
         ("HBMStackRight", GeomOp::Box { center: pv3([0.0198, 0.012, 0.0121]), size: pv3([0.0044, 0.0105, 0.0024]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_cad_body(&mut b, "ChipletDies3D", 1040.0, 560.0, "chiplet_si_indigo", cad_union("ChipletDies3D", die_feats));
+    let die_body = add_stack_body(&mut b, "ChipletDies3D", bump_body, 1100.0, 560.0, "chiplet_si_indigo", cad_union("ChipletDies3D", die_feats));
 
-    // Polished copper IHS cold-plate micro-fin block (rear cutaway so chiplets & gold bumps remain visible)
+    // Semi-transparent cutaway copper IHS cold-plate micro-fin block welded above chiplets
     let mut ihs_feats: Vec<(&str, GeomOp)> = vec![
         ("CopperIHSBase", GeomOp::Box { center: pv3([0.012, 0.0165, 0.0156]), size: pv3([0.025, 0.013, 0.0022]), rot_deg: pv3([0.0; 3]) }),
         ("CoolantPortIn", GeomOp::Cylinder { a: pv3([0.005, 0.023, 0.0168]), b: pv3([0.005, 0.030, 0.0168]), radius: pnum(0.0016) }),
@@ -459,7 +477,7 @@ a 40 K excursion across 34 mm diagonal is {:.1} um; compute chiplet cycles Delta
             GeomOp::Box { center: pv3([fx, 0.0165, 0.0182]), size: pv3([0.0014, 0.012, 0.0032]), rot_deg: pv3([0.0; 3]) },
         ));
     }
-    add_cad_body(&mut b, "CopperIHS3D", 1040.0, 660.0, "cu_c11000", cad_union("CopperIHS3D", ihs_feats));
+    add_stack_body(&mut b, "CopperIHS3D", die_body, 1100.0, 660.0, "copper_ihs_cutaway", cad_union("CopperIHS3D", ihs_feats));
 
     // Wire 0D thermal network
     b.con(compute_die, "top_inner", tim_c, "a");

@@ -1,6 +1,7 @@
 //! Two-axis ball-balancing inverted-pendulum robot (ballbot) stabilized by decoupled LQR state-space control and IMU feedback.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{ContactMethod, FnSpec, Integrator, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -107,6 +108,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(ball, sphere_asset("Ball", [0.0; 3], R_BALL));
+    b.p.comp_mut(ball).unwrap().material = Some("natural_rubber_mr".into());
 
     let body = b.add(
         "body",
@@ -121,7 +123,33 @@ pub fn build() -> Project {
             ("rot", v3(ROLL0_DEG, PITCH0_DEG, 0.0)),
         ],
     );
-    b.set_geom(body, cyl_asset("Body", [0.0, 0.0, -0.32], [0.0, 0.0, 0.36], 0.11));
+    // Lower drive-collar skirt bridging down onto the ball hemisphere (0 mm gap) + proportional body column
+    b.set_geom(
+        body,
+        GeometryAsset {
+            name: "Body".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, -0.355]),
+                    b: pv3([0.0, 0.0, -0.27]),
+                    radius: pnum(0.115),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, -0.27]),
+                    b: pv3([0.0, 0.0, 0.22]),
+                    radius: pnum(0.095),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.22]),
+                    b: pv3([0.0, 0.0, 0.26]),
+                    radius: pnum(0.080),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(body).unwrap().material = Some("al_6061_t6".into());
 
     let gimbal = b.add("spherical", "Gimbal", 590.0, 480.0, &[("pos", v3(0.0, 0.0, R_BALL))]);
     b.con(gimbal, "A", body, "frame");

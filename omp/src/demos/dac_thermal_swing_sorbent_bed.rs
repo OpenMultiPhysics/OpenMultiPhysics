@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Direct Air Capture (DAC) packed-bed sorbent column (`echem_dac_sorbent`):
 /// 400 ppm ambient CO2 adsorption at 298.15 K followed by 373.15 K thermal-swing desorption.
@@ -29,14 +29,29 @@ pub fn build() -> Project {
 
     b.note(
         60.0,
-        40.0,
-        "1D DAC packed-bed TSA cycle: 400 ppm CO2 capture at 298.15 K (600 s) -> thermal-swing regeneration at 373.15 K (600 s). Cases compare Toth vs Langmuir isotherms.",
+        35.0,
+        "1D DAC packed-bed TSA cycle: AmbientAirFeed (298.15 K, 400 ppm) + SteamRegenHeat (373.15 K) -> AmineSilicaBed (Toth vs Langmuir).",
     );
 
-    b.add(
+    let air_feed = b.add(
+        "gas_ambient",
+        "AmbientAirFeed",
+        130.0,
+        200.0,
+        &[("p", fc(101_325.0)), ("T", fc(298.15))],
+    );
+    let regen_heat = b.add(
+        "th_temperature",
+        "SteamRegenHeat",
+        380.0,
+        335.0,
+        &[("T", fc(373.15))],
+    );
+
+    let bed = b.add(
         "echem_dac_sorbent",
         "AmineSilicaBed",
-        320.0,
+        380.0,
         200.0,
         &[
             ("isotherm", Value::Param("isotherm".into())),
@@ -56,6 +71,11 @@ pub fn build() -> Project {
             ("u_purge", n(0.05)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(bed) {
+        c.size = Some([140.0, 78.0]);
+    }
+    b.con(air_feed, "node", bed, "gas");
+    b.con(regen_heat, "node", bed, "thermal");
 
     b.p.cases.cases = vec![
         Case { name: "Toth isotherm (heterogeneous amine)".into(), active: true },

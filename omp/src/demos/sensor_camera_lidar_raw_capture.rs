@@ -4,12 +4,13 @@
 use super::*;
 use crate::model::{ContactMethod, FnSpec, LinearSolver, Project, StudyKind, Value};
 
-// Fixed sensor mast at x = 0, z = 1.5 m carrying ColorCam, DepthCam, and Lidar at offset +0.2 m
-// along +X (sensor origin at (0.20, 0.0, 1.50) m looking along +X):
-//   - Floor: top surface at z = 0.0 m, restitution e = 0.85
-//   - Wall: fixed 0.2 x 6.0 x 4.0 m slab at x = 6.30 m -> near face at x = 6.20 m (d_wall = 6.00 m)
-//   - TargetBox: 0.8 m cube (m = 2.0 kg, e = 0.85) dropped from (3.60, 0.0, 1.80) m -> near face
-//     at x = 3.20 m (d_box = 3.00 m), initial bottom clearance h0 = 1.40 m above Floor.
+// Fixed sensor mast at x = 0, z = 1.5 m carrying ColorCam, DepthCam, and Lidar at offset -0.2 m
+// along -X (sensor origin at (-0.20, 0.0, 1.50) m looking along -X, yaw = 180 deg, so the default
+// +X/+Y/+Z isometric camera has a completely unobstructed view of Mast, TargetBox, and Wall):
+//   - Floor: top surface at z = 0.0 m extending under Mast and Wall, restitution e = 0.85
+//   - Wall: fixed 0.2 x 6.0 x 4.0 m slab at x = -6.30 m -> near face at x = -6.20 m (d_wall = 6.00 m)
+//   - TargetBox: 0.8 m cube (m = 2.0 kg, e = 0.85) dropped from (-3.60, 0.0, 1.80) m -> near face
+//     at x = -3.20 m (d_box = 3.00 m), initial bottom clearance h0 = 1.40 m above Floor.
 const Z_MAST: f64 = 1.50;
 const X_SENS_OFF: f64 = 0.20;
 const D_BOX: f64 = 3.00;
@@ -47,13 +48,14 @@ pub fn build() -> Project {
 
     let desc = format!(
         "A compact 3D perception scene mounted on a fixed Mast (z = {Z_MAST:.2} m, sensor offset \
-         +{X_SENS_OFF:.2} m along +X) carries three ray-traced Chrono::Sensor components all with \
+         -{X_SENS_OFF:.2} m along -X, looking along -X so the default isometric view is completely \
+         unobstructed) carries three ray-traced Chrono::Sensor components all with \
          store_raw = true at 10 Hz over 1.2 s: a 64 x 48 Color (RGBA) camera (ColorCam, 60 deg \
          FoV), a 64 x 48 Depth camera (DepthCam, 60 deg FoV), and a 61 x 9 spinning 3D LiDAR \
          (Lidar, 50 deg x 24 deg fan, 30 m max range). The sensors observe a fixed background Wall \
-         whose near face sits {D_WALL:.2} m ahead (x = 6.20 m) and a {BOX_L:.1} m bouncing \
+         whose near face sits {D_WALL:.2} m ahead (x = -6.20 m) and a {BOX_L:.1} m bouncing \
          TargetBox (m = 2.0 kg, e = {E_REST:.2}) dropped from z = {Z_BOX0:.2} m at axial distance \
-         {D_BOX:.2} m (near face x = 3.20 m) onto a contact Floor (z = 0, e = {E_REST:.2}, NSC + \
+         {D_BOX:.2} m (near face x = -3.20 m) onto a contact Floor (z = 0, e = {E_REST:.2}, NSC + \
          APGD complementarity contact). Every sensor retains \
          13 raw frames/point clouds in CaseResult::sensor_raw so the Results Sensors tab, 3D LiDAR \
          point-cloud overlay, and Camera PiP populate directly. Analytic check: TargetBox hits \
@@ -87,6 +89,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(mast, box_asset("Mast", [0.0; 3], [0.20, 0.20, 3.0], [0.0; 3]));
+    b.p.comp_mut(mast).unwrap().material = Some("steel_s355".into());
 
     let color_cam = b.add(
         "sens_camera",
@@ -99,10 +102,10 @@ pub fn build() -> Project {
             ("width", i(64)),
             ("height", i(48)),
             ("fov", n(60.0)),
-            ("light", v3(2.0, -3.0, 8.0)),
+            ("light", v3(-2.0, -3.0, 8.0)),
             ("store_raw", yes()),
-            ("offset", v3(X_SENS_OFF, 0.0, 0.0)),
-            ("yaw", n(0.0)),
+            ("offset", v3(-X_SENS_OFF, 0.0, 0.0)),
+            ("yaw", n(180.0)),
             ("pitch", n(0.0)),
         ],
     );
@@ -118,8 +121,8 @@ pub fn build() -> Project {
             ("height", i(48)),
             ("fov", n(60.0)),
             ("store_raw", yes()),
-            ("offset", v3(X_SENS_OFF, 0.0, 0.0)),
-            ("yaw", n(0.0)),
+            ("offset", v3(-X_SENS_OFF, 0.0, 0.0)),
+            ("yaw", n(180.0)),
             ("pitch", n(0.0)),
         ],
     );
@@ -137,8 +140,8 @@ pub fn build() -> Project {
             ("v_min", n(-12.0)),
             ("max_dist", n(30.0)),
             ("store_raw", yes()),
-            ("offset", v3(X_SENS_OFF, 0.0, 0.0)),
-            ("yaw", n(0.0)),
+            ("offset", v3(-X_SENS_OFF, 0.0, 0.0)),
+            ("yaw", n(180.0)),
             ("pitch", n(0.0)),
         ],
     );
@@ -146,7 +149,7 @@ pub fn build() -> Project {
     b.con(depth_cam, "body", mast, "frame");
     b.con(lidar, "body", mast, "frame");
 
-    // Rigid contact floor (top surface at z = 0)
+    // Rigid contact floor extending cleanly beneath both Mast (x = 0) and Wall (x = -6.30 m)
     let floor = b.add(
         "floor",
         "Floor",
@@ -154,9 +157,9 @@ pub fn build() -> Project {
         320.0,
         &[("friction", n(0.4)), ("restitution", n(E_REST))],
     );
-    b.set_geom(floor, box_asset("Floor", [3.5, 0.0, -0.05], [8.0, 6.0, 0.10], [0.0; 3]));
+    b.set_geom(floor, box_asset("Floor", [-3.2, 0.0, -0.05], [8.6, 6.8, 0.10], [0.0; 3]));
 
-    // Bouncing rigid target box whose near face is exactly D_BOX = 3.00 m ahead of the sensors
+    // Bouncing rigid target box whose near face is exactly D_BOX = 3.00 m ahead of the sensors (-X)
     let target = b.add(
         "body",
         "TargetBox",
@@ -164,15 +167,16 @@ pub fn build() -> Project {
         140.0,
         &[
             ("mass", n(2.0)),
-            ("pos", v3(X_SENS_OFF + D_BOX + 0.5 * BOX_L, 0.0, Z_BOX0)),
+            ("pos", v3(-(X_SENS_OFF + D_BOX + 0.5 * BOX_L), 0.0, Z_BOX0)),
             ("collide", yes()),
             ("friction", n(0.4)),
             ("restitution", n(E_REST)),
         ],
     );
     b.set_geom(target, box_asset("TargetBox", [0.0; 3], [BOX_L; 3], [0.0; 3]));
+    b.p.comp_mut(target).unwrap().material = Some("brass_c360".into());
 
-    // Fixed background wall whose near face is exactly D_WALL = 6.00 m ahead of the sensors
+    // Fixed background wall on the -X side (near face at x = -6.20 m, D_WALL = 6.00 m) for unobstructed isometric view
     let wall = b.add(
         "body",
         "Wall",
@@ -183,10 +187,11 @@ pub fn build() -> Project {
             ("mass_mode", ch("Given mass and inertia")),
             ("mass", n(100.0)),
             ("inertia", v3(100.0, 100.0, 100.0)),
-            ("pos", v3(X_SENS_OFF + D_WALL + 0.10, 0.0, 2.0)),
+            ("pos", v3(-(X_SENS_OFF + D_WALL + 0.10), 0.0, 2.0)),
         ],
     );
     b.set_geom(wall, box_asset("Wall", [0.0; 3], [0.20, 6.0, 4.0], [0.0; 3]));
+    b.p.comp_mut(wall).unwrap().material = Some("al_6061_t6".into());
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, CaseParam, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Bubbly upflow of small bubbles in a narrow column with the Eulerian two-fluid model (`fvm_twofluid_2d`): the 'Stokes' drag law against Stokes' terminal velocity
 /// and the drift-flux hold-up, the Schiller-Naumann law, and 'No slip (liquid), free slip (dispersed)' side walls.
@@ -19,10 +19,28 @@ alpha = 0.04538 (100 um) and 0.04704 (50 um); the metric 'hold-up / drift-flux h
 The fourth case turns the side walls to 'No slip (liquid), free slip (dispersed)': the liquid sticks to the walls while the bubbles slide, so the velocity profile is no longer uniform and the closed form (which assumes uniform phases) does not apply; the developed hold-up (upper half) is 0.04468, 1.5 % below the uniform value. \
 The inlet fractions of the cases are the equilibrium ones (otherwise the column needs several transit times to settle). Each case runs in about 2 s.",
     );
-    b.add(
+    let inlet = b.add("cfd_inlet", "SpargerInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.1996 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let probe = b.add("cfd_probe", "ColumnProbe", 100.0, 230.0, &[("pos", v3(0.01, 0.75, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "ColumnDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("depth", n(0.1)),
+            ("fluid", ch("Water (20 °C)")),
+            ("u_inf", f(FnSpec::Const { v: 0.1 })),
+            ("dir", v3(0.0, 1.0, 0.0)),
+        ],
+    );
+    b.set_geom(dom, rect_asset("ColumnDomain", [0.01, 0.5], [0.02, 1.0], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let tf = b.add(
         "fvm_twofluid_2d",
         "Bubble column",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Bubble column")),
@@ -46,7 +64,8 @@ The inlet fractions of the cases are the equilibrium ones (otherwise the column 
             ("boiling", Value::Bool(false)),
         ],
     );
-    b.note(200.0, 60.0, "Stokes slip (rho_c - rho_d) g d^2 / (18 mu) = 5.43 mm/s (100 um), 1.36 mm/s (50 um); hold-up from j_d/alpha - j_c/(1 - alpha) = u_r: 0.04538, 0.04704.");
+    b.con(tf, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Stokes slip (rho_c - rho_d) g d^2 / (18 mu) = 5.43 mm/s (100 um), 1.36 mm/s (50 um); hold-up from j_d/alpha - j_c/(1 - alpha) = u_r: 0.04538, 0.04704.");
     let ns = "No slip (liquid), free slip (dispersed)";
     b.p.cases.cases = vec![
         Case { name: "Stokes, 100 um, free slip".into(), active: true },

@@ -235,7 +235,7 @@ Measured reference (480 VAC → 800 V / 93.75 A, 16 kHz, 0.60 mH / 1.2 Ω, 10 µ
     ];
 
     let p_out_expr = "mean(\"Iout.power (V·I to ground)\", 0.03, 0.08)";
-    let p_grid_expr = "(mean(\"GridA.power delivered\", 0.03, 0.08) + mean(\"GridB.power delivered\", 0.03, 0.08) + mean(\"GridC.power delivered\", 0.03, 0.08))";
+    let p_grid_expr = "((at_time(\"GridA.energy delivered\", 0.08) - at_time(\"GridA.energy delivered\", 0.03)) + (at_time(\"GridB.energy delivered\", 0.08) - at_time(\"GridB.energy delivered\", 0.03)) + (at_time(\"GridC.energy delivered\", 0.08) - at_time(\"GridC.energy delivered\", 0.03))) / 0.05";
     let p_sw_expr = "((0.08 * at_time(\"AFE.total switching loss (average)\", 0.08) - 0.03 * at_time(\"AFE.total switching loss (average)\", 0.03)) + (0.08 * at_time(\"HB1.total switching loss (average)\", 0.08) - 0.03 * at_time(\"HB1.total switching loss (average)\", 0.03)) + (0.08 * at_time(\"HB2.total switching loss (average)\", 0.08) - 0.03 * at_time(\"HB2.total switching loss (average)\", 0.03))) / 0.05";
     let eff_expr = format!("100.0 * {p_out_expr} / ({p_grid_expr} + {p_sw_expr})");
     let thd_expr = "100.0 * thd(\"LgridA.current\", 60.0, 0.03)";

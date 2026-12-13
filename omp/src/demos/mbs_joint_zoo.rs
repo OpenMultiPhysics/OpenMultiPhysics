@@ -1,6 +1,7 @@
 //! Side-by-side 3D joint gallery showcasing seven core multibody joint types.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 // Physical parameters (SI):
@@ -100,6 +101,43 @@ pub fn build() -> Project {
     );
 
     let gnd = b.add("ground", "Ground", 560.0, 420.0, &[]);
+    // Grounded gallery floor (z = 0) and 7 rear support pedestals reaching up to each joint pivot at z = Z0
+    let floor = b.add("floor", "Floor", 560.0, 520.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [3.6, 0.30, -0.04], [8.6, 2.4, 0.08], [0.0; 3]));
+    let stand_geom = b.add_geom(GeometryAsset {
+        name: "JointStand".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Box {
+                center: pv3([0.0, -0.14, 0.5 * Z0]),
+                size: pv3([0.05, 0.05, Z0]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+            geom_union(GeomOp::Box {
+                center: pv3([0.0, -0.07, Z0]),
+                size: pv3([0.05, 0.16, 0.04]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+            geom_union(GeomOp::Box {
+                center: pv3([0.0, -0.10, 0.015]),
+                size: pv3([0.18, 0.18, 0.03]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+        ],
+        ..Default::default()
+    });
+    for k in 0..7 {
+        let st = b.add(
+            "body",
+            &format!("Stand{}", k + 1),
+            80.0 + 160.0 * (k as f32),
+            350.0,
+            &[("fixed", yes()), ("pos", v3((k as f64) * SPACING, 0.0, 0.0))],
+        );
+        b.bind_geom(st, stand_geom);
+        b.p.comp_mut(st).unwrap().material = Some("steel_s355".into());
+    }
+
     let rod_geom = b.add_geom(box_asset("Rod", [0.0; 3], [ROD_L, ROD_W, ROD_W], [0.0; 3]));
     let cube_geom = b.add_geom(box_asset("Cube", [0.0; 3], [0.14, 0.14, 0.14], [0.0; 3]));
 

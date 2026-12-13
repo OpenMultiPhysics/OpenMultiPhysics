@@ -69,10 +69,26 @@ suction peak and trailing-edge downwash.",
     let mesh_h = 0.036;
     let airfoil_pts = naca0012_parametric_polygon(0.40, 0.60, 0.0, 18);
 
+    // 2D wind-tunnel fluid domain wired to NACA0012_Tunnel.fluid (model-map workflow)
+    let dom = b.add(
+        "cfd_domain",
+        "WindTunnelDomain",
+        130.0,
+        180.0,
+        &[
+            ("dim", ch("2D")),
+            ("fluid", ch("Air")),
+            ("rho", n(1.225)),
+            ("nu", n(1.8e-5 / 1.225)),
+            ("u_inf", v3(15.0, 0.0, 0.0)),
+        ],
+    );
+    b.set_geom(dom, rect_asset("WindTunnelBox", [0.5 * tunnel_w, 0.0], [tunnel_w, tunnel_h], 0.0));
+
     let flow = b.add(
         "fvm_flow_2d",
         "NACA0012_Tunnel",
-        280.0,
+        380.0,
         180.0,
         &[
             ("shape", ch("Geometry")),
@@ -101,6 +117,10 @@ suction peak and trailing-edge downwash.",
             ("profile_x", n(1.20)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(flow) {
+        c.size = Some([144.0, 78.0]);
+    }
+    b.con(dom, "objects", flow, "fluid");
 
     let mut tunnel = shell_asset(
         vec![
@@ -122,9 +142,9 @@ suction peak and trailing-edge downwash.",
     b.set_geom(flow, tunnel);
 
     b.note(
-        280.0,
         60.0,
-        "NACA-0012 (c = 0.40 m, U = 15 m/s, Re_c = 4.08e5, k-omega SST): AoA 0 deg (C_L = 0) vs 6 deg (C_L ~ 0.65).",
+        35.0,
+        "NACA-0012 (c = 0.40 m, U = 15 m/s, k-omega SST): WindTunnelDomain -> NACA0012_Tunnel (AoA 0 deg C_L = 0 vs 6 deg C_L ~ 0.65).",
     );
 
     b.p.cases.cases = vec![

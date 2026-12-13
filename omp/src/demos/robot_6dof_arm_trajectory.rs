@@ -107,6 +107,11 @@ pub fn build() -> Project {
     );
 
     let base = b.add("ground", "Base", 60.0, 220.0, &[]);
+    let floor = b.add("floor", "Floor", 60.0, 360.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.40, 0.25, -0.03], [2.4, 2.0, 0.06], [0.0; 3]));
+    let flange = b.add("body", "BasePedestal", 60.0, 290.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(flange, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, 0.025], 0.14));
+    b.p.comp_mut(flange).unwrap().material = Some("steel_s355".into());
 
     let joint_pos = [
         [0.0, 0.0, 0.0],
@@ -141,6 +146,7 @@ pub fn build() -> Project {
         [LT, 0.08, 0.08],
     ];
 
+    let link_mats = ["steel_s355", "al_6061_t6", "steel_aisi304", "al_6061_t6", "steel_s355", "cfrp_t300_epoxy"];
     let mut parent = base;
     for k in 0..6 {
         let jx = 220.0 + 260.0 * (k as f32);
@@ -153,6 +159,7 @@ pub fn build() -> Project {
             &[("mass", n(MASS[k])), ("pos", v3(body_pos[k][0], body_pos[k][1], body_pos[k][2]))],
         );
         b.set_geom(link, box_asset(NAMES[k], [0.0; 3], body_size[k], [0.0; 3]));
+        b.p.comp_mut(link).unwrap().material = Some(link_mats[k].into());
 
         let mot = b.add(
             "motor_rot",

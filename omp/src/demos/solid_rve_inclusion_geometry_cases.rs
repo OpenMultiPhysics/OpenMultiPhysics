@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
 
 /// Glass/epoxy composites at 30 % filler (`solid_rve`): spheres in a cubic array and parallel layers homogenized on a periodic voxel cell, and short fibres
@@ -18,10 +19,32 @@ The case parameters [inc] and [clo] select the inclusion geometry and the closur
 'Short fibres' (aspect ratio 20, a11 = 0.70, a22 = 0.25): the aligned Mori-Tanaka cell has E1 = 20.43 GPa and E2 = 6.17 GPa; averaging over the orientation tensor gives E1 = 11.65 (Linear closure), \
 10.74 (Quadratic) and 11.05 GPa (Hybrid), and the conductivity k11 = 0.395 W/(m K) is the same for all three because it needs only the second-order tensor.",
     );
-    b.add(
+    let cell = b.add(
+        "fe_solid",
+        "UnitCell",
+        280.0,
+        160.0,
+        &[("element", ch("Tetra 10 (corotational)")), ("E", n(3.5e9)), ("nu", n(0.35))],
+    );
+    b.set_geom_mesh(
+        cell,
+        solid_box_asset(
+            [0.0, 0.0, 0.0],
+            [0.01, 0.01, 0.01],
+            vec![all_iface("domain"), plane_iface("base", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0])],
+            0.005,
+        ),
+        ElemShape::Tet10,
+        0.005,
+        0.005,
+        1.3,
+    );
+    let sup = b.add("fixed_support", "PeriodicRef", 100.0, 160.0, &[]);
+    b.con(sup, "to", cell, "base");
+    let analysis = b.add(
         "solid_rve",
         "Glass-epoxy RVE",
-        200.0,
+        500.0,
         160.0,
         &[
             ("inclusion", Value::Param("inc".into())),
@@ -39,7 +62,8 @@ The case parameters [inc] and [clo] select the inclusion geometry and the closur
             ("kf", n(1.0)),
         ],
     );
-    b.note(200.0, 60.0, "Layers: Backus and series / parallel exact; spheres inside Hashin-Shtrikman; short fibres: three closures.");
+    b.con(analysis, "part", cell, "domain");
+    b.note(280.0, 50.0, "Layers: Backus and series / parallel exact; spheres inside Hashin-Shtrikman; short fibres: three closures.");
     let names = ["Spheres", "Layers", "Short fibres, Linear", "Short fibres, Quadratic", "Short fibres, Hybrid"];
     b.p.cases.cases = names.iter().map(|s| Case { name: s.to_string(), active: true }).collect();
     let (sp, la, sf) = ("Spheres (cubic array)", "Layers", "Short fibres (Mori-Tanaka, analytic)");

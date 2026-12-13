@@ -151,6 +151,7 @@ pub fn build() -> Project {
         &[("mass", n(M_TORSO)), ("pos", v3(0.0, 0.0, h0))],
     );
     b.set_geom(torso, box_asset("Torso", [0.0; 3], [0.42, 0.22, 0.09], [0.0; 3]));
+    b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
 
     // Shared leg geometries
     let hip_geom = b.add_geom(box_asset("HipLink", [0.0; 3], [0.05, DY_HIP, 0.05], [0.0; 3]));
@@ -194,6 +195,7 @@ pub fn build() -> Project {
 
         let hip = b.add("body", &format!("{tag}_Hip"), 620.0, y0, &[("mass", n(M_HIP)), ("pos", v3(hip_com[0], hip_com[1], hip_com[2]))]);
         b.bind_geom(hip, hip_geom);
+        b.p.comp_mut(hip).unwrap().material = Some("steel_s355".into());
 
         let thigh = b.add(
             "body",
@@ -207,6 +209,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(thigh, thigh_geom);
+        b.p.comp_mut(thigh).unwrap().material = Some("al_6061_t6".into());
 
         let shin = b.add(
             "body",
@@ -220,6 +223,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(shin, shin_geom);
+        b.p.comp_mut(shin).unwrap().material = Some("cfrp_t300_epoxy".into());
 
         let foot = b.add(
             "body",
@@ -235,6 +239,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(foot, foot_geom);
+        b.p.comp_mut(foot).unwrap().material = Some("natural_rubber_mr".into());
 
         let haa = b.add(
             "motor_rot",

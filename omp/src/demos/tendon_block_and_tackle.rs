@@ -1,6 +1,7 @@
 //! 2:1 multi-roller block-and-tackle hoist using `spatial_tendon`.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -72,6 +73,55 @@ pub fn build() -> Project {
     );
 
     let frame = b.add("ground", "Frame", 380.0, 410.0, &[]);
+    let floor = b.add("floor", "Floor", 380.0, 500.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.45, 0.0, -1.50], [2.2, 1.0, 0.10], [0.0; 3]));
+
+    // Grounded gantry frame posts and overhead crossbar supporting AnchorPost, UpperSheave, and HaulHandle
+    let hoist_frame = b.add("body", "HoistFrame", 100.0, 410.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(
+        hoist_frame,
+        GeometryAsset {
+            name: "HoistFrame".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                // Left and right vertical columns down to Floor (z = -1.45 m)
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.24, 0.0, -0.64]),
+                    size: pv3([0.05, 0.06, 1.62]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([1.22, 0.0, -0.64]),
+                    size: pv3([0.05, 0.06, 1.62]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                // Overhead beam connecting both posts above AnchorPost and UpperSheave
+                geom_union(GeomOp::Box {
+                    center: pv3([0.49, 0.0, 0.17]),
+                    size: pv3([1.51, 0.06, 0.05]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                // Hanger drops to AnchorPost (-0.08, 0, 0) and UpperSheave (+0.16, 0, 0)
+                geom_union(GeomOp::Box {
+                    center: pv3([-R_SHEAVE, 0.0, 0.085]),
+                    size: pv3([0.04, 0.04, 0.17]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([2.0 * R_SHEAVE, 0.05, 0.085]),
+                    size: pv3([0.04, 0.015, 0.17]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([2.0 * R_SHEAVE, -0.05, 0.085]),
+                    size: pv3([0.04, 0.015, 0.17]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(hoist_frame).unwrap().material = Some("steel_s355".into());
 
     // Fixed overhead dead-end anchor at (-R, 0, 0)
     let anchor_post = b.add(
@@ -86,6 +136,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(anchor_post, box_asset("AnchorPost", [0.0; 3], [0.05, 0.08, 0.05], [0.0; 3]));
+    b.p.comp_mut(anchor_post).unwrap().material = Some("steel_aisi304".into());
 
     // Fixed upper redirection sheave at (+2R, 0, 0), radius R = 0.08 m, axis +Y
     let upper_sheave = b.add(
@@ -103,6 +154,7 @@ pub fn build() -> Project {
         upper_sheave,
         cyl_asset("UpperSheave", [0.0, -0.04, 0.0], [0.0, 0.04, 0.0], R_SHEAVE),
     );
+    b.p.comp_mut(upper_sheave).unwrap().material = Some("al_6061_t6".into());
 
     // Suspended 10 kg load integrated with the moving lower sheave (radius R = 0.08 m, axis +Y)
     let load_block = b.add(
@@ -116,6 +168,7 @@ pub fn build() -> Project {
         load_block,
         cyl_asset("LoadBlock", [0.0, -0.05, 0.0], [0.0, 0.05, 0.0], R_SHEAVE),
     );
+    b.p.comp_mut(load_block).unwrap().material = Some("brass_c360".into());
 
     // Horizontal haul handle sliding along +X at z = +R (exact top tangent of UpperSheave)
     let haul_handle = b.add(
@@ -126,6 +179,7 @@ pub fn build() -> Project {
         &[("mass", n(M_HAUL)), ("pos", v3(X_HAUL0, 0.0, R_SHEAVE))],
     );
     b.set_geom(haul_handle, box_asset("HaulHandle", [0.0; 3], [0.06, 0.06, 0.06], [0.0; 3]));
+    b.p.comp_mut(haul_handle).unwrap().material = Some("al_6061_t6".into());
 
     // Vertical prismatic guide for LoadBlock
     let load_guide = b.add(
@@ -182,7 +236,7 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.integrator = Integrator::Hht;
     s.gravity = [0.0, 0.0, -G];
-    s.t_end = 2.40;
+    s.t_end = 1.90;
     s.dt = 5e-4;
     s.out_dt = 0.01;
     b.p

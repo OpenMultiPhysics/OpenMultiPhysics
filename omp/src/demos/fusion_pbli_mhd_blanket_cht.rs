@@ -1,8 +1,9 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, RegionTag};
 use crate::materials::{MaterialAppearance, PropLaw, find_builtin_material};
-use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Liquid-metal Pb-17Li breeding blanket MHD duct conjugate heat transfer (`mhd_blanket_duct`)
 /// at $B = 5\,\text{T}$ ($Ha \approx 5300 \gg 100$) with 2D cross-section $(u, b_x)$ solver
@@ -36,19 +37,21 @@ pub fn build() -> Project {
 
     b.note(
         60.0,
-        40.0,
-        "Pb-17Li liquid-metal blanket duct at B = 5 T (Ha ~ 5300): Shercliff/Hunt MHD pressure drop, axial CHT T_bulk(x)/T_wall(x), and 2D (u, b_x) cross-section field.",
+        35.0,
+        "Pb-17Li blanket duct at B = 5 T (Ha ~ 5300): BlanketFirstWall + TFCoils + FirstWallFlux + CoolantInlet + PbLiChannel -> PbLiBlanketDuct.",
     );
 
-    // Register authentic PBR materials for RAFM blanket steel, silver-mercury Pb-17Li liquid metal & copper TF coils
+    // Register authentic PBR materials: semi-transparent cutaway RAFM blanket steel, Pb-17Li liquid metal & copper TF coils
     if let Some(mut steel) = find_builtin_material("steel_aisi304") {
         steel.id = "rafm_blanket_steel".into();
-        steel.name = "Brushed RAFM Ferritic Blanket Steel".into();
-        steel.color = [176, 184, 194, 255];
+        steel.name = "Brushed RAFM Ferritic Blanket Steel (Cutaway)".into();
+        steel.color = [176, 184, 194, 92];
         steel.appearance = Some(MaterialAppearance {
-            color: [176, 184, 194, 255],
-            metallic: 0.88,
-            roughness: 0.26,
+            color: [176, 184, 194, 92],
+            metallic: 0.82,
+            roughness: 0.24,
+            opacity: 0.32,
+            transmission: 0.45,
             ..Default::default()
         });
         b.p.materials.push(steel);
@@ -73,11 +76,180 @@ pub fn build() -> Project {
         b.p.materials.push(cu);
     }
 
+    // 1. RAFM ferritic steel blanket duct shell (semi-transparent cutaway so Pb-17Li core is visible)
+    let wall = b.add(
+        "fe_solid",
+        "BlanketFirstWall",
+        140.0,
+        210.0,
+        &[
+            ("physics", ch("Thermo-elastic (multiphysics)")),
+            ("element", ch("Tetra 4 (corotational)")),
+            ("E", n(200.0e9)),
+            ("nu", n(0.30)),
+            ("rho", n(7800.0)),
+            ("k", n(30.0)),
+            ("cp", n(520.0)),
+            ("alpha", n(1.15e-5)),
+            ("T0", n(600.0)),
+            ("gravity", no()),
+        ],
+    );
+    let mut wall_feats: Vec<GeomFeature> = Vec::new();
+    let mut push_wall = |name: &str, shape: GeomOp| {
+        let id = (wall_feats.len() + 1) as u32;
+        wall_feats.push(GeomFeature {
+            id,
+            name: name.into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape,
+        });
+    };
+    push_wall("FirstWallPlate", GeomOp::Box { center: pv3([1.0, 0.0, 0.058]), size: pv3([2.0, 0.124, 0.014]), rot_deg: pv3([0.0; 3]) });
+    push_wall("BackWallPlate", GeomOp::Box { center: pv3([1.0, 0.0, -0.058]), size: pv3([2.0, 0.124, 0.014]), rot_deg: pv3([0.0; 3]) });
+    push_wall("SideWallNegY", GeomOp::Box { center: pv3([1.0, -0.058, 0.0]), size: pv3([2.0, 0.014, 0.116]), rot_deg: pv3([0.0; 3]) });
+    push_wall("SideWallPosY", GeomOp::Box { center: pv3([1.0, 0.058, 0.0]), size: pv3([2.0, 0.014, 0.116]), rot_deg: pv3([0.0; 3]) });
+    push_wall("InletFlange", GeomOp::Box { center: pv3([0.012, 0.0, 0.0]), size: pv3([0.024, 0.170, 0.170]), rot_deg: pv3([0.0; 3]) });
+    push_wall("OutletFlange", GeomOp::Box { center: pv3([1.988, 0.0, 0.0]), size: pv3([0.024, 0.170, 0.170]), rot_deg: pv3([0.0; 3]) });
+    push_wall("InletManifoldPipe", GeomOp::Cylinder { a: pv3([-0.14, 0.0, 0.0]), b: pv3([0.0, 0.0, 0.0]), radius: pnum(0.044) });
+    push_wall("OutletManifoldPipe", GeomOp::Cylinder { a: pv3([2.0, 0.0, 0.0]), b: pv3([2.14, 0.0, 0.0]), radius: pnum(0.044) });
+    let wall_next_id = (wall_feats.len() + 1) as u32;
+    let wall_asset = GeometryAsset {
+        name: "BlanketFirstWallCAD".into(),
+        dim: GeomDim::D3,
+        features: wall_feats,
+        interfaces: vec![all_iface("duct")],
+        next_feature_id: wall_next_id,
+        ..Default::default()
+    };
+    b.set_geom_mesh(wall, wall_asset, ElemShape::Tet4, 0.05, 0.02, 1.3);
+    if let Some(c) = b.p.comp_mut(wall) {
+        c.material = Some("rafm_blanket_steel".into());
+    }
+
+    // 2. Silver-mercury Pb-17Li liquid-metal flow core (2.0 m x 0.10 x 0.10 m) with inlet/outlet diffuser cones
+    let pbli_ch = b.add(
+        "cfd_domain",
+        "PbLiChannel",
+        620.0,
+        210.0,
+        &[
+            ("dim", ch("3D")),
+            ("fluid", ch("Custom")),
+            ("rho", n(9806.0)),
+            ("nu", n(1.97e-7)),
+        ],
+    );
+    let mut pbli_feats: Vec<GeomFeature> = Vec::new();
+    let mut push_pbli = |name: &str, shape: GeomOp| {
+        let id = (pbli_feats.len() + 1) as u32;
+        pbli_feats.push(GeomFeature {
+            id,
+            name: name.into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape,
+        });
+    };
+    push_pbli("PbLiLiquidCore", GeomOp::Box { center: pv3([1.0, 0.0, 0.0]), size: pv3([2.02, 0.100, 0.100]), rot_deg: pv3([0.0; 3]) });
+    push_pbli("PbLiInletJet", GeomOp::Cone { a: pv3([-0.16, 0.0, 0.0]), b: pv3([0.0, 0.0, 0.0]), ra: pnum(0.036), rb: pnum(0.048) });
+    push_pbli("PbLiOutletJet", GeomOp::Cone { a: pv3([2.0, 0.0, 0.0]), b: pv3([2.16, 0.0, 0.0]), ra: pnum(0.048), rb: pnum(0.036) });
+    let pbli_next_id = (pbli_feats.len() + 1) as u32;
+    let pbli_asset = GeometryAsset {
+        name: "PbLiFlowCoreCAD".into(),
+        dim: GeomDim::D3,
+        features: pbli_feats,
+        next_feature_id: pbli_next_id,
+        ..Default::default()
+    };
+    b.set_geom(pbli_ch, pbli_asset);
+    if let Some(c) = b.p.comp_mut(pbli_ch) {
+        c.material = Some("pbli_liquid_metal".into());
+    }
+
+    // 3. Copper B_z = 5 T transverse-field Helmholtz magnet coil pairs above & below the Hartmann walls
+    let tf_coils = b.add(
+        "mag_magnet",
+        "TFCoils",
+        380.0,
+        90.0,
+        &[
+            ("grade", ch("Custom")),
+            ("Br", n(5.0)),
+            ("mu_rec", n(1.0)),
+        ],
+    );
+    let mut coil_feats: Vec<GeomFeature> = Vec::new();
+    for (k, (cx, cz)) in [
+        (0.45, 0.115),
+        (0.45, -0.115),
+        (1.00, 0.115),
+        (1.00, -0.115),
+        (1.55, 0.115),
+        (1.55, -0.115),
+    ]
+    .iter()
+    .enumerate()
+    {
+        coil_feats.push(GeomFeature {
+            id: (k + 1) as u32,
+            name: match k {
+                0 => "TFCoilTop1",
+                1 => "TFCoilBot1",
+                2 => "TFCoilTop2",
+                3 => "TFCoilBot2",
+                4 => "TFCoilTop3",
+                _ => "TFCoilBot3",
+            }
+            .into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape: GeomOp::Torus {
+                center: pv3([*cx, 0.0, *cz]),
+                axis: pv3([0.0, 0.0, 1.0]),
+                major: pnum(0.185),
+                minor: pnum(0.020),
+            },
+        });
+    }
+    let coil_next_id = (coil_feats.len() + 1) as u32;
+    let coil_asset = GeometryAsset {
+        name: "TFHelmholtzCoilsCAD".into(),
+        dim: GeomDim::D3,
+        features: coil_feats,
+        next_feature_id: coil_next_id,
+        ..Default::default()
+    };
+    b.set_geom(tf_coils, coil_asset);
+    if let Some(c) = b.p.comp_mut(tf_coils) {
+        c.material = Some("cu_c11000".into());
+    }
+
+    // 4. First-wall surface heat load (280 kW = 350 kW/m^2 * 0.40 m * 2.0 m) & 600 K coolant inlet temperature
+    let fw_flux = b.add(
+        "th_heat_source",
+        "FirstWallFlux",
+        280.0,
+        345.0,
+        &[("P", fc(2.8e5))],
+    );
+    let inlet_temp = b.add(
+        "th_temperature",
+        "CoolantInlet",
+        480.0,
+        345.0,
+        &[("T", fc(600.0))],
+    );
+
     let duct = b.add(
         "mhd_blanket_duct",
         "PbLiBlanketDuct",
-        320.0,
-        200.0,
+        380.0,
+        210.0,
         &[
             ("fluid", ch("Pb-17Li")),
             ("b_field", n(5.0)),
@@ -93,81 +265,15 @@ pub fn build() -> Project {
             ("solve_2d_profile", yes()),
         ],
     );
-
-    // Multi-feature, multi-region 3D CAD blanket module: RAFM first-wall flanged duct, Pb-17Li core & 5 T copper TF coils
-    let mut feats: Vec<GeomFeature> = Vec::new();
-    let mut push_feat = |name: &str, region: &str, shape: GeomOp| {
-        let id = (feats.len() + 1) as u32;
-        feats.push(GeomFeature {
-            id,
-            name: name.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: Some(region.into()),
-            shape,
-        });
-    };
-    // RAFM ferritic steel blanket duct shell (2.0 m axial length, 0.12 x 0.12 m outer envelope, flanged headers & ribs)
-    push_feat("FirstWallPlate", "RAFM_FirstWall", GeomOp::Box { center: pv3([1.0, 0.0, 0.058]), size: pv3([2.0, 0.124, 0.014]), rot_deg: pv3([0.0; 3]) });
-    push_feat("BackWallPlate", "RAFM_FirstWall", GeomOp::Box { center: pv3([1.0, 0.0, -0.058]), size: pv3([2.0, 0.124, 0.014]), rot_deg: pv3([0.0; 3]) });
-    push_feat("SideWallNegY", "RAFM_FirstWall", GeomOp::Box { center: pv3([1.0, -0.058, 0.0]), size: pv3([2.0, 0.014, 0.116]), rot_deg: pv3([0.0; 3]) });
-    push_feat("SideWallPosY", "RAFM_FirstWall", GeomOp::Box { center: pv3([1.0, 0.058, 0.0]), size: pv3([2.0, 0.014, 0.116]), rot_deg: pv3([0.0; 3]) });
-    push_feat("InletFlange", "RAFM_FirstWall", GeomOp::Box { center: pv3([0.012, 0.0, 0.0]), size: pv3([0.024, 0.170, 0.170]), rot_deg: pv3([0.0; 3]) });
-    push_feat("OutletFlange", "RAFM_FirstWall", GeomOp::Box { center: pv3([1.988, 0.0, 0.0]), size: pv3([0.024, 0.170, 0.170]), rot_deg: pv3([0.0; 3]) });
-    push_feat("InletManifoldPipe", "RAFM_FirstWall", GeomOp::Cylinder { a: pv3([-0.14, 0.0, 0.0]), b: pv3([0.0, 0.0, 0.0]), radius: pnum(0.044) });
-    push_feat("OutletManifoldPipe", "RAFM_FirstWall", GeomOp::Cylinder { a: pv3([2.0, 0.0, 0.0]), b: pv3([2.14, 0.0, 0.0]), radius: pnum(0.044) });
-
-    // Silver-mercury Pb-17Li liquid-metal flow core (2.0 m x 0.10 x 0.10 m) with inlet/outlet diffuser cones
-    push_feat("PbLiLiquidCore", "PbLi_LiquidMetal", GeomOp::Box { center: pv3([1.0, 0.0, 0.0]), size: pv3([2.02, 0.100, 0.100]), rot_deg: pv3([0.0; 3]) });
-    push_feat("PbLiInletJet", "PbLi_LiquidMetal", GeomOp::Cone { a: pv3([-0.16, 0.0, 0.0]), b: pv3([0.0, 0.0, 0.0]), ra: pnum(0.036), rb: pnum(0.048) });
-    push_feat("PbLiOutletJet", "PbLi_LiquidMetal", GeomOp::Cone { a: pv3([2.0, 0.0, 0.0]), b: pv3([2.16, 0.0, 0.0]), ra: pnum(0.048), rb: pnum(0.036) });
-
-    // Copper B_z = 5 T transverse-field Helmholtz magnet coil pairs above & below the Hartmann walls
-    for (k, (cx, cz)) in [
-        (0.45, 0.115),
-        (0.45, -0.115),
-        (1.00, 0.115),
-        (1.00, -0.115),
-        (1.55, 0.115),
-        (1.55, -0.115),
-    ]
-    .iter()
-    .enumerate()
-    {
-        push_feat(
-            match k {
-                0 => "TFCoilTop1",
-                1 => "TFCoilBot1",
-                2 => "TFCoilTop2",
-                3 => "TFCoilBot2",
-                4 => "TFCoilTop3",
-                _ => "TFCoilBot3",
-            },
-            "TF_Coils",
-            GeomOp::Torus {
-                center: pv3([*cx, 0.0, *cz]),
-                axis: pv3([0.0, 0.0, 1.0]),
-                major: pnum(0.185),
-                minor: pnum(0.020),
-            },
-        );
+    if let Some(c) = b.p.comp_mut(duct) {
+        c.size = Some([144.0, 82.0]);
     }
 
-    let next_feature_id = (feats.len() + 1) as u32;
-    let duct_asset = GeometryAsset {
-        name: "PbLiBlanketDuct".into(),
-        dim: GeomDim::D3,
-        features: feats,
-        regions: vec![
-            RegionTag { name: "RAFM_FirstWall".into(), color: Some([176, 184, 194]), note: "Brushed RAFM ferritic steel first-wall duct".into() },
-            RegionTag { name: "PbLi_LiquidMetal".into(), color: Some([168, 182, 198]), note: "Eutectic Pb-17Li liquid metal core".into() },
-            RegionTag { name: "TF_Coils".into(), color: Some([212, 128, 78]), note: "5 T copper toroidal-field magnet coils".into() },
-        ],
-        next_feature_id,
-        ..Default::default()
-    };
-    b.set_geom(duct, duct_asset);
-    b.p.comp_mut(duct).unwrap().material = Some("rafm_blanket_steel".into());
+    b.con(wall, "duct", duct, "duct");
+    b.con(tf_coils, "domain", duct, "magnetic");
+    b.con(pbli_ch, "objects", duct, "fluid");
+    b.con(fw_flux, "node", duct, "thermal");
+    b.con(inlet_temp, "node", duct, "thermal");
 
     b.p.cases.cases = vec![
         Case { name: "Insulating walls (Shercliff, c_H = 0)".into(), active: true },

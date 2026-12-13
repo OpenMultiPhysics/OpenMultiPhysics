@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Turbulent backward-facing step of Driver & Seegmiller (1985) with the native finite-volume flow
 /// solver (`fvm_flow_2d`, steady SIMPLEC, k-ω SST, automatic wall treatment, 3 170 cells).
@@ -19,10 +19,36 @@ intensity. Check: the metric 'reattachment length x_r / h' is about 6.5 (measure
 changes sign there. Converges in about 360 SIMPLEC iterations. Raise 'Cells across the step' to 30 (12 700 cells, about 1 060 iterations, \
 35 s, x_r about 6.7 h) for the mesh study.",
     );
-    b.add(
+    let mu_air = 1.2 * 44.2 * 0.0127 / 37400.0;
+    let inlet = b.add(
+        "cfd_inlet",
+        "InletFlow",
+        100.0,
+        120.0,
+        &[("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
+    let probe = b.add("cfd_probe", "WakeProbe", 100.0, 230.0, &[("pos", v3(0.0508, 0.00635, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "StepDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.2)),
+            ("nu", n(mu_air / 1.2)),
+            ("u_inf", f(FnSpec::Const { v: 44.2 })),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("StepDomain", [0.1651, 0.05715], [0.4318, 0.1143], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let fvm = b.add(
         "fvm_flow_2d",
         "Step",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Backward-facing step")),
@@ -32,7 +58,7 @@ changes sign there. Converges in about 360 SIMPLEC iterations. Raise 'Cells acro
             ("l_down", n(0.381)),
             ("n_step", i(15)),
             ("rho", n(1.2)),
-            ("mu", n(1.2 * 44.2 * 0.0127 / 37400.0)),
+            ("mu", n(mu_air)),
             ("turbulence", ch("k-ω SST")),
             ("wall_treat", ch("Automatic (wall functions)")),
             ("u_in", n(44.2)),
@@ -48,7 +74,8 @@ changes sign there. Converges in about 360 SIMPLEC iterations. Raise 'Cells acro
             ("profile_x", n(0.0508)),
         ],
     );
-    b.note(200.0, 60.0, "Re_h = 37 400, expansion 9/8. Reattachment about 6.5 h (measured 6.26 h).");
+    b.con(fvm, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Re_h = 37 400, expansion 9/8. Reattachment about 6.5 h (measured 6.26 h).");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

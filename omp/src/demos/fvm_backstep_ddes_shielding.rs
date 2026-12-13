@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Scale-resolving DDES-shielded hybrid RANS-LES versus unsteady RANS behind a backward-facing step (Driver & Seegmiller
 /// geometry, shortened outlet): two transient `fvm_flow_2d` components with k-ω SST, one in RANS mode
@@ -58,9 +58,39 @@ reattachment length or turbulence statistics, which need a 3D mesh and synthetic
             ("store_fields", b(true)),
         ]
     };
-    bld.add("fvm_flow_2d", "Step URANS", 160.0, 160.0, &params("RANS"));
-    bld.add("fvm_flow_2d", "Step DDES", 400.0, 160.0, &params("DDES shielding"));
-    bld.note(280.0, 60.0, "Same step, mesh and time step; compare f_s, nu_t and the probe velocity of URANS and the DDES-shielded run.");
+    let dom = bld.add(
+        "cfd_domain",
+        "StepDomain",
+        240.0,
+        200.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.2)),
+            ("nu", n(1.8011e-5 / 1.2)),
+            ("u_inf", f(FnSpec::Const { v: 44.2 })),
+            ("bc_x", ch("Far field (free stream)")),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    bld.set_geom(dom, rect_asset("StepDomain", [0.1016, 0.05715], [0.3048, 0.1143], 0.0));
+    let inlet = bld.add(
+        "cfd_inlet",
+        "StepInlet",
+        80.0,
+        200.0,
+        &[
+            ("mode", ch("Gas jet")),
+            ("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })),
+            ("T", f(FnSpec::Const { v: 293.15 })),
+        ],
+    );
+    let urans = bld.add("fvm_flow_2d", "Step URANS", 480.0, 120.0, &params("RANS"));
+    let ddes = bld.add("fvm_flow_2d", "Step DDES", 480.0, 280.0, &params("DDES shielding"));
+    bld.con(inlet, "domain", dom, "objects");
+    bld.con(urans, "fluid", dom, "objects");
+    bld.con(ddes, "fluid", dom, "objects");
+    bld.note(280.0, 40.0, "Same step, mesh and time step; compare f_s, nu_t and the probe velocity of URANS and the DDES-shielded run.");
     let s = &mut bld.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 6e-3;

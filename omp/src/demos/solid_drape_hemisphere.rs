@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::GeomOp;
 use crate::model::{Project, StudyKind, Value};
 
 /// Fishnet draping over a hemisphere.
@@ -10,10 +11,35 @@ pub fn build() -> Project {
         "Woven ply draped over a hemisphere - fishnet shear angles and draped laminate stiffness",
         "A woven carbon ply (yarn cell 6.25 mm) is draped over a hemispherical tool of radius 100 mm from the pole, warp along x (Fabric draping, fishnet algorithm). The fabric must shear to follow the double curvature: 0 deg on the warp and weft generators, up to 48 deg near the rim on the diagonals. Analytic check: on a sphere the continuous Chebyshev net satisfies (s f')' = cos f with s = K u v; the node shear angles follow it within 0.07 deg over 379 nodes (curves 'shear on the diagonal'). In the most sheared element the [0/90/90/0] laminate turns quasi-angle-ply: A12 rises from 2.8 to 25.1 MN/m and the thickness from 1.00 to 1.50 mm (plies thicken as 1/cos(gamma)). Fields on the dome: shear angle, warp angle, thickness factor and A11.",
     );
-    b.add(
+    let ply = b.add(
+        "fe_shell",
+        "WovenPly",
+        280.0,
+        160.0,
+        &[
+            ("element", ch("Reissner shell (4-node)")),
+            ("t", n(0.001)),
+            ("material", ch("Orthotropic")),
+            ("Ex", n(147.0e9)),
+            ("Ey", n(10.3e9)),
+            ("nuxy", n(0.27)),
+            ("Gxy", n(7.0e9)),
+        ],
+    );
+    b.set_geom(
+        ply,
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([0.0, 0.0]), size: pv2([0.2, 0.2]), angle_deg: pnum(0.0) })],
+            vec![all_iface("domain"), near_iface("seed", [0.0, 0.0, 0.0])],
+            0.025,
+        ),
+    );
+    let sup = b.add("fixed_support", "SeedAnchor", 100.0, 160.0, &[]);
+    b.con(sup, "to", ply, "seed");
+    let analysis = b.add(
         "solid_drape",
         "Dome ply",
-        200.0,
+        500.0,
         160.0,
         &[
             ("surface", ch("Hemisphere")),
@@ -31,7 +57,8 @@ pub fn build() -> Project {
             ("thickness_corr", yes()),
         ],
     );
-    b.note(200.0, 60.0, "Ply draped over R = 100 mm dome: shear up to 48 deg, matches the Chebyshev net within 0.07 deg.");
+    b.con(analysis, "part", ply, "domain");
+    b.note(280.0, 50.0, "Ply draped over R = 100 mm dome: shear up to 48 deg, matches the Chebyshev net within 0.07 deg.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

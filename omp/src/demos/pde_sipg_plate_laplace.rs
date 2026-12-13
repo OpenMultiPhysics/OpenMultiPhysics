@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Steady conduction in a stainless-steel plate (0.4 m × 0.2 m, k = 15 W/(m·K)) with three edges at
 /// 300 K and a sinusoidal temperature on the top edge, solved with the symmetric interior-penalty
@@ -24,6 +25,16 @@ Analytic check (separation of variables): T = 300 + 50 sin(pi x/L) sinh(pi y/L)/
 inflows add up to -1635.50 W (the SIPG boundary fluxes conserve energy to round-off: 'balance error' about 1e-12). \
 Switch the scheme to Continuous Galerkin to compare: both converge to the same field, the dG one with small jumps between cells.",
     );
+    let part = b.add("fe_solid", "SteelPlate", 140.0, 160.0, &[("physics", ch("Thermal (multiphysics)")), ("k", n(15.0))]);
+    b.set_geom_mesh(
+        part,
+        solid_box_asset([0.0, 0.0, 0.0], [0.4, 0.2, 0.05], vec![all_iface("domain")], 0.05),
+        ElemShape::Tet4,
+        0.05,
+        0.05,
+        1.3,
+    );
+    let sink = b.add("th_temperature", "EdgeTemp", 380.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let mut params: Vec<(&str, Value)> = vec![
         ("shape", ch("Rectangle")),
         ("lx", n(0.4)),
@@ -43,8 +54,10 @@ Switch the scheme to Continuous Galerkin to compare: both converge to the same f
         params.push((bc, ch("Dirichlet")));
         params.push((val, txt(v)));
     }
-    b.add("pde_field_2d", "Plate", 200.0, 160.0, &params);
-    b.note(200.0, 60.0, "Steel plate 0.4 m x 0.2 m, top edge 300 + 50 sin(pi x/0.4) K, other edges 300 K. Centre: 318.874 K; top heat inflow 1635.50 W/m.");
+    let pde = b.add("pde_field_2d", "Plate", 380.0, 160.0, &params);
+    b.con(pde, "part", part, "domain");
+    b.con(pde, "thermal", sink, "node");
+    b.note(260.0, 50.0, "Steel plate 0.4 m x 0.2 m, top edge 300 + 50 sin(pi x/0.4) K, other edges 300 K. Centre: 318.874 K; top heat inflow 1635.50 W/m.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

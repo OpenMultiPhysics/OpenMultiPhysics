@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Unified green-hydrogen electrochemistry study combining a Doyle–Fuller–Newman P2D NMC Li-ion
 /// buffer cell (`echem_p2d_cell`), a PEM water electrolyzer stack (`echem_fuel_cell`, PEMWE),
@@ -33,12 +33,12 @@ pub fn build() -> Project {
 
     b.note(
         60.0,
-        40.0,
-        "Green H2 + Li-ion buffer electrochemistry suite: P2D NMC battery transient (1C vs 2C cases), PEMWE electrolyzer & PEMFC backup polarization + 1D channel profiles.",
+        35.0,
+        "Green H2 + Li-ion buffer suite: BufferLiIonP2D, PEMElectrolyzer, and PEMFuelCell tied to DCBusResistor/DCBusGnd, H2/Air gas reservoirs, and thermal loops.",
     );
 
     // Add P2D cell first so its multi-step time axis sets the CaseResult time vector cleanly
-    b.add(
+    let batt = b.add(
         "echem_p2d_cell",
         "BufferLiIonP2D",
         180.0,
@@ -59,10 +59,10 @@ pub fn build() -> Project {
         ],
     );
 
-    b.add(
+    let pemwe = b.add(
         "echem_fuel_cell",
         "PEMElectrolyzer",
-        440.0,
+        460.0,
         220.0,
         &[
             ("tech", ch("PEMWE")),
@@ -81,10 +81,10 @@ pub fn build() -> Project {
         ],
     );
 
-    b.add(
+    let pemfc = b.add(
         "echem_fuel_cell",
         "PEMFuelCell",
-        700.0,
+        740.0,
         220.0,
         &[
             ("tech", ch("PEMFC")),
@@ -102,6 +102,61 @@ pub fn build() -> Project {
             ("run_1d_channel", yes()),
         ],
     );
+    for id in [batt, pemwe, pemfc] {
+        if let Some(c) = b.p.comp_mut(id) {
+            c.size = Some([138.0, 76.0]);
+        }
+    }
+
+    // Shared DC electrical bus load and ground reference
+    let dc_bus = b.add("el_resistor", "DCBusResistor", 460.0, 360.0, &[("r", n(0.05))]);
+    let dc_gnd = b.add("el_ground", "DCBusGnd", 600.0, 360.0, &[]);
+    b.con(batt, "elec", dc_bus, "p");
+    b.con(pemwe, "elec", dc_bus, "p");
+    b.con(pemfc, "elec", dc_bus, "p");
+    b.con(dc_bus, "n", dc_gnd, "p");
+
+    // Matched anode/cathode gas reservoirs for PEMWE (1 bar O2 anode, 30 bar H2 cathode) & PEMFC (2 bar H2/Air)
+    let we_anode = b.add(
+        "gas_ambient",
+        "WaterAnodeFeed",
+        380.0,
+        95.0,
+        &[("p", fc(101_325.0)), ("T", fc(343.15))],
+    );
+    let we_cathode = b.add(
+        "gas_ambient",
+        "H2CathodeHeader",
+        540.0,
+        95.0,
+        &[("p", fc(3_000_000.0)), ("T", fc(343.15))],
+    );
+    let fc_anode = b.add(
+        "gas_ambient",
+        "H2AnodeTank",
+        660.0,
+        95.0,
+        &[("p", fc(200_000.0)), ("T", fc(353.15))],
+    );
+    let fc_cathode = b.add(
+        "gas_ambient",
+        "AirCathode",
+        820.0,
+        95.0,
+        &[("p", fc(200_000.0)), ("T", fc(353.15))],
+    );
+    b.con(we_anode, "node", pemwe, "gas");
+    b.con(we_cathode, "node", pemwe, "gas");
+    b.con(fc_anode, "node", pemfc, "gas");
+    b.con(fc_cathode, "node", pemfc, "gas");
+
+    // Matched thermal-management coolant loops (298.15 K battery, 343.15 K PEMWE, 353.15 K PEMFC)
+    let t_batt = b.add("th_temperature", "BatteryCoolantLoop", 180.0, 360.0, &[("T", fc(298.15))]);
+    let t_pemwe = b.add("th_temperature", "ElectrolyzerThermalLoop", 340.0, 360.0, &[("T", fc(343.15))]);
+    let t_pemfc = b.add("th_temperature", "FuelCellThermalLoop", 740.0, 360.0, &[("T", fc(353.15))]);
+    b.con(t_batt, "node", batt, "thermal");
+    b.con(t_pemwe, "node", pemwe, "thermal");
+    b.con(t_pemfc, "node", pemfc, "thermal");
 
     b.p.cases.cases = vec![
         Case { name: "Nominal 1C buffer discharge".into(), active: true },

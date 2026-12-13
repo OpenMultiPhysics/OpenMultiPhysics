@@ -7,6 +7,7 @@ use crate::biomed::bioheat::{BioheatMaterial, steady_planar_analytical};
 use crate::biomed::dep::{DepMedium, DepParticle, EPS0, crossover_frequencies_hz};
 use crate::fe::ElemShape;
 use crate::geom::{GeomDim, GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset};
+use crate::materials::{MaterialAppearance, find_builtin_material};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -34,7 +35,7 @@ pub fn build() -> Project {
     let med = DepMedium { sigma_s_m: 0.055, ..Default::default() };
     let f_xo = crossover_frequencies_hz(&cell, &med, 100.0, 5.0e8);
     let mat_bio = BioheatMaterial::default();
-    let t_center_k = steady_planar_analytical(0.02, 0.04, &mat_bio, 2.5e4, 310.15, 310.15);
+    let t_center_k = steady_planar_analytical(0.2e-3, 0.4e-3, &mat_bio, 2.5e7, 310.15, 310.15);
 
     // Analytic Pohl DEP Stokes drift velocity: v_DEP = r^2 * eps_0 * eps_r_m * Re[f_CM] * grad(|E|^2) / (3 * mu)
     let r_cell = 6.2e-6;
@@ -58,11 +59,12 @@ pub fn build() -> Project {
          viable cells (positive DEP, Re[f_CM] = +{cml:.2}) drift at v_DEP = +{vl:.2} mm/s into the \
          upper (+y) collection branch, while lysed/dead cells (negative DEP, Re[f_CM] = {cmd:.2}) \
          repel at v_DEP = {vd:.2} mm/s into the lower (-y) waste outlet. \
-         Middle lane (3D electrostatics): 20 x 10 x 4 mm buffer channel (Tetra 4_P, eps_r = 78, \
-         10 V drive vs. ground electrode; mammalian single-shell first crossover f_xo1 = {fxo:.1} kHz). \
-         Bottom lane (3D bioheat): 40 x 20 x 20 mm perfused tissue substrate (Tetra 4_P thermal) \
-         under Q_ext = 25 kW/m^3 RF/Joule deposition with arterial boundary T_a = 310.15 K \
-         (1D steady Dirichlet peak T(L/2) = {t0:.2} K).",
+         Middle lane (3D electrostatics): matched 1.2 x 0.4 x 0.2 mm PDMS-housed buffer channel \
+         (Tetra 4_P, eps_r = 78, 10 V drive vs. ground electrode; mammalian single-shell first \
+         crossover f_xo1 = {fxo:.1} kHz), positioned beside the flow channel with zero overlap. \
+         Bottom lane (3D bioheat): matched 1.2 x 0.4 x 0.2 mm perfused micro-tissue substrate \
+         (Tetra 4_P thermal) under Q_ext = 25 MW/m^3 localized RF/Joule heating with arterial \
+         boundary T_a = 310.15 K (1D steady Dirichlet peak T(L/2) = {t0:.2} K).",
         cml = cm_live,
         cmd = cm_dead,
         vl = v_dep_live * 1e3,
@@ -72,6 +74,38 @@ pub fn build() -> Project {
     );
 
     let mut b = B::new("3D microfluidic DEP cell sorter - live/dead sorting, electrostatics and bioheat", &desc);
+
+    // Optical-grade transparent PDMS / borosilicate glass & translucent micro-tissue PBR materials
+    if let Some(mut m) = find_builtin_material("fused_silica") {
+        m.id = "pdms_clear_chip".into();
+        m.name = "Optical-Grade Transparent PDMS Microfluidic Chip".into();
+        m.color = [212, 236, 248, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [212, 236, 248, 255],
+            metallic: 0.02,
+            roughness: 0.06,
+            opacity: 0.28,
+            transmission: 0.88,
+            ior: 1.41,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
+    if let Some(mut m) = find_builtin_material("water_liquid") {
+        m.id = "perfused_bio_tissue".into();
+        m.name = "Perfused Biological Micro-Tissue Substrate".into();
+        m.color = [218, 134, 138, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [218, 134, 138, 255],
+            metallic: 0.0,
+            roughness: 0.45,
+            opacity: 0.78,
+            transmission: 0.20,
+            ior: 1.38,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
 
     b.note(
         40.0,
@@ -121,6 +155,42 @@ pub fn build() -> Project {
         splitter,
         box_asset("OutletSplitter", [1.02e-3, 0.0, 0.0], [0.24e-3, 0.035e-3, 0.18e-3], [0.0; 3]),
     );
+    b.p.comp_mut(splitter).unwrap().material = Some("pdms_clear_chip".into());
+
+    // Transparent optical PDMS microfluidic chip enclosure framing MicroChannelCFD
+    let chip_stage = b.add("ground", "ChipStage", 660.0, -50.0, &[]);
+    let pdms_housing = b.add(
+        "body",
+        "PDMSChipHousing",
+        420.0,
+        -50.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(1e-4)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(1e-9, 1e-9, 1e-9)),
+            ("pos", v3(0.6e-3, 0.0, 0.0)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        pdms_housing,
+        GeometryAsset {
+            name: "PDMSChipHousing".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box { center: pv3([0.0, 0.0, -0.125e-3]), size: pv3([1.28e-3, 0.48e-3, 0.05e-3]), rot_deg: pv3([0.0; 3]) }),
+                geom_union(GeomOp::Box { center: pv3([0.0, 0.0, 0.125e-3]), size: pv3([1.28e-3, 0.48e-3, 0.05e-3]), rot_deg: pv3([0.0; 3]) }),
+                geom_union(GeomOp::Box { center: pv3([0.0, -0.22e-3, 0.0]), size: pv3([1.28e-3, 0.04e-3, 0.20e-3]), rot_deg: pv3([0.0; 3]) }),
+                geom_union(GeomOp::Box { center: pv3([0.0, 0.22e-3, 0.0]), size: pv3([1.28e-3, 0.04e-3, 0.20e-3]), rot_deg: pv3([0.0; 3]) }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(pdms_housing).unwrap().material = Some("pdms_clear_chip".into());
+    let pdms_mount = b.add("fixed_joint", "PDMSStageMount", 540.0, -50.0, &[]);
+    b.con(pdms_mount, "A", pdms_housing, "frame");
+    b.con(pdms_mount, "B", chip_stage, "frame");
 
     let live_cells = b.add(
         "cfd_particles",
@@ -176,7 +246,7 @@ pub fn build() -> Project {
         b.con(c, "domain", cfd, "objects");
     }
 
-    // ------------------------------------------------------------------ 3D electrostatic microfluidic chip
+    // ------------------------------------------------------------------ 3D electrostatic microfluidic chip (matched 1.2 x 0.4 x 0.2 mm scale, placed beside flow channel at y = +0.75 mm)
     let chip = b.add(
         "fe_solid",
         "DepChannel",
@@ -193,18 +263,19 @@ pub fn build() -> Project {
         name: "DepChannel".into(),
         dim: GeomDim::D3,
         features: vec![geom_union(GeomOp::Box {
-            center: pv3([0.01, 0.005, 0.002]),
-            size: pv3([0.02, 0.01, 0.004]),
+            center: pv3([0.6e-3, 0.75e-3, 0.0]),
+            size: pv3([1.2e-3, 0.4e-3, 0.2e-3]),
             rot_deg: pv3([0.0; 3]),
         })],
         interfaces: vec![
-            plane_iface("electrode +", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            plane_iface("electrode 0", [0.02, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            vol_region("buffer", [-0.001, -0.001, -0.001], [0.021, 0.011, 0.005]),
+            plane_iface("electrode +", [0.0, 0.95e-3, 0.0], [0.0, 1.0, 0.0]),
+            plane_iface("electrode 0", [0.0, 0.55e-3, 0.0], [0.0, 1.0, 0.0]),
+            vol_region("buffer", [-0.1e-3, 0.50e-3, -0.15e-3], [1.3e-3, 1.00e-3, 0.15e-3]),
         ],
         ..Default::default()
     };
-    b.set_geom_mesh(chip, chip_asset, ElemShape::Tet4, 0.003, 0.0015, 1.3);
+    b.set_geom_mesh(chip, chip_asset, ElemShape::Tet4, 0.16e-3, 0.08e-3, 1.3);
+    b.p.comp_mut(chip).unwrap().material = Some("pdms_clear_chip".into());
 
     let v_plus = b.add(
         "voltage_bc",
@@ -217,7 +288,7 @@ pub fn build() -> Project {
     b.con(v_plus, "surface", chip, "electrode +");
     b.con(v_gnd, "surface", chip, "electrode 0");
 
-    // ------------------------------------------------------------------ 3D Pennes thermal bioheat tissue substrate
+    // ------------------------------------------------------------------ 3D Pennes thermal bioheat micro-tissue substrate (matched 1.2 x 0.4 x 0.2 mm scale, placed cleanly at y = -0.75 mm)
     let tissue = b.add(
         "fe_solid",
         "PerfusedTissue",
@@ -236,20 +307,21 @@ pub fn build() -> Project {
         name: "PerfusedTissue".into(),
         dim: GeomDim::D3,
         features: vec![geom_union(GeomOp::Box {
-            center: pv3([0.02, 0.01, 0.01]),
-            size: pv3([0.04, 0.02, 0.02]),
+            center: pv3([0.6e-3, -0.75e-3, 0.0]),
+            size: pv3([1.2e-3, 0.4e-3, 0.2e-3]),
             rot_deg: pv3([0.0; 3]),
         })],
         interfaces: vec![
-            plane_iface("skin left", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            plane_iface("skin right", [0.04, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            vol_region("core", [-0.001, -0.001, -0.001], [0.041, 0.021, 0.021]),
+            plane_iface("skin left", [0.0, -0.95e-3, 0.0], [0.0, 1.0, 0.0]),
+            plane_iface("skin right", [0.0, -0.55e-3, 0.0], [0.0, 1.0, 0.0]),
+            vol_region("core", [-0.1e-3, -1.00e-3, -0.15e-3], [1.3e-3, -0.50e-3, 0.15e-3]),
         ],
         ..Default::default()
     };
-    b.set_geom_mesh(tissue, tissue_asset, ElemShape::Tet4, 0.005, 0.003, 1.3);
+    b.set_geom_mesh(tissue, tissue_asset, ElemShape::Tet4, 0.16e-3, 0.08e-3, 1.3);
+    b.p.comp_mut(tissue).unwrap().material = Some("perfused_bio_tissue".into());
 
-    let rf_heat = b.add("heat_source", "RfEnergyDeposition", 140.0, 500.0, &[("q", fc(2.5e4))]);
+    let rf_heat = b.add("heat_source", "RfEnergyDeposition", 140.0, 500.0, &[("q", fc(2.5e7))]);
     let perf_l = b.add("temperature_bc", "ArterialWallL", 660.0, 460.0, &[("T", fc(310.15))]);
     let perf_r = b.add("temperature_bc", "ArterialWallR", 660.0, 540.0, &[("T", fc(310.15))]);
     b.con(rf_heat, "region", tissue, "core");

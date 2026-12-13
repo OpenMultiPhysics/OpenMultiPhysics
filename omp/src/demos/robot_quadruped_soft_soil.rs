@@ -2,6 +2,7 @@
 //! 3D Drucker-Prager MPM granular sand bed.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -29,7 +30,7 @@ const G: f64 = 9.81;
 // (duty factor 0.65 gives 15% four-foot double support at each transition for roll/pitch stability).
 const T_SETTLE: f64 = 0.30;
 const T_RAMP: f64 = 0.10;
-const T_END: f64 = 0.80;
+const T_END: f64 = 1.80;
 const GAIT_FREQ: f64 = 2.0; // Hz (period T = 0.50 s)
 const DUTY: f64 = 0.65;
 const A_X: f64 = 0.020; // half-stride amplitude [m]
@@ -177,8 +178,22 @@ pub fn build() -> Project {
     );
     b.set_geom(
         floor,
-        box_asset("Floor", [X_CENTER, Y_CENTER, -0.05], [0.90, 0.72, 0.10], [0.0; 3]),
+        box_asset("Floor", [X_CENTER, Y_CENTER, -0.05], [0.88, 0.72, 0.10], [0.0; 3]),
     );
+
+    // Transparent polycarbonate sandbox frame enclosing the 0.64 x 0.48 x 0.12 m sand bed
+    // (visual containment matching the MPM domain box boundaries without altering rigid_fz balance)
+    let box_walls: [(&str, [f64; 3], [f64; 3], f32); 4] = [
+        ("SandboxPosX", [0.65, Y_CENTER, 0.08], [0.02, 0.52, 0.16], 540.0),
+        ("SandboxNegX", [-0.01, Y_CENTER, 0.08], [0.02, 0.52, 0.16], 600.0),
+        ("SandboxPosY", [X_CENTER, 0.49, 0.08], [0.64, 0.02, 0.16], 660.0),
+        ("SandboxNegY", [X_CENTER, -0.01, 0.08], [0.64, 0.02, 0.16], 720.0),
+    ];
+    for (name, pos, size, y_ui) in box_walls {
+        let w = b.add("body", name, 80.0, y_ui, &[("fixed", yes()), ("pos", v3(pos[0], pos[1], pos[2]))]);
+        b.set_geom(w, box_asset(name, [0.0; 3], size, [0.0; 3]));
+        b.p.comp_mut(w).unwrap().material = Some("polycarbonate".into());
+    }
 
     let torso = b.add(
         "body",
@@ -190,10 +205,33 @@ pub fn build() -> Project {
             ("pos", v3(X_CENTER, Y_CENTER, z_torso0)),
         ],
     );
+    // Torso chassis + front/rear hip axle shafts extending to y = +-LY_HIP (closes 8 mm hip joint gaps)
     b.set_geom(
         torso,
-        box_asset("Torso", [0.0; 3], [0.30, 0.16, 0.06], [0.0; 3]),
+        GeometryAsset {
+            name: "Torso".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.30, 0.16, 0.06]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([LX_HIP, -LY_HIP - 0.008, 0.0]),
+                    b: pv3([LX_HIP, LY_HIP + 0.008, 0.0]),
+                    radius: pnum(0.016),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([-LX_HIP, -LY_HIP - 0.008, 0.0]),
+                    b: pv3([-LX_HIP, LY_HIP + 0.008, 0.0]),
+                    radius: pnum(0.016),
+                }),
+            ],
+            ..Default::default()
+        },
     );
+    b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
 
     let thigh_geom = b.add_geom(box_asset("ThighLink", [0.0; 3], [0.026, 0.024, L1], [0.0; 3]));
     let shin_geom = b.add_geom(box_asset("ShinLink", [0.0; 3], [0.022, 0.022, L2], [0.0; 3]));
@@ -245,6 +283,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(thigh, thigh_geom);
+        b.p.comp_mut(thigh).unwrap().material = Some("steel_aisi304".into());
 
         let shin = b.add(
             "body",
@@ -258,6 +297,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(shin, shin_geom);
+        b.p.comp_mut(shin).unwrap().material = Some("cfrp_t300_epoxy".into());
 
         let foot = b.add(
             "body",
@@ -273,6 +313,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(foot, foot_geom);
+        b.p.comp_mut(foot).unwrap().material = Some("natural_rubber_mr".into());
 
         let (hip_pts, knee_pts) = if leg.pair_b {
             (hip_b.clone(), knee_b.clone())

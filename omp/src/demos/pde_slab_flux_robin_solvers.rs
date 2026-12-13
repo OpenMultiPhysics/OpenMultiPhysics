@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Steady conduction with uniform heat generation in a slab (0.1 m x 0.02 m section, k = 10 W/(m K), g = 5e4 W/m^3): a prescribed heat flux
 /// of 2000 W/m^2 enters at the left side (Neumann), the right side exchanges heat with 300 K surroundings through h = 50 W/(m^2 K) (Robin),
@@ -22,10 +23,27 @@ T(0) = 485 K ('u probe' at x = 0) and a mean of 466.67 K. P2 reproduces the quad
 end (484.967 K) and its mean is 466.511 K, the O(h^2) interpolation error of a quadratic profile. The solvers differ only in the iteration count (the iterative ones \
 converge to a relative residual of 1e-10), and the relative energy balance error is below 1e-10 in every case.",
     );
-    b.add(
+    let part = b.add("fe_solid", "HeatedSlab", 140.0, 160.0, &[("physics", ch("Thermal (multiphysics)")), ("k", n(10.0))]);
+    b.set_geom_mesh(
+        part,
+        solid_box_asset([0.0, 0.0, 0.0], [0.1, 0.02, 0.02], vec![all_iface("domain")], 0.01),
+        ElemShape::Tet4,
+        0.01,
+        0.01,
+        1.3,
+    );
+    let qsrc = b.add("th_heat_source", "LeftFlux", 260.0, 310.0, &[("P", f(FnSpec::Const { v: 2000.0 }))]);
+    let conv = b.add(
+        "th_convection",
+        "RightConv",
+        480.0,
+        310.0,
+        &[("h", n(50.0)), ("area", n(0.02)), ("Tf", f(FnSpec::Const { v: 300.0 }))],
+    );
+    let pde = b.add(
         "pde_field_2d",
         "Slab",
-        200.0,
+        380.0,
         160.0,
         &[
             ("shape", ch("Rectangle")),
@@ -49,7 +67,10 @@ converge to a relative residual of 1e-10), and the relative energy balance error
             ("depth", n(1.0)),
         ],
     );
-    b.note(200.0, 60.0, "Left: 2000 W/m2 in; right: h = 50 W/(m2 K), 300 K; g = 5e4 W/m3. T(0) = 485 K, T(L) = 440 K, mean 466.67 K.");
+    b.con(pde, "part", part, "domain");
+    b.con(pde, "thermal", qsrc, "node");
+    b.con(pde, "thermal", conv, "surface");
+    b.note(260.0, 50.0, "Left: 2000 W/m2 in; right: h = 50 W/(m2 K), 300 K; g = 5e4 W/m3. T(0) = 485 K, T(L) = 440 K, mean 466.67 K.");
     let combos = [
         ("P1, direct LU", "P1 (Tri3)", "Direct (sparse LU)"),
         ("P1, CG + RS-AMG", "P1 (Tri3)", "CG + RS-AMG"),

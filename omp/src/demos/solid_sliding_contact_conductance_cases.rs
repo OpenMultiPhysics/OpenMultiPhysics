@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Resin pad sliding on a cast-iron disc segment (Coulomb mortar contact, frictional heating Q = mu N v) with three models of the thermal
 /// contact conductance of the interface: insulated bodies ('None'), a constant conductance and the pressure-dependent
@@ -22,10 +23,39 @@ The case parameter [tcc] sets the contact conductance of the interface: 'None (b
 In all cases the energy balance (heat out - Q)/Q is below 1e-13 and the maximum interface temperatures differ most for the insulated interface (357 K in the pad, 321 K in the disc) \
 against 325 K and 325 K with the constant conductance.",
     );
-    b.add(
+    let part = b.add(
+        "fe_solid",
+        "PadDisc",
+        280.0,
+        160.0,
+        &[("element", ch("Tetra 10 (corotational)")), ("E", n(10.0e9)), ("nu", n(0.25))],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset(
+            [0.0, 0.0, 0.0],
+            [0.04, 0.02, 0.05],
+            vec![
+                all_iface("domain"),
+                plane_iface("base", [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+                plane_iface("top", [0.0, 0.02, 0.0], [0.0, 1.0, 0.0]),
+            ],
+            0.01,
+        ),
+        ElemShape::Tet10,
+        0.01,
+        0.01,
+        1.3,
+    );
+    let sup = b.add("fixed_support", "DiscSupport", 100.0, 110.0, &[]);
+    let load = b.add("force", "ClampLoad", 100.0, 220.0, &[("dir", v3(0.0, -4000.0, 0.0))]);
+    b.con(sup, "to", part, "base");
+    b.con(load, "to", part, "top");
+    let sink = b.add("th_temperature", "AmbientSink", 500.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
+    let analysis = b.add(
         "solid_contact_2d",
         "Pad on disc",
-        200.0,
+        500.0,
         160.0,
         &[
             ("config", ch("Block on block (sliding)")),
@@ -61,7 +91,9 @@ against 325 K and 325 K with the constant conductance.",
             ("n_mesh", i(20)),
         ],
     );
-    b.note(200.0, 60.0, "Q = mu N v = 160 W. Heat out through the pad top: 33.37 W (insulated), 14.72 W (h = 5e4), 16.95 W (CMY).");
+    b.con(analysis, "part", part, "domain");
+    b.con(analysis, "thermal", sink, "node");
+    b.note(280.0, 50.0, "Q = mu N v = 160 W. Heat out through the pad top: 33.37 W (insulated), 14.72 W (h = 5e4), 16.95 W (CMY).");
     let tccs = ["None (bodies insulated from each other)", "Constant conductance", "Cooper-Mikic-Yovanovich (pressure dependent)"];
     b.p.cases.cases = vec![
         Case { name: "No conductance".into(), active: true },

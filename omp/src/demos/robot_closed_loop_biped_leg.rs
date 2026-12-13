@@ -1,6 +1,7 @@
 //! Parallel closed-loop bipedal leg with proximal pushrod knee and ankle four-bar linkages and foot-ground contact.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{ContactMethod, ContactModel, FnSpec, Integrator, LinearSolver, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -162,6 +163,30 @@ pub fn build() -> Project {
     );
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.05], [2.0, 2.0, 0.10], [0.0; 3]));
 
+    // Grounded vertical test-stand guide post behind the leg (touching Floor at z = 0)
+    let stand = b.add("body", "TestStand", 80.0, 340.0, &[("fixed", yes()), ("pos", v3(-0.18, 0.0, 0.0))]);
+    b.set_geom(
+        stand,
+        GeometryAsset {
+            name: "TestStand".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.48]),
+                    size: pv3([0.05, 0.06, 0.96]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.04, 0.0, 0.015]),
+                    size: pv3([0.24, 0.24, 0.03]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(stand).unwrap().material = Some("steel_s355".into());
+
     let pelvis = b.add(
         "body",
         "Pelvis",
@@ -169,7 +194,27 @@ pub fn build() -> Project {
         140.0,
         &[("mass", n(M_PELVIS)), ("pos", v3(hip_pos[0], hip_pos[1], hip_pos[2]))],
     );
-    b.set_geom(pelvis, box_asset("Pelvis", [0.0; 3], [0.18, 0.18, 0.12], [0.0; 3]));
+    b.set_geom(
+        pelvis,
+        GeometryAsset {
+            name: "Pelvis".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.18, 0.18, 0.12]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.10, 0.0, 0.0]),
+                    size: pv3([0.16, 0.09, 0.08]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(pelvis).unwrap().material = Some("steel_aisi304".into());
 
     let guide = b.add(
         "prismatic",
@@ -179,7 +224,7 @@ pub fn build() -> Project {
         &[("pos", v3(hip_pos[0], hip_pos[1], hip_pos[2])), ("axis", v3(0.0, 0.0, 1.0))],
     );
 
-    // Thigh: starts +20 deg forward from -Z (rot_y = -20 deg)
+    // Thigh: starts +20 deg forward from -Z (rot_y = -20 deg); includes hip crank shaft boss to y = +0.055 m
     let thigh_com = [0.5 * (hip_pos[0] + knee_pos[0]), 0.0, 0.5 * (hip_pos[2] + knee_pos[2])];
     let thigh = b.add(
         "body",
@@ -192,9 +237,30 @@ pub fn build() -> Project {
             ("rot", v3(0.0, -TH0_DEG, 0.0)),
         ],
     );
-    b.set_geom(thigh, box_asset("Thigh", [0.0; 3], [0.06, 0.06, L_LINK], [0.0; 3]));
+    b.set_geom(
+        thigh,
+        GeometryAsset {
+            name: "Thigh".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.06, 0.06, L_LINK]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.5 * L_LINK]),
+                    b: pv3([0.0, 0.058, 0.5 * L_LINK]),
+                    radius: pnum(0.018),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(thigh).unwrap().material = Some("al_6061_t6".into());
 
-    // Shank: starts -20 deg backward from -Z (rot_y = +20 deg)
+    // Shank: starts -20 deg backward from -Z (rot_y = +20 deg); includes ankle crank boss (y = -0.055 m)
+    // and knee follower horn bracket reaching kh_tip at local (-R_KH*cos 40, +0.05, 0.5*L - R_KH*sin 40).
     let shank_com = [0.5 * (knee_pos[0] + ankle_pos[0]), 0.0, 0.5 * (knee_pos[2] + ankle_pos[2])];
     let shank = b.add(
         "body",
@@ -207,9 +273,37 @@ pub fn build() -> Project {
             ("rot", v3(0.0, TH0_DEG, 0.0)),
         ],
     );
-    b.set_geom(shank, box_asset("Shank", [0.0; 3], [0.05, 0.05, L_LINK], [0.0; 3]));
+    let two_th0 = 2.0 * th0;
+    let kh_loc = [-R_KH * two_th0.cos(), 0.05, 0.5 * L_LINK - R_KH * two_th0.sin()];
+    b.set_geom(
+        shank,
+        GeometryAsset {
+            name: "Shank".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.05, 0.05, L_LINK]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, -0.058, 0.5 * L_LINK]),
+                    b: pv3([0.0, 0.058, 0.5 * L_LINK]),
+                    radius: pnum(0.016),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.05, 0.5 * L_LINK]),
+                    b: pv3(kh_loc),
+                    radius: pnum(0.012),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(shank).unwrap().material = Some("al_6061_t6".into());
 
-    // Foot: flat box resting on Floor (z in [0, H_FOOT]), shifted +0.03 m ahead of ankle for stable support
+    // Foot: flat sole resting on Floor (z in [0, H_FOOT]), plus elevated heel horn bracket reaching
+    // AnklePushrod attachment ah_loc = (-0.03 - R_AH*cos 20, -0.05, +0.02 + R_AH*sin 20).
     let foot = b.add(
         "body",
         "Foot",
@@ -224,7 +318,28 @@ pub fn build() -> Project {
             ("young", n(2e6)),
         ],
     );
-    b.set_geom(foot, box_asset("Foot", [0.0; 3], [0.24, 0.11, H_FOOT], [0.0; 3]));
+    let ah_loc = [-0.03 - R_AH * c0, -0.05, 0.5 * H_FOOT + R_AH * s0];
+    b.set_geom(
+        foot,
+        GeometryAsset {
+            name: "Foot".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.24, 0.11, H_FOOT]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([-0.03, -0.05, 0.5 * H_FOOT]),
+                    b: pv3(ah_loc),
+                    radius: pnum(0.011),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(foot).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     // Serial backbone joints (all pitch axes along -Y: positive rotation swings downward link forward in +X)
     let hip_mot = b.add(
@@ -276,6 +391,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(k_crank, box_asset("KneeCrank", [0.0; 3], [R_KC, 0.02, 0.025], [0.0; 3]));
+    b.p.comp_mut(k_crank).unwrap().material = Some("brass_c360".into());
 
     let k_drive = b.add(
         "motor_rot",
@@ -323,6 +439,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(a_crank, box_asset("AnkleCrank", [0.0; 3], [R_AC, 0.02, 0.022], [0.0; 3]));
+    b.p.comp_mut(a_crank).unwrap().material = Some("brass_c360".into());
 
     let a_drive = b.add(
         "motor_rot",

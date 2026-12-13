@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Bypass transition on the ERCOFTAC T3A flat plate: two `fvm_flow_2d` components on the same
 /// "Flat plate" mesh, k-ω SST alone and k-ω SST with Menter's one-equation γ transition model (2015).
@@ -51,9 +51,39 @@ boundary layer) and turbulent kinetic energy.",
             ("profile_x", n(1.0)),
         ]
     };
-    bld.add("fvm_flow_2d", "Plate SST", 160.0, 160.0, &params(false));
-    bld.add("fvm_flow_2d", "Plate SST + gamma", 400.0, 160.0, &params(true));
-    bld.note(280.0, 60.0, "Same plate and inlet; compare C_f(Re_x) of both with the Blasius and Schlichting curves (T3A onset Re_x = 1.4e5).");
+    let dom = bld.add(
+        "cfd_domain",
+        "FlatPlateDomain",
+        240.0,
+        200.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.2)),
+            ("nu", n(1.8e-5 / 1.2)),
+            ("u_inf", f(FnSpec::Const { v: 5.4 })),
+            ("bc_x", ch("Far field (free stream)")),
+            ("bc_y", ch("Far field (free stream)")),
+        ],
+    );
+    bld.set_geom(dom, rect_asset("FlatPlateDomain", [0.725, 0.075], [1.55, 0.15], 0.0));
+    let inlet = bld.add(
+        "cfd_inlet",
+        "AirInlet",
+        80.0,
+        200.0,
+        &[
+            ("mode", ch("Gas jet")),
+            ("flow", f(FnSpec::Const { v: 1.2 * 5.4 * 0.15 })),
+            ("T", f(FnSpec::Const { v: 293.15 })),
+        ],
+    );
+    let sst = bld.add("fvm_flow_2d", "Plate SST", 480.0, 120.0, &params(false));
+    let sst_g = bld.add("fvm_flow_2d", "Plate SST + gamma", 480.0, 280.0, &params(true));
+    bld.con(inlet, "domain", dom, "objects");
+    bld.con(sst, "fluid", dom, "objects");
+    bld.con(sst_g, "fluid", dom, "objects");
+    bld.note(280.0, 40.0, "Same plate and inlet; compare C_f(Re_x) of both with the Blasius and Schlichting curves (T3A onset Re_x = 1.4e5).");
     let s = &mut bld.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

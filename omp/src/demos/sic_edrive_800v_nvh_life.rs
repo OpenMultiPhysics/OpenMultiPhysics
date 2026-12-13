@@ -194,7 +194,21 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D pinion rotor & Hertzian bearings
     push_pbr_mat(&mut b, "steel_s355", "edrive_gear_steel", "Dark Hardened Helical Gear Steel", [72, 78, 86, 255], 0.90, 0.25);
-    push_pbr_mat(&mut b, "al_6061_t6", "edrive_cast_al", "Ribbed Cast-Aluminum E-Drive Housing", [188, 196, 206, 255], 0.85, 0.34);
+    if let Some(mut m) = find_builtin_material("al_6061_t6") {
+        m.id = "edrive_cast_al".into();
+        m.name = "Semi-Transparent Cutaway E-Drive Housing".into();
+        m.color = [188, 206, 224, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [188, 206, 224, 255],
+            metallic: 0.25,
+            roughness: 0.20,
+            opacity: 0.30,
+            transmission: 0.55,
+            ior: 1.48,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
     push_pbr_mat(&mut b, "al_6061_t6", "edrive_hv_orange", "High-Voltage Safety-Orange SiC Inverter", [235, 92, 22, 255], 0.30, 0.32);
 
     let couple = b.add("shaft_body", "PinionCouple", 620.0, 290.0, &[("axis", v3(1.0, 0.0, 0.0))]);
@@ -250,12 +264,14 @@ pub fn build() -> Project {
                 ("com", v3(0.0, 0.0, 0.0)),
                 ("inertia", v3(0.01, 0.01, 0.01)),
                 ("pos", v3(0.0, 0.0, 0.0)),
-                ("fixed", yes()),
                 ("collide", no()),
             ],
         );
         b.set_geom(id, asset);
         b.p.comp_mut(id).unwrap().material = Some(mat.into());
+        let fj = b.add("fixed_joint", &format!("{name}Mount"), px - 80.0, py, &[]);
+        b.con(fj, "A", id, "frame");
+        b.con(fj, "B", housing, "frame");
         id
     };
 
@@ -437,7 +453,7 @@ pub fn build() -> Project {
         ],
     );
     let h_obs = b.add("ac_obstacle", "DriveHousing", 960.0, 640.0, &[("bc", ch("Rigid"))]);
-    b.set_geom(h_obs, sphere_asset("DriveHousing", [-0.22, 0.0, 0.0], 0.12));
+    b.set_geom(h_obs, box_asset("DriveHousing", [-0.12, 0.0, -0.15], [0.46, 0.24, 0.08], [0.0; 3]));
     b.p.comp_mut(h_obs).unwrap().material = Some("edrive_cast_al".into());
     let nvh_mic = b.add(
         "ac_mic",
@@ -521,7 +537,7 @@ pub fn build() -> Project {
     s.integrator = Integrator::Hht;
     s.gravity = [0.0, 0.0, -9.81];
     s.t_end = 0.12;
-    s.dt = 1e-4;
-    s.out_dt = 2e-4;
+    s.dt = 2e-5;
+    s.out_dt = 2e-5;
     b.p
 }

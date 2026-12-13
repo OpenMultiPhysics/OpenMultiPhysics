@@ -70,6 +70,12 @@ macro_rules! complexity_tag {
 macro_rules! demos {
     ($($(@ $p:ident ::)? $m:ident : $dim:literal, $topic:literal, $name:literal, $chrono:literal $(, $cx:ident)?;)*) => {
         $(demo_mod!($($p)? $m);)*
+        /// Raw (un-arranged) builders in registry order, stored in static read-only memory so
+        /// metadata queries skip model-map layout (`layout::arrange_demo`) and stack-heavy Vec
+        /// construction.
+        const RAW_DEMOS: &[(&'static str, fn() -> Project)] = &[
+            $((stringify!($m), $($p::)? $m::build)),*
+        ];
         /// All example models, in library order.
         pub fn demos() -> Vec<Demo> {
             vec![$(Demo { id: stringify!($m), dim: $dim, topic: $topic, name: $name, chrono: $chrono, complexity: complexity_tag!($($cx)?), build: {
@@ -725,6 +731,24 @@ demos! {
     opt_sic_edrive_inverter_motor_pareto: "0D", "Applications", "800 V SiC electric drive co-design - efficiency versus junction temperature (Pareto)", "", Flagship;
     opt_lidar_stop_athermal_adjoint: "3D", "Thermo-elastic", "LiDAR optical barrel athermalization - STOP defocus and mass optimization", "", Flagship;
     opt_fowt_spar_mooring_rdo: "0D+3D", "Applications", "Floating offshore wind spar and mooring - robust design optimization under wave uncertainty", "", Flagship;
+    mfg_butt_weld_goldak_thermal: "3D", "Manufacturing", "Butt-weld Goldak 3D thermal & arc-loss fault (cases)", "";
+    mfg_tjoint_weld_distortion: "3D", "Manufacturing", "Fillet-welded T-joint distortion and clamping restraint (cases)", "";
+    mfg_bolted_flange_step_assembly: "3D", "Manufacturing", "Bolted raised-face pipe flange - pretension and joint diagram", "";
+    mfg_cnc_vmc_spindle_chatter_thermal: "0D+3D", "Manufacturing", "CNC VMC spindle regenerative chatter, ballscrew servo & thermal growth (cases)", "", Advanced;
+    mfg_cnc_lathe_turning_forces: "0D+1D+3D", "Manufacturing", "CNC slant-bed lathe - Kienzle turning forces, shaft deflection & spindle power", "";
+    mfg_mpm_orthogonal_chip_cutting: "3D", "Manufacturing", "MPM orthogonal metal cutting - chip formation and Merchant shear-plane force", "", Advanced;
+    mfg_fibre_laser_cutting_distortion: "3D", "Manufacturing", "Fiber laser sheet cutting - Gaussian HAZ width and thermal warpage (cases)", "";
+    mfg_waam_robot_cell_deposition: "3D", "Manufacturing", "WAAM robotic multi-pass deposition - interpass cooling and distortion (cases)", "", Advanced;
+    mfg_lpbf_metal_printer_multiphysics: "3D", "Manufacturing", "LPBF metal printer - layer-birth inherent strain, recoater clearance & compensation (cases)", "", Advanced;
+    mfg_large_format_pellet_extrusion_warp: "0D+3D", "Manufacturing", "Large-format pellet extrusion - heated bed cooling and polymer warpage (cases)", "";
+    mfg_plc_mdr_conveyor_vision_line: "0D+3D", "Manufacturing", "PLC 6-zone MDR accumulation conveyor & vision tunnel (cases)", "", Advanced;
+    mfg_plc_cobot_cnc_tending_cell: "0D+3D", "Manufacturing", "PLC SFC cobot CNC tending cell & door interlock fault (cases)", "", Advanced;
+    mfg_amr_factory_lidar_nav: "0D+3D", "Manufacturing", "AMR factory aisle navigation - diff-drive & 720-ray LiDAR localization", "", Advanced;
+    mfg_robot_camera_weld_inspect: "3D", "Manufacturing", "Robotic camera thermal weld inspection & arc-loss detection (cases)", "", Advanced;
+    mfg_battery_module_assembly_station: "0D+3D", "Manufacturing", "EV battery module compression & fastening station - PLC interlock & bolt joint", "", Advanced;
+    mfg_control_cabinet_cht_cables: "0D+3D", "Manufacturing", "DIN-rail control cabinet CHT cooling & obstacle-avoiding cable harness (cases)", "";
+    mfg_workcell_reach_tipping_opt: "0D+3D", "Manufacturing", "Robotic welding workcell reach, tipping margin & cycle-time optimization", "", Advanced;
+    mfg_virtual_welding_cell_flagship: "0D+3D", "Manufacturing", "Virtual robotic welding & manufacturing cell - PLC, VBD tarp, Goldak FEA, vision & LiDAR (cases)", "", Flagship;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -916,6 +940,103 @@ pub fn physics_of(p: &Project) -> Vec<crate::library::Physics> {
 /// plain gas-dynamics components (no acoustic source or microphone).
 const PHYSICS_EXTRA: &[(&str, crate::library::Physics)] = &[("gas_helmholtz", crate::library::Physics::Acoustics)];
 
+/// Fast O(1) lookup of the primary physics group(s) associated with a demo `topic`, without
+/// constructing any demo models.
+///
+/// Returns an empty slice for cross-domain `"Applications"` or unrecognized topics so callers
+/// know to inspect exact per-demo physics via [`demo_physics_for`] or [`demo_physics`].
+pub fn topic_default_physics(topic: &str) -> &'static [crate::library::Physics] {
+    use crate::library::Physics;
+    match topic {
+        "Acoustics" | "Acoustics (WBM)" | "Exhaust acoustics" => &[Physics::Acoustics],
+        "Vibro-acoustics" => &[Physics::Acoustics, Physics::Mechanics],
+        "Combustion" | "Flames" | "Ignition" | "Reactors" | "Thermodynamic properties" | "Transport properties" => {
+            &[Physics::Chemistry]
+        }
+        "Reactive heat transfer" => &[Physics::Thermal, Physics::Chemistry],
+        "Electrical circuits" | "Electrostatics" | "Semiconductors" => &[Physics::Electric],
+        "Electrical drives" => &[Physics::Electric, Physics::Mechanics],
+        "Magnetics" => &[Physics::Magnetic],
+        "Flow past bodies" | "Free surface and particles" | "Internal flow (finite volume)" | "Propellers and rotors" => {
+            &[Physics::Cfd]
+        }
+        "Fluid–structure interaction" => &[Physics::Cfd, Physics::Mechanics],
+        "Convective heat transfer" => &[Physics::Cfd, Physics::Thermal],
+        "Gas dynamics" | "Hydraulics" | "Propulsion" => &[Physics::Fluids],
+        "Engines" => &[Physics::Fluids, Physics::Mechanics],
+        "Refrigeration" => &[Physics::Fluids, Physics::Thermal],
+        "Heat transfer" => &[Physics::Thermal],
+        "Thermo-elastic" => &[Physics::Mechanics, Physics::Thermal],
+        "Composites"
+        | "Contact"
+        | "Control systems"
+        | "Equilibrium"
+        | "FEA beams"
+        | "FEA shells"
+        | "FEA solids"
+        | "Frequency response"
+        | "Joints"
+        | "Mechanisms"
+        | "Modal"
+        | "Peridynamics"
+        | "Power-train"
+        | "Reliability & fatigue"
+        | "Robotics"
+        | "Springs"
+        | "Vehicle" => &[Physics::Mechanics],
+        _ => &[],
+    }
+}
+
+/// Lazily computed metadata for a single demo (skips model-map layout).
+struct SingleDemoMeta {
+    physics: Vec<crate::library::Physics>,
+    description: String,
+}
+
+static PER_DEMO_META: std::sync::OnceLock<Box<[std::sync::OnceLock<SingleDemoMeta>]>> = std::sync::OnceLock::new();
+static DEMO_INDEX_BY_ID: std::sync::OnceLock<std::collections::HashMap<&'static str, usize>> = std::sync::OnceLock::new();
+
+fn demo_index(id: &str) -> Option<usize> {
+    DEMO_INDEX_BY_ID
+        .get_or_init(|| RAW_DEMOS.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect())
+        .get(id)
+        .copied()
+}
+
+fn demo_meta_at(idx: usize) -> &'static SingleDemoMeta {
+    let slots = PER_DEMO_META.get_or_init(|| {
+        (0..RAW_DEMOS.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    slots[idx].get_or_init(|| {
+        let (id, raw_build) = RAW_DEMOS[idx];
+        let p = raw_build();
+        let mut v = physics_of(&p);
+        for (extra_id, ph) in PHYSICS_EXTRA {
+            if *extra_id == id && !v.contains(ph) {
+                v.push(*ph);
+            }
+        }
+        v.sort();
+        SingleDemoMeta { physics: v, description: p.description.to_lowercase() }
+    })
+}
+
+/// Lazily computes and caches the physics groups of a single demo by id (skips layout and does
+/// not construct any other demo).
+pub fn demo_physics_for(id: &str) -> Option<&'static [crate::library::Physics]> {
+    demo_index(id).map(|i| demo_meta_at(i).physics.as_slice())
+}
+
+/// Lazily computes and caches the lower-case model description of a single demo by id (skips
+/// layout and does not construct any other demo).
+pub fn demo_description_for(id: &str) -> Option<&'static str> {
+    demo_index(id).map(|i| demo_meta_at(i).description.as_str())
+}
+
 /// Per-demo data derived from the built models: physics groups and the description text.
 struct DemoInfo {
     physics: Vec<Vec<crate::library::Physics>>,
@@ -927,32 +1048,20 @@ static DEMO_INFO: std::sync::OnceLock<DemoInfo> = std::sync::OnceLock::new();
 
 fn demo_info() -> &'static DemoInfo {
     DEMO_INFO.get_or_init(|| {
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(|| {
-                let mut info = DemoInfo { physics: vec![], descriptions: vec![] };
-                for d in demos() {
-                    let p = (d.build)();
-                    let mut v = physics_of(&p);
-                    for (id, ph) in PHYSICS_EXTRA {
-                        if *id == d.id && !v.contains(ph) {
-                            v.push(*ph);
-                        }
-                    }
-                    v.sort();
-                    info.physics.push(v);
-                    info.descriptions.push(p.description.to_lowercase());
-                }
-                info
-            })
-            .expect("spawn")
-            .join()
-            .unwrap_or(DemoInfo { physics: vec![], descriptions: vec![] })
+        let mut physics = Vec::with_capacity(RAW_DEMOS.len());
+        let mut descriptions = Vec::with_capacity(RAW_DEMOS.len());
+        for idx in 0..RAW_DEMOS.len() {
+            let m = demo_meta_at(idx);
+            physics.push(m.physics.clone());
+            descriptions.push(m.description.clone());
+        }
+        DemoInfo { physics, descriptions }
     })
 }
 
-/// Physics groups of every demo (same order as [`demos`]). Builds all example models once
-/// (a moment); use [`demo_physics_ready`] + [`demo_physics_prefetch`] from the GUI.
+/// Physics groups of every demo (same order as [`demos`]). Builds each uncached demo's raw model
+/// once without layout; use [`demo_physics_for`] for single-demo lookup, [`topic_default_physics`]
+/// for O(1) topic filtering, or [`demo_physics_ready`] + [`demo_physics_prefetch`] from the GUI.
 pub fn demo_physics() -> &'static [Vec<crate::library::Physics>] {
     &demo_info().physics
 }
@@ -972,7 +1081,7 @@ pub fn demo_descriptions_ready() -> Option<&'static [String]> {
 pub fn demo_physics_prefetch() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        let _ = std::thread::Builder::new().spawn(|| {
+        let _ = std::thread::Builder::new().stack_size(8 << 20).spawn(|| {
             demo_physics();
         });
     });
@@ -1274,5 +1383,29 @@ pub fn pv2(v: [f64; 2]) -> [ParamNum; 2] {
 
 pub fn pv3(v: [f64; 3]) -> [ParamNum; 3] {
     v3_num(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Physics;
+
+    #[test]
+    fn topic_default_physics_and_lazy_single_demo_lookup() {
+        assert_eq!(topic_default_physics("Electrical circuits"), &[Physics::Electric]);
+        assert_eq!(topic_default_physics("Heat transfer"), &[Physics::Thermal]);
+        assert_eq!(topic_default_physics("Acoustics (WBM)"), &[Physics::Acoustics]);
+        assert_eq!(topic_default_physics("Refrigeration"), &[Physics::Fluids, Physics::Thermal]);
+        assert_eq!(topic_default_physics("Fluid–structure interaction"), &[Physics::Cfd, Physics::Mechanics]);
+        assert_eq!(topic_default_physics("Power-train"), &[Physics::Mechanics]);
+        assert!(topic_default_physics("Applications").is_empty());
+
+        let phys = demo_physics_for("el_rlc_step").expect("el_rlc_step registered");
+        assert!(phys.contains(&Physics::Electric));
+        let desc = demo_description_for("el_rlc_step").expect("el_rlc_step description");
+        assert!(!desc.is_empty());
+        assert!(demo_physics_for("__unknown_demo__").is_none());
+        assert!(demo_description_for("__unknown_demo__").is_none());
+    }
 }
 

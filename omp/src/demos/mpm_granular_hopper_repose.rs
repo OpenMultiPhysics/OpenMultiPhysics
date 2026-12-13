@@ -64,7 +64,7 @@ pub fn build() -> Project {
             ("init_vel", v3(0.0, 0.0, 0.0)),
             ("ppc", i(8)),
             ("cfl", n(0.4)),
-            ("coupled_bodies", txt("LeftWall; RightWall")),
+            ("coupled_bodies", txt("LeftWall; RightWall; FrontWall; BackWall")),
             ("solver_mode", ch("Explicit")),
             ("backend", ch("Auto (GPU)")),
         ],
@@ -84,7 +84,7 @@ pub fn build() -> Project {
     let wall_geom = b.add_geom(box_asset(
         "HopperWall",
         [0.0; 3],
-        [0.44, 0.68, 0.08],
+        [0.44, 0.34, 0.08],
         [0.0; 3],
     ));
 
@@ -92,7 +92,7 @@ pub fn build() -> Project {
         "body",
         "LeftWall",
         480.0,
-        120.0,
+        80.0,
         &[
             ("fixed", yes()),
             ("pos", v3(x_l, 0.40, z_l)),
@@ -103,12 +103,13 @@ pub fn build() -> Project {
         ],
     );
     b.bind_geom(left_wall, wall_geom);
+    b.p.comp_mut(left_wall).unwrap().material = Some("al_6061_t6".into());
 
     let right_wall = b.add(
         "body",
         "RightWall",
         480.0,
-        240.0,
+        170.0,
         &[
             ("fixed", yes()),
             ("pos", v3(x_r, 0.40, z_l)),
@@ -119,6 +120,55 @@ pub fn build() -> Project {
         ],
     );
     b.bind_geom(right_wall, wall_geom);
+    b.p.comp_mut(right_wall).unwrap().material = Some("al_6061_t6".into());
+
+    // Transparent polycarbonate front & back (+-Y) confining chute walls so sand funnels only
+    // through the bottom throat at z = 0.30 m while keeping the flow 100% visible.
+    let side_geom = b.add_geom(box_asset(
+        "ChuteSideWall",
+        [0.0; 3],
+        [0.76, 0.04, 0.48],
+        [0.0; 3],
+    ));
+    for (name, y_pos, y_ui) in [("FrontWall", 0.55, 260.0_f32), ("BackWall", 0.25, 350.0_f32)] {
+        let sw = b.add(
+            "body",
+            name,
+            480.0,
+            y_ui,
+            &[
+                ("fixed", yes()),
+                ("pos", v3(0.60, y_pos, 0.54)),
+                ("collide", yes()),
+                ("friction", n(0.15)),
+                ("restitution", n(0.05)),
+            ],
+        );
+        b.bind_geom(sw, side_geom);
+        b.p.comp_mut(sw).unwrap().material = Some("polycarbonate".into());
+    }
+
+    // Four grounded steel frame legs supporting the hopper down to z = 0 (non-colliding with heap)
+    let leg_geom = b.add_geom(box_asset("HopperLeg", [0.0; 3], [0.04, 0.04, 0.62], [0.0; 3]));
+    for (idx, (lx, ly)) in [
+        (0.24_f64, 0.24_f64),
+        (0.96, 0.24),
+        (0.24, 0.56),
+        (0.96, 0.56),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let leg = b.add(
+            "body",
+            &format!("Leg{}", idx + 1),
+            680.0,
+            80.0 + 80.0 * (idx as f32),
+            &[("fixed", yes()), ("pos", v3(lx, ly, 0.31))],
+        );
+        b.bind_geom(leg, leg_geom);
+        b.p.comp_mut(leg).unwrap().material = Some("steel_s355".into());
+    }
 
     let floor = b.add(
         "floor",

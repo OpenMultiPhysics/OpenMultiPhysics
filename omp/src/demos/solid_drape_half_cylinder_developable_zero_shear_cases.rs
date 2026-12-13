@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::GeomOp;
 use crate::model::{Case, ChoiceCaseParam, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Fishnet (Mack and Taylor, 1956) draping of a woven ply on a developable surface: a half cylinder unrolls to a plane without stretching, so a square net of inextensible yarns lies on it without shear (Van Der Weeen, Int. J. Numer. Methods Eng. 31, 1991).
@@ -12,10 +13,35 @@ pub fn build() -> Project {
             "Analytic check: a cylinder is developable, so the draped net has no shear. Warp along the axis (0 degrees) and around the circumference (90 degrees) drape the whole surface (6960 of 6960 triangles for 0 degrees, 2499 nodes) with a maximum shear of 5e-13 and 3e-13 degrees, and the most sheared element keeps the flat laminate (A11 = 79.05 MN/m, A12 = 2.795 MN/m, A66 = 7.0 MN/m, thickness 1.00 mm). At 45 degrees the net is rotated symmetrically with respect to the axis and the surface is covered to 98.3 %; the maximum shear angle is 1.95 degrees (mean 1.25 degrees), a discretization effect of the triangulated surface, instead of 0.",
         ),
     );
-    b.add(
+    let ply = b.add(
+        "fe_shell",
+        "WovenPly",
+        280.0,
+        160.0,
+        &[
+            ("element", ch("Reissner shell (4-node)")),
+            ("t", n(0.001)),
+            ("material", ch("Orthotropic")),
+            ("Ex", n(147.0e9)),
+            ("Ey", n(10.3e9)),
+            ("nuxy", n(0.27)),
+            ("Gxy", n(7.0e9)),
+        ],
+    );
+    b.set_geom(
+        ply,
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([0.0, 0.0]), size: pv2([0.3, 0.314]), angle_deg: pnum(0.0) })],
+            vec![all_iface("domain"), near_iface("seed", [0.0, 0.0, 0.0])],
+            0.03,
+        ),
+    );
+    let sup = b.add("fixed_support", "CrestAnchor", 100.0, 160.0, &[]);
+    b.con(sup, "to", ply, "seed");
+    let analysis = b.add(
         "solid_drape",
         "Cylinder ply",
-        200.0,
+        500.0,
         160.0,
         &[
             ("surface", ch("Half cylinder")),
@@ -34,6 +60,7 @@ pub fn build() -> Project {
             ("thickness_corr", yes()),
         ],
     );
+    b.con(analysis, "part", ply, "domain");
     b.p.cases.cases = vec![Case { name: "warp 0 deg".into(), active: true }, Case { name: "warp 45 deg".into(), active: true }, Case { name: "warp 90 deg".into(), active: true }];
     b.p.cases.params = vec![
         CaseParam { name: "warp".into(), unit: "deg".into(), description: String::new(), values: vec![0.0, 45.0, 90.0] },

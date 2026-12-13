@@ -62,13 +62,14 @@ pub fn build() -> Project {
     let desc = format!(
         "Autonomous electric wheel-loader dig-cycle twin coupling 700 V electric traction, \
          articulated 3D boom/bucket actuation, 3D granular DEM soil contact, and onboard LiDAR / \
-         Camera / IMU perception (Transient study, 2.0 s, HHT). \
+         Camera / IMU perception (Transient study, 2.0 s, EulerImplicitLinearized for NSC granular contact). \
          Top lane (electric traction & battery thermal): a 700 V Li-ion pack (192S, 60 Ah, wired \
-         to PackThermalMass + PackCooling) powers an inverter-fed FOC PMSM through a 20:1 hub \
-         reducer and Shaft–Body Translation to crowd the 12.5 t chassis forward. \
+         to PackThermalMass + PackCooling) powers an inverter-fed FOC 90 kW PMSM through a 50:1 \
+         axle/hub reduction and Shaft–Body Translation to crowd the 12.5 t chassis forward at ~1.15 m/s. \
          Middle lane (articulated loader + 3D DEM soil pile): a 950 kg boom and a colliding 650 kg \
-         bucket (1.8 m wide, friction 0.5) crowd into and curl through a 3D granular DEM loam pile \
-         (r = 9 cm spheres, 3 layers, density 1850 kg/m^3, friction 0.55) with a stockpile backstop. \
+         bucket (1.8 m wide, friction 0.5) crowd forward into a free-standing 3D granular DEM loam pile \
+         (r = 9 cm spheres, 3 layers, density 1850 kg/m^3, friction 0.55) on HaulPad backed by a \
+         concrete stockpile wall, scooping particles as the bucket curls and boom lifts. \
          Bottom lane (autonomous perception suite): chassis-mounted 100 Hz IMU, 10 Hz 45 x 5 ray \
          roof LiDAR, and 64 x 48 color camera observe the soil pile and stockpile geometry. \
          Analytic earthmoving reference (McKyes–Ali 1977 in dense loam: c = {c:.1} kPa, \
@@ -155,6 +156,20 @@ pub fn build() -> Project {
                 ..Default::default()
             },
         ),
+        custom_mat(
+            "nbk7",
+            "loader_cab_glass",
+            "Tinted Safety Cab Glazing",
+            MaterialAppearance {
+                color: [140, 178, 202, 255],
+                metallic: 0.05,
+                roughness: 0.08,
+                opacity: 0.35,
+                transmission: 0.70,
+                ior: 1.52,
+                ..Default::default()
+            },
+        ),
     ]);
 
     b.note(
@@ -189,7 +204,21 @@ pub fn build() -> Project {
     );
 
     let inv = b.add("el_inverter3", "TractionInverter", 330.0, 110.0, &[("fsw", n(10e3)), ("vdc_nom", n(700.0))]);
-    let mot = b.add("el_pmsm", "TractionMotor", 510.0, 110.0, &[]);
+    let mot = b.add(
+        "el_pmsm",
+        "TractionMotor",
+        510.0,
+        110.0,
+        &[
+            ("preset", ch("Custom")),
+            ("pp", i(4)),
+            ("rs", n(0.035)),
+            ("ld", n(0.0012)),
+            ("lq", n(0.0016)),
+            ("psif", n(0.35)),
+        ],
+    );
+    let hub_ratio = 0.02;
     let foc = b.add(
         "el_foc",
         "CrowdFOC",
@@ -200,17 +229,17 @@ pub fn build() -> Project {
             (
                 "ref",
                 f(FnSpec::Table {
-                    pts: vec![[0.0, 0.0], [0.35, 950.0], [1.25, 950.0], [1.60, 0.0], [2.0, 0.0]],
+                    pts: vec![[0.0, 0.0], [0.40, 550.0], [1.15, 550.0], [1.45, 0.0], [2.0, 0.0]],
                 }),
             ),
-            ("alpha_c", n(350.0)),
-            ("alpha_s", n(12.0)),
-            ("j_est", n(0.12 + 0.05 * 0.05 * (1.0 + m_loader + m_boom + m_bucket))),
-            ("i_max", n(180.0)),
+            ("alpha_c", n(150.0)),
+            ("alpha_s", n(4.0)),
+            ("j_est", n(0.25 + hub_ratio * hub_ratio * (1.0 + m_loader + m_boom + m_bucket))),
+            ("i_max", n(350.0)),
         ],
     );
-    let m_shaft = b.add("shaft", "MotorShaft", 680.0, 110.0, &[("inertia", n(0.12))]);
-    let gear = b.add("gear", "HubReduction20", 830.0, 110.0, &[("ratio", n(0.05))]);
+    let m_shaft = b.add("shaft", "MotorShaft", 680.0, 110.0, &[("inertia", n(0.25))]);
+    let gear = b.add("gear", "HubReduction50", 830.0, 110.0, &[("ratio", n(hub_ratio))]);
     let wheel_eq = b.add("shaft", "CrowdDrive", 980.0, 110.0, &[("inertia", n(1.0))]);
 
     b.con(batt, "n", gnd_e, "p");
@@ -243,12 +272,16 @@ pub fn build() -> Project {
         ],
     );
     // Multi-feature electric wheel loader chassis: lower frame, rear battery hood & counterweight,
-    // ROPS operator cab with roof LiDAR dome & camera pod, twin boom towers, axles & 4 off-road tires
-    let mut chassis_ops: Vec<(&str, BoolOpOrMod, GeomOp)> = vec![
+    // ROPS operator cab lower body & 4 corner pillars (glazing attached separately), roof LiDAR dome & camera pod, twin boom towers, axles
+    let chassis_ops: Vec<(&str, BoolOpOrMod, GeomOp)> = vec![
         ("MainLowerFrame", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.05, 0.0, -0.08]), size: pv3([3.55, 1.68, 0.68]), rot_deg: pv3([0.0; 3]) }),
         ("RearBatteryHood", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-1.05, 0.0, 0.56]), size: pv3([1.50, 1.56, 0.78]), rot_deg: pv3([0.0; 3]) }),
         ("RearCounterweight", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-1.72, -0.82, -0.18]), b: pv3([-1.72, 0.82, -0.18]), radius: pnum(0.42) }),
-        ("RopsCabLower", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.38, 0.0, 0.72]), size: pv3([1.28, 1.46, 0.96]), rot_deg: pv3([0.0; 3]) }),
+        ("RopsCabLower", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.38, 0.0, 0.44]), size: pv3([1.28, 1.46, 0.42]), rot_deg: pv3([0.0; 3]) }),
+        ("RopsPillarFL", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.98, 0.68, 0.90]), size: pv3([0.09, 0.09, 0.62]), rot_deg: pv3([0.0; 3]) }),
+        ("RopsPillarFR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.98, -0.68, 0.90]), size: pv3([0.09, 0.09, 0.62]), rot_deg: pv3([0.0; 3]) }),
+        ("RopsPillarRL", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.22, 0.68, 0.90]), size: pv3([0.09, 0.09, 0.62]), rot_deg: pv3([0.0; 3]) }),
+        ("RopsPillarRR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.22, -0.68, 0.90]), size: pv3([0.09, 0.09, 0.62]), rot_deg: pv3([0.0; 3]) }),
         ("RopsCabRoofCanopy", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.46, 0.0, 1.24]), size: pv3([1.48, 1.54, 0.14]), rot_deg: pv3([0.0; 3]) }),
         ("RoofLidarTurret", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([1.40, 0.0, 1.08]), b: pv3([1.40, 0.0, 1.26]), radius: pnum(0.11) }),
         ("FrontCameraPod", BoolOpOrMod::Union, GeomOp::Box { center: pv3([1.46, 0.0, 1.04]), size: pv3([0.18, 0.24, 0.14]), rot_deg: pv3([0.0; 3]) }),
@@ -257,32 +290,107 @@ pub fn build() -> Project {
         ("FrontAxleHousing", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([1.22, -1.18, -0.35]), b: pv3([1.22, 1.18, -0.35]), radius: pnum(0.16) }),
         ("RearAxleHousing", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-1.22, -1.18, -0.35]), b: pv3([-1.22, 1.18, -0.35]), radius: pnum(0.16) }),
     ];
-    for (wx, wy) in [(1.22, 1.10), (1.22, -1.10), (-1.22, 1.10), (-1.22, -1.10)] {
-        chassis_ops.push((
-            "WheelTireDrum",
-            BoolOpOrMod::Union,
-            GeomOp::Cylinder {
-                a: pv3([wx, wy - 0.26, -0.35]),
-                b: pv3([wx, wy + 0.26, -0.35]),
-                radius: pnum(0.65),
-            },
-        ));
-        chassis_ops.push((
-            "WheelRimBead",
-            BoolOpOrMod::Union,
-            GeomOp::Torus {
-                center: pv3([wx, wy, -0.35]),
-                axis: pv3([0.0, 1.0, 0.0]),
-                major: pnum(0.46),
-                minor: pnum(0.20),
-            },
-        ));
-    }
     b.set_geom(
         chassis,
         compound_asset("LoaderChassis", "loader_amber_yellow", [236, 174, 22], chassis_ops),
     );
     b.p.comp_mut(chassis).unwrap().material = Some("loader_amber_yellow".into());
+
+    // Tinted safety glass cab glazing welded to LoaderChassis
+    let cab_glass = b.add(
+        "body",
+        "CabGlassWindow",
+        640.0,
+        240.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(35.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(4.0, 4.0, 4.0)),
+            ("pos", v3(0.38, 0.0, 1.90)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        cab_glass,
+        compound_asset(
+            "CabGlassWindow",
+            "loader_cab_glass",
+            [140, 178, 202],
+            vec![
+                ("FrontWindshield", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.60, 0.0, 0.0]), size: pv3([0.025, 1.32, 0.56]), rot_deg: pv3([0.0; 3]) }),
+                ("RearCabGlass", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.60, 0.0, 0.0]), size: pv3([0.025, 1.32, 0.56]), rot_deg: pv3([0.0; 3]) }),
+                ("SideGlassL", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, 0.68, 0.0]), size: pv3([1.16, 0.025, 0.56]), rot_deg: pv3([0.0; 3]) }),
+                ("SideGlassR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, -0.68, 0.0]), size: pv3([1.16, 0.025, 0.56]), rot_deg: pv3([0.0; 3]) }),
+            ],
+        ),
+    );
+    b.p.comp_mut(cab_glass).unwrap().material = Some("loader_cab_glass".into());
+    let cab_weld = b.add("fixed_joint", "CabGlassMount", 540.0, 240.0, &[]);
+    b.con(cab_weld, "A", cab_glass, "frame");
+    b.con(cab_weld, "B", chassis, "frame");
+
+    // 4 separate rotating black-rubber off-highway tires mounted on the front and rear axles
+    let wheel_omega = 1.15 / 0.65;
+    for (idx, (wname, wx, wy)) in [
+        ("WheelFL", 1.22, 1.10),
+        ("WheelFR", 1.22, -1.10),
+        ("WheelRL", -1.22, 1.10),
+        ("WheelRR", -1.22, -1.10),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let py = 470.0 + 45.0 * (idx as f32);
+        let wh = b.add(
+            "body",
+            wname,
+            320.0,
+            py,
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(120.0)),
+                ("com", v3(0.0, 0.0, 0.0)),
+                ("inertia", v3(22.0, 38.0, 22.0)),
+                ("pos", v3(*wx, *wy, 0.65)),
+                ("collide", no()),
+            ],
+        );
+        b.set_geom(
+            wh,
+            compound_asset(
+                wname,
+                "loader_tire_rubber",
+                [34, 36, 38],
+                vec![
+                    ("TireCarcass", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.0, -0.26, 0.0]), b: pv3([0.0, 0.26, 0.0]), radius: pnum(0.65) }),
+                    ("TireShoulder", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.46), minor: pnum(0.20) }),
+                ],
+            ),
+        );
+        b.p.comp_mut(wh).unwrap().material = Some("loader_tire_rubber".into());
+        let wj = b.add(
+            "motor_rot",
+            &format!("{wname}Hub"),
+            400.0,
+            py,
+            &[
+                ("mode", ch("Speed")),
+                ("loc_mode", ch("Absolute")),
+                ("pos", v3(*wx, *wy, 0.65)),
+                ("axis", v3(0.0, 1.0, 0.0)),
+                (
+                    "fn",
+                    f(FnSpec::Table {
+                        pts: vec![[0.0, 0.0], [0.40, wheel_omega], [1.15, wheel_omega], [1.45, 0.0], [2.0, 0.0]],
+                    }),
+                ),
+                ("guide", ch("Revolute")),
+            ],
+        );
+        b.con(wj, "rotor", wh, "frame");
+        b.con(wj, "stator", chassis, "frame");
+    }
 
     let crowd_tx = b.add(
         "shaft_body_trans",
@@ -309,7 +417,7 @@ pub fn build() -> Project {
             ("mass", n(m_boom)),
             ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(180.0, 420.0, 400.0)),
-            ("pos", v3(2.45, 0.0, 1.02)),
+            ("pos", v3(2.45, 0.0, 0.90)),
         ],
     );
     // Twin Z-bar heavy steel loader lift arms, cross-torque tube, lift hydraulics & bellcrank rocker
@@ -327,13 +435,45 @@ pub fn build() -> Project {
                 ("BucketPivotPinBoss", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.65, -0.60, -0.30]), b: pv3([0.65, 0.60, -0.30]), radius: pnum(0.075) }),
                 ("ZBarBellcrank", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.05, 0.0, 0.24]), size: pv3([0.16, 0.14, 0.54]), rot_deg: pv3([0.0, -18.0, 0.0]) }),
                 ("TiltHydraulicBarrel", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.62, 0.0, 0.48]), b: pv3([-0.02, 0.0, 0.44]), radius: pnum(0.072) }),
-                ("TiltLinkRod", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.05, 0.0, 0.02]), b: pv3([0.68, 0.0, -0.14]), radius: pnum(0.045) }),
                 ("LiftCylinderL", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.64, 0.48, -0.22]), b: pv3([0.14, 0.48, -0.10]), radius: pnum(0.068) }),
                 ("LiftCylinderR", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.64, -0.48, -0.22]), b: pv3([0.14, -0.48, -0.10]), radius: pnum(0.068) }),
             ],
         ),
     );
     b.p.comp_mut(boom).unwrap().material = Some("loader_steel_charcoal".into());
+
+    // Hard-chrome hydraulic piston rods welded to LoaderBoom
+    let chrome_rods = b.add(
+        "body",
+        "HydraulicChromeRods",
+        960.0,
+        240.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(25.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(2.0, 2.0, 2.0)),
+            ("pos", v3(2.45, 0.0, 0.90)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        chrome_rods,
+        compound_asset(
+            "HydraulicChromeRods",
+            "loader_chrome_rod",
+            [220, 226, 232],
+            vec![
+                ("TiltPistonRod", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.05, 0.0, 0.02]), b: pv3([0.68, 0.0, -0.14]), radius: pnum(0.042) }),
+                ("LiftPistonRodL", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.12, 0.48, -0.10]), b: pv3([0.48, 0.48, -0.04]), radius: pnum(0.042) }),
+                ("LiftPistonRodR", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.12, -0.48, -0.10]), b: pv3([0.48, -0.48, -0.04]), radius: pnum(0.042) }),
+            ],
+        ),
+    );
+    b.p.comp_mut(chrome_rods).unwrap().material = Some("loader_chrome_rod".into());
+    let rod_weld = b.add("fixed_joint", "ChromeRodMount", 1040.0, 240.0, &[]);
+    b.con(rod_weld, "A", chrome_rods, "frame");
+    b.con(rod_weld, "B", boom, "frame");
 
     let boom_lift = b.add(
         "motor_rot",
@@ -343,9 +483,9 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Angle")),
             ("loc_mode", ch("Absolute")),
-            ("pos", v3(1.80, 0.0, 1.25)),
+            ("pos", v3(1.80, 0.0, 1.15)),
             ("axis", v3(0.0, -1.0, 0.0)),
-            ("fn", f(FnSpec::Step { t0: 1.05, y0: 0.0, t1: 1.90, y1: 0.32 })),
+            ("fn", f(FnSpec::Step { t0: 1.00, y0: 0.0, t1: 1.90, y1: 0.38 })),
             ("guide", ch("Revolute")),
         ],
     );
@@ -360,7 +500,7 @@ pub fn build() -> Project {
             ("mass", n(m_bucket)),
             ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(220.0, 180.0, 240.0)),
-            ("pos", v3(3.55, 0.0, 0.625)),
+            ("pos", v3(3.55, 0.0, 0.42)),
             ("collide", yes()),
             ("friction", n(0.5)),
             ("restitution", n(0.1)),
@@ -403,14 +543,28 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Angle")),
             ("loc_mode", ch("Absolute")),
-            ("pos", v3(3.10, 0.0, 0.72)),
+            ("pos", v3(3.10, 0.0, 0.54)),
             ("axis", v3(0.0, -1.0, 0.0)),
-            ("fn", f(FnSpec::Step { t0: 0.85, y0: 0.0, t1: 1.75, y1: 0.45 })),
+            ("fn", f(FnSpec::Step { t0: 0.80, y0: 0.0, t1: 1.55, y1: 0.55 })),
             ("guide", ch("Revolute")),
         ],
     );
 
-    // ------------------------------------------------------------------ 3D granular DEM soil pile & stockpile wall
+    // ------------------------------------------------------------------ 3D granular DEM soil pile, floor pad & stockpile wall
+    let pad = b.add(
+        "floor",
+        "HaulPad",
+        1260.0,
+        610.0,
+        &[
+            ("friction", n(0.55)),
+            ("restitution", n(0.08)),
+            ("young", n(2.0e6)),
+        ],
+    );
+    b.set_geom(pad, box_asset("HaulPad", [2.50, 0.0, -0.10], [11.0, 5.0, 0.20], [0.0; 3]));
+    b.p.comp_mut(pad).unwrap().material = Some("loader_concrete_bunker".into());
+
     let pile = b.add(
         "granular",
         "DEM_SoilPile",
@@ -423,12 +577,11 @@ pub fn build() -> Project {
             ("friction", n(0.55)),
             ("restitution", n(0.08)),
             ("young", n(2.0e6)),
-            ("bin", yes()),
-            ("bin_height", n(0.22)),
+            ("bin", no()),
             ("seed", i(1)),
         ],
     );
-    b.set_geom(pile, box_asset("DEM_SoilPile", [4.65, 0.0, 0.30], [0.90, 1.60, 0.55], [0.0; 3]));
+    b.set_geom(pile, box_asset("DEM_SoilPile", [4.75, 0.0, 0.30], [1.20, 1.60, 0.58], [0.0; 3]));
     b.p.comp_mut(pile).unwrap().material = Some("loader_soil_loam".into());
 
     let wall = b.add(
@@ -443,7 +596,7 @@ pub fn build() -> Project {
             ("mass", n(5000.0)),
             ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(1000.0, 1000.0, 1000.0)),
-            ("pos", v3(6.6, 0.0, 1.2)),
+            ("pos", v3(5.65, 0.0, 1.2)),
         ],
     );
     // Buttressed precast concrete stockpile retaining wall with front face preserved at x = -0.30

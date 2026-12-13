@@ -116,11 +116,11 @@ pub fn build() -> Project {
             "evtol_cockpit_glass",
             "Tinted Cockpit Canopy Glass",
             MaterialAppearance {
-                color: [35, 65, 95, 180],
+                color: [55, 108, 152, 255],
                 metallic: 0.05,
-                roughness: 0.08,
-                opacity: 0.70,
-                transmission: 0.65,
+                roughness: 0.06,
+                opacity: 0.40,
+                transmission: 0.75,
                 ior: 1.50,
                 ..Default::default()
             },
@@ -171,13 +171,13 @@ pub fn build() -> Project {
             ("collide", yes()),
         ],
     );
-    // Streamlined Quad-eVTOL fuselage pod (Revolve2D along X), 4 diagonal X-frame arms to (±1.10, ±1.10),
+    // Streamlined Quad-eVTOL lower fuselage hull (Revolve2D along X), 4 diagonal X-frame arms to (±1.10, ±1.10),
     // NACA 0012 vertical stabilizer tailfins, and twin landing skids flush at z = -0.125
     let mut pod_xr: Vec<[f64; 2]> = Vec::new();
     for k in 0..=14 {
         let th = std::f64::consts::PI * (k as f64) / 14.0;
         let x = -0.78 * th.cos();
-        let r = 0.28 * th.sin().max(0.0);
+        let r = 0.21 * th.sin().max(0.0);
         pod_xr.push([x, r]);
     }
     let fuselage_pod = GeomOp::Revolve2D {
@@ -191,9 +191,9 @@ pub fn build() -> Project {
                 shape: GeomOp::Polygon { pts: pod_xr.iter().map(|&p| pv2(p)).collect() },
             }],
         }),
-        origin: pv3([0.0, 0.0, 0.14]),
+        origin: pv3([0.0, 0.0, 0.09]),
         rot_deg: pv3([0.0, 0.0, 0.0]),
-        axis_origin: pv3([0.0, 0.0, 0.14]),
+        axis_origin: pv3([0.0, 0.0, 0.09]),
         axis_dir: pv3([1.0, 0.0, 0.0]),
         angle_deg: pnum(360.0),
     };
@@ -245,6 +245,59 @@ pub fn build() -> Project {
         ),
     );
     b.p.comp_mut(airframe).unwrap().material = Some("evtol_aviation_white".into());
+
+    // Dedicated tinted glass cockpit canopy dome fixed-jointed to QuadAirframe
+    let mut canopy_xr: Vec<[f64; 2]> = Vec::new();
+    for k in 0..=12 {
+        let th = std::f64::consts::PI * (k as f64) / 12.0;
+        let x = -0.44 * th.cos();
+        let r = 0.235 * th.sin().max(0.0);
+        canopy_xr.push([x, r]);
+    }
+    let canopy_dome = GeomOp::Revolve2D {
+        profile: Box::new(ExtrudeTarget::Inline {
+            features: vec![GeomFeature {
+                id: 1,
+                name: "CanopyProfile".into(),
+                enabled: true,
+                op: BoolOpOrMod::Union,
+                region: None,
+                shape: GeomOp::Polygon { pts: canopy_xr.iter().map(|&p| pv2(p)).collect() },
+            }],
+        }),
+        origin: pv3([0.0, 0.0, 0.0]),
+        rot_deg: pv3([0.0, 0.0, 0.0]),
+        axis_origin: pv3([0.0, 0.0, 0.0]),
+        axis_dir: pv3([1.0, 0.0, 0.0]),
+        angle_deg: pnum(360.0),
+    };
+    let canopy = b.add(
+        "body",
+        "CockpitCanopy",
+        760.0,
+        840.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(12.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.6, 0.8, 0.8)),
+            ("pos", v3(0.14, 0.0, 0.22)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        canopy,
+        compound_asset(
+            "CockpitCanopy",
+            "evtol_cockpit_glass",
+            [55, 108, 152],
+            vec![("PanoramicGlassBubble", BoolOpOrMod::Union, canopy_dome)],
+        ),
+    );
+    b.p.comp_mut(canopy).unwrap().material = Some("evtol_cockpit_glass".into());
+    let canopy_weld = b.add("fixed_joint", "CanopyMount", 660.0, 840.0, &[]);
+    b.con(canopy_weld, "A", canopy, "frame");
+    b.con(canopy_weld, "B", airframe, "frame");
 
     let pad = b.add(
         "body",

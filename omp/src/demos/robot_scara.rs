@@ -1,6 +1,7 @@
 //! SCARA robot: two vertical-axis arms, a vertical quill and a tool rotation doing a pick-and-place cycle.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 
 const A1: f64 = 0.25; // first arm [m]
@@ -65,7 +66,7 @@ fn trajectory() -> (Vec<f64>, Vec<[f64; 4]>) {
 pub fn build() -> Project {
     let mut b = B::new(
         "SCARA robot pick and place",
-        "A SCARA robot (two 0.25 m / 0.225 m horizontal arms of 4 kg and 3 kg, a 1.2 kg vertical quill with a 1 kg gripper and part, 0.1 m stroke) carries a part from a pick point to a place point 0.36 m to the side and turns it by 180°, then returns home (4.6 s cycle). The two arm joints and the tool rotation are Rotary Motors in Angle control, the quill is a Linear Actuator in Position control; their set-points are the joint-space image (inverse kinematics with the elbow to the right) of straight tool-point lines with a minimum-jerk time law, sampled every 20 ms. Analytic check: the vertical axes carry no gravity, so J1 and J2 need torque only for the acceleration (peaks of 1.0 N·m and 1.5 N·m in the run), while the quill actuator holds the weight (m_quill + m_gripper)·g = 2.2·9.81 = 21.58 N at every dwell point (the run gives 21.58 N). The gripper reaches the pick point (0.33, 0.18) m and the place point (0.33, −0.18) m at the commanded height of 0.03 m (error below 1e-6 m) and returns to (0.30, 0).",
+        "A SCARA robot (two 0.25 m / 0.225 m horizontal arms of 4 kg and 3 kg, a 1.2 kg vertical quill with a 1 kg gripper and part, 0.1 m stroke) carries a part from a pick point to a place point 0.36 m to the side and turns it by 180°, then returns home (4.3 s cycle). The two arm joints and the tool rotation are Rotary Motors in Angle control, the quill is a Linear Actuator in Position control; their set-points are the joint-space image (inverse kinematics with the elbow to the right) of straight tool-point lines with a minimum-jerk time law, sampled every 20 ms. Analytic check: the vertical axes carry no gravity, so J1 and J2 need torque only for the acceleration (peaks of 1.0 N·m and 1.5 N·m in the run), while the quill actuator holds the weight (m_quill + m_gripper)·g = 2.2·9.81 = 21.58 N at every dwell point (the run gives 21.58 N). The gripper reaches the pick point (0.33, 0.18) m and the place point (0.33, −0.18) m at the commanded height of 0.03 m (error below 1e-6 m) and returns to (0.30, 0).",
     );
     let (q10, q20) = ik(HOME[0], HOME[1]);
     let elbow = [A1 * q10.cos(), A1 * q10.sin()];
@@ -73,6 +74,42 @@ pub fn build() -> Project {
     let (times, rows) = trajectory();
     let col = |j: usize| f(FnSpec::Table { pts: times.iter().zip(&rows).map(|(t, r)| [*t, r[j]]).collect() });
     let column = b.add("ground", "Column", 60.0, 300.0, &[]);
+    // Grounded work table (top at z = 0) and cylindrical SCARA base column reaching z = 0..Z1
+    let table = b.add("floor", "WorkTable", 60.0, 440.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(table, box_asset("WorkTable", [0.20, 0.0, -0.03], [0.90, 0.80, 0.06], [0.0; 3]));
+    let base_col = b.add("body", "BaseColumn", 60.0, 160.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(
+        base_col,
+        GeometryAsset {
+            name: "BaseColumn".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.0]),
+                    b: pv3([0.0, 0.0, Z1 - 0.025]),
+                    radius: pnum(0.065),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.0]),
+                    b: pv3([0.0, 0.0, 0.025]),
+                    radius: pnum(0.105),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(base_col).unwrap().material = Some("steel_s355".into());
+
+    // Pick & place station pads + workpiece aligned with PICK (0.33, +0.18) and PLACE (0.33, -0.18)
+    for (name, xy, y_ui) in [("PickStation", PICK, 440.0_f32), ("PlaceStation", PLACE, 540.0_f32)] {
+        let st = b.add("body", name, 1000.0, y_ui, &[("fixed", yes()), ("pos", v3(xy[0], xy[1], 0.005))]);
+        b.set_geom(st, box_asset(name, [0.0; 3], [0.09, 0.09, 0.01], [0.0; 3]));
+        b.p.comp_mut(st).unwrap().material = Some("steel_s355".into());
+    }
+    let wp = b.add("body", "Workpiece", 1300.0, 440.0, &[("fixed", yes()), ("pos", v3(PICK[0], PICK[1], 0.015))]);
+    b.set_geom(wp, cyl_asset("Workpiece", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.018));
+    b.p.comp_mut(wp).unwrap().material = Some("brass_c360".into());
+
     let link1 = b.add(
         "body",
         "Link1",
@@ -81,6 +118,7 @@ pub fn build() -> Project {
         &[("mass", n(4.0)), ("pos", v3(0.5 * A1 * q10.cos(), 0.5 * A1 * q10.sin(), Z1)), ("rot", v3(0.0, 0.0, q10.to_degrees()))],
     );
     b.set_geom(link1, box_asset("Link1", [0.0; 3], [A1, 0.08, 0.06], [0.0; 3]));
+    b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
     let link2 = b.add(
         "body",
         "Link2",
@@ -93,8 +131,10 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link2, box_asset("Link2", [0.0; 3], [A2, 0.07, 0.05], [0.0; 3]));
+    b.p.comp_mut(link2).unwrap().material = Some("al_6061_t6".into());
     let quill = b.add("body", "Quill", 1000.0, 300.0, &[("mass", n(1.2)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.05))]);
     b.set_geom(quill, cyl_asset("Quill", [0.0, 0.0, -0.15], [0.0, 0.0, 0.15], 0.015));
+    b.p.comp_mut(quill).unwrap().material = Some("steel_aisi304".into());
     let gripper = b.add(
         "body",
         "Gripper",
@@ -103,6 +143,7 @@ pub fn build() -> Project {
         &[("mass", n(1.0)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.22)), ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees()))],
     );
     b.set_geom(gripper, box_asset("Gripper", [0.0; 3], [0.06, 0.04, 0.04], [0.0; 3]));
+    b.p.comp_mut(gripper).unwrap().material = Some("cfrp_t300_epoxy".into());
     let j1 = b.add("motor_rot", "J1", 230.0, 300.0, &[("mode", ch("Angle")), ("pos", v3(0.0, 0.0, Z1)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(0))]);
     let j2 = b.add("motor_rot", "J2", 550.0, 300.0, &[("mode", ch("Angle")), ("pos", v3(elbow[0], elbow[1], Z2)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(1))]);
     let z = b.add("motor_lin", "Z", 850.0, 300.0, &[("mode", ch("Position")), ("pos", v3(tcp[0], tcp[1], Z2)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(2))]);

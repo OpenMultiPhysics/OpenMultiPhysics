@@ -170,7 +170,9 @@ pub fn build() -> Project {
     b.set_geom(cone, cad_union("Cone", cone_feats));
     b.p.comp_mut(cone).unwrap().material = Some("woofer_kevlar_cone".into());
 
-    let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
+    let basket = b.add("ground", "BasketFrame", 980.0, 200.0, &[]);
+
+    let add_mounted_part = |b: &mut B, name: &str, mount_name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
         let id = b.add(
             "body",
             name,
@@ -182,19 +184,23 @@ pub fn build() -> Project {
                 ("com", v3(0.0, 0.0, 0.0)),
                 ("inertia", v3(1e-3, 1e-3, 1e-3)),
                 ("pos", v3(0.0, 0.0, 0.0)),
-                ("fixed", yes()),
                 ("collide", no()),
             ],
         );
         b.set_geom(id, asset);
         b.p.comp_mut(id).unwrap().material = Some(mat.into());
+        let fj = b.add("fixed_joint", mount_name, px - 70.0, py, &[]);
+        b.con(fj, "A", id, "frame");
+        b.con(fj, "B", basket, "frame");
         id
     };
 
-    // Matte-black cast-aluminum 6-spoke speaker basket with mounting flange & spider landing ring
+    // Matte-black cast-aluminum 6-spoke speaker basket with mounting flange, spider landing ring & side terminal posts
     let mut basket_feats: Vec<(&str, GeomOp)> = vec![
         ("FrontMountFlange", GeomOp::Torus { center: pv3([0.006, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.082), minor: pnum(0.0065) }),
         ("SpiderLandingRing", GeomOp::Torus { center: pv3([-0.056, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.038), minor: pnum(0.0055) }),
+        ("TerminalPostPos", GeomOp::Cylinder { a: pv3([-0.048, -0.050, -0.012]), b: pv3([-0.048, -0.072, -0.012]), radius: pnum(0.0035) }),
+        ("TerminalPostNeg", GeomOp::Cylinder { a: pv3([-0.048, -0.050, 0.012]), b: pv3([-0.048, -0.072, 0.012]), radius: pnum(0.0035) }),
     ];
     for k in 0..6usize {
         let ang = (60.0 * k as f64).to_radians();
@@ -219,7 +225,7 @@ pub fn build() -> Project {
             },
         ));
     }
-    add_cad_body(&mut b, "SpeakerBasket3D", 1120.0, 60.0, "woofer_basket_black", cad_union("SpeakerBasket3D", basket_feats));
+    add_mounted_part(&mut b, "SpeakerBasket3D", "BasketMount", 1160.0, 60.0, "woofer_basket_black", cad_union("SpeakerBasket3D", basket_feats));
 
     // Dark charcoal ferrite magnet motor assembly with top/bottom steel plates & vented pole piece
     let mag_feats = vec![
@@ -228,23 +234,40 @@ pub fn build() -> Project {
         ("BackPlate", GeomOp::Cylinder { a: pv3([-0.095, 0.0, 0.0]), b: pv3([-0.088, 0.0, 0.0]), radius: pnum(0.052) }),
         ("PoleVentCollar", GeomOp::Torus { center: pv3([-0.096, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.016), minor: pnum(0.004) }),
     ];
-    add_cad_body(&mut b, "FerriteMagnet3D", 1120.0, 160.0, "ferrite_n87", cad_union("FerriteMagnet3D", mag_feats));
+    add_mounted_part(&mut b, "FerriteMagnet3D", "MagnetMount", 1160.0, 160.0, "ferrite_n87", cad_union("FerriteMagnet3D", mag_feats));
 
-    // Wound copper voice-coil former & side terminal binding posts
-    let vc_feats = vec![
-        ("CopperVoiceCoil", GeomOp::Cylinder { a: pv3([-0.062, 0.0, 0.0]), b: pv3([-0.040, 0.0, 0.0]), radius: pnum(0.0205) }),
-        ("TerminalPostPos", GeomOp::Cylinder { a: pv3([-0.048, -0.050, -0.012]), b: pv3([-0.048, -0.072, -0.012]), radius: pnum(0.0035) }),
-        ("TerminalPostNeg", GeomOp::Cylinder { a: pv3([-0.048, -0.050, 0.012]), b: pv3([-0.048, -0.072, 0.012]), radius: pnum(0.0035) }),
-    ];
-    add_cad_body(&mut b, "VoiceCoilFormer3D", 1120.0, 260.0, "cu_c11000", cad_union("VoiceCoilFormer3D", vc_feats));
+    // Wound copper voice-coil former rigidly welded to Cone so it oscillates ±6 mm with the diaphragm
+    let vc_body = b.add(
+        "body",
+        "VoiceCoilFormer3D",
+        980.0,
+        60.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(1e-4)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(1e-9, 1e-9, 1e-9)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        vc_body,
+        cad_union(
+            "VoiceCoilFormer3D",
+            vec![("CopperVoiceCoil", GeomOp::Cylinder { a: pv3([-0.062, 0.0, 0.0]), b: pv3([-0.040, 0.0, 0.0]), radius: pnum(0.0205) })],
+        ),
+    );
+    b.p.comp_mut(vc_body).unwrap().material = Some("cu_c11000".into());
+    let vc_weld = b.add("fixed_joint", "VoiceCoilWeld", 895.0, 60.0, &[]);
+    b.con(vc_weld, "A", vc_body, "frame");
+    b.con(vc_weld, "B", cone, "frame");
 
-    // Matte elastomer half-roll surround & outer mounting gasket ring
+    // Outer mounting gasket ring on basket rim (clear of the oscillating cone rim at r = 68 mm)
     let surr_feats = vec![
-        ("HalfRollSurround", GeomOp::Torus { center: pv3([0.007, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.073), minor: pnum(0.0068) }),
         ("OuterGasketRing", GeomOp::Torus { center: pv3([0.009, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.083), minor: pnum(0.0042) }),
     ];
-    add_cad_body(&mut b, "RubberSurround3D", 1120.0, 360.0, "natural_rubber_mr", cad_union("RubberSurround3D", surr_feats));
-    let basket = b.add("ground", "BasketFrame", 980.0, 200.0, &[]);
+    add_mounted_part(&mut b, "RubberSurround3D", "GasketMount", 1160.0, 280.0, "natural_rubber_mr", cad_union("RubberSurround3D", surr_feats));
     let surround = b.add(
         "tsda",
         "SurroundTSDA",
@@ -292,7 +315,7 @@ pub fn build() -> Project {
     let s1 = b.add("ac_source", "ConeSource", 460.0, 480.0, &src_ch());
     let s2 = b.add("ac_source", "BaffleImage", 600.0, 480.0, &src_ch());
     let cab = b.add("ac_obstacle", "CabinetBaffle", 740.0, 480.0, &[("bc", ch("Rigid"))]);
-    b.set_geom(cab, sphere_asset("CabinetBaffle", [-0.25, 0.0, 0.0], 0.12));
+    b.set_geom(cab, box_asset("CabinetBaffle", [-0.22, 0.0, 0.0], [0.22, 0.24, 0.30], [0.0; 3]));
     b.p.comp_mut(cab).unwrap().material = Some("woofer_cabinet_walnut".into());
 
     // Stereo binaural pair (1.0 m listening distance, 15 deg off-axis, 17.5 cm interaural head width)

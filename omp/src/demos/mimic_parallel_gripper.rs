@@ -1,6 +1,7 @@
 //! Parallel-jaw gripper with two prismatic jaws coupled via bilateral `mimic_joint` grasping and lifting a payload.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{ContactMethod, FnSpec, Integrator, LinearSolver, Project, StudyKind, Value};
 
 // Physical parameters (SI):
@@ -118,10 +119,55 @@ pub fn build() -> Project {
         payload,
         box_asset("Payload", [0.0; 3], [W_PAYLOAD, W_PAYLOAD, H_PAYLOAD], [0.0; 3]),
     );
+    b.p.comp_mut(payload).unwrap().material = Some("brass_c360".into());
 
-    // Gripper palm body carried by vertical WristLift actuator
+    // Light grounded gantry column behind the gripper carriage (touching Floor at z = 0)
+    let gantry = b.add("body", "GantryColumn", 100.0, 140.0, &[("fixed", yes()), ("pos", v3(0.0, -0.10, 0.0))]);
+    b.set_geom(
+        gantry,
+        GeometryAsset {
+            name: "GantryColumn".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.14]),
+                    size: pv3([0.036, 0.036, 0.28]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.008]),
+                    size: pv3([0.12, 0.09, 0.016]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(gantry).unwrap().material = Some("steel_s355".into());
+
+    // Gripper palm body + rear guide collar riding on GantryColumn
     let palm = b.add("body", "Palm", 340.0, 220.0, &[("mass", n(M_PALM)), ("pos", v3(0.0, 0.0, Z_PALM))]);
-    b.set_geom(palm, box_asset("Palm", [0.0; 3], [0.180, 0.060, 0.030], [0.0; 3]));
+    b.set_geom(
+        palm,
+        GeometryAsset {
+            name: "Palm".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.180, 0.060, 0.030]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, -0.055, 0.0]),
+                    size: pv3([0.050, 0.110, 0.028]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(palm).unwrap().material = Some("al_6061_t6".into());
 
     let lift = b.add(
         "motor_lin",
@@ -139,8 +185,8 @@ pub fn build() -> Project {
     b.con(lift, "slider", palm, "frame");
     b.con(lift, "guide", floor, "frame");
 
-    // Two symmetric parallel jaws (shared geometry asset)
-    let jaw_geom = b.add_geom(box_asset("Jaw", [0.0; 3], [JAW_THICK, 0.050, 0.090], [0.0; 3]));
+    // Two symmetric parallel jaws (top extended +14 mm into Palm guide slot -> 0 mm air gap, bottom clearance unchanged)
+    let jaw_geom = b.add_geom(box_asset("Jaw", [0.0, 0.0, 0.007], [JAW_THICK, 0.050, 0.104], [0.0; 3]));
 
     let jaw_l = b.add(
         "body",
@@ -156,6 +202,7 @@ pub fn build() -> Project {
         ],
     );
     b.bind_geom(jaw_l, jaw_geom);
+    b.p.comp_mut(jaw_l).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let jaw_r = b.add(
         "body",
@@ -171,6 +218,7 @@ pub fn build() -> Project {
         ],
     );
     b.bind_geom(jaw_r, jaw_geom);
+    b.p.comp_mut(jaw_r).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     // Master Force-mode linear actuator on JawL (+X closes inward) and slave prismatic joint on JawR
     let jaw_master = b.add(

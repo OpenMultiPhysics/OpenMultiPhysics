@@ -418,12 +418,13 @@ pub fn build() -> Project {
         ],
     );
     let core_obs = b.add("ac_obstacle", "MF_CoreTank", 240.0, 770.0, &[("bc", ch("Rigid"))]);
-    b.set_geom(core_obs, sphere_asset("MF_CoreTank", [-0.25, 0.0, 0.0], 0.12));
+    b.set_geom(core_obs, box_asset("MF_CoreTank", [-0.25, 0.27, 0.0], [0.58, 0.06, 0.64], [0.0; 3]));
     push_pbr_mat(&mut b, "steel_s355", "sst_slate_blue", "Industrial Slate-Blue SST Cabinet", [48, 88, 132, 255], 0.45, 0.36);
     push_pbr_mat(&mut b, "al_6061_t6", "bess_emerald_rack", "Emerald-White BESS Rack Enclosure", [34, 148, 108, 255], 0.38, 0.34);
     push_pbr_mat(&mut b, "al_6061_t6", "sst_hv_orange", "MV Porcelain/Polymer Bushings & SSCB", [235, 92, 22, 255], 0.22, 0.30);
     b.p.comp_mut(core_obs).unwrap().material = Some("sst_slate_blue".into());
 
+    let sub_gnd = b.add("ground", "SubstationFloor", 1120.0, 860.0, &[]);
     let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
         let id = b.add(
             "body",
@@ -436,12 +437,14 @@ pub fn build() -> Project {
                 ("com", v3(0.0, 0.0, 0.0)),
                 ("inertia", v3(0.1, 0.1, 0.1)),
                 ("pos", v3(0.0, 0.0, 0.0)),
-                ("fixed", yes()),
                 ("collide", no()),
             ],
         );
         b.set_geom(id, asset);
         b.p.comp_mut(id).unwrap().material = Some(mat.into());
+        let fj = b.add("fixed_joint", &format!("{name}Mount"), px, py + 80.0, &[]);
+        b.con(fj, "A", id, "frame");
+        b.con(fj, "B", sub_gnd, "frame");
         id
     };
 
@@ -586,6 +589,6 @@ pub fn build() -> Project {
     s.circuit.step = 5e-7;
     s.t_end = 0.050;
     s.dt = 2e-5;
-    s.out_dt = 5e-5;
+    s.out_dt = 2e-5;
     b.p
 }

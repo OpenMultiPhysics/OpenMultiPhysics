@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Steady conduction across a unidirectional carbon-fibre laminate section (0.4 m × 0.1 m, fibres along
 /// x: k_x = 7 W/(m·K), through the thickness k_y = 0.7 W/(m·K)) typed as a weak form
@@ -28,6 +29,16 @@ T = 300 + 50 sin(pi x/L) sinh(lambda y)/sinh(lambda H) with lambda = (pi/L) sqrt
 (k_y 50 lambda coth(lambda H) 2L/pi), 'inflow bottom' = -37.20 W (k_y 50 lambda / sinh(lambda H) 2L/pi) and 93.63 W out through each side; \
 the nodal fluxes split the two top corner nodes between the top and side groups, so those two agree to about 1 %, the bottom one closely.",
     );
+    let part = b.add("fe_solid", "CfrpSection", 140.0, 160.0, &[("physics", ch("Thermal (multiphysics)")), ("k", n(7.0))]);
+    b.set_geom_mesh(
+        part,
+        solid_box_asset([0.0, 0.0, 0.0], [0.4, 0.1, 0.05], vec![all_iface("domain")], 0.05),
+        ElemShape::Tet4,
+        0.05,
+        0.05,
+        1.3,
+    );
+    let sink = b.add("th_temperature", "EdgeTemp", 380.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let mut params: Vec<(&str, Value)> = vec![
         ("shape", ch("Rectangle")),
         ("lx", n(0.4)),
@@ -43,8 +54,10 @@ the nodal fluxes split the two top corner nodes between the top and side groups,
         params.push((bc, ch("Dirichlet")));
         params.push((val, txt(v)));
     }
-    b.add("pde_field_2d", "Laminate", 200.0, 160.0, &params);
-    b.note(200.0, 60.0, "CFRP section 0.4 m x 0.1 m, k_x = 7, k_y = 0.7 W/(m K) as weak form 7*ux*vx + 0.7*uy*vy. Centre: 313.331 K; heat out through the bottom 37.20 W/m.");
+    let pde = b.add("pde_field_2d", "Laminate", 380.0, 160.0, &params);
+    b.con(pde, "part", part, "domain");
+    b.con(pde, "thermal", sink, "node");
+    b.note(260.0, 50.0, "CFRP section 0.4 m x 0.1 m, k_x = 7, k_y = 0.7 W/(m K) as weak form 7*ux*vx + 0.7*uy*vy. Centre: 313.331 K; heat out through the bottom 37.20 W/m.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

@@ -111,6 +111,29 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(table, box_asset("Table", [0.0; 3], [0.24, 0.20, 0.06], [0.0; 3]));
+    b.p.comp_mut(table).unwrap().material = Some("al_6061_t6".into());
+
+    // Four grounded support legs under Table down to Floor (z = 0, visual-only / not in coupled_bodies)
+    let leg_geom = b.add_geom(cyl_asset("TableLeg", [0.0, 0.0, 0.0], [0.0, 0.0, 0.389], 0.012));
+    for (idx, (lx, ly)) in [
+        (-0.10_f64, 0.02_f64),
+        (0.10, 0.02),
+        (-0.10, 0.18),
+        (0.10, 0.18),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let leg = b.add(
+            "body",
+            &format!("TableLeg{}", idx + 1),
+            680.0,
+            60.0 + 65.0 * (idx as f32),
+            &[("fixed", yes()), ("pos", v3(lx, ly, 0.0))],
+        );
+        b.bind_geom(leg, leg_geom);
+        b.p.comp_mut(leg).unwrap().material = Some("steel_s355".into());
+    }
 
     let clamp = b.add(
         "body",
@@ -125,6 +148,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(clamp, box_asset("Clamp", [0.0; 3], [0.24, 0.20, 0.02], [0.0; 3]));
+    b.p.comp_mut(clamp).unwrap().material = Some("steel_s355".into());
 
     let floor = b.add(
         "floor",

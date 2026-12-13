@@ -1,6 +1,9 @@
 //! WR-90 rectangular waveguide TE10 multi-frequency S-parameter sweep with UPML and dielectric slab.
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
+use crate::materials::{MaterialAppearance, PropLaw, find_builtin_material};
 use crate::model::{Case, CaseParam, Project, StudyKind, Value};
 
 /// X-band WR-90 rectangular waveguide (`a = 22.86 mm`, physical length `L = 60 mm`) solved across
@@ -34,11 +37,126 @@ give exact Fabry-Perot |S21| = 0.7932 (-2.01 dB), |S11| = 0.6089 (-4.31 dB) for 
 across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D complex E_z field map.",
     );
 
-    b.add(
+    // Semi-transparent cutaway aluminum waveguide shell & translucent lossless dielectric slab (eps_r = 4.0)
+    if let Some(mut al) = find_builtin_material("al_6061_t6") {
+        al.id = "wr90_al_cutaway".into();
+        al.name = "WR-90 Aluminum Waveguide Wall (Cutaway)".into();
+        al.color = [188, 198, 210, 96];
+        al.appearance = Some(MaterialAppearance {
+            color: [188, 198, 210, 96],
+            metallic: 0.85,
+            roughness: 0.22,
+            opacity: 0.35,
+            transmission: 0.45,
+            ..Default::default()
+        });
+        b.p.materials.push(al);
+    }
+    if let Some(mut diel) = find_builtin_material("borosilicate_glass")
+        .or_else(|| find_builtin_material("alumina_ceramic"))
+        .or_else(|| find_builtin_material("al_6061_t6"))
+    {
+        diel.id = "rf_dielectric_slab".into();
+        diel.name = "Lossless RF Dielectric Slab (eps_r = 4.0)".into();
+        diel.eps_r = PropLaw::Const(4.0);
+        diel.mu_r = PropLaw::Const(1.0);
+        diel.sigma_el = PropLaw::Const(0.0);
+        diel.color = [88, 168, 232, 140];
+        diel.appearance = Some(MaterialAppearance {
+            color: [88, 168, 232, 140],
+            metallic: 0.05,
+            roughness: 0.15,
+            opacity: 0.48,
+            transmission: 0.52,
+            ..Default::default()
+        });
+        b.p.materials.push(diel);
+    }
+
+    // WR-90 rectangular waveguide cavity (L = 60 mm, broad wall a = 22.86 mm, height b = 10.16 mm)
+    let cavity = b.add(
+        "fe_solid",
+        "WaveguideCavity",
+        130.0,
+        145.0,
+        &[
+            ("physics", ch("Linear elastic (3D solid)")),
+            ("element", ch("Tetra 4 (corotational)")),
+            ("E", n(68.9e9)),
+            ("nu", n(0.33)),
+            ("rho", n(2700.0)),
+            ("gravity", no()),
+        ],
+    );
+    let cavity_geom = GeometryAsset {
+        name: "WR90CavityWall".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Box {
+                center: pv3([0.030, 0.01143, 0.00508]),
+                size: pv3([0.060, 0.02586, 0.01316]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+            geom_sub(GeomOp::Box {
+                center: pv3([0.030, 0.01143, 0.00508]),
+                size: pv3([0.064, 0.02286, 0.01016]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+        ],
+        interfaces: vec![all_iface("guide")],
+        ..Default::default()
+    };
+    b.set_geom_mesh(cavity, cavity_geom, ElemShape::Tet4, 0.006, 0.003, 1.3);
+    if let Some(c) = b.p.comp_mut(cavity) {
+        c.material = Some("wr90_al_cutaway".into());
+    }
+
+    // Centered 10 mm lossless dielectric slab inside WR-90 guide (x = 25..35 mm)
+    let slab = b.add(
+        "fe_solid",
+        "DielectricSlab",
+        130.0,
+        265.0,
+        &[
+            ("physics", ch("Linear elastic (3D solid)")),
+            ("element", ch("Tetra 4 (corotational)")),
+            ("E", n(70.0e9)),
+            ("nu", n(0.22)),
+            ("rho", n(2200.0)),
+            ("gravity", no()),
+        ],
+    );
+    let slab_geom = GeometryAsset {
+        name: "DielectricSlabCAD".into(),
+        dim: GeomDim::D3,
+        features: vec![geom_union(GeomOp::Box {
+            center: pv3([0.030, 0.01143, 0.00508]),
+            size: pv3([0.010, 0.02286, 0.01016]),
+            rot_deg: pv3([0.0; 3]),
+        })],
+        interfaces: vec![all_iface("slab")],
+        ..Default::default()
+    };
+    b.set_geom_mesh(slab, slab_geom, ElemShape::Tet4, 0.004, 0.002, 1.3);
+    if let Some(c) = b.p.comp_mut(slab) {
+        c.material = Some("rf_dielectric_slab".into());
+    }
+
+    // Port 1 RF wave-port excitation source + reference ground
+    let port1 = b.add(
+        "el_vsource",
+        "Port1Source",
+        380.0,
+        340.0,
+        &[("wave", ch("Sine")), ("ac_mag", n(1.0))],
+    );
+    let gnd = b.add("el_ground", "Port1Gnd", 500.0, 340.0, &[]);
+
+    let wg = b.add(
         "rf_waveguide_2d",
         "WR90_Waveguide",
-        280.0,
-        180.0,
+        380.0,
+        200.0,
         &[
             ("width_a", n(0.02286)),
             ("length_l", n(0.060)),
@@ -56,11 +174,19 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
             ("pml_cells", i(10)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(wg) {
+        c.size = Some([140.0, 78.0]);
+    }
+
+    b.con(cavity, "guide", wg, "part");
+    b.con(slab, "slab", wg, "part");
+    b.con(port1, "p", wg, "port");
+    b.con(port1, "n", gnd, "p");
 
     b.note(
-        280.0,
         60.0,
-        "WR-90 TE10 (f_c = 6.557 GHz, 8–12 GHz): 10 mm eps_r = 4 slab vs empty guide; 10 GHz exact |S21| = -2.01 dB, |S11| = -4.31 dB.",
+        35.0,
+        "WR-90 TE10 (8–12 GHz): WaveguideCavity + DielectricSlab + Port1Source -> WR90_Waveguide (10 GHz exact |S21| = -2.01 dB, |S11| = -4.31 dB).",
     );
 
     b.p.cases.cases = vec![

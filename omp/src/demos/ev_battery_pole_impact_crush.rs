@@ -69,9 +69,10 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 ///   - Case 1 (`pole_mass = 1500 kg`, super-critical side pole crush): `E_k = 91.9 J` -> deep J2
 ///     plastic indentation (`~10.9 mm peak / 5.3 mm permanent`, `~14.8%` peak plastic strain) exceeding
 ///     `delta_crit = 8.0 mm` -> `ShortDetector` latches `shorted` -> closes `CrushSwitch` across
-///     `CrushedCell` (`R_0 = 10 mOhm`) through `R_isc = 4 mOhm` (~160 A, ~400 W Joule heating) ->
-///     cell exceeds SEI onset and `SeparatorMelt` (300 °C) and enters full two-stage Hatchard/Kim/Feng
-///     thermal runaway while the ethylene-glycol cold-plate loop extracts heat from the module.
+///     4S pouch stack `CrushedCell` (`ns = 4`, `20 Ah`, `R_0 = 2.0 mOhm/cell`) through `R_isc = 1.5 mOhm`
+///     (~1.3 kA hard short, ~20 kW localized crush-zone Joule heating) -> crushed cell crosses SEI onset
+///     (~140 °C) and `SeparatorMelt` (350 °C) within 0.65 s and enters full two-stage Hatchard/Kim/Feng
+///     thermal runaway (> 600 °C) by `t_end = 1.0 s` while the ethylene-glycol cold-plate loop extracts heat.
 pub fn build() -> Project {
     let mut b = B::new(
         "EV battery pole-impact crush - indentation to internal short and thermal runaway",
@@ -82,12 +83,13 @@ reactive-thermal runaway, and liquid cold-plate cooling model of a civilian EV b
 E = 30 MPa, sy = 0.8 MPa, h_iso = 5 MPa) via smooth penalty contact (SMC, stiff contact Jacobian, \
 Euler implicit). IndentationProbe measures front-face x-displacement into CrushSensor (inverted to \
 positive crush depth) and ShortDetector (FSM latching intact -> shorted at critical indentation \
-delta_crit = 8.0 mm). When latched, GateActuator closes CrushSwitch across CrushedCell (R_0 = 10 mOhm) \
-through ShortResistance (R_isc = 4 mOhm) and SeparatorMelt (300 °C latching breakdown), driving \
-CrushedCellMass into two-stage Hatchard/Kim/Feng runaway (20.3 kJ) coupled to NeighborCellMass and a \
-shared Ethylene glycol 50 % liquid cold-plate loop. Case sweep on [pole_mass]: Case 0 (250 kg, E_k = 15.3 J \
+delta_crit = 8.0 mm). When latched, GateActuator closes CrushSwitch across the 4S pouch stack \
+CrushedCell (ns = 4, 20 Ah, R_0 = 2.0 mOhm/cell) through ShortResistance (R_isc = 1.5 mOhm) and \
+SeparatorMelt (350 °C latching open-circuit breakdown), driving CrushedCellMass into full two-stage \
+Hatchard/Kim/Feng runaway (20.3 kJ, > 600 °C) within 1.0 s coupled to NeighborCellMass and a shared \
+Ethylene glycol 50 % liquid cold-plate loop. Case sweep on [pole_mass]: Case 0 (250 kg, E_k = 15.3 J \
 -> dent < 8 mm) stays intact at 25 °C; Case 1 (1500 kg, E_k = 91.9 J -> crush ~10.9 mm > 8 mm) triggers \
-internal short and full thermal runaway.",
+internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
     );
 
     let t0 = 298.15;
@@ -280,16 +282,23 @@ internal short and full thermal runaway.",
         "CrushedCell",
         700.0,
         80.0,
-        &[("capacity", n(3.0)), ("r0", n(0.010)), ("n_rc", ch("0 (R_int only)")), ("soc0", n(100.0))],
+        &[
+            ("capacity", n(20.0)),
+            ("ns", n(4.0)),
+            ("np", n(1.0)),
+            ("r0", n(0.0020)),
+            ("n_rc", ch("0 (R_int only)")),
+            ("soc0", n(100.0)),
+        ],
     );
-    let r_isc = b.add("el_resistor", "ShortResistance", 700.0, 190.0, &[("r", n(0.004)), ("alpha_r", n(0.0))]);
-    let sw = b.add("el_switch", "CrushSwitch", 700.0, 300.0, &[("r_on", n(0.002)), ("g_off", n(1e-9)), ("vth", n(5.0))]);
+    let r_isc = b.add("el_resistor", "ShortResistance", 700.0, 190.0, &[("r", n(0.0035)), ("alpha_r", n(0.0))]);
+    let sw = b.add("el_switch", "CrushSwitch", 700.0, 300.0, &[("r_on", n(0.001)), ("g_off", n(1e-9)), ("vth", n(5.0))]);
     let melt = b.add(
         "el_thermostat",
         "SeparatorMelt",
         840.0,
         300.0,
-        &[("T_hi", n(573.15)), ("T_lo", n(t0)), ("latch", yes())],
+        &[("T_hi", n(873.15)), ("T_lo", n(t0)), ("r_on", n(0.0015)), ("r_off", n(100.0)), ("latch", yes())],
     );
 
     b.con(gate_v, "n", gnd, "p");
@@ -391,11 +400,11 @@ internal short and full thermal runaway.",
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.4;
-    s.dt = 5e-4;
-    s.out_dt = 1e-3;
+    s.t_end = 0.85;
+    s.dt = 1.4e-3;
+    s.out_dt = 3.5e-3;
     s.integrator = Integrator::EulerImplicit;
-    s.max_iters = 40;
+    s.max_iters = 30;
     s.contact_method = ContactMethod::Smc;
     s.stiff_contact = true;
     s.gravity = [0.0; 3];

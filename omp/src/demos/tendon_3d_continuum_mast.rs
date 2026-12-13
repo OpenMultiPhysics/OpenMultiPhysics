@@ -1,6 +1,7 @@
 //! 3-segment 3D tendon-steered articulated continuum mast with body-mounted pinhole eyelets.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -101,6 +102,12 @@ pub fn build() -> Project {
     );
 
     let base = b.add("ground", "Base", 80.0, 260.0, &[]);
+    // Grounded floor and circular mounting base plate (R = 0.085 m > R_RING = 0.050 m) anchoring all 3 tendons
+    let floor = b.add("floor", "Floor", 80.0, 420.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.15, 0.15, -0.055], [0.90, 0.90, 0.05], [0.0; 3]));
+    let base_plate = b.add("body", "BasePlate", 80.0, 340.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(base_plate, cyl_asset("BasePlate", [0.0, 0.0, -0.03], [0.0, 0.0, 0.0], 0.085));
+    b.p.comp_mut(base_plate).unwrap().material = Some("steel_s355".into());
 
     let seg1 = b.add(
         "body",
@@ -123,10 +130,30 @@ pub fn build() -> Project {
         260.0,
         &[("mass", n(M_SEG)), ("pos", v3(0.0, 0.0, 2.5 * L_SEG))],
     );
-    let seg_geom = b.add_geom(cyl_asset("MastSeg", [0.0, 0.0, -0.5 * L_SEG], [0.0, 0.0, 0.5 * L_SEG], R_SEG));
+    // Cylindrical mast tube + top spacer eyelet flange disk (R = 0.055 m) closing the 20 mm tendon routing gap
+    let seg_geom = b.add_geom(GeometryAsset {
+        name: "MastSeg".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Cylinder {
+                a: pv3([0.0, 0.0, -0.5 * L_SEG]),
+                b: pv3([0.0, 0.0, 0.5 * L_SEG]),
+                radius: pnum(R_SEG),
+            }),
+            geom_union(GeomOp::Cylinder {
+                a: pv3([0.0, 0.0, 0.5 * L_SEG - 0.012]),
+                b: pv3([0.0, 0.0, 0.5 * L_SEG]),
+                radius: pnum(0.055),
+            }),
+        ],
+        ..Default::default()
+    });
     b.bind_geom(seg1, seg_geom);
     b.bind_geom(seg2, seg_geom);
     b.bind_geom(seg3, seg_geom);
+    for seg in [seg1, seg2, seg3] {
+        b.p.comp_mut(seg).unwrap().material = Some("al_6061_t6".into());
+    }
 
     // Spherical joints + compliant rotational bushings at z = 0.00, 0.25, 0.50 m
     let pairs = [

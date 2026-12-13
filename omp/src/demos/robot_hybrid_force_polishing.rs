@@ -95,6 +95,9 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D mechanics (bottom lane)
     let base = b.add("ground", "Base", 60.0, 440.0, &[]);
+    let pedestal = b.add("body", "BasePedestal", 60.0, 540.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, Z0], 0.055));
+    b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
     let floor = b.add(
         "floor",
         "Floor",
@@ -106,7 +109,7 @@ pub fn build() -> Project {
             ("restitution", n(0.0)),
         ],
     );
-    b.set_geom(floor, box_asset("Floor", [0.50, 0.0, -0.04], [0.80, 0.40, 0.08], [0.0; 3]));
+    b.set_geom(floor, box_asset("Floor", [0.35, 0.0, -0.04], [1.10, 0.50, 0.08], [0.0; 3]));
 
     let link1 = b.add(
         "body",
@@ -122,6 +125,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
+    b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
 
     let link2 = b.add(
         "body",
@@ -137,6 +141,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.04, 0.04], [0.0; 3]));
+    b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
 
     let tool = b.add(
         "body",
@@ -155,6 +160,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(tool, sphere_asset("Tool", [0.0; 3], R_TOOL));
+    b.p.comp_mut(tool).unwrap().material = Some("brass_c360".into());
 
     let shoulder = b.add(
         "motor_rot",

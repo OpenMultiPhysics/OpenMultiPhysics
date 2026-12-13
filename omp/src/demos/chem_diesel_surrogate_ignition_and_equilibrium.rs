@@ -17,11 +17,24 @@ pub fn build() -> Project {
             "Adiabatic flame temperature: lean of stoichiometric the first law gives T_ad close to T0 + phi Y_st LHV/c_p: for phi = 0.5 (fuel mass fraction 0.0313 with a stoichiometric air-fuel ratio of 14.96 and LHV 44.2 MJ/kg) the heat release is 1.38 MJ per kg of mixture, and air heated from 300 K to the computed 1518 K takes 1.34 MJ/kg (Cantera air enthalpy), 3 % less because the CO2 and H2O products have a higher specific heat. The peak temperatures are 2286 K at phi = 1.0 and 2287 K at phi = 1.1 (the maximum lies slightly rich of stoichiometric because dissociation absorbs less energy there), falling to 1990 K at phi = 1.5 as CO and H2 appear (X_CO 11 %, X_H2 5.8 %).",
         ),
     );
-    b.add(
+    let hp_feed = b.add(
+        "gas_ambient",
+        "HighPressFeed",
+        120.0,
+        120.0,
+        &[
+            ("p", f(FnSpec::Const { v: 2000000.0 })),
+            ("T", f(FnSpec::Const { v: 650.0 })),
+            ("comp", ch("Fuel–air mixture")),
+            ("fuel", Value::Text("c12h26".into())),
+            ("phi", n(1.0)),
+        ],
+    );
+    let ign = b.add(
         "chem_ignition",
         "Dodecane ignition 20 bar",
-        100.0,
-        100.0,
+        380.0,
+        120.0,
         &[
             ("mech", ch("Custom mechanism file")),
             ("file", ch("nDodecane_Reitz.yaml")),
@@ -40,10 +53,23 @@ pub fn build() -> Project {
             ("xaxis", ch("Temperature T [K]")),
         ],
     );
-    b.add(
+    let atm_feed = b.add(
+        "gas_ambient",
+        "AtmFeed",
+        120.0,
+        300.0,
+        &[
+            ("p", f(FnSpec::Const { v: 101325.0 })),
+            ("T", f(FnSpec::Const { v: 300.0 })),
+            ("comp", ch("Fuel–air mixture")),
+            ("fuel", Value::Text("c12h26".into())),
+            ("phi", n(1.0)),
+        ],
+    );
+    let eq = b.add(
         "chem_equilibrium",
         "Dodecane flame temperature",
-        100.0,
+        380.0,
         300.0,
         &[
             ("mech", ch("nDodecane_Reitz.yaml (diesel surrogate: 100 species)")),
@@ -60,6 +86,8 @@ pub fn build() -> Project {
             ("species", ch("co2, h2o, co, h2, o2")),
         ],
     );
+    b.con(hp_feed, "node", ign, "gas");
+    b.con(atm_feed, "node", eq, "gas");
     let s = &mut b.p.study;
 s.kind = StudyKind::Static;
     b.p

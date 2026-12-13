@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Laminar channel flow over a bump on the bottom wall (`fvm_flow_2d`, RBF morph of the mesh) with
 /// the discrete adjoint: derivative of the pressure drop with respect to the bump height against
@@ -24,10 +24,29 @@ inlet-outlet)/d(bump_h)' is 0.40340 Pa/m (prototype of the same discretisation);
 the cases, (J(+5 mm) - J(-5 mm)) / 0.01 m, agrees with it to about 1e-3 relative (the truncation error of the difference). The \
 adjoint is how define_optimization / run_optimization get the gradient of this objective for the bump parameters.",
     );
-    b.add(
+    let inlet = b.add("cfd_inlet", "ChannelInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let probe = b.add("cfd_probe", "MidProbe", 100.0, 230.0, &[("pos", v3(1.5, 0.5, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "ChannelDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.0)),
+            ("nu", n(0.02)),
+            ("u_inf", f(FnSpec::Const { v: 1.0 })),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("ChannelDomain", [1.5, 0.5], [3.0, 1.0], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let fvm = b.add(
         "fvm_flow_2d",
         "Channel with bump",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Channel")),
@@ -57,7 +76,8 @@ adjoint is how define_optimization / run_optimization get the gradient of this o
             ("profile_x", n(1.5)),
         ],
     );
-    b.note(200.0, 60.0, "Re = 50 channel, bump height a = [a]. Adjoint dJ/da = 0.4034 Pa/m at a = 0; compare (J(+5 mm) - J(-5 mm)) / 0.01 m.");
+    b.con(fvm, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Re = 50 channel, bump height a = [a]. Adjoint dJ/da = 0.4034 Pa/m at a = 0; compare (J(+5 mm) - J(-5 mm)) / 0.01 m.");
     let a = [-0.005, 0.0, 0.005];
     b.p.cases.cases = a.iter().map(|v| Case { name: format!("a = {} mm", v * 1e3), active: true }).collect();
     b.p.cases.params = vec![CaseParam { name: "a".into(), unit: "m".into(), description: "bump height".into(), values: a.to_vec() }];

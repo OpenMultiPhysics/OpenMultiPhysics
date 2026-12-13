@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
 
 /// Square steel plate (2w = 0.2 m, central hole of radius r = 10 mm, E = 200 GPa, nu = 0.3) under a remote tension of 100 MPa, quarter model with
@@ -21,10 +22,38 @@ Factors, Eq. 4.2): for a traction-loaded body the in-plane stresses do not depen
 plane strain) and 3.227 (Q4, plane strain), i.e. +2.1, +4.0, +2.4 and +6.4 % over Heywood: the bilinear element overshoots the peak and locks more in plane strain (effective Poisson ratio nu/(1 - nu) = 0.43), \
 the quadratic element is less sensitive to the plane state.",
     );
-    b.add(
+    let part = b.add(
+        "fe_solid",
+        "SteelPlate",
+        280.0,
+        160.0,
+        &[("element", ch("Tetra 10 (corotational)")), ("E", n(200.0e9)), ("nu", n(0.3))],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset(
+            [0.0, 0.0, 0.0],
+            [0.1, 0.1, 0.01],
+            vec![
+                all_iface("domain"),
+                plane_iface("sym_x", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+                plane_iface("load_x", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ],
+            0.01,
+        ),
+        ElemShape::Tet10,
+        0.01,
+        0.01,
+        1.3,
+    );
+    let sup = b.add("fixed_support", "SymmetrySupport", 100.0, 110.0, &[]);
+    let load = b.add("force", "RemoteTension", 100.0, 220.0, &[("dir", v3(1.0e5, 0.0, 0.0))]);
+    b.con(sup, "to", part, "sym_x");
+    b.con(load, "to", part, "load_x");
+    let analysis = b.add(
         "solid_elastic_2d",
         "Plate",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Plate with hole")),
@@ -41,7 +70,8 @@ the quadratic element is less sensitive to the plane state.",
             ("submodel", Value::Bool(false)),
         ],
     );
-    b.note(200.0, 60.0, "Kt (Heywood) = 3.032, sigma_xx = 303 MPa at the hole edge; plane stress and strain agree on a converged mesh.");
+    b.con(analysis, "part", part, "domain");
+    b.note(280.0, 50.0, "Kt (Heywood) = 3.032, sigma_xx = 303 MPa at the hole edge; plane stress and strain agree on a converged mesh.");
     let combos = [
         ("Q8, plane stress", "Q8 (quadratic)", "Plane stress"),
         ("Q4, plane stress", "Q4 (bilinear)", "Plane stress"),

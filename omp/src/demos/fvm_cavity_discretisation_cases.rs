@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Lid-driven cavity at Re = 100 on a coarse 32 x 32 mesh solved with five combinations of the steady
 /// pressure-velocity coupling (SIMPLEC, SIMPLE), the convection scheme (linear upwind, central, first-order
@@ -23,10 +23,28 @@ diffusive first-order upwind scheme (case 3); the minimum centreline u/U is -0.2
 upwind. Every case conserves mass to 1e-11 of its throughput. SIMPLE needs about 138 iterations against 141 for SIMPLEC at alpha_u = 0.9 here; the \
 pressure solvers give the same flow to round-off of the solver tolerance (they differ only in cost and, in SIMPLE, in the arbitrary pressure level).",
     );
-    b.add(
+    let probe = b.add("cfd_probe", "CenterProbe", 100.0, 160.0, &[("pos", v3(0.05, 0.05, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "CavityFluid",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1000.0)),
+            ("nu", n(1e-3)),
+            ("u_inf", f(FnSpec::Const { v: 1.0 })),
+            ("bc_x", ch("No-slip walls")),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("CavityFluid", [0.05, 0.05], [0.1, 0.1], 0.0));
+    b.con(probe, "domain", dom, "objects");
+    let fvm = b.add(
         "fvm_flow_2d",
         "Cavity",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Lid-driven cavity")),
@@ -49,7 +67,8 @@ pressure solvers give the same flow to round-off of the solver tolerance (they d
             ("profile_x", n(0.05)),
         ],
     );
-    b.note(200.0, 60.0, "Re = 100 lid-driven cavity, five numerics. Compare 'max |u/U - Ghia 1982|' across the cases.");
+    b.con(fvm, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Re = 100 lid-driven cavity, five numerics. Compare 'max |u/U - Ghia 1982|' across the cases.");
     let combos: [(&str, &str, &str, &str); 5] = [
         ("SIMPLEC, linear upwind, DIC-PCG", "SIMPLEC", "Linear upwind (2nd order)", "DIC-PCG"),
         ("SIMPLEC, central, DIC-PCG", "SIMPLEC", "Central (2nd order)", "DIC-PCG"),

@@ -1,6 +1,7 @@
 //! Antagonistic tendon-driven articulated arm with a `mimic_joint`-synchronized 2-jaw parallel gripper.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 
 // Physical parameters (SI):
@@ -77,6 +78,43 @@ pub fn build() -> Project {
     // ------------------------------------------------------------------ 3D arm & gripper mechanics
     let base = b.add("ground", "Base", 80.0, 280.0, &[]);
 
+    let floor = b.add("floor", "Floor", 80.0, 440.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.20, 0.0, -0.325], [0.90, 0.50, 0.05], [0.0; 3]));
+
+    // Grounded support column holding JointDrum and tendon winch anchors down to Floor (z = -0.30 m)
+    let base_col = b.add("body", "BaseColumn", -100.0, 280.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(
+        base_col,
+        GeometryAsset {
+            name: "BaseColumn".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.085, 0.0, -0.01]),
+                    size: pv3([0.05, 0.09, 0.58]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.05, 0.0, -0.29]),
+                    size: pv3([0.16, 0.16, 0.02]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.03, 0.05, 0.0]),
+                    size: pv3([0.10, 0.018, 0.06]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.03, -0.05, 0.0]),
+                    size: pv3([0.10, 0.018, 0.06]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(base_col).unwrap().material = Some("steel_s355".into());
+
     let drum = b.add(
         "body",
         "JointDrum",
@@ -92,6 +130,7 @@ pub fn build() -> Project {
         drum,
         cyl_asset("JointDrum", [0.0, -0.04, 0.0], [0.0, 0.04, 0.0], R_PULLEY),
     );
+    b.p.comp_mut(drum).unwrap().material = Some("steel_aisi304".into());
 
     let arm = b.add(
         "body",
@@ -103,7 +142,33 @@ pub fn build() -> Project {
             ("pos", v3(0.5 * L_ARM, 0.0, 0.0)),
         ],
     );
-    b.set_geom(arm, box_asset("Arm", [0.0; 3], [L_ARM, 0.06, 0.05], [0.0; 3]));
+    // Arm beam + tendon horn brackets (z = +-0.05 m, 0 mm tendon gap) + distal gripper rail bar
+    b.set_geom(
+        arm,
+        GeometryAsset {
+            name: "Arm".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([L_ARM, 0.06, 0.05]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.036, 0.036, 2.0 * R_PULLEY + 0.012]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.5 * L_ARM + 0.008, 0.0, 0.0]),
+                    size: pv3([0.016, 0.11, 0.036]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(arm).unwrap().material = Some("al_6061_t6".into());
 
     // Revolute elbow joint along -Y so positive angle lifts Arm upward toward +Z
     let elbow = b.add(
@@ -116,7 +181,7 @@ pub fn build() -> Project {
     b.con(elbow, "A", arm, "frame");
     b.con(elbow, "B", base, "frame");
 
-    // 2-jaw parallel gripper mounted at the distal end of Arm (sliding along +Y)
+    // 2-jaw parallel gripper mounted cleanly past the arm tip rail (0 mm clip, preserving X_JAW = 0.42 m CoM)
     let jaw_l = b.add(
         "body",
         "JawL",
@@ -124,7 +189,8 @@ pub fn build() -> Project {
         210.0,
         &[("mass", n(M_JAW)), ("pos", v3(X_JAW, Y_JAW, 0.0))],
     );
-    b.set_geom(jaw_l, box_asset("JawL", [0.0; 3], [0.06, 0.015, 0.03], [0.0; 3]));
+    b.set_geom(jaw_l, box_asset("JawL", [0.015, 0.0, 0.0], [0.05, 0.015, 0.03], [0.0; 3]));
+    b.p.comp_mut(jaw_l).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let jaw_r = b.add(
         "body",
@@ -133,7 +199,19 @@ pub fn build() -> Project {
         350.0,
         &[("mass", n(M_JAW)), ("pos", v3(X_JAW, -Y_JAW, 0.0))],
     );
-    b.set_geom(jaw_r, box_asset("JawR", [0.0; 3], [0.06, 0.015, 0.03], [0.0; 3]));
+    b.set_geom(jaw_r, box_asset("JawR", [0.015, 0.0, 0.0], [0.05, 0.015, 0.03], [0.0; 3]));
+    b.p.comp_mut(jaw_r).unwrap().material = Some("cfrp_t300_epoxy".into());
+
+    // Target workpiece seated on a slender grounded pedestal at the elevated equilibrium grasp pose (theta = 29.14 deg)
+    let th_eq = 0.50864_f64;
+    let wp_x = 0.44 * th_eq.cos();
+    let wp_z = 0.44 * th_eq.sin();
+    let wp = b.add("body", "Workpiece", 920.0, 280.0, &[("fixed", yes()), ("pos", v3(wp_x, 0.0, wp_z))]);
+    b.set_geom(wp, cyl_asset("Workpiece", [0.0, 0.0, -0.025], [0.0, 0.0, 0.025], 0.012));
+    b.p.comp_mut(wp).unwrap().material = Some("brass_c360".into());
+    let wp_stand = b.add("body", "TargetStand", 920.0, 400.0, &[("fixed", yes()), ("pos", v3(wp_x, 0.0, 0.0))]);
+    b.set_geom(wp_stand, cyl_asset("TargetStand", [0.0, 0.0, -0.30], [0.0, 0.0, wp_z - 0.025], 0.010));
+    b.p.comp_mut(wp_stand).unwrap().material = Some("steel_s355".into());
 
     let jaw_master = b.add(
         "motor_lin",
@@ -227,7 +305,7 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.integrator = Integrator::Hht;
     s.gravity = [0.0, 0.0, -G];
-    s.t_end = 3.0;
+    s.t_end = 2.4;
     s.dt = 5e-4;
     s.out_dt = 0.01;
     b.p

@@ -66,8 +66,8 @@ pub fn build() -> Project {
              E[1/μ] = ln(0.32/0.20)/0.12 = {e_inv_mu:.4} (vs. 1/0.26 = 3.8462), yielding exact Coulomb mean \
              stopping distance E[s] = E[v0²]·E[1/μ]/(2g) = {e_s_exact:.4} m, standard deviation ≈ 0.031 m, \
              and Sobol variance shares S_v0 ≈ 0.67, S_mu ≈ 0.32. Reliability and capability are evaluated \
-             against a {s_limit:.2} m runout limit (all samples stop before t_end = 0.80 s since \
-             t_stop,max = 0.53 s). Plot Block | position x and Block | velocity x."
+             against a {s_limit:.2} m runout limit (nominal stop time {t_stop_nom:.3} s < t_end = 0.50 s). \
+             Plot Block | position x and Block | velocity x."
         ),
     );
 
@@ -77,7 +77,7 @@ pub fn build() -> Project {
         "Coulomb sliding block Monte Carlo UQ (v0 ~ TN(0.80, 0.08), mu ~ U(0.20, 0.32)): nominal s = v0²/(2μg) = 0.1255 m, ensemble mean E[s] = 0.1290 m.",
     );
 
-    // Long flat horizontal floor covering x in [-1, 11] m (worst-case stopping distance ~5.5 m)
+    // Compact flat horizontal floor covering x in [-0.30, +0.90] m (nominal stop 0.1255 m, worst-case 0.276 m)
     let floor = b.add(
         "floor",
         "Floor",
@@ -89,7 +89,7 @@ pub fn build() -> Project {
             ("young", n(2.0e7)),
         ],
     );
-    b.set_geom(floor, box_asset("Floor", [5.0, 0.0, -0.10], [12.0, 4.0, 0.20], [0.0; 3]));
+    b.set_geom(floor, box_asset("Floor", [0.30, 0.0, -0.05], [1.20, 0.80, 0.10], [0.0; 3]));
 
     // Sliding 2 kg rigid block resting flat on z = 0
     let block = b.add(
@@ -108,6 +108,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(block, box_asset("Block", [0.0; 3], [0.30, 0.30, 2.0 * HALF_H], [0.0; 3]));
+    b.p.comp_mut(block).unwrap().material = Some("brass_c360".into());
 
     b.add("energy_probe", "Energy", 560.0, 320.0, &[]);
 
@@ -181,7 +182,7 @@ pub fn build() -> Project {
     s.solver = Some(LinearSolver::Apgd);
     s.max_iters = 200;
     s.gravity = [0.0, 0.0, -G];
-    s.t_end = 0.80;
+    s.t_end = 0.50;
     s.dt = 1e-3;
     s.out_dt = 0.01;
     b.p

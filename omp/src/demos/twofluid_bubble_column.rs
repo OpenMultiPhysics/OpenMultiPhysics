@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Co-current bubbly upflow in a vertical column with the Eulerian two-fluid model
 /// (`fvm_twofluid_2d`): the developed gas hold-up against the drift-flux relation.
@@ -24,10 +24,28 @@ u_r (drift flux, Zuber & Findlay 1965 with C0 = 1): alpha = 0.06349 (metric 'dri
 'hold-up / drift-flux hold-up' (upper half of the column) is 1 to about 1e-6, the curve 'slip velocity u_d - u_c along y' \
 settles at 0.2082 m/s within a few cells of the inlet, and the phase fractions sum to one to about 1e-12 (log).",
     );
-    b.add(
+    let inlet = b.add("cfd_inlet", "SpargerInlet", 100.0, 120.0, &[("flow", f(FnSpec::Const { v: 0.998 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let probe = b.add("cfd_probe", "ColumnProbe", 100.0, 230.0, &[("pos", v3(0.05, 0.75, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "ColumnDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("depth", n(0.1)),
+            ("fluid", ch("Water (20 °C)")),
+            ("u_inf", f(FnSpec::Const { v: 0.1 })),
+            ("dir", v3(0.0, 1.0, 0.0)),
+        ],
+    );
+    b.set_geom(dom, rect_asset("ColumnDomain", [0.05, 0.5], [0.1, 1.0], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let tf = b.add(
         "fvm_twofluid_2d",
         "Bubble column",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Bubble column")),
@@ -51,7 +69,8 @@ settles at 0.2082 m/s within a few cells of the inlet, and the phase fractions s
             ("boiling", Value::Bool(false)),
         ],
     );
-    b.note(200.0, 60.0, "Water upflow 0.1 m/s with 2 mm air bubbles at 0.02 m/s. Developed slip 0.2082 m/s and hold-up 0.0635 (drift flux).");
+    b.con(tf, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Water upflow 0.1 m/s with 2 mm air bubbles at 0.02 m/s. Developed slip 0.2082 m/s and hold-up 0.0635 (drift flux).");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 100.0;

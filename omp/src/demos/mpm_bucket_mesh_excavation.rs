@@ -70,7 +70,7 @@ fn bucket_blade_asset() -> GeometryAsset {
 ///   `Sand | particle_count = 4224` across all time steps.
 /// - Kinematic blade contact timing: blade starts at `x_ref = 0.24 m` (cutting tip at `x = 0.31 m`),
 ///   sand bed begins at `x = 0.36 m`. At prescribed speed `v = 0.75 m/s`, tip enters the bed at
-///   `t_hit = (0.36 - 0.31) / 0.75 = 0.067 s` and sweeps `0.325 m` into the sand over `t_end = 0.50 s`.
+///   `t_hit = (0.36 - 0.31) / 0.75 = 0.067 s` and sweeps `0.638 m` across the full sand bed over `t_end = 0.85 s`.
 /// - Passive Rankine earth-pressure digging resistance scale (phi = 30 deg, K_p = (1+sin phi)/(1-sin phi) = 3.0,
 ///   gamma = rho * g = 17.66 kN/m^3, submerged cut depth H = 0.13 m, width W = 0.30 m):
 ///   `F_p = 0.5 * K_p * gamma * H^2 * W ~= 134 N`. As the curved bevelled blade cuts through the
@@ -88,7 +88,7 @@ pub fn build() -> Project {
          dx = 0.04 m, ppc = 8, 4,224 particles, Klar et al. 2016 elastoplasticity + Hu et al. 2018 \
          two-way MLS-MPM/APIC rigid-body momentum exchange). Analytic checks: (1) exact Lagrangian \
          mass invariance Sand | total_mass = 60.8256 kg and Sand | particle_count = 4224 throughout \
-         the 0.50 s sweep; (2) blade cutting edge (x_0 = 0.31 m) contacts the sand face (x = 0.36 m) \
+         the 0.85 s sweep; (2) blade cutting edge (x_0 = 0.31 m) contacts the sand face (x = 0.36 m) \
          at t ~= 0.067 s and develops strong horizontal digging resistance Sand | rigid_fx < 0 \
          (Rankine passive earth-pressure scale F_p = 0.5 * K_p * rho * g * H^2 * W ~= 134 N for \
          K_p = 3.0, H = 0.13 m, W = 0.30 m); (3) the bevelled cutting lip and concave scoop produce \
@@ -136,6 +136,82 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(blade, bucket_blade_asset());
+    b.p.comp_mut(blade).unwrap().material = Some("brass_c360".into());
+
+    // Carrier arm welded to BucketBlade (zero acceleration at constant v = 0.75 m/s -> preserves exact
+    // BladeDrive | force == -Sand | rigid_fx) riding along a grounded overhead gantry beam.
+    let carrier = b.add(
+        "body",
+        "CarrierArm",
+        440.0,
+        40.0,
+        &[("mass", n(1.5)), ("pos", v3(0.20, 0.30, 0.36))],
+    );
+    b.set_geom(
+        carrier,
+        GeometryAsset {
+            name: "CarrierArm".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.05, 0.08, 0.22]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.11]),
+                    size: pv3([0.14, 0.10, 0.05]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(carrier).unwrap().material = Some("al_6061_t6".into());
+    let arm_weld = b.add("fixed_joint", "CarrierWeld", 560.0, 40.0, &[("pos", v3(0.20, 0.30, 0.27))]);
+    b.con(arm_weld, "A", carrier, "frame");
+    b.con(arm_weld, "B", blade, "frame");
+
+    let gantry = b.add("body", "GantryFrame", 680.0, 40.0, &[("fixed", yes()), ("pos", v3(0.0, 0.30, 0.0))]);
+    b.set_geom(
+        gantry,
+        GeometryAsset {
+            name: "GantryFrame".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([1.00, 0.0, 0.48]),
+                    size: pv3([2.06, 0.06, 0.05]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.02, 0.0, 0.24]),
+                    size: pv3([0.05, 0.08, 0.48]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([2.02, 0.0, 0.24]),
+                    size: pv3([0.05, 0.08, 0.48]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(gantry).unwrap().material = Some("steel_s355".into());
+
+    // Transparent polycarbonate soil bin enclosing the MPM domain footprint (visual-only so rigid_fx stays exact)
+    let bin_walls: [(&str, [f64; 3], [f64; 3], f32); 4] = [
+        ("SoilBinPosY", [1.00, 0.61, 0.11], [2.02, 0.02, 0.22], 420.0),
+        ("SoilBinNegY", [1.00, -0.01, 0.11], [2.02, 0.02, 0.22], 480.0),
+        ("SoilBinPosX", [2.01, 0.30, 0.11], [0.02, 0.60, 0.22], 540.0),
+        ("SoilBinNegX", [-0.01, 0.30, 0.11], [0.02, 0.60, 0.22], 600.0),
+    ];
+    for (name, pos, size, y_ui) in bin_walls {
+        let w = b.add("body", name, 680.0, y_ui, &[("fixed", yes()), ("pos", v3(pos[0], pos[1], pos[2]))]);
+        b.set_geom(w, box_asset(name, [0.0; 3], size, [0.0; 3]));
+        b.p.comp_mut(w).unwrap().material = Some("polycarbonate".into());
+    }
 
     let drive = b.add(
         "motor_lin",
@@ -174,7 +250,7 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.50;
+    s.t_end = 0.85;
     s.dt = 2.0e-3;
     s.out_dt = 5.0e-3;
     s.gravity = [0.0, 0.0, -9.81];

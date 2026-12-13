@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Turbulence-model comparison on the backward-facing step of Driver & Seegmiller (1985): three
 /// `fvm_flow_2d` components with the same mesh and inlet, solved with k-ω SST, 6-parameter GEKO
@@ -47,8 +47,35 @@ C_MIX (0 ... 1) and C_JET (0 ... 1) for free shear and jets, C_CORNER (0 ... 1.5
             ("profile_x", n(0.0508)),
         ]
     };
-    b.add("fvm_flow_2d", "Step SST", 120.0, 160.0, &params("k-ω SST"));
-    b.add("fvm_flow_2d", "Step GEKO", 320.0, 160.0, &params("GEKO (generalised k-ω)"));
+    let dom = b.add(
+        "cfd_domain",
+        "StepDomain",
+        240.0,
+        240.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.2)),
+            ("nu", n(44.2 * 0.0127 / 37400.0)),
+            ("u_inf", f(FnSpec::Const { v: 44.2 })),
+            ("bc_x", ch("Far field (free stream)")),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("StepDomain", [0.1651, 0.05715], [0.4318, 0.1143], 0.0));
+    let inlet = b.add(
+        "cfd_inlet",
+        "StepInlet",
+        80.0,
+        240.0,
+        &[
+            ("mode", ch("Gas jet")),
+            ("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })),
+            ("T", f(FnSpec::Const { v: 293.15 })),
+        ],
+    );
+    let sst = b.add("fvm_flow_2d", "Step SST", 480.0, 100.0, &params("k-ω SST"));
+    let geko = b.add("fvm_flow_2d", "Step GEKO", 480.0, 240.0, &params("GEKO (generalised k-ω)"));
     // the explicit Reynolds-stress force needs a lower velocity under-relaxation to converge (0.7 settles on a
     // bounded residual plateau)
     let mut rsm = params("Reynolds stress (SSG/LRR-ω)");
@@ -57,8 +84,12 @@ C_MIX (0 ... 1) and C_JET (0 ... 1) for free shear and jets, C_CORNER (0 ... 1.5
             *v = n(0.5);
         }
     }
-    b.add("fvm_flow_2d", "Step RSM", 520.0, 160.0, &rsm);
-    b.note(320.0, 60.0, "Same mesh and inlet; compare x_r / h of the three models with the measured 6.26.");
+    let rsm_id = b.add("fvm_flow_2d", "Step RSM", 480.0, 380.0, &rsm);
+    b.con(inlet, "domain", dom, "objects");
+    b.con(sst, "fluid", dom, "objects");
+    b.con(geko, "fluid", dom, "objects");
+    b.con(rsm_id, "fluid", dom, "objects");
+    b.note(280.0, 40.0, "Same mesh and inlet; compare x_r / h of the three models with the measured 6.26.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

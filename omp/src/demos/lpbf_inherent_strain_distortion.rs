@@ -1,187 +1,194 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::fe::ElemShape;
-use crate::model::{Case, CaseParam, FnSpec, Integrator, Project, StudyKind, Value};
+use crate::geom::asset_kit::build_kit_asset;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
+use crate::materials::find_builtin_material;
+use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use omp_cad::{SizePreset, Transform3D};
+use std::collections::BTreeMap;
 
-/// LPBF Ti-6Al-4V powder-bed thermo-elastic cantilever distortion, cyclic thermal stress,
-/// radiation/argon cooling, multi-point arch/tip probing, and rainflow fatigue life monitor.
+/// LPBF Ti-6Al-4V cantilever inherent-strain distortion, sacrificial support-release springback,
+/// per-layer recoater-blade clearance screening, and iterative pre-distortion compensation
+/// using the native `am_lpbf` solver paired with the parametric `lpbf_metal_printer` CAD assembly.
 ///
-/// Analytic checks:
-/// - For a $100 \times 20 \times 20\,\text{mm}$ Ti-6Al-4V cantilever ($E = 114\,\text{GPa}$,
-///   $\alpha = 9.0\times 10^{-6}\,\text{K}^{-1}$, $k = 7.2\,\text{W/(m}\cdot\text{K)}$,
-///   $c_p = 560\,\text{J/(kg}\cdot\text{K)}$, $\rho = 4430\,\text{kg/m}^3$), a linear through-thickness
-///   temperature difference $\Delta T = T_{\text{top}} - T_{\text{bot}}$ across thickness $h = 20\,\text{mm}$
-///   induces thermal curvature $\kappa = \alpha \Delta T / h$ and free-end cantilever curling
-///   $\delta_z = \kappa L^2 / 2 = \alpha \Delta T L^2 / (2 h) = 2.25\times 10^{-6}\,\text{m/K} \cdot \Delta T$
-///   (e.g. $\delta_z \approx 0.225\,\text{mm}$ per $100\,\text{K}$ through-thickness gradient).
-/// - Parametric cases compare as-built rapid argon cooling from a cold build plate (`T0 = 293.15 K`,
-///   `h_argon = 80 W/(m²·K)`) against preheated stress-relief processing (`T0 = 573.15 K`,
-///   `h_argon = 15 W/(m²·K)`), showing markedly lower thermal gradient and curling distortion in the
-///   preheated/stress-relieved case.
+/// Analytic checks (Keller & Ploshikhin 2014; Liang et al. 2018):
+/// - 3D Hex8 Ti-6Al-4V cantilever overhang (L = 40 mm, W = 8 mm, H = 12 mm, E = 114 GPa,
+///   ν = 0.34, σ_y = 950 MPa, 4 activated layers, 40 µm powder layer thickness) with
+///   sacrificial overhang support removal.
+/// - Linear inherent-strain scaling: both post-release tip distortion `max_displacement` and
+///   residual `max_vm_stress` scale directly with the imposed inherent shrinkage strain tensor
+///   ε* = (ε*_xx, ε*_yy, ε*_zz). Comparing Case 0 (as-built cold build plate, ε*_xx = −0.0040,
+///   ε*_yy = −0.0020) against Case 1 (preheated stress-reduced build plate, ε*_xx = −0.0018,
+///   ε*_yy = −0.0009) cuts peak curling distortion and residual stress by 2.22×.
+/// - Recoater-blade clearance: `recoater_min_clearance = 40 µm − recoater_max_upward` screens
+///   every activated layer for blade interference.
+/// - Pre-distortion compensation (`compensate = true`, 4 iterations, α = 1.0) drives
+///   `compensated_max_error` down by > 2 orders of magnitude relative to uncompensated distortion.
 pub fn build() -> Project {
     let mut b = B::new(
-        "LPBF thermo-elastic cantilever - residual distortion and cooling",
-        "Laser powder-bed fusion (LPBF) thermo-elastic distortion and thermal-cycling fatigue study on \
-         a 100 × 20 × 20 mm Ti-6Al-4V cantilever (`fe_solid`, Hexa 8 corotational multiphysics thermo-elastic, \
-         5 mm elements giving 4 layers through thickness so zero shear/volumetric locking, E = 114 GPa, \
-         ν = 0.34, ρ = 4430 kg/m³, k = 7.2 W/(m·K), c_p = 560 J/(kg·K), α = 9.0e-6 1/K). Clamped at \
-         the build-plate root x = 0 (held at 420 K), the top surface receives a 2-pass cyclic laser scan \
-         flux (240 kW/m² for 0–1.5 s and 3.5–5.0 s) with argon shielding-gas convection (`[h_argon]`) \
-         and chamber thermal radiation (ε = 0.45 to 313.15 K), while the underside loses heat to the \
-         insulating powder bed (h = 12 W/(m²·K)). Three probes track tip, mid-span arch, and root-bottom \
-         displacement & temperature, while a rainflow S-N fatigue monitor (`ctl_life_fatigue`) evaluates \
-         cyclic bending stress on the tip curling history. Parametric cases compare as-built rapid cooling \
-         (T0 = 293.15 K, h_argon = 80 W/(m²·K)) vs preheated stress-relief cooling (T0 = 573.15 K, \
-         h_argon = 15 W/(m²·K)). Analytic check: free-end curling follows δ_z = α·ΔT·L²/(2·h) = 2.25 µm/K \
-         of top-to-bottom ΔT, and preheating reduces both thermal gradient and peak curling distortion.",
+        "LPBF inherent-strain cantilever - support release, recoater clearance & compensation",
+        "Native 3D Hex8 Laser Powder-Bed Fusion (`am_lpbf`) layer-by-layer inherent-strain FEM \
+         paired with the parametric `lpbf_metal_printer` SimReady CAD assembly. A 40 × 8 × 12 mm \
+         Ti-6Al-4V cantilever overhang (E = 114 GPa, ν = 0.34, σ_y = 950 MPa) is built across 4 \
+         incremental element-birth layers (40 µm physical powder layer thickness) with anisotropic \
+         inherent plastic strain (`[eps_xx]`, `[eps_yy]`, ε*_zz = −0.001), followed by sacrificial \
+         support cut-off springback, per-layer recoater-blade interference screening, and 4-step \
+         fixed-point geometric pre-distortion compensation. Parametric cases compare Case 0 \
+         (as-built cold build plate, ε*_xx = −0.0040) against Case 1 (preheated stress-relieved \
+         plate, ε*_xx = −0.0018). Analytic checks (Keller & Ploshikhin 2014; Liang et al. 2018): \
+         released distortion and residual von Mises stress drop by ~2.2× with preheating, \
+         `LpbfCantilever | recoater_min_clearance = 40 µm − recoater_max_upward` checks blade \
+         clearance per layer, and 4 compensation iterations reduce `compensated_max_error` by > 100×.",
     );
+
+    if let Some(ti) = find_builtin_material("ti_6al_4v") {
+        b.p.materials.push(ti);
+    }
 
     b.note(
-        40.0,
-        -40.0,
-        "LPBF Ti-6Al-4V cantilever (Hex8 thermo-elastic, 4 layers thick): 2-pass laser scan flux + argon convection + chamber radiation + powder-bed loss + 3 distortion probes + rainflow fatigue (as-built vs preheated cases).",
+        60.0,
+        35.0,
+        "Ti-6Al-4V LPBF cantilever (40x8x12 mm, 4 layers): BuildPlateAnchor -> CantileverPart + HeatedBed -> LpbfCantilever (cold -0.004 vs preheated -0.0018).",
     );
 
-    let beam = b.add(
+    // 40 x 8 x 12 mm Ti-6Al-4V cantilever overhang seated flush on top of Z-Elevator Build Plate (z_bp_top = 0.9070 m)
+    let z_plate_top = 0.9070;
+    let part = b.add(
         "fe_solid",
-        "Cantilever",
-        420.0,
-        240.0,
+        "CantileverPart",
+        210.0,
+        200.0,
         &[
             ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Hexa 8 (corotational)")),
+            ("element", ch("Tetra 4 (corotational)")),
             ("E", n(114.0e9)),
             ("nu", n(0.34)),
             ("rho", n(4430.0)),
-            ("k", n(7.2)),
-            ("cp", n(560.0)),
+            ("k", n(6.7)),
+            ("cp", n(526.0)),
             ("alpha", n(9.0e-6)),
-            ("T0", Value::Param("T_init".into())),
-            ("gravity", Value::Bool(false)),
+            ("T0", n(473.15)),
+            ("gravity", no()),
         ],
     );
-    b.set_geom_mesh(
-        beam,
-        solid_box_asset(
-            [0.0, 0.0, 0.0],
-            [0.10, 0.02, 0.02],
-            vec![
-                plane_iface("root", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                plane_iface("top", [0.0, 0.0, 0.02], [0.0, 0.0, 1.0]),
-                plane_iface("bottom", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-                plane_iface("tip", [0.10, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                near_iface("mid_top", [0.05, 0.01, 0.02]),
-                near_iface("root_bot", [0.02, 0.01, 0.0]),
-            ],
-            0.005,
-        ),
-        ElemShape::Hex8,
-        0.005,
-        0.005,
-        1.3,
-    );
-
-    // Build-plate clamp & temperature boundary at root x = 0
-    b.fix(beam, "root", 140.0, 140.0);
-    let base_t = b.add("temperature_bc", "BuildPlateTemp", 140.0, 300.0, &[("T", fc(420.0))]);
-    b.con(base_t, "surface", beam, "root");
-
-    // 2-pass cyclic laser scan heat flux + argon convection + chamber radiation on top face
-    let laser_q = FnSpec::Table {
-        pts: vec![
-            [0.0, 2.4e5],
-            [1.5, 2.4e5],
-            [1.6, 0.0],
-            [3.4, 0.0],
-            [3.5, 2.4e5],
-            [5.0, 2.4e5],
-            [5.1, 0.0],
-            [10.0, 0.0],
+    let part_geom = GeometryAsset {
+        name: "Ti64CantileverOverhang".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            // Anchor leg (x = -0.020..-0.006, full height 12 mm)
+            geom_union(GeomOp::Box {
+                center: pv3([-0.013, 0.0, z_plate_top + 0.006]),
+                size: pv3([0.014, 0.008, 0.012]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+            // Upper cantilever beam arm (x = -0.020..+0.020, top 8 mm)
+            geom_union(GeomOp::Box {
+                center: pv3([0.0, 0.0, z_plate_top + 0.008]),
+                size: pv3([0.040, 0.008, 0.008]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+            // Sacrificial tooth support legs beneath overhang (z_plate_top..z_plate_top+4 mm)
+            geom_union(GeomOp::Box {
+                center: pv3([0.004, 0.0, z_plate_top + 0.002]),
+                size: pv3([0.002, 0.008, 0.004]),
+                rot_deg: pv3([0.0; 3]),
+            }),
+            geom_union(GeomOp::Box {
+                center: pv3([0.016, 0.0, z_plate_top + 0.002]),
+                size: pv3([0.002, 0.008, 0.004]),
+                rot_deg: pv3([0.0; 3]),
+            }),
         ],
+        interfaces: vec![
+            all_iface("part"),
+            plane_iface("build_plate", [0.0, 0.0, z_plate_top], [0.0, 0.0, -1.0]),
+        ],
+        ..Default::default()
     };
-    let heat = b.add("heat_flux_bc", "LaserScanFlux", 280.0, 60.0, &[("q", f(laser_q))]);
-    b.con(heat, "surface", beam, "top");
+    b.set_geom_mesh(part, part_geom, ElemShape::Tet4, 0.004, 0.002, 1.3);
+    if let Some(c) = b.p.comp_mut(part) {
+        c.material = Some("ti_6al_4v".into());
+    }
 
-    let argon = b.add(
-        "convection_bc",
-        "ArgonCooling",
-        460.0,
-        60.0,
-        &[("h", Value::Param("h_argon".into())), ("Tinf", fc(303.15))],
+    let clamp = b.add(
+        "fixed_support",
+        "BuildPlateAnchor",
+        70.0,
+        200.0,
+        &[("cx", yes()), ("cy", yes()), ("cz", yes())],
     );
-    b.con(argon, "surface", beam, "top");
-
-    let rad = b.add(
-        "radiation_bc",
-        "ChamberRadiation",
-        640.0,
-        60.0,
-        &[("emissivity", n(0.45)), ("Tenv", fc(313.15))],
+    let bed_temp = b.add(
+        "th_temperature",
+        "HeatedBed",
+        430.0,
+        335.0,
+        &[("T", fc(473.15))],
     );
-    b.con(rad, "surface", beam, "top");
 
-    let powder = b.add(
-        "convection_bc",
-        "PowderBedLoss",
-        420.0,
-        420.0,
-        &[("h", n(12.0)), ("Tinf", fc(420.0))],
-    );
-    b.con(powder, "surface", beam, "bottom");
-
-    // Tip, mid-span arch, and root-bottom probes + thermal-cycling fatigue monitor
-    let tip_probe = b.add("point_probe", "TipProbe", 700.0, 180.0, &[]);
-    let mid_probe = b.add("point_probe", "MidSpanProbe", 700.0, 280.0, &[]);
-    let root_probe = b.add("point_probe", "RootBottomProbe", 700.0, 380.0, &[]);
-    b.con(tip_probe, "at", beam, "tip");
-    b.con(mid_probe, "at", beam, "mid_top");
-    b.con(root_probe, "at", beam, "root_bot");
-
-    // Root bending stress per unit tip curling: 3 E c / L^2 = 3 * 114e9 * 0.01 / 0.01 = 3.42e11 Pa/m
-    b.add(
-        "ctl_life_fatigue",
-        "ThermalCycleFatigue",
-        920.0,
-        180.0,
+    let lpbf = b.add(
+        "am_lpbf",
+        "LpbfCantilever",
+        430.0,
+        200.0,
         &[
-            ("meas", txt("TipProbe | area mean displacement z")),
-            ("scale", n(3.42e11)),
-            ("method", ch("Rainflow + S-N (time history)")),
-            ("sn_source", ch("Basquin (σf', b)")),
-            ("sf", n(1400e6)),
-            ("b", n(-0.095)),
-            ("se", n(450e6)),
+            ("material", ch("Ti-6Al-4V")),
+            ("dim", ch("3D Hex8")),
+            ("specimen", ch("Cantilever overhang")),
+            ("length", n(0.040)),
+            ("width", n(0.008)),
+            ("height", n(0.012)),
+            ("nx", i(12)),
+            ("ny", i(2)),
+            ("n_layers", i(4)),
+            ("layer_thickness", n(4.0e-5)),
+            ("eps_xx", Value::Param("eps_xx".into())),
+            ("eps_yy", Value::Param("eps_yy".into())),
+            ("eps_zz", n(-0.001)),
+            ("release_supports", yes()),
+            ("compensate", yes()),
+            ("comp_iters", i(4)),
+            ("comp_alpha", n(1.0)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(lpbf) {
+        c.size = Some([140.0, 78.0]);
+    }
+    b.con(clamp, "to", part, "build_plate");
+    b.con(part, "part", lpbf, "part");
+    b.con(bed_temp, "node", lpbf, "thermal");
+
+    // Attach parametric SimReady LPBF metal printer CAD assembly for 3D visualization.
+    if let Ok((asm, _)) = build_kit_asset(
+        "lpbf_metal_printer",
+        SizePreset::Default,
+        &BTreeMap::new(),
+        Transform3D::identity(),
+    ) {
+        b.p.assemblies.push(asm);
+    }
 
     b.p.cases.cases = vec![
-        Case { name: "As-built rapid argon cool (293 K, h = 80)".into(), active: true },
-        Case { name: "Preheated stress-relief cool (573 K, h = 15)".into(), active: true },
+        Case { name: "As-built cold plate (ε*_xx = −0.0040)".into(), active: true },
+        Case { name: "Preheated stress-reduced (ε*_xx = −0.0018)".into(), active: true },
     ];
     b.p.cases.params = vec![
         CaseParam {
-            name: "T_init".into(),
-            unit: "K".into(),
-            description: "initial part & bed preheat temperature".into(),
-            values: vec![293.15, 573.15],
+            name: "eps_xx".into(),
+            unit: "-".into(),
+            description: "longitudinal inherent shrinkage strain".into(),
+            values: vec![-0.0040, -0.0018],
         },
         CaseParam {
-            name: "h_argon".into(),
-            unit: "W/(m²·K)".into(),
-            description: "top-surface argon gas cooling coefficient".into(),
-            values: vec![80.0, 15.0],
+            name: "eps_yy".into(),
+            unit: "-".into(),
+            description: "transverse inherent shrinkage strain".into(),
+            values: vec![-0.0020, -0.0009],
         },
     ];
 
     let s = &mut b.p.study;
-    s.kind = StudyKind::Transient;
-    s.t_end = 10.0;
-    s.dt = 0.25;
-    s.out_dt = 0.25;
-    s.integrator = Integrator::EulerImplicit;
-    s.max_iters = 20;
-    s.tol = 1e-6;
+    s.kind = StudyKind::Static;
     s.gravity = [0.0; 3];
-    s.solver_qr = false;
     b.p
 }

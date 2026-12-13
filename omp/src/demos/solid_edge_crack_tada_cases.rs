@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::model::{Case, CaseParam, Project, StudyKind, Value};
 
 /// Single-edge crack in a finite panel under remote tension (`solid_crack_2d`, config 'Edge crack (tension)', half model, Q8 spider mesh with
@@ -18,10 +19,38 @@ pub fn build() -> Project {
 174.95 MPa sqrt(m). The 'K_I (interaction integral)' is 34.21 (-0.6 %), 74.84 (+0.25 %) and 175.06 MPa sqrt(m) (+0.07 %); the J-integral value 'K from J' agrees with it within 0.03 %, K_II is zero by \
 symmetry, and the three J domains agree within 0.04 %.",
     );
-    b.add(
+    let part = b.add(
+        "fe_solid",
+        "AlPanel",
+        280.0,
+        160.0,
+        &[("element", ch("Tetra 10 (corotational)")), ("E", n(70.0e9)), ("nu", n(0.33))],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset(
+            [0.0, 0.0, 0.0],
+            [0.1, 0.2, 0.01],
+            vec![
+                all_iface("domain"),
+                plane_iface("ligament", [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+                plane_iface("top", [0.0, 0.2, 0.0], [0.0, 1.0, 0.0]),
+            ],
+            0.02,
+        ),
+        ElemShape::Tet10,
+        0.02,
+        0.02,
+        1.3,
+    );
+    let sup = b.add("fixed_support", "LigamentSupport", 100.0, 110.0, &[]);
+    let load = b.add("force", "RemoteTension", 100.0, 220.0, &[("dir", v3(0.0, 1.0e5, 0.0))]);
+    b.con(sup, "to", part, "ligament");
+    b.con(load, "to", part, "top");
+    let analysis = b.add(
         "solid_crack_2d",
         "Edge-cracked panel",
-        200.0,
+        500.0,
         160.0,
         &[
             ("config", ch("Edge crack (tension)")),
@@ -38,7 +67,8 @@ symmetry, and the three J domains agree within 0.04 %.",
             ("r_domain", n(0.6)),
         ],
     );
-    b.note(200.0, 60.0, "Edge crack a = 20 / 40 / 60 mm in a 0.1 m panel, 100 MPa: K_I = 34.41, 74.65, 174.95 MPa sqrt(m) (Tada).");
+    b.con(analysis, "part", part, "domain");
+    b.note(280.0, 50.0, "Edge crack a = 20 / 40 / 60 mm in a 0.1 m panel, 100 MPa: K_I = 34.41, 74.65, 174.95 MPa sqrt(m) (Tada).");
     let a = [0.02, 0.04, 0.06];
     b.p.cases.cases = a.iter().map(|v| Case { name: format!("a = {} mm", v * 1e3), active: true }).collect();
     b.p.cases.params = vec![CaseParam { name: "a".into(), unit: "m".into(), description: "edge crack length".into(), values: a.to_vec() }];

@@ -1,7 +1,8 @@
 //! Four-axis articulated robot arm guiding a flexible ANCF cable harness between base and end-effector.
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
+use crate::model::{FnSpec, Integrator, LinearSolver, Project, StudyKind, Value};
 
 const H0: f64 = 0.20; // turret height to shoulder pitch axis [m]
 const L1: f64 = 0.50; // upper arm length [m]
@@ -96,7 +97,7 @@ pub fn build() -> Project {
              solved monolithically in Chrono. The arm dwells at home for 0.4 s so the harness settles under gravity, \
              executes smooth minimum-velocity-boundary steps on all four angle-controlled Rotary Motors \
              (Δq1 = +45°, Δq2 = −15°, Δq3 = +25°, Δq4 = −10°, keeping the end-effector level) from 0.4 s to 1.6 s, \
-             and holds the target pose until 2.4 s. Analytic checks: (1) during the initial dwell over level span \
+             and holds the target pose until 1.8 s. Analytic checks: (1) during the initial dwell over level span \
              S0 = {span_0:.2} m, the inextensible catenary 2a·sinh(S0/(2a)) = L gives a0 = {a_0:.3} m, static sag \
              f0 = a0·(cosh(S0/(2a0)) − 1) = {:.1} mm (midpoint z = {z_mid_0:.3} m) and horizontal tension \
              H0 = w·a0 = {h_tens_0:.3} N (w = {w_lin:.3} N/m); (2) exact forward kinematics places 'ToolProbe' \
@@ -114,8 +115,40 @@ pub fn build() -> Project {
     );
 
     let base = b.add("ground", "Base", 60.0, 200.0, &[]);
+    let floor = b.add("floor", "Floor", 60.0, 360.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.35, 0.15, -0.03], [1.40, 1.20, 0.06], [0.0; 3]));
+    // Grounded cable support mast reaching up to the ANCF harness base anchor at (0, 0.06, 0.60) m
+    let mast = b.add("body", "CableMast", 60.0, 460.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(
+        mast,
+        GeometryAsset {
+            name: "CableMast".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.08, Y_CABLE, 0.30]),
+                    size: pv3([0.04, 0.04, 0.60]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.04, Y_CABLE, 0.60]),
+                    size: pv3([0.10, 0.04, 0.03]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.04, 0.02, 0.01]),
+                    size: pv3([0.24, 0.22, 0.02]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(mast).unwrap().material = Some("steel_s355".into());
+
     let turret = b.add("body", "Turret", 300.0, 200.0, &[("mass", n(6.0)), ("pos", v3(0.0, 0.0, 0.5 * H0))]);
     b.set_geom(turret, cyl_asset("Turret", [0.0, 0.0, -0.5 * H0], [0.0, 0.0, 0.5 * H0], 0.07));
+    b.p.comp_mut(turret).unwrap().material = Some("steel_s355".into());
 
     let upper = b.add(
         "body",
@@ -129,12 +162,35 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(upper, box_asset("UpperArm", [0.0; 3], [L1, 0.07, 0.07], [0.0; 3]));
+    b.p.comp_mut(upper).unwrap().material = Some("al_6061_t6".into());
 
     let forearm = b.add("body", "Forearm", 780.0, 200.0, &[("mass", n(3.0)), ("pos", v3(elbow[0] + 0.5 * L2, 0.0, elbow[2]))]);
     b.set_geom(forearm, box_asset("Forearm", [0.0; 3], [L2, 0.06, 0.06], [0.0; 3]));
+    b.p.comp_mut(forearm).unwrap().material = Some("steel_aisi304".into());
 
     let ee = b.add("body", "EndEffector", 1020.0, 200.0, &[("mass", n(1.5)), ("pos", v3(ee_com[0], ee_com[1], ee_com[2]))]);
-    b.set_geom(ee, box_asset("EndEffector", [0.0; 3], [L3, 0.07, 0.05], [0.0; 3]));
+    // End-effector housing + side cable clamp lug reaching y = Y_CABLE (0.06 m)
+    b.set_geom(
+        ee,
+        GeometryAsset {
+            name: "EndEffector".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([L3, 0.07, 0.05]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.5 * Y_CABLE + 0.018, 0.0]),
+                    size: pv3([0.036, Y_CABLE, 0.032]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(ee).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let j1 = b.add(
         "motor_rot",
@@ -227,11 +283,15 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 2.4;
+    s.t_end = 1.8;
     s.dt = 1e-3;
     s.out_dt = 0.01;
     s.gravity = [0.0, 0.0, -G];
     s.integrator = Integrator::Hht;
-    s.solver_qr = true;
+    if LinearSolver::PardisoMkl.available() {
+        s.solver = Some(LinearSolver::PardisoMkl);
+    } else {
+        s.solver_qr = true;
+    }
     b.p
 }

@@ -3,6 +3,7 @@
 use super::*;
 use crate::cfd::defs::{BCS, BODY_SOURCES, DIMS, FLUIDS, LIQUID_SOURCES, RHEOLOGIES};
 use crate::geom::{BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset};
+use crate::materials::{MaterialAppearance, find_builtin_material};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -140,6 +141,23 @@ pub fn build() -> Project {
     );
     b.set_geom(dom, box_asset("Funnel chamber", [0.0, 0.0, 0.08], [0.12, 0.12, 0.16], [0.0; 3]));
 
+    // Transparent borosilicate glass material for the conical funnel so the draining viscous charge is visible
+    if let Some(mut m) = find_builtin_material("fused_silica") {
+        m.id = "borosilicate_funnel_glass".into();
+        m.name = "Transparent Borosilicate Glass Funnel".into();
+        m.color = [212, 236, 248, 255];
+        m.appearance = Some(MaterialAppearance {
+            color: [212, 236, 248, 255],
+            metallic: 0.02,
+            roughness: 0.05,
+            opacity: 0.28,
+            transmission: 0.90,
+            ior: 1.47,
+            ..Default::default()
+        });
+        b.p.materials.push(m);
+    }
+
     let funnel = b.add(
         "cfd_body",
         "Funnel",
@@ -148,6 +166,7 @@ pub fn build() -> Project {
         &[("source", ch(BODY_SOURCES[1])), ("gravity", no())],
     );
     b.set_geom(funnel, funnel_asset());
+    b.p.comp_mut(funnel).unwrap().material = Some("borosilicate_funnel_glass".into());
 
     let plate = b.add(
         "cfd_body",
@@ -157,6 +176,7 @@ pub fn build() -> Project {
         &[("source", ch(BODY_SOURCES[1])), ("gravity", no())],
     );
     b.set_geom(plate, cyl_asset("Collector plate", [0.0, 0.0, 0.008], [0.0, 0.0, z_plate], 0.046));
+    b.p.comp_mut(plate).unwrap().material = Some("steel_aisi304".into());
 
     let charge = b.add(
         "cfd_liquid",

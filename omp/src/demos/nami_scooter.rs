@@ -74,13 +74,14 @@ fn rot(q: [f64; 4]) -> Value {
 pub fn build() -> Project {
     let mut b = B::new(
         "Nami Burn-E scooter over a bump",
-        "After keonjoe/Nami-Simulator (nami_stem.cpp): a scooter (chassis, steerer, two single-sided trailing arms, two wheels with suspension springs, 75 kg rider on a bushing) rides over a round, square or triangle bump or a pothole on a flat road (a Contact Floor at z = 0; a pothole lowers the floor and raises two rim slabs). \
+        "After keonjoe/Nami-Simulator (nami_stem.cpp): a scooter (chassis, steerer, two single-sided trailing arms, two wheels with suspension springs, 75 kg rider on a bushing) rides over a round speed bump on a flat road (Contact Floor at z = 0). \
          The steering column is a chain of seven IGA Cosserat-rod segments (4140 steel) carried by two bearing bushings; its loads are the reaction of the steerer bushing (channels of 'SteererLink'; \
          the original's fx fy fz mx my mz = -Fx, Fz, Fy, -Tx, Tz, Ty in the bushing frame, mz = Ty is the bending moment about the lateral axis) and the peak column stress (BeamStress, Pa, ignored for t < 0.15 s). \
-         Case parameters: rider_kg, speed_kph, bump_type (0 round, 1 square, 2 triangle), bump_h (m, negative = pothole for the square type), bump_len (m); the cases mirror the original .bat sweeps (only the first is active). \
-         The scooter starts 1 s of travel before the bump; run at least 1 + (3 + bump_len) / speed seconds.",
+         Case parameters: rider_kg, speed_kph, bump_h (m), bump_len (m); only the active round bump is instantiated for crisp 3D camera framing. \
+         The scooter starts 0.25 s of travel (~2.8 m at 40 kph) before the bump and completes approach, front/rear wheel impact, and suspension settle within 0.80 s.",
     );
     const V: &str = "(speed_kph*0.2777778)";
+    const X_BUMP: &str = "(0.25*speed_kph*0.2777778)";
     const LAT: [f64; 3] = [0.0, 1.0, 0.0];
     let tilt = 14.0f64.to_radians();
     // column axis and an in-plane perpendicular (the section frame of the beams), OMP coordinates
@@ -89,10 +90,10 @@ pub fn build() -> Project {
     let z0 = CENTER_Z; // center plane (original z); mapped to y = 0
 
     // ------------------------------------------------------------------ bodies
-    let ch_mesh = mesh("body_6_1.obj", include_bytes!("../../assets/nami_shapes/body_6_1.obj"));
-    let st_mesh = mesh("body_8_1.obj", include_bytes!("../../assets/nami_shapes/body_8_1.obj"));
-    let fa_mesh = mesh("body_4_1.obj", include_bytes!("../../assets/nami_shapes/body_4_1.obj"));
-    let ra_mesh = mesh("body_3_1.obj", include_bytes!("../../assets/nami_shapes/body_3_1.obj"));
+    let ch_mesh = mesh("body_6_1.obj", include_bytes!("../../../assets/nami_shapes/body_6_1.obj"));
+    let st_mesh = mesh("body_8_1.obj", include_bytes!("../../../assets/nami_shapes/body_8_1.obj"));
+    let fa_mesh = mesh("body_4_1.obj", include_bytes!("../../../assets/nami_shapes/body_4_1.obj"));
+    let ra_mesh = mesh("body_3_1.obj", include_bytes!("../../../assets/nami_shapes/body_3_1.obj"));
     let fwd = || Value::Param(format!("{V}; 0; 0"));
     let mesh_body = |b: &mut B, name: &str, x: f32, y: f32, file: &str, mass: f64, com: f64, i3: [f64; 3], i6: [f64; 3], pos: [f64; 3], q: [f64; 4]| {
         let id = b.add(
@@ -225,44 +226,9 @@ pub fn build() -> Project {
     b.con(acc_fix, "A", steerer, "frame");
     b.con(acc_fix, "B", accel, "frame");
 
-    // ------------------------------------------------------------------ road (floor) and bump (fixed bodies)
-    let road = |b: &mut B, name: &str, x: f32, y: f32, pos: &str, rot_: Option<&str>, shape: GeomOp| {
-        let mut p: Vec<(&str, Value)> = vec![
-            ("fixed", Value::Bool(true)),
-            ("collide", Value::Bool(true)),
-            ("friction", n(0.6)),
-            ("restitution", n(0.2)),
-            ("young", n(1e8)),
-            ("mass_mode", ch("From density")),
-            ("density", n(100.0)),
-            ("pos", Value::Param(pos.into())),
-        ];
-        if let Some(r) = rot_ {
-            p.push(("rot", Value::Param(r.into())));
-        }
-        let id = b.add("body", name, x, y, &p);
-        b.set_geom(
-            id,
-            GeometryAsset {
-                name: name.into(),
-                dim: GeomDim::D3,
-                features: vec![geom_union(shape)],
-                ..Default::default()
-            },
-        );
-        id
-    };
-    let box_op = |sx: String, sy: String, sz: String| GeomOp::Box {
-        center: pv3([0.0; 3]),
-        size: [ParamNum::expr(sx), ParamNum::expr(sy), ParamNum::expr(sz)],
-        rot_deg: pv3([0.0; 3]),
-    };
+    // ------------------------------------------------------------------ road (floor) and active round bump (fixed body)
     let l = "bump_len";
     let h = "bump_h";
-    let on = |k: u32| format!("eq(bump_type, {k})");
-    // the road: one contact floor at z = 0, wide enough for 3 s of travel; for a pothole (square type,
-    // negative height) it is lowered to the bottom of the hole and two raised slabs form the rims
-    let pothole = format!("{}*lt({h}, 0)", on(1));
     let road_floor = b.add("floor", "Road", 900.0, 100.0, &[("friction", n(0.6)), ("restitution", n(0.2)), ("young", n(1e8))]);
     b.set_geom(
         road_floor,
@@ -270,67 +236,43 @@ pub fn build() -> Project {
             name: "Road".into(),
             dim: GeomDim::D3,
             features: vec![geom_union(GeomOp::Box {
-                center: [pnum(0.0), pnum(0.0), ParamNum::expr(format!("if({pothole}, {h}, 0) - 0.1"))],
-                size: [ParamNum::expr(format!("2*(3*{V}+3)")), ParamNum::expr(format!("2*(3*{V}+3)")), pnum(0.2)],
+                center: [ParamNum::expr(format!("0.45*{V}")), pnum(0.0), pnum(-0.10)],
+                size: [ParamNum::expr(format!("1.2*{V}+3.0")), pnum(2.4), pnum(0.20)],
                 rot_deg: pv3([0.0; 3]),
             })],
             ..Default::default()
         },
     );
-    for (name, y, cx) in [("PotholeRimBefore", 160.0, format!("-0.5*{l}")), ("PotholeRimAfter", 220.0, format!("2*{V}+0.5*{l}"))] {
-        road(
-            &mut b,
-            name,
-            900.0,
-            y,
-            &format!("if({pothole}, {cx}, 0); 0; if({pothole}, -1, -1.5)"),
-            None,
-            box_op(format!("if({pothole}, 2*{V}, 0.01)"), format!("if({pothole}, 5, 0.01)"), format!("if({pothole}, 2, 0.01)")),
-        );
-    }
-    // square bump (a 1 m long box; negative heights are the pothole above)
-    let sq = format!("{}*gt({h}, 0)", on(1));
-    road(
-        &mut b,
-        "BumpSquare",
-        900.0,
-        280.0,
-        &format!("if({sq}, {V}, 0); 0; if({sq}, {h}-1, -1.5)"),
-        None,
-        box_op(format!("if({sq}, 1, 0.01)"), format!("if({sq}, 5, 0.01)"), format!("if({sq}, 2, 0.01)")),
-    );
-    // round bump: a 5 m long cylinder (axis along the lateral direction) of radius R
+    // Active round speed bump placed 0.25 s ahead of the scooter (~2.78 m at 40 kph)
     let rr = format!("(0.125/max(abs({h}),0.0001)*{l}^2+0.5*{h}^2)");
-    road(
-        &mut b,
+    let bump = b.add(
+        "body",
         "BumpRound",
         900.0,
-        340.0,
-        &format!("if({}, {V}, 0); 0; if({0}, -{rr}+abs({h}), -1.5)", on(0)),
-        None,
-        GeomOp::Cylinder { a: pv3([0.0, -2.5, 0.0]), b: pv3([0.0, 2.5, 0.0]), radius: ParamNum::expr(format!("if({}, {rr}, 0.01)", on(0))) },
+        240.0,
+        &[
+            ("fixed", Value::Bool(true)),
+            ("collide", Value::Bool(true)),
+            ("friction", n(0.6)),
+            ("restitution", n(0.2)),
+            ("young", n(1e8)),
+            ("mass_mode", ch("From density")),
+            ("density", n(100.0)),
+            ("pos", Value::Param(format!("{X_BUMP}; 0; -{rr}+abs({h})"))),
+        ],
     );
-    // triangle bump: two 0.1 m thick boards tilted by +-atan(2 h / L)
-    let tl = format!("sqrt({h}^2+0.25*{l}^2)");
-    let ang = format!("atan(2*{h}/{l})*57.29577951");
-    let ty = format!("0.05*sin(atan(2*{h}/{l}))+0.5*{h}-0.05");
-    road(
-        &mut b,
-        "BumpTriangleUp",
-        900.0,
-        400.0,
-        &format!("if({}, {V}+0.25*{l}, 0); 0; if({0}, {ty}, -1.5)", on(2)),
-        Some(&format!("0; if({}, {ang}, 0); 0", on(2))),
-        box_op(format!("if({}, {tl}, 0.01)", on(2)), format!("if({}, 5, 0.01)", on(2)), format!("if({}, 0.1, 0.01)", on(2))),
-    );
-    road(
-        &mut b,
-        "BumpTriangleDown",
-        900.0,
-        460.0,
-        &format!("if({}, {V}-0.25*{l}, 0); 0; if({0}, {ty}, -1.5)", on(2)),
-        Some(&format!("0; if({}, -{ang}, 0); 0", on(2))),
-        box_op(format!("if({}, {tl}, 0.01)", on(2)), format!("if({}, 5, 0.01)", on(2)), format!("if({}, 0.1, 0.01)", on(2))),
+    b.set_geom(
+        bump,
+        GeometryAsset {
+            name: "BumpRound".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::Cylinder {
+                a: pv3([0.0, -1.0, 0.0]),
+                b: pv3([0.0, 1.0, 0.0]),
+                radius: ParamNum::expr(rr),
+            })],
+            ..Default::default()
+        },
     );
 
     // ------------------------------------------------------------------ joints, drive, suspension
@@ -474,31 +416,27 @@ pub fn build() -> Project {
     // peak stress of the column (the original ignores the first 0.15 s)
     b.add("beam_stress", "BeamStress", 700.0, 560.0, &[("t_skip", n(0.15))]);
 
-    // ------------------------------------------------------------------ cases (the .bat sweeps)
-    let rows: [(&str, [f64; 5]); 8] = [
-        ("round 6x66 cm, 75 kg, 40 kph", [75.0, 40.0, 0.0, 0.06, 0.66]),
-        ("rider 150 kg", [150.0, 40.0, 0.0, 0.06, 0.66]),
-        ("rider 45 kg", [45.0, 40.0, 0.0, 0.06, 0.66]),
-        ("fast 100 kph", [75.0, 100.0, 0.0, 0.06, 0.66]),
-        ("high round bump 15 cm", [75.0, 40.0, 0.0, 0.15, 0.66]),
-        ("square step 3 cm, 55 kph", [75.0, 55.0, 1.0, 0.03, 0.33]),
-        ("triangle 6x66 cm, 55 kph", [75.0, 55.0, 2.0, 0.06, 0.66]),
-        ("pothole 5 cm x 66 cm, 55 kph", [75.0, 55.0, 1.0, -0.05, 0.66]),
+    // ------------------------------------------------------------------ cases (round bump parameter sweeps)
+    let rows: [(&str, [f64; 4]); 5] = [
+        ("round 6x66 cm, 75 kg, 40 kph", [75.0, 40.0, 0.06, 0.66]),
+        ("rider 150 kg", [150.0, 40.0, 0.06, 0.66]),
+        ("rider 45 kg", [45.0, 40.0, 0.06, 0.66]),
+        ("fast 100 kph", [75.0, 100.0, 0.06, 0.66]),
+        ("high round bump 15 cm", [75.0, 40.0, 0.15, 0.66]),
     ];
     b.p.cases.cases = rows.iter().enumerate().map(|(k, (nm, _))| Case { name: (*nm).into(), active: k == 0 }).collect();
     let par = |name: &str, unit: &str, d: &str, k: usize| CaseParam { name: name.into(), unit: unit.into(), description: d.into(), values: rows.iter().map(|r| r.1[k]).collect() };
     b.p.cases.params = vec![
         par("rider_kg", "kg", "rider mass (.bat: 45 ... 150)", 0),
         par("speed_kph", "km/h", "initial speed (.bat: 10 ... 100)", 1),
-        par("bump_type", "-", "0 round, 1 square, 2 triangle", 2),
-        par("bump_h", "m", "bump height (negative: pothole, square type)", 3),
-        par("bump_len", "m", "bump length (.bat: 0.33, 0.66, 1)", 4),
+        par("bump_h", "m", "round bump height", 2),
+        par("bump_len", "m", "round bump chord length", 3),
     ];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 1.5;
+    s.t_end = 0.80;
     s.dt = 5e-4;
-    s.out_dt = 5e-4;
+    s.out_dt = 2e-3;
     s.integrator = Integrator::Hht;
     s.max_iters = 20;
     s.gravity = [0.0, 0.0, -9.81];

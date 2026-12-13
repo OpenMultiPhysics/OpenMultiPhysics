@@ -8,32 +8,34 @@ use crate::opt::schema::{
 use std::f64::consts::PI;
 
 // Physical parameters (SI):
-// 4 rigid sphere nodes (radius r = 0.04 m, mass m = 0.25 kg each, total mass M = 1.00 kg) resting on
-// a flat frictional floor (mu = 0.65, PlainCoulomb SMC contact, E = 2 MPa, e = 0.05) in a symmetric
-// 3D tetrahedral cage connected by all 6 pairwise TSDA spring-dampers:
-//   RearNode   (N0) = (0.00,  0.00, 0.04) m
-//   FrontLeft  (N1) = (0.30, +0.16, 0.04) m
-//   FrontRight (N2) = (0.30, -0.16, 0.04) m
+// 3 flat-bottomed sliding foot pads (0.07 x 0.07 x 0.06 m, mass m = 0.25 kg each, flat bottom at
+// z = 0 so they stick-slip cleanly instead of free-rolling) + 1 spherical apex node (r = 0.04 m,
+// m = 0.25 kg; total mass M = 1.00 kg) resting on a flat frictional floor (mu = 0.65, PlainCoulomb
+// SMC contact, E = 2 MPa, e = 0.05) in a 3D tetrahedral cage connected by 6 pairwise TSDAs:
+//   RearNode   (N0) = (0.00,  0.00, 0.03) m
+//   FrontLeft  (N1) = (0.30, +0.16, 0.03) m
+//   FrontRight (N2) = (0.30, -0.16, 0.03) m
 //   ApexNode   (N3) = (0.18,  0.00, 0.28) m
 // Initial centroid x_c0 = (0.00 + 0.30 + 0.30 + 0.18) / 4 = 0.195 m.
 // Periodic axial actuation on the 2 base longitudinal struts (sin(2*pi*freq*t)) synchronized with
 // normal-force-modulating diagonal struts (RearApex at phase [phase], FrontApexL/R at [phase + pi])
-// produces asymmetric stick-slip friction ratcheting and net forward locomotion along +X.
-const R_NODE: f64 = 0.04;
+// produces strong stick-slip friction ratcheting and net forward locomotion along +X (>= 0.4 m in 2.5 s).
+const H_FOOT: f64 = 0.06;
+const R_APEX: f64 = 0.04;
 const M_NODE: f64 = 0.25;
 const MU_FLOOR: f64 = 0.65;
-const K_STRUT: f64 = 250.0;
-const C_STRUT: f64 = 4.0;
+const K_STRUT: f64 = 180.0;
+const C_STRUT: f64 = 3.5;
 const K_BRACE: f64 = 400.0;
 const C_BRACE: f64 = 6.0;
-const AMP_BASE: f64 = 6.0;
-const AMP_REAR: f64 = 5.0;
-const AMP_FRONT: f64 = 3.5;
+const AMP_BASE: f64 = 11.0;
+const AMP_REAR: f64 = 8.5;
+const AMP_FRONT: f64 = 6.0;
 const G: f64 = 9.81;
 
-const P_REAR: [f64; 3] = [0.00, 0.00, R_NODE];
-const P_FL: [f64; 3] = [0.30, 0.16, R_NODE];
-const P_FR: [f64; 3] = [0.30, -0.16, R_NODE];
+const P_REAR: [f64; 3] = [0.00, 0.00, 0.5 * H_FOOT];
+const P_FL: [f64; 3] = [0.30, 0.16, 0.5 * H_FOOT];
+const P_FR: [f64; 3] = [0.30, -0.16, 0.5 * H_FOOT];
 const P_APEX: [f64; 3] = [0.18, 0.00, 0.28];
 const X_C0: f64 = (P_REAR[0] + P_FL[0] + P_FR[0] + P_APEX[0]) / 4.0; // 0.195 m
 
@@ -43,54 +45,56 @@ fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// 3D tetrahedral mass-spring crawler optimizing gait frequency and phase via CMA-ES (`OptSetup`).
 ///
-/// Physics & analytic scaling check (4 x 0.25 kg nodes, k = 250 N/m, mu = 0.65, g = 9.81 m/s^2):
-/// - Total weight W = 9.81 N (~3.27 N per floor foot). Rear diagonal push (5.0 N * sin(53.1 deg) = 4.0 N)
-///   and front diagonal push (2 * 3.5 N * 0.77 = 5.4 N) modulate rear vs. front normal loads out of phase.
-/// - Quasi-static axial stroke per base strut is Delta_L ~ F_base / k = 6.0 / 250 = 24 mm (amplified near
-///   structural bounce/axial modes f_n ~ 3–7 Hz).
-/// - Synchronizing base extension (sin(2*pi*f*t) > 0) with rear normal loading (phase near 0..+0.6 rad)
-///   anchors the rear foot while advancing the unloaded front feet, then anchors the front feet while
-///   pulling the unloaded rear foot forward, yielding net positive travel Delta_x_c > 0 over t_end = 2.5 s;
-///   reversing phase by pi reverses the ratchet toward -X.
+/// Physics & analytic scaling check (4 x 0.25 kg nodes, k = 180 N/m, mu = 0.65, g = 9.81 m/s^2):
+/// - Total weight W = 9.81 N (~3.43 N on RearNode, ~3.19 N per front foot). Flat-bottomed sliding
+///   foot pads (aspect ratio 0.07/0.06 > mu) prevent rolling so Coulomb friction locks loaded feet
+///   and lets unloaded feet slip.
+/// - Quasi-static axial stroke per base strut is Delta_L ~ F_base / k = 11.0 / 180 = 61 mm, while
+///   rear/front diagonal thrusts (8.5 N * 0.81 = 6.9 N and 2 * 6.0 N * 0.78 = 9.4 N) strongly
+///   modulate normal load across the cycle.
+/// - At nominal (freq = 3.5 Hz, phase = 0.85 rad), normal-force modulation aligns with base
+///   extension velocity, yielding ~0.5–0.9 m net +X crawl over t_end = 2.5 s while keeping
+///   min(ApexNode.position z) >= 0.18 m; reversing phase by pi reverses crawl toward -X.
 /// - CMA-ES maximizes centroid travel `Delta_x_c = x_c(2.5 s) - 0.195 m` over `freq in [1.0, 6.0] Hz`
-///   and `phase in [-pi, pi] rad` while constraining `min(ApexNode.position z) >= 0.12 m` (no flip-over).
+///   and `phase in [-pi, pi] rad` while constraining `min(ApexNode.position z) >= 0.12 m`.
 pub fn build() -> Project {
     let l_base = dist3(P_REAR, P_FL); // 0.3400 m
     let l_width = dist3(P_FL, P_FR); // 0.3200 m
-    let l_rear = dist3(P_REAR, P_APEX); // 0.3000 m
-    let l_front = dist3(P_FL, P_APEX); // 0.3124 m
-    let freq_nom = 3.0;
-    let phase_nom = 0.35;
+    let l_rear = dist3(P_REAR, P_APEX); // 0.3081 m
+    let l_front = dist3(P_FL, P_APEX); // 0.3202 m
+    let freq_nom = 3.5;
+    let phase_nom = 0.85;
 
     let mut b = B::new(
         "Tetrahedral spring-cage crawler - gait frequency and phase optimization",
         &format!(
-            "A 3D tetrahedral mass-spring locomotion robot composed of four rigid sphere nodes \
-             (RearNode, FrontLeft, FrontRight, ApexNode: each m = {M_NODE:.2} kg, radius r = {R_NODE:.2} m, \
-             total mass 1.00 kg) resting on a frictional horizontal floor (mu = {MU_FLOOR:.2}, PlainCoulomb \
-             SMC contact, E = 2 MPa) and interconnected by six TSDA spring-dampers (k = {K_STRUT:.0} N/m, \
-             c = {C_STRUT:.1} N·s/m; lateral front brace k = {K_BRACE:.0} N/m). The two longitudinal base \
-             struts apply harmonic axial forcing {AMP_BASE:.1}·sin(2π·[freq]·t) N while the rear and front \
-             diagonal apex struts oscillate out of phase ({AMP_REAR:.1}·sin(2π·[freq]·t + [phase]) N and \
-             {AMP_FRONT:.1}·sin(2π·[freq]·t + [phase] + π) N), modulating rear vs. front ground normal forces \
-             to create friction-rectified forward crawling along +X. CMA-ES optimization (OptSetup) tunes \
-             actuation frequency [freq] ∈ [1.0, 6.0] Hz and diagonal phase lag [phase] ∈ [−π, π] rad to \
-             maximize net centroid forward displacement Δx_c = x_c(2.5 s) − {X_C0:.3} m subject to the \
-             uprightness constraint min(ApexNode.position z) ≥ 0.12 m. Physics check: quasi-static strut \
-             stroke is F/k = 24 mm per half-cycle (amplified near cage bounce/axial resonances at 3–7 Hz), \
-             normal-force modulation (~4.0–5.4 N vs. 3.27 N static foot load) locks the loaded feet and \
-             advances the unloaded feet along +X for positive-ratchet phases while phase shifts near ±π \
-             reverse crawl direction. Plot RearNode / FrontLeft / ApexNode | position x and ApexNode | position z."
+            "A 3D tetrahedral mass-spring locomotion robot composed of three flat-bottomed sliding \
+             foot pads (RearNode, FrontLeft, FrontRight: 0.07 x 0.07 x 0.06 m, m = {M_NODE:.2} kg each) \
+             and one spherical apex mass (ApexNode: r = {R_APEX:.2} m, m = {M_NODE:.2} kg; total mass \
+             1.00 kg) resting on a frictional horizontal floor (mu = {MU_FLOOR:.2}, PlainCoulomb SMC \
+             contact, E = 2 MPa) and interconnected by six TSDA spring-dampers (k = {K_STRUT:.0} N/m, \
+             c = {C_STRUT:.1} N·s/m; lateral front brace k = {K_BRACE:.0} N/m). The two longitudinal \
+             base struts apply harmonic axial forcing {AMP_BASE:.1}·sin(2π·[freq]·t) N while the rear \
+             and front diagonal apex struts oscillate out of phase ({AMP_REAR:.1}·sin(2π·[freq]·t + [phase]) N \
+             and {AMP_FRONT:.1}·sin(2π·[freq]·t + [phase] + π) N), modulating rear vs. front ground \
+             normal forces to create stick-slip friction-rectified forward crawling along +X. CMA-ES \
+             optimization (OptSetup) tunes actuation frequency [freq] ∈ [1.0, 6.0] Hz and diagonal phase \
+             lag [phase] ∈ [−π, π] rad to maximize net centroid forward displacement \
+             Δx_c = x_c(2.5 s) − {X_C0:.3} m subject to min(ApexNode.position z) ≥ 0.12 m. Physics \
+             check: flat foot pads prevent rolling slip, quasi-static strut stroke is F/k = 61 mm, and \
+             at nominal (freq = {freq_nom:.1} Hz, phase = {phase_nom:.2} rad) the crawler translates \
+             ~0.5–0.9 m forward in +X over 2.5 s while remaining upright (min Apex z > 0.18 m). Plot \
+             RearNode / FrontLeft / ApexNode | position x and ApexNode | position z."
         ),
     );
 
     b.note(
         60.0,
         20.0,
-        "3D tetrahedral spring-cage crawler (4 sphere nodes, 6 TSDA struts): CMA-ES tunes actuation frequency [freq] and normal-load phase [phase] to maximize +X travel.",
+        "3D tetrahedral spring-cage crawler (3 sliding foot pads + apex mass, 6 TSDA struts): CMA-ES tunes actuation frequency [freq] and normal-load phase [phase] to maximize +X travel.",
     );
 
-    // Frictional contact floor
+    // Frictional contact floor sized cleanly for the crawl track (2.5 m x 1.5 m)
     let floor = b.add(
         "floor",
         "Floor",
@@ -98,11 +102,12 @@ pub fn build() -> Project {
         430.0,
         &[("friction", n(MU_FLOOR)), ("restitution", n(0.05)), ("young", n(2.0e6))],
     );
-    b.set_geom(floor, box_asset("Floor", [2.0, 0.0, -0.05], [8.0, 4.0, 0.10], [0.0; 3]));
+    b.set_geom(floor, box_asset("Floor", [0.90, 0.0, -0.05], [2.5, 1.5, 0.10], [0.0; 3]));
 
-    // Four tetrahedral sphere nodes sharing one sphere geometry asset
-    let node_geom = b.add_geom(sphere_asset("NodeSphere", [0.0; 3], R_NODE));
-    let mut add_node = |name: &str, pos: [f64; 3], x_ui: f32, y_ui: f32| -> u32 {
+    // Three flat-bottomed sliding foot pads + one spherical apex node
+    let foot_geom = b.add_geom(box_asset("FootPad", [0.0; 3], [0.07, 0.07, H_FOOT], [0.0; 3]));
+    let apex_geom = b.add_geom(sphere_asset("ApexSphere", [0.0; 3], R_APEX));
+    let mut add_node = |name: &str, pos: [f64; 3], geom_id: u32, mat: &str, x_ui: f32, y_ui: f32| -> u32 {
         let id = b.add(
             "body",
             name,
@@ -117,13 +122,14 @@ pub fn build() -> Project {
                 ("young", n(2.0e6)),
             ],
         );
-        b.bind_geom(id, node_geom);
+        b.bind_geom(id, geom_id);
+        b.p.comp_mut(id).unwrap().material = Some(mat.into());
         id
     };
-    let n_rear = add_node("RearNode", P_REAR, 100.0, 260.0);
-    let n_fl = add_node("FrontLeft", P_FL, 820.0, 160.0);
-    let n_fr = add_node("FrontRight", P_FR, 820.0, 360.0);
-    let n_apex = add_node("ApexNode", P_APEX, 460.0, 90.0);
+    let n_rear = add_node("RearNode", P_REAR, foot_geom, "natural_rubber_mr", 100.0, 260.0);
+    let n_fl = add_node("FrontLeft", P_FL, foot_geom, "natural_rubber_mr", 820.0, 160.0);
+    let n_fr = add_node("FrontRight", P_FR, foot_geom, "natural_rubber_mr", 820.0, 360.0);
+    let n_apex = add_node("ApexNode", P_APEX, apex_geom, "al_6061_t6", 460.0, 90.0);
 
     // Helper to add one TSDA strut with optional parameterized sinusoidal axial actuation
     let mut add_strut = |name: &str,

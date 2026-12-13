@@ -173,6 +173,15 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D mechanics (bottom lane)
     let base = b.add("ground", "Base", 60.0, 620.0, &[]);
+    let pedestal = b.add(
+        "body",
+        "BasePedestal",
+        60.0,
+        740.0,
+        &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))],
+    );
+    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, Z_BASE], 0.075));
+    b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
     let floor = b.add(
         "floor",
         "Floor",
@@ -203,10 +212,13 @@ pub fn build() -> Project {
             ],
         );
         if k == 6 {
-            // Link7 serves as the parallel-gripper palm housing
-            b.set_geom(lid, box_asset(d.link, [0.0; 3], [0.06, 0.13, 0.036], [0.0; 3]));
+            // Link7 serves as the parallel-gripper palm housing + guide rail meeting JawL/JawR tops (0 mm air gap)
+            b.set_geom(lid, box_asset(d.link, [0.0, 0.0, 0.007], [0.06, 0.13, 0.074], [0.0; 3]));
+            b.p.comp_mut(lid).unwrap().material = Some("steel_s355".into());
         } else {
             b.set_geom(lid, box_asset(d.link, [0.0; 3], [d.width, d.width, d.len], [0.0; 3]));
+            let mat = if k % 2 == 0 { "al_6061_t6" } else { "steel_aisi304" };
+            b.p.comp_mut(lid).unwrap().material = Some(mat.into());
         }
         let jid = b.add(
             "motor_rot",
@@ -253,6 +265,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(jaw_l, box_asset("JawL", [0.0; 3], [0.036, 0.016, 0.056], [0.0; 3]));
+    b.p.comp_mut(jaw_l).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let jaw_r = b.add(
         "body",
@@ -268,6 +281,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(jaw_r, box_asset("JawR", [0.0; 3], [0.036, 0.016, 0.056], [0.0; 3]));
+    b.p.comp_mut(jaw_r).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let jaw_l_act = b.add(
         "motor_lin",
@@ -353,6 +367,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(payload, box_asset("Payload", [0.0; 3], [L_PAYLOAD; 3], [0.0; 3]));
+    b.p.comp_mut(payload).unwrap().material = Some("brass_c360".into());
 
     // ------------------------------------------------------------------ 0D live 7-DOF IK lane (top)
     let expr_x = format!(
@@ -438,11 +453,11 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.contact_method = ContactMethod::Nsc;
     s.solver = Some(LinearSolver::Apgd);
-    s.max_iters = 300;
+    s.max_iters = 120;
     s.integrator = Integrator::EulerImplicitLinearized;
     s.gravity = [0.0, 0.0, -G];
     s.t_end = 3.2;
-    s.dt = 5e-4;
+    s.dt = 8e-4;
     s.out_dt = 0.01;
     b.p
 }

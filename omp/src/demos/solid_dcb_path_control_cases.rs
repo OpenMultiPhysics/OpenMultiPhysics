@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
 
 /// Double cantilever beam (mode I delamination, `solid_cohesive_2d`, specimen 'DCB (mode I)') traced with the three path controls of the cohesive-zone
@@ -19,10 +20,38 @@ initial compliance of 3.078e-5 m/N (the FE value is 3.066e-5, -0.4 %). The peak 
 the maximum deviation of the propagation branch from beam theory is 5.9 %, 10.5 % and 13.9 % (the viscosity and the coarser displacement steps bias the softening branch upward). Energy balance: the dissipated \
 energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %.",
     );
-    b.add(
+    let part = b.add(
+        "fe_solid",
+        "DcbBeam",
+        280.0,
+        160.0,
+        &[("element", ch("Tetra 10 (corotational)")), ("E", n(135.3e9)), ("nu", n(0.24))],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset(
+            [0.0, 0.0, 0.0],
+            [0.1, 0.003, 0.02],
+            vec![
+                all_iface("domain"),
+                plane_iface("clamp", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                plane_iface("tip", [0.0, 0.003, 0.0], [0.0, 1.0, 0.0]),
+            ],
+            0.005,
+        ),
+        ElemShape::Tet10,
+        0.005,
+        0.005,
+        1.3,
+    );
+    let sup = b.add("fixed_support", "EndClamp", 100.0, 110.0, &[]);
+    let load = b.add("force", "OpeningLoad", 100.0, 220.0, &[("dir", v3(0.0, 63.0, 0.0))]);
+    b.con(sup, "to", part, "clamp");
+    b.con(load, "to", part, "tip");
+    let analysis = b.add(
         "solid_cohesive_2d",
         "DCB specimen",
-        200.0,
+        500.0,
         160.0,
         &[
             ("specimen", ch("DCB (mode I)")),
@@ -49,7 +78,8 @@ energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %.",
             ("nx", i(100)),
         ],
     );
-    b.note(200.0, 60.0, "DCB a0 = 30 mm: peak load 63.0 N, C0 = 3.078e-5 m/N (beam theory).");
+    b.con(analysis, "part", part, "domain");
+    b.note(280.0, 50.0, "DCB a0 = 30 mm: peak load 63.0 N, C0 = 3.078e-5 m/N (beam theory).");
     b.p.cases.cases = ["Displacement control", "Arc length", "Arc length + viscosity"].iter().map(|s| Case { name: s.to_string(), active: true }).collect();
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "path".into(),

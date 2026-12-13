@@ -53,11 +53,12 @@ Each evaluation is a 46.7 ms transient run with 0.5 µs steps; 18 evaluations (8
         CaseParam { name: "f_dab".into(), unit: "Hz".into(), description: "DAB switching frequency".into(), values: vec![20e3] },
     ];
 
-    // steady-state window 30-46.7 ms (one 60 Hz cycle); the loss channels are run averages, so their window mean is (t2·x(t2) − t1·x(t1)) / (t2 − t1)
+    // steady-state window 30-46.7 ms (one 60 Hz cycle); grid power and switching losses use exact micro-step integral differences over 0.016667 s
     let p_out = "mean(\"Iout.power (V·I to ground)\", 0.03, 0.046667)";
-    let p_grid = "(mean(\"GridA.power delivered\", 0.03, 0.046667) + mean(\"GridB.power delivered\", 0.03, 0.046667) + mean(\"GridC.power delivered\", 0.03, 0.046667))";
+    let eg = |g: &str| format!("(at_time(\"{g}.energy delivered\", 0.046667) - at_time(\"{g}.energy delivered\", 0.03))");
+    let p_grid = format!("({} + {} + {}) / 0.016667", eg("GridA"), eg("GridB"), eg("GridC"));
     let sw = |c: &str| format!("(0.046667 * at_time(\"{c}.total switching loss (average)\", 0.046667) - 0.03 * at_time(\"{c}.total switching loss (average)\", 0.03))");
-    let p_sw = format!("({} + {} + {}) / 0.015", sw("AFE"), sw("HB1"), sw("HB2"));
+    let p_sw = format!("({} + {} + {}) / 0.016667", sw("AFE"), sw("HB1"), sw("HB2"));
     let eff_expr = format!("100.0 * {p_out} / ({p_grid} + {p_sw})");
 
     p.opt = Some(OptSetup {

@@ -21,25 +21,31 @@ const M_FOOT: f64 = 0.08;
 const M_TOTAL: f64 = M_TORSO + 4.0 * (M_HIP + M_THIGH + M_SHIN + M_FOOT); // 10.60 kg
 const G: f64 = 9.81;
 
-// Joint impedance (parallel RSDA stiffness/damping on HFE/KFE) and HAA lateral hold PD:
-const K_IMP_LEG: f64 = 80.0; // [N*m/rad]
-const C_IMP_LEG: f64 = 5.0; // [N*m*s/rad]
+// Joint impedance (parallel RSDA stiffness/damping on HFE/KFE matching robot_quadruped_trot.rs)
+// and HAA lateral hold PD. Because the RSDA supplies continuous-time passive joint PD
+// (-K_IMP_LEG * q - C_IMP_LEG * q_dot), the 100 Hz 1-tick-delayed ONNX policy outputs
+// tau_cmd = K_IMP_LEG * q_des(phase) + tau_kfe_ff + tau_attitude_fb so the net joint torque is
+// tau_net = K_IMP_LEG * (q_des - q) - C_IMP_LEG * q_dot + tau_kfe_ff + tau_attitude_fb.
+const K_IMP_LEG: f64 = 130.0; // [N*m/rad]
+const C_IMP_LEG: f64 = 6.5; // [N*m*s/rad]
 const KP_HAA: f64 = 90.0;
 const KD_HAA: f64 = 4.5;
-const TAU_MAX: f64 = 35.0;
+const TAU_MAX: f64 = 45.0;
 const T_END: f64 = 2.4;
 
-// Pure-Rust inline 2-layer MLP policy (8 -> 8 tanh -> 8 linear, zero external libonnxruntime):
+// Pure-Rust inline 2-layer MLP policy (8 -> 24 tanh -> 8 linear, zero external libonnxruntime):
 // Observations u = [dz, vz, pitch_rad, imu_wy, roll_rad, imu_wx, phase_sin, phase_cos]^T.
 // Actions      y = [tau_FL_KFE, tau_FR_KFE, tau_RL_KFE, tau_RR_KFE, tau_FL_HFE, tau_FR_HFE, tau_RL_HFE, tau_RR_HFE]^T [N*m].
-// Constructed via orthonormal 8x8 Hadamard projection H8 with input scaling s = [2.0, 0.4, 1.0, 0.25, 1.0, 0.25, 0.2, 0.2]:
-//   - Small-signal Jacobian at origin equals the exact whole-body virtual-model stance/attitude + diagonal trot law:
-//     * Height PD (kz = 45 N*m/m, dz = 6.8 N*m*s/m per KFE -> vertical wn ~ 11.3 rad/s, zeta ~ 0.85)
-//     * Pitch PD (k_th = 12 N*m/rad, d_th = 2.0 on KFE + k_hfe = 8, d_hfe = 1.2 on HFE)
-//     * Roll PD (k_ph = 10 N*m/rad, d_ph = 1.6 differential left/right KFE)
-//     * Smooth 1.5 Hz diagonal-pair trot torque rhythm (FL+RR vs FR+RL) after t = 0.30 s
-//   - Output layer bias embeds the exact static knee gravity feed-forward tau_KFE,0 = (m*g/4)*L2*sin(42 deg) = 3.479011 N*m.
-const POLICY_WEIGHTS_JSON: &str = r#"{"layers":[{"weights":[[0.707107,0.141421,0.353553,0.088388,0.353553,0.088388,0.070711,0.070711],[0.707107,-0.141421,0.353553,-0.088388,0.353553,-0.088388,0.070711,-0.070711],[0.707107,0.141421,-0.353553,-0.088388,0.353553,0.088388,-0.070711,-0.070711],[0.707107,-0.141421,-0.353553,0.088388,0.353553,-0.088388,-0.070711,0.070711],[0.707107,0.141421,0.353553,0.088388,-0.353553,-0.088388,-0.070711,-0.070711],[0.707107,-0.141421,0.353553,-0.088388,-0.353553,0.088388,-0.070711,0.070711],[0.707107,0.141421,-0.353553,-0.088388,-0.353553,-0.088388,0.070711,0.070711],[0.707107,-0.141421,-0.353553,0.088388,-0.353553,0.088388,0.070711,-0.070711]],"bias":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"activation":"tanh"},{"weights":[[-15.874547,-4.985103,-23.652722,-1.449569,2.085965,3.924443,-18.420132,-5.267946],[2.085965,3.924443,-18.420132,-5.267946,-15.874547,-4.985103,-23.652722,-1.449569],[-23.652722,-1.449569,-15.874547,-4.985103,-18.420132,-5.267946,2.085965,3.924443],[-18.420132,-5.267946,2.085965,3.924443,-23.652722,-1.449569,-15.874547,-4.985103],[0.777817,-0.070711,-0.777817,0.070711,-9.828784,-2.192031,9.828784,2.192031],[-9.828784,-2.192031,9.828784,2.192031,0.777817,-0.070711,-0.777817,0.070711],[-9.828784,-2.192031,9.828784,2.192031,0.777817,-0.070711,-0.777817,0.070711],[0.777817,-0.070711,-0.777817,0.070711,-9.828784,-2.192031,9.828784,2.192031]],"bias":[3.479011,3.479011,3.479011,3.479011,0.0,0.0,0.0,0.0],"activation":"linear"}]}"#;
+// Hidden layer structure:
+//   - Neurons 0..5: linear-regime attitude & height PD feedback (kz = -25 N*m/m, dz = -4 N*m*s/m,
+//     pitch/roll PD = 8 N*m/rad, 1.5 N*m*s/rad on KFE + pitch damping on HFE).
+//   - Neurons 6..23: 18 phase-basis neurons mapping the 2.0 Hz CPG clock (phase_sin, phase_cos)
+//     to the 2-link IK diagonal trot joint torque targets K_IMP_LEG * dq_HFE / dq_KFE
+//     (duty = 0.55, A_x = 0.045 m, A_z = 0.032 m -> 32 mm swing foot clearance, v_x ~ 0.327 m/s,
+//     RMS fit error < 0.3 N*m across the full stride cycle).
+//   - Output bias is shifted by -W2 * tanh(b1) so at u = 0 (quiet stance) Policy outputs the exact
+//     static knee gravity feed-forward [3.479011, 3.479011, 3.479011, 3.479011, 0, 0, 0, 0] N*m.
+const POLICY_WEIGHTS_JSON: &str = r#"{"layers":[{"weights":[[2.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.4,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.25,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.25,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,1.8,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,1.5588,0.9],[0.0,0.0,0.0,0.0,0.0,0.0,0.9,1.5588],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,1.8],[0.0,0.0,0.0,0.0,0.0,0.0,-0.9,1.5588],[0.0,0.0,0.0,0.0,0.0,0.0,-1.5588,0.9],[0.0,0.0,0.0,0.0,0.0,0.0,-1.8,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,-1.5588,-0.9],[0.0,0.0,0.0,0.0,0.0,0.0,-0.9,-1.5588],[0.0,0.0,0.0,0.0,0.0,0.0,-0.0,-1.8],[0.0,0.0,0.0,0.0,0.0,0.0,0.9,-1.5588],[0.0,0.0,0.0,0.0,0.0,0.0,1.5588,-0.9],[0.0,0.0,0.0,0.0,0.0,0.0,1.1627,0.2969],[0.0,0.0,0.0,0.0,0.0,0.0,0.3242,1.1554],[0.0,0.0,0.0,0.0,0.0,0.0,-0.8385,0.8585],[0.0,0.0,0.0,0.0,0.0,0.0,-1.1627,-0.2969],[0.0,0.0,0.0,0.0,0.0,0.0,-0.3242,-1.1554],[0.0,0.0,0.0,0.0,0.0,0.0,0.8385,-0.8585]],"bias":[0.0,0.0,0.0,0.0,0.0,0.0,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,-0.9,0.0,0.0,0.0,0.0,0.0,0.0],"activation":"tanh"},{"weights":[[-12.5,-10.0,8.0,6.0,-8.0,-6.0,-8.5721,8.134,20.1724,-16.5986,-11.3167,10.3023,1.596,-18.9378,-11.6173,23.8548,10.7729,-23.3164,-3.8315,4.193,-4.4724,3.8315,-4.193,4.4724],[-12.5,-10.0,8.0,6.0,8.0,6.0,1.596,-18.9378,-11.6173,23.8548,10.7729,-23.3164,-8.5721,8.134,20.1724,-16.5986,-11.3167,10.3023,3.8315,-4.193,4.4724,-3.8315,4.193,-4.4724],[-12.5,-10.0,-8.0,-6.0,-8.0,-6.0,1.596,-18.9378,-11.6173,23.8548,10.7729,-23.3164,-8.5721,8.134,20.1724,-16.5986,-11.3167,10.3023,3.8315,-4.193,4.4724,-3.8315,4.193,-4.4724],[-12.5,-10.0,-8.0,-6.0,8.0,6.0,-8.5721,8.134,20.1724,-16.5986,-11.3167,10.3023,1.596,-18.9378,-11.6173,23.8548,10.7729,-23.3164,-3.8315,4.193,-4.4724,3.8315,-4.193,4.4724],[0.0,0.0,4.0,3.2,0.0,0.0,1.7388,-1.7789,-10.0112,13.6121,13.2383,-3.2153,-2.6487,4.9208,-0.2445,-13.0311,-10.7964,15.9842,0.0632,-2.5939,-0.033,-0.0632,2.5939,0.033],[0.0,0.0,4.0,3.2,0.0,0.0,-2.6487,4.9208,-0.2445,-13.0311,-10.7964,15.9842,1.7388,-1.7789,-10.0112,13.6121,13.2383,-3.2153,-0.0632,2.5939,0.033,0.0632,-2.5939,-0.033],[0.0,0.0,4.0,3.2,0.0,0.0,-2.6487,4.9208,-0.2445,-13.0311,-10.7964,15.9842,1.7388,-1.7789,-10.0112,13.6121,13.2383,-3.2153,-0.0632,2.5939,0.033,0.0632,-2.5939,-0.033],[0.0,0.0,4.0,3.2,0.0,0.0,1.7388,-1.7789,-10.0112,13.6121,13.2383,-3.2153,-2.6487,4.9208,-0.2445,-13.0311,-10.7964,15.9842,0.0632,-2.5939,-0.033,-0.0632,2.5939,0.033]],"bias":[-7.6426,-7.6426,-7.6426,-7.6426,5.5642,5.5642,5.5642,5.5642],"activation":"linear"}]}"#;
 
 /// 12-DOF quadruped locomotion and stance-balance model driven by an inline pure-Rust `ctl_onnx`
 /// neural MLP policy running at 100 Hz with 1-tick actuation latency.
@@ -64,18 +70,21 @@ pub fn build() -> Project {
         "12-DOF quadruped robot ({M_TOTAL:.2} kg total mass, weight {weight:.2} N; 6.0 kg torso + four 3-DOF \
          HAA/HFE/KFE torque-actuated legs with 25 mm spherical NSC contact feet on a rigid floor, mu = 0.85) \
          controlled by an inline pure-Rust ONNX / Neural Policy block (Policy, ctl_onnx) executing an \
-         8 -> 8 tanh -> 8 linear MLP at rate = 100 Hz (Ts = 10 ms ZOH) with delay_steps = 1 (10 ms actuation \
+         8 -> 24 tanh -> 8 linear MLP at rate = 100 Hz (Ts = 10 ms ZOH) with delay_steps = 1 (10 ms actuation \
          latency, zero external libonnxruntime). Eight observation channels—Torso height error dz, vertical \
-         speed vz, pitch, TorsoIMU gyro wy, roll, TorsoIMU gyro wx, and smooth 1.5 Hz CPG phase clocks \
-         (PhaseSin, PhaseCos, ramped in after t = 0.30 s)—feed Policy, which commands all eight sagittal leg \
-         torques (4 KFE + 4 HFE) in parallel with compliant joint impedance (RSDA k = {K_IMP_LEG:.0} N·m/rad, \
-         c = {C_IMP_LEG:.1} N·m·s/rad) while four HAA PD loops hold lateral alignment. A brief 12 N forward push \
-         pulse on Torso (t = 0.10–0.20 s) tests stance disturbance rejection before the diagonal trot rhythm \
-         engages. Analytic checks: static weight W = {weight:.2} N (26.00 N/foot), MLP output bias equals the \
-         exact static knee gravity torque tau_KFE,0 = (W/4)*L2*sin(42 deg) = {tau_kfe_ff:.3} N·m, and 100 Hz + \
-         1-tick latency closed-loop regulation keeps Torso | position z near {h0:.3} m and roll/pitch tightly \
-         bounded (< 5 deg) with smooth, non-saturating joint torques (< {TAU_MAX:.0} N·m). \
-         Plot Torso | position z, Torso | orientation pitch (Y) / roll (X), Floor | contact force z, and Policy | out1..out8."
+         speed vz, pitch, TorsoIMU gyro wy, roll, TorsoIMU gyro wx, and smooth 2.0 Hz CPG phase clocks \
+         (PhaseSin, PhaseCos, ramped in over 0.25 s after t = 0.25 s)—feed Policy, which commands all eight \
+         sagittal leg actuator torques (tau_cmd = K_imp * q_des(phase) + tau_ff + tau_attitude_fb) against \
+         continuous-time passive joint impedance (RSDA k = {K_IMP_LEG:.0} N·m/rad, c = {C_IMP_LEG:.1} N·m·s/rad) \
+         while four HAA PD loops hold lateral alignment. A brief 12 N forward push pulse on Torso \
+         (t = 0.10–0.20 s) tests stance disturbance rejection before the 2.0 Hz diagonal trot gait \
+         (duty = 0.55, A_x = 0.045 m, A_z = 0.032 m) engages. Analytic checks: static weight W = {weight:.2} N \
+         (26.00 N/foot), MLP output at zero observation equals the exact static knee gravity torque \
+         tau_KFE,0 = (W/4)*L2*sin(42 deg) = {tau_kfe_ff:.3} N·m, swing feet clear the floor by ~25–32 mm, \
+         and nominal stance sweep speed v_x = 2*A_x/(beta*T) = 0.327 m/s advances Torso | position x by \
+         ~0.45–0.60 m over {T_END:.1} s while keeping Torso | position z near {h0:.3} m and roll/pitch bounded \
+         with non-saturating joint torques (< {TAU_MAX:.0} N·m). \
+         Plot Torso | position x / z, FL_Foot | position z, Floor | contact force z, and Policy | out1..out8."
     );
 
     let mut b = B::new("Quadruped robot - 12-DOF ONNX neural policy (100 Hz, 1-tick delay)", &desc);
@@ -103,6 +112,7 @@ pub fn build() -> Project {
         &[("mass", n(M_TORSO)), ("pos", v3(0.0, 0.0, h0))],
     );
     b.set_geom(torso, box_asset("Torso", [0.0; 3], [0.42, 0.22, 0.09], [0.0; 3]));
+    b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
 
     // Brief 12 N horizontal stance disturbance pulse on Torso (t = 0.10..0.20 s)
     let push = b.add(
@@ -167,7 +177,7 @@ pub fn build() -> Project {
         300.0,
         &[
             ("op", ch("CustomExpr")),
-            ("expr", txt("sin(2*pi*1.5*max(0, t - 0.30)) * min(1, max(0, (t - 0.30) / 0.25))")),
+            ("expr", txt("sin(2*pi*2.0*max(0, t - 0.25)) * min(1, max(0, (t - 0.25) / 0.25))")),
         ],
     );
     let phase_cos = b.add(
@@ -177,7 +187,7 @@ pub fn build() -> Project {
         365.0,
         &[
             ("op", ch("CustomExpr")),
-            ("expr", txt("cos(2*pi*1.5*max(0, t - 0.30)) * min(1, max(0, (t - 0.30) / 0.25))")),
+            ("expr", txt("cos(2*pi*2.0*max(0, t - 0.25)) * min(1, max(0, (t - 0.25) / 0.25))")),
         ],
     );
 
@@ -249,6 +259,7 @@ pub fn build() -> Project {
 
         let hip = b.add("body", &format!("{tag}_Hip"), 620.0, y0, &[("mass", n(M_HIP)), ("pos", v3(hip_com[0], hip_com[1], hip_com[2]))]);
         b.bind_geom(hip, hip_geom);
+        b.p.comp_mut(hip).unwrap().material = Some("steel_s355".into());
 
         let thigh = b.add(
             "body",
@@ -262,6 +273,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(thigh, thigh_geom);
+        b.p.comp_mut(thigh).unwrap().material = Some("al_6061_t6".into());
 
         let shin = b.add(
             "body",
@@ -275,6 +287,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(shin, shin_geom);
+        b.p.comp_mut(shin).unwrap().material = Some("cfrp_t300_epoxy".into());
 
         let foot = b.add(
             "body",
@@ -290,6 +303,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(foot, foot_geom);
+        b.p.comp_mut(foot).unwrap().material = Some("natural_rubber_mr".into());
 
         let haa = b.add(
             "motor_rot",

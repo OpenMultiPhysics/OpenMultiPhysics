@@ -17,10 +17,33 @@ pub fn build() -> Project {
         ),
     );
     b.add(
+        "gas_setup",
+        "GasSetup",
+        120.0,
+        80.0,
+        &[
+            ("mech", ch("air.yaml (air, no fuel)")),
+            ("oxidizer", Value::Text("O2:1, N2:3.76, AR:0.045".into())),
+            ("p_amb", n(101325.0)),
+            ("T_amb", n(300.0)),
+        ],
+    );
+    let feed = b.add(
+        "gas_ambient",
+        "AirFeed",
+        120.0,
+        260.0,
+        &[
+            ("p", f(FnSpec::Const { v: 101325.0 })),
+            ("T", f(FnSpec::Const { v: 300.0 })),
+            ("comp", ch("Air (Gas Setup oxidizer)")),
+        ],
+    );
+    let p_froz = b.add(
         "chem_properties",
         "Air frozen",
-        100.0,
-        100.0,
+        380.0,
+        120.0,
         &[
             ("mech", ch("air.yaml (air: O2, N2, AR)")),
             ("comp", ch("Air (oxidizer)")),
@@ -32,11 +55,11 @@ pub fn build() -> Project {
             ("state", ch("Frozen composition")),
         ],
     );
-    b.add(
+    let p_eq = b.add(
         "chem_properties",
         "Air equilibrium",
-        100.0,
-        250.0,
+        380.0,
+        260.0,
         &[
             ("mech", ch("air.yaml (air: O2, N2, AR)")),
             ("comp", ch("Air (oxidizer)")),
@@ -48,10 +71,10 @@ pub fn build() -> Project {
             ("state", ch("Chemical equilibrium")),
         ],
     );
-    b.add(
+    let p_tr = b.add(
         "chem_transport",
         "Air transport",
-        100.0,
+        380.0,
         400.0,
         &[
             ("mech", ch("air.yaml (air: O2, N2, AR)")),
@@ -64,6 +87,9 @@ pub fn build() -> Project {
             ("species", ch("O2")),
         ],
     );
+    b.con(feed, "node", p_froz, "gas");
+    b.con(feed, "node", p_eq, "gas");
+    b.con(feed, "node", p_tr, "gas");
     let s = &mut b.p.study;
 s.kind = StudyKind::Static;
     b.p

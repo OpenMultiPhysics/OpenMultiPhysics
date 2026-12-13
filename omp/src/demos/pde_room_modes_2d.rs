@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::GeomOp;
 use crate::model::{Project, StudyKind, Value};
 
 /// Acoustic eigenmodes of a rectangular 2D room (5 m × 4 m, rigid walls) with the coefficient-form
@@ -19,10 +20,27 @@ Analytic check: f_mn = c0/2 * sqrt((m/Lx)^2 + (n/Ly)^2) = 0, 34.300, 42.875, 54.
 92.356, 102.900, 109.814 Hz for (m,n) = (0,0) (1,0) (0,1) (1,1) (2,0) (2,1) (0,2) (1,2) (3,0) (2,2). \
 The metrics f 1 ... f 10 match to better than 0.01 %; the field frames show the mode shapes cos(m pi x/Lx) cos(n pi y/Ly).",
     );
-    b.add(
+    let wall = b.add("fe_shell", "RoomEnclosure", 120.0, 160.0, &[("element", ch("Reissner shell (4-node)")), ("t", n(0.05))]);
+    b.set_geom(
+        wall,
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([2.5, 2.0]), size: pv2([5.0, 4.0]), angle_deg: pnum(0.0) })],
+            vec![all_iface("domain")],
+            0.5,
+        ),
+    );
+    let ac = b.add(
+        "ac_domain",
+        "RoomAir",
+        560.0,
+        160.0,
+        &[("adim", ch("2D")), ("region", ch("Bounded (cavity)")), ("c", n(343.0)), ("rho", n(1.204))],
+    );
+    b.set_geom(ac, rect_asset("RoomAir", [2.5, 2.0], [5.0, 4.0], 0.0));
+    let pde = b.add(
         "pde_field_2d",
         "Room",
-        200.0,
+        340.0,
         160.0,
         &[
             ("shape", ch("Rectangle")),
@@ -39,7 +57,9 @@ The metrics f 1 ... f 10 match to better than 0.01 %; the field frames show the 
             ("probe", v3(0.4, 0.3, 0.0)),
         ],
     );
-    b.note(200.0, 60.0, "Rigid walls: every boundary group is 'Zero flux' (n·grad p = 0). Modal study, 10 modes: f_mn = c0/2·√((m/Lx)² + (n/Ly)²).");
+    b.con(pde, "part", wall, "domain");
+    b.con(pde, "acoustic", ac, "boundaries");
+    b.note(340.0, 50.0, "Rigid walls: every boundary group is 'Zero flux' (n·grad p = 0). Modal study, 10 modes: f_mn = c0/2·√((m/Lx)² + (n/Ly)²).");
     let s = &mut b.p.study;
     s.kind = StudyKind::Modal;
     s.n_modes = 10;

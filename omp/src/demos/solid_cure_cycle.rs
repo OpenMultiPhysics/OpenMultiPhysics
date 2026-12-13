@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Cure cycle of an epoxy, plus an isothermal n-th order case with a closed form.
 ///
@@ -10,11 +11,33 @@ pub fn build() -> Project {
         "Epoxy cure cycle - Kamal-Sourour kinetics, glass transition, modulus and shrinkage",
         "Cure of an epoxy resin with the Kamal-Sourour model and a diffusion factor (Cure kinetics, RK4, 1 s steps): heated at 2 K/min from 20 C to 450 K and held (3 h in total). The resin gels (alpha = 0.5) after 54 min, at the peak of the cure rate (7.9e-4 1/s); it vitrifies (Tg = T) after 71 min and ends at alpha = 0.999 with Tg = 482 K, the CHILE modulus E = 3.5 GPa and the chemical shrinkage strain -2.04 % = (1 - 0.06 alpha)^(1/3) - 1. Analytic check with the second component (A2 = 0, no diffusion, 420 K): the n-th order closed form alpha = 1 - [1 - (1 - n) k1 t]^(1/(1-n)) = 0.76518 after 3 h; the RK4 result matches it to 2e-15 (metric 'deviation from the closed form').",
     );
-    b.add(
+    let coupon1 = b.add(
+        "fe_solid",
+        "EpoxyCoupon",
+        120.0,
+        140.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("k", n(0.2)),
+            ("rho", n(1200.0)),
+            ("cp", n(1500.0)),
+            ("T0", n(293.15)),
+        ],
+    );
+    b.set_geom_mesh(
+        coupon1,
+        solid_box_asset([0.0, 0.0, 0.0], [0.05, 0.05, 0.02], vec![all_iface("domain")], 0.02),
+        ElemShape::Tet4,
+        0.02,
+        0.02,
+        1.3,
+    );
+    let oven1 = b.add("th_temperature", "AutoclaveCycle", 340.0, 290.0, &[("T", f(FnSpec::Const { v: 450.0 }))]);
+    let cure1 = b.add(
         "solid_cure",
         "Epoxy resin",
-        200.0,
-        160.0,
+        340.0,
+        140.0,
         &[
             ("a1", n(1.0e5)),
             ("e1", n(70.0e3)),
@@ -39,11 +62,35 @@ pub fn build() -> Project {
             ("v_sh", n(0.06)),
         ],
     );
-    b.add(
+    b.con(cure1, "part", coupon1, "domain");
+    b.con(cure1, "thermal", oven1, "node");
+    let coupon2 = b.add(
+        "fe_solid",
+        "IsoCoupon",
+        560.0,
+        140.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("k", n(0.2)),
+            ("rho", n(1200.0)),
+            ("cp", n(1500.0)),
+            ("T0", n(420.0)),
+        ],
+    );
+    b.set_geom_mesh(
+        coupon2,
+        solid_box_asset([0.0, 0.0, 0.0], [0.05, 0.05, 0.02], vec![all_iface("domain")], 0.02),
+        ElemShape::Tet4,
+        0.02,
+        0.02,
+        1.3,
+    );
+    let oven2 = b.add("th_temperature", "OvenHold", 780.0, 290.0, &[("T", f(FnSpec::Const { v: 420.0 }))]);
+    let cure2 = b.add(
         "solid_cure",
         "Isothermal check",
-        480.0,
-        160.0,
+        780.0,
+        140.0,
         &[
             ("a1", n(1.0e5)),
             ("e1", n(70.0e3)),
@@ -55,7 +102,9 @@ pub fn build() -> Project {
             ("t0", n(420.0)),
         ],
     );
-    b.note(200.0, 60.0, "Ramp 2 K/min to 450 K, hold: gel at 54 min, alpha = 0.999. Right: isothermal closed-form check.");
+    b.con(cure2, "part", coupon2, "domain");
+    b.con(cure2, "thermal", oven2, "node");
+    b.note(340.0, 40.0, "Ramp 2 K/min to 450 K, hold: gel at 54 min, alpha = 0.999. Right: isothermal closed-form check.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 10800.0;

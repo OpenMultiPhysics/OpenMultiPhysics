@@ -109,24 +109,16 @@ pub fn build() -> Project {
     // Authentic aerospace PBR materials for 3D CAD & animation rendering
     b.p.materials.extend([
         custom_mat(
-            "al_6061_t6",
-            "mli_gold_foil",
-            "Brushed Gold MLI Foil",
-            MaterialAppearance {
-                color: [218, 172, 62, 255],
-                metallic: 0.90,
-                roughness: 0.25,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "al_6061_t6",
+            "nbk7",
             "cryo_tank_white",
-            "Frosted Aerospace White Cryo Tank",
+            "Transparent Borosilicate-Windowed Cutaway Cryo Tank",
             MaterialAppearance {
-                color: [236, 240, 245, 255],
-                metallic: 0.15,
-                roughness: 0.35,
+                color: [216, 236, 250, 255],
+                metallic: 0.05,
+                roughness: 0.10,
+                opacity: 0.24,
+                transmission: 0.75,
+                ior: 1.50,
                 ..Default::default()
             },
         ),
@@ -245,7 +237,6 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(vof_dom, box_asset("CryoTankVOF", [0.0, 0.0, 0.0], [0.80, 0.40, 0.80], [0.0; 3]));
-    b.p.comp_mut(vof_dom).unwrap().material = Some("mli_gold_foil".into());
 
     // Asymmetric initial LH2 fill (base + left wave crest) excites fundamental lateral slosh mode
     let lh2_base = b.add(
@@ -287,14 +278,13 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D upper stage + PID gimballed TVC nozzle
     let gnd = b.add("ground", "TestStand", 60.0, 460.0, &[]);
-    // Fixed structural steel launch test stand gantry framing the pitch pivot (0 DOFs, no collision)
+    // Structural steel launch test stand gantry bolted to TestStand ground (no collision)
     let stand_rig = b.add(
         "body",
         "LaunchTestStand",
         60.0,
         580.0,
         &[
-            ("fixed", yes()),
             ("collide", no()),
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(2500.0)),
@@ -527,6 +517,9 @@ pub fn build() -> Project {
         ],
     );
 
+    let stand_weld = b.add("fixed_joint", "StandBaseMount", 140.0, 580.0, &[]);
+    b.con(stand_weld, "A", stand_rig, "frame");
+    b.con(stand_weld, "B", gnd, "frame");
     b.con(pivot, "A", stage, "frame");
     b.con(pivot, "B", gnd, "frame");
     b.con(att_spring, "A", stage, "frame");

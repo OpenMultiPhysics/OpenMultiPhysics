@@ -61,8 +61,10 @@ pub fn build() -> Project {
     );
 
     let frame = b.add("ground", "Frame", 380.0, 380.0, &[]);
+    let floor = b.add("floor", "Floor", 380.0, 480.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -2.80], [1.20, 0.80, 0.10], [0.0; 3]));
 
-    // Fixed overhead crossbar carrying the two frictionless pinhole eyelets
+    // Fixed overhead crossbar carrying the two frictionless pinhole eyelets + grounded support posts
     let eyelet = b.add(
         "body",
         "Eyelet",
@@ -74,7 +76,14 @@ pub fn build() -> Project {
             ("fixed", yes()),
         ],
     );
-    b.set_geom(eyelet, box_asset("Eyelet", [0.0; 3], [0.30, 0.06, 0.04], [0.0; 3]));
+    b.set_geom(eyelet, box_asset("Eyelet", [0.0; 3], [0.46, 0.06, 0.04], [0.0; 3]));
+    b.p.comp_mut(eyelet).unwrap().material = Some("steel_s355".into());
+
+    for (name, x_post, x_ui) in [("PostLeft", -0.21_f64, 120.0_f32), ("PostRight", 0.21_f64, 640.0_f32)] {
+        let post = b.add("body", name, x_ui, 120.0, &[("fixed", yes()), ("pos", v3(x_post, 0.0, 0.0))]);
+        b.set_geom(post, cyl_asset(name, [0.0, 0.0, -2.75], [0.0, 0.0, 0.0], 0.022));
+        b.p.comp_mut(post).unwrap().material = Some("steel_s355".into());
+    }
 
     // Lighter rising mass m1 = 1.0 kg on the left vertical guide
     let mass1 = b.add(
@@ -85,6 +94,7 @@ pub fn build() -> Project {
         &[("mass", n(M1)), ("pos", v3(-HALF_SPAN, 0.0, Z0))],
     );
     b.set_geom(mass1, box_asset("Mass1", [0.0; 3], [0.10, 0.10, 0.10], [0.0; 3]));
+    b.p.comp_mut(mass1).unwrap().material = Some("al_6061_t6".into());
 
     // Heavier falling mass m2 = 2.0 kg on the right vertical guide
     let mass2 = b.add(
@@ -95,6 +105,7 @@ pub fn build() -> Project {
         &[("mass", n(M2)), ("pos", v3(HALF_SPAN, 0.0, Z0))],
     );
     b.set_geom(mass2, box_asset("Mass2", [0.0; 3], [0.12, 0.12, 0.12], [0.0; 3]));
+    b.p.comp_mut(mass2).unwrap().material = Some("brass_c360".into());
 
     // Vertical prismatic guides keep both masses strictly vertical along Z
     let guide1 = b.add(

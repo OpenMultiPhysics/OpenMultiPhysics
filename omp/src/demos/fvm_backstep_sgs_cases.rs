@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// DDES-shielded hybrid RANS-LES (k-omega SST) behind a backward-facing step with the WALE and the Smagorinsky
 /// subgrid-scale models (`fvm_flow_2d`, Transient PISO), same mesh and time step as `fvm_backstep_ddes_shielding`
@@ -21,10 +21,35 @@ nu_t in the Fields view. The bulk metrics of the two cases agree within about 1 
 3.63 h and 3.64 h, pressure drop -201.5 and -201.7 Pa (a 2D model resolves only 2D vortices, so use it to compare the closures, not for the reattachment \
 length of the experiment). The Courant number stays below 1.",
     );
-    b.add(
+    let inlet = b.add(
+        "cfd_inlet",
+        "InletFlow",
+        100.0,
+        120.0,
+        &[("flow", f(FnSpec::Const { v: 1.2 * 44.2 * (0.1143 - 0.0127) })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
+    let probe = b.add("cfd_probe", "ShearProbe", 100.0, 230.0, &[("pos", v3(0.0381, 0.0127, 0.0))]);
+    let dom = b.add(
+        "cfd_domain",
+        "StepDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.2)),
+            ("nu", n(1.8011e-5 / 1.2)),
+            ("u_inf", f(FnSpec::Const { v: 44.2 })),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("StepDomain", [0.1016, 0.05715], [0.3048, 0.1143], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    b.con(probe, "domain", dom, "objects");
+    let fvm = b.add(
         "fvm_flow_2d",
         "Step DDES",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Backward-facing step")),
@@ -54,7 +79,8 @@ length of the experiment). The Courant number stays below 1.",
             ("store_fields", Value::Bool(true)),
         ],
     );
-    b.note(200.0, 60.0, "Compare the nu_t field of the two subgrid models in the separated shear layer (Smagorinsky about 7e-5 m2/s, WALE about 0).");
+    b.con(fvm, "fluid", dom, "objects");
+    b.note(280.0, 50.0, "Compare the nu_t field of the two subgrid models in the separated shear layer (Smagorinsky about 7e-5 m2/s, WALE about 0).");
     b.p.cases.cases = vec![Case { name: "WALE".into(), active: true }, Case { name: "Smagorinsky".into(), active: true }];
     b.p.cases.choice_params = vec![ChoiceCaseParam {
         name: "sgs".into(),

@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Hot gas cooled in a channel with cold walls, with and without gray discrete-ordinates radiation:
 /// two `fvm_flow_2d` components with the same mesh, flow and walls.
@@ -55,9 +55,52 @@ incident radiation G and the radiative source.",
             ("profile_x", n(0.5)),
         ]
     };
-    bld.add("fvm_flow_2d", "Convection only", 160.0, 160.0, &params("None"));
-    bld.add("fvm_flow_2d", "With radiation", 400.0, 160.0, &params("Discrete ordinates (gray)"));
-    bld.note(280.0, 60.0, "Same channel and walls; compare 'T probe' and the wall heat flows of the two runs.");
+    let dom = bld.add(
+        "cfd_domain",
+        "ChannelDomain",
+        240.0,
+        180.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(0.3)),
+            ("nu", n(5e-5 / 0.3)),
+            ("cp", n(1200.0)),
+            ("k", n(0.09)),
+            ("thermal", yes()),
+            ("T0", n(1500.0)),
+            ("u_inf", f(FnSpec::Const { v: 1.0 })),
+            ("bc_x", ch("Far field (free stream)")),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    bld.set_geom(dom, rect_asset("ChannelDomain", [0.5, 0.05], [1.0, 0.1], 0.0));
+    let inlet = bld.add(
+        "cfd_inlet",
+        "HotGasInlet",
+        80.0,
+        180.0,
+        &[
+            ("mode", ch("Gas jet")),
+            ("flow", f(FnSpec::Const { v: 0.3 * 1.0 * 0.1 })),
+            ("T", f(FnSpec::Const { v: 1500.0 })),
+        ],
+    );
+    let walls = bld.add(
+        "th_temperature",
+        "ColdWalls",
+        240.0,
+        340.0,
+        &[("T", f(FnSpec::Const { v: 500.0 }))],
+    );
+    let conv = bld.add("fvm_flow_2d", "Convection only", 480.0, 120.0, &params("None"));
+    let rad = bld.add("fvm_flow_2d", "With radiation", 480.0, 280.0, &params("Discrete ordinates (gray)"));
+    bld.con(inlet, "domain", dom, "objects");
+    bld.con(conv, "fluid", dom, "objects");
+    bld.con(rad, "fluid", dom, "objects");
+    bld.con(walls, "node", conv, "thermal");
+    bld.con(walls, "node", rad, "thermal");
+    bld.note(280.0, 40.0, "Same channel and walls; compare 'T probe' and the wall heat flows of the two runs.");
     let s = &mut bld.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

@@ -2,6 +2,7 @@
 //! elastomer fingertip parallel gripper stacking a pick cube cleanly onto a target base cube.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{ContactMethod, ContactModel, FnSpec, Integrator, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -153,6 +154,15 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D mechanics (bottom lane)
     let base = b.add("ground", "Base", 60.0, 560.0, &[]);
+    let pedestal = b.add(
+        "body",
+        "BasePedestal",
+        60.0,
+        690.0,
+        &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))],
+    );
+    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, Z_BASE], 0.075));
+    b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
     let floor = b.add(
         "floor",
         "Floor",
@@ -183,9 +193,32 @@ pub fn build() -> Project {
             ],
         );
         if k == 2 {
-            b.set_geom(lid, box_asset(d.link, [0.0; 3], [0.056, 0.13, 0.036], [0.0; 3]));
+            // Link3 palm + lower rail crossbar spanning down to z_loc = +0.066 (meets JawL/JawR tops with 0 mm air gap)
+            b.set_geom(
+                lid,
+                GeometryAsset {
+                    name: d.link.into(),
+                    dim: GeomDim::D3,
+                    features: vec![
+                        geom_union(GeomOp::Box {
+                            center: pv3([0.0, 0.0, 0.0]),
+                            size: pv3([0.056, 0.064, 0.060]),
+                            rot_deg: pv3([0.0; 3]),
+                        }),
+                        geom_union(GeomOp::Box {
+                            center: pv3([0.0, 0.0, 0.048]),
+                            size: pv3([0.048, 0.130, 0.036]),
+                            rot_deg: pv3([0.0; 3]),
+                        }),
+                    ],
+                    ..Default::default()
+                },
+            );
+            b.p.comp_mut(lid).unwrap().material = Some("steel_s355".into());
         } else {
             b.set_geom(lid, box_asset(d.link, [0.0; 3], [d.width, d.width, d.len], [0.0; 3]));
+            let mat = if k == 0 { "al_6061_t6" } else { "steel_aisi304" };
+            b.p.comp_mut(lid).unwrap().material = Some(mat.into());
         }
         let jid = b.add(
             "motor_rot",
@@ -232,7 +265,8 @@ pub fn build() -> Project {
             ("restitution", n(E_REST)),
         ],
     );
-    b.set_geom(jaw_l, box_asset("JawL", [0.0; 3], [0.036, 0.014, 0.044], [0.0; 3]));
+    b.set_geom(jaw_l, box_asset("JawL", [0.0, 0.0, 0.002], [0.036, 0.014, 0.048], [0.0; 3]));
+    b.p.comp_mut(jaw_l).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let jaw_r = b.add(
         "body",
@@ -248,7 +282,8 @@ pub fn build() -> Project {
             ("restitution", n(E_REST)),
         ],
     );
-    b.set_geom(jaw_r, box_asset("JawR", [0.0; 3], [0.036, 0.014, 0.044], [0.0; 3]));
+    b.set_geom(jaw_r, box_asset("JawR", [0.0, 0.0, 0.002], [0.036, 0.014, 0.048], [0.0; 3]));
+    b.p.comp_mut(jaw_r).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let jaw_l_act = b.add(
         "motor_lin",
@@ -307,6 +342,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(pick_cube, box_asset("PickCube", [0.0; 3], [CUBE_L; 3], [0.0; 3]));
+    b.p.comp_mut(pick_cube).unwrap().material = Some("cu_c11000".into());
 
     let base_cube = b.add(
         "body",
@@ -323,6 +359,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(base_cube, box_asset("BaseCube", [0.0; 3], [CUBE_L; 3], [0.0; 3]));
+    b.p.comp_mut(base_cube).unwrap().material = Some("brass_c360".into());
 
     // ------------------------------------------------------------------ 0D FSM + IK + servo lane (top)
     let tcp_z_meas = b.add(

@@ -1,6 +1,7 @@
 //! Four-wheel mecanum omnidirectional mobile robot executing forward drive, lateral strafe, and zero-radius yaw spin.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{ContactMethod, FnSpec, Project, StudyKind, Value};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -113,9 +114,36 @@ pub fn build() -> Project {
         660.0,
         &[("mass", n(M_CHASSIS)), ("pos", v3(0.0, 0.0, R_W + 0.04))],
     );
-    b.set_geom(chassis, box_asset("Chassis", [0.0; 3], [0.46, 0.34, 0.08], [0.0; 3]));
+    // Narrowed deck (half_y = 0.11 m < LY - R_W = 0.12 m -> zero corner clipping) + front/rear axle beams
+    b.set_geom(
+        chassis,
+        GeometryAsset {
+            name: "Chassis".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    size: pv3([0.46, 0.22, 0.07]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([LX, -0.14, -0.04]),
+                    b: pv3([LX, 0.14, -0.04]),
+                    radius: pnum(0.016),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([-LX, -0.14, -0.04]),
+                    b: pv3([-LX, 0.14, -0.04]),
+                    radius: pnum(0.016),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(chassis).unwrap().material = Some("al_6061_t6".into());
 
-    let hub_geom = b.add_geom(cyl_asset("WheelHub", [0.0, -0.025, 0.0], [0.0, 0.025, 0.0], R_W));
+    // Inner metallic rim hub (R = 0.036 m, wider axial span +-0.082 m) avoids co-radial z-fighting with the R = 0.08 m rubber roller
+    let hub_geom = b.add_geom(cyl_asset("WheelHub", [0.0, -0.082, 0.0], [0.0, 0.082, 0.0], 0.036));
     let roller_geom = b.add_geom(sphere_asset("ContactRoller", [0.0; 3], R_W));
 
     struct WheelCfg {
@@ -237,6 +265,7 @@ pub fn build() -> Project {
             &[("mass", n(M_HUB)), ("pos", v3(w.x, w.y, R_W))],
         );
         b.bind_geom(hub, hub_geom);
+        b.p.comp_mut(hub).unwrap().material = Some("steel_aisi304".into());
 
         let hub_mot = b.add(
             "motor_rot",
@@ -270,6 +299,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(roller, roller_geom);
+        b.p.comp_mut(roller).unwrap().material = Some("natural_rubber_mr".into());
 
         let mount = b.add(
             "spherical",

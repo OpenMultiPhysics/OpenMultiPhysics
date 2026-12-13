@@ -73,6 +73,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(sphere, sphere_asset("Impactor", [0.0; 3], 0.07));
+    b.p.comp_mut(sphere).unwrap().material = Some("steel_s355".into());
 
     let floor = b.add(
         "floor",
@@ -91,7 +92,7 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.4;
+    s.t_end = 0.75;
     s.dt = 2.0e-3;
     s.out_dt = 5.0e-3;
     s.gravity = [0.0, 0.0, -9.81];

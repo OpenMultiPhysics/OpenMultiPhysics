@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// General-purpose academic 6-group delayed-neutron point kinetics and passive single-phase
 /// natural-circulation thermosyphon loop (`th_point_kinetics`).
@@ -35,14 +35,56 @@ pub fn build() -> Project {
 
     b.note(
         60.0,
-        40.0,
-        "Academic 6-group ROS2 point kinetics + passive Boussinesq thermosyphon loop (Δz = 6 m, K = 12). Cases compare +0.25$ reactivity step vs Way–Wigner decay-heat shutdown.",
+        35.0,
+        "Academic 6-group ROS2 point kinetics + passive thermosyphon (Δz = 6 m, K = 12): CorePower + DecayHeatHX/UltimateSink + RiserLoopPipe/ExpansionTank -> PassiveThermosyphonLoop.",
     );
 
-    b.add(
+    let core_q = b.add(
+        "th_heat_source",
+        "CorePower",
+        110.0,
+        140.0,
+        &[("P", fc(1.0e6))],
+    );
+    let hx = b.add(
+        "th_conduction",
+        "DecayHeatHX",
+        180.0,
+        270.0,
+        &[("mode", ch("Thermal conductance")), ("g", n(5.0e4))],
+    );
+    let sink = b.add(
+        "th_temperature",
+        "UltimateSink",
+        60.0,
+        270.0,
+        &[("T", fc(313.15))],
+    );
+
+    let loop_pipe = b.add(
+        "hyd_pipe",
+        "RiserLoopPipe",
+        620.0,
+        200.0,
+        &[
+            ("len", n(18.0)),
+            ("d", n(252.31)),
+            ("dz", n(6.0)),
+            ("k_minor", n(12.0)),
+        ],
+    );
+    let exp_tank = b.add(
+        "hyd_tank",
+        "ExpansionTank",
+        780.0,
+        200.0,
+        &[("T0", n(313.15))],
+    );
+
+    let pk = b.add(
         "th_point_kinetics",
         "PassiveThermosyphonLoop",
-        320.0,
+        390.0,
         200.0,
         &[
             ("mode", Value::Param("mode".into())),
@@ -62,6 +104,15 @@ pub fn build() -> Project {
             ("dt", n(0.1)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(pk) {
+        c.size = Some([150.0, 82.0]);
+    }
+
+    b.con(core_q, "node", pk, "thermal");
+    b.con(sink, "node", hx, "a");
+    b.con(hx, "b", pk, "thermal");
+    b.con(pk, "liquid", loop_pipe, "in");
+    b.con(loop_pipe, "out", exp_tank, "node");
 
     b.p.cases.cases = vec![
         Case { name: "Reactivity step (+0.25$, ROS2 feedback)".into(), active: true },

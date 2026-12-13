@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Project, StudyKind, Value};
+use crate::fe::ElemShape;
+use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Transient cooling of a square aluminium bar cross-section (0.1 m × 0.1 m, initially 400 K,
 /// surface held at 300 K) with the coefficient-form PDE component (`pde_field_2d`, Heat
@@ -21,6 +22,28 @@ triangles, BDF2 steps of 0.1 s). Analytic check (separation of variables, double
 (heat leaves through the four sides) and their sum equals the rate of change of 'heat content' (energy balance). \
 Switch the study to Modal for the decay rates alpha pi^2 (m^2 + n^2)/L^2 = 0.19316, 0.48291 (twice), 0.77265 1/s.",
     );
+    let part = b.add(
+        "fe_solid",
+        "AlBar",
+        140.0,
+        160.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("k", n(237.0)),
+            ("rho", n(2700.0)),
+            ("cp", n(897.0)),
+            ("T0", n(400.0)),
+        ],
+    );
+    b.set_geom_mesh(
+        part,
+        solid_box_asset([0.0, 0.0, 0.0], [0.1, 0.1, 0.1], vec![all_iface("domain")], 0.025),
+        ElemShape::Tet4,
+        0.025,
+        0.025,
+        1.3,
+    );
+    let sink = b.add("th_temperature", "SurfaceTemp", 380.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let mut params: Vec<(&str, Value)> = vec![
         ("shape", ch("Rectangle")),
         ("lx", n(0.1)),
@@ -40,8 +63,10 @@ Switch the study to Modal for the decay rates alpha pi^2 (m^2 + n^2)/L^2 = 0.193
         params.push((bc, ch("Dirichlet")));
         params.push((val, txt("300")));
     }
-    b.add("pde_field_2d", "Bar", 200.0, 160.0, &params);
-    b.note(200.0, 60.0, "Aluminium bar section 0.1 m x 0.1 m, 400 K initially, sides held at 300 K. Centre: 323.49 K at 10 s, 303.40 K at 20 s.");
+    let pde = b.add("pde_field_2d", "Bar", 380.0, 160.0, &params);
+    b.con(pde, "part", part, "domain");
+    b.con(pde, "thermal", sink, "node");
+    b.note(260.0, 50.0, "Aluminium bar section 0.1 m x 0.1 m, 400 K initially, sides held at 300 K. Centre: 323.49 K at 10 s, 303.40 K at 20 s.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.gravity = [0.0, 0.0, 0.0];

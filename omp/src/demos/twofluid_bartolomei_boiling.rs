@@ -33,11 +33,44 @@ outlet (about 0.46 at 1.93 m). The wall superheat at the outlet is 6 to 10 K. Th
 storage) closes to better than 1e-8 of the wall heat (metric 'energy balance residual max'). Switch 'condensation' off to see the void generated near the onset of boiling grow \
 without bound in the subcooled core (about 0.14 already at 0.98 m).",
     );
-    b.add(
+    let tube_dom = b.add(
+        "cfd_domain",
+        "BoilingChannel",
+        120.0,
+        180.0,
+        &[
+            ("dim", ch("3D")),
+            ("fluid", ch("Custom")),
+            ("rho", n(788.0)),
+            ("nu", n(1.0e-4 / 788.0)),
+        ],
+    );
+    b.set_geom(
+        tube_dom,
+        cyl_asset("HeatedTubeBore", [0.0, 0.0, 0.0], [0.0, 2.0, 0.0], 0.0077),
+    );
+
+    // Wall heat flux (570 kW/m^2 * pi * 0.0154 m * 2.0 m = 55.154 kW) and subcooled inlet temperature (472.39 K)
+    let wall_q = b.add(
+        "th_heat_source",
+        "WallHeatFlux",
+        280.0,
+        320.0,
+        &[("P", fc(570.0e3 * std::f64::consts::PI * 0.0154 * 2.0))],
+    );
+    let inlet_t = b.add(
+        "th_temperature",
+        "SubcooledInlet",
+        460.0,
+        320.0,
+        &[("T", fc(t_in))],
+    );
+
+    let tf = b.add(
         "fvm_twofluid_2d",
         "Heated tube",
-        200.0,
-        160.0,
+        370.0,
+        180.0,
         &[
             ("shape", ch("Heated tube (area-averaged)")),
             ("tube_d", n(0.0154)),
@@ -65,7 +98,13 @@ without bound in the subcooled core (about 0.14 already at 0.98 m).",
             ("condensation", Value::Bool(true)),
         ],
     );
-    b.note(200.0, 60.0, "Bartolomei 1982: 4.5 MPa, 900 kg/(m^2 s), 570 kW/m^2, 58.2 K subcooling. Saturation by energy balance at 1.647 m; void vs data within about 0.12.");
+    if let Some(c) = b.p.comp_mut(tf) {
+        c.size = Some([140.0, 78.0]);
+    }
+    b.con(tube_dom, "objects", tf, "fluid");
+    b.con(wall_q, "node", tf, "thermal");
+    b.con(inlet_t, "node", tf, "thermal");
+    b.note(60.0, 35.0, "Bartolomei 1982 (4.5 MPa, G = 900, q = 570 kW/m^2): BoilingChannel + WallHeatFlux + SubcooledInlet -> Heated tube.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 6.0;

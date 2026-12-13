@@ -94,8 +94,13 @@ pub fn build() -> Project {
         "6-DOF rigid quadrotor tracking 3D waypoint (2.0, 1.5, 2.0) m with free-guide thrust/moment actuators and BOBYQA gain tuning (nominal Butterworth gains: kp = 15.55 N/m, kd = 6.11 N·s/m).",
     );
 
-    // ------------------------------------------------------------------ 3D quadrotor & waypoint
+    // ------------------------------------------------------------------ 3D quadrotor, floor & waypoint gates
     let gnd = b.add("ground", "Ground", 120.0, 460.0, &[]);
+    let floor = b.add("floor", "Floor", 120.0, 560.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [1.0, 0.75, -0.04], [4.0, 3.2, 0.08], [0.0; 3]));
+    let pad = b.add("body", "LaunchPad", 120.0, 660.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(pad, cyl_asset("LaunchPad", [0.0, 0.0, 0.0], [0.0, 0.0, 0.02], 0.35));
+    b.p.comp_mut(pad).unwrap().material = Some("steel_s355".into());
 
     let quad = b.add(
         "body",
@@ -112,7 +117,9 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(quad, quadrotor_geometry());
+    b.p.comp_mut(quad).unwrap().material = Some("cfrp_t300_epoxy".into());
 
+    // Waypoint gate ring + beacon at target (2.0, 1.5, 2.0) m and mid-corridor ring at (1.0, 0.75, 1.45) m
     let wp = b.add(
         "body",
         "Waypoint",
@@ -125,7 +132,55 @@ pub fn build() -> Project {
             ("collide", no()),
         ],
     );
-    b.set_geom(wp, sphere_asset("Waypoint", [0.0; 3], 0.08));
+    b.set_geom(
+        wp,
+        GeometryAsset {
+            name: "Waypoint".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Torus {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    axis: pv3([0.8, 0.6, 0.0]),
+                    major: pnum(0.30),
+                    minor: pnum(0.018),
+                }),
+                geom_union(GeomOp::Sphere {
+                    center: pv3([0.0, 0.0, 0.0]),
+                    radius: pnum(0.045),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(wp).unwrap().material = Some("brass_c360".into());
+
+    let mid_gate = b.add(
+        "body",
+        "MidWaypointGate",
+        860.0,
+        460.0,
+        &[
+            ("fixed", yes()),
+            ("mass", n(1.0)),
+            ("pos", v3(0.5 * WP_X, 0.5 * WP_Y, 1.45)),
+            ("collide", no()),
+        ],
+    );
+    b.set_geom(
+        mid_gate,
+        GeometryAsset {
+            name: "MidWaypointGate".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::Torus {
+                center: pv3([0.0, 0.0, 0.0]),
+                axis: pv3([0.8, 0.6, 0.0]),
+                major: pnum(0.32),
+                minor: pnum(0.015),
+            })],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(mid_gate).unwrap().material = Some("al_6061_t6".into());
 
     // Six unconstrained ("Free") actuators acting at Quadrotor CoM
     let lin_specs = [
@@ -232,13 +287,37 @@ pub fn build() -> Project {
         ],
     );
 
-    // Attitude stabilization PD controllers (orientation channels are in degrees)
+    // Attitude stabilization & coordinated turn-banking PD controllers (orientation channels in degrees).
+    // Smooth feedforward pitch (+12 deg accelerate / -6 deg flare) and roll (-9 deg accelerate / +4.5 deg flare)
+    // bank the quadrotor naturally into the +X/+Y transit before leveling to 0 deg at the waypoint hover.
+    let pitch_sp = FnSpec::Table {
+        pts: vec![
+            [0.0, 0.0],
+            [0.20, 0.0],
+            [0.45, 12.0],
+            [0.70, 6.0],
+            [0.95, -6.0],
+            [1.30, 0.0],
+            [3.0, 0.0],
+        ],
+    };
+    let roll_sp = FnSpec::Table {
+        pts: vec![
+            [0.0, 0.0],
+            [0.20, 0.0],
+            [0.45, -9.0],
+            [0.70, -4.5],
+            [0.95, 4.5],
+            [1.30, 0.0],
+            [3.0, 0.0],
+        ],
+    };
     let att_specs = [
-        ("RollPD", "Quadrotor | orientation roll (X)", "RollTorque | fn", 0.025, 0.0036, 600.0_f32),
-        ("PitchPD", "Quadrotor | orientation pitch (Y)", "PitchTorque | fn", 0.025, 0.0036, 760.0_f32),
-        ("YawPD", "Quadrotor | orientation yaw (Z)", "YawTorque | fn", 0.036, 0.0060, 920.0_f32),
+        ("RollPD", "Quadrotor | orientation roll (X)", "RollTorque | fn", roll_sp, 0.025, 0.0036, 600.0_f32),
+        ("PitchPD", "Quadrotor | orientation pitch (Y)", "PitchTorque | fn", pitch_sp, 0.025, 0.0036, 760.0_f32),
+        ("YawPD", "Quadrotor | orientation yaw (Z)", "YawTorque | fn", FnSpec::Const { v: 0.0 }, 0.036, 0.0060, 920.0_f32),
     ];
-    for (name, meas, target, kp, kd, x_ui) in att_specs {
+    for (name, meas, target, sp_fn, kp, kd, x_ui) in att_specs {
         b.add(
             "ctl_pid",
             name,
@@ -246,7 +325,7 @@ pub fn build() -> Project {
             100.0,
             &[
                 ("meas", txt(meas)),
-                ("sp", fc(0.0)),
+                ("sp", f(sp_fn)),
                 ("target", txt(target)),
                 ("kp", n(kp)),
                 ("ki", n(0.0)),

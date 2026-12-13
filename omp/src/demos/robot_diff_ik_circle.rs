@@ -2,6 +2,7 @@
 //! velocity-level differential IK (`ctl_diff_ik`) and CLIK feedback directly driving Speed motors.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Integrator, Project, StudyKind, Value};
 use std::f64::consts::FRAC_PI_3;
 
@@ -86,6 +87,28 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D mechanics (bottom lane)
     let base = b.add("ground", "Base", 60.0, 460.0, &[]);
+    let floor = b.add("floor", "Floor", 60.0, 560.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.30, 0.30, -0.18], [1.20, 1.20, 0.06], [0.0; 3]));
+    let pedestal = b.add("body", "BasePedestal", 185.0, 560.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, -0.15], [0.0, 0.0, -0.025], 0.06));
+    b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
+    let target_ring = b.add("body", "TargetCircle", 980.0, 560.0, &[("fixed", yes()), ("pos", v3(cx, cy, 0.0))]);
+    b.set_geom(
+        target_ring,
+        GeometryAsset {
+            name: "TargetCircle".into(),
+            dim: GeomDim::D3,
+            features: vec![geom_union(GeomOp::Torus {
+                center: pv3([0.0, 0.0, 0.0]),
+                axis: pv3([0.0, 0.0, 1.0]),
+                major: pnum(R_CIRC),
+                minor: pnum(0.005),
+            })],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(target_ring).unwrap().material = Some("brass_c360".into());
+
     let link1 = b.add(
         "body",
         "Link1",
@@ -100,6 +123,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
+    b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
 
     let link2 = b.add(
         "body",
@@ -115,6 +139,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.045, 0.045], [0.0; 3]));
+    b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
 
     let link3 = b.add(
         "body",
@@ -130,6 +155,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link3, box_asset("Link3", [0.0; 3], [L3, 0.04, 0.04], [0.0; 3]));
+    b.p.comp_mut(link3).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let j1 = b.add(
         "motor_rot",

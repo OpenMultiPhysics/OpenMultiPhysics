@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, CaseParam, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Heated side walls of a water column with the Eulerian two-fluid model and wall boiling (`fvm_twofluid_2d`, 'Heated side walls' None / Left / Right / Both,
 /// bubble diameter 'Fixed (dispersed-phase diameter)'): the sensible heat of the liquid and the energy balance of the column.
@@ -17,10 +17,33 @@ The wall is hotter than the bulk by q''/h_c with the Dittus-Boelter coefficient 
 The unheated wall does not matter: Left and Right give the same result, and Both is twice Left. The model check (which looks at the first case) warns that boiling is on without a heated wall: that is the unheated reference case, where only bulk condensation could act and the column stays at the inlet temperature. The fifth case heats the left wall at 10 kW/m2: the wall (374.50 K) exceeds saturation (373.12 K), the wall boils and a small vapour fraction (hold-up 7e-6) leaves with the liquid; the energy balance closes: the wall heat (1000 W) is the sum of the liquid and vapour enthalpy outflow \
 (999.98 W + 0.02 W, residual 6e-9 W). Each case runs in about 1 s.",
     );
-    b.add(
+    let inlet = b.add("cfd_inlet", "WaterInlet", 100.0, 160.0, &[("flow", f(FnSpec::Const { v: 0.998 })), ("T", f(FnSpec::Const { v: 363.15 }))]);
+    let dom = b.add(
+        "cfd_domain",
+        "ColumnDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("depth", n(0.1)),
+            ("fluid", ch("Custom")),
+            ("rho", n(998.0)),
+            ("nu", n(1.0e-3 / 998.0)),
+            ("k", n(0.68)),
+            ("cp", n(4216.0)),
+            ("T0", n(363.15)),
+            ("thermal", Value::Bool(true)),
+            ("u_inf", f(FnSpec::Const { v: 0.1 })),
+            ("dir", v3(0.0, 1.0, 0.0)),
+        ],
+    );
+    b.set_geom(dom, rect_asset("ColumnDomain", [0.05, 0.5], [0.1, 1.0], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    let heater = b.add("th_heat_source", "WallHeater", 500.0, 310.0, &[("P", f(FnSpec::Const { v: 200.0 }))]);
+    let tf = b.add(
         "fvm_twofluid_2d",
         "Heated column",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Bubble column")),
@@ -52,7 +75,9 @@ The unheated wall does not matter: Left and Right give the same result, and Both
             ("q_wall", Value::Param("q".into())),
         ],
     );
-    b.note(200.0, 60.0, "Each heated wall: 200 W per 2 kW/m2; T_out - T_in = 0.0475 K per wall. 10 kW/m2 on the left wall boils.");
+    b.con(tf, "fluid", dom, "objects");
+    b.con(tf, "thermal", heater, "node");
+    b.note(280.0, 50.0, "Each heated wall: 200 W per 2 kW/m2; T_out - T_in = 0.0475 K per wall. 10 kW/m2 on the left wall boils.");
     b.p.cases.cases = vec![
         Case { name: "Unheated".into(), active: true },
         Case { name: "Left wall 2 kW/m2".into(), active: true },

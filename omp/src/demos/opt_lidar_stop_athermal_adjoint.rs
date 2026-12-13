@@ -10,19 +10,19 @@ use crate::opt::schema::{
 
 /// 3D thermo-elastic LiDAR optical metering barrel athermalization (STOP defocus & mass optimization).
 ///
-/// Re-entrant bi-metallic optical assembly (Static thermo-elastic multiphysics study, +60 K hot soak
-/// from T0 = 293.15 K to 353.15 K, zero gravity):
-/// - `OpticalBarrel` (`fe_solid`, Hexa 8 thermo-elastic multiphysics, 120 x 48 x 48 mm, 10x4x4 mesh ->
-///   4 elements across thickness, matte-black anodized PBR): clamped at rear optical bench (`x = 0`),
-///   expands forward (+x) by Delta L_1 = L_1 * alpha_barrel * Delta T.
-/// - `FrontFlange` (rigid bezel bracket at `x = 0.120..0.128 m`, satin titanium PBR) rigidly links
-///   the front face of `OpticalBarrel` to the front face of the re-entrant compensating sleeve.
-/// - `AthermalSpacer` (`fe_solid`, Hexa 8 thermo-elastic multiphysics, 45 x 36 x 36 mm, 4x3x3 mesh,
-///   brushed silver PBR): extends backward (-x) from `x = 0.120 m` to `x = 0.075 m`, shifting the lens
-///   seat backward by -Delta L_2 = -L_2 * alpha_spacer * Delta T.
-/// - `ObjectiveLens` (clear N-BK7 optical glass PBR) is mounted on `AthermalSpacer | lens_seat`
-///   (`x = 0.075 m`) and monitored by `FocalPlaneProbe` (`displacement x`).
-/// - `MirrorCell` (optical gold-coated PBR) is mounted on the fixed rear `OpticalBench` (`x = 0`).
+/// Re-entrant coaxial bi-metallic optical assembly (Static thermo-elastic multiphysics study, +60 K hot soak
+/// from T0 = 293.15 K to 353.15 K, zero gravity, all parts strictly coaxial along y = 0, z = 0):
+/// - `OpticalBarrel` (`fe_solid`, Tetra 4 thermo-elastic multiphysics, hollow coaxial cylinder L_1 = 120 mm,
+///   R_out = 36 mm, R_in = 26 mm, smoked-anodized translucent inspection barrel): clamped at rear optical bench
+///   (`x = 0`), expands forward (+x) by Delta L_1 = L_1 * alpha_barrel * Delta T.
+/// - `FrontFlange` (annular satin titanium bezel at `x = 0.120..0.128 m`) rigidly links the front face of
+///   `OpticalBarrel` to the front face of the nested re-entrant compensating sleeve.
+/// - `AthermalSpacer` (`fe_solid`, Tetra 4 thermo-elastic multiphysics, hollow coaxial sleeve L_2 = 45 mm,
+///   R_out = 23 mm, R_in = 17 mm, brushed silver PBR): nested coaxially inside `OpticalBarrel` with 3 mm radial
+///   clearance from `x = 0.120 m` back to `x = 0.075 m`, shifting the lens seat backward by -Delta L_2.
+/// - `ObjectiveLens` (clear N-BK7 optical glass PBR, R = 20 mm) is mounted coaxially on `AthermalSpacer | lens_seat`
+///   (`x = 0.075 m`, centered on `z = 0`) and monitored by `FocalPlaneProbe` (`displacement x`).
+/// - `MirrorCell` (optical gold-coated PBR, R = 34 mm) is mounted coaxially on the fixed rear `OpticalBench` (`x = 0`).
 ///
 /// Analytic STOP checks (Delta T = +60 K, L_1 = 0.120 m, L_2 = 0.045 m):
 /// - Free thermo-elastic axial elongation: Delta L = L * alpha * Delta T.
@@ -40,13 +40,14 @@ use crate::opt::schema::{
 pub fn build() -> Project {
     let mut b = B::new(
         "LiDAR optical barrel athermalization - STOP defocus and mass optimization",
-        "3D thermo-elastic Structural-Thermal-Optical Performance (STOP) optimization of a re-entrant \
-bi-metallic LiDAR optical metering assembly across a +60 °C hot soak (293.15 K → 353.15 K, Static \
-thermo-elastic multiphysics study). The matte-black anodized OpticalBarrel (Hexa 8, L_1 = 120 mm, \
-48 × 48 mm section, 4 elements across thickness) is clamped at the rear gold MirrorCell / OpticalBench \
-(x = 0) and carries a rigid FrontFlange bezel at x = 120 mm. A brushed-silver re-entrant AthermalSpacer \
-(Hexa 8, L_2 = 45 mm, 36 × 36 mm section) extends backward from FrontFlange to x = 75 mm, carrying the \
-clear N-BK7 ObjectiveLens monitored by FocalPlaneProbe.\n\n\
+        "3D thermo-elastic Structural-Thermal-Optical Performance (STOP) optimization of a strictly coaxial \
+re-entrant bi-metallic LiDAR optical metering assembly across a +60 °C hot soak (293.15 K → 353.15 K, \
+Static thermo-elastic multiphysics study). The hollow coaxial OpticalBarrel (Tetra 4, L_1 = 120 mm, \
+R_out = 36 mm, R_in = 26 mm, translucent inspection shroud) is clamped at the rear gold MirrorCell / \
+OpticalBench (x = 0) and carries a coaxial annular FrontFlange bezel at x = 120 mm. A brushed-silver \
+hollow coaxial re-entrant AthermalSpacer (Tetra 4, L_2 = 45 mm, R_out = 23 mm, R_in = 17 mm) extends \
+backward inside the barrel bore from FrontFlange to x = 75 mm with 3 mm radial clearance, carrying the \
+coaxial clear N-BK7 ObjectiveLens (R = 20 mm) monitored by FocalPlaneProbe.\n\n\
 Derivative-free trust-region optimization (OptMethod::Bobyqa, 30 evaluations) tunes barrel CTE \
 [alpha_barrel] in [1.2, 15.0] ppm/K and re-entrant compensating spacer CTE [alpha_spacer] in \
 [10.0, 28.0] ppm/K to minimize combined axial thermal defocus |u_x| and structural mass/alloy penalty \
@@ -71,13 +72,15 @@ monolithic Invar-36.",
     // ------------------------------------------------------------------ Vivid PBR material definitions
     let mut mat_barrel = find_builtin_material("ti_6al_4v").expect("builtin ti_6al_4v");
     mat_barrel.id = "lidar_anodized_black_barrel".into();
-    mat_barrel.name = "Matte-Black Anodized Metering Barrel".into();
-    mat_barrel.color = [34, 38, 44, 255];
+    mat_barrel.name = "Smoked Translucent Inspection Metering Barrel".into();
+    mat_barrel.color = [64, 72, 84, 255];
     mat_barrel.appearance = Some(MaterialAppearance {
-        color: [34, 38, 44, 255],
-        metallic: 0.70,
-        roughness: 0.44,
-        opacity: 1.0,
+        color: [64, 72, 84, 255],
+        metallic: 0.35,
+        roughness: 0.24,
+        opacity: 0.42,
+        transmission: 0.45,
+        ior: 1.50,
         ..Default::default()
     });
 
@@ -135,7 +138,7 @@ monolithic Invar-36.",
         b.p.materials.push(m.clone());
     }
 
-    // ------------------------------------------------------------------ Optical bench & rear gold mirror cell
+    // ------------------------------------------------------------------ Optical bench & rear gold mirror cell (coaxial z = 0)
     let bench = b.add("ground", "OpticalBench", 60.0, 340.0, &[]);
     let mirror = b.add(
         "body",
@@ -152,8 +155,8 @@ monolithic Invar-36.",
             features: vec![
                 geom_union(GeomOp::Cylinder {
                     a: pv3([-0.010, 0.0, 0.0]),
-                    b: pv3([0.010, 0.0, 0.0]),
-                    radius: pnum(0.032),
+                    b: pv3([0.009, 0.0, 0.0]),
+                    radius: pnum(0.034),
                 }),
                 geom_union(GeomOp::Cylinder {
                     a: pv3([-0.018, 0.0, 0.0]),
@@ -169,7 +172,7 @@ monolithic Invar-36.",
     }
     b.con(mirror, "frame", bench, "frame");
 
-    // ------------------------------------------------------------------ 3D thermo-elastic OpticalBarrel (L_1 = 120 mm)
+    // ------------------------------------------------------------------ 3D thermo-elastic coaxial hollow OpticalBarrel (L_1 = 120 mm)
     let barrel = b.add(
         "fe_solid",
         "OpticalBarrel",
@@ -177,7 +180,7 @@ monolithic Invar-36.",
         180.0,
         &[
             ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Hexa 8 (corotational)")),
+            ("element", ch("Tetra 4 (corotational)")),
             ("E", n(114.0e9)),
             ("nu", n(0.32)),
             ("rho", n(4430.0)),
@@ -191,23 +194,29 @@ monolithic Invar-36.",
     if let Some(c) = b.p.comp_mut(barrel) {
         c.material = Some(mat_barrel.id.clone());
     }
-    b.set_geom_mesh(
-        barrel,
-        solid_box_asset(
-            [0.0, -0.024, -0.024],
-            [0.120, 0.024, 0.024],
-            vec![
-                plane_iface("rear_mount", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                plane_iface("front_flange", [0.120, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                all_iface("all"),
-            ],
-            0.012,
-        ),
-        ElemShape::Hex8,
-        0.012,
-        0.012,
-        1.3,
-    );
+    let barrel_asset = GeometryAsset {
+        name: "OpticalBarrel".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Cylinder {
+                a: pv3([0.0, 0.0, 0.0]),
+                b: pv3([0.120, 0.0, 0.0]),
+                radius: pnum(0.036),
+            }),
+            geom_sub(GeomOp::Cylinder {
+                a: pv3([-0.002, 0.0, 0.0]),
+                b: pv3([0.122, 0.0, 0.0]),
+                radius: pnum(0.026),
+            }),
+        ],
+        interfaces: vec![
+            plane_iface("rear_mount", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            plane_iface("front_flange", [0.120, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            all_iface("all"),
+        ],
+        ..Default::default()
+    };
+    b.set_geom_mesh(barrel, barrel_asset, ElemShape::Tet4, 0.012, 0.008, 1.3);
 
     let rear_clamp = b.add("fixed_support", "RearClamp", 170.0, 80.0, &[]);
     b.con(rear_clamp, "to", barrel, "rear_mount");
@@ -215,13 +224,13 @@ monolithic Invar-36.",
     let soak_barrel = b.add("temperature_bc", "HotSoakBarrel", 290.0, 340.0, &[("T", fc(353.15))]);
     b.con(soak_barrel, "surface", barrel, "all");
 
-    // ------------------------------------------------------------------ Rigid FrontFlange bezel linking barrel to re-entrant spacer
+    // ------------------------------------------------------------------ Coaxial annular FrontFlange bezel linking barrel to re-entrant spacer
     let flange = b.add(
         "body",
         "FrontFlange",
         490.0,
         180.0,
-        &[("mass", n(0.18)), ("pos", v3(0.124, 0.0, 0.020))],
+        &[("mass", n(0.18)), ("pos", v3(0.124, 0.0, 0.0))],
     );
     b.set_geom(
         flange,
@@ -229,15 +238,20 @@ monolithic Invar-36.",
             name: "FrontFlange".into(),
             dim: GeomDim::D3,
             features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.008, 0.056, 0.094]),
-                    rot_deg: pv3([0.0; 3]),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([-0.004, 0.0, 0.0]),
+                    b: pv3([0.004, 0.0, 0.0]),
+                    radius: pnum(0.038),
                 }),
                 geom_union(GeomOp::Cylinder {
-                    a: pv3([0.004, 0.0, 0.026]),
-                    b: pv3([0.014, 0.0, 0.026]),
-                    radius: pnum(0.026),
+                    a: pv3([0.004, 0.0, 0.0]),
+                    b: pv3([0.012, 0.0, 0.0]),
+                    radius: pnum(0.036),
+                }),
+                geom_sub(GeomOp::Cylinder {
+                    a: pv3([-0.006, 0.0, 0.0]),
+                    b: pv3([0.014, 0.0, 0.0]),
+                    radius: pnum(0.017),
                 }),
             ],
             ..Default::default()
@@ -247,7 +261,7 @@ monolithic Invar-36.",
         c.material = Some(mat_flange.id.clone());
     }
 
-    // ------------------------------------------------------------------ 3D thermo-elastic re-entrant AthermalSpacer (L_2 = 45 mm)
+    // ------------------------------------------------------------------ 3D thermo-elastic coaxial re-entrant AthermalSpacer (L_2 = 45 mm)
     let spacer = b.add(
         "fe_solid",
         "AthermalSpacer",
@@ -255,7 +269,7 @@ monolithic Invar-36.",
         180.0,
         &[
             ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Hexa 8 (corotational)")),
+            ("element", ch("Tetra 4 (corotational)")),
             ("E", n(68.9e9)),
             ("nu", n(0.33)),
             ("rho", n(2700.0)),
@@ -269,23 +283,29 @@ monolithic Invar-36.",
     if let Some(c) = b.p.comp_mut(spacer) {
         c.material = Some(mat_spacer.id.clone());
     }
-    b.set_geom_mesh(
-        spacer,
-        solid_box_asset(
-            [0.075, -0.018, 0.028],
-            [0.120, 0.018, 0.064],
-            vec![
-                plane_iface("front_attach", [0.120, 0.0, 0.046], [1.0, 0.0, 0.0]),
-                plane_iface("lens_seat", [0.075, 0.0, 0.046], [1.0, 0.0, 0.0]),
-                all_iface("all"),
-            ],
-            0.012,
-        ),
-        ElemShape::Hex8,
-        0.012,
-        0.012,
-        1.3,
-    );
+    let spacer_asset = GeometryAsset {
+        name: "AthermalSpacer".into(),
+        dim: GeomDim::D3,
+        features: vec![
+            geom_union(GeomOp::Cylinder {
+                a: pv3([0.075, 0.0, 0.0]),
+                b: pv3([0.120, 0.0, 0.0]),
+                radius: pnum(0.023),
+            }),
+            geom_sub(GeomOp::Cylinder {
+                a: pv3([0.073, 0.0, 0.0]),
+                b: pv3([0.122, 0.0, 0.0]),
+                radius: pnum(0.017),
+            }),
+        ],
+        interfaces: vec![
+            plane_iface("front_attach", [0.120, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            plane_iface("lens_seat", [0.075, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            all_iface("all"),
+        ],
+        ..Default::default()
+    };
+    b.set_geom_mesh(spacer, spacer_asset, ElemShape::Tet4, 0.009, 0.006, 1.3);
 
     let soak_spacer = b.add("temperature_bc", "HotSoakSpacer", 690.0, 340.0, &[("T", fc(353.15))]);
     b.con(soak_spacer, "surface", spacer, "all");
@@ -293,17 +313,17 @@ monolithic Invar-36.",
     b.con(flange, "frame", barrel, "front_flange");
     b.con(flange, "frame", spacer, "front_attach");
 
-    // ------------------------------------------------------------------ Clear N-BK7 ObjectiveLens & FocalPlaneProbe
+    // ------------------------------------------------------------------ Coaxial clear N-BK7 ObjectiveLens (z = 0) & FocalPlaneProbe
     let lens = b.add(
         "body",
         "ObjectiveLens",
         890.0,
         180.0,
-        &[("mass", n(0.08)), ("pos", v3(0.068, 0.0, 0.046))],
+        &[("mass", n(0.08)), ("pos", v3(0.068, 0.0, 0.0))],
     );
     b.set_geom(
         lens,
-        cyl_asset("ObjectiveLens", [-0.007, 0.0, 0.0], [0.007, 0.0, 0.0], 0.022),
+        cyl_asset("ObjectiveLens", [-0.006, 0.0, 0.0], [0.006, 0.0, 0.0], 0.020),
     );
     if let Some(c) = b.p.comp_mut(lens) {
         c.material = Some(mat_lens.id.clone());

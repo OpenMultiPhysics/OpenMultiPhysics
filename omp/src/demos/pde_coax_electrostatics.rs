@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::model::{Project, StudyKind, Value};
 
 /// Electrostatic potential of a coaxial cable cross-section (inner conductor at 1 V, shield at
@@ -20,11 +21,22 @@ Analytic check: V(r) = V0 ln(ro/r)/ln(ro/ri), so V = 0.41446 V at the probe r = 
 C' = 2 pi eps0 eps_r / ln(ro/ri) = 105.74 pF/m: the metrics 'charge inner' = +105.74 pC, 'charge outer' = -105.74 pC \
 and 'capacitance inner-outer' = 105.74 pF agree to better than 0.01 %.",
     );
-    b.add(
+    let diel = b.add("fe_solid", "Dielectric", 140.0, 200.0, &[("element", ch("Tetra 10 (corotational)"))]);
+    b.set_geom_mesh(
+        diel,
+        solid_box_asset([-1.47e-3, -1.47e-3, 0.0], [1.47e-3, 1.47e-3, 2.94e-3], vec![all_iface("domain")], 1.0e-3),
+        ElemShape::Tet10,
+        1.0e-3,
+        1.0e-3,
+        1.3,
+    );
+    let vsrc = b.add("el_vsource", "InnerConductor", 340.0, 60.0, &[("wave", ch("DC")), ("dc", n(1.0))]);
+    let gnd = b.add("el_ground", "ShieldGround", 520.0, 60.0, &[]);
+    let pde = b.add(
         "pde_field_2d",
         "Coax",
+        380.0,
         200.0,
-        160.0,
         &[
             ("shape", ch("Annulus")),
             ("r_in", n(0.45e-3)),
@@ -41,7 +53,10 @@ and 'capacitance inner-outer' = 105.74 pF agree to better than 0.01 %.",
             ("depth", n(1.0)),
         ],
     );
-    b.note(200.0, 60.0, "Inner conductor 1 V, shield 0 V, eps_r = 2.25. V(r) = ln(ro/r)/ln(ro/ri); C' = 2·pi·eps0·eps_r/ln(ro/ri) = 105.74 pF/m.");
+    b.con(pde, "part", diel, "domain");
+    b.con(vsrc, "p", pde, "elec");
+    b.con(vsrc, "n", gnd, "p");
+    b.note(140.0, 320.0, "Inner conductor 1 V, shield 0 V, eps_r = 2.25. V(r) = ln(ro/r)/ln(ro/ri); C' = 2·pi·eps0·eps_r/ln(ro/ri) = 105.74 pF/m.");
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.gravity = [0.0, 0.0, 0.0];

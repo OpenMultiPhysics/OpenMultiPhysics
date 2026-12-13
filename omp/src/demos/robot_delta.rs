@@ -1,6 +1,7 @@
 //! Delta (Clavel) robot: three actuated arms with parallelogram forearms carry a platform through a pick-and-place cycle.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -170,6 +171,31 @@ pub fn build() -> Project {
     let row = |k: usize| 230.0 * k as f32;
 
     let base = b.add("ground", "Base", 0.0, row(1), &[]);
+    // Grounded work table, overhead triangular/circular base plate at z = Z_B, and 3 frame legs
+    let table = b.add("floor", "WorkTable", 0.0, row(2) + 120.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(table, box_asset("WorkTable", [0.0, 0.0, -0.03], [1.10, 1.10, 0.06], [0.0; 3]));
+    let top_plate = b.add("body", "BasePlate", 0.0, row(0) - 90.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, Z_B))]);
+    b.set_geom(top_plate, cyl_asset("BasePlate", [0.0, 0.0, -0.015], [0.0, 0.0, 0.035], R_B + 0.04));
+    b.p.comp_mut(top_plate).unwrap().material = Some("steel_s355".into());
+    for leg_i in 0..3 {
+        let ang = phi(leg_i) + PI / 3.0;
+        let p_top = [0.22 * ang.cos(), 0.22 * ang.sin(), Z_B];
+        let p_bot = [0.42 * ang.cos(), 0.42 * ang.sin(), 0.0];
+        let leg = b.add(
+            "body",
+            &format!("FrameLeg{}", leg_i + 1),
+            -180.0,
+            row(leg_i),
+            &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))],
+        );
+        b.set_geom(leg, cyl_asset(&format!("FrameLeg{}", leg_i + 1), p_bot, p_top, 0.022));
+        b.p.comp_mut(leg).unwrap().material = Some("steel_s355".into());
+    }
+    for (name, xy, y_ui) in [("PickStation", PICK, row(2) + 210.0), ("PlaceStation", PLACE, row(2) + 290.0)] {
+        let pad = b.add("body", name, 950.0, y_ui, &[("fixed", yes()), ("pos", v3(xy[0], xy[1], 0.01))]);
+        b.set_geom(pad, box_asset(name, [0.0; 3], [0.10, 0.10, 0.02], [0.0; 3]));
+        b.p.comp_mut(pad).unwrap().material = Some("al_6061_t6".into());
+    }
     // platform (disc) and payload (box) hang below the rod pairs
     let ix = M_PLAT * (3.0 * 0.08 * 0.08 + 0.01 * 0.01) / 12.0;
     let platform = b.add(
@@ -185,15 +211,19 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(platform, cyl_asset("Platform", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.08));
+    b.p.comp_mut(platform).unwrap().material = Some("al_6061_t6".into());
     let payload = b.add("body", "Payload", 1220.0, row(1), &[("mass", n(M_PAY)), ("pos", v3(PICK[0], PICK[1], PICK[2] - 0.035))]);
-    b.set_geom(payload, box_asset("Payload", [0.0; 3], [0.06, 0.06, 0.05], [0.0; 3]));
+    // Visual top offset by +2.5 mm (height 55 mm) meets Platform bottom (z = 0.135 m) with 0 mm air gap while preserving CoM
+    b.set_geom(payload, box_asset("Payload", [0.0, 0.0, 0.0025], [0.06, 0.06, 0.055], [0.0; 3]));
+    b.p.comp_mut(payload).unwrap().material = Some("brass_c360".into());
     let grip = b.add("fixed_joint", "Grip", 1090.0, row(1), &[("pos", v3(PICK[0], PICK[1], PICK[2] - 0.015))]);
     b.con(grip, "A", payload, "frame");
     b.con(grip, "B", platform, "frame");
 
     // arm: x along the arm, y along its axis; inertia about the centre of mass
+    // Visual box centered at (0.5*L_A - L_C) = -0.03281 m aligns arm start flush with shoulder and tip flush with elbow
     let i_t = I_J - M_ARM * L_C * L_C;
-    let arm_geom = b.add_geom(box_asset("Arm", [0.0; 3], [L_A, 0.03, 0.02], [0.0; 3]));
+    let arm_geom = b.add_geom(box_asset("Arm", [0.5 * L_A - L_C, 0.0, 0.0], [L_A, 0.03, 0.02], [0.0; 3]));
     for i in 0..3 {
         let (e, t) = (e_r(i), e_t(i));
         let th = th0[i];
@@ -212,6 +242,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(arm, arm_geom);
+        b.p.comp_mut(arm).unwrap().material = Some("cfrp_t300_epoxy".into());
         let b0 = base_pt(i);
         let motor = b.add("motor_rot", &format!("J{}", i + 1), 250.0, row(i) + 35.0, &[("mode", ch("Torque")), ("pos", v3(b0[0], b0[1], b0[2])), ("axis", v3(t[0], t[1], t[2])), ("fn", f(FnSpec::Const { v: 0.0 }))]);
         b.con(motor, "rotor", arm, "frame");

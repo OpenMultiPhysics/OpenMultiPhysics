@@ -30,8 +30,8 @@ const URDF_3DOF_ARM: &str = r#"<?xml version="1.0"?>
       <inertia ixx="0.02" ixy="0" ixz="0" iyy="0.02" iyz="0" izz="0.02"/>
     </inertial>
     <visual>
-      <origin xyz="0 0 0.05"/>
-      <geometry><cylinder radius="0.08" length="0.10"/></geometry>
+      <origin xyz="0 0 0.06"/>
+      <geometry><cylinder radius="0.08" length="0.12"/></geometry>
     </visual>
   </link>
   <link name="shoulder_link">
@@ -41,8 +41,8 @@ const URDF_3DOF_ARM: &str = r#"<?xml version="1.0"?>
       <inertia ixx="0.005" ixy="0" ixz="0" iyy="0.005" iyz="0" izz="0.004"/>
     </inertial>
     <visual>
-      <origin xyz="0 0 0.08"/>
-      <geometry><box size="0.08 0.08 0.14"/></geometry>
+      <origin xyz="0 0 0.09"/>
+      <geometry><box size="0.08 0.08 0.18"/></geometry>
     </visual>
   </link>
   <link name="upper_arm">
@@ -53,7 +53,7 @@ const URDF_3DOF_ARM: &str = r#"<?xml version="1.0"?>
     </inertial>
     <visual>
       <origin xyz="0.175 0 0"/>
-      <geometry><box size="0.29 0.05 0.05"/></geometry>
+      <geometry><box size="0.35 0.05 0.05"/></geometry>
     </visual>
   </link>
   <link name="forearm">
@@ -64,7 +64,7 @@ const URDF_3DOF_ARM: &str = r#"<?xml version="1.0"?>
     </inertial>
     <visual>
       <origin xyz="0.15 0 0"/>
-      <geometry><box size="0.24 0.04 0.04"/></geometry>
+      <geometry><box size="0.30 0.04 0.04"/></geometry>
     </visual>
   </link>
   <joint name="joint1" type="revolute">
@@ -159,6 +159,17 @@ pub fn build() -> Project {
     let shoulder_id = comp_id(&b.p, "shoulder_link");
     let upper_id = comp_id(&b.p, "upper_arm");
     let forearm_id = comp_id(&b.p, "forearm");
+
+    // Assign cohesive metallic materials and add a grounded floor + base mounting plate
+    b.p.comp_mut(base_id).unwrap().material = Some("steel_s355".into());
+    b.p.comp_mut(shoulder_id).unwrap().material = Some("steel_aisi304".into());
+    b.p.comp_mut(upper_id).unwrap().material = Some("al_6061_t6".into());
+    b.p.comp_mut(forearm_id).unwrap().material = Some("cfrp_t300_epoxy".into());
+    let floor = b.add("floor", "Floor", 80.0, 400.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.25, 0.10, -0.025], [1.20, 0.90, 0.05], [0.0; 3]));
+    let plate = b.add("body", "BasePlate", 80.0, 320.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(plate, cyl_asset("BasePlate", [0.0, 0.0, 0.0], [0.0, 0.0, 0.018], 0.12));
+    b.p.comp_mut(plate).unwrap().material = Some("steel_s355".into());
 
     // Angle-mode joint drives (Free guide because the imported URDF revolute joints carry the 5 constraints)
     let d1 = b.add(

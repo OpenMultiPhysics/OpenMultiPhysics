@@ -98,12 +98,12 @@ pub fn build() -> Project {
         amps.push((2.0 * jonswap_s(omegas[k], hs, tp, gamma) * dw).sqrt());
     }
 
-    // 3 catenary mooring lines spaced at 120 deg from fairlead r = 30 m (z = -14 m) to seabed anchor r = 837.6 m (z = -200 m)
+    // 3 catenary mooring lines spaced at 120 deg from fairlead r = 30 m (z = -14 m) to seabed anchor r = 150 m (z = -60 m coastal site)
     let r_fair = 30.0;
     let z_fair = -14.0;
-    let r_anc = 837.6;
-    let z_bed = -200.0;
-    let l_line = 835.5;
+    let r_anc = 150.0;
+    let z_bed = -60.0;
+    let l_line = 136.0;
     let w_sub = 1100.0;
     let cat0 = solve_catenary_mooring([r_anc, 0.0, z_bed], [r_fair, 0.0, z_fair], l_line, w_sub, z_bed)
         .expect("catenary mooring geometry");
@@ -126,11 +126,12 @@ pub fn build() -> Project {
     let m_floater = hydro.displaced_mass;
     let f_buoy_eq = (m_floater + m_tower + m_rna) * g + 3.0 * cat0.vertical_tension_fairlead;
 
-    let n_t = 150;
+    let t_end = 16.0;
+    let n_t = 320;
     let mut fz_pts = Vec::with_capacity(n_t + 1);
     let mut my_pts = Vec::with_capacity(n_t + 1);
     for j in 0..=n_t {
-        let t = 3.0 * (j as f64) / (n_t as f64);
+        let t = t_end * (j as f64) / (n_t as f64);
         let ramp = (t / 0.6).min(1.0);
         let mut fz_w = 0.0;
         let mut my_w = 0.0;
@@ -151,11 +152,12 @@ pub fn build() -> Project {
     let f1_tower = (3.0 * ei_tower / (l_tower.powi(3) * (m_rna + 0.24 * m_tower))).sqrt() / (2.0 * PI);
 
     let desc = format!(
-        "15 MW floating offshore wind turbine (FOWT) semi-submersible coupled model: pure-Rust 3D \
+        "15 MW floating offshore wind turbine (FOWT) semi-submersible coupled model (16.0 s HHT \
+         transient covering 1.6 JONSWAP wave periods and >2 rotor revolutions): pure-Rust 3D \
          Panel BEM hydrostatics, added mass (`hydro_added_mass`), and irregular JONSWAP wave forcing \
-         (Hs = {hs:.1} m, Tp = {tp:.1} s, γ = {gamma:.1}), three Chrono ANCF `fe_line` catenary mooring \
-         lines at 120° spread anchored to seabed pins, a flexible 140 m Euler-beam tower carrying a \
-         1000 t nacelle RNA under 2.2 MN aerodynamic thrust, and a nacelle induction-generator drivetrain. \
+         (Hs = {hs:.1} m, Tp = {tp:.1} s, γ = {gamma:.1}), three 3D `fe_line` catenary mooring lines \
+         at 120° spread anchored at 60 m coastal depth (r = 150 m), a flexible 140 m Euler-beam tower \
+         carrying a 1000 t nacelle RNA under 2.2 MN aerodynamic thrust, and a nacelle induction-generator drivetrain. \
          Analytic checks: displaced mass = {mdisp:.0} t, waterplane area A_wp = {awp:.1} m², z_B = {zb:.2} m, \
          GM_T = {gmt:.2} m, C_33 = {c33:.3e} N/m, A_33(Tp) = {a33:.2e} kg, B_33(Tp) = {b33:.2e} N·s/m; \
          each spread catenary line carries T_fairlead = {tf:.1} kN pretension with {laid:.1} m resting on \
@@ -339,12 +341,12 @@ pub fn build() -> Project {
     b.con(wave_heave, "to", floater, "frame");
     b.con(wave_pitch, "to", floater, "frame");
 
-    // ------------------------------------------------------------------ 3x Chrono ANCF catenary mooring lines (120 deg spread)
+    // ------------------------------------------------------------------ 3x 3D FE catenary mooring lines (120 deg spread)
     let d_chain = 0.14;
     let a_chain = 0.25 * PI * d_chain * d_chain;
     let rho_chain = w_sub / (a_chain * g); // exact submerged chain weight density
     let cat_a = (cat0.horizontal_tension / w_sub).max(10.0);
-    let s_susp = cat0.suspended_length.max(200.0);
+    let s_susp = cat0.suspended_length.max(20.0);
     let r_td = r_anc - cat0.laid_length_on_seabed;
     let x_horiz_end = cat_a * (s_susp / cat_a).asinh();
 
@@ -368,9 +370,12 @@ pub fn build() -> Project {
             240.0,
             py,
             &[
-                ("element", ch("ANCF cable")),
-                ("d", n(d_chain)),
+                ("element", ch("Euler beam")),
+                ("section", ch("Circular")),
+                ("wy", n(d_chain)),
+                ("ydir", v3(-sa, ca, 0.0)),
                 ("E", n(2.0e9)),
+                ("nu", n(0.30)),
                 ("rho", n(rho_chain)),
                 ("beta", n(5e-3)),
             ],
@@ -624,11 +629,11 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.integrator = Integrator::EulerImplicitLinearized;
+    s.integrator = Integrator::Hht;
     s.gravity = [0.0, 0.0, -g];
-    s.t_end = 3.0;
-    s.dt = 2e-3;
-    s.out_dt = 0.02;
+    s.t_end = t_end;
+    s.dt = 8e-3;
+    s.out_dt = 0.04;
     s.solver_qr = true;
     b.p
 }

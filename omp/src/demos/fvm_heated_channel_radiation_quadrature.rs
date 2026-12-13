@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, ChoiceCaseParam, Project, StudyKind, Value};
+use crate::model::{Case, ChoiceCaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Laminar gas flow in a 1 m long, 20 mm high channel heated by a uniform wall heat flux of 500 W/m^2 on both walls
 /// (`fvm_flow_2d`, wall condition 'Heat flux', Static study), without radiation and with the gray discrete-ordinates
@@ -24,10 +24,38 @@ or 6.0 W (S8) ('net radiative emission of the medium' is negative), which raises
 (net emission minus the net flux into the boundaries) is below 1e-3 W in both radiating cases; the 20 % spread between S4 and S8 in the net absorption is the \
 ray effect of a coarse quadrature in a thin medium.",
     );
-    b.add(
+    let inlet = b.add(
+        "cfd_inlet",
+        "GasInlet",
+        100.0,
+        160.0,
+        &[("flow", f(FnSpec::Const { v: 1.0 * 0.2 * 0.02 })), ("T", f(FnSpec::Const { v: 400.0 }))],
+    );
+    let dom = b.add(
+        "cfd_domain",
+        "ChannelDomain",
+        280.0,
+        160.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1.0)),
+            ("nu", n(3e-5)),
+            ("k", n(0.03)),
+            ("cp", n(1000.0)),
+            ("T0", n(400.0)),
+            ("thermal", Value::Bool(true)),
+            ("u_inf", f(FnSpec::Const { v: 0.2 })),
+            ("bc_y", ch("No-slip walls")),
+        ],
+    );
+    b.set_geom(dom, rect_asset("ChannelDomain", [0.5, 0.01], [1.0, 0.02], 0.0));
+    b.con(inlet, "domain", dom, "objects");
+    let heater = b.add("th_heat_source", "WallHeatFlux", 500.0, 310.0, &[("P", f(FnSpec::Const { v: 500.0 }))]);
+    let fvm = b.add(
         "fvm_flow_2d",
         "Heated channel",
-        200.0,
+        500.0,
         160.0,
         &[
             ("shape", ch("Channel")),
@@ -58,7 +86,9 @@ ray effect of a coarse quadrature in a thin medium.",
             ("profile_x", n(0.5)),
         ],
     );
-    b.note(200.0, 60.0, "q'' = 500 W/m2 on both walls. Centre-line T at x = 0.95 m: 614.3 K without radiation; S4 vs. S8 net absorption.");
+    b.con(fvm, "fluid", dom, "objects");
+    b.con(fvm, "thermal", heater, "node");
+    b.note(280.0, 50.0, "q'' = 500 W/m2 on both walls. Centre-line T at x = 0.95 m: 614.3 K without radiation; S4 vs. S8 net absorption.");
     b.p.cases.cases = vec![
         Case { name: "No radiation".into(), active: true },
         Case { name: "Gray DO, S4".into(), active: true },

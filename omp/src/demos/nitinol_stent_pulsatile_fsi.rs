@@ -1,9 +1,10 @@
 //! Self-expanding superelastic Nitinol vascular stent radial deployment and Clausius-Clapeyron hysteresis.
 #![allow(unused_imports)]
 use super::*;
+use crate::fe::ElemShape;
 use crate::geom::{BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset, RegionTag};
 use crate::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 use std::f64::consts::TAU;
 
 fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
@@ -93,6 +94,7 @@ fn build_stent_lattice_asset() -> GeometryAsset {
             minor: pnum(1.1 * r_strut),
         },
     );
+    asset.interfaces = vec![all_iface("stent")];
     asset
 }
 
@@ -200,24 +202,84 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
             "arterial_tissue_rose",
             "Translucent Coral-Rose Arterial Tissue",
             MaterialAppearance {
-                color: [214, 92, 98, 150],
+                color: [214, 92, 98, 128],
                 metallic: 0.02,
-                roughness: 0.55,
-                opacity: 0.55,
+                roughness: 0.45,
+                opacity: 0.35,
+                transmission: 0.55,
                 ..Default::default()
             },
         ),
     ]);
 
-    // Parametric 3D CAD assets for Geometry Editor inspection (keeps soft_nitinol_stent standalone soft-only valid)
-    b.add_geom(build_stent_lattice_asset());
-    b.add_geom(build_arterial_vessel_asset());
+    // Superelastic NiTi stent FE part bound to the 3D crown-lattice GeometryAsset
+    let stent_part = b.add(
+        "fe_solid",
+        "StentLattice",
+        130.0,
+        200.0,
+        &[
+            ("physics", ch("Thermo-elastic (multiphysics)")),
+            ("element", ch("Tetra 4 (corotational)")),
+            ("E", n(60.0e9)),
+            ("nu", n(0.33)),
+            ("rho", n(6450.0)),
+            ("k", n(18.0)),
+            ("cp", n(837.0)),
+            ("alpha", n(1.1e-5)),
+            ("T0", n(310.15)),
+            ("gravity", no()),
+        ],
+    );
+    b.set_geom_mesh(stent_part, build_stent_lattice_asset(), ElemShape::Tet4, 0.001, 0.0005, 1.3);
+    if let Some(c) = b.p.comp_mut(stent_part) {
+        c.material = Some("nitinol_stent_polished".into());
+    }
+
+    // Physiological thermal bath (37 C / 22 C controlled via case parameter temp_k)
+    let body_temp = b.add(
+        "th_temperature",
+        "BodyTemp",
+        380.0,
+        340.0,
+        &[("T", fc(310.15))],
+    );
+
+    // Arterial luminal blood-flow domain and translucent compliant arterial vessel wall
+    let blood_flow = b.add(
+        "cfd_domain",
+        "BloodFlowDomain",
+        630.0,
+        200.0,
+        &[
+            ("dim", ch("3D")),
+            ("fluid", ch("Custom")),
+            ("rho", n(1060.0)),
+            ("nu", n(3.3e-6)),
+        ],
+    );
+    b.set_geom(
+        blood_flow,
+        box_asset("BloodLumenBox", [0.0, 0.0, 0.0], [0.011, 0.011, 0.036], [0.0; 3]),
+    );
+
+    let artery = b.add(
+        "body",
+        "ArterialVessel",
+        630.0,
+        85.0,
+        &[("fixed", yes())],
+    );
+    b.set_geom(artery, build_arterial_vessel_asset());
+    if let Some(c) = b.p.comp_mut(artery) {
+        c.material = Some("arterial_tissue_rose".into());
+    }
 
     let stent = b.add(
         "soft_nitinol_stent",
         "NitinolStent",
-        280.0,
-        180.0,
+        380.0,
+        200.0,
         &[
             ("nominal_diam", n(0.008)),
             ("crimp_diam", n(0.0025)),
@@ -234,12 +296,20 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
             ("n_steps", i(40)),
         ],
     );
-    b.p.comp_mut(stent).unwrap().material = Some("nitinol_stent_polished".into());
+    if let Some(c) = b.p.comp_mut(stent) {
+        c.size = Some([136.0, 78.0]);
+        c.material = Some("nitinol_stent_polished".into());
+    }
+
+    b.con(stent_part, "stent", stent, "part");
+    b.con(body_temp, "node", stent, "thermal");
+    b.con(blood_flow, "objects", stent, "fluid");
+    b.con(artery, "frame", blood_flow, "follow");
 
     b.note(
-        280.0,
         60.0,
-        "NiTi stent (8.0 -> 2.5 mm): Clausius-Clapeyron shifts plateau +105 MPa from 295 K to 310 K; COF < RRF.",
+        35.0,
+        "NiTi stent (8.0 -> 2.5 mm): StentLattice + BodyTemp + BloodFlowDomain/ArterialVessel -> NitinolStent (+105 MPa shift 295->310 K; COF < RRF).",
     );
 
     b.p.cases.cases = vec![

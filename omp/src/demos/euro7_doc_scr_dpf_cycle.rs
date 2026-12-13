@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::model::{Case, CaseParam, Project, StudyKind, Value};
+use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 /// Euro-7 exhaust aftertreatment monolith train (`echem_catalyst_brick`): DOC oxidation,
 /// NH3-SCR deNOx, and wall-flow DPF soot-cake pressure drop across an inlet light-off sweep.
@@ -31,14 +31,36 @@ pub fn build() -> Project {
 
     b.note(
         60.0,
-        40.0,
-        "Euro-7 DOC + NH3-SCR + Wall-Flow DPF light-off sweep (380–760 K, 0.08 kg/s exhaust). Cases compare 2 g clean vs 12 g loaded DPF soot cake.",
+        35.0,
+        "Euro-7 DOC + NH3-SCR + DPF sweep (380–760 K, 0.08 kg/s): ExhaustInlet -> ExhaustManifold -> Euro7Aftertreatment <- ThermalSweepMax (2 g vs 12 g soot).",
     );
 
-    b.add(
+    let exh_in = b.add(
+        "gas_ambient",
+        "ExhaustInlet",
+        100.0,
+        200.0,
+        &[("p", fc(101_325.0)), ("T", fc(380.0))],
+    );
+    let plenum = b.add(
+        "gas_volume",
+        "ExhaustManifold",
+        250.0,
+        200.0,
+        &[("v", n(0.00225)), ("p0", n(101_325.0)), ("T0", n(380.0))],
+    );
+    let t_sweep = b.add(
+        "th_temperature",
+        "ThermalSweepMax",
+        440.0,
+        335.0,
+        &[("T", fc(760.0))],
+    );
+
+    let brick = b.add(
         "echem_catalyst_brick",
         "Euro7Aftertreatment",
-        320.0,
+        440.0,
         200.0,
         &[
             ("mode", ch("DOC + SCR + DPF Train")),
@@ -56,6 +78,12 @@ pub fn build() -> Project {
             ("n_cells", i(14)),
         ],
     );
+    if let Some(c) = b.p.comp_mut(brick) {
+        c.size = Some([144.0, 78.0]);
+    }
+    b.con(exh_in, "node", plenum, "a");
+    b.con(plenum, "b", brick, "gas");
+    b.con(t_sweep, "node", brick, "thermal");
 
     b.p.cases.cases = vec![
         Case { name: "Clean DPF (2 g soot)".into(), active: true },

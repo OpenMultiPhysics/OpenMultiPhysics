@@ -5,7 +5,7 @@ use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 
 // Aerodynamics of a cow.
 //
-// Mesh. omp/assets/cow/cow.stl is the cow mesh of the repository (a dairy cow with udder and tail, standing on its
+// Mesh. assets/cow/cow.stl is the cow mesh of the repository (a dairy cow with udder and tail, standing on its
 // four hooves), in arbitrary file units: 120 long (nose to tail), 74 high, 37 wide. It was reduced from 500 000 to
 // 30 000 triangles by quadric edge collapse (closed surface, volume within 0.05 %) and moved so that the file origin is
 // the middle of the footprint box with the hooves at z = 0 (a pure translation: no rotation, no scaling). The nose
@@ -19,7 +19,7 @@ use crate::model::{Case, CaseParam, FnSpec, Project, StudyKind, Value};
 /// The cow mesh, written to a temporary folder on first use (the examples are compiled into the program: nothing
 /// is looked up relative to the executable, so installed packages find it too).
 fn mesh() -> String {
-    let bytes: &'static [u8] = include_bytes!("../../assets/cow/cow.stl");
+    let bytes: &'static [u8] = include_bytes!("../../../assets/cow/cow.stl");
     let dir = std::env::temp_dir().join("omp_cow");
     let path = dir.join("cow.stl");
     if std::fs::metadata(&path).map(|m| m.len() != bytes.len() as u64).unwrap_or(true) {
@@ -46,7 +46,7 @@ pub fn build() -> Project {
          refining the lattice from Δx = 4.0 cm to 3.75 cm changed C_D by 3 %, so take ±5 % as the numerical uncertainty (the thin boundary layer of the smooth hide is not resolved at this Reynolds number, no wall function is used, and the ears, hair and the udder detail are below the cell size). \
          That is below the 0.8–1.2 of a sharp-edged bluff body, as expected for the long, round barrel with a narrow head and neck in front (L/H = 1.6, W/H = 0.5). \
          Plots: drag and lift of 'Cow' (force, C_d, C_l, L/D, force y for the side force, Strouhal number of the lift), speed and pressure at 'Wake probe' 0.8 m behind the tail. CFD view: speed in the vertical mid-plane (the stagnation on the nose, the speed-up over the back, the separated wake behind the rump and the flow under the belly) and the horizontal plane at belly height. \
-         The mesh is part of the program (omp/assets/cow/cow.stl, written to a temporary folder when the model is built), reduced from 500 000 to 30 000 triangles (closed surface, volume within 0.05 %). \
+         The mesh is part of the program (assets/cow/cow.stl, written to a temporary folder when the model is built), reduced from 500 000 to 30 000 triangles (closed surface, volume within 0.05 %). \
          A 3-case run takes about 1–2 minutes on a GPU (65 s on an Apple M4 Max: 10 / 21 / 31 s; 15 m/s costs about as much as the other two together because the lattice time step shrinks with the speed).",
     );
     // box: 12 m long (3 m upstream of the middle of the cow, 9 m downstream), 5 m wide, 4.6 m high. The floor of the box is

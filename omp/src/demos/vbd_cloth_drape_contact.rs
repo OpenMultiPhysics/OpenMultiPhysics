@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{FnSpec, Project, StudyKind, Value};
 
 /// Unified Vertex Block Descent (`vbd_body`) cloth sheet draping symmetrically over a fixed
@@ -74,6 +75,31 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(sphere, sphere_asset("Sphere", [0.0; 3], 0.18));
+    b.p.comp_mut(sphere).unwrap().material = Some("brass_c360".into());
+
+    // Grounded steel pedestal supporting Sphere down to Floor (visual-only, preserving exact Cloth | rigid_fz)
+    let ped = b.add("body", "SpherePedestal", 660.0, 160.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(
+        ped,
+        GeometryAsset {
+            name: "SpherePedestal".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.0]),
+                    b: pv3([0.0, 0.0, 0.34]),
+                    radius: pnum(0.032),
+                }),
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.0]),
+                    b: pv3([0.0, 0.0, 0.02]),
+                    radius: pnum(0.11),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(ped).unwrap().material = Some("steel_s355".into());
 
     let floor = b.add(
         "floor",

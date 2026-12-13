@@ -99,6 +99,12 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3D mechanics (bottom lane)
     let base = b.add("ground", "Base", 60.0, 280.0, &[]);
+    let floor = b.add("floor", "Floor", 60.0, 390.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
+    b.set_geom(floor, box_asset("Floor", [0.30, 0.25, -0.18], [1.20, 1.10, 0.06], [0.0; 3]));
+    let pedestal = b.add("body", "BasePedestal", 200.0, 390.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, -0.15], [0.0, 0.0, -0.025], 0.06));
+    b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
+
     let link1 = b.add(
         "body",
         "Link1",
@@ -113,6 +119,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
+    b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
 
     // Link2 rotated +90 deg about +Z so its local +X runs along world +Y from (L1, 0, 0) to (L1, L2, 0)
     let link2 = b.add(
@@ -129,6 +136,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.045, 0.045], [0.0; 3]));
+    b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
 
     // Parametric end-effector payload sphere welded to Link2 tip (scaled inertia = 2/5 m_pay R^2)
     let payload = b.add(
@@ -142,6 +150,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(payload, sphere_asset("Payload", [0.0; 3], R_PAY));
+    b.p.comp_mut(payload).unwrap().material = Some("brass_c360".into());
 
     let shoulder = b.add(
         "motor_rot",
@@ -246,7 +255,7 @@ pub fn build() -> Project {
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.integrator = Integrator::Hht;
-    s.t_end = 2.5;
+    s.t_end = 1.6;
     s.dt = 5e-4;
     s.out_dt = 5e-3;
     s.gravity = [0.0, 0.0, -9.81];

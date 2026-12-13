@@ -1,6 +1,7 @@
 //! Bipedal humanoid balance model rejecting a torso push impulse via IMU-coupled ankle/hip state-space control.
 #![allow(unused_imports)]
 use super::*;
+use crate::geom::{GeomDim, GeomOp, GeometryAsset};
 use crate::model::{ContactMethod, FnSpec, Integrator, LinearSolver, Project, StudyKind, Value};
 use std::f64::consts::PI;
 
@@ -124,14 +125,71 @@ pub fn build() -> Project {
     let z_hip = H_FOOT + L_SHANK + L_THIGH;
     let z_torso = z_hip + 0.5 * H_TORSO;
 
+    let ix_b = M_TORSO * (0.30_f64.powi(2) + H_TORSO.powi(2)) / 12.0;
+    let iz_b = M_TORSO * (0.20_f64.powi(2) + 0.30_f64.powi(2)) / 12.0;
     let torso = b.add(
         "body",
         "Torso",
         300.0,
         540.0,
-        &[("mass", n(M_TORSO)), ("pos", v3(0.0, 0.0, z_torso))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_TORSO)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(ix_b, iy_b, iz_b)),
+            ("pos", v3(0.0, 0.0, z_torso)),
+        ],
     );
-    b.set_geom(torso, box_asset("Torso", [0.0; 3], [0.20, 0.30, H_TORSO], [0.0; 3]));
+    // Humanoid upper body: chest, pelvis bar bridging the two hips, neck + spherical head, and arms
+    b.set_geom(
+        torso,
+        GeometryAsset {
+            name: "Torso".into(),
+            dim: GeomDim::D3,
+            features: vec![
+                // Chest / trunk
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, 0.02]),
+                    size: pv3([0.18, 0.26, 0.36]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                // Pelvis crossbar linking L/R hip joints at y = +-0.11 m, z_loc = -0.22 m
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.0, -0.19]),
+                    size: pv3([0.14, 0.28, 0.08]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                // Neck & head
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, 0.0, 0.20]),
+                    b: pv3([0.0, 0.0, 0.26]),
+                    radius: pnum(0.04),
+                }),
+                geom_union(GeomOp::Sphere {
+                    center: pv3([0.0, 0.0, 0.34]),
+                    radius: pnum(0.095),
+                }),
+                // Shoulder crossbar & hanging left/right arms
+                geom_union(GeomOp::Cylinder {
+                    a: pv3([0.0, -0.20, 0.16]),
+                    b: pv3([0.0, 0.20, 0.16]),
+                    radius: pnum(0.032),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, 0.20, -0.02]),
+                    size: pv3([0.06, 0.06, 0.38]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([0.0, -0.20, -0.02]),
+                    size: pv3([0.06, 0.06, 0.38]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+            ],
+            ..Default::default()
+        },
+    );
+    b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
 
     // Horizontal forward push pulse at Torso CoM (body-local point = [0, 0, 0])
     let push = b.add(
@@ -175,6 +233,7 @@ pub fn build() -> Project {
             &[("mass", n(M_THIGH)), ("pos", v3(0.0, y, z_knee + 0.5 * L_THIGH))],
         );
         b.bind_geom(thigh, thigh_geom);
+        b.p.comp_mut(thigh).unwrap().material = Some("steel_aisi304".into());
 
         let shank = b.add(
             "body",
@@ -184,6 +243,7 @@ pub fn build() -> Project {
             &[("mass", n(M_SHANK)), ("pos", v3(0.0, y, z_ankle + 0.5 * L_SHANK))],
         );
         b.bind_geom(shank, shank_geom);
+        b.p.comp_mut(shank).unwrap().material = Some("cfrp_t300_epoxy".into());
 
         let foot = b.add(
             "body",
@@ -199,6 +259,7 @@ pub fn build() -> Project {
             ],
         );
         b.bind_geom(foot, foot_geom);
+        b.p.comp_mut(foot).unwrap().material = Some("natural_rubber_mr".into());
 
         // Positive rotation about +Y pitches the upper link forward toward +X
         let hip = b.add(

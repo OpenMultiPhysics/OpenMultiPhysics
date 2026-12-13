@@ -290,7 +290,7 @@ pub fn build() -> Project {
     b.set_geom(hss_body, cad_union("HSSRotor3D", hss_feats));
     b.p.comp_mut(hss_body).unwrap().material = Some("wind_chrome_steel".into());
 
-    let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
+    let add_mounted_casing = |b: &mut B, name: &str, mount_name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
         let id = b.add(
             "body",
             name,
@@ -302,61 +302,130 @@ pub fn build() -> Project {
                 ("com", v3(0.0, 0.0, 0.0)),
                 ("inertia", v3(0.5, 0.5, 0.5)),
                 ("pos", v3(0.0, 0.0, 0.0)),
-                ("fixed", yes()),
                 ("collide", no()),
             ],
         );
         b.set_geom(id, asset);
         b.p.comp_mut(id).unwrap().material = Some(mat.into());
+        let fj = b.add("fixed_joint", mount_name, px - 80.0, py, &[]);
+        b.con(fj, "A", id, "frame");
+        b.con(fj, "B", housing, "frame");
         id
     };
 
-    // Marine-blue cast-iron 3-stage gearbox lower housing with torque arms, stiffening ribs & bearing saddles
+    // Marine-blue cast-iron 3-stage gearbox lower housing with planetary ring gear, torque arms & bearing saddles
     let casing_feats = vec![
         ("LowerSumpBase", GeomOp::Box { center: pv3([-0.20, 0.0, -0.23]), size: pv3([1.06, 0.44, 0.08]), rot_deg: pv3([0.0; 3]) }),
         ("MountFootLeft", GeomOp::Box { center: pv3([-0.20, -0.27, -0.24]), size: pv3([0.92, 0.14, 0.06]), rot_deg: pv3([0.0; 3]) }),
         ("MountFootRight", GeomOp::Box { center: pv3([-0.20, 0.27, -0.24]), size: pv3([0.92, 0.14, 0.06]), rot_deg: pv3([0.0; 3]) }),
         ("TorqueArmLeft", GeomOp::Cylinder { a: pv3([-0.52, -0.26, -0.02]), b: pv3([-0.52, -0.44, -0.02]), radius: pnum(0.048) }),
         ("TorqueArmRight", GeomOp::Cylinder { a: pv3([-0.52, 0.26, -0.02]), b: pv3([-0.52, 0.44, -0.02]), radius: pnum(0.048) }),
+        ("PlanetaryRing", GeomOp::Torus { center: pv3([-0.52, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.21), minor: pnum(0.032) }),
         ("BearingSaddleA", GeomOp::Torus { center: pv3([-0.18, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.082), minor: pnum(0.018) }),
         ("BearingSaddleB", GeomOp::Torus { center: pv3([0.18, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.082), minor: pnum(0.018) }),
         ("PedestalWebA", GeomOp::Box { center: pv3([-0.18, 0.0, -0.14]), size: pv3([0.055, 0.20, 0.14]), rot_deg: pv3([0.0; 3]) }),
         ("PedestalWebB", GeomOp::Box { center: pv3([0.18, 0.0, -0.14]), size: pv3([0.055, 0.20, 0.14]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_cad_body(&mut b, "GearboxCasing3D", 1680.0, 260.0, "wind_marine_blue", cad_union("GearboxCasing3D", casing_feats));
+    add_mounted_casing(&mut b, "GearboxCasing3D", "CasingMount", 1720.0, 260.0, "wind_marine_blue", cad_union("GearboxCasing3D", casing_feats));
 
-    // Upstream Stage-1 planetary ring & 3 planet gears + rotor hub nose
+    // Rotating upstream Stage-1 planetary carrier, 3 planet gears & rotor hub coupled to LSS RotorHub shaft
+    let plan_body = b.add(
+        "body",
+        "PlanetaryStage3D",
+        1720.0,
+        380.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(20.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.20, 0.5, 0.5)),
+            ("pos", v3(-0.52, 0.0, 0.0)),
+            ("angvel", v3(ws_in, 0.0, 0.0)),
+            ("collide", no()),
+        ],
+    );
     let mut plan_feats: Vec<(&str, GeomOp)> = vec![
-        ("PlanetaryRing", GeomOp::Torus { center: pv3([-0.52, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.21), minor: pnum(0.032) }),
-        ("RotorMainShaft", GeomOp::Cylinder { a: pv3([-0.82, 0.0, 0.0]), b: pv3([-0.58, 0.0, 0.0]), radius: pnum(0.085) }),
-        ("SunGear", GeomOp::Cylinder { a: pv3([-0.57, 0.0, 0.0]), b: pv3([-0.46, 0.0, 0.0]), radius: pnum(0.068) }),
+        ("RotorMainShaft", GeomOp::Cylinder { a: pv3([-0.30, 0.0, 0.0]), b: pv3([-0.06, 0.0, 0.0]), radius: pnum(0.085) }),
+        ("SunGear", GeomOp::Cylinder { a: pv3([-0.05, 0.0, 0.0]), b: pv3([0.06, 0.0, 0.0]), radius: pnum(0.068) }),
     ];
     for k in 0..3usize {
         let ang = (120.0 * k as f64).to_radians();
         let (py, pz) = (0.128 * ang.cos(), 0.128 * ang.sin());
         plan_feats.push((
             "PlanetGear",
-            GeomOp::Cylinder { a: pv3([-0.56, py, pz]), b: pv3([-0.47, py, pz]), radius: pnum(0.056) },
+            GeomOp::Cylinder { a: pv3([-0.04, py, pz]), b: pv3([0.05, py, pz]), radius: pnum(0.056) },
+        ));
+        plan_feats.push((
+            "CarrierSpoke",
+            GeomOp::Cylinder { a: pv3([-0.06, 0.0, 0.0]), b: pv3([-0.04, py, pz]), radius: pnum(0.022) },
         ));
     }
-    add_cad_body(&mut b, "PlanetaryStage3D", 1680.0, 380.0, "wind_chrome_steel", cad_union("PlanetaryStage3D", plan_feats));
+    b.set_geom(plan_body, cad_union("PlanetaryStage3D", plan_feats));
+    b.p.comp_mut(plan_body).unwrap().material = Some("wind_chrome_steel".into());
+    let plan_brg = b.add(
+        "revolute",
+        "PlanetaryCarrierBearing",
+        1620.0,
+        380.0,
+        &[("loc_mode", ch("Absolute")), ("pos", v3(-0.52, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))],
+    );
+    b.con(plan_brg, "A", plan_body, "frame");
+    b.con(plan_brg, "B", housing, "frame");
+    let lss_couple = b.add("shaft_body", "LSSCouple", 1620.0, 320.0, &[("axis", v3(1.0, 0.0, 0.0))]);
+    b.con(lss_couple, "shaft", rotor_s, "shaft");
+    b.con(lss_couple, "body", plan_body, "frame");
 
-    // Downstream wound copper induction generator stator barrel & end-windings
+    // Downstream wound copper induction generator stator barrel & end-windings mounted to GearboxHousing
     let gen_feats = vec![
         ("GeneratorCore", GeomOp::Cylinder { a: pv3([0.38, 0.0, 0.0]), b: pv3([0.74, 0.0, 0.0]), radius: pnum(0.165) }),
         ("StatorEndTurnL", GeomOp::Torus { center: pv3([0.37, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.132), minor: pnum(0.024) }),
         ("StatorEndTurnR", GeomOp::Torus { center: pv3([0.75, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.132), minor: pnum(0.024) }),
         ("GeneratorFoot", GeomOp::Box { center: pv3([0.56, 0.0, -0.21]), size: pv3([0.34, 0.30, 0.07]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_cad_body(&mut b, "GeneratorStator3D", 1680.0, 500.0, "cu_c11000", cad_union("GeneratorStator3D", gen_feats));
+    add_mounted_casing(&mut b, "GeneratorStator3D", "GenStatorMount", 1720.0, 500.0, "cu_c11000", cad_union("GeneratorStator3D", gen_feats));
 
-    // Crimson high-speed emergency brake disc & twin-piston caliper saddle
-    let brake_feats = vec![
-        ("BrakeDisc", GeomOp::Cylinder { a: pv3([0.238, 0.0, 0.0]), b: pv3([0.262, 0.0, 0.0]), radius: pnum(0.125) }),
-        ("CaliperSaddle", GeomOp::Box { center: pv3([0.250, 0.0, 0.128]), size: pv3([0.068, 0.095, 0.068]), rot_deg: pv3([0.0; 3]) }),
-        ("CaliperPistonL", GeomOp::Cylinder { a: pv3([0.205, 0.0, 0.132]), b: pv3([0.295, 0.0, 0.132]), radius: pnum(0.022) }),
+    // Rotating crimson emergency brake disc welded to the spinning 1500 rpm HSSRotor3D shaft
+    let brake_disc = b.add(
+        "body",
+        "BrakeDisc",
+        1500.0,
+        340.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(0.5)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.004, 0.002, 0.002)),
+            ("pos", v3(0.250, 0.0, 0.0)),
+            ("angvel", v3(157.08, 0.0, 0.0)),
+            ("collide", no()),
+        ],
+    );
+    let mut disc_feats: Vec<(&str, GeomOp)> = vec![
+        ("BrakeRotorDisc", GeomOp::Cylinder { a: pv3([-0.012, 0.0, 0.0]), b: pv3([0.012, 0.0, 0.0]), radius: pnum(0.125) }),
     ];
-    add_cad_body(&mut b, "BrakeCaliper3D", 1680.0, 620.0, "wind_brake_crimson", cad_union("BrakeCaliper3D", brake_feats));
+    for k in 0..6usize {
+        let ang = (60.0 * k as f64).to_radians();
+        disc_feats.push((
+            "VentVaneRib",
+            GeomOp::Box {
+                center: pv3([0.0, 0.088 * ang.cos(), 0.088 * ang.sin()]),
+                size: pv3([0.028, 0.010, 0.036]),
+                rot_deg: pv3([60.0 * k as f64, 0.0, 0.0]),
+            },
+        ));
+    }
+    b.set_geom(brake_disc, cad_union("BrakeDisc", disc_feats));
+    b.p.comp_mut(brake_disc).unwrap().material = Some("wind_brake_crimson".into());
+    let disc_weld = b.add("fixed_joint", "BrakeDiscMount", 1430.0, 340.0, &[]);
+    b.con(disc_weld, "A", brake_disc, "frame");
+    b.con(disc_weld, "B", hss_body, "frame");
+
+    // Stationary twin-piston emergency brake caliper saddle mounted to GearboxHousing
+    let caliper_feats = vec![
+        ("CaliperSaddle", GeomOp::Box { center: pv3([0.250, 0.0, 0.132]), size: pv3([0.068, 0.095, 0.064]), rot_deg: pv3([0.0; 3]) }),
+        ("CaliperPistonL", GeomOp::Cylinder { a: pv3([0.205, 0.0, 0.134]), b: pv3([0.295, 0.0, 0.134]), radius: pnum(0.022) }),
+    ];
+    add_mounted_casing(&mut b, "BrakeCaliper3D", "CaliperMount", 1720.0, 620.0, "wind_brake_crimson", cad_union("BrakeCaliper3D", caliper_feats));
     let sb = b.add("shaft_body", "HSSCouple", 1500.0, 240.0, &[("axis", v3(1.0, 0.0, 0.0))]);
 
     let make_roller = |b: &mut B, name: &str, x: f64, px: f32| -> u32 {

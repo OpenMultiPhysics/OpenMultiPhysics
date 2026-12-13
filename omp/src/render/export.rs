@@ -31,8 +31,9 @@ use super::pt::{self, ColorMode, PtAux, PtCamera, PtOptions, Tier};
 use super::pt_scene::{self, PtGeometry};
 use super::scene::{Field, Mag3dField, Mag3dOpts, RenderScene, SceneCache, SceneOpts, WorldSeg, bbox_with, cross, dot, norm, scale, sub};
 use super::volume::{self, CfdQuantity, LiquidMesh, MagQuantity, MediumVolume, SceneMedia, TfShape, TransferFunction, WATER_ABSORPTION, WATER_IOR};
-use crate::assemble::{NodeSrc, Visual};
-use crate::cfd::viz::CfdViz;
+use crate::assemble::{NodeSrc, TriSurf, Visual};
+use crate::cfd::scene::{hub_surf, obj_rgb};
+use crate::cfd::viz::{CfdViz, ObjKind};
 use crate::mag::viz::{Mag3dViz, has_mag3d_frames};
 use crate::model::Project;
 use crate::run::{CaseResult, Snapshot};
@@ -109,6 +110,8 @@ pub struct StillSource {
     pub appearances: std::collections::HashMap<u32, crate::materials::MaterialAppearance>,
     /// folder that relative texture and HDRI paths are resolved against (the model file's folder)
     pub base_dir: Option<PathBuf>,
+    /// optional per-frame extra surfaces (e.g. CFD flow slices) built lazily on the export thread
+    pub extra_surfaces: Option<Arc<dyn Fn(usize, &Snapshot) -> Vec<super::scene::SurfaceSet> + Send + Sync>>,
 }
 
 impl StillSource {
@@ -117,13 +120,298 @@ impl StillSource {
         let pv = crate::run::preview(p);
         let warnings = pv.error.iter().map(|e| format!("the preview reported an error: {e}")).collect();
         let appearances = crate::materials::component_appearances(p);
-        StillSource { name: name.to_string(), visuals: pv.visuals, frames: vec![pv.snap], field_name: String::new(), has_results: false, mag_3d: None, cfd: None, warnings, appearances, base_dir: None }
+        StillSource { name: name.to_string(), visuals: pv.visuals, frames: vec![pv.snap], field_name: String::new(), has_results: false, mag_3d: None, cfd: None, warnings, appearances, base_dir: None, extra_surfaces: None }
     }
 
-    /// Sets the component appearances of `p` (a result stores no project) and the folder for relative texture paths (an empty
-    /// path is the current folder; use [`model_dir`] to get the folder of a model file).
+    /// Initial state of `p`, optionally appending unconverted `project.assemblies` and unbound
+    /// `project.geometries` as triangle-surface [`Visual::Body`] items so CAD assemblies and
+    /// standalone geometries can be rendered before `cad_convert_to_model`.
+    pub fn from_project_with_cad(name: &str, p: &Project, include_assemblies: bool) -> StillSource {
+        let mut src = Self::from_preview(name, p);
+        if !include_assemblies {
+            return src;
+        }
+        if src.frames.is_empty() {
+            src.frames.push(Snapshot::default());
+        }
+        let snap = &mut src.frames[0];
+        let mut next_comp = p
+            .components
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(10_000);
+        const CAD_PALETTE: [[u8; 3]; 8] = [
+            [110, 148, 186],
+            [176, 186, 196],
+            [196, 142, 92],
+            [92, 164, 152],
+            [154, 134, 178],
+            [196, 118, 108],
+            [128, 168, 116],
+            [188, 168, 98],
+        ];
+        let mut color_idx = 0usize;
+        let linked_insts: std::collections::HashSet<(&str, &str)> = p
+            .components
+            .iter()
+            .filter_map(|c| {
+                let link = c.cad_link.as_ref()?;
+                Some((link.assembly_id.as_str(), link.instance_id.as_deref()?))
+            })
+            .collect();
+        let linked_asms: std::collections::HashSet<&str> = p
+            .components
+            .iter()
+            .filter_map(|c| c.cad_link.as_ref().map(|l| l.assembly_id.as_str()))
+            .collect();
+        let kit_palette = crate::geom::kit::standard_pbr_palette();
+        let resolve_cad_app = |mat_id: &str| -> crate::materials::MaterialAppearance {
+            if let Some(m) = crate::materials::find_material(&p.materials, mat_id) {
+                return m.effective_appearance();
+            }
+            if let Some(&rgba) = kit_palette.get(mat_id) {
+                let mut app = crate::materials::default_appearance_for(mat_id, crate::materials::MaterialCategory::Custom);
+                let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                app.color = [to_u8(rgba[0]), to_u8(rgba[1]), to_u8(rgba[2]), to_u8(rgba[3])];
+                app.opacity = rgba[3].clamp(0.0, 1.0);
+                if app.opacity < 0.99 && app.transmission <= 0.0 {
+                    app.transmission = (1.0 - app.opacity).clamp(0.35, 0.92);
+                }
+                return app;
+            }
+            crate::materials::resolve_appearance(&p.materials, mat_id)
+        };
+
+        for asm in &p.assemblies {
+            let mut solids: std::collections::HashMap<String, omp_cad::EvaluatedSolid> = std::collections::HashMap::new();
+            for part in &asm.parts {
+                if let Ok(s) = omp_cad::evaluate_part(part, &std::collections::BTreeMap::new()) {
+                    solids.insert(part.id.clone(), s);
+                }
+            }
+            if asm.instances.is_empty()
+                && !linked_asms.contains(asm.name.as_str())
+                && let Some(js) = asm.solidcraft_json.as_deref()
+                && let Ok(mut host) = solidcraft_embed::SolidCraftHost::from_design_json(js)
+            {
+                for b in host.bodies_si() {
+                    if b.verts_m.is_empty() || b.tris.is_empty() {
+                        continue;
+                    }
+                    let verts: Vec<[f32; 3]> = b.verts_m.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+                    let surf = Arc::new(TriSurf { verts, tris: b.tris });
+                    let body_id = snap.bodies.len() as i32;
+                    snap.bodies.push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+                    let mat_id = asm
+                        .parts
+                        .iter()
+                        .find(|pt| pt.name.eq_ignore_ascii_case(&b.name) || pt.id.eq_ignore_ascii_case(&b.name))
+                        .and_then(|pt| pt.material_id.as_deref())
+                        .or_else(|| asm.parts.first().and_then(|pt| pt.material_id.as_deref()))
+                        .filter(|s| !s.trim().is_empty());
+                    next_comp = next_comp.saturating_add(1);
+                    let color = if let Some(id) = mat_id {
+                        let app = resolve_cad_app(id);
+                        let rgb = [app.color[0], app.color[1], app.color[2]];
+                        src.appearances.insert(next_comp, app);
+                        rgb
+                    } else if let Some(m) = crate::materials::find_material(&p.materials, &b.name)
+                        .or_else(|| crate::materials::find_material(&p.materials, &asm.name))
+                    {
+                        let app = m.effective_appearance();
+                        let rgb = [app.color[0], app.color[1], app.color[2]];
+                        src.appearances.insert(next_comp, app);
+                        rgb
+                    } else {
+                        let c = CAD_PALETTE[color_idx % CAD_PALETTE.len()];
+                        color_idx += 1;
+                        src.appearances.insert(
+                            next_comp,
+                            crate::materials::MaterialAppearance {
+                                color: [c[0], c[1], c[2], 255],
+                                ..Default::default()
+                            },
+                        );
+                        c
+                    };
+                    src.visuals.push(Visual::Body {
+                        id: body_id,
+                        comp: next_comp,
+                        shape: 4,
+                        dims: [1.0; 3],
+                        offset: [0.0; 3],
+                        color,
+                        name: format!("{}/{}", asm.name, b.name),
+                        surf: Some(surf),
+                    });
+                }
+                continue;
+            }
+            for inst in &asm.instances {
+                // Skip only instances already converted into `project.components`; keep visual-only
+                // `PhysicsRole::Ignore` parts (e.g. routed wire harnesses) when they have geometry.
+                if linked_insts.contains(&(asm.name.as_str(), inst.id.as_str())) {
+                    continue;
+                }
+                let Some(solid) = solids.get(&inst.part_id) else { continue };
+                if solid.verts.is_empty() || solid.tris.is_empty() {
+                    continue;
+                }
+                let verts: Vec<[f32; 3]> = solid.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+                let surf = Arc::new(TriSurf { verts, tris: solid.tris.clone() });
+                let body_id = snap.bodies.len() as i32;
+                snap.bodies.push([
+                    inst.transform.pos[0],
+                    inst.transform.pos[1],
+                    inst.transform.pos[2],
+                    inst.transform.quat[0],
+                    inst.transform.quat[1],
+                    inst.transform.quat[2],
+                    inst.transform.quat[3],
+                ]);
+                let mat_id = inst
+                    .material_override
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        asm.part(&inst.part_id)
+                            .and_then(|pt| pt.material_id.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                next_comp = next_comp.saturating_add(1);
+                let color = if let Some(id) = mat_id {
+                    let app = resolve_cad_app(id);
+                    let rgb = [app.color[0], app.color[1], app.color[2]];
+                    src.appearances.insert(next_comp, app);
+                    rgb
+                } else {
+                    let c = CAD_PALETTE[color_idx % CAD_PALETTE.len()];
+                    color_idx += 1;
+                    c
+                };
+                src.visuals.push(Visual::Body {
+                    id: body_id,
+                    comp: next_comp,
+                    shape: 4,
+                    dims: [1.0; 3],
+                    offset: [0.0; 3],
+                    color,
+                    name: format!("{}/{}", asm.name, inst.name),
+                    surf: Some(surf),
+                });
+            }
+        }
+
+        // Unbound project.geometries (those already bound to a component are drawn by `from_preview`).
+        let bound_assets: std::collections::HashSet<u32> = p
+            .components
+            .iter()
+            .filter_map(|c| c.geom.as_ref().map(|g| g.asset_id))
+            .collect();
+        let env = crate::geom::eval::case_env(&p.cases, 0);
+        for asset in &p.geometries {
+            if bound_assets.contains(&asset.id) {
+                continue;
+            }
+            let Ok(prev) = crate::geom::eval::eval_preview(asset, &env, Some(&p.geometries)) else {
+                continue;
+            };
+            if prev.verts.is_empty() || prev.tris.is_empty() {
+                continue;
+            }
+            let verts: Vec<[f32; 3]> = prev.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+            let surf = Arc::new(TriSurf { verts, tris: prev.tris });
+            let body_id = snap.bodies.len() as i32;
+            snap.bodies.push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+            next_comp = next_comp.saturating_add(1);
+            let region_app = asset.regions.iter().find_map(|r| {
+                let rname = r.name.trim();
+                if rname.is_empty() {
+                    return None;
+                }
+                if crate::materials::find_material(&p.materials, rname).is_some()
+                    || kit_palette.contains_key(rname)
+                {
+                    return Some(resolve_cad_app(rname));
+                }
+                let def = crate::materials::default_appearance_for(rname, crate::materials::MaterialCategory::Custom);
+                (def != crate::materials::MaterialAppearance::default()).then_some(def)
+            });
+            let color = if let Some(app) = region_app {
+                let rgb = [app.color[0], app.color[1], app.color[2]];
+                src.appearances.insert(next_comp, app);
+                rgb
+            } else {
+                asset
+                    .regions
+                    .first()
+                    .and_then(|r| r.color)
+                    .unwrap_or_else(|| {
+                        let c = CAD_PALETTE[color_idx % CAD_PALETTE.len()];
+                        color_idx += 1;
+                        c
+                    })
+            };
+            src.visuals.push(Visual::Body {
+                id: body_id,
+                comp: next_comp,
+                shape: 4,
+                dims: [1.0; 3],
+                offset: [0.0; 3],
+                color,
+                name: asset.name.clone(),
+                surf: Some(surf),
+            });
+        }
+
+        src
+    }
+
+    /// Builds a single-frame [`StillSource`] directly from named world-space triangle meshes.
+    pub fn from_meshes(name: &str, meshes: Vec<(String, Vec<[f64; 3]>, Vec<[u32; 3]>, [u8; 3])>) -> StillSource {
+        let mut snap = Snapshot::default();
+        let mut visuals = Vec::with_capacity(meshes.len());
+        for (i, (mname, verts_f64, tris, color)) in meshes.into_iter().enumerate() {
+            if verts_f64.is_empty() || tris.is_empty() {
+                continue;
+            }
+            let verts: Vec<[f32; 3]> = verts_f64.into_iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+            let body_id = snap.bodies.len() as i32;
+            snap.bodies.push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+            visuals.push(Visual::Body {
+                id: body_id,
+                comp: (i as u32) + 1,
+                shape: 4,
+                dims: [1.0; 3],
+                offset: [0.0; 3],
+                color,
+                name: mname,
+                surf: Some(Arc::new(TriSurf { verts, tris })),
+            });
+        }
+        StillSource {
+            name: name.to_string(),
+            visuals,
+            frames: vec![snap],
+            field_name: String::new(),
+            has_results: false,
+            mag_3d: None,
+            cfd: None,
+            warnings: Vec::new(),
+            appearances: Default::default(),
+            base_dir: None,
+            extra_surfaces: None,
+        }
+    }
+
+    /// Merges the component appearances of `p` (a result stores no project) into `self.appearances`
+    /// without discarding CAD assembly / unbound geometry appearances, and sets the folder for
+    /// relative texture paths (an empty path is the current folder; use [`model_dir`] to get the
+    /// folder of a model file).
     pub fn with_materials(mut self, p: &Project, base_dir: Option<&Path>) -> StillSource {
-        self.appearances = crate::materials::component_appearances(p);
+        self.appearances.extend(crate::materials::component_appearances(p));
         self.base_dir = base_dir.map(|d| if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() });
         self
     }
@@ -153,7 +441,60 @@ impl StillSource {
                 None => "the case has no stored frames".to_string(),
             });
         }
-        Ok(StillSource { name: name.to_string(), visuals: r.visuals.clone(), frames, field_name: r.field_name.clone(), has_results: true, mag_3d: r.mag_3d.clone(), cfd: r.cfd.clone().filter(|c| !c.domains.is_empty()).map(Arc::new), warnings: vec![], appearances: Default::default(), base_dir: None })
+        let mut visuals = r.visuals.clone();
+        if let Some(cfd) = &r.cfd {
+            let mut extra_slots: Vec<(usize, usize)> = vec![];
+            let base = frames.iter().map(|f| f.bodies.len()).max().unwrap_or(0);
+            for f in &mut frames {
+                if f.bodies.len() < base {
+                    f.bodies.resize(base, [0.0, 0.0, -1e9, 1.0, 0.0, 0.0, 0.0]);
+                }
+            }
+            for (di, d) in cfd.domains.iter().enumerate() {
+                if d.size[0] <= 0.0 || d.frames.is_empty() {
+                    continue;
+                }
+                for (si, s) in d.shapes.iter().enumerate() {
+                    let (surf, color) = match s.kind {
+                        ObjKind::Disk => match &s.surf {
+                            Some(m) => (Some(m.clone()), obj_rgb(ObjKind::Disk)),
+                            None => (Some(hub_surf(s.hub, 0.5 * s.hub)), [70, 74, 82]),
+                        },
+                        _ => (s.surf.clone(), obj_rgb(s.kind)),
+                    };
+                    let Some(surf) = surf else { continue };
+                    let reach = surf
+                        .verts
+                        .iter()
+                        .map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt())
+                        .fold(s.radius, f64::max);
+                    visuals.push(Visual::Body {
+                        id: (base + extra_slots.len()) as i32,
+                        comp: s.id,
+                        shape: 4,
+                        dims: [reach; 3],
+                        offset: [0.0; 3],
+                        color,
+                        name: s.comp.clone(),
+                        surf: Some(Arc::new(surf)),
+                    });
+                    extra_slots.push((di, si));
+                }
+            }
+            if !extra_slots.is_empty() {
+                for f in &mut frames {
+                    for &(di, si) in &extra_slots {
+                        let d = &cfd.domains[di];
+                        let fi = volume::cfd_frame_at(d, f.t);
+                        let p = d.frames.get(fi).and_then(|fr| fr.poses.get(si)).map(|p| {
+                            [p[0] as f64, p[1] as f64, p[2] as f64, p[3] as f64, p[4] as f64, p[5] as f64, p[6] as f64]
+                        });
+                        f.bodies.push(p.unwrap_or([0.0, 0.0, -1e9, 1.0, 0.0, 0.0, 0.0]));
+                    }
+                }
+            }
+        }
+        Ok(StillSource { name: name.to_string(), visuals, frames, field_name: r.field_name.clone(), has_results: true, mag_3d: r.mag_3d.clone(), cfd: r.cfd.clone().filter(|c| !c.domains.is_empty()).map(Arc::new), warnings: vec![], appearances: Default::default(), base_dir: None, extra_surfaces: None })
     }
 
     /// Whether the source has CFD domains with a 3D box and frames (drawn even without other visuals).
@@ -449,6 +790,8 @@ pub struct StillRequest {
     /// path tracer: lighting environment (preset, HDRI, intensity, rotation, sun, ground); the default is the key light of
     /// the viewer, bit for bit. The raster ignores it.
     pub env: EnvSettings,
+    /// whether to draw the twelve outline edges of each CFD domain box (default: true; `--no-cfd-box` hides them)
+    pub show_cfd_box: bool,
 }
 
 impl StillRequest {
@@ -465,7 +808,7 @@ impl StillRequest {
 
 impl Default for StillRequest {
     fn default() -> Self {
-        StillRequest { frame: None, preset: Preset::Raster, width: 1280, height: 720, spp: 1, camera: CameraSpec::Fit, mag3d: MagSetting::Default, color_mode: None, max_depth: None, seed: 1, time_budget_ms: None, exposure_ev: 0.0, volume: VolumeSetting::default(), env: EnvSettings::default() }
+        StillRequest { frame: None, preset: Preset::Raster, width: 1280, height: 720, spp: 1, camera: CameraSpec::Fit, mag3d: MagSetting::Default, color_mode: None, max_depth: None, seed: 1, time_budget_ms: None, exposure_ev: 0.0, volume: VolumeSetting::default(), env: EnvSettings::default(), show_cfd_box: true }
     }
 }
 
@@ -1005,13 +1348,49 @@ fn fit_bounds(src: &StillSource, req: &StillRequest, frame: usize, snap: &Snapsh
     let mag = mag_view(src, req, frame, result_field(src));
     let expand_2d = req.preset != Preset::Raster && req.volume.liquid.unwrap_or(true);
     let boxes = cfd_boxes(src, snap.t, expand_2d);
-    let box_bounds = boxes.iter().fold(None, |acc: Option<([f64; 3], [f64; 3])>, b| {
-        Some(match acc {
-            None => (b.2, b.3),
-            Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(b.2[k])), [0, 1, 2].map(|k| hi[k].max(b.3[k]))),
+    let box_bounds = if req.show_cfd_box || src.visuals.is_empty() {
+        boxes.iter().fold(None, |acc: Option<([f64; 3], [f64; 3])>, b| {
+            Some(match acc {
+                None => (b.2, b.3),
+                Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(b.2[k])), [0, 1, 2].map(|k| hi[k].max(b.3[k]))),
+            })
         })
-    });
+    } else {
+        None
+    };
     bbox_with(&src.visuals, snap, box_bounds, None, mag.as_ref().map(|m| m.viz))
+}
+
+/// Resolves the exact [`Cam`] that [`render_still_with`] uses for `(src, req)`, so callers can
+/// project 3D annotations (such as B-rep face IDs) into the rendered image coordinates.
+pub fn resolve_still_camera(src: &StillSource, req: &StillRequest) -> Result<Cam, String> {
+    if req.width == 0 || req.height == 0 {
+        return Err("image size must be positive".to_string());
+    }
+    let n = src.frame_count();
+    if n == 0 {
+        return Err("nothing to render: no frames".to_string());
+    }
+    let frame = req.frame.unwrap_or(n - 1);
+    let snap = src.frames.get(frame).ok_or_else(|| format!("frame {frame} out of range (the source has {n})"))?;
+    match &req.camera {
+        CameraSpec::Baseline(v) if *v < baseline::VARIANTS => {
+            let field = result_field(src);
+            let mag = mag_view(src, req, frame, field);
+            let mag = mag.as_ref().filter(|_| matches!(req.mag3d, MagSetting::Custom(_)));
+            let b = baseline::baseline_scene_mag(&src.visuals, snap, *v, req.width, req.height, true, mag);
+            Ok(b.cam)
+        }
+        CameraSpec::Baseline(v) => Err(format!("baseline camera {v} does not exist (0 or 1)")),
+        spec => {
+            let (lo, hi) = fit_bounds(src, req, frame, snap).unwrap_or(([-1.0; 3], [1.0; 3]));
+            let (target, dist) = baseline::fit_box(lo, hi);
+            match spec {
+                CameraSpec::Custom(p) => custom_cam(p, lo, hi, req.width, req.height),
+                _ => Ok(baseline::orbit_cam(-0.9, 0.45, dist * 0.62, target, req.width, req.height)),
+            }
+        }
+    }
 }
 
 /// As [`render_still`] with a backend the caller keeps (a sequence makes it once) and the outputs of `want`.
@@ -1064,10 +1443,16 @@ pub fn render_still_with(backend: &dyn StillBackend, src: &StillSource, req: &St
                 o.mag_3d_frame = m.frame;
                 o.mag_3d_phase = m.phase;
             }
+            let extra_surfs = src.extra_surfaces.as_ref().map(|f| f(frame, snap)).unwrap_or_default();
+            if !extra_surfs.is_empty() {
+                o.surfaces = &extra_surfs;
+            }
             let lod = backend.lod();
             let mut scene = RenderScene::extract(&src.visuals, snap, &o, &cam, lod, &SceneCache::default());
             scene.base_dir = src.base_dir.clone();
-            add_box_outlines(&mut scene, &boxes);
+            if req.show_cfd_box {
+                add_box_outlines(&mut scene, &boxes);
+            }
             if req.preset != Preset::Raster {
                 scene.media = build_media(src, req, frame, &boxes, &mut warnings).map(Arc::new);
             }
@@ -1496,6 +1881,25 @@ pub struct ExportJob {
     pub oidn: bool,
 }
 
+/// Optional synchronized telemetry HUD overlay and MP4 audio muxing for an animation export.
+///
+/// All fields default to `None` so existing [`ExportJob`] callers remain source-compatible; pass
+/// this struct to [`run_export_with_options`] to composite HUD panels per frame and/or mux a WAV
+/// audio track into MP4 output.
+#[derive(Clone, Debug, Default)]
+pub struct AnimationOptions {
+    /// Synchronized telemetry HUD / PiP compositor overlaid onto every rendered frame before
+    /// encoding PNG, GIF, or MP4.
+    pub hud: Option<crate::render::hud::HudConfig>,
+    /// Optional audio file (e.g., 16-bit PCM WAV from [`crate::audio::synthesize_case_impact_wav`])
+    /// muxed into MP4 video via `ffmpeg -i <audio_wav> -c:a aac -shortest`.
+    pub audio_wav: Option<PathBuf>,
+    /// When `true` and a video format (`Mp4` or `Gif`) is requested, render intermediate frames into
+    /// a temporary directory that is automatically deleted after encoding so only the video file is
+    /// written to the destination folder (no permanent `.png`/`.json` sequence files).
+    pub video_only: bool,
+}
+
 /// Progress of [`run_export`]: images done of the total (the video encoding counts as one more step).
 #[derive(Clone, Debug, Default)]
 pub struct ExportProgress {
@@ -1610,7 +2014,7 @@ fn follow_names(src: &StillSource) -> Vec<String> {
 
 /// Position of the body, mesh (centroid of its nodes) or particle cloud (centroid) called `name` in the frame `snap`. The name is
 /// matched exactly first, then without regard to case.
-fn follow_pos(src: &StillSource, snap: &Snapshot, name: &str) -> Option<[f64; 3]> {
+pub fn follow_body_pos(visuals: &[Visual], snap: &Snapshot, name: &str) -> Option<[f64; 3]> {
     let mean = |pts: &mut dyn Iterator<Item = [f64; 3]>| -> Option<[f64; 3]> {
         let (mut s, mut n) = ([0.0; 3], 0usize);
         for p in pts {
@@ -1623,7 +2027,7 @@ fn follow_pos(src: &StillSource, snap: &Snapshot, name: &str) -> Option<[f64; 3]
     };
     for exact in [true, false] {
         let hit = |n: &str| if exact { n == name } else { n.eq_ignore_ascii_case(name) };
-        for v in &src.visuals {
+        for v in visuals {
             let p = match v {
                 Visual::Body { id, name: n, .. } if hit(n) => usize::try_from(*id).ok().and_then(|i| snap.bodies.get(i)).map(|b| [b[0], b[1], b[2]]),
                 Visual::Mesh { src: ns, nodes, name: n, .. } if hit(n) => {
@@ -1645,6 +2049,41 @@ fn follow_pos(src: &StillSource, snap: &Snapshot, name: &str) -> Option<[f64; 3]
         }
     }
     None
+}
+
+/// World position of a followable body, mesh, particle cloud, or CFD immersed body at `frame` of `case`.
+pub fn follow_case_pos(case: &CaseResult, frame: usize, name: &str) -> Option<[f64; 3]> {
+    let snap = case.frames.get(frame.min(case.frames.len().saturating_sub(1)));
+    if let Some(s) = snap
+        && let Some(p) = follow_body_pos(&case.visuals, s, name)
+    {
+        return Some(p);
+    }
+    let t = snap.map(|s| s.t).unwrap_or(0.0);
+    if let Some(cfd) = &case.cfd {
+        for exact in [true, false] {
+            let hit = |n: &str| if exact { n == name } else { n.eq_ignore_ascii_case(name) };
+            for d in &cfd.domains {
+                if d.size[0] <= 0.0 || d.frames.is_empty() {
+                    continue;
+                }
+                let fi = volume::cfd_frame_at(d, t);
+                let Some(fr) = d.frames.get(fi) else { continue };
+                for (si, sh) in d.shapes.iter().enumerate() {
+                    if hit(&sh.comp)
+                        && let Some(p) = fr.poses.get(si)
+                    {
+                        return Some([p[0] as f64, p[1] as f64, p[2] as f64]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn follow_pos(src: &StillSource, snap: &Snapshot, name: &str) -> Option<[f64; 3]> {
+    follow_body_pos(&src.visuals, snap, name)
 }
 
 // ------------------------------------------------------------------------------------------------ video
@@ -1695,12 +2134,35 @@ fn run_ffmpeg(ffmpeg: &Path, args: &[String], dest: &Path, alive: &mut dyn FnMut
     }
 }
 
-/// Encodes the numbered images `pattern` (`<dir>/<stem>_%04d.png`) as `video` at `dest`. MP4: H.264 from libx264 or, without it, the
-/// encoder of the platform (VideoToolbox, Media Foundation), OpenH264, and last the MPEG-4 encoder every ffmpeg has; yuv420p with an
-/// even size (a last odd row or column is cropped). Ok(false) when `alive` cancelled it.
-fn encode_video(ffmpeg: &Path, pattern: &Path, count: usize, video: VideoFormat, dest: &Path, alive: &mut dyn FnMut() -> bool) -> Result<bool, String> {
-    // exactly the frames of this export: a numbered file of an earlier, longer run next to them is not read
-    let input = |fps: f64| -> Vec<String> { vec!["-framerate".into(), format!("{fps}"), "-start_number".into(), "0".into(), "-i".into(), pattern.to_string_lossy().into_owned(), "-frames:v".into(), count.to_string()] };
+/// Encodes the numbered images `pattern` (`<dir>/<stem>_%04d.png`) as `video` at `dest`, optionally muxing
+/// `audio_wav` into MP4 output via `-i <audio_wav> -c:a aac -shortest`. MP4: H.264 from libx264 or, without it,
+/// the encoder of the platform (VideoToolbox, Media Foundation), OpenH264, and last the MPEG-4 encoder every
+/// ffmpeg has; yuv420p with an even size (a last odd row or column is cropped). Ok(false) when `alive` cancelled it.
+fn encode_video(
+    ffmpeg: &Path,
+    pattern: &Path,
+    count: usize,
+    video: VideoFormat,
+    audio_wav: Option<&Path>,
+    dest: &Path,
+    alive: &mut dyn FnMut() -> bool,
+) -> Result<bool, String> {
+    // All -i inputs must appear before output options (-frames:v, -vf, -c:v, -c:a, -shortest).
+    let input = |fps: f64| -> Vec<String> {
+        let mut v = vec![
+            "-framerate".into(),
+            format!("{fps}"),
+            "-start_number".into(),
+            "0".into(),
+            "-i".into(),
+            pattern.to_string_lossy().into_owned(),
+        ];
+        if let Some(wav) = audio_wav {
+            v.extend(["-i".into(), wav.to_string_lossy().into_owned()]);
+        }
+        v.extend(["-frames:v".into(), count.to_string()]);
+        v
+    };
     match video {
         VideoFormat::None => Ok(true),
         VideoFormat::Gif { .. } => Err("GIF is written by render::gif, not ffmpeg".to_string()),
@@ -1718,6 +2180,9 @@ fn encode_video(ffmpeg: &Path, pattern: &Path, count: usize, video: VideoFormat,
                 let mut a = input(fps);
                 a.extend(["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p"].map(String::from));
                 a.extend(codec.into_iter().map(String::from));
+                if audio_wav.is_some() {
+                    a.extend(["-c:a", "aac", "-shortest"].map(String::from));
+                }
                 a.extend(["-movflags", "+faststart"].map(String::from));
                 match run_ffmpeg(ffmpeg, &a, dest, alive) {
                     Ok(done) => return Ok(done),
@@ -1726,6 +2191,37 @@ fn encode_video(ffmpeg: &Path, pattern: &Path, count: usize, video: VideoFormat,
                 }
             }
             Err(format!("ffmpeg failed: {last}"))
+        }
+    }
+}
+
+/// Muxes an existing audio file (e.g. WAV) into an existing MP4 video without re-encoding video
+/// (`-i <video_mp4> -i <audio_wav> -c:v copy -c:a aac -shortest`).
+pub fn mux_mp4_audio(ffmpeg: &Path, video_mp4: &Path, audio_wav: &Path, dest: &Path) -> Result<(), String> {
+    let args = vec![
+        "-i".into(),
+        video_mp4.to_string_lossy().into_owned(),
+        "-i".into(),
+        audio_wav.to_string_lossy().into_owned(),
+        "-c:v".into(),
+        "copy".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-shortest".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+    ];
+    let partial = partial_path(dest);
+    let res = run_ffmpeg(ffmpeg, &args, &partial, &mut || true);
+    match res {
+        Ok(true) => std::fs::rename(&partial, dest).map_err(|e| format!("cannot write {}: {e}", dest.display())),
+        Ok(false) => {
+            let _ = std::fs::remove_file(&partial);
+            Err("cancelled while muxing audio".into())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(e)
         }
     }
 }
@@ -1758,6 +2254,20 @@ pub fn run_export(src: &StillSource, job: &ExportJob, progress: &mut dyn FnMut(&
 pub fn run_export_cancellable(
     src: &StillSource,
     job: &ExportJob,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    progress: &mut dyn FnMut(&ExportProgress) -> bool,
+) -> Result<ExportReport, String> {
+    run_export_with_options(src, job, &AnimationOptions::default(), None, cancel, progress)
+}
+
+/// As [`run_export_cancellable`], with optional synchronized telemetry HUD compositing (`opts.hud`,
+/// reading telemetry & raw camera/LiDAR captures from `case_result`) and MP4 audio muxing
+/// (`opts.audio_wav`).
+pub fn run_export_with_options(
+    src: &StillSource,
+    job: &ExportJob,
+    opts: &AnimationOptions,
+    case_result: Option<&CaseResult>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     progress: &mut dyn FnMut(&ExportProgress) -> bool,
 ) -> Result<ExportReport, String> {
@@ -1865,11 +2375,13 @@ pub fn run_export_cancellable(
             return Err(format!("camera path follow: no body, mesh or particle cloud called '{name}' in the selected frames (available: {}{})", shown.join(", "), if names.len() > shown.len() { ", ..." } else { "" }));
         }
     }
+    let video_only = opts.video_only && video != VideoFormat::None;
     let backend = select_backend(preset)?;
     let total = count + usize::from(video != VideoFormat::None);
-    // 8-bit frames for ffmpeg when the images are not 8-bit PNG; removed when the export ends, also on an error (a stale folder of
-    // an interrupted run is cleared first, so that no old frame joins the video)
-    let tmp_dir = (video != VideoFormat::None && job.format == ImageFormat::Exr).then(|| {
+    // 8-bit frames for ffmpeg when the images are not kept on disk (`video_only`) or are OpenEXR;
+    // removed when the export ends, also on an error (a stale folder of an interrupted run is
+    // cleared first, so that no old frame joins the video)
+    let tmp_dir = (video != VideoFormat::None && (video_only || job.format == ImageFormat::Exr)).then(|| {
         let stem = job.out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "frames".into());
         job.out.with_file_name(format!(".{stem}_video_frames"))
     });
@@ -1909,45 +2421,71 @@ pub fn run_export_cancellable(
         for w in still.sidecar.warnings.clone() {
             warn(&mut report, w);
         }
-        let file = image_file(job, k);
-        ensure_parent(&file)?;
         let (w, h) = (still.width, still.height);
-        let layers = match job.format {
-            ImageFormat::Png8 => {
-                write_png(&file, w as u32, h as u32, &still.rgba)?;
-                vec![]
-            }
-            ImageFormat::Png16 => {
-                match still.extra.display.as_ref() {
-                    Some(d) => write_png16(&file, w as u32, h as u32, d)?,
-                    None => {
-                        let d: Vec<f32> = still.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]].map(|c| c as f32 / 255.0)).collect();
-                        write_png16(&file, w as u32, h as u32, &d)?;
-                    }
+        if let Some(hud_cfg) = opts.hud.as_ref() {
+            let fallback;
+            let res_ref = match case_result {
+                Some(r) => r,
+                None => {
+                    fallback = crate::run::empty_result(&crate::model::Project::default(), 0);
+                    &fallback
                 }
-                vec![]
+            };
+            crate::render::hud::composite_hud_rgba(&mut still.rgba, w as u32, h as u32, snap.t, hud_cfg, res_ref);
+            if job.format == ImageFormat::Png16 && !video_only {
+                // Encode 16-bit PNG from the HUD-composited RGBA buffer so panels appear in the file.
+                still.extra.display = None;
             }
-            ImageFormat::Exr => {
-                let lin = still.extra.linear.as_ref().ok_or("the backend made no linear image")?;
-                let a = if aovs.any() { still.extra.aux.as_ref() } else { None };
-                write_exr(&file, w, h, lin, a, aovs)?;
-                if let Some(dir) = &tmp_dir {
-                    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-                    write_png(&dir.join(format!("f_{k:04}.png")), w as u32, h as u32, &still.rgba)?;
-                }
-                if aovs.any() { aovs.names() } else { vec![] }
-            }
-        };
-        if want.oidn && !still.extra.oidn {
-            warn(&mut report, "OIDN failed on at least one frame; those images are not denoised (see the sidecar)".to_string());
         }
-        still.sidecar.format = job.format.name();
-        still.sidecar.aovs = layers;
-        write_sidecar(&file, &still)?;
-        report.files.push(file.clone());
+        let last_written = if video_only {
+            let dir = tmp_dir.as_ref().ok_or("missing temporary video frame directory")?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            write_png(&dir.join(format!("f_{k:04}.png")), w as u32, h as u32, &still.rgba)?;
+            if want.oidn && !still.extra.oidn {
+                warn(&mut report, "OIDN failed on at least one frame; those frames are not denoised".to_string());
+            }
+            None
+        } else {
+            let file = image_file(job, k);
+            ensure_parent(&file)?;
+            let layers = match job.format {
+                ImageFormat::Png8 => {
+                    write_png(&file, w as u32, h as u32, &still.rgba)?;
+                    vec![]
+                }
+                ImageFormat::Png16 => {
+                    match still.extra.display.as_ref() {
+                        Some(d) => write_png16(&file, w as u32, h as u32, d)?,
+                        None => {
+                            let d: Vec<f32> = still.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]].map(|c| c as f32 / 255.0)).collect();
+                            write_png16(&file, w as u32, h as u32, &d)?;
+                        }
+                    }
+                    vec![]
+                }
+                ImageFormat::Exr => {
+                    let lin = still.extra.linear.as_ref().ok_or("the backend made no linear image")?;
+                    let a = if aovs.any() { still.extra.aux.as_ref() } else { None };
+                    write_exr(&file, w, h, lin, a, aovs)?;
+                    if let Some(dir) = &tmp_dir {
+                        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                        write_png(&dir.join(format!("f_{k:04}.png")), w as u32, h as u32, &still.rgba)?;
+                    }
+                    if aovs.any() { aovs.names() } else { vec![] }
+                }
+            };
+            if want.oidn && !still.extra.oidn {
+                warn(&mut report, "OIDN failed on at least one frame; those images are not denoised (see the sidecar)".to_string());
+            }
+            still.sidecar.format = job.format.name();
+            still.sidecar.aovs = layers;
+            write_sidecar(&file, &still)?;
+            report.files.push(file.clone());
+            Some(file)
+        };
         done = k + 1;
         let el = t_start.elapsed().as_secs_f64();
-        state = ExportProgress { done, total, eta_s: Some(el / done as f64 * (total - done) as f64), last_file: Some(file), stage: format!("rendered frame {i} ({done} of {count})") };
+        state = ExportProgress { done, total, eta_s: Some(el / done as f64 * (total - done) as f64), last_file: last_written, stage: format!("rendered frame {i} ({done} of {count})") };
         cancelled = !progress(&state);
     }
     if cancelled {
@@ -1958,6 +2496,7 @@ pub fn run_export_cancellable(
     if video != VideoFormat::None {
         let ext = if matches!(video, VideoFormat::Gif { .. }) { "gif" } else { "mp4" };
         let dest = job.out.with_extension(ext);
+        ensure_parent(&dest)?;
         let pattern = match &tmp_dir {
             Some(d) => d.join("f_%04d.png"),
             None => job.out.with_file_name(format!("{}_%04d.png", job.out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "frame".into()))),
@@ -1969,6 +2508,18 @@ pub fn run_export_cancellable(
         };
         // written to a temporary file next to the video and renamed when complete (no half-written video on an error or cancel)
         let partial = partial_path(&dest);
+        let audio_wav = match opts.audio_wav.as_deref() {
+            Some(p) if matches!(video, VideoFormat::Mp4 { .. }) && p.is_file() => Some(p),
+            Some(p) if matches!(video, VideoFormat::Mp4 { .. }) => {
+                warn(&mut report, format!("audio file '{}' was not found; encoding MP4 without audio", p.display()));
+                None
+            }
+            Some(_) if matches!(video, VideoFormat::Gif { .. }) => {
+                warn(&mut report, "audio_wav is supported for MP4 video only (ignored for GIF)".to_string());
+                None
+            }
+            _ => None,
+        };
         let res = match (video, &ffmpeg) {
             (VideoFormat::Gif { fps }, _) => {
                 let frames: Vec<PathBuf> = match &tmp_dir {
@@ -1977,7 +2528,7 @@ pub fn run_export_cancellable(
                 };
                 super::gif::write_gif(&frames, fps as f32, &partial, &mut alive)
             }
-            (_, Some(ff)) => encode_video(ff, &pattern, count, video, &partial, &mut alive),
+            (_, Some(ff)) => encode_video(ff, &pattern, count, video, audio_wav, &partial, &mut alive),
             (_, None) => Err("ffmpeg was not found".to_string()),
         };
         let res = match res {
@@ -1995,8 +2546,22 @@ pub fn run_export_cancellable(
                 state.stage = "done".to_string();
                 progress(&state);
             }
-            Ok(false) => warn(&mut report, format!("cancelled while encoding the video; the {count} images are kept")),
-            Err(e) => warn(&mut report, format!("the video was not made ({e}); the image sequence is kept")),
+            Ok(false) => warn(
+                &mut report,
+                if video_only {
+                    "cancelled while encoding the video".to_string()
+                } else {
+                    format!("cancelled while encoding the video; the {count} images are kept")
+                },
+            ),
+            Err(e) => warn(
+                &mut report,
+                if video_only {
+                    format!("the video was not made ({e})")
+                } else {
+                    format!("the video was not made ({e}); the image sequence is kept")
+                },
+            ),
         }
     }
     report.seconds = t_start.elapsed().as_secs_f64();

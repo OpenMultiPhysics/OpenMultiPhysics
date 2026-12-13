@@ -15,6 +15,7 @@ pub mod export;
 pub mod geom;
 pub mod gif;
 pub mod gpu_caps;
+pub mod hud;
 pub mod live;
 pub mod oidn;
 pub mod preview;

@@ -581,17 +581,23 @@ impl GpuRasterBackend {
         Ok(Self { inner: Arc::new(Inner { rd, raster }) })
     }
 
-    /// The process-wide backend (one device, pipelines built once). A failed creation is not remembered.
+    /// The process-wide backend (shared device, pipelines built once). A failed creation is not remembered, and a
+    /// backend whose device was lost is replaced by a new one.
     pub fn shared() -> Result<Self, String> {
         static SHARED: Mutex<Option<GpuRasterBackend>> = Mutex::new(None);
-        let mut slot = SHARED.lock().map_err(|_| "the shared GPU raster is poisoned".to_string())?;
-        if let Some(b) = slot.as_ref() {
+        let mut slot = SHARED.lock().unwrap_or_else(|p| {
+            SHARED.clear_poison();
+            let mut g = p.into_inner();
+            *g = None;
+            g
+        });
+        if let Some(b) = slot.as_ref()
+            && b.inner.rd.lost().is_none()
+        {
             return Ok(b.clone());
         }
-        // plain device: the raster needs neither mesh shaders nor ray queries
-        let opts = super::device::DeviceOptions { want: super::gpu_caps::DeviceWant { mesh_shaders: false, ray_queries: false, timestamps: false }, label: "omp-render raster", ..Default::default() };
-        let rd = RenderDevice::create(&opts).map_err(|e| e.to_string())?;
-        let b = Self::new(Arc::new(rd))?;
+        let rd = super::device::shared_device().map_err(|e| e.to_string())?;
+        let b = Self::new(rd)?;
         *slot = Some(b.clone());
         Ok(b)
     }

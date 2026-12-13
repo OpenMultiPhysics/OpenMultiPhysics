@@ -52,11 +52,11 @@ fn is_edge(x: u32, y: u32, id: f32, z: f32) -> bool {
             continue;
         }
         let j = u32(yi) * w + u32(xi);
-        let q1 = gb[3u * j + 1u];
+        let q1 = gb[4u * j + 1u];
         if (q1.w != id) {
             return true;
         }
-        if (abs(depth_of(pa.cur, gb[3u * j].xyz) - z) > 0.02 * z) {
+        if (abs(depth_of(pa.cur, gb[4u * j].xyz) - z) > 0.02 * z) {
             return true;
         }
     }
@@ -77,15 +77,19 @@ fn dn_final(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (a.w > 0.0) {
         let cov = clamp(a.w / spp, 0.0, 1.0);
         var lin = a.rgb / a.w;
-        let g1 = gb[3u * i + 1u];
+        let g1 = gb[4u * i + 1u];
         if (g1.w >= 0.0 && !flag(FL_RAW)) {
-            let g2 = gb[3u * i + 2u];
+            let g2 = gb[4u * i + 2u];
+            let g3 = gb[4u * i + 3u];
             var s = hs[i].xyz;
             if (flag(FL_DENOISE)) {
                 s = atr[i].xyz;
             }
-            lin = remod(s, g2.rgb, g2.w);
-            if (pa.dims.z > 1u && flag(FL_EDGE_BYPASS) && is_edge(gid.x, gid.y, g1.w, depth_of(pa.cur, gb[3u * i].xyz))) {
+            if (g3.w > 1.0e-3 * a.w) {
+                let l_bg = remod(s, g2.rgb, g2.w);
+                lin = (g3.rgb + g3.w * l_bg) / a.w;
+            }
+            if (pa.dims.z > 1u && flag(FL_EDGE_BYPASS) && is_edge(gid.x, gid.y, g1.w, depth_of(pa.cur, gb[4u * i].xyz))) {
                 // the pixel averages several surfaces: the mean of the samples, unless it agrees with the shading of this surface
                 // (then the filtered shading is the same color without the noise)
                 let raw = a.rgb / a.w;

@@ -92,16 +92,18 @@ fn intersect(o: vec3<f32>, d: vec3<f32>) -> Hit {
     return hit;
 }
 
-// Whether anything blocks the segment (0, t_max). When the scene has translucent surfaces (FLAG_TRANSPARENT) the triangles are
-// reported as candidates (forced non-opaque) and each hit of any kind blocks with the probability of its opacity (shadow_blocks of
-// pt_geom.wgsl, with the same keys as occluded_kind, so both tiers draw the same numbers).
-fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
-    let transparent = (F.cfg.y & FLAG_TRANSPARENT) != 0u;
+// Multiplicative RGB shadow transmittance along (0, t_max). When the scene has translucent or transmissive
+// surfaces (FLAG_TRANSPARENT, or FLAG_TRANSMISSIVE with allow_glass) the triangles are reported as candidates
+// (forced non-opaque) and each hit attenuates `tr` deterministically (matching `shadow_trans_bvh`).
+fn shadow_trans(o: vec3<f32>, d: vec3<f32>, t_max: f32, allow_glass: bool) -> vec3<f32> {
+    let check_meta = ((F.cfg.y & FLAG_TRANSPARENT) != 0u) || (allow_glass && ((F.cfg.y & FLAG_TRANSMISSIVE) != 0u));
+    var tr = vec3<f32>(1.0);
+    var abs_tau = vec3<f32>(0.0);
     if (F.roots.x != NONE) {
         var rq: ray_query;
         var flags = RAY_FLAG_TERMINATE_ON_FIRST_HIT;
-        if (transparent) {
-            flags = flags | RAY_FLAG_FORCE_NO_OPAQUE;
+        if (check_meta) {
+            flags = RAY_FLAG_FORCE_NO_OPAQUE;
         }
         let rq_desc = RayDesc(flags, RQ_MASK_TRI, 0.0, t_max, o, d);
         rayQueryInitialize(&rq, tlas, rq_desc);
@@ -111,16 +113,20 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
             }
             let c = rayQueryGetCandidateIntersection(&rq);
             if (c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
-                let tr = tris[c.primitive_index];
-                let bary = vec3<f32>(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics.x, c.barycentrics.y);
-                if (!transparent || shadow_blocks(o, d, tri_alpha(tr.i0, bary), c.primitive_index ^ (KIND_TRI << 28u))) {
+                if (!check_meta) {
                     rayQueryTerminate(&rq);
-                    return true;
+                    return vec3<f32>(0.0);
+                }
+                let t_rec = tris[c.primitive_index];
+                let bary = vec3<f32>(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics.x, c.barycentrics.y);
+                if (tri_shadow_hit(t_rec.i0, t_rec.v0, t_rec.v1, t_rec.v2, bary, d, c.t, allow_glass, &tr, &abs_tau)) {
+                    rayQueryTerminate(&rq);
+                    return vec3<f32>(0.0);
                 }
             }
         }
-        if (rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE) {
-            return true;
+        if (!check_meta && rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE) {
+            return vec3<f32>(0.0);
         }
     }
     if (RQ_PROCEDURAL) {
@@ -141,18 +147,22 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
                         let b = F.roots.w + 3u * p;
                         let cr = prims[b];
                         let t = hit_sphere(o, d, cr.xyz, cr.w, 0.0, t_max);
-                        blocked = t > 0.0 && (!transparent || shadow_blocks(o, d, sphere_alpha(b, o, d, t), p ^ (KIND_SPHERE << 28u)));
+                        if (t > 0.0) {
+                            blocked = !check_meta || sphere_shadow_hit(p, F.roots.w, o, d, t, allow_glass, &tr, &abs_tau);
+                        }
                     } else {
                         let slot = p - n_sph;
                         let b = F.roots2.x + 3u * slot;
                         let pa = prims[b];
                         let pb = prims[b + 1u];
                         let t = hit_capsule(o, d, pa.xyz, pb.xyz, pa.w, 0.0, t_max);
-                        blocked = t > 0.0 && (!transparent || shadow_blocks(o, d, capsule_alpha(b), slot ^ (KIND_CAPSULE << 28u)));
+                        if (t > 0.0) {
+                            blocked = !check_meta || capsule_shadow_hit(slot, F.roots2.x, o, d, t, pa, pb, allow_glass, &tr, &abs_tau);
+                        }
                     }
                     if (blocked) {
                         rayQueryTerminate(&rb);
-                        return true;
+                        return vec3<f32>(0.0);
                     }
                 }
             }
@@ -160,12 +170,17 @@ fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
     } else {
         let inv_d = safe_inv_dir(d);
         let wr = wray_make(o, d);
-        if (F.roots.y != NONE && occluded_kind(KIND_SPHERE, F.roots.y, o, d, inv_d, wr, t_max)) {
-            return true;
+        if (F.roots.y != NONE && occluded_kind_tr(KIND_SPHERE, F.roots.y, o, d, inv_d, wr, t_max, allow_glass, &tr, &abs_tau)) {
+            return vec3<f32>(0.0);
         }
-        if (F.roots.z != NONE && occluded_kind(KIND_CAPSULE, F.roots.z, o, d, inv_d, wr, t_max)) {
-            return true;
+        if (F.roots.z != NONE && occluded_kind_tr(KIND_CAPSULE, F.roots.z, o, d, inv_d, wr, t_max, allow_glass, &tr, &abs_tau)) {
+            return vec3<f32>(0.0);
         }
     }
-    return false;
+    return tr * exp(-max(abs_tau, vec3<f32>(0.0)));
+}
+
+// Whether anything blocks the segment (0, t_max).
+fn occluded(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
+    return max3(shadow_trans(o, d, t_max, false)) < 0.5;
 }

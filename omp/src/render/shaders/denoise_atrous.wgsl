@@ -24,12 +24,13 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let i = gid.y * w + gid.x;
-    let g1 = gb[3u * i + 1u];
+    let g1 = gb[4u * i + 1u];
     if (g1.w < 0.0) {
         outp[i] = vec4<f32>(0.0);
         return;
     }
-    let g0 = gb[3u * i];
+    let g0 = gb[4u * i];
+    let g2_w = gb[4u * i + 2u].w;
     let pos = g0.xyz;
     let nrm = g1.xyz;
     let id = g1.w;
@@ -63,11 +64,11 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                     continue;
                 }
                 let j = u32(yi) * w + u32(xi);
-                let q1 = gb[3u * j + 1u];
+                let q1 = gb[4u * j + 1u];
                 if (q1.w != id || dot(nrm, q1.xyz) < 0.9) {
                     continue;
                 }
-                let q0 = gb[3u * j];
+                let q0 = gb[4u * j];
                 if (abs(dot(nrm, q0.xyz - pos)) > tol0 || abs(g0.w - q0.w) > 4.0 * SIGMA_U) {
                     continue;
                 }
@@ -100,7 +101,8 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let std_rel = sqrt(max(v_c, 0.0)) / (length(max(c.xyz, vec3<f32>(0.0))) + 0.05);
     let spp_floor = 0.25 / (sqrt(f32(max(pa.dims.z, 1u))) * f32(1u << iter));
-    let sigma_c = clamp(2.5 * std_rel + spp_floor, 0.03, 2.5);
+    let max_sc = select(2.5, 0.22, g2_w < -0.5);
+    let sigma_c = clamp(2.5 * std_rel + spp_floor, 0.03, max_sc);
 
     var kern = array<f32, 5>(0.0625, 0.25, 0.375, 0.25, 0.0625);
     var sum_s = vec3<f32>(0.0);
@@ -114,7 +116,7 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let j = u32(yi) * w + u32(xi);
-            let q1 = gb[3u * j + 1u];
+            let q1 = gb[4u * j + 1u];
             if (q1.w != id) {
                 continue;
             }
@@ -122,7 +124,7 @@ fn dn_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             let q = inp[j];
             var wgt = kk;
             if (dx != 0 || dy != 0) {
-                let q0 = gb[3u * j];
+                let q0 = gb[4u * j];
                 let d_plane = abs(dot(nrm, q0.xyz - pos));
                 let d_px = length(vec2<f32>(f32(dx * step), f32(dy * step)));
                 let tol = SIGMA_Z * fp * (0.5 + 0.1 * d_px);

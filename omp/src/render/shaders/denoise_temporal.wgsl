@@ -18,8 +18,10 @@ const FIREFLY_BIAS: f32 = 0.1;
 
 fn sample_s(j: u32) -> vec3<f32> {
     let a = accum[j];
-    let g2 = gcur[3u * j + 2u];
-    return demod(a.rgb / max(a.w, 1.0), g2.rgb, g2.w);
+    let g2 = gcur[4u * j + 2u];
+    let g3 = gcur[4u * j + 3u];
+    let l_bg = select(vec3<f32>(0.0), max(a.rgb - g3.rgb, vec3<f32>(0.0)) / g3.w, g3.w > 1.0e-3 * max(a.w, 1.0));
+    return demod(l_bg, g2.rgb, g2.w);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -30,13 +32,13 @@ fn dn_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let i = gid.y * w + gid.x;
-    let g1 = gcur[3u * i + 1u];
+    let g1 = gcur[4u * i + 1u];
     if (g1.w < 0.0) {
         hs_out[i] = vec4<f32>(0.0);
         atr_out[i] = vec4<f32>(0.0);
         return;
     }
-    let g0 = gcur[3u * i];
+    let g0 = gcur[4u * i];
     let pos = g0.xyz;
     let nrm = g1.xyz;
     let id = g1.w;
@@ -52,11 +54,11 @@ fn dn_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let j = u32(yi) * w + u32(xi);
-            let q1 = gcur[3u * j + 1u];
+            let q1 = gcur[4u * j + 1u];
             if (q1.w != id || dot(q1.xyz, nrm) < 0.8) {
                 continue;
             }
-            let q0 = gcur[3u * j];
+            let q0 = gcur[4u * j];
             if (abs(depth_of(pa.cur, q0.xyz) - z0) > 0.02 * z0 + footprint(pa.cur, z0) * 4.0) {
                 continue;
             }
@@ -102,11 +104,11 @@ fn dn_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let j = u32(yi) * w + u32(xi);
-            let p1 = gprev[3u * j + 1u];
+            let p1 = gprev[4u * j + 1u];
             if (p1.w != id) {
                 continue;
             }
-            let p0 = gprev[3u * j];
+            let p0 = gprev[4u * j];
             if (abs(depth_of(pa.prev, p0.xyz) - z) > 0.01 * z + fp) {
                 continue;
             }

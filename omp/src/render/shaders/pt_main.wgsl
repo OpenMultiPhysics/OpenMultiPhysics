@@ -7,15 +7,17 @@ fn flag(f: u32) -> bool {
     return (F.cfg.y & f) != 0u;
 }
 
-// G-buffer of the first hit of the current sample (live renders): position (render space), field value, shading normal, id
-// (kind << 16 | material; -1: the camera ray found no surface), albedo, and 1 in `g_scalar` when the shading is the scalar S of
-// the data-faithful colormap pipeline (radiance = albedo * S).
+// G-buffer of the primary hit of the current sample (live renders): position (render space), field value, shading normal, id
+// (kind << 16 | material; -1: no surface), albedo, 1 in `g_scalar` when the shading is the scalar S of the data-faithful
+// colormap pipeline (-1 for smooth refractive surfaces), and accumulated foreground radiance + background weight in `g_fg_*`.
 var<private> g_pos: vec3<f32>;
 var<private> g_val: f32;
 var<private> g_nrm: vec3<f32>;
 var<private> g_id: f32 = -1.0;
 var<private> g_alb: vec3<f32>;
 var<private> g_scalar: f32;
+var<private> g_fg_l: vec3<f32>;
+var<private> g_fg_w: f32;
 
 // ---------------------------------------------------------------------------------------------------- ground
 
@@ -48,18 +50,17 @@ fn intersect_all(o: vec3<f32>, d: vec3<f32>, camera: bool) -> Hit {
     return h;
 }
 
-// Shadow rays: the ground plane occludes (the catcher does not).
-fn occluded_all(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
+// Shadow transmittance along (0, t_max): ground plane blocks completely, else delegates to `shadow_trans`.
+fn shadow_trans_all(o: vec3<f32>, d: vec3<f32>, t_max: f32, allow_glass: bool) -> vec3<f32> {
     if (ground_mode() == 1u && ground_t(o, d, t_max) < BIG) {
-        return true;
+        return vec3<f32>(0.0);
     }
-    return occluded(o, d, t_max);
+    return shadow_trans(o, d, t_max, allow_glass);
 }
 
 // The shadow opacity of the catcher at p for one sample: 1 - (light received) / (light received without the scene), estimated with
 // the control variate 1 - E_occ / E_ground = X (1 - V) / E_ground summed over the two light samples (X = lum(L) cos / p, the
-// irradiance estimate of a light sample, V its visibility; E_ground = F.stage.w is exact), clamped to [0, 1] per sample. Exactly 0
-// where nothing occludes the lights.
+// irradiance estimate of a light sample, V its transmittance; E_ground = F.stage.w is exact), clamped to [0, 1] per sample.
 fn catcher_shadow(px: vec2<u32>, p: vec3<f32>, sidx: u32, rays: ptr<function, u32>) -> f32 {
     let n = vec3<f32>(0.0, 0.0, 1.0);
     let o_sh = offset_ray(p, n);
@@ -85,8 +86,9 @@ fn catcher_shadow(px: vec2<u32>, p: vec3<f32>, sidx: u32, rays: ptr<function, u3
             continue;
         }
         *rays += 1u;
-        if (occluded(o_sh, ls.wi, BIG)) {
-            occl += lum(ls.le) * ls.wi.z / ls.pdf;
+        let vis = lum(shadow_trans(o_sh, ls.wi, BIG, true));
+        if (vis < 1.0) {
+            occl += (1.0 - vis) * lum(ls.le) * ls.wi.z / ls.pdf;
         }
     }
     // per sample in [0, 1]: one estimate can exceed 1 (or the background would go negative); the clamp biases only partly
@@ -129,58 +131,97 @@ fn clamp_indirect(c: vec3<f32>, depth: u32, data_faithful: bool) -> vec3<f32> {
     return select(c, c * (cap / mx), mx > cap);
 }
 
-// Direct light of one light at a vertex: a sample of the light, a shadow ray, MIS against the BSDF density. `which` is 0 for
-// the sun, 1 for the environment. Both lights are sampled at every vertex (no selection between them, so a plane lit by the
-// sun and the sky has no noise from the choice of light); their densities carry no selection probability. A rough dielectric
-// lobe receives its reflection only (light from the other side would have to pass through the body).
-fn nee_light(px: vec2<u32>, which: u32, s: Surf, bs: Basis, wo_l: vec3<f32>, alb: vec3<f32>, lobe: Lobe, depth: u32, sidx: u32, rays: ptr<function, u32>) -> vec3<f32> {
-    let u = rand4(px, sidx, 16u * depth + 1u + which, F.cfg.z);
-    var ls: LightSample;
-    if (which == 0u) {
-        if (!has_sun()) {
-            return vec3<f32>(0.0);
-        }
-        ls = sample_sun(u.xy);
-    } else {
-        if (!has_env()) {
-            return vec3<f32>(0.0);
-        }
-        ls = sample_env(s.ns, u.xy);
-    }
-    let cos_n = dot(ls.wi, s.ns);
-    if (ls.pdf <= 0.0 || cos_n <= 0.0 || dot(ls.wi, s.ng) <= 0.0) {
+// Direct light at a vertex for both sun (which == 0) and environment (which == 1).
+// For transmissive Standard materials (0 < trans < 1), evaluates the exact mixture expectation of the
+// standard base BRDF (weight 1 - p_tr) and rough dielectric reflection (weight p_tr) using the same shadow ray.
+fn nee_direct(
+    px: vec2<u32>,
+    s: Surf,
+    bs: Basis,
+    wo_l: vec3<f32>,
+    alb: vec3<f32>,
+    mat: Mat,
+    diffuse_depth: u32,
+    max_depth: u32,
+    bounce_dim: u32,
+    sidx: u32,
+    rays: ptr<function, u32>,
+) -> vec3<f32> {
+    if (mat.kind != 0u) {
         return vec3<f32>(0.0);
     }
-    *rays += 1u;
+    let has_trans = mat.trans > 0.0;
+    let p_tr = select(0.0, (1.0 - mat.metallic) * mat.trans, has_trans);
+    let smooth_diel = has_trans && alpha_of(mat.rough) <= 2.5e-3;
+    let w_std = 1.0 - p_tr;
+    if (w_std <= 0.0 && smooth_diel) {
+        return vec3<f32>(0.0);
+    }
+    var mat_std = mat;
+    if (has_trans) {
+        mat_std.metallic = min(mat.metallic / max(1.0 - p_tr, 1.0e-6), 1.0);
+    }
+    let eta = select(1.0 / mat.ior, mat.ior, s.front);
+    var ecomp = 1.0;
+    if (has_trans && !smooth_diel && p_tr > 0.0) {
+        ecomp = diel_albedo(mat, s.front, wo_l.z);
+    }
     let o_sh = offset_ray(s.p_shadow, s.ng);
-    let skip_test = (which == 0u && flag(FLAG_NO_SHADOW)) || (which == 1u && flag(FLAG_NO_AO));
-    if (!skip_test && occluded_all(o_sh, ls.wi, BIG)) {
-        return vec3<f32>(0.0);
+    var total = vec3<f32>(0.0);
+    for (var which = 0u; which < 2u; which++) {
+        let u = rand4(px, sidx, 16u * bounce_dim + 1u + which, F.cfg.z);
+        var ls: LightSample;
+        if (which == 0u) {
+            if (!has_sun()) {
+                continue;
+            }
+            ls = sample_sun(u.xy);
+        } else {
+            if (!has_env()) {
+                continue;
+            }
+            ls = sample_env(s.ns, u.xy);
+        }
+        let cos_n = dot(ls.wi, s.ns);
+        if (ls.pdf <= 0.0 || cos_n <= 0.0 || dot(ls.wi, s.ng) <= 0.0) {
+            continue;
+        }
+        *rays += 1u;
+        let skip_test = (which == 0u && flag(FLAG_NO_SHADOW)) || (which == 1u && flag(FLAG_NO_AO));
+        let allow_glass = (which == 0u) || (max_depth == 1u && diffuse_depth == 0u);
+        var tr_sh = vec3<f32>(1.0);
+        if (!skip_test) {
+            tr_sh = shadow_trans_all(o_sh, ls.wi, BIG, allow_glass);
+            if (max3(tr_sh) <= 0.0) {
+                continue;
+            }
+        }
+        if (vol_on() && vol_secondary()) {
+            tr_sh = tr_sh * vol_transmittance(o_sh, ls.wi, BIG, u.z);
+            if (max3(tr_sh) <= 0.0) {
+                continue;
+            }
+        }
+        let wi_l = to_local(bs, ls.wi);
+        var cos_eff = cos_n;
+        if (!flag(FLAG_FLAT) && dot(s.ns, s.ng) < 0.9999) {
+            cos_eff *= shadow_terminator(s.ng, s.ns, ls.wi);
+        }
+        var contrib = vec3<f32>(0.0);
+        if (w_std > 0.0) {
+            let f_s = bsdf_eval(mat_std, alb, wo_l, wi_l);
+            let pb_s = bsdf_pdf(mat_std, alb, wo_l, wi_l);
+            let w_s = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + pb_s * pb_s, 1.0e-30), 1.0, ls.delta);
+            contrib += w_std * f_s * (w_s / ls.pdf);
+        }
+        if (p_tr > 0.0 && !smooth_diel) {
+            let fp = diel_refl(mat, wo_l, wi_l, eta, ecomp);
+            let w_d = select(ls.pdf * ls.pdf / max(ls.pdf * ls.pdf + fp.y * fp.y, 1.0e-30), 1.0, ls.delta);
+            contrib += p_tr * vec3<f32>(fp.x) * (w_d / ls.pdf);
+        }
+        total += contrib * tr_sh * ls.le * cos_eff;
     }
-    let wi_l = to_local(bs, ls.wi);
-    var f: vec3<f32>;
-    var pb: f32;
-    if (lobe.diel) {
-        let fp = diel_refl(s.mat, wo_l, wi_l, lobe.eta, lobe.ecomp);
-        f = vec3<f32>(fp.x);
-        pb = fp.y;
-    } else {
-        f = bsdf_eval(s.mat, alb, wo_l, wi_l);
-        pb = bsdf_pdf(s.mat, alb, wo_l, wi_l);
-    }
-    if (vol_on() && vol_secondary()) {
-        var vr = vrng_seed(px, sidx, 0x00ee0000u + 4u * depth + which);
-        f = f * vol_transmittance(o_sh, ls.wi, BIG, &vr);
-    }
-    var cos_eff = cos_n;
-    if (!flag(FLAG_FLAT) && dot(s.ns, s.ng) < 0.9999) {
-        cos_eff *= shadow_terminator(s.ng, s.ns, ls.wi);
-    }
-    if (ls.delta) {
-        return f * ls.le * cos_eff / ls.pdf;
-    }
-    let w = ls.pdf * ls.pdf / (ls.pdf * ls.pdf + pb * pb);
-    return f * ls.le * (cos_eff * w / ls.pdf);
+    return total;
 }
 
 struct Result {
@@ -189,10 +230,8 @@ struct Result {
     clipped: bool,
 }
 
-// The volume in front of the first surface (or of the background) over a sample: display-referred radiance `l` of the camera
-// segment and its transmittance `tr`. The surface result is seen through it, and the coverage becomes the opacity
-// 1 - tr (+ tr where a surface is hit): the caller's compositing over the background then gives L + T L_bg, and an
-// optically thick emission-absorption region shows the transfer-function color exactly.
+// The volume/foreground in front of the surface (or of the background) over a sample: display-referred radiance `l`
+// and its transmittance `tr`.
 fn vol_composite(r: Result, l: vec3<f32>, tr: f32) -> Result {
     var o = r;
     o.rgb = l + tr * r.rgb;
@@ -200,145 +239,112 @@ fn vol_composite(r: Result, l: vec3<f32>, tr: f32) -> Result {
     return o;
 }
 
-// One path sample. Returns display-referred linear RGB (exposure applied) and whether the camera ray hit geometry.
-fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: ptr<function, u32>) -> Result {
-    var res: Result;
-    res.rgb = vec3<f32>(0.0);
-    res.hit = 0.0;
-    res.clipped = false;
+// Traces a secondary path continuation (starting from bounce >= 1) and returns scene-referred radiance.
+fn trace_bounce(
+    px: vec2<u32>,
+    sidx: u32,
+    o_in: vec3<f32>,
+    d_in: vec3<f32>,
+    beta_in: vec3<f32>,
+    eta_scale_in: f32,
+    medium_in: vec3<f32>,
+    prev_delta_in: bool,
+    prev_pdf_in: f32,
+    prev_ns_in: vec3<f32>,
+    diffuse_depth_in: u32,
+    bounce_in: u32,
+    passed_trans_in: bool,
+    rays: ptr<function, u32>,
+) -> vec3<f32> {
     let seed = F.cfg.z;
     let max_depth = F.cfg.x;
+    let max_bounces = select(max_depth, max_depth + 6u, max_depth < 16u);
     let data_faithful = flag(FLAG_DATA_FAITHFUL);
     let flat_mode = flag(FLAG_FLAT);
     var o = o_in;
     var d = d_in;
-    var beta = vec3<f32>(1.0);
-    var l_sum = vec3<f32>(0.0);
-    var depth = 0u;
+    var beta = beta_in;
+    var eta_scale = eta_scale_in;
+    var medium = medium_in;
+    var prev_delta = prev_delta_in;
+    var prev_pdf = prev_pdf_in;
+    var prev_ns = prev_ns_in;
+    var diffuse_depth = diffuse_depth_in;
+    var bounce = bounce_in;
+    var passed_trans = passed_trans_in;
     var passes = 0u;
-    var prev_delta = true;
-    var prev_pdf = 0.0;
-    var prev_ns = vec3<f32>(0.0, 0.0, 1.0);
-    var eta_scale = 1.0;
-    var prim_cmap = false;
-    var prim_alb = vec3<f32>(1.0);
-    // volume of the camera segment (display-referred) and its transmittance
-    var vf_l = vec3<f32>(0.0);
-    var vf_tr = 1.0;
-    // absorption coefficient of the dielectric the path is inside [1 / render unit] (Beer-Lambert, e.g. water)
-    var medium = vec3<f32>(0.0);
+    var l_sum = vec3<f32>(0.0);
+
     loop {
+        if (max3(beta) <= 0.0) {
+            break;
+        }
         *rays += 1u;
-        let h = intersect_all(o, d, depth == 0u);
-        // Beer-Lambert inside an absorbing dielectric (a path that escapes from inside one is absorbed)
+        let h = intersect_all(o, d, false);
         if (any(medium > vec3<f32>(0.0))) {
             if (h.kind == NONE) {
                 beta = vec3<f32>(0.0);
             } else {
                 beta = beta * exp(-medium * h.t);
             }
+            if (max3(beta) <= 0.0) {
+                break;
+            }
         }
-        // the volume along this segment: always for the camera ray, for the later segments when it acts on secondary rays
-        // (a ray that passes through a partly transparent surface continues with a new segment: `passes` keeps the random
-        // streams of the segments apart, so their transmittances are independent and their product unbiased)
-        if (vol_on() && (depth == 0u || vol_secondary())) {
+        if (vol_on() && vol_secondary()) {
             let t_seg = select(h.t, BIG, h.kind == NONE);
-            let vs = vol_segment(o, d, t_seg, px, sidx, depth + 64u * passes, true, rays);
-            if (depth == 0u) {
-                // data-faithful: the emission is display-referred (the legend color for an opaque region); cinematic: radiance
-                vf_l += vf_tr * (vs.le * select(F.light.z, 1.0, data_faithful) + vs.ss * F.light.z);
-                vf_tr *= vs.tr;
-            } else {
-                l_sum += clamp_indirect(beta * (vs.le + vs.ss), depth, data_faithful);
-                beta = beta * vs.tr;
+            let vs = vol_segment(o, d, t_seg, px, sidx, bounce + 64u * passes, true, false, rays);
+            l_sum += clamp_indirect(beta * (vs.le + vs.ss), bounce, data_faithful);
+            beta = beta * vs.tr;
+            if (max3(beta) <= 0.0) {
+                break;
             }
         }
         if (h.kind == NONE) {
-            if (depth == 0u) {
-                // camera ray escapes: the environment when it is the background (scene-referred, exposure applied as for the
-                // surfaces), else the background color is composited by the caller
-                if (F.stage2.y > 0.5) {
-                    res.rgb = env_lookup(d) * F.light.z;
-                    res.hit = 1.0;
-                }
-                return vol_composite(res, vf_l, vf_tr);
-            }
-            // escape: environment and sun disc, weighted against the light sampling of the previous vertex
             if (has_env()) {
                 var w = 1.0;
                 if (!prev_delta) {
                     let pl = F.light.y * env_pdf(prev_ns, d);
                     w = prev_pdf * prev_pdf / max(prev_pdf * prev_pdf + pl * pl, 1.0e-30);
                 }
-                l_sum += clamp_indirect(beta * env_lookup(d) * w, depth, data_faithful);
+                l_sum += clamp_indirect(beta * env_lookup(d) * w, bounce, data_faithful);
             }
-            if (has_sun() && F.sun_dir.w > 0.0 && in_sun_disc(d)) {
+            if (has_sun() && F.sun_dir.w > 0.0 && in_sun_disc(d) && !passed_trans) {
                 var w = 1.0;
                 if (!prev_delta) {
                     let pl = sun_pdf();
                     w = prev_pdf * prev_pdf / max(prev_pdf * prev_pdf + pl * pl, 1.0e-30);
                 }
-                l_sum += clamp_indirect(beta * F.sun_rad.rgb * w, depth, data_faithful);
+                l_sum += clamp_indirect(beta * F.sun_rad.rgb * w, bounce, data_faithful);
             }
             break;
         }
-        if (h.kind == KIND_GROUND && ground_mode() == 2u) {
-            // the shadow catcher (camera rays only): the background darkened by the shadow ratio. With the environment as the
-            // background the pixel is that, opaque; else it is black with the shadow opacity as coverage, which the caller's
-            // compositing turns into background * (1 - opacity) (and the linear image carries the opacity in alpha).
-            let p = o + h.t * d;
-            if (d.z < 0.0) {
-                let sh = catcher_shadow(px, vec3<f32>(p.x, p.y, F.stage.y), sidx, rays);
-                if (F.stage2.y > 0.5) {
-                    res.rgb = env_lookup(d) * F.light.z * (1.0 - sh);
-                    res.hit = 1.0;
-                } else {
-                    res.rgb = vec3<f32>(0.0);
-                    res.hit = sh;
-                }
-            }
-            return vol_composite(res, vf_l, vf_tr);
-        }
         var s = fetch_surface(h, o, d);
-        // Result slices (no_shadow) are visible to camera rays only: secondary rays pass straight
-        // through so slices never cast indirect/AO shadows or block sky light.
-        if (depth > 0u && s.no_shadow && passes < 64u) {
+        if (s.no_shadow && passes < 64u) {
             passes += 1u;
             o = offset_ray(s.p, -s.ng);
             continue;
         }
-        // a smooth-shading normal that faces away from the viewer (silhouettes of coarse meshes) would make the local wo.z <= 0
-        // and kill the path (a black rim): shade with the geometric normal there
         if (dot(-d, s.ns) <= 1.0e-6) {
             s.ns = s.ng;
         }
-        // coverage: the ray continues through the surface with probability 1 - opacity
         if (s.opacity < 1.0 && passes < 64u) {
-            let ur = rand4(px, sidx, 16u * depth + 8u + (passes & 3u), seed).x;
-            passes += 1u;
-            if (ur >= s.opacity) {
+            if (s.unlit || (s.cmap && data_faithful && flat_mode) || s.mat.kind == 2u) {
+                if (s.mat.kind == 2u) {
+                    l_sum += clamp_indirect(beta * s.opacity * s.mat.emit, bounce, data_faithful);
+                }
+                beta = beta * (1.0 - s.opacity);
+                if (max3(beta) <= 1.0e-5) {
+                    break;
+                }
+                passes += 1u;
                 o = offset_ray(s.p, -s.ng);
                 continue;
             }
         }
-        if (depth == 0u) {
-            res.hit = 1.0;
-            g_pos = s.p;
-            g_val = s.val;
-            g_nrm = s.ns;
-            g_id = f32((h.kind << 16u) | s.mat_id);
-            g_alb = select(vec3<f32>(1.0), s.albedo, s.mat.kind == 0u);
-            g_scalar = select(0.0, 1.0, s.cmap && data_faithful && s.mat.kind == 0u && !s.unlit && !flat_mode);
-        }
         if (s.mat.kind == 2u) {
-            l_sum += clamp_indirect(beta * s.mat.emit, depth, data_faithful); // emitters are hit by BSDF sampling only (weight 1)
+            l_sum += clamp_indirect(beta * s.mat.emit, bounce, data_faithful);
             break;
-        }
-        if (s.unlit && depth == 0u) {
-            // colors that are not shaded: final in the data-faithful modes; in cinematic mode they pass the view transform
-            // like every other pixel (the accumulation holds the mean per pixel, not per surface)
-            res.rgb = s.albedo;
-            return vol_composite(res, vf_l, vf_tr);
         }
         var alb = s.albedo;
         var mat = s.mat;
@@ -346,31 +352,52 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             mat.kind = 0u;
             mat.spec = false;
             mat.metallic = 0.0;
-            // the legend stays true: no transmission, emission, diffuse roughness or edge tint on colormapped surfaces (textures are not read for them)
             mat.trans = 0.0;
             mat.emit = vec3<f32>(0.0);
             mat.diffuse_rough = 0.0;
             mat.edge_tint = vec3<f32>(1.0);
             if (data_faithful) {
-                if (depth == 0u) {
-                    prim_cmap = true;
-                    prim_alb = s.albedo;
-                    if (flat_mode) {
-                        res.rgb = s.albedo; // flat variant: the legend color on every face
-                        return vol_composite(res, vf_l, vf_tr);
-                    }
-                    alb = vec3<f32>(1.0); // white proxy: the path gives the achromatic shading S
-                } else {
-                    alb = vec3<f32>(lum(s.albedo)); // no hue of the field bleeds onto other surfaces
-                }
+                alb = vec3<f32>(lum(s.albedo));
             }
         }
-        // emission of a standard surface (both sides): found by the BSDF samples only (no light sampling of emitters), weight 1
-        if (mat.kind == 0u && max3(mat.emit) > 0.0) {
-            l_sum += clamp_indirect(beta * mat.emit, depth, data_faithful);
+        let can_bounce = bounce < max_bounces && !(diffuse_depth >= max_depth && (diffuse_depth > 0u || (mat.kind == 0u && mat.trans <= 0.0)));
+        var did_dir = false;
+        if (s.opacity < 1.0 && passes < 64u) {
+            if (mat.kind == 0u && max3(mat.emit) > 0.0) {
+                l_sum += clamp_indirect(beta * s.opacity * mat.emit, bounce, data_faithful);
+            }
+            if (can_bounce && mat.kind == 0u) {
+                let bs_tr = make_basis(s.ns);
+                let wo_tr = to_local(bs_tr, -d);
+                let nee_tr = nee_direct(px, s, bs_tr, wo_tr, alb, mat, diffuse_depth, max_depth, bounce, sidx, rays);
+                l_sum += clamp_indirect(beta * s.opacity * nee_tr, bounce, data_faithful);
+            }
+            did_dir = true;
+            let ur = rand4(px, sidx, 16u * bounce + 8u + (passes & 7u), seed).x;
+            passes += 1u;
+            if (ur >= s.opacity || !can_bounce) {
+                if (!can_bounce) {
+                    beta = beta * (1.0 - s.opacity);
+                }
+                if (max3(beta) <= 1.0e-5) {
+                    break;
+                }
+                o = offset_ray(s.p, -s.ng);
+                continue;
+            }
         }
-        // a transmissive material: the rough dielectric lobe with probability (1 - metallic) transmission (one-sample estimate of
-        // the mixture), else the standard material with the metallic share of what remains
+        if (!did_dir && mat.kind == 0u && max3(mat.emit) > 0.0) {
+            l_sum += clamp_indirect(beta * mat.emit, bounce, data_faithful);
+        }
+        if (!can_bounce) {
+            break;
+        }
+        let bs = make_basis(s.ns);
+        let wo_l = to_local(bs, -d);
+        if (!did_dir && mat.kind == 0u) {
+            let nee_sum = nee_direct(px, s, bs, wo_l, alb, mat, diffuse_depth, max_depth, bounce, sidx, rays);
+            l_sum += clamp_indirect(beta * nee_sum, bounce, data_faithful);
+        }
         var lobe: Lobe;
         lobe.diel = false;
         lobe.eta = 1.0;
@@ -378,7 +405,7 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
         var smooth_diel = false;
         if (mat.kind == 0u && mat.trans > 0.0) {
             let p_tr = (1.0 - mat.metallic) * mat.trans;
-            let us = rand4(px, sidx, 16u * depth + 12u, seed).x;
+            let us = rand4(px, sidx, 16u * bounce + 12u, seed).x;
             if (us < p_tr) {
                 lobe.diel = true;
                 lobe.eta = select(1.0 / mat.ior, mat.ior, s.front);
@@ -387,31 +414,20 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                 mat.metallic = min(mat.metallic / max(1.0 - p_tr, 1.0e-6), 1.0);
             }
         }
-        s.mat = mat;
-        if (depth >= max_depth) {
-            break; // beyond the last vertex: only emitters and the environment count (handled above)
-        }
-        let bs = make_basis(s.ns);
-        let wo_l = to_local(bs, -d);
         if (lobe.diel && !smooth_diel) {
             lobe.ecomp = diel_albedo(mat, s.front, wo_l.z);
         }
-        if (mat.kind == 0u && !smooth_diel) {
-            let nee_sum = nee_light(px, 0u, s, bs, wo_l, alb, lobe, depth, sidx, rays) + nee_light(px, 1u, s, bs, wo_l, alb, lobe, depth, sidx, rays);
-            l_sum += clamp_indirect(beta * nee_sum, depth, data_faithful);
-        }
-        // continue the path
-        let u = rand4(px, sidx, 16u * depth, seed);
-        // Pass (u.x, u.y) as the 2D direction sample so VNDF / cosine hemisphere use the (0, m, 2)-net pair and u.z for lobe / Fresnel selection.
+        let u = rand4(px, sidx, 16u * bounce, seed);
         let u_bsdf = vec3<f32>(u.z, u.x, u.y);
         var wi_w: vec3<f32>;
         var new_delta = false;
+        var is_refr = false;
         if (lobe.diel && smooth_diel) {
-            // smooth transmissive: delta reflection / refraction (exact Fresnel), the refracted light tinted by the base color
             let g = glass_sample(wo_l, s.front, mat.ior, u.x);
             if (g.wi.z < 0.0) {
                 medium = vec3<f32>(0.0);
                 beta = beta * alb;
+                is_refr = true;
             }
             wi_w = to_world(bs, g.wi);
             beta = beta * g.w;
@@ -425,18 +441,18 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             }
             if (!ds.refl) {
                 medium = vec3<f32>(0.0);
+                is_refr = true;
             }
             wi_w = to_world(bs, ds.wi);
             beta = beta * ds.w;
             eta_scale = eta_scale * ds.eta2;
             prev_pdf = ds.pdf;
-            // a refracted ray has no light sample on its side: an emitter it reaches counts with weight 1
             new_delta = !ds.refl;
         } else if (mat.kind == 1u) {
             let g = glass_sample(wo_l, s.front, mat.ior, u.x);
             if (g.wi.z < 0.0) {
-                // refraction: into the dielectric from the outside, or out of it
                 medium = select(vec3<f32>(0.0), hit_absorption(h), s.front);
+                is_refr = true;
             }
             wi_w = to_world(bs, g.wi);
             beta = beta * g.w;
@@ -452,13 +468,18 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             beta = beta * (bsmp.f * (bsmp.wi.z / bsmp.pdf));
             prev_pdf = bsmp.pdf;
         }
+        if (is_refr && diffuse_depth > 0u) {
+            passed_trans = true;
+        }
+        if (!is_refr) {
+            diffuse_depth += 1u;
+        }
         prev_delta = new_delta;
         prev_ns = s.ns;
         o = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
         d = wi_w;
-        depth += 1u;
-        if (depth >= 3u) {
-            // Russian roulette (the eta scale keeps glass interiors alive)
+        bounce += 1u;
+        if (bounce >= F.cfg.w) {
             let p = clamp(max3(beta) * eta_scale, 0.05, 1.0);
             if (u.w >= p) {
                 break;
@@ -466,16 +487,361 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             beta = beta / p;
         }
     }
-    var rgb = l_sum * F.light.z;
-    if (prim_cmap) {
-        // The clamp acts per sample, so the pixel converges to E[min(S, S_max)] rather than min(E[S], S_max); with the default
-        // key light S <= 0.976 < S_max and nothing is clipped (the clipped-sample counter reports when it happens).
-        let s_val = F.light.z * lum(l_sum);
-        res.clipped = s_val > F.light.w;
-        rgb = prim_alb * min(s_val, F.light.w);
+    return l_sum;
+}
+
+// One path sample. Returns display-referred linear RGB (exposure applied) and coverage.
+// Primary semi-transparent slices and Fresnel reflection/refraction are split/composited deterministically.
+fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: ptr<function, u32>) -> Result {
+    var res: Result;
+    res.rgb = vec3<f32>(0.0);
+    res.hit = 0.0;
+    res.clipped = false;
+    let seed = F.cfg.z;
+    let max_depth = F.cfg.x;
+    let data_faithful = flag(FLAG_DATA_FAITHFUL);
+    let flat_mode = flag(FLAG_FLAT);
+    var o = o_in;
+    let d = d_in;
+    var passes = 0u;
+    var vf_l = vec3<f32>(0.0);
+    var vf_tr = 1.0;
+    var fg_l = vec3<f32>(0.0);
+    var fg_tr = 1.0;
+    var fg_open = true;
+    var g_best_w = -1.0;
+    var g_shaded_hits = 0u;
+
+    loop {
+        *rays += 1u;
+        let h = intersect_all(o, d, true);
+        if (vol_on()) {
+            let t_seg = select(h.t, BIG, h.kind == NONE);
+            let vs = vol_segment(o, d, t_seg, px, sidx, 64u * passes, true, true, rays);
+            let v_rad = vs.le * select(F.light.z, 1.0, data_faithful) + vs.ss * F.light.z;
+            vf_l += vf_tr * v_rad;
+            vf_tr *= vs.tr;
+            if (V.tf.z <= 0.0 && fg_open) {
+                fg_l += fg_tr * v_rad;
+                fg_tr *= vs.tr;
+            } else if (V.tf.z > 0.0) {
+                fg_open = false;
+            }
+            if (vf_tr <= 1.0e-5) {
+                res.rgb = vf_l;
+                res.hit = 1.0;
+                g_fg_l = fg_l;
+                g_fg_w = fg_tr;
+                return res;
+            }
+        }
+        if (h.kind == NONE) {
+            if (F.stage2.y > 0.5) {
+                res.rgb = env_lookup(d) * F.light.z;
+                res.hit = 1.0;
+            }
+            let out = vol_composite(res, vf_l, vf_tr);
+            if (g_shaded_hits > 1u || (g_shaded_hits == 1u && F.stage2.y > 0.5)) {
+                g_alb = vec3<f32>(1.0);
+                g_scalar = 0.0;
+            }
+            g_fg_l = fg_l;
+            g_fg_w = max(out.hit - (1.0 - fg_tr), 0.0);
+            return out;
+        }
+        if (h.kind == KIND_GROUND && ground_mode() == 2u) {
+            let p = o + h.t * d;
+            if (d.z < 0.0) {
+                let sh = catcher_shadow(px, vec3<f32>(p.x, p.y, F.stage.y), sidx, rays);
+                if (F.stage2.y > 0.5) {
+                    res.rgb = env_lookup(d) * F.light.z * (1.0 - sh);
+                    res.hit = 1.0;
+                } else {
+                    res.rgb = vec3<f32>(0.0);
+                    res.hit = sh;
+                }
+            }
+            let out = vol_composite(res, vf_l, vf_tr);
+            g_id = -1.0;
+            g_fg_l = fg_l;
+            g_fg_w = 0.0;
+            return out;
+        }
+        var s = fetch_surface(h, o, d);
+        if (dot(-d, s.ns) <= 1.0e-6) {
+            s.ns = s.ng;
+        }
+        let op = clamp(s.opacity, 0.0, 1.0);
+        if (op <= 0.0 && passes < 64u) {
+            passes += 1u;
+            o = offset_ray(s.p, -s.ng);
+            continue;
+        }
+        let is_unlit_or_flat = s.unlit || (s.cmap && data_faithful && flat_mode);
+        let is_emissive = s.mat.kind == 2u;
+        let opaque_hit = op >= 0.9999 || passes >= 64u;
+        if (is_unlit_or_flat || is_emissive) {
+            let layer_rgb = select(s.albedo, s.mat.emit * F.light.z, is_emissive);
+            if (!opaque_hit) {
+                vf_l += vf_tr * op * layer_rgb;
+                vf_tr *= (1.0 - op);
+                if (fg_open) {
+                    fg_l += fg_tr * op * layer_rgb;
+                    fg_tr *= (1.0 - op);
+                }
+                if (vf_tr <= 1.0e-5) {
+                    res.rgb = vf_l;
+                    res.hit = 1.0;
+                    g_fg_l = fg_l;
+                    g_fg_w = fg_tr;
+                    return res;
+                }
+                passes += 1u;
+                o = offset_ray(s.p, -s.ng);
+                continue;
+            }
+            g_shaded_hits += 1u;
+            if (vf_tr >= 1.0e-3 && vf_tr > g_best_w) {
+                g_best_w = vf_tr;
+                g_pos = s.p;
+                g_val = s.val;
+                g_nrm = s.ns;
+                g_id = f32((h.kind << 16u) | s.mat_id);
+                g_alb = select(vec3<f32>(1.0), s.albedo, s.mat.kind == 0u);
+                g_scalar = select(0.0, 1.0, s.cmap && data_faithful);
+            }
+            res.rgb = layer_rgb;
+            res.hit = 1.0;
+            let out = vol_composite(res, vf_l, vf_tr);
+            if (g_shaded_hits > 1u) {
+                g_alb = vec3<f32>(1.0);
+                g_scalar = 0.0;
+            }
+            g_fg_l = fg_l;
+            g_fg_w = max(out.hit - (1.0 - fg_tr), 0.0);
+            return out;
+        }
+
+        // Shaded surface (Standard or Glass)
+        fg_open = false;
+        var alb = s.albedo;
+        var mat = s.mat;
+        let prim_cmap = s.cmap && data_faithful;
+        if (s.cmap) {
+            mat.kind = 0u;
+            mat.spec = false;
+            mat.metallic = 0.0;
+            mat.trans = 0.0;
+            mat.emit = vec3<f32>(0.0);
+            mat.diffuse_rough = 0.0;
+            mat.edge_tint = vec3<f32>(1.0);
+            if (data_faithful) {
+                alb = vec3<f32>(1.0);
+            }
+        }
+        let w_layer = select(vf_tr * op, vf_tr, opaque_hit);
+        g_shaded_hits += 1u;
+        let is_smooth_refr = (mat.kind == 1u) || (mat.kind == 0u && mat.trans > 0.0 && alpha_of(mat.rough) <= 2.5e-3);
+        if (vf_tr >= 1.0e-3 && w_layer > g_best_w) {
+            g_best_w = w_layer;
+            g_pos = s.p;
+            g_val = s.val;
+            g_nrm = s.ns;
+            g_id = f32((h.kind << 16u) | s.mat_id);
+            if (mat.kind == 1u || (mat.kind == 0u && mat.trans > 0.0)) {
+                g_alb = vec3<f32>(1.0);
+                g_scalar = select(0.0, -1.0, is_smooth_refr);
+            } else {
+                g_alb = s.albedo;
+                g_scalar = select(0.0, 1.0, prim_cmap);
+            }
+        }
+
+        let bs = make_basis(s.ns);
+        let wo_l = to_local(bs, -d);
+        var l_sum = vec3<f32>(0.0);
+        if (mat.kind == 0u && max3(mat.emit) > 0.0) {
+            l_sum += mat.emit;
+        }
+        if (mat.kind == 0u) {
+            l_sum += nee_direct(px, s, bs, wo_l, alb, mat, 0u, max_depth, 0u, sidx, rays);
+        }
+
+        let u = rand4(px, sidx, 64u * passes, seed);
+        if (!opaque_hit) {
+            // Semi-transparent shaded layer (e.g., shaded cut slice / isosurface / translucent CAD):
+            // direct illumination is deterministic; indirect bounce is traced for significant layers.
+            if (mat.kind == 0u && (passes < 4u || w_layer >= 0.02)) {
+                var mat_b = mat;
+                var do_diel = false;
+                if (mat.trans > 0.0) {
+                    let p_tr = (1.0 - mat.metallic) * mat.trans;
+                    if (u.z < p_tr) {
+                        do_diel = true;
+                    } else {
+                        mat_b.metallic = min(mat.metallic / max(1.0 - p_tr, 1.0e-6), 1.0);
+                    }
+                }
+                if (do_diel && is_smooth_refr) {
+                    let g = glass_sample(wo_l, s.front, mat.ior, u.x);
+                    let wi_w = to_world(bs, g.wi);
+                    let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                    let b_col = select(vec3<f32>(1.0), alb, g.wi.z < 0.0) * g.w;
+                    l_sum += trace_bounce(px, sidx, o_b, wi_w, b_col, g.eta2, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
+                } else if (do_diel) {
+                    let eta = select(1.0 / mat.ior, mat.ior, s.front);
+                    let ecomp = diel_albedo(mat, s.front, wo_l.z);
+                    let ds = diel_sample(mat, alb, wo_l, eta, ecomp, vec3<f32>(u.z, u.x, u.y));
+                    if (ds.ok) {
+                        let wi_w = to_world(bs, ds.wi);
+                        let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                        l_sum += trace_bounce(px, sidx, o_b, wi_w, ds.w, ds.eta2, vec3<f32>(0.0), !ds.refl, ds.pdf, s.ns, select(0u, 1u, ds.refl), 1u, false, rays);
+                    }
+                } else {
+                    let bsmp = bsdf_sample(mat_b, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
+                    if (bsmp.ok) {
+                        let wi_w = to_world(bs, bsmp.wi);
+                        let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                        l_sum += trace_bounce(px, sidx, o_b, wi_w, bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, s.ns, 1u, 1u, false, rays);
+                    }
+                }
+            }
+            var layer_rgb = l_sum * F.light.z;
+            if (prim_cmap) {
+                let s_val = F.light.z * lum(l_sum);
+                res.clipped = res.clipped || (s_val > F.light.w);
+                layer_rgb = s.albedo * min(s_val, F.light.w);
+            }
+            vf_l += vf_tr * op * layer_rgb;
+            vf_tr *= (1.0 - op);
+            if (vf_tr <= 1.0e-5) {
+                res.rgb = vf_l;
+                res.hit = 1.0;
+                if (g_shaded_hits > 1u) {
+                    g_alb = vec3<f32>(1.0);
+                    g_scalar = 0.0;
+                }
+                g_fg_l = fg_l;
+                g_fg_w = fg_tr;
+                return res;
+            }
+            passes += 1u;
+            o = offset_ray(s.p, -s.ng);
+            continue;
+        }
+
+        // Opaque or fully covering (op == 1) primary surface: split reflection/refraction & transmissive lobes at depth == 0.
+        if (mat.kind == 1u) {
+            let eta = select(1.0 / mat.ior, mat.ior, s.front);
+            let ci = max(wo_l.z, 1.0e-6);
+            let fr = fresnel_dielectric(ci, eta);
+            if (fr > 1.0e-6) {
+                let d_r = to_world(bs, vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z));
+                let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(d_r, s.ng) > 0.0));
+                l_sum += trace_bounce(px, sidx, o_r, d_r, vec3<f32>(fr), 1.0, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
+            }
+            if (1.0 - fr > 1.0e-6) {
+                let st2 = (1.0 - ci * ci) / (eta * eta);
+                if (st2 < 1.0) {
+                    let ct = sqrt(max(1.0 - st2, 0.0));
+                    let d_t = to_world(bs, vec3<f32>(-wo_l.x / eta, -wo_l.y / eta, -ct));
+                    let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(d_t, s.ng) > 0.0));
+                    let med = select(vec3<f32>(0.0), hit_absorption(h), s.front);
+                    l_sum += trace_bounce(px, sidx, o_t, d_t, vec3<f32>((1.0 - fr) / (eta * eta)), eta * eta, med, true, 1.0, s.ns, 0u, 1u, false, rays);
+                }
+            }
+        } else if (mat.trans > 0.0) {
+            let p_tr = (1.0 - mat.metallic) * mat.trans;
+            let w_std = 1.0 - p_tr;
+            if (w_std > 1.0e-6) {
+                var mat_std = mat;
+                mat_std.metallic = min(mat.metallic / max(1.0 - p_tr, 1.0e-6), 1.0);
+                let bsmp = bsdf_sample(mat_std, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
+                if (bsmp.ok) {
+                    let wi_w = to_world(bs, bsmp.wi);
+                    let o_s = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                    l_sum += trace_bounce(px, sidx, o_s, wi_w, w_std * bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, s.ns, 1u, 1u, false, rays);
+                }
+            }
+            if (p_tr > 1.0e-6) {
+                let eta = select(1.0 / mat.ior, mat.ior, s.front);
+                if (is_smooth_refr) {
+                    let ci = max(wo_l.z, 1.0e-6);
+                    let fr = fresnel_dielectric(ci, eta);
+                    if (fr > 1.0e-6) {
+                        let d_r = to_world(bs, vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z));
+                        let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(d_r, s.ng) > 0.0));
+                        l_sum += trace_bounce(px, sidx, o_r, d_r, vec3<f32>(p_tr * fr), 1.0, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
+                    }
+                    if (1.0 - fr > 1.0e-6) {
+                        let st2 = (1.0 - ci * ci) / (eta * eta);
+                        if (st2 < 1.0) {
+                            let ct = sqrt(max(1.0 - st2, 0.0));
+                            let d_t = to_world(bs, vec3<f32>(-wo_l.x / eta, -wo_l.y / eta, -ct));
+                            let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(d_t, s.ng) > 0.0));
+                            l_sum += trace_bounce(px, sidx, o_t, d_t, alb * (p_tr * (1.0 - fr) / (eta * eta)), eta * eta, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
+                        }
+                    }
+                } else {
+                    let a = alpha_of(mat.rough);
+                    let ecomp = diel_albedo(mat, s.front, wo_l.z);
+                    let wm = sample_vndf(wo_l, a, u.xy);
+                    let c = dot(wo_l, wm);
+                    if (c > 0.0 && wo_l.z > 0.0) {
+                        let fr = fresnel_dielectric(min(c, 1.0), eta);
+                        let lo = ggx_lambda(wo_l.z, a);
+                        let g1 = 1.0 / (1.0 + lo);
+                        let dwo = g1 * ggx_d(wm.z, a) / wo_l.z;
+                        let wi_r = 2.0 * c * wm - wo_l;
+                        if (wi_r.z > 0.0 && fr > 1.0e-6) {
+                            let wi_w = to_world(bs, wi_r);
+                            let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                            let w_r = p_tr * fr * (1.0 + lo) / (1.0 + lo + ggx_lambda(wi_r.z, a)) / ecomp;
+                            let pdf_r = dwo * 0.25 * fr;
+                            l_sum += trace_bounce(px, sidx, o_r, wi_w, vec3<f32>(w_r), 1.0, vec3<f32>(0.0), false, pdf_r, s.ns, 1u, 1u, false, rays);
+                        }
+                        let st2 = (1.0 - c * c) / (eta * eta);
+                        if (st2 < 1.0 && (1.0 - fr) > 1.0e-6) {
+                            let ct = sqrt(1.0 - st2);
+                            let wi_t = -wo_l / eta + (c / eta - ct) * wm;
+                            if (wi_t.z < 0.0) {
+                                let wi_w = to_world(bs, wi_t);
+                                let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                                let g2_g1 = (1.0 + lo) / (1.0 + lo + ggx_lambda(max(-wi_t.z, 1.0e-7), a));
+                                let w_t = alb * (p_tr * (1.0 - fr) * g2_g1 / (ecomp * eta * eta));
+                                l_sum += trace_bounce(px, sidx, o_t, wi_w, w_t, eta * eta, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let bsmp = bsdf_sample(mat, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
+            if (bsmp.ok) {
+                let wi_w = to_world(bs, bsmp.wi);
+                let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                l_sum += trace_bounce(px, sidx, o_b, wi_w, bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, s.ns, 1u, 1u, false, rays);
+            }
+        }
+
+        var rgb = l_sum * F.light.z;
+        if (prim_cmap) {
+            let s_val = F.light.z * lum(l_sum);
+            res.clipped = res.clipped || (s_val > F.light.w);
+            rgb = s.albedo * min(s_val, F.light.w);
+        }
+        res.rgb = rgb;
+        res.hit = 1.0;
+        break;
     }
-    res.rgb = rgb;
-    return vol_composite(res, vf_l, vf_tr);
+    let out = vol_composite(res, vf_l, vf_tr);
+    if (g_shaded_hits > 1u) {
+        g_alb = vec3<f32>(1.0);
+        g_scalar = 0.0;
+    }
+    g_fg_l = fg_l;
+    g_fg_w = max(out.hit - (1.0 - fg_tr), 0.0);
+    return out;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -503,6 +869,8 @@ fn pt_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var rays = 0u;
     g_id = -1.0;
+    g_fg_l = vec3<f32>(0.0);
+    g_fg_w = 0.0;
     var r = radiance(px, o, d, sidx, &rays);
     var bad = 0u;
     if (is_bad(r.rgb.x) || is_bad(r.rgb.y) || is_bad(r.rgb.z)) {
@@ -510,10 +878,15 @@ fn pt_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         bad = 1u;
     }
     let idx = px.y * F.img.x + px.x;
-    if (flag(FLAG_LIVE) && T.smp.y == 1u) {
-        rayio[3u * idx] = vec4<f32>(g_pos, g_val);
-        rayio[3u * idx + 1u] = vec4<f32>(g_nrm, g_id);
-        rayio[3u * idx + 2u] = vec4<f32>(g_alb, g_scalar);
+    if (flag(FLAG_LIVE)) {
+        if (T.smp.y == 1u) {
+            rayio[4u * idx] = vec4<f32>(g_pos, g_val);
+            rayio[4u * idx + 1u] = vec4<f32>(g_nrm, g_id);
+            rayio[4u * idx + 2u] = vec4<f32>(g_alb, g_scalar);
+            rayio[4u * idx + 3u] = vec4<f32>(g_fg_l, g_fg_w);
+        } else {
+            rayio[4u * idx + 3u] = rayio[4u * idx + 3u] + vec4<f32>(g_fg_l, g_fg_w);
+        }
     }
     accum[idx] = accum[idx] + vec4<f32>(r.rgb, r.hit);
     atomicAdd(&counters[0], rays);

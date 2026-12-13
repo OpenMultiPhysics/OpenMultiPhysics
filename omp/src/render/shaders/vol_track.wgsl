@@ -6,13 +6,11 @@
 //   12 vol_major  (texture_3d<f32>, r32float) one majorant of sigma_t per brick of 8^3 cells [1 / render unit]; 0 = empty
 //   13 V          (uniform) grid placement in render space, transfer table, flags; also the render-space radius [m per render unit]
 //
-// Estimators: delta (Woodcock) tracking, Woodcock et al. (1965). Free flights are sampled against the brick majorant
-// through a 3D DDA over the bricks (Amanatides & Woo 1987), restarted at every brick boundary (exponential flights are
-// memoryless). A tentative collision at x is real with probability sigma_t(x) / majorant; a ray that reaches the end of the
-// segment without a real collision contributes transmittance 1, one that has a real collision 0 (binary estimator of
-// T = exp(-int sigma_t), unbiased while the majorant bounds sigma_t in every brick). The first real collision also carries
-// the emission, (1 - albedo) C(x) (collision estimator of int T sigma_a C dt), and, with probability albedo, the
-// single-scatter event with next-event estimation.
+// Estimators: brick-DDA stratified QMC exponential quadrature (Amanatides & Woo 1987; Max 1995; Burley 2020) over
+// non-empty bricks (maj > 0). Emission-absorption integrates exp(-tau) and (1 - exp(-tau)) (1 - albedo) C(x) directly
+// along stratified sub-cell intervals; single scattering (albedo > 0) selects one scatter point along the segment via
+// weighted reservoir sampling (Chao 1982) proportional to the collision density T(t) sigma_t(t) and evaluates next-event
+// estimation with continuous marched volume transmittance.
 
 struct VolU {
     lo: vec4<f32>,   // xyz: lower corner of the grid (render space); w: 1 when there is a volume
@@ -30,9 +28,7 @@ struct VolU {
 
 const VOL_FLAG_ON: u32 = 1u;
 const VOL_FLAG_SECONDARY: u32 = 2u;
-// Bound on the tentative collisions of one walk (keeps a dispatch short in optically thick media; the walk then stops,
-// which only matters beyond an optical depth of several hundred majorant units).
-const VOL_MAX_COLLISIONS: u32 = 4096u;
+// Maximum brick steps along one segment.
 const VOL_MAX_STEPS: u32 = 4096u;
 
 fn vol_on() -> bool {
@@ -163,9 +159,8 @@ fn dda_step(s: ptr<function, Dda>) -> bool {
 
 // ---------------------------------------------------------------------------------------------------- estimators
 
-// Delta-tracking transmittance along o + t d, t in [0, t_max]: 1 when the ray crosses the segment without a real collision,
-// else 0, so the mean over samples is T (unbiased while the majorant bounds sigma_t in every brick).
-fn vol_transmittance(o: vec3<f32>, d: vec3<f32>, t_max: f32, rng: ptr<function, u32>) -> f32 {
+// Brick-DDA stratified exponential transmittance along o + t d, t in [0, t_max].
+fn vol_transmittance(o: vec3<f32>, d: vec3<f32>, t_max: f32, u_jit: f32) -> f32 {
     if (!vol_on()) {
         return 1.0;
     }
@@ -173,23 +168,22 @@ fn vol_transmittance(o: vec3<f32>, d: vec3<f32>, t_max: f32, rng: ptr<function, 
     if (tb.x >= tb.y) {
         return 1.0;
     }
+    let t_span = tb.y - tb.x;
+    let dt_target = max(vmin3(V.h.xyz), t_span / 96.0);
     var dda = dda_init(o, d, tb.x);
     var t = tb.x;
-    var coll = 0u;
+    var tau = 0.0;
     for (var it = 0u; it < VOL_MAX_STEPS; it++) {
         let t_exit = max(min(vmin3(dda.t_next), tb.y), t);
         let maj = textureLoad(vol_major, dda.cell, 0).r;
-        if (maj > 0.0) {
-            loop {
-                t -= log(1.0 - vrng_next(rng)) / maj;
-                if (t >= t_exit) {
-                    break;
-                }
-                coll += 1u;
-                if (vrng_next(rng) < min(vol_medium(o + t * d).a / maj, 1.0)) {
-                    return 0.0; // a real collision
-                }
-                if (coll >= VOL_MAX_COLLISIONS) {
+        if (maj > 0.0 && t_exit > t) {
+            let lb = t_exit - t;
+            let n_steps = clamp(u32(ceil(lb / dt_target)), 1u, 64u);
+            let dt = lb / f32(n_steps);
+            for (var k = 0u; k < n_steps; k++) {
+                let t_mid = t + (f32(k) + u_jit) * dt;
+                tau += vol_medium(o + t_mid * d).a * dt;
+                if (tau > 11.5) {
                     return 0.0;
                 }
             }
@@ -199,7 +193,7 @@ fn vol_transmittance(o: vec3<f32>, d: vec3<f32>, t_max: f32, rng: ptr<function, 
             break;
         }
     }
-    return 1.0;
+    return exp(-tau);
 }
 
 // Henyey-Greenstein phase function for the angle between the propagation directions in and out: cos = dot(-wi, wo), with
@@ -211,18 +205,19 @@ fn hg_phase(wo: vec3<f32>, wi: vec3<f32>, g: f32) -> f32 {
 }
 
 // Single-scattered radiance at p toward wo: next-event estimation of the sun and of the environment (uniform: the sphere
-// sampled uniformly; map: its importance sampling), shadow rays tested against the geometry and delta-tracked through the
-// volume. The path ends here (single scattering), so no MIS is needed.
+// sampled uniformly; map: its importance sampling), shadow rays tested against geometry (shadow_trans) and marched
+// through the volume. The path ends here (single scattering), so no MIS is needed.
 fn vol_inscatter(p: vec3<f32>, wo: vec3<f32>, px: vec2<u32>, sidx: u32, depth: u32, rng: ptr<function, u32>, rays: ptr<function, u32>) -> vec3<f32> {
     var l = vec3<f32>(0.0);
     let g = V.tf.w;
-    let u = rand4(px, sidx, 16u * depth + 12u, F.cfg.z);
+    let u = rand4(px, sidx, 0x00ef0000u + (depth & 0xffffu), F.cfg.z);
     if (has_sun()) {
         let ls = sample_sun(u.xy);
         if (ls.pdf > 0.0) {
             *rays += 1u;
-            if (!occluded(p, ls.wi, BIG)) {
-                l += ls.le * (hg_phase(wo, ls.wi, g) * vol_transmittance(p, ls.wi, BIG, rng) / ls.pdf);
+            let gtr = shadow_trans(p, ls.wi, BIG, true);
+            if (any(gtr > vec3<f32>(0.0))) {
+                l += ls.le * gtr * (hg_phase(wo, ls.wi, g) * vol_transmittance(p, ls.wi, BIG, vrng_next(rng)) / ls.pdf);
             }
         }
     }
@@ -245,8 +240,9 @@ fn vol_inscatter(p: vec3<f32>, wo: vec3<f32>, px: vec2<u32>, sidx: u32, depth: u
         }
         if (pdf > 0.0) {
             *rays += 1u;
-            if (!occluded(p, wi, BIG)) {
-                l += le * (hg_phase(wo, wi, g) * vol_transmittance(p, wi, BIG, rng) / pdf);
+            let gtr = shadow_trans(p, wi, BIG, false);
+            if (any(gtr > vec3<f32>(0.0))) {
+                l += le * gtr * (hg_phase(wo, wi, g) * vol_transmittance(p, wi, BIG, vrng_next(rng)) / pdf);
             }
         }
     }
@@ -254,15 +250,15 @@ fn vol_inscatter(p: vec3<f32>, wo: vec3<f32>, px: vec2<u32>, sidx: u32, depth: u
 }
 
 struct VolSeg {
-    tr: f32,         // transmittance of the segment (delta-tracking estimate: 1, or 0 after a real collision)
-    le: vec3<f32>,   // emitted radiance reaching the start of the segment (collision estimator)
-    ss: vec3<f32>,   // single-scattered radiance (next-event estimation at the real collision)
+    tr: f32,         // transmittance of the segment
+    le: vec3<f32>,   // emitted radiance reaching the start of the segment
+    ss: vec3<f32>,   // single-scattered radiance (next-event estimation via weighted reservoir sampling)
 }
 
 // The volume along the segment o + t d, t in [0, t_max]: transmittance, emission and (when want_ss and the albedo is
-// positive) single scattering. The walk ends at the first real collision, where it adds the emission (1 - albedo) C(x) and
-// scatters with probability albedo: the expected values are T, int T sigma_a C dt and int T sigma_s L_in dt.
-fn vol_segment(o: vec3<f32>, d: vec3<f32>, t_max: f32, px: vec2<u32>, sidx: u32, depth: u32, want_ss: bool, rays: ptr<function, u32>) -> VolSeg {
+// positive) single scattering. Marches non-empty bricks with stratified QMC sub-cell steps (`fine` uses finer stepping
+// for primary camera rays).
+fn vol_segment(o: vec3<f32>, d: vec3<f32>, t_max: f32, px: vec2<u32>, sidx: u32, depth: u32, want_ss: bool, fine: bool, rays: ptr<function, u32>) -> VolSeg {
     var r: VolSeg;
     r.tr = 1.0;
     r.le = vec3<f32>(0.0);
@@ -274,42 +270,61 @@ fn vol_segment(o: vec3<f32>, d: vec3<f32>, t_max: f32, px: vec2<u32>, sidx: u32,
     if (tb.x >= tb.y) {
         return r;
     }
-    var rng = vrng_seed(px, sidx, 0x00ff0000u + 4u * depth);
+    let t_span = tb.y - tb.x;
+    let h_min = vmin3(V.h.xyz);
+    let dt_target = select(max(h_min, t_span / 96.0), max(0.5 * h_min, t_span / 256.0), fine);
+    let u0 = rand4(px, sidx, 0x00ff0000u + (depth & 0xffffu), F.cfg.z).x;
     let albedo = V.tf.z;
+    let do_ss = want_ss && albedo > 0.0;
+    var rng = 0u;
+    if (do_ss) {
+        rng = vrng_seed(px, sidx, 0x00ff0000u + 4u * depth);
+    }
+    var w_sum = 0.0;
+    var scatter_p = o;
     var dda = dda_init(o, d, tb.x);
     var t = tb.x;
-    var coll = 0u;
     for (var it = 0u; it < VOL_MAX_STEPS; it++) {
         let t_exit = max(min(vmin3(dda.t_next), tb.y), t);
         let maj = textureLoad(vol_major, dda.cell, 0).r;
-        if (maj > 0.0) {
-            loop {
-                t -= log(1.0 - vrng_next(&rng)) / maj;
-                if (t >= t_exit) {
-                    break;
-                }
-                coll += 1u;
-                let p = o + t * d;
+        if (maj > 0.0 && t_exit > t) {
+            let lb = t_exit - t;
+            let n_steps = clamp(u32(ceil(lb / dt_target)), 1u, 128u);
+            let dt = lb / f32(n_steps);
+            for (var k = 0u; k < n_steps; k++) {
+                let t_mid = t + (f32(k) + u0) * dt;
+                let p = o + t_mid * d;
                 let m = vol_medium(p);
-                if (vrng_next(&rng) < min(m.a / maj, 1.0)) {
-                    // a real collision: emission with the absorption fraction, scattering with probability albedo
-                    r.tr = 0.0;
-                    r.le = (1.0 - albedo) * m.rgb;
-                    if (want_ss && albedo > 0.0 && vrng_next(&rng) < albedo) {
-                        r.ss = vol_inscatter(p, -d, px, sidx, depth, &rng, rays);
+                let tau = m.a * dt;
+                if (tau > 0.0) {
+                    let ex = exp(-tau);
+                    let a = select(1.0 - ex, tau * (1.0 - 0.5 * tau), tau < 1.0e-4);
+                    let w = r.tr * a;
+                    r.le += w * (1.0 - albedo) * m.rgb;
+                    if (do_ss) {
+                        w_sum += w;
+                        if (vrng_next(&rng) * w_sum < w) {
+                            scatter_p = p;
+                        }
                     }
-                    return r;
+                    r.tr *= ex;
+                    if (r.tr < 1.0e-5) {
+                        r.tr = 0.0;
+                        break;
+                    }
                 }
-                if (coll >= VOL_MAX_COLLISIONS) {
-                    r.tr = 0.0;
-                    return r;
-                }
+            }
+            if (r.tr <= 0.0) {
+                break;
             }
         }
         t = t_exit;
         if (t >= tb.y || !dda_step(&dda)) {
             break;
         }
+    }
+    if (do_ss && w_sum > 0.0) {
+        r.ss = (w_sum * albedo) * vol_inscatter(scatter_p, -d, px, sidx, depth, &rng, rays);
     }
     return r;
 }

@@ -9,8 +9,7 @@
 //! measured time of the dispatches so that none of them takes much longer than [`PtOptions::target_dispatch_ms`].
 
 use super::accel::BuildQuality;
-use super::device::{DeviceOptions, RenderDevice};
-use super::gpu_caps::DeviceWant;
+use super::device::RenderDevice;
 use super::project::Cam;
 use super::pt_rq::{RqPipes, RqScene};
 use super::pt_scene::{self, DataLayout, HdriCdf, LightDerived, MaterialKind, NONE, PtBuildStats, PtCpu, PtGeometry, PtLighting, assemble_data, cmap_lut, comp_tables, linear_to_srgb};
@@ -236,6 +235,7 @@ const FLAG_TRANSPARENT: u32 = 16;
 const FLAG_LIVE: u32 = 32;
 const FLAG_NO_SHADOW: u32 = 64;
 const FLAG_NO_AO: u32 = 128;
+const FLAG_TRANSMISSIVE: u32 = 256;
 
 const _: () = assert!(FRAME_SIZE == 304);
 
@@ -271,6 +271,7 @@ struct SceneSig {
     materials: Vec<pt_scene::PtMaterial>,
     lut: Vec<[f32; 3]>,
     volume: bool,
+    volume_scattering: bool,
     hdri: Option<Arc<pt_scene::HdriMap>>,
     textures: Vec<Arc<pt_scene::TexImage>>,
     /// floats of the texture records
@@ -283,6 +284,7 @@ impl SceneSig {
             materials: geom.materials.clone(),
             lut: cmap_lut(geom.cmap),
             volume: geom.volume.is_some(),
+            volume_scattering: geom.volume.as_ref().is_some_and(|v| v.albedo > 0.0),
             hdri: match &lighting.env {
                 pt_scene::Environment::Hdri(m) => Some(m.clone()),
                 _ => None,
@@ -385,6 +387,10 @@ impl PtScene {
     pub fn has_volume(&self) -> bool {
         self.sig.volume
     }
+    /// The scene has a single-scattering participating medium (albedo > 0).
+    pub fn has_scattering_volume(&self) -> bool {
+        self.sig.volume_scattering
+    }
     /// Records the rebuild of the T2 acceleration structures after [`PathTracer::update_scene`] refitted the scene (nothing without T2
     /// or without a refit since the last call). Not submitted: the caller's submission carries it.
     pub fn record_updates(&mut self, rd: &RenderDevice, enc: &mut wgpu::CommandEncoder) {
@@ -452,7 +458,7 @@ pub struct PtLiveTargets {
     pub h: u32,
     /// per pixel `vec4<f32>`: rgb sum of the samples of the frame, number of samples whose camera ray hit a surface
     pub accum: wgpu::Buffer,
-    /// two G-buffers (this frame and the last one alternate), three `vec4<f32>` per pixel (see [`PathTracer::encode_live`])
+    /// two G-buffers (this frame and the last one alternate), four `vec4<f32>` per pixel (see [`PathTracer::encode_live`])
     pub gbuf: [wgpu::Buffer; 2],
     counters: wgpu::Buffer,
     frame: wgpu::Buffer,
@@ -480,15 +486,15 @@ impl PtLiveTargets {
         let (w, h) = (w.max(1), h.max(1));
         let px = w as u64 * h as u64;
         let max = rd.caps.limits.max_storage_buffer_binding_size.min(rd.caps.limits.max_buffer_size);
-        if 48 * px > max {
-            return Err(format!("live render: the G-buffer of {w} x {h} pixels ({} B) is larger than the storage binding limit of {max} B", 48 * px));
+        if 64 * px > max {
+            return Err(format!("live render: the G-buffer of {w} x {h} pixels ({} B) is larger than the storage binding limit of {max} B", 64 * px));
         }
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         Ok(PtLiveTargets {
             w,
             h,
             accum: buffer_empty(rd, "pt live accum", rw, 16 * px),
-            gbuf: [buffer_empty(rd, "pt live gbuf 0", rw, 48 * px), buffer_empty(rd, "pt live gbuf 1", rw, 48 * px)],
+            gbuf: [buffer_empty(rd, "pt live gbuf 0", rw, 64 * px), buffer_empty(rd, "pt live gbuf 1", rw, 64 * px)],
             counters: buffer_empty(rd, "pt live counters", rw, 16),
             frame: buffer_empty(rd, "pt live frame", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, FRAME_SIZE),
             tiles: buffer_empty(rd, "pt live tiles", wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, 64 * SLOT),
@@ -543,10 +549,8 @@ pub fn shared() -> Result<Arc<PathTracer>, String> {
     {
         return Ok(pt.clone());
     }
-    // ray queries are requested when the adapter reports them (T2 is the automatic choice, `OMP_RENDER_NO_RQ=1` forces T1)
-    let opts = DeviceOptions { want: DeviceWant { mesh_shaders: false, ray_queries: true, timestamps: false }, label: "omp-render pt", ..Default::default() };
-    let rd = RenderDevice::create(&opts).map_err(|e| e.to_string())?;
-    let pt = Arc::new(PathTracer::new(Arc::new(rd))?);
+    let rd = super::device::shared_device().map_err(|e| e.to_string())?;
+    let pt = Arc::new(PathTracer::new(rd)?);
     *slot = Some(pt.clone());
     Ok(pt)
 }
@@ -838,9 +842,9 @@ impl PathTracer {
     ///
     /// The accumulation buffer `t.accum` is cleared and receives the sum of `f.spp` samples (`rgb`, and in `a` the number of samples
     /// whose camera ray hit a surface); sample indices run from `f.sample0`, so the noise differs between frames. The first sample
-    /// of the frame also writes the G-buffer of its first hit to `t.gbuf[f.gbuf_index]`: three `vec4<f32>` per pixel, (position in
-    /// render space, field value), (shading normal, id; -1 without a hit) and (albedo, 1 when the shading is the scalar of the
-    /// data-faithful colormap pipeline). `f.opts.live` is set by this call. One compute pass per sample, tiles of `opts.tile` pixels.
+    /// of the frame also writes the G-buffer of its primary hit to `t.gbuf[f.gbuf_index]`: four `vec4<f32>` per pixel, (position in
+    /// render space, field value), (shading normal, id; -1 without a hit), (albedo, scalar flag) and (foreground radiance, background weight).
+    /// `f.opts.live` is set by this call. One compute pass per sample, tiles of `opts.tile` pixels.
     pub fn encode_live(&self, enc: &mut wgpu::CommandEncoder, t: &mut PtLiveTargets, f: &PtLiveFrame, ts: Option<wgpu::ComputePassTimestampWrites<'_>>) -> Result<(), String> {
         let rd = &self.rd;
         if f.camera.width != t.w || f.camera.height != t.h {
@@ -903,6 +907,9 @@ impl PathTracer {
         }
         if sc.cpu.has_transparent {
             flags |= FLAG_TRANSPARENT;
+        }
+        if sc.cpu.has_transmissive {
+            flags |= FLAG_TRANSMISSIVE;
         }
         if o.live {
             flags |= FLAG_LIVE;
@@ -1390,7 +1397,7 @@ impl PathTracer {
         let mut enc = rd.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt aux") });
         self.encode_live(&mut enc, &mut t, &PtLiveFrame { scene: sc, camera: cam, opts: &o, tier, sample0: 0, spp: 1, gbuf_index: 0 }, None)?;
         rd.queue.submit([enc.finish()]);
-        let bytes = read_buffer(rd, &t.gbuf[0], 48 * w as u64 * h as u64)?;
+        let bytes = read_buffer(rd, &t.gbuf[0], 64 * w as u64 * h as u64)?;
         let errors = rd.take_errors();
         if !errors.is_empty() {
             return Err(format!("device errors during the auxiliary render: {}", errors.join("; ")));
@@ -1401,7 +1408,7 @@ impl PathTracer {
         let (mut albedo, mut normal) = (vec![0.0f32; 3 * n], vec![0.0f32; 3 * n]);
         let (mut depth, mut value) = (vec![f32::INFINITY; n], vec![f32::NAN; n]);
         for i in 0..n {
-            let p = &g[12 * i..12 * i + 12];
+            let p = &g[16 * i..16 * i + 16];
             if p[7] < 0.0 || !p[7].is_finite() {
                 continue;
             }

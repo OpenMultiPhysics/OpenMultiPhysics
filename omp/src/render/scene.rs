@@ -14,11 +14,25 @@ use super::project::{Cam, NEAR, Scene, Tri};
 use crate::assemble::{Anchor, LinkStyle, NodeSrc, TriSurf, Visual, qrot};
 use crate::run::Snapshot;
 use ecolor::Color32;
-use eframe::egui::Stroke;
 use emath::Pos2;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
+
+/// Line width and color for scene primitives, decoupled from `eframe::egui::Stroke`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    pub width: f32,
+    pub color: Color32,
+}
+
+impl Stroke {
+    pub const NONE: Self = Self { width: 0.0, color: Color32::TRANSPARENT };
+
+    pub const fn new(width: f32, color: Color32) -> Self {
+        Self { width, color }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
@@ -254,27 +268,14 @@ pub fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
 
 /// Blue → cyan → green → yellow → red colormap, t in [0, 1].
 pub fn colormap(t: f32) -> Color32 {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    let stops: [(f32, [f32; 3]); 5] = [(0.0, [0.19, 0.25, 0.75]), (0.25, [0.15, 0.65, 0.85]), (0.5, [0.35, 0.80, 0.35]), (0.75, [0.95, 0.80, 0.20]), (1.0, [0.85, 0.20, 0.15])];
-    for w in stops.windows(2) {
-        if t <= w[1].0 {
-            let s = (t - w[0].0) / (w[1].0 - w[0].0);
-            let c = [0, 1, 2].map(|i| ((w[0].1[i] + s * (w[1].1[i] - w[0].1[i])) * 255.0) as u8);
-            return Color32::from_rgb(c[0], c[1], c[2]);
-        }
-    }
-    Color32::from_rgb(217, 51, 38)
+    let [r, g, b] = crate::colormap::eval_rgb(crate::colormap::Colormap::Default, t as f64);
+    Color32::from_rgb(r, g, b)
 }
 
 /// Colormap `cmap` (None: the default blue-red map) at `t` in [0, 1].
 pub fn apply_cmap(cmap: Option<wbm::render::Colormap>, t: f32) -> Color32 {
-    match cmap {
-        Some(c) => {
-            let x = c.eval(t as f64);
-            Color32::from_rgb(x[0], x[1], x[2])
-        }
-        None => colormap(t),
-    }
+    let [r, g, b] = crate::colormap::eval_rgb(cmap.into(), t as f64);
+    Color32::from_rgb(r, g, b)
 }
 
 /// Node → triangle adjacency of a triangle mesh (compressed rows).
@@ -2558,13 +2559,10 @@ fn append_mag3d(
     let cm_a = |v: f32, a: u8| -> Color32 {
         let t = ((v - lo) * inv_span).clamp(0.0, 1.0);
         let c = match opts.cmap {
-            Some(cmap) => {
-                let x = cmap.eval(t as f64);
-                Color32::from_rgb(x[0], x[1], x[2])
-            }
+            Some(cmap) => apply_cmap(Some(cmap), t),
             None if field.signed() => {
-                let x = wbm::render::Colormap::Diverging.eval(0.08 + 0.84 * t as f64);
-                Color32::from_rgb(x[0], x[1], x[2])
+                let [r, g, b] = crate::colormap::eval_rgb(crate::colormap::Colormap::Diverging, 0.08 + 0.84 * t as f64);
+                Color32::from_rgb(r, g, b)
             }
             None => colormap(t),
         };

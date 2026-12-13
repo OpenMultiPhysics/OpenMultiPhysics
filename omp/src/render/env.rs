@@ -92,10 +92,10 @@ struct Bundled {
 
 /// CC0 maps from Poly Haven (THIRD_PARTY_NOTICES.md), 1024 x 512 Radiance HDR.
 static BUNDLED: [Bundled; 4] = [
-    Bundled { id: "studio", label: "Studio (Poly Haven studio_small_09)", bytes: include_bytes!("../../assets/hdri/studio_small_09_1k.hdr") },
-    Bundled { id: "overcast", label: "Overcast sky (Poly Haven kloofendal_overcast_puresky)", bytes: include_bytes!("../../assets/hdri/kloofendal_overcast_puresky_1k.hdr") },
-    Bundled { id: "sunny", label: "Clear noon sky with sun (Poly Haven qwantani_noon_puresky)", bytes: include_bytes!("../../assets/hdri/qwantani_noon_puresky_1k.hdr") },
-    Bundled { id: "industrial", label: "Industrial workshop (Poly Haven industrial_workshop_foundry)", bytes: include_bytes!("../../assets/hdri/industrial_workshop_foundry_1k.hdr") },
+    Bundled { id: "studio", label: "Studio (Poly Haven studio_small_09)", bytes: include_bytes!("../../../assets/hdri/studio_small_09_1k.hdr") },
+    Bundled { id: "overcast", label: "Overcast sky (Poly Haven kloofendal_overcast_puresky)", bytes: include_bytes!("../../../assets/hdri/kloofendal_overcast_puresky_1k.hdr") },
+    Bundled { id: "sunny", label: "Clear noon sky with sun (Poly Haven qwantani_noon_puresky)", bytes: include_bytes!("../../../assets/hdri/qwantani_noon_puresky_1k.hdr") },
+    Bundled { id: "industrial", label: "Industrial workshop (Poly Haven industrial_workshop_foundry)", bytes: include_bytes!("../../../assets/hdri/industrial_workshop_foundry_1k.hdr") },
 ];
 
 static BUNDLED_LIST: [(&str, &str); 4] = [

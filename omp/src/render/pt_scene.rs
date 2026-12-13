@@ -1248,6 +1248,7 @@ pub struct PtCpu {
     pub sphere_base: u32,
     pub capsule_base: u32,
     pub has_transparent: bool,
+    pub has_transmissive: bool,
     pub bvh: [FlatBvh; 3],
     pub stats: PtBuildStats,
     /// SAH cost of the three trees when they were built (a refit that doubles it asks for a rebuild)
@@ -1331,6 +1332,7 @@ impl PtCpu {
             vattr.push([pack_rgba(src.rgba), 0, src.mat & 0xffff, 0]);
         }
 
+        let has_transmissive = geom.materials.iter().any(|m| m.kind == MaterialKind::Glass || (m.kind == MaterialKind::Standard && m.transmission > 0.0));
         let max_depth = t_b.stats.max_depth.max(s_b.stats.max_depth).max(c_b.stats.max_depth);
         let sah = t_b.stats.sah_cost + s_b.stats.sah_cost + c_b.stats.sah_cost;
         let stats = PtBuildStats {
@@ -1359,6 +1361,7 @@ impl PtCpu {
             sphere_base,
             capsule_base,
             has_transparent,
+            has_transmissive,
             bvh: [t_b, s_b, c_b],
             stats,
             sah_built: sah,
@@ -1417,7 +1420,7 @@ impl PtCpu {
         // attributes of the triangles (original order)
         let (rec, _) = geom.tex_records();
         self.vattr[..4 * geom.tris.len()].par_chunks_mut(4).zip(geom.tris.par_iter()).zip(rec.par_iter()).for_each(|((out, t), r)| fill_tri_attr(out, t, *r));
-        let mut transparent = geom.tris.iter().any(|t| t.rgba.iter().any(|c| c[3] < 255));
+        let mut transparent = geom.tris.iter().any(|t| t.no_shadow || t.rgba.iter().any(|c| c[3] < 255));
         // sphere and capsule records
         let mut at = 0usize;
         for (slot, s) in self.spheres.iter().enumerate() {
@@ -1436,6 +1439,7 @@ impl PtCpu {
             self.vattr[self.prim_words as usize + n_s + slot] = [pack_rgba(src.rgba), 0, src.mat & 0xffff, 0];
         }
         self.has_transparent = transparent;
+        self.has_transmissive = geom.materials.iter().any(|m| m.kind == MaterialKind::Glass || (m.kind == MaterialKind::Standard && m.transmission > 0.0));
         let sah: f32 = self.bvh.iter().map(|b| b.stats.sah_cost).sum();
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         self.stats.sah_cost = sah;

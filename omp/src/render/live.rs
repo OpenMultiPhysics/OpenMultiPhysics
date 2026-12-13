@@ -37,7 +37,7 @@ const BLIT_BUF: &str = include_str!("shaders/enh_blit_buf.wgsl");
 const BLIT_TEX: &str = include_str!("shaders/enh_blit_tex.wgsl");
 
 /// Pixels the path tracer renders at most (a 1080p image): a larger window is traced smaller and the image is scaled up (the
-/// buffers of the tracer and the denoiser take 208 bytes per traced pixel).
+/// buffers of the tracer and the denoiser take 224 bytes per traced pixel).
 const MAX_TRACED_PX: f64 = 2.4e6;
 /// Multipliers of the resolution scale the adaptive mode steps through while the camera moves.
 const SCALE_STEPS: [f32; 3] = [1.0, 0.75, 0.5];
@@ -905,6 +905,7 @@ impl LiveRenderer {
         }
         let sc = tr.scene.as_ref().ok_or("live render: no scene")?;
         let has_volume = sc.has_volume();
+        let has_scattering_volume = sc.has_scattering_volume();
 
         // quality of this frame
         if let Some(ts) = self.ts.as_mut() {
@@ -964,8 +965,8 @@ impl LiveRenderer {
         if s.color_mode == ColorMode::Cinematic {
             flags |= denoise::FL_CINEMATIC;
         }
-        if has_volume {
-            // media have no albedo to divide out: the frames are shown as they are and the running mean averages them
+        if has_scattering_volume {
+            // scattering media have no deterministic foreground separation: the frames are shown as they are and the running mean averages them
             flags |= denoise::FL_RAW;
         } else if s.denoise {
             flags |= denoise::FL_DENOISE;
@@ -978,7 +979,7 @@ impl LiveRenderer {
         }
         let history_cap = if static_ { (s.max_spp.clamp(1, 1024)) as f32 } else { 12.0 };
         let alpha_min = if static_ { 1.0 / history_cap } else { 0.2 };
-        let refine_count = if has_volume { tr.refine } else { tr.refine.min(REFINE_WINDOW) };
+        let refine_count = if has_scattering_volume { tr.refine } else { tr.refine.min(REFINE_WINDOW) };
 
         let opts = PtOptions {
             spp,
@@ -1028,8 +1029,8 @@ impl LiveRenderer {
         }
         let note = if !tr.env_note.is_empty() {
             tr.env_note.clone()
-        } else if has_volume && s.denoise {
-            "the denoiser does not filter volumes".to_string()
+        } else if has_scattering_volume && s.denoise {
+            "the denoiser does not filter scattering volumes".to_string()
         } else {
             tr.note.clone()
         };
@@ -1132,7 +1133,7 @@ pub fn render_denoised(tracer: &PathTracer, denoiser: &Denoiser, sc: &PtScene, c
     if opts.mode == ColorMode::Cinematic {
         flags |= denoise::FL_CINEMATIC;
     }
-    if sc.has_volume() || !denoise {
+    if sc.has_scattering_volume() || !denoise {
         flags |= denoise::FL_RAW;
     } else {
         flags |= denoise::FL_DENOISE;

@@ -318,7 +318,7 @@ fn intersect_bvh(o: vec3<f32>, d: vec3<f32>) -> Hit {
     return hit;
 }
 
-// ---------------------------------------------------------------------------------------------------- translucent shadows
+// ---------------------------------------------------------------------------------------------------- translucent & transmissive shadows
 
 // Shadow opacity of triangle i0 (index of the original triangle) at barycentrics b: 0 when the
 // no-shadow bit (bit 21, result slice planes) is set, else the corner alphas of the vertex colors.
@@ -330,45 +330,208 @@ fn tri_alpha(i0: u32, b: vec3<f32>) -> f32 {
     return dot(b, vec3<f32>(f32(pk.x >> 24u), f32(pk.y >> 24u), f32(pk.z >> 24u))) / 255.0;
 }
 
-// Opacity of the sphere whose records start at prims[b], at the hit o + t d (the two octant colors may differ in alpha).
-fn sphere_alpha(b: u32, o: vec3<f32>, d: vec3<f32>, t: f32) -> f32 {
-    let cr = prims[b];
-    let q = prims[b + 1u];
-    let pk = bitcast<vec4<u32>>(prims[b + 2u]);
-    let nout = normalize(o + t * d - cr.xyz);
-    let vb = quat_rot(vec4<f32>(q.x, -q.y, -q.z, -q.w), nout);
-    let odd = (select(0u, 1u, vb.x < 0.0) ^ select(0u, 1u, vb.y < 0.0) ^ select(0u, 1u, vb.z < 0.0)) != 0u;
-    return f32(select(pk.x, pk.y, odd) >> 24u) / 255.0;
-}
-
-// Opacity of the capsule whose records start at prims[b].
-fn capsule_alpha(b: u32) -> f32 {
-    return f32(bitcast<u32>(prims[b + 2u].x) >> 24u) / 255.0;
-}
-
-// A shadow ray that meets a translucent surface is blocked with the probability alpha (the camera and BSDF rays continue through it
-// with probability 1 - alpha, so the two agree on average). The draw is a hash of the ray and the primitive: it does not depend on the
-// pixel, sample or tile, and independent hits multiply their transmittances. alpha >= 1 always blocks.
-fn shadow_blocks(o: vec3<f32>, d: vec3<f32>, alpha: f32, key: u32) -> bool {
+// Multiplicative RGB shadow transmittance of one hit (true when the shadow ray is fully blocked).
+// Alpha-blended surfaces attenuate by (1 - alpha); when `allow_glass` is true, Glass and transmissive
+// Standard surfaces transmit Fresnel-weighted light (and accumulate signed-chord Beer-Lambert absorption).
+fn mat_shadow_trans(
+    mat_id: u32,
+    alpha: f32,
+    rgb_lin: vec3<f32>,
+    is_cmap: bool,
+    d: vec3<f32>,
+    n_out: vec3<f32>,
+    t: f32,
+    chord: f32,
+    two_sided: bool,
+    allow_glass: bool,
+    tr: ptr<function, vec3<f32>>,
+    abs_tau: ptr<function, vec3<f32>>,
+) -> bool {
     if (alpha <= 0.0) {
         return false;
     }
-    if (alpha >= 0.9999) {
-        return true;
+    let base = F.offs0.x + mat_id * MAT_STRIDE;
+    let kind = u32(data[base] + 0.5);
+    let trans = data[base + 11u];
+    let is_glass = kind == 1u;
+    let is_trans = (kind == 0u && trans > 0.0 && !is_cmap);
+    if (!allow_glass || (!is_glass && !is_trans)) {
+        if (alpha >= 0.9999) {
+            *tr = vec3<f32>(0.0);
+            return true;
+        }
+        *tr = *tr * (1.0 - alpha);
+        return max3(*tr) <= 1.0e-4;
     }
-    let h1 = pcg4d(vec4<u32>(bitcast<u32>(o.x), bitcast<u32>(o.y), bitcast<u32>(o.z), key));
-    let h2 = pcg4d(h1 ^ vec4<u32>(bitcast<u32>(d.x), bitcast<u32>(d.y), bitcast<u32>(d.z), 0x5bd1e995u));
-    return u01(h2.x) < alpha;
+    let metallic = data[base + 1u];
+    let ior = max(data[base + 4u], 1.0e-4);
+    let p_tr = select((1.0 - metallic) * trans, 1.0, is_glass);
+    if (p_tr <= 0.0) {
+        if (alpha >= 0.9999) {
+            *tr = vec3<f32>(0.0);
+            return true;
+        }
+        *tr = *tr * (1.0 - alpha);
+        return max3(*tr) <= 1.0e-4;
+    }
+    let eta_ext = select(1.0 / ior, ior, ior >= 1.0);
+    let ci = max(abs(dot(d, n_out)), 1.0e-4);
+    let fr = fresnel_dielectric(ci, eta_ext);
+    let tint = select(rgb_lin, vec3<f32>(1.0), is_glass);
+    var t_face = (1.0 - alpha) + alpha * p_tr * (1.0 - fr) * tint;
+    if (two_sided && alpha >= 0.9999) {
+        t_face = t_face * (p_tr * (1.0 - fr) * tint);
+    }
+    *tr = *tr * t_face;
+    if (is_glass) {
+        let ka = vec3<f32>(data[base + 5u], data[base + 6u], data[base + 7u]) * F.stage2.x;
+        if (any(ka > vec3<f32>(0.0))) {
+            if (chord > 0.0) {
+                *abs_tau = *abs_tau + ka * chord;
+            } else {
+                let sgn = select(-1.0, 1.0, dot(d, n_out) > 0.0);
+                *abs_tau = *abs_tau + ka * (sgn * t);
+            }
+        }
+    }
+    return max3(*tr) <= 1.0e-4;
 }
 
-// Whether anything blocks the segment (0, t_max): no ordering, returns on the first blocking hit. When the scene has translucent
-// surfaces (FLAG_TRANSPARENT) each hit blocks with the probability of its opacity (shadow_blocks), for all three primitive kinds.
-fn occluded_kind(kind: u32, root: u32, o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f32>, wr: WRay, t_max: f32) -> bool {
+fn tri_shadow_hit(
+    i0: u32,
+    v0: vec3<f32>,
+    v1: vec3<f32>,
+    v2: vec3<f32>,
+    b: vec3<f32>,
+    d: vec3<f32>,
+    t: f32,
+    allow_glass: bool,
+    tr: ptr<function, vec3<f32>>,
+    abs_tau: ptr<function, vec3<f32>>,
+) -> bool {
+    let base = 4u * i0;
+    let pk = vattr[base + 3u];
+    if (((pk.w >> 21u) & 1u) != 0u) {
+        return false;
+    }
+    let c0 = unpack_rgba(pk.x);
+    var alpha = c0.w;
+    var rgb_lin = vec3<f32>(1.0);
+    let pmeta = pk.w;
+    let mat_id = pmeta & 0xffffu;
+    let is_cmap = ((pmeta >> 16u) & 1u) != 0u;
+    if (pk.y != pk.x || pk.z != pk.x) {
+        let c1 = unpack_rgba(pk.y);
+        let c2 = unpack_rgba(pk.z);
+        alpha = b.x * c0.w + b.y * c1.w + b.z * c2.w;
+        if (allow_glass && !is_cmap) {
+            rgb_lin = b.x * srgb_to_linear(c0.xyz) + b.y * srgb_to_linear(c1.xyz) + b.z * srgb_to_linear(c2.xyz);
+        }
+    } else if (allow_glass && !is_cmap) {
+        rgb_lin = srgb_to_linear(c0.xyz);
+    }
+    if (alpha <= 0.0) {
+        return false;
+    }
+    let a0 = vattr[base];
+    let a1 = vattr[base + 1u];
+    let a2 = vattr[base + 2u];
+    var n_out = b.x * bitcast<vec3<f32>>(a0.xyz) + b.y * bitcast<vec3<f32>>(a1.xyz) + b.z * bitcast<vec3<f32>>(a2.xyz);
+    let nl = length(n_out);
+    if (nl > 1.0e-6) {
+        n_out = n_out / nl;
+    } else {
+        let ng = cross(v1 - v0, v2 - v0);
+        n_out = ng / max(length(ng), 1.0e-30);
+    }
+    return mat_shadow_trans(mat_id, alpha, rgb_lin, is_cmap, d, n_out, t, 0.0, false, allow_glass, tr, abs_tau);
+}
+
+fn sphere_shadow_hit(
+    slot: u32,
+    pbase: u32,
+    o: vec3<f32>,
+    d: vec3<f32>,
+    t: f32,
+    allow_glass: bool,
+    tr: ptr<function, vec3<f32>>,
+    abs_tau: ptr<function, vec3<f32>>,
+) -> bool {
+    let b = pbase + 3u * slot;
+    let cr = prims[b];
+    let q = prims[b + 1u];
+    let pk = vattr[F.roots2.z + slot];
+    let p_hit = o + t * d;
+    let n_out = normalize(p_hit - cr.xyz);
+    let vb = quat_rot(vec4<f32>(q.x, -q.y, -q.z, -q.w), n_out);
+    let odd = (select(0u, 1u, vb.x < 0.0) ^ select(0u, 1u, vb.y < 0.0) ^ select(0u, 1u, vb.z < 0.0)) != 0u;
+    let c = unpack_rgba(select(pk.x, pk.y, odd));
+    let mat_id = pk.z & 0xffffu;
+    let enter = dot(d, n_out) < 0.0;
+    let chord = select(t, 2.0 * abs(dot(p_hit - cr.xyz, d)), enter);
+    let rgb_lin = select(vec3<f32>(1.0), srgb_to_linear(c.xyz), allow_glass);
+    return mat_shadow_trans(mat_id, c.w, rgb_lin, false, d, n_out, t, chord, enter, allow_glass, tr, abs_tau);
+}
+
+fn capsule_shadow_hit(
+    slot: u32,
+    pbase: u32,
+    o: vec3<f32>,
+    d: vec3<f32>,
+    t: f32,
+    pa: vec4<f32>,
+    pb: vec4<f32>,
+    allow_glass: bool,
+    tr: ptr<function, vec3<f32>>,
+    abs_tau: ptr<function, vec3<f32>>,
+) -> bool {
+    let pk = vattr[F.roots2.z + F.roots2.y + slot];
+    let p_hit = o + t * d;
+    let n_out = normalize(capsule_normal(p_hit, pa.xyz, pb.xyz, pa.w));
+    let c = unpack_rgba(pk.x);
+    let mat_id = pk.z & 0xffffu;
+    let enter = dot(d, n_out) < 0.0;
+    var chord = t;
+    if (enter) {
+        let ab = pb.xyz - pa.xyz;
+        let len = length(ab);
+        let ddotn = abs(dot(d, n_out));
+        if (len > 1.0e-6) {
+            let ax = ab / len;
+            let proj = dot(p_hit - pa.xyz, ax);
+            if (proj > 0.0 && proj < len) {
+                let du = dot(d, ax);
+                let dperp2 = max(1.0 - du * du, 1.0e-3);
+                chord = min(2.0 * pa.w * ddotn / dperp2, len + 2.0 * pa.w);
+            } else {
+                chord = 2.0 * pa.w * ddotn;
+            }
+        } else {
+            chord = 2.0 * pa.w * ddotn;
+        }
+    }
+    let rgb_lin = select(vec3<f32>(1.0), srgb_to_linear(c.xyz), allow_glass);
+    return mat_shadow_trans(mat_id, c.w, rgb_lin, false, d, n_out, t, chord, enter, allow_glass, tr, abs_tau);
+}
+
+// Accumulates shadow transmittance along (0, t_max) for one primitive kind (returns true if fully blocked).
+fn occluded_kind_tr(
+    kind: u32,
+    root: u32,
+    o: vec3<f32>,
+    d: vec3<f32>,
+    inv_d: vec3<f32>,
+    wr: WRay,
+    t_max: f32,
+    allow_glass: bool,
+    tr: ptr<function, vec3<f32>>,
+    abs_tau: ptr<function, vec3<f32>>,
+) -> bool {
     if (hit_aabb(nodes[root].bmin, nodes[root].bmax, o, inv_d, t_max) >= BIG) {
         return false;
     }
     let pbase = select(F.roots2.x, F.roots.w, kind == KIND_SPHERE);
-    let check_meta = (F.cfg.y & FLAG_TRANSPARENT) != 0u;
+    let check_meta = ((F.cfg.y & FLAG_TRANSPARENT) != 0u) || (allow_glass && ((F.cfg.y & FLAG_TRANSMISSIVE) != 0u));
     var stack: array<u32, STACK_N>;
     var sp = 0u;
     var ni = root;
@@ -377,12 +540,15 @@ fn occluded_kind(kind: u32, root: u32, o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f
         if (n.b != 0u) {
             for (var i = 0u; i < n.b; i++) {
                 let slot = n.a + i;
-                let key = slot ^ (kind << 28u);
                 if (kind == KIND_TRI) {
-                    let tr = tris[slot];
-                    let r = hit_tri(wr, tr.v0, tr.v1, tr.v2, 0.0, t_max);
+                    let t_rec = tris[slot];
+                    let r = hit_tri(wr, t_rec.v0, t_rec.v1, t_rec.v2, 0.0, t_max);
                     if (r.x > 0.0) {
-                        if (!check_meta || shadow_blocks(o, d, tri_alpha(tr.i0, r.yzw), key)) {
+                        if (!check_meta) {
+                            *tr = vec3<f32>(0.0);
+                            return true;
+                        }
+                        if (tri_shadow_hit(t_rec.i0, t_rec.v0, t_rec.v1, t_rec.v2, r.yzw, d, r.x, allow_glass, tr, abs_tau)) {
                             return true;
                         }
                     }
@@ -390,7 +556,11 @@ fn occluded_kind(kind: u32, root: u32, o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f
                     let cr = prims[pbase + 3u * slot];
                     let t = hit_sphere(o, d, cr.xyz, cr.w, 0.0, t_max);
                     if (t > 0.0) {
-                        if (!check_meta || shadow_blocks(o, d, sphere_alpha(pbase + 3u * slot, o, d, t), key)) {
+                        if (!check_meta) {
+                            *tr = vec3<f32>(0.0);
+                            return true;
+                        }
+                        if (sphere_shadow_hit(slot, pbase, o, d, t, allow_glass, tr, abs_tau)) {
                             return true;
                         }
                     }
@@ -399,7 +569,11 @@ fn occluded_kind(kind: u32, root: u32, o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f
                     let pb = prims[pbase + 3u * slot + 1u];
                     let t = hit_capsule(o, d, pa.xyz, pb.xyz, pa.w, 0.0, t_max);
                     if (t > 0.0) {
-                        if (!check_meta || shadow_blocks(o, d, capsule_alpha(pbase + 3u * slot), key)) {
+                        if (!check_meta) {
+                            *tr = vec3<f32>(0.0);
+                            return true;
+                        }
+                        if (capsule_shadow_hit(slot, pbase, o, d, t, pa, pb, allow_glass, tr, abs_tau)) {
                             return true;
                         }
                     }
@@ -415,14 +589,14 @@ fn occluded_kind(kind: u32, root: u32, o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f
         let l = ni + 1u;
         let rc = n.a;
         let tl = hit_aabb(nodes[l].bmin, nodes[l].bmax, o, inv_d, t_max);
-        let tr = hit_aabb(nodes[rc].bmin, nodes[rc].bmax, o, inv_d, t_max);
-        if (tl < BIG && tr < BIG) {
+        let t_r = hit_aabb(nodes[rc].bmin, nodes[rc].bmax, o, inv_d, t_max);
+        if (tl < BIG && t_r < BIG) {
             stack[sp] = rc;
             sp += 1u;
             ni = l;
         } else if (tl < BIG) {
             ni = l;
-        } else if (tr < BIG) {
+        } else if (t_r < BIG) {
             ni = rc;
         } else {
             if (sp == 0u) {
@@ -435,17 +609,23 @@ fn occluded_kind(kind: u32, root: u32, o: vec3<f32>, d: vec3<f32>, inv_d: vec3<f
     return false;
 }
 
-fn occluded_bvh(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
+fn shadow_trans_bvh(o: vec3<f32>, d: vec3<f32>, t_max: f32, allow_glass: bool) -> vec3<f32> {
     let inv_d = safe_inv_dir(d);
     let wr = wray_make(o, d);
-    if (F.roots.x != NONE && occluded_kind(KIND_TRI, F.roots.x, o, d, inv_d, wr, t_max)) {
-        return true;
+    var tr = vec3<f32>(1.0);
+    var abs_tau = vec3<f32>(0.0);
+    if (F.roots.x != NONE && occluded_kind_tr(KIND_TRI, F.roots.x, o, d, inv_d, wr, t_max, allow_glass, &tr, &abs_tau)) {
+        return vec3<f32>(0.0);
     }
-    if (F.roots.y != NONE && occluded_kind(KIND_SPHERE, F.roots.y, o, d, inv_d, wr, t_max)) {
-        return true;
+    if (F.roots.y != NONE && occluded_kind_tr(KIND_SPHERE, F.roots.y, o, d, inv_d, wr, t_max, allow_glass, &tr, &abs_tau)) {
+        return vec3<f32>(0.0);
     }
-    if (F.roots.z != NONE && occluded_kind(KIND_CAPSULE, F.roots.z, o, d, inv_d, wr, t_max)) {
-        return true;
+    if (F.roots.z != NONE && occluded_kind_tr(KIND_CAPSULE, F.roots.z, o, d, inv_d, wr, t_max, allow_glass, &tr, &abs_tau)) {
+        return vec3<f32>(0.0);
     }
-    return false;
+    return tr * exp(-max(abs_tau, vec3<f32>(0.0)));
+}
+
+fn occluded_bvh(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> bool {
+    return max3(shadow_trans_bvh(o, d, t_max, false)) < 0.5;
 }

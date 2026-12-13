@@ -5,9 +5,8 @@
 //! The projection is where shading happens (the light and the material of each triangle are applied to the world
 //! normals), so the same world scene can also go to a different renderer without being baked first.
 
-use super::scene::{RenderScene, WorldSeg, WorldSphere, WorldTri, add, cross, dot, norm, scale, sub};
+use super::scene::{RenderScene, Stroke, WorldSeg, WorldSphere, WorldTri, add, cross, dot, norm, scale, sub};
 use ecolor::Color32;
-use eframe::egui::Stroke;
 use emath::{Pos2, Rect, Vec2};
 use rayon::prelude::*;
 

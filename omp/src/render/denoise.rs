@@ -181,7 +181,7 @@ pub struct DenoiseInput<'a> {
     pub gbuf: [&'a wgpu::Buffer; 2],
 }
 
-/// One frame of the denoiser.
+/// One frame of the denoiser (4 `vec4<f32>` per pixel in `gbuf`).
 pub struct DenoiseFrame<'a> {
     pub w: u32,
     pub h: u32,

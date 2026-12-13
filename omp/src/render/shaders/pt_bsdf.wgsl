@@ -89,18 +89,6 @@ fn diffuse_eon(alb: vec3<f32>, r: f32, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32
     return alb * (INV_PI * (f_ss + f_ms));
 }
 
-// Exact unpolarized Fresnel reflectance of a dielectric interface (ci >= 0, eta = n_transmitted / n_incident).
-fn fresnel_dielectric(ci: f32, eta: f32) -> f32 {
-    let st2 = (1.0 - ci * ci) / (eta * eta);
-    if (st2 >= 1.0) {
-        return 1.0; // total internal reflection
-    }
-    let ct = sqrt(1.0 - st2);
-    let rs = (ci - eta * ct) / (ci + eta * ct);
-    let rp = (eta * ci - ct) / (eta * ci + ct);
-    return 0.5 * (rs * rs + rp * rp);
-}
-
 // Visible-normal sampling of isotropic GGX by spherical caps (Dupuy & Benyoub 2023); wo.z > 0.
 fn sample_vndf(wo: vec3<f32>, a: f32, u: vec2<f32>) -> vec3<f32> {
     let ws = normalize(vec3<f32>(wo.xy * a, wo.z));

@@ -13,8 +13,8 @@
 //                              (rgba0, rgba1, rgba2, meta)
 //   7 prims                    spheres and capsules, 3 vec4<f32> each
 //   8 data (f32)               materials, colormap LUT, compensation tables, environment map and its CDFs
-//   9 rayio (rw)               rays in / hits out of trace_main (the BVH checks); live renders: 3 vec4 per pixel, the G-buffer of the first hit
-//                              (position + field value; normal + id, -1 for a miss; albedo + scalar-shading flag)
+//   9 rayio (rw)               rays in / hits out of trace_main (the BVH checks); live renders: 4 vec4 per pixel, the G-buffer of the primary hit
+//                              (position + field value; normal + id, -1 for a miss; albedo + scalar-shading flag; foreground radiance + background weight)
 //  11..13                      the volume (vol_track.wgsl)
 //  14 tex_layers               texture layers of the materials (RGBA8 2D array, one white layer without textures)
 //  15 tex_samp                 their sampler (bilinear, repeat)
@@ -36,6 +36,7 @@ const FLAG_TRANSPARENT: u32 = 16u;
 const FLAG_LIVE: u32 = 32u;
 const FLAG_NO_SHADOW: u32 = 64u;
 const FLAG_NO_AO: u32 = 128u;
+const FLAG_TRANSMISSIVE: u32 = 256u;
 
 const KIND_TRI: u32 = 0u;
 const KIND_SPHERE: u32 = 1u;
@@ -265,4 +266,16 @@ fn quat_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let qv = q.yzw;
     let t = 2.0 * cross(qv, v);
     return v + q.x * t + cross(qv, t);
+}
+
+// Exact unpolarized Fresnel reflectance of a dielectric interface (ci >= 0, eta = n_transmitted / n_incident).
+fn fresnel_dielectric(ci: f32, eta: f32) -> f32 {
+    let st2 = (1.0 - ci * ci) / (eta * eta);
+    if (st2 >= 1.0) {
+        return 1.0; // total internal reflection
+    }
+    let ct = sqrt(1.0 - st2);
+    let rs = (ci - eta * ct) / (ci + eta * ct);
+    let rp = (eta * ci - ct) / (eta * ci + ct);
+    return 0.5 * (rs * rs + rp * rp);
 }

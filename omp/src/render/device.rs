@@ -84,6 +84,8 @@ pub struct DeviceOptions {
     /// Allow a software adapter (lavapipe, WARP) as the only choice; CI smoke renders set it.
     pub allow_software: bool,
     pub want: DeviceWant,
+    /// Request `SHADER_F64` when reported by the adapter (used by GPU compute solvers such as `pde::gpu`).
+    pub shader_f64: bool,
     pub label: &'static str,
 }
 
@@ -93,9 +95,24 @@ impl Default for DeviceOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             allow_software: std::env::var("OMP_RENDER_ALLOW_CPU_ADAPTER").is_ok_and(|v| v.trim() == "1"),
             want: DeviceWant::default(),
+            shader_f64: true,
             label: "omp-render",
         }
     }
+}
+
+/// Raises compute-relevant limits to the adapter's reported ceilings (without exceeding them) so a single shared
+/// device serves both rendering and GPU linear-algebra compute pipelines.
+fn apply_compute_limit_union(adapter: &wgpu::Adapter, required: &mut wgpu::Limits) {
+    let limits = adapter.limits();
+    required.max_buffer_size = limits.max_buffer_size.max(required.max_buffer_size);
+    required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(required.max_storage_buffer_binding_size);
+    required.max_compute_workgroup_storage_size = limits.max_compute_workgroup_storage_size.max(required.max_compute_workgroup_storage_size);
+    required.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup.max(required.max_compute_invocations_per_workgroup);
+    required.max_compute_workgroup_size_x = limits.max_compute_workgroup_size_x.max(required.max_compute_workgroup_size_x);
+    required.max_compute_workgroup_size_y = limits.max_compute_workgroup_size_y.max(required.max_compute_workgroup_size_y);
+    required.max_compute_workgroup_size_z = limits.max_compute_workgroup_size_z.max(required.max_compute_workgroup_size_z);
+    required.max_compute_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension.max(required.max_compute_workgroups_per_dimension);
 }
 
 /// A headless device with its capabilities.
@@ -142,17 +159,41 @@ impl RenderDevice {
         if caps.hardware_tracing_tier == super::gpu_caps::TracingTier::None {
             return Err(RenderDeviceError::Unsuitable(caps.notes.join("; ")));
         }
-        let (desc, request) = device_descriptor(&adapter, &caps, opts.want, opts.label);
-        // The experimental features (mesh shaders, ray queries) are optional: when the driver refuses the device with them, the
-        // device is requested again without them (the compute tiers need none).
+        let (mut desc, request) = device_descriptor(&adapter, &caps, opts.want, opts.label);
+        let want_f64 = opts.shader_f64 && adapter.features().contains(wgpu::Features::SHADER_F64);
+        if want_f64 {
+            desc.required_features |= wgpu::Features::SHADER_F64;
+        }
+        apply_compute_limit_union(&adapter, &mut desc.required_limits);
+        // The experimental features (mesh shaders, ray queries) and `SHADER_F64` are optional: when the driver
+        // refuses the device with them, fall back cleanly without experimental features (keeping `SHADER_F64` if
+        // supported) and, if needed, without `SHADER_F64`.
         let (device, queue, request, experimental_error) = match pollster::block_on(adapter.request_device(&desc)) {
             Ok((d, q)) => (d, q, request, None),
             Err(e) if request.experimental => {
                 let plain = DeviceWant { mesh_shaders: false, ray_queries: false, ..opts.want };
-                let (desc2, request2) = device_descriptor(&adapter, &caps, plain, opts.label);
+                let (mut desc2, request2) = device_descriptor(&adapter, &caps, plain, opts.label);
+                if want_f64 {
+                    desc2.required_features |= wgpu::Features::SHADER_F64;
+                }
+                apply_compute_limit_union(&adapter, &mut desc2.required_limits);
                 match pollster::block_on(adapter.request_device(&desc2)) {
                     Ok((d, q)) => (d, q, request2, Some(format!("the device request with experimental features failed ({e}); created without them"))),
+                    Err(e2) if want_f64 => {
+                        desc2.required_features.remove(wgpu::Features::SHADER_F64);
+                        match pollster::block_on(adapter.request_device(&desc2)) {
+                            Ok((d, q)) => (d, q, request2, Some(format!("the device request with experimental features/f64 failed ({e}; {e2}); created without them"))),
+                            Err(e3) => return Err(RenderDeviceError::Device(format!("{e3} (earlier requests failed: {e}; {e2})"))),
+                        }
+                    }
                     Err(e2) => return Err(RenderDeviceError::Device(format!("{e2} (the request with experimental features failed first: {e})"))),
+                }
+            }
+            Err(e) if want_f64 => {
+                desc.required_features.remove(wgpu::Features::SHADER_F64);
+                match pollster::block_on(adapter.request_device(&desc)) {
+                    Ok((d, q)) => (d, q, request, None),
+                    Err(e2) => return Err(RenderDeviceError::Device(format!("{e2} (the request with SHADER_F64 failed first: {e})"))),
                 }
             }
             Err(e) => return Err(RenderDeviceError::Device(e.to_string())),
@@ -212,6 +253,109 @@ impl RenderDevice {
             && let Ok(mut v) = self.errors.lock()
         {
             v.push(format!("poll: {e}"));
+        }
+    }
+
+    /// `true` when the device was created with `wgpu::Features::SHADER_F64`.
+    pub fn has_f64(&self) -> bool {
+        self.device.features().contains(wgpu::Features::SHADER_F64)
+    }
+
+    /// `true` when the device was created with `wgpu::Features::EXPERIMENTAL_MESH_SHADER`.
+    pub fn has_mesh_shader(&self) -> bool {
+        self.request.mesh_shaders
+    }
+
+    /// `true` when the device was created with `wgpu::Features::EXPERIMENTAL_RAY_QUERY`.
+    pub fn has_ray_query(&self) -> bool {
+        self.request.ray_queries
+    }
+
+    /// Adapter metadata for this device.
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.adapter.get_info()
+    }
+
+    /// Active limits of this device.
+    pub fn limits(&self) -> wgpu::Limits {
+        self.device.limits()
+    }
+}
+
+/// Returns the process-wide shared compute + render GPU device, creating it lazily on first use.
+///
+/// Requests the union of optional features supported by the adapter (`SHADER_F64`, `TIMESTAMP_QUERY`,
+/// `EXPERIMENTAL_MESH_SHADER`, `EXPERIMENTAL_RAY_QUERY`, and passthrough shaders when applicable) together with
+/// the union of render and compute limits so `render::pt`, `render::raster`, and `pde::gpu::native` share one
+/// in-process `wgpu::Device` and `wgpu::Queue`.
+///
+/// Failures (no adapter, `OMP_RENDERER=glow`, or disallowed software adapter) are not cached and return `Err`
+/// cleanly without panicking. If a previously created device is reported lost, the next call creates a fresh one.
+pub fn shared_device() -> Result<Arc<RenderDevice>, RenderDeviceError> {
+    let allow_software = std::env::var("OMP_RENDER_ALLOW_CPU_ADAPTER").is_ok_and(|v| v.trim() == "1");
+    shared_device_with_software(allow_software)
+}
+
+/// Same as [`shared_device`], with an explicit software-adapter allowance (used by `pde::gpu::native` when
+/// `OMP_PDE_GPU_ALLOW_CPU_ADAPTER=1` is set independently of `OMP_RENDER_ALLOW_CPU_ADAPTER`).
+pub fn shared_device_with_software(allow_software: bool) -> Result<Arc<RenderDevice>, RenderDeviceError> {
+    static SHARED: Mutex<Option<Arc<RenderDevice>>> = Mutex::new(None);
+    let mut slot = SHARED.lock().unwrap_or_else(|p| {
+        SHARED.clear_poison();
+        let mut g = p.into_inner();
+        *g = None;
+        g
+    });
+    if let Some(rd) = slot.as_ref()
+        && rd.lost().is_none()
+    {
+        let info = rd.adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu && !allow_software {
+            return Err(RenderDeviceError::Unsuitable(format!(
+                "only the software adapter '{}' is available (set OMP_RENDER_ALLOW_CPU_ADAPTER=1 to use it)",
+                info.name
+            )));
+        }
+        return Ok(rd.clone());
+    }
+    let opts = DeviceOptions {
+        allow_software,
+        want: DeviceWant { mesh_shaders: true, ray_queries: true, timestamps: true },
+        shader_f64: true,
+        label: "omp-shared-gpu",
+        ..Default::default()
+    };
+    let rd = Arc::new(RenderDevice::create(&opts)?);
+    *slot = Some(rd.clone());
+    Ok(rd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_device_reuses_single_instance() {
+        let first = shared_device();
+        let second = shared_device();
+        match (first, second) {
+            (Ok(d1), Ok(d2)) => {
+                assert!(Arc::ptr_eq(&d1, &d2), "shared_device() must return the exact same Arc<RenderDevice>");
+                let i1 = d1.adapter_info();
+                let i2 = d2.adapter_info();
+                assert_eq!(i1.name, i2.name);
+                assert_eq!(i1.backend, i2.backend);
+                assert_eq!(i1.vendor, i2.vendor);
+                assert_eq!(i1.device, i2.device);
+                assert_eq!(i1.device_type, i2.device_type);
+                assert_eq!(d1.device.features(), d2.device.features());
+                assert_eq!(d1.limits(), d2.limits());
+            }
+            (Err(_), Err(_)) => {
+                // Headless / no-GPU machine: clean error without panicking.
+            }
+            (Ok(_), Err(e)) => panic!("first shared_device() succeeded but second failed: {e}"),
+            (Err(e), Ok(_)) => panic!("first shared_device() failed ({e}) but second succeeded"),
         }
     }
 }

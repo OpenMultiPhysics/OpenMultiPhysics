@@ -7,8 +7,8 @@
 // scalar lum(L) / lum(albedo) (L = albedo * S exactly there), so the legend colors and their band edges stay exact and a field
 // value that changes between playback frames does not ghost.
 //
-// G-buffer of the path tracer (3 vec4 per pixel): [0] position (render space), field value; [1] shading normal, id (-1: no
-// surface); [2] albedo, 1 when the shading is the scalar S.
+// G-buffer of the path tracer (4 vec4 per pixel): [0] position (render space), field value; [1] shading normal, id (-1: no
+// surface); [2] albedo, 1 when the shading is the scalar S (-1 for smooth refractive/transmissive); [3] foreground radiance, background weight.
 
 struct Cam {
     o: vec4<f32>,

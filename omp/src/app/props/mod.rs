@@ -1443,19 +1443,20 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     let has_any_inputs = !def.params.is_empty() || geom_binding_spec(&comp).is_some() || comp.geom.is_some() || is_material_accepting_kind(&comp.kind);
     if has_any_inputs {
         ui.horizontal(|ui| {
-            let toggle_w = 56.0;
-            let sw = (ui.available_width() - toggle_w - 8.0).max(80.0);
-            ui.allocate_ui(egui::vec2(sw, 22.0), |ui| {
-                viewkit::search_box(ui, search_id.with("box"), &mut search, "Search inputs, units, help…", None);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let all_expanded = ui.data(|d| d.get_temp::<bool>(all_open_id)).unwrap_or(false);
+                let btn_lbl = if all_expanded { "Collapse" } else { "Expand" };
+                let tip = if all_expanded { "Collapse all parameter groups" } else { "Expand all parameter groups" };
+                if ui.small_button(btn_lbl).on_hover_text(tip).clicked() {
+                    let next = !all_expanded;
+                    ui.data_mut(|d| d.insert_temp(all_open_id, next));
+                    force_open_once = Some(next);
+                }
+                let sw = ui.available_width().max(80.0);
+                ui.allocate_ui(egui::vec2(sw, 22.0), |ui| {
+                    viewkit::search_box(ui, search_id.with("box"), &mut search, "Search inputs, units, help…", None);
+                });
             });
-            let all_expanded = ui.data(|d| d.get_temp::<bool>(all_open_id)).unwrap_or(false);
-            let btn_lbl = if all_expanded { "Collapse" } else { "Expand" };
-            let tip = if all_expanded { "Collapse all parameter groups" } else { "Expand all parameter groups" };
-            if ui.small_button(btn_lbl).on_hover_text(tip).clicked() {
-                let next = !all_expanded;
-                ui.data_mut(|d| d.insert_temp(all_open_id, next));
-                force_open_once = Some(next);
-            }
         });
         ui.data_mut(|d| d.insert_temp(search_id, search.clone()));
     }
@@ -1561,28 +1562,37 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
                             let is_stacked = matches!(p.kind, ParamKind::Func(_, _))
                                 || (matches!(p.kind, ParamKind::Text) && comp.kind == "el_solenoid" && (p.key == "psi_lut" || p.key == "force_lut"));
                             let res = ui.add_enabled_ui(wired_iface.is_none(), |ui| {
-                                if is_stacked {
+                                if is_stacked || auto_hint.is_some() {
                                     ui.vertical(|ui| {
-                                        let ed = tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
-                                            value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
-                                        });
+                                        let ed = if is_stacked {
+                                            tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
+                                                value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
+                                            })
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
+                                                    value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
+                                                })
+                                            })
+                                            .inner
+                                        };
                                         if let Some((short, detail)) = &auto_hint {
-                                            ui.label(RichText::new(format!("→ {short}")).small().monospace().color(theme::info(dark)))
-                                                .on_hover_text(detail);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("→ {short}")).small().monospace().color(theme::info(dark)),
+                                                )
+                                                .wrap(),
+                                            )
+                                            .on_hover_text(detail);
                                         }
                                         ed
                                     })
                                     .inner
                                 } else {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let ed = tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
+                                    ui.horizontal(|ui| {
+                                        tables_window::table_field(ui, &format!("{id}_{}", p.key), project, &comp.kind, p.key, &p.kind, &mut val, &mut comp.table_links, |ui, val| {
                                             value_edit(ui, &format!("{id}_{}", p.key), &p.kind, val, &mut new_params, t_end, p.key, &mut disp, &ex, &mut comp.fn_exprs, &p.default)
-                                        });
-                                        if let Some((short, detail)) = &auto_hint {
-                                            ui.label(RichText::new(format!("→ {short}")).small().monospace().color(theme::info(dark)))
-                                                .on_hover_text(detail);
-                                        }
-                                        ed
+                                        })
                                     })
                                     .inner
                                 }

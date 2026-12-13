@@ -1,8 +1,15 @@
-//! Component Library sidebar of the model map: search, a row of filter buttons and a tree.
+//! Component Library sidebar of the model map: search, filter chips and a tree.
 //!
-//! Two arrangements, switched with the button under the search box:
-//! * dimension filters (0D / 1D / 2D / 3D) and a tree of physics, then component type
-//! * physics filters and a tree of dimension, then component type
+//! Three tree arrangements, switched with the selector under the search box:
+//! * **Physics**: dimension filters (0D / 1D / 2D / 3D) and a tree of physics, then component type
+//! * **Dimension**: physics filters and a tree of dimension, then component type
+//! * **Workflow**: dimension & physics filters and a tree of analysis workflow types (Topology
+//!   Optimization, Structural & FEA, Multibody, CFD, Thermal, Acoustics, Electromagnetics, ...)
+//!
+//! Dedicated standalone / specialized analysis modules (Topology Optimization, Additive
+//! Manufacturing & Welding, Fatigue & Durability, Reduced-Order Models, Continuum PDE / Fracture)
+//! are also surfaced in a dedicated **Analysis Modules** section in Physics and Dimension modes so
+//! they are never buried inside generic folders.
 //!
 //! A component type is the role of a component (body, connection, boundary condition, source,
 //! controller, probe, analysis, ...), derived from the library category and the kind name.
@@ -45,6 +52,211 @@ impl CompType {
     }
 }
 
+/// Dedicated standalone / specialized analysis modules surfaced prominently in the Component
+/// Library in Physics and Dimension tree modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AnalysisModule {
+    TopologyOpt,
+    AdditiveWelding,
+    FatigueLife,
+    Rom,
+    ContinuumPde,
+}
+
+impl AnalysisModule {
+    pub(super) const ALL: [AnalysisModule; 5] = [
+        AnalysisModule::TopologyOpt,
+        AnalysisModule::AdditiveWelding,
+        AnalysisModule::FatigueLife,
+        AnalysisModule::Rom,
+        AnalysisModule::ContinuumPde,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            AnalysisModule::TopologyOpt => "Topology Optimization",
+            AnalysisModule::AdditiveWelding => "Additive Manufacturing & Welding",
+            AnalysisModule::FatigueLife => "Fatigue & Durability",
+            AnalysisModule::Rom => "Reduced-Order Models (ROM)",
+            AnalysisModule::ContinuumPde => "Continuum PDE, Fracture & RF",
+        }
+    }
+}
+
+/// High-level analysis workflow category used by the `Tree: Workflow` organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AnalysisWorkflow {
+    TopologyOpt,
+    StructuralFea,
+    Multibody,
+    CfdFluids,
+    Thermal,
+    Acoustics,
+    Electromagnetics,
+    Chemistry,
+    Controls,
+    AdditiveWelding,
+    FatigueLife,
+    Rom,
+    Vehicle,
+}
+
+impl AnalysisWorkflow {
+    /// Display order of workflow groups in the tree.
+    pub(super) const ALL: [AnalysisWorkflow; 13] = [
+        AnalysisWorkflow::TopologyOpt,
+        AnalysisWorkflow::StructuralFea,
+        AnalysisWorkflow::Multibody,
+        AnalysisWorkflow::CfdFluids,
+        AnalysisWorkflow::Thermal,
+        AnalysisWorkflow::Acoustics,
+        AnalysisWorkflow::Electromagnetics,
+        AnalysisWorkflow::Chemistry,
+        AnalysisWorkflow::Controls,
+        AnalysisWorkflow::AdditiveWelding,
+        AnalysisWorkflow::FatigueLife,
+        AnalysisWorkflow::Rom,
+        AnalysisWorkflow::Vehicle,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            AnalysisWorkflow::TopologyOpt => "Topology Optimization",
+            AnalysisWorkflow::StructuralFea => "Structural & FEA",
+            AnalysisWorkflow::Multibody => "Multibody, Mechanisms & Driveline",
+            AnalysisWorkflow::CfdFluids => "Fluid Dynamics & CFD",
+            AnalysisWorkflow::Thermal => "Thermal & Heat Transfer",
+            AnalysisWorkflow::Acoustics => "Acoustics & Vibroacoustics",
+            AnalysisWorkflow::Electromagnetics => "Electromagnetics, Circuits & Drives",
+            AnalysisWorkflow::Chemistry => "Chemistry & Electrochemistry",
+            AnalysisWorkflow::Controls => "Controls, PLC & Co-Simulation",
+            AnalysisWorkflow::AdditiveWelding => "Additive Manufacturing & Welding",
+            AnalysisWorkflow::FatigueLife => "Fatigue & Durability",
+            AnalysisWorkflow::Rom => "Reduced-Order Models (ROM)",
+            AnalysisWorkflow::Vehicle => "Vehicle · Chrono::Vehicle",
+        }
+    }
+
+    /// Small, single-role dedicated workflows list their components directly instead of adding an
+    /// extra `CompType` sub-folder level.
+    fn is_flat(self) -> bool {
+        matches!(
+            self,
+            AnalysisWorkflow::TopologyOpt
+                | AnalysisWorkflow::AdditiveWelding
+                | AnalysisWorkflow::FatigueLife
+                | AnalysisWorkflow::Rom
+        )
+    }
+}
+
+pub(super) fn analysis_module(d: &CompDef) -> Option<AnalysisModule> {
+    let k = d.kind;
+    if omp::topopt::comps::is_topopt_comp(k) || k == omp::pde::rf_topopt_comps::TOPOPT_SIMP_2D {
+        Some(AnalysisModule::TopologyOpt)
+    } else if omp::am::is_am(k) {
+        Some(AnalysisModule::AdditiveWelding)
+    } else if omp::life::is_life(k) {
+        Some(AnalysisModule::FatigueLife)
+    } else if omp::rom::couple::is_rom_coupled(k) || k == "ctl_rom" {
+        Some(AnalysisModule::Rom)
+    } else if omp::pde::field2d::is_pde(k)
+        || k == omp::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
+        || omp::pde::solid::model::is_solid(k)
+        || omp::pde::vibroacoustic_cavity::is_cavity(k)
+    {
+        Some(AnalysisModule::ContinuumPde)
+    } else {
+        None
+    }
+}
+
+pub(super) fn analysis_workflow(d: &CompDef) -> AnalysisWorkflow {
+    let k = d.kind;
+    if omp::topopt::comps::is_topopt_comp(k) || k == omp::pde::rf_topopt_comps::TOPOPT_SIMP_2D {
+        return AnalysisWorkflow::TopologyOpt;
+    }
+    if omp::am::is_am(k) {
+        return AnalysisWorkflow::AdditiveWelding;
+    }
+    if omp::life::is_life(k) {
+        return AnalysisWorkflow::FatigueLife;
+    }
+    if omp::rom::couple::is_rom_coupled(k) || k == "ctl_rom" {
+        return AnalysisWorkflow::Rom;
+    }
+    if d.cat == Cat::Vehicle {
+        return AnalysisWorkflow::Vehicle;
+    }
+    if omp::wbm_link::is_wbm(k)
+        || omp::wbm_link::is_acoustic(k)
+        || omp::acoustics1d::is_acoustics1d(k)
+        || omp::pde::vibroacoustic_cavity::is_cavity(k)
+    {
+        return AnalysisWorkflow::Acoustics;
+    }
+    if omp::electrochem::comps::is_echem(k) || k.starts_with("chem_") {
+        return AnalysisWorkflow::Chemistry;
+    }
+    if omp::cfd::is_cfd(k)
+        || omp::sph::is_sph(k)
+        || omp::pde::fvm::model::is_fvm(k)
+        || omp::pde::fvm::twofluid_model::is_twofluid(k)
+        || omp::hydro::is_hydro(k)
+        || k == "hydro_added_mass"
+        || omp::hyd::is_hyd(k)
+        || omp::gas::is_gas(k)
+        || omp::refrig::is_refrig(k)
+    {
+        return AnalysisWorkflow::CfdFluids;
+    }
+    if omp::thermal_net::is_thermal(k)
+        || omp::delphi_dc::is_delphi(k)
+        || omp::radiation::is_s2s(k)
+        || omp::mhd::comps::is_mhd(k)
+        || matches!(k, "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source")
+    {
+        return AnalysisWorkflow::Thermal;
+    }
+    if omp::mag::is_magnetic(k)
+        || k == omp::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
+        || k.starts_with("el_")
+        || matches!(k, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region")
+    {
+        return AnalysisWorkflow::Electromagnetics;
+    }
+    if omp::control::is_control(k) || omp::plc::is_plc(k) {
+        return AnalysisWorkflow::Controls;
+    }
+    if omp::pde::solid::model::is_solid(k)
+        || omp::pde::field2d::is_pde(k)
+        || omp::soft::cavity_link::is_soft(k)
+        || omp::mpm::is_mpm(k)
+        || k == omp::vbd::VBD_BODY
+        || matches!(
+            k,
+            "fe_line"
+                | "fe_shell"
+                | "fe_solid"
+                | "fe_rbe2"
+                | "fe_rbe3"
+                | "node_face_tie"
+                | "slope_clamp"
+                | "bolt_pretension"
+                | "beam_sleeve"
+                | "beam_stress"
+                | "peri_solid"
+                | "fixed_support"
+                | "prescribed_motion"
+                | "force"
+                | "pressure"
+        )
+    {
+        return AnalysisWorkflow::StructuralFea;
+    }
+    AnalysisWorkflow::Multibody
+}
+
 pub(super) fn comp_type(d: &CompDef) -> CompType {
     let k = d.kind;
     if omp::control::is_control(k) {
@@ -78,7 +290,9 @@ pub(super) struct Entry {
     pub(super) def: &'static CompDef,
     pub(super) phys: Vec<Physics>,
     pub(super) ty: CompType,
-    /// lower-case text the search looks into: name, kind, physics library and description
+    pub(super) workflow: AnalysisWorkflow,
+    pub(super) module: Option<AnalysisModule>,
+    /// lower-case text the search looks into: name, kind, physics library, description, workflow and module
     pub(super) hay: String,
 }
 
@@ -88,18 +302,58 @@ pub(super) fn index() -> &'static [Entry] {
     IDX.get_or_init(|| {
         let mut v: Vec<Entry> = library::library()
             .iter()
-            .map(|d| Entry { def: d, phys: d.physics(), ty: comp_type(d), hay: format!("{} {} {} {}", d.name, d.kind, d.physics_ref(), d.description).to_lowercase() })
+            .map(|d| {
+                let wf = analysis_workflow(d);
+                let module = analysis_module(d);
+                let mod_name = module.map(AnalysisModule::name).unwrap_or("");
+                Entry {
+                    def: d,
+                    phys: d.physics(),
+                    ty: comp_type(d),
+                    workflow: wf,
+                    module,
+                    hay: format!("{} {} {} {} {} {}", d.name, d.kind, d.physics_ref(), d.description, wf.name(), mod_name).to_lowercase(),
+                }
+            })
             .collect();
         v.sort_by_key(|e| e.def.name.to_lowercase());
         v
     })
 }
 
+/// Tree organization mode of the Component Library sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum TreeMode {
+    #[default]
+    Physics,
+    Dimension,
+    Workflow,
+}
+
+impl TreeMode {
+    const ALL: [TreeMode; 3] = [TreeMode::Physics, TreeMode::Dimension, TreeMode::Workflow];
+
+    fn label(self) -> &'static str {
+        match self {
+            TreeMode::Physics => "Physics",
+            TreeMode::Dimension => "Dimension",
+            TreeMode::Workflow => "Workflow",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            TreeMode::Physics => "Organize the tree by physics domain, then component role; filter chips select dimension.",
+            TreeMode::Dimension => "Organize the tree by model dimension (0D–3D), then component role; filter chips select physics.",
+            TreeMode::Workflow => "Organize the tree by analysis workflow type (Topology Optimization, Structural & FEA, Multibody, CFD, Thermal, ...); filter chips select dimension and physics.",
+        }
+    }
+}
+
 /// Arrangement of the sidebar (kept in the egui memory, not saved).
 #[derive(Clone, Copy, Default)]
 struct LibState {
-    /// false: dimension filters + physics tree; true: physics filters + dimension tree
-    by_dim_tree: bool,
+    mode: TreeMode,
     /// dimension filter (bit i set: `Dim::ALL[i]` shown; 0: all)
     dims: u8,
 }
@@ -150,9 +404,48 @@ impl OmpApp {
             });
     }
 
+    /// Dedicated top-level section surfacing standalone / specialized analysis modules
+    /// (Topology Optimization, Additive Manufacturing & Welding, Fatigue & Durability, ROM,
+    /// Continuum PDE / Fracture) in Physics and Dimension tree modes.
+    fn analysis_modules_section(ui: &mut egui::Ui, doc: &mut Doc, items: &[&Entry], auto_expand: bool, dark: bool) {
+        let mod_items: Vec<&Entry> = items.iter().filter(|e| e.module.is_some()).copied().collect();
+        if mod_items.is_empty() {
+            return;
+        }
+        let accent = theme::accent(dark);
+        egui::CollapsingHeader::new(RichText::new(format!("Analysis Modules ({})", mod_items.len())).strong().color(accent))
+            .id_salt("lib_analysis_modules")
+            .default_open(true)
+            .open(auto_expand.then_some(true))
+            .show(ui, |ui| {
+                for module in AnalysisModule::ALL {
+                    let sub: Vec<&Entry> = mod_items.iter().filter(|e| e.module == Some(module)).copied().collect();
+                    if sub.is_empty() {
+                        continue;
+                    }
+                    let title = if module == AnalysisModule::TopologyOpt {
+                        RichText::new(format!("{} ({})", module.name(), sub.len())).strong().color(accent)
+                    } else {
+                        RichText::new(format!("{} ({})", module.name(), sub.len())).strong()
+                    };
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(format!("lib_mod_{module:?}"))
+                        .default_open(auto_expand)
+                        .open(auto_expand.then_some(true))
+                        .show(ui, |ui| {
+                            let branch = format!("mod_{module:?}");
+                            for e in sub {
+                                Self::library_item(ui, doc, &branch, e.def);
+                            }
+                        });
+                }
+            });
+    }
+
     /// One draggable / clickable library entry.
-    /// `branch` distinguishes components that appear under multiple open physics or dimension groups
-    /// (especially when search or filters expand every branch) so their drag-source IDs never collide.
+    /// `branch` distinguishes components that appear under multiple open physics, dimension,
+    /// workflow or module groups (especially when search or filters expand every branch) so their
+    /// drag-source IDs never collide.
     fn library_item(ui: &mut egui::Ui, doc: &mut Doc, branch: &str, d: &'static CompDef) {
         let sel = doc.canvas.placing == Some(d.kind);
         let dnd_id = ui.make_persistent_id(("lib_dnd", branch, d.kind));
@@ -186,6 +479,66 @@ impl OmpApp {
         }
     }
 
+    /// Vehicle sub-groups (`Vehicles`, `Subsystems (templates)`, `Terrain & drivers`, `Vehicle analyses`).
+    fn vehicle_subgroups(ui: &mut egui::Ui, doc: &mut Doc, branch_prefix: &str, veh: &[&Entry], auto_expand: bool) {
+        for g in ["Vehicles", "Subsystems (templates)", "Terrain & drivers", "Vehicle analyses"] {
+            let sub: Vec<&&Entry> = veh.iter().filter(|e| omp::vehicle::group(e.def.kind) == g).collect();
+            if sub.is_empty() {
+                continue;
+            }
+            let branch = format!("{branch_prefix}_{g}");
+            egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong())
+                .id_salt(format!("vehg_{branch_prefix}_{g}"))
+                .default_open(auto_expand || g == "Vehicles")
+                .open(auto_expand.then_some(true))
+                .show(ui, |ui| {
+                    for e in sub {
+                        Self::library_item(ui, doc, &branch, e.def);
+                    }
+                });
+        }
+    }
+
+    /// Dimension filter chip row (`All`, `0D`, `1D`, `2D`, `3D`).
+    fn dim_filter_chips(ui: &mut egui::Ui, idx: &[Entry], dims: &mut u8, dark: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.selectable_label(*dims == 0, "All").on_hover_text("Show components of every dimension").clicked() {
+                *dims = 0;
+            }
+            for (i, dim) in Dim::ALL.into_iter().enumerate() {
+                let bit = 1u8 << i;
+                let on = *dims & bit != 0;
+                let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
+                let col = theme::dim_color(dim, dark);
+                if ui.selectable_label(on, RichText::new(dim.short()).color(col).strong()).on_hover_text(format!("{}: {n} components; click to toggle (several dimensions can be combined)", dim.name())).clicked() {
+                    *dims ^= bit;
+                }
+            }
+        });
+    }
+
+    /// Physics filter chip row (`All`, `Acou`, `LBM`, `Chem`, `Elec`, `Flu`, `Mag`, `Mech`, `Ther`).
+    fn physics_filter_chips(ui: &mut egui::Ui, idx: &[Entry], lib_physics: &mut BTreeSet<Physics>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.selectable_label(lib_physics.is_empty(), "All").on_hover_text("Show components of every physics type").clicked() {
+                lib_physics.clear();
+            }
+            for ph in Physics::ALL {
+                let on = lib_physics.contains(&ph);
+                let n = idx.iter().filter(|e| e.phys.contains(&ph)).count();
+                if ui.selectable_label(on, (icons::atom(icons::physics(ph)), ph.short())).on_hover_text(format!("{}: {n} components; click to toggle (several types can be combined)", ph.name())).clicked() {
+                    if on {
+                        lib_physics.remove(&ph);
+                    } else {
+                        lib_physics.insert(ph);
+                    }
+                }
+            }
+        });
+    }
+
     pub(super) fn library_panel(ui: &mut egui::Ui, doc: &mut Doc, lib_filter: &mut String, lib_physics: &mut BTreeSet<Physics>, lib_open: &mut bool) {
         let dark = ui.visuals().dark_mode;
         let state_id = egui::Id::unique("comp_library_state");
@@ -206,55 +559,36 @@ impl OmpApp {
             format!("{n}")
         });
         viewkit::search_box(ui, egui::Id::unique("comp_lib_search"), lib_filter, "Search components…", match_label.as_deref());
-        // switch between the two arrangements of filters and tree
-        ui.horizontal(|ui| {
-            let (label, tip) = if st.by_dim_tree {
-                ("Tree: Dimension", "The tree is organized by dimension, then component type; the filter buttons select physics.\nClick to switch to dimension filters and a physics tree.")
-            } else {
-                ("Tree: Physics", "The tree is organized by physics, then component type; the filter buttons select dimension.\nClick to switch to physics filters and a dimension tree.")
-            };
-            if ui.add(icons::button(ic::FILTER, label)).on_hover_text(tip).clicked() {
-                st.by_dim_tree = !st.by_dim_tree;
-            }
-        });
-        let by_dim_tree = st.by_dim_tree;
-        // filter buttons (several can be on, none = all)
+        // 3-way tree organization selector: Physics | Dimension | Workflow
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if by_dim_tree {
-                if ui.selectable_label(lib_physics.is_empty(), "All").on_hover_text("Show components of every physics type").clicked() {
-                    lib_physics.clear();
-                }
-                for ph in Physics::ALL {
-                    let on = lib_physics.contains(&ph);
-                    let n = idx.iter().filter(|e| e.phys.contains(&ph)).count();
-                    if ui.selectable_label(on, (icons::atom(icons::physics(ph)), ph.short())).on_hover_text(format!("{}: {n} components; click to toggle (several types can be combined)", ph.name())).clicked() {
-                        if on {
-                            lib_physics.remove(&ph);
-                        } else {
-                            lib_physics.insert(ph);
-                        }
-                    }
-                }
-            } else {
-                if ui.selectable_label(st.dims == 0, "All").on_hover_text("Show components of every dimension").clicked() {
-                    st.dims = 0;
-                }
-                for (i, dim) in Dim::ALL.into_iter().enumerate() {
-                    let bit = 1u8 << i;
-                    let on = st.dims & bit != 0;
-                    let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
-                    let col = theme::dim_color(dim, dark);
-                    if ui.selectable_label(on, RichText::new(dim.short()).color(col).strong()).on_hover_text(format!("{}: {n} components; click to toggle (several dimensions can be combined)", dim.name())).clicked() {
-                        st.dims ^= bit;
-                    }
+            ui.label(RichText::new("Tree:").small().weak());
+            for mode in TreeMode::ALL {
+                if ui.selectable_label(st.mode == mode, mode.label()).on_hover_text(mode.tooltip()).clicked() {
+                    st.mode = mode;
                 }
             }
         });
+        let mode = st.mode;
+        // Filter chips (several can be on, none = all)
+        match mode {
+            TreeMode::Physics => Self::dim_filter_chips(ui, idx, &mut st.dims, dark),
+            TreeMode::Dimension => Self::physics_filter_chips(ui, idx, lib_physics),
+            TreeMode::Workflow => {
+                Self::dim_filter_chips(ui, idx, &mut st.dims, dark);
+                Self::physics_filter_chips(ui, idx, lib_physics);
+            }
+        }
         ui.add_space(4.0);
         let f = lib_filter.trim().to_lowercase();
-        let phys: BTreeSet<Physics> = if by_dim_tree { lib_physics.clone() } else { BTreeSet::new() };
-        let dims = if by_dim_tree { 0 } else { st.dims };
+        let phys: BTreeSet<Physics> = match mode {
+            TreeMode::Dimension | TreeMode::Workflow => lib_physics.clone(),
+            TreeMode::Physics => BTreeSet::new(),
+        };
+        let dims = match mode {
+            TreeMode::Physics | TreeMode::Workflow => st.dims,
+            TreeMode::Dimension => 0,
+        };
         let matches = |e: &Entry| {
             (dims == 0 || Dim::ALL.iter().enumerate().any(|(i, d)| dims & (1u8 << i) != 0 && e.def.in_dim(*d)))
                 && (phys.is_empty() || e.phys.iter().any(|p| phys.contains(p)))
@@ -263,8 +597,8 @@ impl OmpApp {
         let filtering = !f.is_empty() || dims != 0 || !phys.is_empty();
         // Auto-expand matching levels once when a search/filter changes, then allow manual collapsing.
         let last_filter_id = egui::Id::unique("comp_library_last_filter");
-        let filter_key = (by_dim_tree, f.clone(), dims, phys.clone());
-        let prev_key: Option<(bool, String, u8, BTreeSet<Physics>)> = ui.data(|d| d.get_temp(last_filter_id));
+        let filter_key = (mode, f.clone(), dims, phys.clone());
+        let prev_key: Option<(TreeMode, String, u8, BTreeSet<Physics>)> = ui.data(|d| d.get_temp(last_filter_id));
         let filter_changed = prev_key.as_ref() != Some(&filter_key);
         if filter_changed {
             ui.data_mut(|d| d.insert_temp(last_filter_id, filter_key));
@@ -273,62 +607,96 @@ impl OmpApp {
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
             subasm::library_section(ui, doc, &f, auto_expand);
             Self::stdcells_library_section(ui, doc, &f, &phys, auto_expand);
-            let items: Vec<&Entry> = idx.iter().filter(|e| e.def.cat != Cat::Vehicle && matches(e)).collect();
-            if by_dim_tree {
-                for dim in Dim::ALL {
-                    let of_dim: Vec<&Entry> = items.iter().filter(|e| e.def.in_dim(dim)).copied().collect();
-                    if of_dim.is_empty() {
-                        continue;
+            match mode {
+                TreeMode::Workflow => {
+                    let all_items: Vec<&Entry> = idx.iter().filter(|e| matches(e)).collect();
+                    let accent = theme::accent(dark);
+                    for wf in AnalysisWorkflow::ALL {
+                        let of_wf: Vec<&Entry> = all_items.iter().filter(|e| e.workflow == wf).copied().collect();
+                        if of_wf.is_empty() {
+                            continue;
+                        }
+                        if wf == AnalysisWorkflow::Vehicle {
+                            let vcol = theme::domain_color(Domain::Vehicle, dark);
+                            egui::CollapsingHeader::new(RichText::new(format!("{} ({})", wf.name(), of_wf.len())).strong().color(vcol))
+                                .id_salt("wf_Vehicle")
+                                .default_open(auto_expand)
+                                .open(auto_expand.then_some(true))
+                                .show(ui, |ui| Self::vehicle_subgroups(ui, doc, "wf_veh", &of_wf, auto_expand));
+                        } else {
+                            let title = if wf == AnalysisWorkflow::TopologyOpt {
+                                RichText::new(format!("{} ({})", wf.name(), of_wf.len())).strong().color(accent)
+                            } else {
+                                RichText::new(format!("{} ({})", wf.name(), of_wf.len())).strong()
+                            };
+                            let default_open = wf == AnalysisWorkflow::TopologyOpt || auto_expand;
+                            egui::CollapsingHeader::new(title)
+                                .id_salt(format!("wf_{wf:?}"))
+                                .default_open(default_open)
+                                .open(auto_expand.then_some(true))
+                                .show(ui, |ui| {
+                                    let branch = format!("wf_{wf:?}");
+                                    if wf.is_flat() {
+                                        for e in &of_wf {
+                                            Self::library_item(ui, doc, &branch, e.def);
+                                        }
+                                    } else {
+                                        Self::library_types(ui, doc, &branch, &of_wf, auto_expand);
+                                    }
+                                });
+                        }
                     }
-                    let col = theme::dim_color(dim, dark);
-                    egui::CollapsingHeader::new(RichText::new(dim.name()).color(col).strong())
-                        .id_salt(format!("dim_{}", dim.short()))
-                        .default_open(dim == Dim::D3 || auto_expand)
-                        .open(auto_expand.then_some(true))
-                        .show(ui, |ui| Self::library_types(ui, doc, dim.short(), &of_dim, auto_expand));
                 }
-            } else {
-                for ph in Physics::ALL {
-                    let of_ph: Vec<&Entry> = items.iter().filter(|e| e.phys.contains(&ph)).copied().collect();
-                    if of_ph.is_empty() {
-                        continue;
-                    }
-                    egui::CollapsingHeader::new(RichText::new(format!("{} ({})", ph.name(), of_ph.len())).strong())
-                        .id_salt(format!("phys_{ph:?}"))
-                        .default_open(ph == Physics::Mechanics || auto_expand)
-                        .open(auto_expand.then_some(true))
-                        .show(ui, |ui| Self::library_types(ui, doc, &format!("{ph:?}"), &of_ph, auto_expand));
-                }
-            }
-            // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
-            let veh: Vec<&Entry> = idx.iter().filter(|e| e.def.cat == Cat::Vehicle && matches(e)).collect();
-            if !veh.is_empty() {
-                let vcol = theme::domain_color(Domain::Vehicle, dark);
-                let vid = ui.make_persistent_id("veh_group_open");
-                let mut vopen = ui.data(|d| d.get_temp::<bool>(vid)).unwrap_or(false);
-                if auto_expand {
-                    vopen = true;
-                    ui.data_mut(|d| d.insert_temp(vid, true));
-                }
-                let head = (icons::atom_colored(if vopen { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, vcol), icons::atom_colored(ic::VEHICLE, 16.0, vcol), RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong());
-                if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
-                    vopen = !vopen;
-                    ui.data_mut(|d| d.insert_temp(vid, vopen));
-                }
-                if vopen {
-                    ui.indent("veh_group_body", |ui| {
-                        for g in ["Vehicles", "Subsystems (templates)", "Terrain & drivers", "Vehicle analyses"] {
-                            let sub: Vec<&&Entry> = veh.iter().filter(|e| omp::vehicle::group(e.def.kind) == g).collect();
-                            if sub.is_empty() {
+                TreeMode::Dimension | TreeMode::Physics => {
+                    let items: Vec<&Entry> = idx.iter().filter(|e| e.def.cat != Cat::Vehicle && matches(e)).collect();
+                    Self::analysis_modules_section(ui, doc, &items, auto_expand, dark);
+                    if mode == TreeMode::Dimension {
+                        for dim in Dim::ALL {
+                            let of_dim: Vec<&Entry> = items.iter().filter(|e| e.def.in_dim(dim)).copied().collect();
+                            if of_dim.is_empty() {
                                 continue;
                             }
-                            egui::CollapsingHeader::new(RichText::new(format!("{g} ({})", sub.len())).strong()).id_salt(format!("vehg_{g}")).default_open(auto_expand || g == "Vehicles").open(auto_expand.then_some(true)).show(ui, |ui| {
-                                for e in sub {
-                                    Self::library_item(ui, doc, g, e.def);
-                                }
+                            let col = theme::dim_color(dim, dark);
+                            egui::CollapsingHeader::new(RichText::new(dim.name()).color(col).strong())
+                                .id_salt(format!("dim_{}", dim.short()))
+                                .default_open(dim == Dim::D3 || auto_expand)
+                                .open(auto_expand.then_some(true))
+                                .show(ui, |ui| Self::library_types(ui, doc, dim.short(), &of_dim, auto_expand));
+                        }
+                    } else {
+                        for ph in Physics::ALL {
+                            let of_ph: Vec<&Entry> = items.iter().filter(|e| e.phys.contains(&ph)).copied().collect();
+                            if of_ph.is_empty() {
+                                continue;
+                            }
+                            egui::CollapsingHeader::new(RichText::new(format!("{} ({})", ph.name(), of_ph.len())).strong())
+                                .id_salt(format!("phys_{ph:?}"))
+                                .default_open(ph == Physics::Mechanics || auto_expand)
+                                .open(auto_expand.then_some(true))
+                                .show(ui, |ui| Self::library_types(ui, doc, &format!("{ph:?}"), &of_ph, auto_expand));
+                        }
+                    }
+                    // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
+                    let veh: Vec<&Entry> = idx.iter().filter(|e| e.def.cat == Cat::Vehicle && matches(e)).collect();
+                    if !veh.is_empty() {
+                        let vcol = theme::domain_color(Domain::Vehicle, dark);
+                        let vid = ui.make_persistent_id("veh_group_open");
+                        let mut vopen = ui.data(|d| d.get_temp::<bool>(vid)).unwrap_or(false);
+                        if auto_expand {
+                            vopen = true;
+                            ui.data_mut(|d| d.insert_temp(vid, true));
+                        }
+                        let head = (icons::atom_colored(if vopen { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, vcol), icons::atom_colored(ic::VEHICLE, 16.0, vcol), RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong());
+                        if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
+                            vopen = !vopen;
+                            ui.data_mut(|d| d.insert_temp(vid, vopen));
+                        }
+                        if vopen {
+                            ui.indent("veh_group_body", |ui| {
+                                Self::vehicle_subgroups(ui, doc, "veh", &veh, auto_expand);
                             });
                         }
-                    });
+                    }
                 }
             }
         });
@@ -342,6 +710,14 @@ mod tests {
 
     fn ty(kind: &str) -> CompType {
         comp_type(library::def(kind).unwrap_or_else(|| panic!("library has no kind `{kind}`")))
+    }
+
+    fn wf(kind: &str) -> AnalysisWorkflow {
+        analysis_workflow(library::def(kind).unwrap_or_else(|| panic!("library has no kind `{kind}`")))
+    }
+
+    fn module(kind: &str) -> Option<AnalysisModule> {
+        analysis_module(library::def(kind).unwrap_or_else(|| panic!("library has no kind `{kind}`")))
     }
 
     #[test]
@@ -416,13 +792,46 @@ mod tests {
         for e in idx {
             assert!(seen.insert(e.def.kind), "kind {} indexed twice", e.def.kind);
             assert!(CompType::ALL.contains(&e.ty), "{}: type {:?} is not shown in the tree", e.def.kind, e.ty);
+            assert!(AnalysisWorkflow::ALL.contains(&e.workflow), "{}: workflow {:?} is not shown in the tree", e.def.kind, e.workflow);
             assert_eq!(e.ty, comp_type(e.def));
+            assert_eq!(e.workflow, analysis_workflow(e.def));
+            assert_eq!(e.module, analysis_module(e.def));
             assert!(e.hay.contains(e.def.kind) && e.hay == e.hay.to_lowercase(), "{}: the search text holds the lower-case kind", e.def.kind);
         }
         // every group of the tree has members
         for t in CompType::ALL {
             assert!(idx.iter().any(|e| e.ty == t), "no component of type {}", t.name());
         }
+        for w in AnalysisWorkflow::ALL {
+            assert!(idx.iter().any(|e| e.workflow == w), "no component in workflow {}", w.name());
+        }
+        for m in AnalysisModule::ALL {
+            assert!(idx.iter().any(|e| e.module == Some(m)), "no component in module {}", m.name());
+        }
+    }
+
+    #[test]
+    fn dedicated_analysis_modules_and_workflows_cover_key_domains() {
+        for k in ["topopt_simp_2d", "topopt_solid_adv", "topopt_fluid_cht", "topopt_implicit_housing", "topopt_ipm_motor", "topopt_wave"] {
+            assert_eq!(module(k), Some(AnalysisModule::TopologyOpt), "{k}");
+            assert_eq!(wf(k), AnalysisWorkflow::TopologyOpt, "{k}");
+        }
+        assert_eq!(module("am_lpbf"), Some(AnalysisModule::AdditiveWelding));
+        assert_eq!(wf("weld_process"), AnalysisWorkflow::AdditiveWelding);
+        assert_eq!(module("ctl_life_fatigue"), Some(AnalysisModule::FatigueLife));
+        assert_eq!(wf("ctl_life_fatigue"), AnalysisWorkflow::FatigueLife);
+        assert_eq!(module("rom_thermal"), Some(AnalysisModule::Rom));
+        assert_eq!(wf("ctl_rom"), AnalysisWorkflow::Rom);
+        assert_eq!(module("pde_field_2d"), Some(AnalysisModule::ContinuumPde));
+        assert_eq!(wf("fe_solid"), AnalysisWorkflow::StructuralFea);
+        assert_eq!(wf("body"), AnalysisWorkflow::Multibody);
+        assert_eq!(wf("cfd_domain"), AnalysisWorkflow::CfdFluids);
+        assert_eq!(wf("th_conduction"), AnalysisWorkflow::Thermal);
+        assert_eq!(wf("wbm_acoustics"), AnalysisWorkflow::Acoustics);
+        assert_eq!(wf("el_resistor"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("rf_waveguide_2d"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("ctl_pid"), AnalysisWorkflow::Controls);
+        assert_eq!(wf("vehicle_wheeled"), AnalysisWorkflow::Vehicle);
     }
 
     #[test]

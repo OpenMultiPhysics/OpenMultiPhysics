@@ -26,10 +26,10 @@ enum RunAction {
 
 /// App logo: a small model map (three wired components) on a rounded square.
 pub fn paint_logo(p: &Painter, r: Rect) {
-    // the application icon (omp/assets/icon.png), uploaded once; the painted mark is the fallback
+    // the application icon (assets/icon.png), uploaded once; the painted mark is the fallback
     let id = egui::Id::unique("omp_app_logo");
     let tex = p.ctx().data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(id)).unwrap_or_else(|| {
-        let t = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok().map(|img| {
+        let t = image::load_from_memory(include_bytes!("../../../assets/icon.png")).ok().map(|img| {
             let img = img.to_rgba8();
             let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
             p.ctx().load_texture("omp_app_logo", ci, egui::TextureOptions::LINEAR)
@@ -255,15 +255,25 @@ impl OmpApp {
             self.home = !self.home;
         }
         bar_menu(ui, 44.0, RichText::new("File").size(14.0), "File actions: new, open, save, import, export", |ui| self.file_menu(ui));
+        let recording = self.docs[self.active].recorder.recording;
+        let dark = ui.visuals().dark_mode;
+        if recording {
+            bar_menu(
+                ui,
+                92.0,
+                (icons::atom_colored(ic::DOT, 10.0, theme::error(dark)), RichText::new("Scripting").size(14.0)),
+                "pyomp action recorder and script export (recording active)",
+                |ui| self.scripting_menu(ui),
+            );
+        } else {
+            bar_menu(ui, 76.0, RichText::new("Scripting").size(14.0), "pyomp action recorder and script export", |ui| self.scripting_menu(ui));
+        }
         vsep(ui);
-        let (can_undo, can_redo, dirty) = {
+        let (can_undo, can_redo) = {
             let d = &self.docs[self.active];
-            (d.can_undo(), !d.redo.is_empty(), d.dirty_flag)
+            (d.can_undo(), !d.redo.is_empty())
         };
         let m = if MAC { "⌘" } else { "Ctrl+" };
-        if icon_button(ui, vec2(30.0, BAR_H), true, false, &format!("Save ({m}S){}", if dirty { "" } else { ": no unsaved changes" }), ic::SAVE).clicked() {
-            self.save_active(false, false);
-        }
         if icon_button(ui, vec2(28.0, BAR_H), can_undo, false, &format!("Undo ({m}Z)"), ic::UNDO).clicked() {
             self.docs[self.active].undo();
         }
@@ -504,6 +514,56 @@ impl OmpApp {
         }
     }
 
+    fn scripting_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(220.0);
+        let dark = ui.visuals().dark_mode;
+        let d = &mut self.docs[self.active];
+        let n_act = d.recorder.actions.len();
+        if d.recorder.recording {
+            if ui
+                .button((icons::atom_colored(ic::STOP, 13.0, theme::error(dark)), format!("Stop Recording ({n_act})")))
+                .on_hover_text("Stop recording GUI actions to pyomp script")
+                .clicked()
+            {
+                d.recorder.stop();
+                ui.close();
+            }
+        } else if ui
+            .button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record pyomp"))
+            .on_hover_text("Record subsequent model edits, runs, and exports into a reproducible pyomp Python script")
+            .clicked()
+        {
+            d.recorder.start();
+            ui.close();
+        }
+        let script_lbl = if n_act > 0 {
+            format!("View & Save Script ({n_act})…")
+        } else {
+            "View & Save Script…".to_string()
+        };
+        if ui
+            .selectable_label(self.show_script_window, script_lbl)
+            .on_hover_text("Inspect, copy, or save the recorded pyomp Python or omp-cli script")
+            .clicked()
+        {
+            self.show_script_window = !self.show_script_window;
+            ui.close();
+        }
+        if n_act > 0 && ui.button("Clear Recorded Actions").clicked() {
+            d.recorder.clear();
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button("Export pyomp / CLI Script…")
+            .on_hover_text("Open Export Center on the pyomp / CLI Script tab")
+            .clicked()
+        {
+            super::export_menu::open(ui.ctx(), super::export_menu::ExportKind::Pyomp);
+            ui.close();
+        }
+    }
+
     /// Slim second bar: the four views of the active model, responsive workspace tools,
     /// Run split-button, study type link, and Diagnostics & Console toggles.
     pub(super) fn view_bar(&mut self, ui: &mut egui::Ui) {
@@ -558,9 +618,7 @@ impl OmpApp {
                 let results_view = d.view == View::Results;
                 let (mat_open, tbl_open) = (super::materials_editor::is_open(ui.ctx()), super::tables_window::is_open(ui.ctx()));
                 if results_view {
-                    if !compact {
-                        // the Results view's own tools: pyomp recorder and 3D exports of the shown case
-                        OmpApp::e1_m3_toolbar(ui, d, &mut self.show_script_window, true);
+                    if !compact && OmpApp::results_3d_export_toolbar(ui, d) {
                         ui.separator();
                     }
                     let rom_open = super::rom_explorer::is_open(ui.ctx());
@@ -608,13 +666,6 @@ impl OmpApp {
                         }
                         if ui.selectable_label(tbl_open, "Tables…").clicked() {
                             super::tables_window::set_open(ui.ctx(), !tbl_open);
-                            ui.close();
-                        }
-                        ui.separator();
-                    }
-                    if results_view && compact {
-                        if ui.selectable_label(self.show_script_window, "Action Recorder (pyomp)…").clicked() {
-                            self.show_script_window = !self.show_script_window;
                             ui.close();
                         }
                         ui.separator();

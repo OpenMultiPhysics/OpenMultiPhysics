@@ -1441,7 +1441,7 @@ impl FlowView {
         let (leg_lo, leg_hi) = if log_scale { (10f32.powf(c_lo), 10f32.powf(c_hi)) } else { (lo_d, hi_d) };
         // Shrink rect bottom slightly when cylinder horizontal legend is also visible so vertical & horizontal legends never collide
         let v_leg_rect = if cyl_rng.is_some() {
-            Rect::from_min_max(rect.min, Pos2::new(rect.right(), (rect.bottom() - 62.0).max(rect.top() + 80.0)))
+            Rect::from_min_max(rect.min, Pos2::new(rect.right(), (rect.bottom() - 74.0).max(rect.top() + 80.0)))
         } else {
             rect
         };
@@ -1951,31 +1951,75 @@ fn stroke_name(cyc: f32, period: f64) -> &'static str {
     }
 }
 
-/// Plated horizontal color bar in the bottom right corner (scale of the cylinder gas).
+/// Horizontal color bar in the bottom right corner (scale of the cylinder gas) with a tight
+/// backdrop around the gradient strip and separate compact pills for the title and min/max labels.
 #[allow(clippy::too_many_arguments)]
 fn legend_h(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, dark: bool, cm: &dyn Fn(f32) -> Color32) {
     let font = FontId::proportional(theme::FONT_MIN);
     let g_lbl = painter.layout_no_wrap(label.to_string(), font.clone(), tc);
     let g_lo = painter.layout_no_wrap(fmt2(lo as f64), font.clone(), tc);
     let g_hi = painter.layout_no_wrap(fmt2(hi as f64), font, tc);
-    let w = 136.0_f32.max(g_lbl.size().x).min((rect.width() - 40.0).max(60.0));
-    let pad_x = 8.0;
-    let pad_y = 6.0;
-    let plate_w = w + 2.0 * pad_x;
-    let plate_h = pad_y + g_lbl.size().y + 4.0 + 10.0 + 4.0 + g_lo.size().y.max(g_hi.size().y) + pad_y;
-    let plate = Rect::from_min_size(Pos2::new((rect.right() - 8.0 - plate_w).max(rect.left() + 4.0), (rect.bottom() - 8.0 - plate_h).max(rect.top() + 4.0)), Vec2::new(plate_w, plate_h));
-    painter.rect_filled(plate, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-    painter.rect_stroke(plate, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
-    painter.galley(Pos2::new(plate.right() - pad_x - g_lbl.size().x, plate.top() + pad_y), g_lbl.clone(), tc);
-    let bar = Rect::from_min_size(Pos2::new(plate.left() + pad_x, plate.top() + pad_y + g_lbl.size().y + 4.0), Vec2::new(w, 10.0));
+
+    let edge_pad = 8.0;
+    let bar_h = 10.0;
+    let bar_pad = 3.0;
+    let title_px = 6.0;
+    let title_py = 3.0;
+    let tick_px = 4.0;
+    let tick_py = 1.5;
+    let gap_y = 4.0;
+
+    let lo_w = g_lo.size().x + 2.0 * tick_px;
+    let hi_w = g_hi.size().x + 2.0 * tick_px;
+    let ticks_h = g_lo.size().y.max(g_hi.size().y) + 2.0 * tick_py;
+    let bar_w = 136.0_f32.max(g_lbl.size().x).max(lo_w + hi_w + 10.0).min((rect.width() - 28.0).max(60.0));
+    let bar_box_w = bar_w + 2.0 * bar_pad;
+    let bar_box_h = bar_h + 2.0 * bar_pad;
+
+    let right_x = rect.right() - edge_pad;
+    let bottom_y = rect.bottom() - edge_pad;
+    let bar_box_left = (right_x - bar_box_w).max(rect.left() + 4.0);
+    let ticks_top = (bottom_y - ticks_h).max(rect.top() + 4.0);
+
+    // Tight background box ONLY around the horizontal gradient bar strip
+    let bar_box_top = (ticks_top - gap_y - bar_box_h).max(rect.top() + 4.0);
+    let bar_box = Rect::from_min_size(Pos2::new(bar_box_left, bar_box_top), Vec2::new(bar_box_w, bar_box_h));
+    viewkit::paint_colorbar_pill(painter, bar_box, dark);
+    let bar = bar_box.shrink(bar_pad);
     let n = 40;
     for i in 0..n {
-        let (x0, x1) = (bar.left() + w * i as f32 / n as f32, bar.left() + w * (i + 1) as f32 / n as f32);
+        let (x0, x1) = (bar.left() + bar_w * i as f32 / n as f32, bar.left() + bar_w * (i + 1) as f32 / n as f32);
         painter.rect_filled(Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1 + 0.5, bar.bottom())), 0.0, cm(lo + (i as f32 + 0.5) / n as f32 * (hi - lo)));
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
-    painter.galley(Pos2::new(bar.left(), bar.bottom() + 3.0), g_lo, tc);
-    painter.galley(Pos2::new(bar.right() - g_hi.size().x, bar.bottom() + 3.0), g_hi, tc);
+
+    // Separate compact title pill above the bar box
+    let title_w = (g_lbl.size().x + 2.0 * title_px).min((rect.width() - 12.0).max(40.0));
+    let title_h = g_lbl.size().y.max(13.0) + 2.0 * title_py;
+    let title_box = Rect::from_min_size(
+        Pos2::new((right_x - title_w).max(rect.left() + 4.0), (bar_box.top() - gap_y - title_h).max(rect.top() + 4.0)),
+        Vec2::new(title_w, title_h),
+    );
+    viewkit::paint_colorbar_pill(painter, title_box, dark);
+    let title_clip = Rect::from_min_max(
+        Pos2::new(title_box.left() + title_px, title_box.top()),
+        Pos2::new((title_box.right() - title_px).max(title_box.left() + title_px), title_box.bottom()),
+    );
+    painter
+        .with_clip_rect(title_clip)
+        .galley(Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g_lbl.size().y), g_lbl, tc);
+
+    // Separate compact min/max tick pills below the bar box
+    let lo_pill = Rect::from_min_size(Pos2::new(bar_box.left(), ticks_top), Vec2::new(lo_w, ticks_h));
+    viewkit::paint_colorbar_pill(painter, lo_pill, dark);
+    painter.galley(Pos2::new(lo_pill.left() + tick_px, lo_pill.center().y - 0.5 * g_lo.size().y), g_lo, tc);
+
+    let hi_left = bar_box.right() - hi_w;
+    if hi_left >= lo_pill.right() + 4.0 {
+        let hi_pill = Rect::from_min_size(Pos2::new(hi_left, ticks_top), Vec2::new(hi_w, ticks_h));
+        viewkit::paint_colorbar_pill(painter, hi_pill, dark);
+        painter.galley(Pos2::new(hi_pill.left() + tick_px, hi_pill.center().y - 0.5 * g_hi.size().y), g_hi, tc);
+    }
 }
 
 fn comp_name(l: &FlowLayout, ci: usize) -> String {

@@ -2030,13 +2030,37 @@ impl DesignSpaceView {
                 q[rs_x] = tx;
                 q[rs_y] = ty;
                 let (m, s) = gp.predict(&q);
-                let txt = format!(
-                    "{x_name} = {}\n{y_name} = {}\nGP {obj_name}: {} ± {}",
+                let mut txt = format!(
+                    "{x_name} = {}\n{y_name} = {}\nGP {obj_name} (height): {} ± {}",
                     fmt_unit(pt.x, &xs.shown),
                     fmt_unit(pt.y, &ys.shown),
                     fmt_unit(zs.v(m), &zs.shown),
                     fmt2(s * zs.a.abs()),
                 );
+                // If hovering near an evaluated candidate marker, include its exact evaluated details
+                let mut near_cand: Option<(usize, f32)> = None;
+                for (ci, c) in opt.candidates.iter().enumerate() {
+                    if !matches!(c.status, EvalStatus::Ok) {
+                        continue;
+                    }
+                    if let (Some(&cx), Some(&cy)) = (c.params.get(rs_x), c.params.get(rs_y)) {
+                        let sp = resp.transform.position_from_point(&PlotPoint::new(xs.v(cx), ys.v(cy)));
+                        let d = sp.distance(ptr);
+                        if d <= 10.0 && near_cand.is_none_or(|(_, bd)| d < bd) {
+                            near_cand = Some((ci, d));
+                        }
+                    }
+                }
+                if let Some((ci, _)) = near_cand
+                    && let Some(c) = opt.candidates.get(ci)
+                {
+                    let feas = if c.feasible { "feasible" } else { "infeasible" };
+                    if let Some(&ov) = c.objectives.get(rs_obj) {
+                        txt.push_str(&format!("\nCandidate #{} ({feas}): {}", ci + 1, fmt_unit(zs.v(ov), &zs.shown)));
+                    } else {
+                        txt.push_str(&format!("\nCandidate #{} ({feas})", ci + 1));
+                    }
+                }
                 viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), ptr, &txt, dark);
             }
 
@@ -2432,18 +2456,9 @@ fn format_candidate_tooltip(ctx: &egui::Context, opt: &OptimizationResult, idx: 
     lines.join("\n")
 }
 
-/// Blue -> Cyan -> Yellow -> Red perceptual gradient on `t in [0, 1]`.
+/// Blue -> cyan -> green -> yellow -> red perceptual gradient on `t in [0, 1]`,
+/// backed by the shared [`omp::colormap::Colormap::Default`] LUT.
 fn colormap(t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let (r, g, b) = if t < 0.35 {
-        let s = t / 0.35;
-        (45.0 + 25.0 * s, 95.0 + 115.0 * s, 215.0 + 15.0 * s)
-    } else if t < 0.7 {
-        let s = (t - 0.35) / 0.35;
-        (70.0 + 175.0 * s, 210.0 - 15.0 * s, 230.0 - 165.0 * s)
-    } else {
-        let s = (t - 0.7) / 0.3;
-        (245.0 - 20.0 * s, 195.0 - 135.0 * s, 65.0 - 20.0 * s)
-    };
-    Color32::from_rgb(r as u8, g as u8, b as u8)
+    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Default, t as f64);
+    Color32::from_rgb(r, g, b)
 }

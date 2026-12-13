@@ -63,6 +63,142 @@ impl Cam {
     }
 }
 
+/// Orthonormal right-handed Z-up spherical-orbit camera basis `(right, up, eye_dir)`,
+/// where `eye_dir` points from the orbit target toward the camera (`right × up = eye_dir`).
+#[inline]
+pub fn orbit_basis(yaw: f32, pitch: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let eye_dir = [cp * cy, cp * sy, sp];
+    let right = [-sy, cy, 0.0];
+    let up = [-sp * cy, -sp * sy, cp];
+    (right, up, eye_dir)
+}
+
+/// Shared 3D spherical-orbit / orthographic projection helper for 2D-canvas 3D viewers
+/// (topology-optimization mesh preview, LiDAR point cloud viewer).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrbitProjection {
+    pub center: [f32; 3],
+    /// Reciprocal of normalization radius (`1.0` when working directly in world meters).
+    pub inv_radius: f32,
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    /// Unit vector pointing from target toward the eye (`right × up = eye_dir`).
+    pub eye_dir: [f32; 3],
+    /// Distance from target to eye in normalized coordinates (scaled by `inv_radius`).
+    pub cam_dist: f32,
+    /// Pixels per normalized unit at the target plane.
+    pub scale: f32,
+    pub screen_center: Pos2,
+    /// When `true`, apply perspective foreshortening; otherwise project orthographically.
+    pub perspective: bool,
+}
+
+impl OrbitProjection {
+    /// Perspective projection from Z-up spherical orbit angles `(yaw, pitch)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn perspective(
+        yaw: f32,
+        pitch: f32,
+        center: [f32; 3],
+        inv_radius: f32,
+        cam_dist: f32,
+        scale: f32,
+        screen_center: Pos2,
+    ) -> Self {
+        let (right, up, eye_dir) = orbit_basis(yaw, pitch);
+        Self {
+            center,
+            inv_radius,
+            right,
+            up,
+            eye_dir,
+            cam_dist,
+            scale,
+            screen_center,
+            perspective: true,
+        }
+    }
+
+    /// Orthographic projection from an explicit orthonormal basis `(right, up, eye_dir)`.
+    #[inline]
+    pub fn ortho(
+        right: [f32; 3],
+        up: [f32; 3],
+        eye_dir: [f32; 3],
+        center: [f32; 3],
+        scale: f32,
+        screen_center: Pos2,
+    ) -> Self {
+        Self {
+            center,
+            inv_radius: 1.0,
+            right,
+            up,
+            eye_dir,
+            cam_dist: 1.0,
+            scale,
+            screen_center,
+            perspective: false,
+        }
+    }
+
+    /// Projects a world-space point into `[screen_x, screen_y, z_cam]` with depth clamped to
+    /// `min_depth`, where larger `z_cam` is closer to the eye (for painter's-algorithm sorting).
+    #[inline]
+    pub fn project_clamped(&self, p: [f32; 3], min_depth: f32) -> [f32; 3] {
+        let q = [
+            (p[0] - self.center[0]) * self.inv_radius,
+            (p[1] - self.center[1]) * self.inv_radius,
+            (p[2] - self.center[2]) * self.inv_radius,
+        ];
+        let cx = q[0] * self.right[0] + q[1] * self.right[1] + q[2] * self.right[2];
+        let cy = q[0] * self.up[0] + q[1] * self.up[1] + q[2] * self.up[2];
+        let cz = q[0] * self.eye_dir[0] + q[1] * self.eye_dir[1] + q[2] * self.eye_dir[2];
+        let s = if self.perspective {
+            let depth = (self.cam_dist - cz).max(min_depth);
+            self.scale * (self.cam_dist / depth)
+        } else {
+            self.scale
+        };
+        [self.screen_center.x + cx * s, self.screen_center.y - cy * s, cz]
+    }
+
+    /// Projects a world-space point into viewport coordinates, returning `None` when perspective
+    /// depth falls at or behind `min_depth`.
+    #[inline]
+    pub fn project_checked(&self, p: [f32; 3], min_depth: f32) -> Option<Pos2> {
+        let q = [
+            (p[0] - self.center[0]) * self.inv_radius,
+            (p[1] - self.center[1]) * self.inv_radius,
+            (p[2] - self.center[2]) * self.inv_radius,
+        ];
+        let cx = q[0] * self.right[0] + q[1] * self.right[1] + q[2] * self.right[2];
+        let cy = q[0] * self.up[0] + q[1] * self.up[1] + q[2] * self.up[2];
+        let s = if self.perspective {
+            let cz = q[0] * self.eye_dir[0] + q[1] * self.eye_dir[1] + q[2] * self.eye_dir[2];
+            let depth = self.cam_dist - cz;
+            if depth <= min_depth {
+                return None;
+            }
+            self.scale * (self.cam_dist / depth)
+        } else {
+            self.scale
+        };
+        Some(Pos2::new(self.screen_center.x + cx * s, self.screen_center.y - cy * s))
+    }
+
+    /// Projects a world-space direction vector onto the screen plane (Y pointing down).
+    #[inline]
+    pub fn project_dir(&self, v: [f32; 3]) -> Vec2 {
+        let rx = v[0] * self.right[0] + v[1] * self.right[1] + v[2] * self.right[2];
+        let uy = v[0] * self.up[0] + v[1] * self.up[1] + v[2] * self.up[2];
+        Vec2::new(rx, -uy)
+    }
+}
+
 /// (background, text, outline) colors of the theme (pure neutral greys, zero blue tint).
 pub fn theme(dark: bool) -> (Color32, Color32, Color32) {
     let text = if dark { Color32::from_gray(220) } else { Color32::from_gray(38) };
@@ -197,7 +333,20 @@ impl Default for ColorScaleCfg {
     }
 }
 
-/// Paints a vertical colorbar with a translucent themed backdrop plate and returns the plate `Rect`.
+/// Paints a compact themed backdrop pill/plate used by colorbar strips and label boxes.
+pub fn paint_colorbar_pill(painter: &egui::Painter, rect: Rect, dark: bool) {
+    painter.rect_filled(rect, CornerRadius::same(super::theme::R_SM), super::theme::scrim_fill(dark));
+    painter.rect_stroke(rect, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
+}
+
+struct LegendLayout {
+    hit_rect: Rect,
+    title_box: Rect,
+    bar_box: Rect,
+}
+
+/// Paints a vertical colorbar with a tight backdrop box around the gradient strip itself and
+/// separate compact label pills for the title and min/mid/max ticks.
 #[allow(clippy::too_many_arguments)]
 fn paint_legend_plate(
     painter: &egui::Painter,
@@ -209,42 +358,56 @@ fn paint_legend_plate(
     dark: bool,
     interactive: bool,
     cm: &dyn Fn(f32) -> Color32,
-) -> Rect {
+) -> LegendLayout {
     let font = FontId::proportional(super::theme::FONT_MIN);
     let g_title = painter.layout_no_wrap(label.to_string(), font.clone(), tc);
     let g_hi = painter.layout_no_wrap(fmt2(hi as f64), font.clone(), tc);
     let g_mid = painter.layout_no_wrap(fmt2(0.5 * (lo as f64 + hi as f64)), font.clone(), tc);
     let g_lo = painter.layout_no_wrap(fmt2(lo as f64), font, tc);
 
-    let pad_x = 8.0;
-    let pad_y = 7.0;
+    let edge_pad = 8.0;
     let bar_w = 14.0;
-    let tick_gap = 6.0;
-    let title_gap = 6.0;
+    let bar_pad = 3.0;
+    let bar_box_w = bar_w + 2.0 * bar_pad;
+    let title_px = 6.0;
+    let title_py = 3.0;
+    let tick_px = 4.0;
+    let tick_py = 1.5;
+    let gap_x = 5.0;
+    let gap_y = 4.0;
     let chevron_w = if interactive { 14.0 } else { 0.0 };
-    let ticks_w = g_hi.size().x.max(g_mid.size().x).max(g_lo.size().x);
-    let inner_w = (ticks_w + tick_gap + bar_w).max(g_title.size().x + chevron_w);
-    let plate_w = (inner_w + 2.0 * pad_x).min((rect.width() - 12.0).max(44.0));
-    let title_h = g_title.size().y.max(13.0);
-    let max_bar_h = (rect.height() - 16.0 - 2.0 * pad_y - title_h - title_gap - 6.0).max(36.0);
+
+    let title_w = (g_title.size().x + chevron_w + 2.0 * title_px).min((rect.width() - 12.0).max(40.0));
+    let title_h = g_title.size().y.max(13.0) + 2.0 * title_py;
+    let max_bar_h = (rect.height() - 2.0 * edge_pad - title_h - gap_y - 2.0 * bar_pad).max(36.0);
     let bar_h = 160.0_f32.min(max_bar_h);
-    let plate_h = pad_y + title_h + title_gap + bar_h + pad_y + 4.0;
+    let bar_box_h = bar_h + 2.0 * bar_pad;
+    let total_h = title_h + gap_y + bar_box_h;
 
-    let left = (rect.right() - 8.0 - plate_w).max(rect.left() + 4.0);
-    let top = (rect.top() + 8.0).min((rect.bottom() - 4.0 - plate_h).max(rect.top() + 4.0));
-    let plate = Rect::from_min_size(Pos2::new(left, top), Vec2::new(plate_w, plate_h));
+    let right_x = rect.right() - edge_pad;
+    let top_y = (rect.top() + edge_pad).min((rect.bottom() - 4.0 - total_h).max(rect.top() + 4.0));
 
-    painter.rect_filled(plate, CornerRadius::same(super::theme::R_MD), super::theme::scrim_fill(dark));
-    painter.rect_stroke(plate, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
-
-    let title_pos = Pos2::new((plate.right() - pad_x - chevron_w - g_title.size().x).max(plate.left() + pad_x), plate.top() + pad_y);
-    painter.galley(title_pos, g_title, tc);
+    // Separate compact background box for the title (+ dropdown chevron when interactive)
+    let title_left = (right_x - title_w).max(rect.left() + 4.0);
+    let title_box = Rect::from_min_size(Pos2::new(title_left, top_y), Vec2::new(title_w, title_h));
+    paint_colorbar_pill(painter, title_box, dark);
+    let title_clip = Rect::from_min_max(
+        Pos2::new(title_box.left() + title_px, title_box.top()),
+        Pos2::new((title_box.right() - title_px - chevron_w).max(title_box.left() + title_px), title_box.bottom()),
+    );
+    painter
+        .with_clip_rect(title_clip)
+        .galley(Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g_title.size().y), g_title, tc);
     if interactive {
-        let chev = Rect::from_center_size(Pos2::new(plate.right() - pad_x - 5.0, plate.top() + pad_y + title_h * 0.5), Vec2::splat(11.0));
+        let chev = Rect::from_center_size(Pos2::new(title_box.right() - title_px - 5.0, title_box.center().y), Vec2::splat(11.0));
         icons::paint(painter, chev, ui::CHEVRON_DOWN, tc.gamma_multiply(0.85));
     }
 
-    let bar = Rect::from_min_size(Pos2::new(plate.right() - pad_x - bar_w, plate.top() + pad_y + title_h + title_gap), Vec2::new(bar_w, bar_h));
+    // Tight background box ONLY around the gradient bar strip
+    let bar_box_left = (right_x - bar_box_w).max(rect.left() + 4.0);
+    let bar_box = Rect::from_min_size(Pos2::new(bar_box_left, title_box.bottom() + gap_y), Vec2::new(bar_box_w, bar_box_h));
+    paint_colorbar_pill(painter, bar_box, dark);
+    let bar = bar_box.shrink(bar_pad);
     let n = 40;
     for i in 0..n {
         let t0 = i as f32 / n as f32;
@@ -254,28 +417,43 @@ fn paint_legend_plate(
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, super::theme::border_strong(dark)), StrokeKind::Outside);
 
-    let tick_x = bar.left() - tick_gap;
-    let draw_tick = |y: f32, g: std::sync::Arc<egui::Galley>| {
-        let x = (tick_x - g.size().x).max(plate.left() + pad_x);
-        painter.galley(Pos2::new(x, y - 0.5 * g.size().y), g, tc);
+    // Separate compact background pills for the min/mid/max tick labels to the left of the bar box
+    let tick_right = bar_box.left() - gap_x;
+    let mut hit_rect = title_box.union(bar_box);
+    let mut draw_tick = |pill_top: f32, g: std::sync::Arc<egui::Galley>| {
+        let pw = g.size().x + 2.0 * tick_px;
+        let ph = g.size().y + 2.0 * tick_py;
+        let left = (tick_right - pw).max(rect.left() + 4.0);
+        if left + pw > bar_box.left() - 1.0 {
+            return;
+        }
+        let pill = Rect::from_min_size(Pos2::new(left, pill_top), Vec2::new(pw, ph));
+        paint_colorbar_pill(painter, pill, dark);
+        painter.galley(Pos2::new(pill.left() + tick_px, pill.center().y - 0.5 * g.size().y), g, tc);
+        hit_rect = hit_rect.union(pill);
     };
-    draw_tick(bar.top() + 2.0, g_hi);
-    draw_tick(bar.center().y, g_mid);
-    draw_tick(bar.bottom() - 2.0, g_lo);
+    let hi_h = g_hi.size().y + 2.0 * tick_py;
+    let mid_h = g_mid.size().y + 2.0 * tick_py;
+    let lo_h = g_lo.size().y + 2.0 * tick_py;
+    draw_tick(bar.top(), g_hi);
+    if bar_h >= hi_h + mid_h + lo_h + 6.0 {
+        draw_tick(bar.center().y - 0.5 * mid_h, g_mid);
+    }
+    draw_tick(bar.bottom() - lo_h, g_lo);
 
-    plate
+    LegendLayout { hit_rect, title_box, bar_box }
 }
 
-/// Vertical color bar at the right edge of `rect` with a translucent themed backdrop plate.
+/// Vertical color bar at the right edge of `rect` with a tight bar frame and separate label pills.
 pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
     let dark = super::theme::relative_luminance(tc) > 0.35;
     paint_legend_plate(painter, rect, label, lo, hi, tc, dark, false, cm);
 }
 
-/// Interactive plated color-scale legend. Clicking the colorbar opens a compact popover for selecting
+/// Interactive color-scale legend. Clicking the colorbar opens a compact popover for selecting
 /// colormap (`Auto` / `Diverging` / `Viridis` / `Turbo` / `Phase`), range mode (`Auto` / `Global` /
 /// `Manual` `[min, max]`), and `Linear` / `Log` scaling. Returns `true` when `cfg` changed.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn legend_interactive(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -289,9 +467,9 @@ pub fn legend_interactive(
 ) -> bool {
     let dark = ui.visuals().dark_mode;
     let (_, tc, _) = theme(dark);
-    let plate = paint_legend_plate(painter, rect, title, lo, hi, tc, dark, true, color_fn);
+    let lay = paint_legend_plate(painter, rect, title, lo, hi, tc, dark, true, color_fn);
     let resp = ui
-        .interact(plate, id, egui::Sense::click())
+        .interact(lay.hit_rect, id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Click to configure colormap, range and scale");
 
@@ -300,7 +478,9 @@ pub fn legend_interactive(
         .align(egui::RectAlign::LEFT_START);
     let open = popup.is_open();
     if resp.hovered() || open {
-        painter.rect_stroke(plate, CornerRadius::same(super::theme::R_MD), Stroke::new(1.5, super::theme::accent(dark)), StrokeKind::Inside);
+        let hi_stroke = Stroke::new(1.5, super::theme::accent(dark));
+        painter.rect_stroke(lay.title_box, CornerRadius::same(super::theme::R_SM), hi_stroke, StrokeKind::Inside);
+        painter.rect_stroke(lay.bar_box, CornerRadius::same(super::theme::R_SM), hi_stroke, StrokeKind::Inside);
     }
 
     let before = *cfg;
@@ -633,7 +813,6 @@ pub fn now_line(ui: &egui::Ui, tr: &PlotTransform, x: f64, color: Color32) {
 }
 
 /// [`now_line`] using the theme-aware cursor color ([`super::theme::cursor_now`]).
-#[allow(dead_code)]
 pub fn now_line_themed(ui: &egui::Ui, tr: &PlotTransform, x: f64) {
     now_line(ui, tr, x, super::theme::cursor_now(ui.visuals().dark_mode));
 }
@@ -1143,13 +1322,11 @@ impl Hover {
 // ------------------------------------------------------------------------ quantity selection
 
 /// Theme-aware, colorblind-safe trace line color (>= 3.0:1 on canvas in both themes).
-#[allow(dead_code)]
 pub fn pal_for(i: usize, dark: bool) -> Color32 {
     super::theme::series_line(i, dark)
 }
 
 /// Theme-aware, colorblind-safe trace text / label color (>= 4.5:1 on panels in both themes).
-#[allow(dead_code)]
 pub fn pal_text(i: usize, dark: bool) -> Color32 {
     super::theme::series_text(i, dark)
 }
@@ -1159,13 +1336,6 @@ pub const NEAR_ZERO_TOL: f64 = 1e-9;
 
 /// Standard hover text for the "Zero value" group across all results viewers.
 pub const ZERO_VALUE_HOVER: &str = "Quantities whose values are zero or within 1e-9 of zero";
-
-/// Returns true when `vals` has at least one finite sample and every finite sample satisfies
-/// `|v| <= NEAR_ZERO_TOL` (1e-9). Empty slices return `false`.
-#[allow(dead_code)]
-pub fn is_near_zero(vals: &[f64]) -> bool {
-    is_near_zero_slice(vals)
-}
 
 /// Returns true when `vals` has at least one finite sample and every finite sample satisfies
 /// `|v| <= NEAR_ZERO_TOL` (1e-9). Empty slices return `false`.
@@ -1294,26 +1464,9 @@ impl QSel {
         self.on.is_empty()
     }
 
-    /// Number of checked quantities across all components.
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.on.len()
-    }
-
     /// Unchecks every quantity while keeping component default-tracking and caches intact.
-    #[allow(dead_code)]
     pub fn clear_all(&mut self) {
         self.on.clear();
-    }
-
-    /// Checks every `(component, quantity key)` pair in `items` without duplicating already checked entries.
-    #[allow(dead_code)]
-    pub fn select_all(&mut self, items: impl IntoIterator<Item = (usize, String)>) {
-        for (ci, key) in items {
-            if !self.is_on(ci, &key) {
-                self.on.push((ci, key));
-            }
-        }
     }
 
     /// Checks the primary quantities (at most two, preferring non-zero ones) of component `ci` the first time it is selected.
@@ -2168,7 +2321,6 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
 // ----------------------------------------------------------------- reusable shared UI widgets
 
 /// Severity level for [`status_banner`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Info,
@@ -2178,7 +2330,6 @@ pub enum Severity {
 }
 
 /// Full-width wrapping status banner with a themed background, border, severity icon and readable text.
-#[allow(dead_code)]
 pub fn status_banner(ui: &mut egui::Ui, sev: Severity, msg: &str) {
     let dark = ui.visuals().dark_mode;
     let (bg, fg, icon) = match sev {
@@ -2203,7 +2354,6 @@ pub fn status_banner(ui: &mut egui::Ui, sev: Severity, msg: &str) {
 }
 
 /// Centered empty-state panel with an icon, bold title and wrapping muted hint.
-#[allow(dead_code)]
 pub fn empty_state(ui: &mut egui::Ui, icon: super::icons::Icon, title: &str, hint: &str) {
     let dark = ui.visuals().dark_mode;
     let weak = ui.visuals().weak_text_color();
@@ -2231,7 +2381,6 @@ pub fn empty_state(ui: &mut egui::Ui, icon: super::icons::Icon, title: &str, hin
 }
 
 /// Compact KPI / metric card with a muted label, tabular monospace value, optional unit and accent color.
-#[allow(dead_code)]
 pub fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, accent: Option<Color32>) {
     let dark = ui.visuals().dark_mode;
     let adapted = accent.map(|c| super::theme::adapt_text_for_theme(c, dark));
@@ -2267,7 +2416,6 @@ pub fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, accent:
 
 /// Standardized search input with leading search icon, optional match count label, clear button and `Esc` to clear.
 /// Returns `true` when `query` was modified.
-#[allow(dead_code)]
 pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &str, match_label: Option<&str>) -> bool {
     let dark = ui.visuals().dark_mode;
     let mut changed = false;
@@ -2304,7 +2452,6 @@ pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &st
 }
 
 /// Mutable playback state bound to [`playback_bar`].
-#[allow(dead_code)]
 pub struct PlaybackState<'a> {
     pub playing: &'a mut bool,
     pub looping: &'a mut bool,
@@ -2320,7 +2467,6 @@ pub struct PlaybackState<'a> {
 /// Unified wrapping playback toolbar: Skip Start, Step -1, Play/Pause (with Spacebar shortcut),
 /// Step +1, Loop toggle, Speed selector, frame scrubber and tabular time readout.
 /// Returns `true` when the user changed the frame or toggled playback.
-#[allow(dead_code)]
 pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
     let mut changed = false;
     let last = st.n_frames.saturating_sub(1);
@@ -2526,5 +2672,33 @@ mod tests {
         assert_eq!(log_tick(-3.0), "1e-3");
         assert_eq!(log_tick(2.0), "1e2");
         assert_eq!(log_tick(2.0f64.log10()), "2");
+    }
+
+    #[test]
+    fn orbit_projection_basis_and_modes() {
+        let (r, u, e) = orbit_basis(0.7, 0.35);
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        assert!((dot(r, r) - 1.0).abs() < 1e-6);
+        assert!((dot(u, u) - 1.0).abs() < 1e-6);
+        assert!((dot(e, e) - 1.0).abs() < 1e-6);
+        assert!(dot(r, u).abs() < 1e-6);
+        assert!(dot(r, e).abs() < 1e-6);
+        assert!(dot(u, e).abs() < 1e-6);
+        // Right-handed: r × u = e
+        let rxu = [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]];
+        assert!((rxu[0] - e[0]).abs() < 1e-6 && (rxu[1] - e[1]).abs() < 1e-6 && (rxu[2] - e[2]).abs() < 1e-6);
+
+        let sc = Pos2::new(200.0, 150.0);
+        let p = OrbitProjection::perspective(0.7, 0.35, [1.0, 2.0, 3.0], 0.5, 3.2, 100.0, sc);
+        let c = p.project_clamped([1.0, 2.0, 3.0], 0.25);
+        assert!((c[0] - sc.x).abs() < 1e-5 && (c[1] - sc.y).abs() < 1e-5 && c[2].abs() < 1e-5);
+        // Point behind camera is clipped by project_checked
+        let behind = [1.0 + e[0] * 10.0, 2.0 + e[1] * 10.0, 3.0 + e[2] * 10.0];
+        assert!(p.project_checked(behind, 0.2).is_none());
+
+        let ortho = OrbitProjection::ortho([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3], 10.0, sc);
+        let q = ortho.project_checked([2.0, 3.0, 100.0], 0.1).unwrap();
+        assert!((q.x - (sc.x + 20.0)).abs() < 1e-5);
+        assert!((q.y - (sc.y - 30.0)).abs() < 1e-5);
     }
 }

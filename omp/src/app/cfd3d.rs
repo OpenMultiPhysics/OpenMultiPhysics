@@ -1903,6 +1903,16 @@ impl Cfd3d {
         }
     }
 
+    /// Snapshot of the active CFD slice settings for thread-safe offline Render Export.
+    pub fn slice_export_cfg(&self) -> SliceExportCfg {
+        SliceExportCfg {
+            slices: self.cfg.slices.clone(),
+            slice_alpha: self.cfg.vis.slice_alpha,
+            fixed: self.cfg.fixed,
+            res: self.cfg.res.max(8),
+        }
+    }
+
     /// The flow of a domain frame on its grid (None: a 3D domain without volume output).
     fn grid(&mut self, d: &DomainViz, di: usize, fi: usize) -> Option<Rc<Grid>> {
         if let Some((_, g)) = self.cache.grids.iter().find(|(k, _)| *k == (di, fi)) {
@@ -3605,6 +3615,235 @@ fn extract_liquid_mesh(
         let m = volume::liquid_surface_with(&phi, 0.5, max_tris, smooth, Some(&speed), style);
         (!m.tris.is_empty()).then_some(m)
     }
+}
+
+/// Thread-safe snapshot of the 3D CFD slice configuration used by offline Render Export.
+#[derive(Clone, Debug)]
+pub struct SliceExportCfg {
+    pub slices: Vec<SliceCfg>,
+    pub slice_alpha: f32,
+    pub fixed: bool,
+    pub res: usize,
+}
+
+impl SliceExportCfg {
+    pub fn active_count(&self) -> usize {
+        self.slices.iter().filter(|s| s.on).count()
+    }
+}
+
+/// Computes the scalar range of `f` across CFD domains `ds` either run-wide (`fixed == true`) or for
+/// the active `(domain, frame)` pairs `now`.
+fn slice_field_range(
+    ds: &[DomainViz],
+    extras: &[ExtraMeta],
+    f: VField,
+    fixed: bool,
+    now: &[(usize, usize)],
+) -> (f32, f32) {
+    let signed = f.signed(extras);
+    let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut merge = |x: (f32, f32)| acc = (acc.0.min(x.0), acc.1.max(x.1));
+    if fixed {
+        for d in ds.iter().filter(|d| f.available(d, extras) && d.size[0] > 0.0) {
+            let skip = if d.frames.len() > 4 { 1 } else { 0 };
+            let dom_mm = d.frames[skip..]
+                .par_iter()
+                .filter_map(|fr| match (&fr.vol, d.dim3) {
+                    (Some(v), true) => vol_field_minmax(v, d.size, f, d, extras),
+                    _ => {
+                        let vals = plane_values(f, fr, d, extras);
+                        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for (&x, &s) in vals.iter().zip(&fr.solid) {
+                            if s < 128 && x.is_finite() {
+                                lo = lo.min(x);
+                                hi = hi.max(x);
+                            }
+                        }
+                        lo.is_finite().then_some((lo, hi))
+                    }
+                })
+                .reduce_with(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+            if let Some(mm) = dom_mm {
+                merge(mm);
+            }
+        }
+    } else {
+        for &(di, fi) in now {
+            let d = &ds[di];
+            if !f.available(d, extras) {
+                continue;
+            }
+            let fr = &d.frames[fi];
+            match (&fr.vol, d.dim3) {
+                (Some(v), true) => {
+                    if let Some(mm) = vol_field_minmax(v, d.size, f, d, extras) {
+                        merge(mm);
+                    }
+                }
+                _ => {
+                    let vals = plane_values(f, fr, d, extras);
+                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for (&x, &s) in vals.iter().zip(&fr.solid) {
+                        if s < 128 && x.is_finite() {
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                        }
+                    }
+                    if lo.is_finite() {
+                        merge((lo, hi));
+                    }
+                }
+            }
+        }
+    }
+    if !acc.0.is_finite() {
+        (0.0, 1.0)
+    } else if signed {
+        let m = acc.0.abs().max(acc.1.abs()).max(1e-12);
+        (-m, m)
+    } else if acc.1 - acc.0 < 1e-12 {
+        (acc.0, acc.0 + 1.0)
+    } else {
+        acc
+    }
+}
+
+/// Builds a thread-safe per-frame CFD flow slice provider for offline Render Export.
+///
+/// Mirrors the Animation viewer's `Cfd3d::frame` slice extraction (2D plane slices and 3D X/Y/Z
+/// volume cuts, solid-wall masking, opacity, colormap, and optional run-wide fixed color scale)
+/// without blocking the UI thread or holding non-`Send` caches.
+pub fn build_export_slice_provider(
+    cfd: Arc<omp::cfd::viz::CfdViz>,
+    cfg: SliceExportCfg,
+    cmap: Option<wbm::render::Colormap>,
+    dark: bool,
+) -> Arc<dyn Fn(usize, &Snapshot) -> Vec<omp::render::scene::SurfaceSet> + Send + Sync> {
+    let active_slices: Vec<SliceCfg> = cfg.slices.into_iter().filter(|s| s.on).collect();
+    let fixed_ranges: Arc<std::sync::OnceLock<HashMap<VField, (f32, f32)>>> = Arc::new(std::sync::OnceLock::new());
+    let vis = super::viewkit::FieldVis { primary: true, slice_alpha: cfg.slice_alpha };
+    let res = cfg.res.max(8);
+    let fixed = cfg.fixed;
+    Arc::new(move |_frame: usize, snap: &Snapshot| -> Vec<omp::render::scene::SurfaceSet> {
+        if active_slices.is_empty() || cfd.domains.is_empty() {
+            return Vec::new();
+        }
+        let ds = cfd.domains.as_slice();
+        let extras = collect_extras(ds);
+        let shown: Vec<(usize, usize)> = ds
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.size[0] > 0.0 && !d.frames.is_empty())
+            .map(|(i, d)| (i, cfd_view::frame_at(d, snap.t)))
+            .collect();
+        if shown.is_empty() {
+            return Vec::new();
+        }
+        let mut used: Vec<VField> = Vec::new();
+        for s in &active_slices {
+            if !used.contains(&s.field) {
+                used.push(s.field);
+            }
+        }
+        let ranges_ref: &HashMap<VField, (f32, f32)>;
+        let frame_ranges: HashMap<VField, (f32, f32)>;
+        if fixed {
+            ranges_ref = fixed_ranges.get_or_init(|| {
+                used.iter()
+                    .map(|&f| (f, slice_field_range(ds, &extras, f, true, &[])))
+                    .collect()
+            });
+        } else {
+            frame_ranges = used
+                .iter()
+                .map(|&f| (f, slice_field_range(ds, &extras, f, false, &shown)))
+                .collect();
+            ranges_ref = &frame_ranges;
+        }
+        let solid_c = if dark { [70.0f32, 72.0, 78.0] } else { [150.0, 152.0, 158.0] };
+        let shade = |c: Color32, sf: f32| -> Color32 {
+            let mix = |a: u8, b: f32| (a as f32 * (1.0 - sf) + b * sf).round() as u8;
+            Color32::from_rgb(mix(c.r(), solid_c[0]), mix(c.g(), solid_c[1]), mix(c.b(), solid_c[2]))
+        };
+        let cm = |t: f32| omp::render::scene::apply_cmap(cmap, t);
+        let mut out: Vec<omp::render::scene::SurfaceSet> = Vec::new();
+        for &(di, fi) in &shown {
+            let d = &ds[di];
+            let fr = &d.frames[fi];
+            let mut grid_3d: Option<Grid> = None;
+            let mut grid_loaded = false;
+            for s in active_slices.iter().filter(|s| s.field.available(d, &extras)) {
+                let Some(&rg) = ranges_ref.get(&s.field) else { continue };
+                let plane = s.axis == SliceAxis::Plane || (!d.dim3 && s.axis == SliceAxis::Z);
+                if plane {
+                    let vals = plane_values(s.field, fr, d, &extras);
+                    let (w, h) = (fr.w, fr.h);
+                    if w < 2 || h < 2 || vals.len() != w * h {
+                        continue;
+                    }
+                    let solid: Vec<f32> = fr.solid.iter().map(|x| *x as f32 / 255.0).collect();
+                    let fluid: Vec<f32> = fill_solids(&vals, &solid, w, h);
+                    let (nx, ny) = if w >= h { (res, (res * h / w).max(2)) } else { ((res * w / h).max(2), res) };
+                    let world = plane_map(d, fr);
+                    let mut verts = Vec::with_capacity(nx * ny);
+                    let mut cols = Vec::with_capacity(nx * ny);
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            let (x, y) = (i as f32 / (nx - 1) as f32 * w as f32 - 0.5, j as f32 / (ny - 1) as f32 * h as f32 - 0.5);
+                            let v = bilinear(&fluid, w, h, x, y);
+                            let sf = bilinear(&solid, w, h, x, y);
+                            verts.push(world(x, y));
+                            cols.push(vis.slice_color(shade(cm(norm_in(v, rg)), sf)));
+                        }
+                    }
+                    out.push((verts, grid_tris(nx, ny), cols, false));
+                } else if let Some(a) = s.axis.axis() {
+                    if !d.dim3 {
+                        continue;
+                    }
+                    if !grid_loaded {
+                        grid_loaded = true;
+                        grid_3d = fr.vol.as_ref().map(|v| Grid::from_vol(v, fr.lo(d.axes), d.size, &extras));
+                    }
+                    let Some(g) = grid_3d.as_ref() else { continue };
+                    let (b0, b1) = match a {
+                        0 => (1, 2),
+                        1 => (0, 2),
+                        _ => (0, 1),
+                    };
+                    let ghi = g.hi();
+                    let c = g.lo[a] + s.pos.clamp(0.0, 1.0) * (ghi[a] - g.lo[a]);
+                    let (e0, e1) = (ghi[b0] - g.lo[b0], ghi[b1] - g.lo[b1]);
+                    let (nx, ny) = if e0 >= e1 {
+                        (res, ((res as f64 * e1 / e0) as usize).max(2))
+                    } else {
+                        (((res as f64 * e0 / e1) as usize).max(2), res)
+                    };
+                    let fluid = g.fluid(s.field, &extras);
+                    let mut verts = Vec::with_capacity(nx * ny);
+                    let mut cols = Vec::with_capacity(nx * ny);
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            let mut p = [0.0; 3];
+                            p[a] = c;
+                            p[b0] = g.lo[b0] + i as f64 / (nx - 1) as f64 * e0;
+                            p[b1] = g.lo[b1] + j as f64 / (ny - 1) as f64 * e1;
+                            let col = match g.locate(p) {
+                                Some(l) if g.at(&g.solid, l) > 0.5 => Color32::TRANSPARENT,
+                                Some(l) => vis.slice_color(shade(cm(norm_in(g.at(&fluid, l), rg)), g.at(&g.solid, l))),
+                                None => Color32::TRANSPARENT,
+                            };
+                            verts.push(p);
+                            cols.push(col);
+                        }
+                    }
+                    out.push((verts, grid_tris(nx, ny), cols, false));
+                }
+            }
+        }
+        out
+    })
 }
 
 #[cfg(test)]

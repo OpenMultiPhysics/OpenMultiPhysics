@@ -2025,13 +2025,7 @@ fn compute_lidar_stats(scan: &LidarPointCloud) -> LidarStats {
 
 struct LidarProj {
     mode: LidarViewMode,
-    center: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    fwd: [f32; 3],
-    cam_dist: f32,
-    scale: f32,
-    screen_center: Pos2,
+    inner: viewkit::OrbitProjection,
 }
 
 impl LidarProj {
@@ -2046,67 +2040,48 @@ impl LidarProj {
         base_scale: f32,
         screen_center: Pos2,
     ) -> Self {
-        let (right, up, fwd) = match mode {
+        let scale = base_scale * zoom;
+        let inner = match mode {
             LidarViewMode::Orbit3D => {
-                let (sy, cy) = yaw.sin_cos();
-                let (sp, cp) = pitch.sin_cos();
-                // Camera looks from eye = center + cam_dist * (-fwd) toward center.
-                let cam_dir = [cp * cy, cp * sy, sp];
-                let fwd = [-cam_dir[0], -cam_dir[1], -cam_dir[2]];
-                let right = [-sy, cy, 0.0];
-                let up = [-sp * cy, -sp * sy, cp];
-                (right, up, fwd)
+                let cam_dist = (radius * 3.4).max(1.5);
+                viewkit::OrbitProjection::perspective(
+                    yaw,
+                    pitch,
+                    center,
+                    1.0,
+                    cam_dist,
+                    scale,
+                    screen_center,
+                )
             }
-            LidarViewMode::TopXY => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
-            LidarViewMode::SideXZ => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            LidarViewMode::TopXY => viewkit::OrbitProjection::ortho(
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                center,
+                scale,
+                screen_center,
+            ),
+            LidarViewMode::SideXZ => viewkit::OrbitProjection::ortho(
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, -1.0, 0.0],
+                center,
+                scale,
+                screen_center,
+            ),
         };
-        let cam_dist = (radius * 3.4).max(1.5);
-        Self {
-            mode,
-            center,
-            right,
-            up,
-            fwd,
-            cam_dist,
-            scale: base_scale * zoom,
-            screen_center,
-        }
+        Self { mode, inner }
     }
 
     #[inline]
     fn project(&self, p: [f32; 3]) -> Option<Pos2> {
-        let d = [
-            p[0] - self.center[0],
-            p[1] - self.center[1],
-            p[2] - self.center[2],
-        ];
-        let rx = d[0] * self.right[0] + d[1] * self.right[1] + d[2] * self.right[2];
-        let uy = d[0] * self.up[0] + d[1] * self.up[1] + d[2] * self.up[2];
-        match self.mode {
-            LidarViewMode::Orbit3D => {
-                let fz = d[0] * self.fwd[0] + d[1] * self.fwd[1] + d[2] * self.fwd[2];
-                let depth = self.cam_dist + fz;
-                if depth <= self.cam_dist * 0.06 {
-                    return None;
-                }
-                let persp = self.cam_dist / depth;
-                Some(Pos2::new(
-                    self.screen_center.x + rx * self.scale * persp,
-                    self.screen_center.y - uy * self.scale * persp,
-                ))
-            }
-            LidarViewMode::TopXY | LidarViewMode::SideXZ => Some(Pos2::new(
-                self.screen_center.x + rx * self.scale,
-                self.screen_center.y - uy * self.scale,
-            )),
-        }
+        self.inner.project_checked(p, self.inner.cam_dist * 0.06)
     }
 
     #[inline]
     fn project_dir(&self, v: [f32; 3]) -> Vec2 {
-        let rx = v[0] * self.right[0] + v[1] * self.right[1] + v[2] * self.right[2];
-        let uy = v[0] * self.up[0] + v[1] * self.up[1] + v[2] * self.up[2];
-        Vec2::new(rx, -uy)
+        self.inner.project_dir(v)
     }
 }
 

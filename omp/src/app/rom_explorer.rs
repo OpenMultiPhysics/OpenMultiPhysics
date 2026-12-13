@@ -1449,7 +1449,123 @@ impl Explorer {
                 format!("{}{unit}", self.label)
             };
             o.legend = Some((lab, self.legend.0, self.legend.1));
-            self.view.show(ui, &[], &self.snap, &o);
+            let ev = self.view.show(ui, &[], &self.snap, &o);
+            if ev.hovered
+                && let Some(ptr) = ui.input(|i| i.pointer.hover_pos())
+                && let Some(vrect) = self.view.last_rect()
+                && vrect.contains(ptr)
+                && let Some((ti, hit, bary, _)) = self.view.pick_surface_mesh(ptr, &self.verts, &self.tris)
+            {
+                let mut tip_lines: Vec<String> = Vec::new();
+                match &self.source {
+                    Source::Opt(os) => {
+                        let d = os.opt.var_names.len();
+                        let tx = hit[0].clamp(0.0, 1.0);
+                        let ty = hit[1].clamp(0.0, 1.0);
+                        let x_name = os.opt.var_names.get(os.x_var).map(String::as_str).unwrap_or("x");
+                        let x_unit = os.opt.var_units.get(os.x_var).map(String::as_str).unwrap_or("");
+                        let x_val = os.lo[os.x_var] + tx * (os.hi[os.x_var] - os.lo[os.x_var]);
+                        tip_lines.push(format!("{x_name} = {}", viewkit::fmt_unit(x_val, x_unit)));
+                        if d >= 2 {
+                            let y_name = os.opt.var_names.get(os.y_var).map(String::as_str).unwrap_or("y");
+                            let y_unit = os.opt.var_units.get(os.y_var).map(String::as_str).unwrap_or("");
+                            let y_val = os.lo[os.y_var] + ty * (os.hi[os.y_var] - os.lo[os.y_var]);
+                            tip_lines.push(format!("{y_name} = {}", viewkit::fmt_unit(y_val, y_unit)));
+                        }
+                        let mut q: Vec<f64> = (0..d)
+                            .map(|k| {
+                                let span = (os.hi[k] - os.lo[k]).max(1e-30);
+                                ((self.params.get(k).copied().unwrap_or(os.lo[k]) - os.lo[k]) / span).clamp(0.0, 1.0)
+                            })
+                            .collect();
+                        if os.x_var < d {
+                            q[os.x_var] = tx;
+                        }
+                        if d >= 2 && os.y_var < d {
+                            q[os.y_var] = ty;
+                        }
+                        if let Some(Ok(gp)) = os.gps.get(os.obj_idx).and_then(|g| g.as_ref()) {
+                            let (mu, sd) = gp.predict(&q);
+                            let obj_name = os.opt.obj_names.get(os.obj_idx).map(String::as_str).unwrap_or("Objective");
+                            let obj_unit = os.opt.obj_units.get(os.obj_idx).map(String::as_str).unwrap_or("");
+                            tip_lines.push(format!(
+                                "{obj_name} (height): {} ± {}",
+                                viewkit::fmt_unit(mu, obj_unit),
+                                viewkit::fmt2(sd)
+                            ));
+                        }
+                        // Additional predicted objectives at the hovered point (up to 3)
+                        let mut extra = 0usize;
+                        for (oi, gp_res) in os.gps.iter().enumerate() {
+                            if oi == os.obj_idx || extra >= 3 {
+                                continue;
+                            }
+                            if let Some(Ok(gp)) = gp_res {
+                                let (mu, sd) = gp.predict(&q);
+                                let on = os.opt.obj_names.get(oi).map(String::as_str).unwrap_or("Obj");
+                                let ou = os.opt.obj_units.get(oi).map(String::as_str).unwrap_or("");
+                                tip_lines.push(format!("{on}: {} ± {}", viewkit::fmt_unit(mu, ou), viewkit::fmt2(sd)));
+                                extra += 1;
+                            }
+                        }
+                        // Nearest evaluated candidate if hovering close to one on the surface
+                        let mut near_cand: Option<(usize, f64)> = None;
+                        for (ci, c) in os.opt.candidates.iter().enumerate() {
+                            if !matches!(c.status, omp::opt::EvalStatus::Ok) {
+                                continue;
+                            }
+                            let Some(&cx_v) = c.params.get(os.x_var) else { continue };
+                            let ctx = (cx_v - os.lo[os.x_var]) / (os.hi[os.x_var] - os.lo[os.x_var]).max(1e-30);
+                            let dist = if d >= 2 {
+                                let Some(&cy_v) = c.params.get(os.y_var) else { continue };
+                                let cty = (cy_v - os.lo[os.y_var]) / (os.hi[os.y_var] - os.lo[os.y_var]).max(1e-30);
+                                (ctx - tx).hypot(cty - ty)
+                            } else {
+                                (ctx - tx).abs()
+                            };
+                            if dist <= 0.045 && near_cand.is_none_or(|(_, bd)| dist < bd) {
+                                near_cand = Some((ci, dist));
+                            }
+                        }
+                        if let Some((ci, _)) = near_cand
+                            && let Some(c) = os.opt.candidates.get(ci)
+                        {
+                            let feas = if c.feasible { "feasible" } else { "infeasible" };
+                            if let Some(&ov) = c.objectives.get(os.obj_idx) {
+                                let obj_unit = os.opt.obj_units.get(os.obj_idx).map(String::as_str).unwrap_or("");
+                                tip_lines.push(format!("Candidate #{} ({feas}): {}", ci + 1, viewkit::fmt_unit(ov, obj_unit)));
+                            } else {
+                                tip_lines.push(format!("Candidate #{} ({feas})", ci + 1));
+                            }
+                        }
+                    }
+                    Source::None => {}
+                    _ => {
+                        tip_lines.push(format!(
+                            "x = {} m, y = {} m, z = {} m",
+                            viewkit::fmt2(hit[0]),
+                            viewkit::fmt2(hit[1]),
+                            viewkit::fmt2(hit[2])
+                        ));
+                        let [i0, i1, i2] = self.tris[ti];
+                        let interp = |arr: &[f64]| -> Option<f64> {
+                            let (&a, &b, &c) = (arr.get(i0 as usize)?, arr.get(i1 as usize)?, arr.get(i2 as usize)?);
+                            Some(bary[0] * a + bary[1] * b + bary[2] * c)
+                        };
+                        if let Some(val) = interp(&self.field) {
+                            if let Some(sd) = self.std.as_deref().and_then(interp) {
+                                tip_lines.push(format!("{}: {} ± {}", self.label, viewkit::fmt_unit(val, &self.unit), viewkit::fmt2(sd)));
+                            } else {
+                                tip_lines.push(format!("{}: {}", self.label, viewkit::fmt_unit(val, &self.unit)));
+                            }
+                        }
+                    }
+                }
+                if !tip_lines.is_empty() {
+                    let txt = tip_lines.join("\n");
+                    viewkit::tip(&ui.painter_at(vrect.expand(200.0)), ui.ctx().content_rect(), ptr, &txt, dark);
+                }
+            }
         });
     }
 }

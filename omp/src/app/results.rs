@@ -240,6 +240,7 @@ pub enum RTab {
     Magnetics,
     Circuit,
     Timing,
+    Plc,
     Motor,
     Mechanics,
     Thermal,
@@ -330,40 +331,42 @@ pub struct ResultsView {
     pub fft: bool,
     /// force / moment vectors in the animation
     pub forces: ForceOpts,
-    /// 3D field viewer
-    pub fields: super::fields::FieldView,
-    /// harmonic animation of frequency-domain results
-    pub harm: super::harmonic::HarmonicView,
-    /// gas network flow view
-    pub flow: super::flow::FlowView,
-    /// combustion engine cylinders: p–V diagram, indicators over the crank angle, table
-    pub engine: super::engine_view::EngineView,
-    /// flow fields of the CFD domains
-    pub cfd: super::cfd_view::CfdView,
-    /// CFD domains, their objects and flow planes in the Animation tab
-    pub cfd3: super::cfd3d::Cfd3d,
-    /// 2D / 3D rocket nozzle fields: the Nozzle tab and the nozzle in the Animation
-    pub nozzle: super::nozzle_view::NozzleView,
-    /// 2D finite-element PDE node fields (`pde_field_2d`): the PDE tab
-    pub pde: super::pde_view::PdeView,
+    /// 3D field viewer (lazy-boxed on first open)
+    fields: Option<Box<super::fields::FieldView>>,
+    /// harmonic animation of frequency-domain results (lazy-boxed on first open)
+    harm: Option<Box<super::harmonic::HarmonicView>>,
+    /// gas network flow view (lazy-boxed on first open)
+    flow: Option<Box<super::flow::FlowView>>,
+    /// combustion engine cylinders: p–V diagram, indicators over the crank angle, table (lazy-boxed)
+    engine: Option<Box<super::engine_view::EngineView>>,
+    /// flow fields of the CFD domains (lazy-boxed on first open)
+    cfd: Option<Box<super::cfd_view::CfdView>>,
+    /// CFD domains, their objects and flow planes in the Animation tab (lazy-boxed)
+    cfd3: Option<Box<super::cfd3d::Cfd3d>>,
+    /// 2D / 3D rocket nozzle fields: the Nozzle tab and the nozzle in the Animation (lazy-boxed)
+    nozzle: Option<Box<super::nozzle_view::NozzleView>>,
+    /// 2D finite-element PDE node fields (`pde_field_2d`): the PDE tab (lazy-boxed)
+    pde: Option<Box<super::pde_view::PdeView>>,
     /// arc-length static: Plots use the load factor λ as x axis (else the path point)
     pub arc_lambda_x: bool,
-    /// 2D/axi magnetic fields and hysteresis loops
-    pub mag: super::mag_view::MagView,
-    /// magnetics overlays in the 3D Animation (2D planar, 2D axisymmetric, 3D coils/probes, actuators)
-    pub mag3: super::mag3d::MagOverlay3d,
-    /// digital timing / logic analyzer view
-    pub timing: super::timing_view::TimingView,
-    /// electrical schematic, electric machines and mechanical power-flow views
-    pub circuit: super::circuit_view::CircuitView,
-    pub motor: super::motor_view::MotorView,
-    pub mechanics: super::mech_view::MechView,
-    /// heat network and coolant loops on the model map
-    pub thermal: super::thermal_view::ThermView,
-    /// vehicles by subsystem: plan view, dashboard and quantities
-    pub vehicle: super::vehicle_view::VehicleView,
-    /// raw camera RGBA/depth frames and LiDAR point clouds (`CaseResult::sensor_raw`)
-    pub sensor: super::sensor_view::SensorView,
+    /// 2D/axi magnetic fields and hysteresis loops (lazy-boxed on first open)
+    mag: Option<Box<super::mag_view::MagView>>,
+    /// magnetics overlays in the 3D Animation (2D planar, 2D axisymmetric, 3D coils/probes, actuators; lazy-boxed)
+    mag3: Option<Box<super::mag3d::MagOverlay3d>>,
+    /// digital timing / logic analyzer view (lazy-boxed on first open)
+    timing: Option<Box<super::timing_view::TimingView>>,
+    /// IEC 61131-3 PLC Ladder / SFC / I/O monitor (lazy-boxed on first open)
+    plc: Option<Box<super::plc_view::PlcView>>,
+    /// electrical schematic, electric machines and mechanical power-flow views (lazy-boxed)
+    circuit: Option<Box<super::circuit_view::CircuitView>>,
+    motor: Option<Box<super::motor_view::MotorView>>,
+    mechanics: Option<Box<super::mech_view::MechView>>,
+    /// heat network and coolant loops on the model map (lazy-boxed)
+    thermal: Option<Box<super::thermal_view::ThermView>>,
+    /// vehicles by subsystem: plan view, dashboard and quantities (lazy-boxed)
+    vehicle: Option<Box<super::vehicle_view::VehicleView>>,
+    /// raw camera RGBA/depth frames and LiDAR point clouds (`CaseResult::sensor_raw`; lazy-boxed)
+    sensor: Option<Box<super::sensor_view::SensorView>>,
     /// frame of the Animation tab with the deformable terrain accumulated up to it: ((case, frame, frames), snapshot)
     soil_snap: Option<((usize, usize, usize), Snapshot)>,
     /// deformable terrain accumulated up to the frame shown last (stepped forward frame by frame)
@@ -372,8 +375,8 @@ pub struct ResultsView {
     t_range_cache: std::cell::Cell<Option<((usize, usize), (f32, f32))>>,
     /// largest force / moment / contact vectors of the shown run: (key of run and settings, maxima)
     arrow_max: std::cell::Cell<Option<(u64, (f64, f64, f64))>>,
-    /// audio clips of acoustic results
-    pub audio: super::audio::AudioView,
+    /// audio clips of acoustic results (boxed off `ResultsView` stack frame)
+    pub audio: Box<super::audio::AudioView>,
     /// spectra shown in the Spectra tab: (component, name)
     pub spec_sel: BTreeSet<(String, String)>,
     /// amplitude spectra, or Bode / Nyquist plots of amplitude + phase pairs
@@ -383,12 +386,12 @@ pub struct ResultsView {
     /// RMS / ripple / THD read-outs below the plots
     pub ee_on: bool,
     ee: viewkit::EeCache,
-    /// x–y curves of chemistry studies (Curves tab)
-    pub curves: super::curves::CurveView,
-    /// chemistry results: species histories, composition, sweeps (Chemistry tab)
-    pub chem: super::chem_view::ChemView,
-    /// optimization / DOE / Monte Carlo design-space post-processor
-    pub opt_view: super::opt_view::DesignSpaceView,
+    /// x–y curves of chemistry studies (Curves tab; lazy-boxed)
+    curves: Option<Box<super::curves::CurveView>>,
+    /// chemistry results: species histories, composition, sweeps (Chemistry tab; lazy-boxed)
+    chem: Option<Box<super::chem_view::ChemView>>,
+    /// optimization / DOE / Monte Carlo design-space post-processor (boxed off `ResultsView` stack frame)
+    pub opt_view: Box<super::opt_view::DesignSpaceView>,
     /// the Design Space summary sidebar is shown (clicking the open Design Space tab toggles it)
     ds_tree: bool,
     /// live log of the run in progress: (case name, time-stamped line)
@@ -419,11 +422,16 @@ pub struct ResultsView {
     /// robotics TCP trajectory & live continuum/contact HUD overlay state
     robotics_ov: super::robotics_viz::RoboticsOverlayState,
     /// Per-tab isolated search filters (self.filter serves Plots channel tree)
+    filter_parts: String,
     filter_spectra: String,
     filter_contour: String,
     filter_summary: String,
     filter_log: String,
     spec_ref_search: String,
+    /// Component hovered in the Animation parts tree (highlighted in Raster mode)
+    hover_part_comp: Option<u32>,
+    /// Deferred camera focus request from the Animation parts tree context menu
+    pending_focus_part: Option<super::view3d::PartKey>,
     /// Plot enhancements: X-vs-Y channel plotting, subplot splitting, log-Y axis, dual A/B cursors
     xy_mode: bool,
     xy_x_chan: Option<(String, String)>,
@@ -589,37 +597,38 @@ impl Default for ResultsView {
             filter: String::new(),
             fft: false,
             forces: ForceOpts::default(),
-            fields: Default::default(),
-            harm: Default::default(),
-            flow: Default::default(),
-            engine: Default::default(),
-            cfd: Default::default(),
-            cfd3: Default::default(),
-            nozzle: Default::default(),
-            pde: Default::default(),
+            fields: None,
+            harm: None,
+            flow: None,
+            engine: None,
+            cfd: None,
+            cfd3: None,
+            nozzle: None,
+            pde: None,
             arc_lambda_x: true,
-            mag: Default::default(),
-            mag3: Default::default(),
-            timing: Default::default(),
-            circuit: Default::default(),
-            motor: Default::default(),
-            mechanics: Default::default(),
-            thermal: Default::default(),
-            vehicle: Default::default(),
-            sensor: Default::default(),
+            mag: None,
+            mag3: None,
+            timing: None,
+            plc: None,
+            circuit: None,
+            motor: None,
+            mechanics: None,
+            thermal: None,
+            vehicle: None,
+            sensor: None,
             soil_snap: None,
             soil_acc: Default::default(),
             t_range_cache: Default::default(),
             arrow_max: Default::default(),
-            audio: Default::default(),
+            audio: Box::new(Default::default()),
             spec_sel: BTreeSet::new(),
             spec_mode: SpecMode::Amplitude,
             spec_ref: None,
             ee_on: false,
             ee: Default::default(),
-            curves: Default::default(),
-            chem: Default::default(),
-            opt_view: Default::default(),
+            curves: None,
+            chem: None,
+            opt_view: Box::new(Default::default()),
             ds_tree: true,
             live: vec![],
             log_tab: None,
@@ -635,11 +644,14 @@ impl Default for ResultsView {
             render_export: Default::default(),
             struct_post: StructPostState::default(),
             robotics_ov: Default::default(),
+            filter_parts: String::new(),
             filter_spectra: String::new(),
             filter_contour: String::new(),
             filter_summary: String::new(),
             filter_log: String::new(),
             spec_ref_search: String::new(),
+            hover_part_comp: None,
+            pending_focus_part: None,
             xy_mode: false,
             xy_x_chan: None,
             split_subplots: false,
@@ -685,6 +697,100 @@ fn matches_filter(filter: &str, parts: &[&str]) -> bool {
 }
 
 impl ResultsView {
+    // ---- Lazy-boxed domain sub-view accessors ----
+
+    fn flow_for_mut(&mut self, r: &CaseResult) -> &mut super::flow::FlowView {
+        self.flow.get_or_insert_with(|| {
+            let mut v = Box::new(super::flow::FlowView::default());
+            v.reset_sel(r);
+            v
+        })
+    }
+
+    fn engine_for_mut(&mut self, r: &CaseResult) -> &mut super::engine_view::EngineView {
+        self.engine.get_or_insert_with(|| {
+            let mut v = Box::new(super::engine_view::EngineView::default());
+            v.reset(r);
+            v
+        })
+    }
+
+    fn cfd_mut(&mut self) -> &mut super::cfd_view::CfdView {
+        self.cfd.get_or_insert_with(Default::default)
+    }
+
+    fn cfd3_mut(&mut self) -> &mut super::cfd3d::Cfd3d {
+        self.cfd3.get_or_insert_with(Default::default)
+    }
+
+    fn nozzle_mut(&mut self) -> &mut super::nozzle_view::NozzleView {
+        self.nozzle.get_or_insert_with(Default::default)
+    }
+
+    fn pde_mut(&mut self) -> &mut super::pde_view::PdeView {
+        self.pde.get_or_insert_with(Default::default)
+    }
+
+    fn mag_mut(&mut self) -> &mut super::mag_view::MagView {
+        self.mag.get_or_insert_with(Default::default)
+    }
+
+    fn mag3_mut(&mut self) -> &mut super::mag3d::MagOverlay3d {
+        self.mag3.get_or_insert_with(Default::default)
+    }
+
+    fn timing_for_mut(&mut self, results: &[CaseResult]) -> &mut super::timing_view::TimingView {
+        self.timing.get_or_insert_with(|| {
+            let mut v = Box::new(super::timing_view::TimingView::default());
+            v.reset(results);
+            v
+        })
+    }
+
+    fn plc_mut(&mut self) -> &mut super::plc_view::PlcView {
+        self.plc.get_or_insert_with(Default::default)
+    }
+
+    fn circuit_mut(&mut self) -> &mut super::circuit_view::CircuitView {
+        self.circuit.get_or_insert_with(Default::default)
+    }
+
+    fn motor_mut(&mut self) -> &mut super::motor_view::MotorView {
+        self.motor.get_or_insert_with(Default::default)
+    }
+
+    fn mechanics_mut(&mut self) -> &mut super::mech_view::MechView {
+        self.mechanics.get_or_insert_with(Default::default)
+    }
+
+    fn thermal_mut(&mut self) -> &mut super::thermal_view::ThermView {
+        self.thermal.get_or_insert_with(Default::default)
+    }
+
+    fn vehicle_mut(&mut self) -> &mut super::vehicle_view::VehicleView {
+        self.vehicle.get_or_insert_with(Default::default)
+    }
+
+    fn sensor_mut(&mut self) -> &mut super::sensor_view::SensorView {
+        self.sensor.get_or_insert_with(Default::default)
+    }
+
+    fn ensure_curves<'a>(slot: &'a mut Option<Box<super::curves::CurveView>>, results: &[CaseResult]) -> &'a mut super::curves::CurveView {
+        slot.get_or_insert_with(|| {
+            let mut v = Box::new(super::curves::CurveView::default());
+            v.reset(results);
+            v
+        })
+    }
+
+    fn ensure_chem<'a>(slot: &'a mut Option<Box<super::chem_view::ChemView>>, results: &[CaseResult]) -> &'a mut super::chem_view::ChemView {
+        slot.get_or_insert_with(|| {
+            let mut v = Box::new(super::chem_view::ChemView::default());
+            v.reset(results);
+            v
+        })
+    }
+
     /// Updates the cached numeric case parameters from `project.cases` for the 2D Contour / Carpet Map.
     /// Call right before [`ResultsView::show`].
     pub fn set_cases(&mut self, cases: &CaseSetup) {
@@ -718,9 +824,12 @@ impl ResultsView {
             self.spec_mode = if !freq_groups(r).is_empty() { SpecMode::Bode } else { SpecMode::Amplitude };
             self.tab = RTab::Spectra;
         }
-        self.harm.freq = self.harm.freq.min(r.harmonics.len().saturating_sub(1));
         if r.kind == StudyKind::Frequency && !r.harmonics.is_empty() {
-            self.harm.sync_cmap(&mut self.view.cmap);
+            let h = self.harm.get_or_insert_with(Default::default);
+            h.freq = h.freq.min(r.harmonics.len().saturating_sub(1));
+            h.sync_cmap(&mut self.view.cmap);
+        } else if let Some(h) = &mut self.harm {
+            h.freq = h.freq.min(r.harmonics.len().saturating_sub(1));
         }
     }
 
@@ -760,22 +869,51 @@ impl ResultsView {
         self.mode = 0;
         self.anim_case = 0;
         self.view.fitted = false;
-        self.flow.fitted = false;
+        // Release all lazy-boxed domain sub-views so unused viewers occupy zero heap memory.
+        self.fields = None;
+        self.harm = None;
+        self.flow = None;
+        self.engine = None;
+        self.cfd = None;
+        self.cfd3 = None;
+        self.nozzle = None;
+        self.pde = None;
+        self.mag = None;
+        self.mag3 = None;
+        self.timing = None;
+        self.circuit = None;
+        self.motor = None;
+        self.mechanics = None;
+        self.thermal = None;
+        self.vehicle = None;
+        self.sensor = None;
+        self.curves = None;
+        self.chem = None;
         let Some(r) = results.first() else { return };
-        self.flow.reset_sel(r);
-        self.engine.reset(r);
         self.selected.retain(|(c, n)| r.channels.iter().any(|ch| &ch.comp == c && &ch.name == n));
+        self.view.hidden_parts.retain(|k| {
+            r.visuals.iter().any(|v| super::view3d::part_key(v) == *k)
+                || r.cfd.as_ref().is_some_and(|c| {
+                    c.domains.iter().any(|d| {
+                        d.shapes.iter().any(|s| *k == super::view3d::PartKey::Named { comp: s.id, name: s.comp.clone() })
+                            || d.probes3.iter().any(|p| *k == super::view3d::PartKey::Named { comp: p.id, name: p.comp.clone() })
+                    })
+                })
+        });
+        self.hover_part_comp = None;
+        self.pending_focus_part = None;
 
         // every plotted quantity starts hidden: the tree on the left (grouped by quantity type) switches
         // whole groups or single quantities on; a selection of the previous run stays for the channels it still has
         self.pick_spectra(results);
-        self.harm.freq = self.harm.freq.min(r.harmonics.len().saturating_sub(1));
         if r.kind == StudyKind::Frequency && !r.harmonics.is_empty() {
-            self.harm.sync_cmap(&mut self.view.cmap);
-        }
-        let hf = super::harmonic::fields(r);
-        if !hf.iter().any(|x| x.0 == self.harm.field) {
-            self.harm.field = hf.first().map(|x| x.0).unwrap_or(super::harmonic::HField::None);
+            let h = self.harm.get_or_insert_with(Default::default);
+            h.freq = h.freq.min(r.harmonics.len().saturating_sub(1));
+            h.sync_cmap(&mut self.view.cmap);
+            let hf = super::harmonic::fields(r);
+            if !hf.iter().any(|x| x.0 == h.field) {
+                h.field = hf.first().map(|x| x.0).unwrap_or(super::harmonic::HField::None);
+            }
         }
         // follow the model when it travels far (vehicles)
         if let (Some(a), Some(b)) = (r.frames.first(), r.frames.last()) {
@@ -890,6 +1028,7 @@ impl ResultsView {
         // views of the schematic data need it
         if (self.tab == RTab::Circuit && !super::circuit_view::has_data(r))
             || (self.tab == RTab::Timing && !super::timing_view::has_data(r))
+            || (self.tab == RTab::Plc && !super::plc_view::has_data(r))
             || (self.tab == RTab::Magnetics && !super::mag_view::has_data(r))
             || (self.tab == RTab::Motor && !super::motor_view::has_data(r))
             || (self.tab == RTab::Mechanics && !super::mech_view::has_data(r))
@@ -899,21 +1038,8 @@ impl ResultsView {
         {
             self.tab = if !has_vis { RTab::Plots } else { RTab::Animation };
         }
-        self.cfd.reset();
-        self.cfd3.reset();
-        self.nozzle.reset();
-        self.pde.reset();
         self.audio.reset();
-        self.mag.refit();
-        self.mag3.reset();
         self.view.mag3d.active_domain = None;
-        self.timing.reset(results);
-        self.circuit.refit();
-        self.motor.refit();
-        self.mechanics.refit();
-        self.thermal.refit();
-        self.vehicle.refit();
-        self.sensor.reset();
         self.soil_snap = None;
         self.soil_acc = Default::default();
         self.t_range_cache.set(None);
@@ -941,8 +1067,6 @@ impl ResultsView {
         }
         // Bode plots for amplitude / phase pairs of a frequency study
         self.spec_mode = if r.kind == StudyKind::Frequency && !freq_groups(r).is_empty() { SpecMode::Bode } else { SpecMode::Amplitude };
-        self.curves.reset(results);
-        self.chem.reset(results);
         if super::curves::has_curves(results)
             && r.channels.is_empty()
             && !matches!(
@@ -970,7 +1094,6 @@ impl ResultsView {
         } else {
             self.opt_view.sync_topopt(None);
         }
-        self.fields.view.fitted = false;
         if self.tab != RTab::DesignSpace && !tab_available(self.tab, results) {
             self.tab = fallback_tab(results);
         }
@@ -1058,6 +1181,7 @@ impl ResultsView {
                     (RTab::Magnetics, views::MAGNET, "Magnetics"),
                     (RTab::Circuit, views::BOLT, "Circuit"),
                     (RTab::Timing, views::TIMING, "Timing"),
+                    (RTab::Plc, views::TIMING, "PLC"),
                     (RTab::Motor, views::MOTOR, "Motor"),
                     (RTab::Mechanics, views::MECHANICS, "Mechanics"),
                     (RTab::Thermal, views::THERMOMETER, "Thermal"),
@@ -1118,11 +1242,23 @@ impl ResultsView {
                             self.contour.zoom = 1.0;
                         }
                         RTab::Plots | RTab::Spectra => self.reset_plots = true,
-                        RTab::Curves => self.curves.reset_views(),
-                        RTab::Chemistry => self.chem.reset_views(),
+                        RTab::Curves => {
+                            if let Some(v) = &mut self.curves {
+                                v.reset_views();
+                            }
+                        }
+                        RTab::Chemistry => {
+                            if let Some(v) = &mut self.chem {
+                                v.reset_views();
+                            }
+                        }
                         RTab::DesignSpace => self.opt_view.reset_views(),
                         RTab::Audio => self.audio.reset_plots = true,
-                        RTab::PdeField => self.pde.cam.fitted = false,
+                        RTab::PdeField => {
+                            if let Some(v) = &mut self.pde {
+                                v.cam.fitted = false;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1235,11 +1371,11 @@ impl ResultsView {
             RTab::Animation => self.animation(ui, results),
             RTab::Modes => self.modes(ui, results),
             RTab::Spectra => self.spectra(ui, results),
-            RTab::Curves => self.curves.show(ui, results, &self.case_on),
-            RTab::Chemistry => self.chem.show(ui, results, &self.case_on),
+            RTab::Curves => Self::ensure_curves(&mut self.curves, results).show(ui, results, &self.case_on),
+            RTab::Chemistry => Self::ensure_chem(&mut self.chem, results).show(ui, results, &self.case_on),
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
-                self.fields.show(ui, results, c, &mut self.export);
+                self.fields.get_or_insert_with(Default::default).show(ui, results, c, &mut self.export);
             }
             RTab::Flow => self.flow_tab(ui, results),
             RTab::Engine => self.engine_tab(ui, results),
@@ -1248,14 +1384,21 @@ impl ResultsView {
             RTab::PdeField => self.pde_tab(ui, results),
             RTab::Magnetics => self.mag_tab(ui, results),
             RTab::Timing => self.timing_tab(ui, results),
+            RTab::Plc => {
+                let c = self.anim_case.min(results.len() - 1);
+                if let Some(t) = self.cursor_time(results) {
+                    self.plc_mut().sync_time(t);
+                }
+                self.plc_mut().show(ui, c, &results[c], None);
+            }
             RTab::Circuit | RTab::Motor | RTab::Mechanics | RTab::Thermal => self.schematic_tab(ui, results),
             RTab::Vehicle => self.vehicle_tab(ui, results),
             RTab::Sensors => {
                 let c = self.anim_case.min(results.len() - 1);
                 if let Some(t) = self.cursor_time(results) {
-                    self.sensor.sync_anim_time(t);
+                    self.sensor_mut().sync_anim_time(t);
                 }
-                self.sensor.show(ui, results, c);
+                self.sensor_mut().show(ui, results, c);
             }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -1313,7 +1456,20 @@ impl ResultsView {
         }
         if !results.is_empty() {
             let c = self.anim_case.min(results.len() - 1);
-            if self.render_export.show(ui.ctx(), &results[c], &self.view, self.frame) == super::render_export::Action::Fallback {
+            let cfd_slices = if self.render_export.open && super::cfd3d::has_data(&results[c]) {
+                let cfg = match self.cfd3.as_deref() {
+                    Some(cfd3) => cfd3.slice_export_cfg(),
+                    None => {
+                        let mut tmp = super::cfd3d::Cfd3d::default();
+                        tmp.prepare(c, &results[c]);
+                        tmp.slice_export_cfg()
+                    }
+                };
+                Some(cfg)
+            } else {
+                None
+            };
+            if self.render_export.show(ui.ctx(), &results[c], &self.view, self.frame, cfd_slices) == super::render_export::Action::Fallback {
                 if self.tab == RTab::Animation {
                     let n = results[c].frames.len();
                     self.export.start(n, self.frame, self.playing);
@@ -1384,6 +1540,7 @@ impl ResultsView {
                 | RTab::Magnetics
                 | RTab::Circuit
                 | RTab::Timing
+                | RTab::Plc
                 | RTab::Motor
                 | RTab::Mechanics
                 | RTab::Thermal
@@ -1417,23 +1574,25 @@ impl ResultsView {
                                 self.anim_case = i;
                                 self.mode = self.mode.min(r.modes.len().saturating_sub(1));
                                 self.view.fitted = false;
-                                self.fields.view.fitted = false;
-                                self.flow.fitted = false;
-                                self.flow.reset_sel(r);
-                                self.engine.reset(r);
-                                self.cfd.reset();
-                                self.cfd3.reset();
-                                self.nozzle.reset();
-                                self.pde.reset();
+                                if let Some(v) = &mut self.fields { v.view.fitted = false; }
+                                if let Some(v) = &mut self.flow {
+                                    v.fitted = false;
+                                    v.reset_sel(r);
+                                }
+                                if let Some(v) = &mut self.engine { v.reset(r); }
+                                if let Some(v) = &mut self.cfd { v.reset(); }
+                                if let Some(v) = &mut self.cfd3 { v.reset(); }
+                                if let Some(v) = &mut self.nozzle { v.reset(); }
+                                if let Some(v) = &mut self.pde { v.reset(); }
                                 self.audio.reset();
-                                self.mag.refit();
-                                self.timing.refit();
-                                self.circuit.refit();
-                                self.motor.refit();
-                                self.mechanics.refit();
-                                self.thermal.refit();
-                                self.vehicle.refit();
-                                self.sensor.reset();
+                                if let Some(v) = &mut self.mag { v.refit(); }
+                                if let Some(v) = &mut self.timing { v.refit(); }
+                                if let Some(v) = &mut self.circuit { v.refit(); }
+                                if let Some(v) = &mut self.motor { v.refit(); }
+                                if let Some(v) = &mut self.mechanics { v.refit(); }
+                                if let Some(v) = &mut self.thermal { v.refit(); }
+                                if let Some(v) = &mut self.vehicle { v.refit(); }
+                                if let Some(v) = &mut self.sensor { v.reset(); }
                             }
                         } else {
                             ui.checkbox(&mut self.case_on[i], &r.case_name);
@@ -1450,66 +1609,70 @@ impl ResultsView {
         // the selector follows the open view
         match self.tab {
             RTab::Spectra => self.spec_tree(ui, results),
-            RTab::Curves => self.curves.tree(ui, results),
-            RTab::Chemistry => self.chem.tree(ui, results, &self.case_on),
+            RTab::Curves => Self::ensure_curves(&mut self.curves, results).tree(ui, results),
+            RTab::Chemistry => Self::ensure_chem(&mut self.chem, results).tree(ui, results, &self.case_on),
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("fields_tree").show(ui, |ui| self.fields.tree(ui, results, c));
+                egui::ScrollArea::vertical().id_salt("fields_tree").show(ui, |ui| self.fields.get_or_insert_with(Default::default).tree(ui, results, c));
             }
             RTab::Animation => {
                 egui::ScrollArea::vertical().id_salt("anim_tree").show(ui, |ui| self.anim_tree(ui, results));
             }
             RTab::Flow => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("flow_tree").show(ui, |ui| self.flow.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("flow_tree").show(ui, |ui| self.flow_for_mut(&results[c]).tree(ui, &results[c]));
             }
             RTab::Engine => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("engine_tree").show(ui, |ui| self.engine.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("engine_tree").show(ui, |ui| self.engine_for_mut(&results[c]).tree(ui, &results[c]));
             }
             RTab::Cfd => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("cfd_tree").show(ui, |ui| self.cfd.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("cfd_tree").show(ui, |ui| self.cfd_mut().tree(ui, &results[c]));
             }
             RTab::Nozzle => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("nozzle_tree").show(ui, |ui| self.nozzle.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("nozzle_tree").show(ui, |ui| self.nozzle_mut().tree(ui, &results[c]));
             }
             RTab::PdeField => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("pde_tree").show(ui, |ui| self.pde.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("pde_tree").show(ui, |ui| self.pde_mut().tree(ui, &results[c]));
             }
             RTab::Magnetics => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("mag_tree").show(ui, |ui| self.mag.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("mag_tree").show(ui, |ui| self.mag_mut().tree(ui, &results[c]));
             }
             RTab::Timing => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("timing_tree").show(ui, |ui| self.timing.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("timing_tree").show(ui, |ui| self.timing_for_mut(results).tree(ui, &results[c]));
+            }
+            RTab::Plc => {
+                let c = self.anim_case.min(results.len() - 1);
+                egui::ScrollArea::vertical().id_salt("plc_tree").show(ui, |ui| self.plc_mut().tree(ui, &results[c]));
             }
             RTab::Circuit => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("circuit_tree").show(ui, |ui| self.circuit.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("circuit_tree").show(ui, |ui| self.circuit_mut().tree(ui, &results[c]));
             }
             RTab::Motor => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("motor_tree").show(ui, |ui| self.motor.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("motor_tree").show(ui, |ui| self.motor_mut().tree(ui, &results[c]));
             }
             RTab::Mechanics => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("mech_tree").show(ui, |ui| self.mechanics.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("mech_tree").show(ui, |ui| self.mechanics_mut().tree(ui, &results[c]));
             }
             RTab::Thermal => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("therm_tree").show(ui, |ui| self.thermal.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("therm_tree").show(ui, |ui| self.thermal_mut().tree(ui, &results[c]));
             }
             RTab::Vehicle => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("veh_tree").show(ui, |ui| self.vehicle.tree(ui, c, &results[c]));
+                egui::ScrollArea::vertical().id_salt("veh_tree").show(ui, |ui| self.vehicle_mut().tree(ui, c, &results[c]));
             }
             RTab::Sensors => {
                 let c = self.anim_case.min(results.len() - 1);
-                egui::ScrollArea::vertical().id_salt("sensor_tree").show(ui, |ui| self.sensor.tree(ui, &results[c]));
+                egui::ScrollArea::vertical().id_salt("sensor_tree").show(ui, |ui| self.sensor_mut().tree(ui, &results[c]));
             }
             RTab::Audio => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -2187,11 +2350,408 @@ impl ResultsView {
         self.tab == RTab::Animation && r.kind == StudyKind::Frequency && !r.harmonics.is_empty() && !r.visuals.is_empty()
     }
 
-    /// Animation / mode-shape settings: color quantity (and for harmonic results the component,
-    /// quantity and frequency) and the force vectors.
+    /// Collapsible Parts tree in the Animation sidebar allowing users to toggle visibility of
+    /// individual parts, sub-assemblies, or categories (and isolate / focus via right-click).
+    fn parts_tree(&mut self, ui: &mut egui::Ui, r: &CaseResult, anim_case: usize) {
+        use omp::assemble::{LinkStyle, Visual};
+        use super::view3d::{PartKey, part_key};
+
+        if super::cfd3d::has_data(r) {
+            self.cfd3_mut().prepare(anim_case, r);
+        }
+        let visuals: &[Visual] = self.cfd3.as_deref().map_or(r.visuals.as_slice(), |c| c.visuals(r));
+        if visuals.is_empty() {
+            return;
+        }
+
+        const CAT_NAMES: [&str; 8] = [
+            "Bodies",
+            "Flexible / Meshes",
+            "Particles",
+            "Valvetrains",
+            "Joints & Drives",
+            "Links & Springs",
+            "Markers & Probes",
+            "Environment",
+        ];
+
+        struct PartEntry {
+            key: PartKey,
+            comp: Option<u32>,
+            label: String,
+            cat: usize,
+            color: Option<Color32>,
+            body_instances: usize,
+            can_follow: bool,
+        }
+
+        let arrow_name_for = |comp: u32| -> Option<&str> {
+            r.arrows.iter().find(|a| a.comp == comp && !a.name.is_empty()).map(|a| a.name.as_str())
+        };
+
+        let mut entries: Vec<PartEntry> = Vec::new();
+        let mut idx_by_key: HashMap<PartKey, usize> = HashMap::new();
+        for v in visuals {
+            let key = part_key(v);
+            let (comp, label, cat, rgb, is_body, can_follow) = match v {
+                Visual::Body { comp, color, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Body #{comp}") } else { name.clone() },
+                    0,
+                    Some(*color),
+                    true,
+                    true,
+                ),
+                Visual::Mesh { comp, color, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Mesh #{comp}") } else { name.clone() },
+                    1,
+                    Some(*color),
+                    false,
+                    true,
+                ),
+                Visual::Particles { comp, color, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Particles #{comp}") } else { name.clone() },
+                    2,
+                    Some(*color),
+                    false,
+                    true,
+                ),
+                Visual::Valvetrain { comp, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Valvetrain #{comp}") } else { name.clone() },
+                    3,
+                    None,
+                    false,
+                    false,
+                ),
+                Visual::Joint { comp, name, .. } | Visual::Glyph { comp, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Joint #{comp}") } else { name.clone() },
+                    4,
+                    None,
+                    false,
+                    false,
+                ),
+                Visual::Link { comp, style, .. } => {
+                    let kind = match style {
+                        LinkStyle::Spring => "Spring",
+                        LinkStyle::Rod => "Rod",
+                        LinkStyle::Actuator => "Actuator",
+                    };
+                    let lbl = arrow_name_for(*comp)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| format!("{kind} #{comp}"));
+                    (Some(*comp), lbl, 5, None, false, false)
+                }
+                Visual::Marker { comp, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Marker #{comp}") } else { name.clone() },
+                    6,
+                    None,
+                    false,
+                    false,
+                ),
+                Visual::Terrain { comp, deformable, .. } => (
+                    Some(*comp),
+                    if *deformable { "Deformable soil".to_string() } else { "Terrain".to_string() },
+                    7,
+                    None,
+                    false,
+                    false,
+                ),
+                Visual::Floor { .. } => (None, "Floor".to_string(), 7, None, false, false),
+            };
+            let swatch = comp
+                .and_then(|c| self.view.comp_appearances.get(&c))
+                .map(|a| Color32::from_rgb(a.color[0], a.color[1], a.color[2]))
+                .or_else(|| rgb.map(|c| Color32::from_rgb(c[0], c[1], c[2])));
+            if let Some(&idx) = idx_by_key.get(&key) {
+                let e = &mut entries[idx];
+                if is_body {
+                    e.body_instances += 1;
+                }
+                if cat < e.cat {
+                    e.cat = cat;
+                }
+                if e.color.is_none() {
+                    e.color = swatch;
+                }
+                e.can_follow |= can_follow;
+            } else {
+                let idx = entries.len();
+                idx_by_key.insert(key.clone(), idx);
+                entries.push(PartEntry {
+                    key,
+                    comp,
+                    label,
+                    cat,
+                    color: swatch,
+                    body_instances: usize::from(is_body),
+                    can_follow,
+                });
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+
+        let n_total = entries.len();
+        let n_vis = entries.iter().filter(|e| !self.view.hidden_parts.contains(&e.key)).count();
+        let header_title = if n_vis < n_total {
+            format!("Parts ({n_vis}/{n_total})")
+        } else {
+            format!("Parts ({n_total})")
+        };
+
+        let all_keys: Vec<PartKey> = entries.iter().map(|e| e.key.clone()).collect();
+        let draw_leaf = |ui: &mut egui::Ui,
+                         e: &PartEntry,
+                         view: &mut super::view3d::View3D,
+                         hover_comp: &mut Option<u32>,
+                         pending_focus: &mut Option<PartKey>| {
+            let mut vis = !view.hidden_parts.contains(&e.key);
+            let display = if e.body_instances > 1 {
+                format!("{} ({})", e.label, e.body_instances)
+            } else {
+                e.label.clone()
+            };
+            let text = if vis {
+                RichText::new(display)
+            } else {
+                RichText::new(display).weak()
+            };
+            let resp = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let cb = ui.checkbox(&mut vis, "");
+                    if cb.changed() {
+                        if vis {
+                            view.hidden_parts.remove(&e.key);
+                        } else {
+                            view.hidden_parts.insert(e.key.clone());
+                        }
+                    }
+                    if let Some(col) = e.color {
+                        let (sr, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                        let fill = if vis { col } else { col.gamma_multiply(0.35) };
+                        ui.painter().rect_filled(sr, 2.0, fill);
+                        ui.painter().rect_stroke(
+                            sr,
+                            2.0,
+                            egui::Stroke::new(0.75, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let lbl = ui.add(egui::Label::new(text).sense(egui::Sense::click()).truncate());
+                    if lbl.clicked() {
+                        vis = !vis;
+                        if vis {
+                            view.hidden_parts.remove(&e.key);
+                        } else {
+                            view.hidden_parts.insert(e.key.clone());
+                        }
+                    }
+                    cb.union(lbl)
+                })
+                .inner;
+            if resp.hovered() {
+                *hover_comp = e.comp;
+            }
+            resp.on_hover_text("Toggle part visibility · right-click for Isolate / Focus")
+                .context_menu(|ui| {
+                    if ui.button("Isolate (show only this)").clicked() {
+                        view.hidden_parts.clear();
+                        for k in &all_keys {
+                            if *k != e.key {
+                                view.hidden_parts.insert(k.clone());
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Show all parts").clicked() {
+                        view.hidden_parts.clear();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Focus camera here").clicked() {
+                        *pending_focus = Some(e.key.clone());
+                        ui.close();
+                    }
+                    if e.can_follow
+                        && let Some(c) = e.comp
+                        && ui.button("Follow with camera").clicked()
+                    {
+                        view.follow = true;
+                        view.track = Some(c);
+                        ui.close();
+                    }
+                });
+        };
+
+        egui::CollapsingHeader::new(RichText::new(header_title).strong())
+            .id_salt("anim_sec_parts")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(n_vis < n_total, egui::Button::new("Show all").small()).clicked() {
+                        for k in &all_keys {
+                            self.view.hidden_parts.remove(k);
+                        }
+                    }
+                    if ui.add_enabled(n_vis > 0, egui::Button::new("Hide all").small()).clicked() {
+                        for k in &all_keys {
+                            self.view.hidden_parts.insert(k.clone());
+                        }
+                    }
+                });
+                if n_total > 6 {
+                    viewkit::search_box(
+                        ui,
+                        ui.make_persistent_id("anim_parts_filter"),
+                        &mut self.filter_parts,
+                        "Filter parts…",
+                        None,
+                    );
+                }
+                let q = self.filter_parts.clone();
+                let mut by_cat: [Vec<usize>; 8] = Default::default();
+                for (i, e) in entries.iter().enumerate() {
+                    if !q.trim().is_empty() && !matches_filter(&q, &[&e.label, CAT_NAMES[e.cat]]) {
+                        continue;
+                    }
+                    by_cat[e.cat].push(i);
+                }
+                let active_cats: Vec<usize> = (0..8).filter(|&c| !by_cat[c].is_empty()).collect();
+                if active_cats.is_empty() {
+                    ui.label(RichText::new("No part matches the filter.").weak());
+                    return;
+                }
+
+                // Helper to render items inside one category, grouping multi-part sub-assemblies
+                // (multiple distinct named visuals sharing one component id, e.g. a vehicle).
+                let draw_cat_items = |ui: &mut egui::Ui,
+                                      cat: usize,
+                                      idxs: &[usize],
+                                      view: &mut super::view3d::View3D,
+                                      hover_comp: &mut Option<u32>,
+                                      pending_focus: &mut Option<PartKey>| {
+                    let mut groups: Vec<(Option<u32>, Vec<usize>)> = Vec::new();
+                    for &idx in idxs {
+                        let c = entries[idx].comp;
+                        if let Some(comp_id) = c
+                            && let Some(g) = groups.iter_mut().find(|g| g.0 == Some(comp_id))
+                        {
+                            g.1.push(idx);
+                        } else {
+                            groups.push((c, vec![idx]));
+                        }
+                    }
+                    for (comp_opt, members) in groups {
+                        if members.len() == 1 {
+                            draw_leaf(ui, &entries[members[0]], view, hover_comp, pending_focus);
+                        } else {
+                            let n_sub = members.len();
+                            let n_sub_vis = members.iter().filter(|&&i| !view.hidden_parts.contains(&entries[i].key)).count();
+                            let all_on = n_sub_vis == n_sub;
+                            let first_lbl = &entries[members[0]].label;
+                            let sub_title = if n_sub_vis < n_sub {
+                                format!("{first_lbl} ({n_sub_vis}/{n_sub})")
+                            } else {
+                                format!("{first_lbl} ({n_sub})")
+                            };
+                            let id = ui.make_persistent_id(("anim_parts_sub", cat, comp_opt.unwrap_or(0)));
+                            let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                id,
+                                !q.trim().is_empty(),
+                            );
+                            let head = state.show_header(ui, |ui| {
+                                let mut on = all_on;
+                                let resp = ui.add(
+                                    egui::Checkbox::new(&mut on, RichText::new(sub_title))
+                                        .indeterminate(n_sub_vis > 0 && !all_on),
+                                );
+                                if resp.changed() {
+                                    for &i in &members {
+                                        if on {
+                                            view.hidden_parts.remove(&entries[i].key);
+                                        } else {
+                                            view.hidden_parts.insert(entries[i].key.clone());
+                                        }
+                                    }
+                                }
+                                if resp.hovered() {
+                                    *hover_comp = comp_opt;
+                                }
+                            });
+                            head.body(|ui| {
+                                for &i in &members {
+                                    draw_leaf(ui, &entries[i], view, hover_comp, pending_focus);
+                                }
+                            });
+                        }
+                    }
+                };
+
+                egui::ScrollArea::vertical().id_salt("anim_parts_scroll").max_height(260.0).show(ui, |ui| {
+                    if active_cats.len() == 1 {
+                        let cat = active_cats[0];
+                        draw_cat_items(ui, cat, &by_cat[cat], &mut self.view, &mut self.hover_part_comp, &mut self.pending_focus_part);
+                    } else {
+                        for &cat in &active_cats {
+                            let idxs = &by_cat[cat];
+                            let n_cat = idxs.len();
+                            let n_cat_vis = idxs.iter().filter(|&&i| !self.view.hidden_parts.contains(&entries[i].key)).count();
+                            let all_on = n_cat_vis == n_cat;
+                            let title = if n_cat_vis < n_cat {
+                                format!("{} ({n_cat_vis}/{n_cat})", CAT_NAMES[cat])
+                            } else {
+                                format!("{} ({n_cat})", CAT_NAMES[cat])
+                            };
+                            let id = ui.make_persistent_id(("anim_parts_cat", cat));
+                            let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                id,
+                                true,
+                            );
+                            let head = state.show_header(ui, |ui| {
+                                let mut on = all_on;
+                                let resp = ui
+                                    .add(
+                                        egui::Checkbox::new(&mut on, RichText::new(title).strong())
+                                            .indeterminate(n_cat_vis > 0 && !all_on),
+                                    )
+                                    .on_hover_text("Toggle visibility of all parts in this category");
+                                if resp.changed() {
+                                    for &i in idxs {
+                                        if on {
+                                            self.view.hidden_parts.remove(&entries[i].key);
+                                        } else {
+                                            self.view.hidden_parts.insert(entries[i].key.clone());
+                                        }
+                                    }
+                                }
+                            });
+                            head.body(|ui| {
+                                draw_cat_items(ui, cat, idxs, &mut self.view, &mut self.hover_part_comp, &mut self.pending_focus_part);
+                            });
+                        }
+                    }
+                });
+            });
+        ui.separator();
+    }
+
+    /// Animation / mode-shape settings: parts tree, color quantity (and for harmonic results the
+    /// component, quantity and frequency), display options, overlays and force vectors.
     fn anim_tree(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         use super::harmonic::{self, HField};
-        let r = &results[self.anim_case.min(results.len() - 1)];
+        let anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[anim_case];
+        self.hover_part_comp = None;
+        self.parts_tree(ui, r, anim_case);
         // only the quantities this result has data for
         let avail = r_fields(r);
         if self.view.field != Field::None && !avail.iter().any(|(f, _)| *f == self.view.field) {
@@ -2202,7 +2762,7 @@ impl ResultsView {
             .default_open(false)
             .show(ui, |ui| {
                 if self.harmonic_mode(r) {
-                    let h = &mut self.harm;
+                    let h = self.harm.get_or_insert_with(Default::default);
                     for (f, n) in harmonic::fields(r) {
                         ui.radio_value(&mut h.field, f, n);
                     }
@@ -2241,11 +2801,11 @@ impl ResultsView {
                             viewkit::search_box(
                                 ui,
                                 ui.make_persistent_id("harm_freq_search"),
-                                &mut self.harm.freq_search,
+                                &mut h.freq_search,
                                 "Filter frequency…",
                                 None,
                             );
-                            let fq = self.harm.freq_search.clone();
+                            let fq = h.freq_search.clone();
                             egui::ScrollArea::vertical().id_salt("harm_freq_list").max_height(260.0).show(ui, |ui| {
                                 let mut shown_any = false;
                                 for (k, hk) in r.harmonics.iter().enumerate() {
@@ -2254,7 +2814,7 @@ impl ResultsView {
                                         continue;
                                     }
                                     shown_any = true;
-                                    ui.selectable_value(&mut self.harm.freq, k, lbl);
+                                    ui.selectable_value(&mut h.freq, k, lbl);
                                 }
                                 if !shown_any {
                                     ui.label(RichText::new("No frequency matches the filter.").weak());
@@ -2276,7 +2836,8 @@ impl ResultsView {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Colormap");
-                    let cur = if is_harm && self.harm.auto_cmap {
+                    let auto_cmap = is_harm && self.harm.as_ref().map_or(true, |h| h.auto_cmap);
+                    let cur = if auto_cmap {
                         format!("Auto ({})", self.view.cmap.map(|c| c.name()).unwrap_or("Default"))
                     } else {
                         self.view.cmap.map(|c| c.name()).unwrap_or("Default").to_string()
@@ -2284,34 +2845,39 @@ impl ResultsView {
                     egui::ComboBox::from_id_salt("anim_cmap").selected_text(cur).width(120.0).show_ui(ui, |ui| {
                         if is_harm
                             && ui
-                                .selectable_label(self.harm.auto_cmap, "Auto (match quantity)")
+                                .selectable_label(auto_cmap, "Auto (match quantity)")
                                 .clicked()
                         {
-                            self.harm.auto_cmap = true;
-                            self.harm.sync_cmap(&mut self.view.cmap);
+                            let h = self.harm.get_or_insert_with(Default::default);
+                            h.auto_cmap = true;
+                            h.sync_cmap(&mut self.view.cmap);
                         }
-                        if ui.selectable_label(!self.harm.auto_cmap && self.view.cmap.is_none(), "Default").clicked() {
+                        if ui.selectable_label(!auto_cmap && self.view.cmap.is_none(), "Default").clicked() {
                             self.view.cmap = None;
-                            self.harm.auto_cmap = false;
+                            if is_harm {
+                                self.harm.get_or_insert_with(Default::default).auto_cmap = false;
+                            }
                         }
                         for c in wbm::render::Colormap::ALL {
-                            if ui.selectable_label(!self.harm.auto_cmap && self.view.cmap == Some(c), c.name()).clicked() {
+                            if ui.selectable_label(!auto_cmap && self.view.cmap == Some(c), c.name()).clicked() {
                                 self.view.cmap = Some(c);
-                                self.harm.auto_cmap = false;
+                                if is_harm {
+                                    self.harm.get_or_insert_with(Default::default).auto_cmap = false;
+                                }
                             }
                         }
                     });
                 });
                 if is_harm {
+                    let h = self.harm.get_or_insert_with(Default::default);
                     if ui
-                        .checkbox(&mut self.harm.auto_cmap, "Auto colormap")
+                        .checkbox(&mut h.auto_cmap, "Auto colormap")
                         .on_hover_text("Automatically switch colormap for signed (Coolwarm), phase (Twilight), and magnitude quantities")
                         .changed()
-                        && self.harm.auto_cmap
+                        && h.auto_cmap
                     {
-                        self.harm.sync_cmap(&mut self.view.cmap);
+                        h.sync_cmap(&mut self.view.cmap);
                     }
-                    let h = &mut self.harm;
                     ui.checkbox(&mut h.auto_range, "Auto range").on_hover_text("Color range from this frequency's values (fixed over the cycle while animating)");
                     if !h.auto_range {
                         let step = 0.01 * (h.range.1 - h.range.0).abs().max(1e-6);
@@ -2337,14 +2903,18 @@ impl ResultsView {
                 ui.checkbox(&mut self.view.show_glyphs, "Joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts that turn and slide with the bodies");
             });
         if !is_harm {
-            self.cfd3.tree(ui, r);
-            self.nozzle.anim_tree(ui, r);
+            if super::cfd3d::has_data(r) {
+                self.cfd3_mut().tree(ui, r);
+            }
+            if !r.nozzle_fields.is_empty() {
+                self.nozzle_mut().anim_tree(ui, r);
+            }
             if super::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref()) {
                 ui.separator();
-                self.mag3.tree_with_3d(ui, r.mag.as_ref(), r.mag_3d.as_ref(), &mut self.view.mag3d);
+                self.mag3.get_or_insert_with(Default::default).tree_with_3d(ui, r.mag.as_ref(), r.mag_3d.as_ref(), &mut self.view.mag3d);
             }
             if super::sensor_view::has_data(r) {
-                self.sensor.anim_controls(ui, r);
+                self.sensor_mut().anim_controls(ui, r);
             }
             super::robotics_viz::anim_controls(&mut self.robotics_ov, ui, r);
         }
@@ -3386,7 +3956,7 @@ impl ResultsView {
             .fold(44.0_f32, f32::max);
 
         let left_m = (max_y_w + 20.0).clamp(54.0, 128.0);
-        let right_m = (max_cb_w + 48.0).clamp(88.0, 168.0);
+        let right_m = (max_cb_w + 56.0).clamp(96.0, 180.0);
         let top_m = 28.0_f32;
         let bot_m = 50.0_f32;
         let plot_rect = Rect::from_min_max(
@@ -3614,10 +4184,14 @@ impl ResultsView {
             weak_tc,
         );
 
-        // 5. Vertical colorbar legend on the right
+        // 5. Vertical colorbar legend on the right: tight backdrop box around the gradient bar,
+        // separate compact pills for the title and min/mid/max tick labels.
         let bar_h = plot_rect.height().min(300.0).max(60.0);
         let bar_top = plot_rect.center().y - bar_h * 0.5;
+        let bar_pad = 3.0_f32;
         let bar = Rect::from_min_size(Pos2::new(plot_rect.right() + 18.0, bar_top), Vec2::new(14.0, bar_h));
+        let bar_box = bar.expand(bar_pad);
+        viewkit::paint_colorbar_pill(&painter, bar_box, dark);
         let n_seg = 48usize;
         for i in 0..n_seg {
             let t0 = i as f32 / n_seg as f32;
@@ -3640,10 +4214,54 @@ impl ResultsView {
             painter.line_segment([Pos2::new(bar.left(), sy), Pos2::new(bar.right(), sy)], Stroke::new(1.0, lcol));
         }
         painter.rect_stroke(bar, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
-        painter.text(Pos2::new(bar.left(), bar.top() - 7.0), Align2::LEFT_BOTTOM, z_hdr, FontId::proportional(super::theme::FONT_MIN), tc);
-        painter.text(Pos2::new(bar.right() + 5.0, bar.top()), Align2::LEFT_CENTER, viewkit::fmt2(zhi), tick_font.clone(), tc);
-        painter.text(Pos2::new(bar.right() + 5.0, bar.center().y), Align2::LEFT_CENTER, viewkit::fmt2(0.5 * (zlo + zhi)), tick_font.clone(), tc);
-        painter.text(Pos2::new(bar.right() + 5.0, bar.bottom()), Align2::LEFT_CENTER, viewkit::fmt2(zlo), tick_font, tc);
+
+        let title_px = 5.0_f32;
+        let title_py = 2.0_f32;
+        let g_hdr = painter.layout_no_wrap(z_hdr, FontId::proportional(super::theme::FONT_MIN), tc);
+        let hdr_w = (g_hdr.size().x + 2.0 * title_px).min((outer.right() - 4.0 - bar_box.left()).max(32.0));
+        let hdr_h = g_hdr.size().y + 2.0 * title_py;
+        let hdr_top = (bar_box.top() - 4.0 - hdr_h).max(outer.top() + 2.0);
+        let hdr_box = Rect::from_min_size(Pos2::new(bar_box.left(), hdr_top), Vec2::new(hdr_w, hdr_h));
+        viewkit::paint_colorbar_pill(&painter, hdr_box, dark);
+        let hdr_clip = Rect::from_min_max(
+            Pos2::new(hdr_box.left() + title_px, hdr_box.top()),
+            Pos2::new((hdr_box.right() - title_px).max(hdr_box.left() + title_px), hdr_box.bottom()),
+        );
+        painter
+            .with_clip_rect(hdr_clip)
+            .galley(Pos2::new(hdr_clip.left(), hdr_box.center().y - 0.5 * g_hdr.size().y), g_hdr, tc);
+
+        let tick_px = 4.0_f32;
+        let tick_py = 1.5_f32;
+        let tick_left = bar_box.right() + 5.0;
+        let g_hi = painter.layout_no_wrap(viewkit::fmt2(zhi), tick_font.clone(), tc);
+        let g_mid = painter.layout_no_wrap(viewkit::fmt2(0.5 * (zlo + zhi)), tick_font.clone(), tc);
+        let g_lo = painter.layout_no_wrap(viewkit::fmt2(zlo), tick_font, tc);
+        let draw_tick = |pill_top: f32, gt: std::sync::Arc<egui::Galley>| {
+            let max_w = (outer.right() - 4.0 - tick_left).max(0.0);
+            if max_w < 12.0 {
+                return;
+            }
+            let pw = (gt.size().x + 2.0 * tick_px).min(max_w);
+            let ph = gt.size().y + 2.0 * tick_py;
+            let pill = Rect::from_min_size(Pos2::new(tick_left, pill_top), Vec2::new(pw, ph));
+            viewkit::paint_colorbar_pill(&painter, pill, dark);
+            let clip = Rect::from_min_max(
+                Pos2::new(pill.left() + tick_px, pill.top()),
+                Pos2::new((pill.right() - tick_px).max(pill.left() + tick_px), pill.bottom()),
+            );
+            painter
+                .with_clip_rect(clip)
+                .galley(Pos2::new(clip.left(), pill.center().y - 0.5 * gt.size().y), gt, tc);
+        };
+        let hi_h = g_hi.size().y + 2.0 * tick_py;
+        let mid_h = g_mid.size().y + 2.0 * tick_py;
+        let lo_h = g_lo.size().y + 2.0 * tick_py;
+        draw_tick(bar.top(), g_hi);
+        if bar_h >= hi_h + mid_h + lo_h + 6.0 {
+            draw_tick(bar.center().y - 0.5 * mid_h, g_mid);
+        }
+        draw_tick(bar.bottom() - lo_h, g_lo);
 
         // 6. Interactive crosshair and hover tooltip (X, Y, Z + nearest case)
         if let Some(hp) = hover_pt {
@@ -3926,7 +4544,11 @@ impl ResultsView {
         let (mut arrows, vlegend) = if r.arrows.is_empty() && snap.contacts.is_empty() { (vec![], String::new()) } else { self.arrows(r, snap, &r.frames, dark) };
         let overlay = if vlegend.is_empty() { overlay } else { format!("{overlay}\n{vlegend}") };
         // CFD domains: objects and probes at their poses, box outlines, the flow quantity on the output planes
-        self.cfd3.prepare(self.anim_case, r);
+        let has_cfd3 = super::cfd3d::has_data(r);
+        let anim_case = self.anim_case;
+        if has_cfd3 {
+            self.cfd3.get_or_insert_with(Default::default).prepare(anim_case, r);
+        }
         let cmap = self.view.cmap;
         let cm = move |t: f32| -> Color32 {
             match cmap {
@@ -3938,14 +4560,23 @@ impl ResultsView {
             }
         };
         let ui_time = ui.input(|i| i.time);
-        let hide_primary = !self.cfd3.cfg.vis.primary && super::cfd3d::has_data(r);
+        let hide_primary = has_cfd3 && !self.cfd3.get_or_insert_with(Default::default).cfg.vis.primary;
         let live_on = self.view.live_active();
-        let mut cfd = self.cfd3.frame(r, snap, &cm, dark, live_on);
-        let noz = self.nozzle.frame3(self.anim_case, r, snap, &cm);
+        let mut cfd = if has_cfd3 {
+            self.cfd3.get_or_insert_with(Default::default).frame(r, snap, &cm, dark, live_on)
+        } else {
+            Default::default()
+        };
+        let noz = if !r.nozzle_fields.is_empty() {
+            self.nozzle.get_or_insert_with(Default::default).frame3(anim_case, r, snap, &cm)
+        } else {
+            Default::default()
+        };
         let cfd_legend = cfd.legend.is_some();
         let snap = cfd.snap.as_ref().unwrap_or(snap);
+        let visuals: &[omp::assemble::Visual] = self.cfd3.as_deref().map_or(r.visuals.as_slice(), |c| c.visuals(r));
         let mag_out = if has_mag_ov {
-            self.mag3.frame(r.mag.as_ref(), r.mag_3d.as_ref(), self.frame, self.cfd3.visuals(r), snap, &cm, dark, ui_time)
+            self.mag3.get_or_insert_with(Default::default).frame(r.mag.as_ref(), r.mag_3d.as_ref(), self.frame, visuals, snap, &cm, dark, ui_time)
         } else {
             Default::default()
         };
@@ -3980,7 +4611,7 @@ impl ResultsView {
             format!("{overlay}\n{}", rob_ov.hud_lines.join("\n"))
         };
         let sensor_ov = if super::sensor_view::has_data(r) {
-            self.sensor.anim_overlay(r, t_now, &cm)
+            self.sensor.get_or_insert_with(Default::default).anim_overlay(r, t_now, &cm)
         } else {
             Default::default()
         };
@@ -3988,9 +4619,15 @@ impl ResultsView {
         let had_base_legend = base_legend.is_some();
         let main_legend = base_legend.or(mag_out.legend.clone()).or(sensor_ov.legend.clone());
         let had_mag_or_base = had_base_legend || mag_out.legend.is_some();
+        let highlight: Vec<u32> = if !self.view.live_active() {
+            self.hover_part_comp.into_iter().collect()
+        } else {
+            Vec::new()
+        };
         let o = DrawOpts {
             reference: Some(ref_snap),
             t_range: self.t_range(r),
+            highlight,
             animating: self.playing && !self.export.active(),
             full_quality_export: self.export.full_quality_active(),
             overlay,
@@ -4015,7 +4652,7 @@ impl ResultsView {
             values: if hide_primary { None } else { cfd.values.as_ref() },
             paint: if hide_primary { None } else { cfd.paint.as_ref() },
             bounds: merge_bounds(merge_bounds(cfd.bounds.or(noz.bounds), mag_out.bounds), sensor_ov.bounds),
-            mag_3d: self.mag3.enabled.then_some(r.mag_3d.as_ref()).flatten(),
+            mag_3d: self.mag3.as_ref().map_or(true, |m| m.enabled).then_some(r.mag_3d.as_ref()).flatten(),
             mag_3d_frame: self.frame,
             mag_3d_phase,
             // the rendered volume of the CFD or magnetics panel (Enhanced / Path traced presets only)
@@ -4027,20 +4664,29 @@ impl ResultsView {
         if hide_primary {
             self.view.field = Field::None;
         }
-        let ev = self.view.show(ui, self.cfd3.visuals(r), snap, &o);
+        let visuals: &[omp::assemble::Visual] = self.cfd3.as_deref().map_or(r.visuals.as_slice(), |c| c.visuals(r));
+        if let Some(pk) = self.pending_focus_part.take()
+            && let Some((lo, hi)) = omp::render::scene::bbox_iter_opt(
+                visuals.iter().filter(|v| super::view3d::part_key(v) == pk),
+                snap,
+            )
+        {
+            self.view.follow = false;
+            self.view.fit_box(lo, hi);
+        }
+        let ev = self.view.show(ui, visuals, snap, &o);
         self.view.field = shown_field;
         if super::sensor_view::has_data(r) {
-            self.sensor.draw_camera_pip(ui, view_rect, r, self.anim_case, t_now);
+            self.sensor.get_or_insert_with(Default::default).draw_camera_pip(ui, view_rect, r, anim_case, t_now);
         }
         // read-out of the flow or magnetic quantity under the pointer
+        let cur_frame = self.frame;
         if let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
             && view_rect.contains(pos)
-            && let Some(text) = self
-                .cfd3
-                .readout(r, &cfd, p)
+            && let Some(text) = (if has_cfd3 { self.cfd3.as_mut().and_then(|c| c.readout(r, &cfd, p)) } else { None })
                 .or_else(|| {
                     (has_m3d || has_mag_ov)
-                        .then(|| self.mag3.readout(r.mag.as_ref(), r.mag_3d.as_ref(), self.frame, p, ui_time))
+                        .then(|| self.mag3.get_or_insert_with(Default::default).readout(r.mag.as_ref(), r.mag_3d.as_ref(), cur_frame, p, ui_time))
                         .flatten()
                 })
         {
@@ -4206,16 +4852,20 @@ impl ResultsView {
         let times: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
         if r.kind == StudyKind::Static && times.len() == 2 {
             ui.horizontal(|ui| {
-                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
-                    self.flow.fitted = false;
+                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked()
+                    && let Some(v) = &mut self.flow
+                {
+                    v.fitted = false;
                 }
                 ui.separator();
                 self.state_toggle_inline(ui);
             });
         } else if times.len() > 1 {
             self.playback_with(ui, &times, true, |this, ui| {
-                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
-                    this.flow.fitted = false;
+                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked()
+                    && let Some(v) = &mut this.flow
+                {
+                    v.fitted = false;
                 }
                 ui.separator();
             });
@@ -4224,8 +4874,10 @@ impl ResultsView {
             }
         } else {
             ui.horizontal(|ui| {
-                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked() {
-                    self.flow.fitted = false;
+                if ui.button("Fit").on_hover_text("Fit the view to the network (or double-click it)").clicked()
+                    && let Some(v) = &mut self.flow
+                {
+                    v.fitted = false;
                 }
                 if r.kind == StudyKind::Frequency {
                     ui.label(RichText::new("state the acoustic network is linearized about").weak());
@@ -4233,7 +4885,8 @@ impl ResultsView {
             });
         }
         let k = self.frame.min(times.len() - 1);
-        self.flow.show(ui, self.anim_case, r, k);
+        let case = self.anim_case;
+        self.flow_for_mut(r).show(ui, case, r, k);
     }
 
     /// Engine view (cylinder indicators of the gas network) with playback.
@@ -4247,7 +4900,8 @@ impl ResultsView {
         let times = super::engine_view::times(r);
         self.playback(ui, &times, true);
         let k = self.frame.min(times.len() - 1);
-        self.engine.show(ui, self.anim_case, r, k);
+        let case = self.anim_case;
+        self.engine_for_mut(r).show(ui, case, r, k);
     }
 
     /// CFD view (flow field of a CFD domain) with playback.
@@ -4263,7 +4917,8 @@ impl ResultsView {
             self.playback(ui, &times, true);
         }
         let k = self.frame.min(times.len().saturating_sub(1));
-        self.cfd.show(ui, self.anim_case, r, k);
+        let case = self.anim_case;
+        self.cfd_mut().show(ui, case, r, k);
     }
 
     fn nozzle_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -4278,7 +4933,8 @@ impl ResultsView {
             self.playback(ui, &times, true);
         }
         let k = self.frame.min(times.len().saturating_sub(1));
-        self.nozzle.show(ui, self.anim_case, r, times[k]);
+        let case = self.anim_case;
+        self.nozzle_mut().show(ui, case, r, times[k]);
     }
 
     fn pde_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -4288,8 +4944,8 @@ impl ResultsView {
             ui.label(RichText::new("This case has no PDE field frames to show.").weak());
             return;
         }
-        let axis = self.pde.frame_axis(r);
-        let kind = self.pde.dom(r).map(|f| f.axis.clone()).unwrap_or_default();
+        let axis = self.pde_mut().frame_axis(r);
+        let kind = self.pde_mut().dom(r).map(|f| f.axis.clone()).unwrap_or_default();
         if axis.len() > 1 {
             if kind == "t" {
                 self.playback(ui, &axis, true);
@@ -4304,7 +4960,8 @@ impl ResultsView {
             }
         }
         let k = self.frame.min(axis.len().saturating_sub(1));
-        self.pde.show(ui, self.anim_case, r, k);
+        let case = self.anim_case;
+        self.pde_mut().show(ui, case, r, k);
     }
 
     fn mag_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -4321,7 +4978,8 @@ impl ResultsView {
             self.playback(ui, &times, true);
         }
         let k = self.frame.min(times.len().saturating_sub(1));
-        self.mag.show(ui, self.anim_case, r, k);
+        let case = self.anim_case;
+        self.mag_mut().show(ui, case, r, k);
     }
 
     fn timing_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
@@ -4331,7 +4989,8 @@ impl ResultsView {
             ui.label(RichText::new("This case has no digital timing or logic signals to show.").weak());
             return;
         }
-        self.timing.show(ui, self.anim_case, r);
+        let case = self.anim_case;
+        self.timing_for_mut(results).show(ui, case, r);
     }
 
     /// Circuit, Motor, Mechanics and Thermal views (schematics on the model-map layout) with playback.
@@ -4364,10 +5023,10 @@ impl ResultsView {
         if r.kind == StudyKind::Static && times.len() == 2 {
             ui.horizontal(|ui| {
                 if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
-                    self.circuit.refit_view();
-                    self.motor.refit_view();
-                    self.mechanics.refit_view();
-                    self.thermal.refit_view();
+                    if let Some(v) = &mut self.circuit { v.refit_view(); }
+                    if let Some(v) = &mut self.motor { v.refit_view(); }
+                    if let Some(v) = &mut self.mechanics { v.refit_view(); }
+                    if let Some(v) = &mut self.thermal { v.refit_view(); }
                 }
                 ui.separator();
                 self.state_toggle_inline(ui);
@@ -4375,10 +5034,10 @@ impl ResultsView {
         } else if times.len() > 1 {
             self.playback_with(ui, &times, true, |this, ui| {
                 if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
-                    this.circuit.refit_view();
-                    this.motor.refit_view();
-                    this.mechanics.refit_view();
-                    this.thermal.refit_view();
+                    if let Some(v) = &mut this.circuit { v.refit_view(); }
+                    if let Some(v) = &mut this.motor { v.refit_view(); }
+                    if let Some(v) = &mut this.mechanics { v.refit_view(); }
+                    if let Some(v) = &mut this.thermal { v.refit_view(); }
                 }
                 ui.separator();
             });
@@ -4388,10 +5047,10 @@ impl ResultsView {
         } else {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(fit_label).on_hover_text(fit_tip).clicked() {
-                    self.circuit.refit_view();
-                    self.motor.refit_view();
-                    self.mechanics.refit_view();
-                    self.thermal.refit_view();
+                    if let Some(v) = &mut self.circuit { v.refit_view(); }
+                    if let Some(v) = &mut self.motor { v.refit_view(); }
+                    if let Some(v) = &mut self.mechanics { v.refit_view(); }
+                    if let Some(v) = &mut self.thermal { v.refit_view(); }
                 }
                 if let Some(note) = freq_note {
                     ui.label(RichText::new(note).weak());
@@ -4399,11 +5058,12 @@ impl ResultsView {
             });
         }
         let k = self.frame.min(times.len() - 1);
+        let case = self.anim_case;
         match self.tab {
-            RTab::Circuit => self.circuit.show(ui, self.anim_case, r, k),
-            RTab::Motor => self.motor.show(ui, self.anim_case, r, k),
-            RTab::Thermal => self.thermal.show(ui, self.anim_case, r, k),
-            _ => self.mechanics.show(ui, self.anim_case, r, k),
+            RTab::Circuit => self.circuit_mut().show(ui, case, r, k),
+            RTab::Motor => self.motor_mut().show(ui, case, r, k),
+            RTab::Thermal => self.thermal_mut().show(ui, case, r, k),
+            _ => self.mechanics_mut().show(ui, case, r, k),
         }
     }
 
@@ -4422,7 +5082,8 @@ impl ResultsView {
             self.playback(ui, &times, false);
         }
         let k = self.frame.min(times.len() - 1);
-        self.vehicle.show(ui, self.anim_case, r, k);
+        let case = self.anim_case;
+        self.vehicle_mut().show(ui, case, r, k);
     }
 
     /// Opens the tab named like the Results view tabs (scripted checks, `OMP_RESULTS_TAB`).
@@ -4463,19 +5124,22 @@ impl ResultsView {
         let r = &results[self.anim_case];
         self.export.view_3d = true;
         let nf = r.harmonics.len();
-        self.harm.freq = self.harm.freq.min(nf - 1);
+        {
+            let h = self.harm.get_or_insert_with(Default::default);
+            h.freq = h.freq.min(nf - 1);
+        }
         // an export of one cycle steps the phase
         let live_state = Some(self.view.live_export_state());
         if let Some(f) = self.export.cycle_pre(ui.ctx(), live_state) {
-            self.harm.phase = f * std::f64::consts::TAU;
+            self.harm.get_or_insert_with(Default::default).phase = f * std::f64::consts::TAU;
         }
         let exporting = self.export.active();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             self.anim_controls_inline(ui, results);
             ui.separator();
-            harmonic::freq_slider(ui, &mut self.harm, &r.harmonics);
-            let h = &mut self.harm;
+            let h = self.harm.get_or_insert_with(Default::default);
+            harmonic::freq_slider(ui, h, &r.harmonics);
             if ui.button(icons::atom(if h.animate { ui::PAUSE } else { ui::PLAY })).on_hover_text("Time-harmonic animation over one period (Space): the response rotates as X·e^{jωt}; the shape is x0 + s·Re(X e^{jωt})").clicked()
                 || (!exporting && viewkit::playback_space_pressed(ui))
             {
@@ -4494,21 +5158,28 @@ impl ResultsView {
             }
         });
         self.export.set_area(ui);
-        if self.harm.animate && !self.export.active() {
-            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
-            self.harm.phase = (self.harm.phase + dt * std::f64::consts::TAU * self.harm.anim_speed as f64) % std::f64::consts::TAU;
-            ui.ctx().request_repaint();
-        }
-        let hk = &r.harmonics[self.harm.freq];
-        let dmax = harmonic::disp_max(hk, r.size);
-        let s = if self.harm.auto_scale {
-            if dmax > 0.0 { 0.08 * r.size.max(1e-6) * self.harm.factor as f64 / dmax } else { 0.0 }
-        } else {
-            self.harm.manual
+        let export_active = self.export.active();
+        let (freq_idx, phase, s, nv, body_vals) = {
+            let h = self.harm.get_or_insert_with(Default::default);
+            if h.animate && !export_active {
+                let dt = ui.ctx().input(|i| i.stable_dt).min(0.1) as f64;
+                h.phase = (h.phase + dt * std::f64::consts::TAU * h.anim_speed as f64) % std::f64::consts::TAU;
+                ui.ctx().request_repaint();
+            }
+            let hk = &r.harmonics[h.freq];
+            let dmax = harmonic::disp_max(hk, r.size);
+            let s = if h.auto_scale {
+                if dmax > 0.0 { 0.08 * r.size.max(1e-6) * h.factor as f64 / dmax } else { 0.0 }
+            } else {
+                h.manual
+            };
+            let (nv, body_vals) = harmonic::values(hk, h);
+            (h.freq, h.phase, s, nv, body_vals)
         };
-        let snap = harmonic::snapshot(r, hk, self.harm.phase, s);
-        let (nv, body_vals) = harmonic::values(hk, &mut self.harm);
-        let h = &self.harm;
+        let hk = &r.harmonics[freq_idx];
+        let dmax = harmonic::disp_max(hk, r.size);
+        let snap = harmonic::snapshot(r, hk, phase, s);
+        let h = self.harm.as_deref().expect("harmonic view initialized above");
         let cmap = h.effective_cmap(self.view.cmap);
         let (lo, hi) = h.range;
         let cm = |x: f64| -> Color32 {
@@ -4554,7 +5225,22 @@ impl ResultsView {
         }
         let colored = h.field != HField::None;
         let legend = colored.then(|| (h.quantity.label(&harmonic::unit(h.field, r), h.color_animating()), lo as f32, hi as f32));
-        let o = DrawOpts { reference: r.frames.first(), t_range: self.t_range(r), overlay, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), animating: self.harm.animate && !self.export.active(), full_quality_export: self.export.full_quality_active(), ..Default::default() };
+        let animating = h.animate && !self.export.active();
+        let highlight: Vec<u32> = if !self.view.live_active() {
+            self.hover_part_comp.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let o = DrawOpts { reference: r.frames.first(), t_range: self.t_range(r), overlay, highlight, arrows, field_label: r.field_name.clone(), legend, comp_colors, values: Some(&nv), animating, full_quality_export: self.export.full_quality_active(), ..Default::default() };
+        if let Some(pk) = self.pending_focus_part.take()
+            && let Some((lo, hi)) = omp::render::scene::bbox_iter_opt(
+                r.visuals.iter().filter(|v| super::view3d::part_key(v) == pk),
+                &snap,
+            )
+        {
+            self.view.follow = false;
+            self.view.fit_box(lo, hi);
+        }
         // meshes are colored by the harmonic values only (no coloring of their own)
         let own = self.view.field;
         self.view.field = Field::None;
@@ -4670,7 +5356,21 @@ impl ResultsView {
         } else {
             format!("{} · mode {} · {} Hz · ζ = {}", r.case_name, self.mode + 1, viewkit::fmt2(m.freq), viewkit::fmt2(m.damping))
         };
-        let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, field_label: r.field_name.clone(), animating: self.playing && !self.export.active(), full_quality_export: self.export.full_quality_active(), ..Default::default() };
+        let highlight: Vec<u32> = if !self.view.live_active() {
+            self.hover_part_comp.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let o = DrawOpts { reference: Some(reference), t_range: self.t_range(r), overlay, highlight, field_label: r.field_name.clone(), animating: self.playing && !self.export.active(), full_quality_export: self.export.full_quality_active(), ..Default::default() };
+        if let Some(pk) = self.pending_focus_part.take()
+            && let Some((lo, hi)) = omp::render::scene::bbox_iter_opt(
+                r.visuals.iter().filter(|v| super::view3d::part_key(v) == pk),
+                snap,
+            )
+        {
+            self.view.follow = false;
+            self.view.fit_box(lo, hi);
+        }
         self.view.show(ui, &r.visuals, snap, &o);
     }
 
@@ -5662,7 +6362,7 @@ impl ResultsView {
                 }
                 s.push('\n');
             }
-            for cv in r.curves.iter().filter(|cv| self.curves.sel.is_empty() || self.curves.sel.contains(&(cv.comp.clone(), cv.name.clone()))) {
+            for cv in r.curves.iter().filter(|cv| self.curves.as_ref().is_none_or(|c| c.sel.is_empty() || c.sel.contains(&(cv.comp.clone(), cv.name.clone())))) {
                 let (xu, yu) = (UnitSel::get(ctx, &cv.x_unit), UnitSel::get(ctx, &cv.unit));
                 s.push_str(&format!(
                     "# curve: {}: {} [{}] over {} [{}]\n{},{}\n",
@@ -6083,6 +6783,7 @@ pub fn tab_available_full(t: RTab, results: &[CaseResult], has_opt_mc: bool) -> 
         RTab::PdeField => any(&super::pde_view::has_data),
         RTab::Magnetics => any(&super::mag_view::has_data),
         RTab::Timing => any(&super::timing_view::has_data),
+        RTab::Plc => any(&super::plc_view::has_data),
         RTab::Circuit => any(&super::circuit_view::has_data),
         RTab::Motor => any(&super::motor_view::has_data),
         RTab::Mechanics => any(&super::mech_view::has_data),
@@ -6108,7 +6809,7 @@ fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTab {
     }
     [
         RTab::Chemistry, RTab::Cfd, RTab::Nozzle, RTab::PdeField, RTab::Animation, RTab::Modes, RTab::Engine, RTab::Vehicle, RTab::Circuit, RTab::Motor, RTab::Mechanics, RTab::Thermal, RTab::Spectra,
-        RTab::Curves, RTab::Magnetics, RTab::Timing, RTab::Fields, RTab::Flow, RTab::Sensors, RTab::Audio, RTab::Table, RTab::DesignSpace,
+        RTab::Curves, RTab::Magnetics, RTab::Timing, RTab::Plc, RTab::Fields, RTab::Flow, RTab::Sensors, RTab::Audio, RTab::Table, RTab::DesignSpace,
     ]
     .into_iter()
     .find(|t| tab_available_full(*t, results, has_opt_mc))

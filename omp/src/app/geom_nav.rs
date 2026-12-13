@@ -201,27 +201,51 @@ struct OverlayLayout {
     bar_rect: Rect,
 }
 
-fn overlay_layout(rect: Rect, _live_ui_rect: Option<Rect>, bar_left_inset: f32, last_bar_rect: Option<Rect>) -> OverlayLayout {
-    // Orientation gizmo + Home chip always sit at the top-right corner; render settings sit below them.
+fn overlay_layout(rect: Rect, _live_ui_rect: Option<Rect>, _bar_left_inset: f32, last_bar_rect: Option<Rect>) -> OverlayLayout {
+    // Orientation gizmo + Home chip sit at the top-right corner; the 2-row Fit/Reset + View/Persp
+    // bar sits right-aligned directly below the gizmo.
     let top_y = rect.top() + 14.0;
     let center = Pos2::new(rect.right() - AXIS_GIZMO_HALF - 14.0, top_y + AXIS_GIZMO_HALF);
     let gizmo_rect = Rect::from_center_size(center, Vec2::splat(AXIS_GIZMO_HALF * 2.0));
     let home_rect = Rect::from_center_size(center + Vec2::new(-38.0, -38.0), Vec2::splat(20.0));
     let overlay_rect = gizmo_rect.union(home_rect);
-    let bar_min = rect.min + Vec2::new(8.0 + bar_left_inset.max(0.0), 8.0);
-    let max_bar_w = (rect.right() - bar_min.x - AXIS_GIZMO_HALF * 2.0 - 24.0).max(120.0);
+    let bar_top = overlay_rect.bottom() + 8.0;
+    let bar_right = rect.right() - 8.0;
+    let max_bar_w = 160.0_f32.min((rect.width() - 16.0).max(80.0));
     let bar_rect = match last_bar_rect {
-        Some(r) if (r.left() - bar_min.x).abs() <= 2.0 && (r.top() - bar_min.y).abs() <= 2.0 => {
-            Rect::from_min_size(bar_min, Vec2::new(r.width().min(max_bar_w).max(60.0), r.height().clamp(20.0, 34.0)))
+        Some(r) if (r.right() - bar_right).abs() <= 2.0 && (r.top() - bar_top).abs() <= 2.0 => {
+            let w = r.width().min(max_bar_w).max(52.0);
+            let h = r.height().clamp(20.0, 36.0);
+            Rect::from_min_size(Pos2::new(bar_right - w, bar_top), Vec2::new(w, h))
         }
-        _ => Rect::from_min_size(bar_min, Vec2::new(208.0_f32.min(max_bar_w), 26.0)),
+        _ => {
+            let w = 92.0_f32.min(max_bar_w);
+            Rect::from_min_size(Pos2::new(bar_right - w, bar_top), Vec2::new(w, 26.0))
+        }
     };
     OverlayLayout { center, gizmo_rect, home_rect, overlay_rect, bar_rect }
 }
 
-/// Screen rect occupied by the top-right orientation gizmo + Home chip (for positioning legends below it).
+/// Draws the compact `Persp / Ortho` projection toggle (placed to the right of the top-left
+/// render settings controls; standard axis views are handled by the orientation gizmo).
+pub fn draw_view_persp(ui: &mut egui::Ui, v: &mut View3D) -> bool {
+    let mut moved = false;
+    let proj = if v.ortho { "Ortho" } else { "Persp" };
+    if ui.selectable_label(v.ortho, proj).on_hover_text("Toggle orthographic / perspective projection").clicked() {
+        v.ortho = !v.ortho;
+        moved = true;
+    }
+    if moved {
+        v.last_motion = ui.input(|i| i.time);
+        ui.ctx().request_repaint();
+    }
+    moved
+}
+
+/// Screen rect occupied by the top-right orientation gizmo + Home chip (and the nav bar below it).
 pub fn gizmo_overlay_rect(rect: Rect, live_ui_rect: Option<Rect>) -> Rect {
-    overlay_layout(rect, live_ui_rect, 0.0, None).overlay_rect
+    let lay = overlay_layout(rect, live_ui_rect, 0.0, None);
+    lay.overlay_rect.union(lay.bar_rect)
 }
 
 /// Processes orientation-gizmo orbit drag and overlay hover claiming for Results/Animation views
@@ -246,7 +270,7 @@ pub fn results_nav_begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, r
     };
     let layer = ui.layer_id();
     let over_view = hover.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer));
-    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || lay.bar_rect.contains(p) || live_ui.is_some_and(|r| r.contains(p)) || v.over_legend(p));
+    let over_overlay = hover.is_some_and(|p| lay.overlay_rect.contains(p) || live_ui.is_some_and(|r| r.contains(p)) || v.over_legend(p));
     st.claimed = over_view && over_overlay;
 
     st.axis_gizmo.just_finished_orbit = false;
@@ -292,8 +316,8 @@ pub fn results_nav_begin(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, r
     moved
 }
 
-/// Paints the orientation gizmo and compact Reset / Fit / View / Persp bar for Results/Animation views.
-/// Returns `(moved, gizmo_overlay_rect, bar_rect)`.
+/// Paints the orientation gizmo + Home chip for Results/Animation views (Fit/Reset are handled by
+/// the Home chip and double-click). Returns `(moved, gizmo_overlay_rect, gizmo_overlay_rect)`.
 pub fn results_nav_finish(
     ui: &mut egui::Ui,
     v: &mut View3D,
@@ -302,7 +326,6 @@ pub fn results_nav_finish(
     bounds: Option<Bounds>,
 ) -> (bool, Rect, Rect) {
     let mut moved = false;
-    let dark = ui.visuals().dark_mode;
     let lay = overlay_layout(rect, v.live_ui_rect(rect), st.bar_left_inset, st.last_bar_rect);
     let hover = ui.input(|i| i.pointer.hover_pos());
     let layer = ui.layer_id();
@@ -312,61 +335,12 @@ pub fn results_nav_finish(
         moved = true;
     }
 
-    let bar_max = Rect::from_min_size(
-        lay.bar_rect.min,
-        Vec2::new((rect.right() - lay.bar_rect.left() - AXIS_GIZMO_HALF * 2.0 - 24.0).max(120.0), 30.0),
-    );
-    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_max).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let frame_resp = egui::Frame::NONE
-        .fill(theme::scrim_fill(dark))
-        .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
-        .corner_radius(theme::R_SM)
-        .inner_margin(egui::Margin::symmetric(5, 2))
-        .show(&mut bar_ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if ui.small_button("Fit").on_hover_text("Fit model in view (double-click)").clicked()
-                && let Some(b) = bounds
-            {
-                fit(v, b);
-                moved = true;
-            }
-            if ui.small_button("Reset").on_hover_text("Reset camera to isometric view and fit").clicked() {
-                standard_view(v, "iso");
-                if let Some(b) = bounds {
-                    fit(v, b);
-                }
-                moved = true;
-            }
-            ui.menu_button("View", |ui| {
-                for (key, label) in [
-                    ("front", "Front"),
-                    ("back", "Back"),
-                    ("left", "Left"),
-                    ("right", "Right"),
-                    ("top", "Top"),
-                    ("bottom", "Bottom"),
-                    ("iso", "Isometric"),
-                ] {
-                    if ui.button(label).clicked() {
-                        standard_view(v, key);
-                        moved = true;
-                        ui.close();
-                    }
-                }
-            });
-            let proj = if v.ortho { "Ortho" } else { "Persp" };
-            if ui.selectable_label(v.ortho, proj).on_hover_text("Toggle orthographic / perspective projection").clicked() {
-                v.ortho = !v.ortho;
-                moved = true;
-            }
-        });
-    let actual_bar = frame_resp.response.rect;
-    st.last_bar_rect = Some(actual_bar);
+    st.last_bar_rect = None;
     if moved {
         v.last_motion = ui.input(|i| i.time);
         ui.ctx().request_repaint();
     }
-    (moved, lay.overlay_rect, actual_bar)
+    (moved, lay.overlay_rect, lay.overlay_rect)
 }
 
 /// Camera input of this frame (call before `View3D::show`, so the frame shows the new camera).
@@ -531,44 +505,32 @@ pub fn finish(ui: &mut egui::Ui, v: &mut View3D, st: &mut NavState, rect: Rect, 
         moved = true;
     }
 
-    let bar_max = Rect::from_min_size(
-        lay.bar_rect.min,
-        Vec2::new((rect.right() - lay.bar_rect.left() - AXIS_GIZMO_HALF * 2.0 - 24.0).max(120.0), 30.0),
+    let bar_max = Rect::from_min_max(
+        Pos2::new((rect.right() - 168.0).max(rect.left() + 8.0), lay.bar_rect.top()),
+        Pos2::new(rect.right() - 8.0, lay.bar_rect.top() + 36.0),
     );
-    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_max).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_max).layout(egui::Layout::top_down(egui::Align::Max)));
     let frame_resp = egui::Frame::NONE
         .fill(theme::scrim_fill(dark))
         .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
         .corner_radius(theme::R_SM)
         .inner_margin(egui::Margin::symmetric(5, 2))
         .show(&mut bar_ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if ui.small_button("Fit").on_hover_text("Fit all (middle double-click)").clicked()
-                && let Some(b) = bounds
-            {
-                fit(v, b);
-                moved = true;
-            }
-            if ui.add_enabled(selection.is_some(), egui::Button::new("Zoom sel").small()).on_hover_text("Zoom to the selected body / feature").clicked()
-                && let Some(b) = selection
-            {
-                fit(v, b);
-                moved = true;
-            }
-            ui.menu_button("View", |ui| {
-                for (key, label) in [("front", "Front"), ("back", "Back"), ("left", "Left"), ("right", "Right"), ("top", "Top"), ("bottom", "Bottom"), ("iso", "Isometric")] {
-                    if ui.button(label).clicked() {
-                        standard_view(v, key);
-                        moved = true;
-                        ui.close();
-                    }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if ui.small_button("Fit").on_hover_text("Fit all (middle double-click)").clicked()
+                    && let Some(b) = bounds
+                {
+                    fit(v, b);
+                    moved = true;
+                }
+                if ui.add_enabled(selection.is_some(), egui::Button::new("Zoom sel").small()).on_hover_text("Zoom to the selected body / feature").clicked()
+                    && let Some(b) = selection
+                {
+                    fit(v, b);
+                    moved = true;
                 }
             });
-            let proj = if v.ortho { "Ortho" } else { "Persp" };
-            if ui.selectable_label(v.ortho, proj).on_hover_text("Toggle orthographic / perspective projection").clicked() {
-                v.ortho = !v.ortho;
-                moved = true;
-            }
         });
     st.last_bar_rect = Some(frame_resp.response.rect);
     if moved {

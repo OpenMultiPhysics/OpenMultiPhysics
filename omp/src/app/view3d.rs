@@ -123,6 +123,52 @@ impl Mag3dOptsUi for Mag3dOpts {
     }
 }
 
+/// Stable identity of a toggleable part entry in the 3D Animation parts tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PartKey {
+    /// Named visual (or repeated instances sharing the same component and name, e.g. granular particles)
+    Named { comp: u32, name: String },
+    /// Unnamed mechanical link (spring, rod, actuator) belonging to `comp`
+    Link(u32),
+    /// Vehicle terrain / deformable soil belonging to `comp`
+    Terrain(u32),
+    /// Ground floor plane
+    Floor,
+}
+
+/// Maps a scene [`Visual`] to its toggleable [`PartKey`] in the Animation parts tree.
+pub fn part_key(v: &Visual) -> PartKey {
+    match v {
+        Visual::Body { comp, name, .. } => PartKey::Named {
+            comp: *comp,
+            name: if name.is_empty() { format!("Body #{comp}") } else { name.clone() },
+        },
+        Visual::Mesh { comp, name, .. } => PartKey::Named {
+            comp: *comp,
+            name: if name.is_empty() { format!("Mesh #{comp}") } else { name.clone() },
+        },
+        Visual::Particles { comp, name, .. } => PartKey::Named {
+            comp: *comp,
+            name: if name.is_empty() { format!("Particles #{comp}") } else { name.clone() },
+        },
+        Visual::Valvetrain { comp, name, .. } => PartKey::Named {
+            comp: *comp,
+            name: if name.is_empty() { format!("Valvetrain #{comp}") } else { name.clone() },
+        },
+        Visual::Joint { comp, name, .. } | Visual::Glyph { comp, name, .. } => PartKey::Named {
+            comp: *comp,
+            name: if name.is_empty() { format!("Joint #{comp}") } else { name.clone() },
+        },
+        Visual::Marker { comp, name, .. } => PartKey::Named {
+            comp: *comp,
+            name: if name.is_empty() { format!("Marker #{comp}") } else { name.clone() },
+        },
+        Visual::Link { comp, .. } => PartKey::Link(*comp),
+        Visual::Terrain { comp, .. } => PartKey::Terrain(*comp),
+        Visual::Floor { .. } => PartKey::Floor,
+    }
+}
+
 pub struct View3D {
     pub yaw: f64,
     pub pitch: f64,
@@ -146,6 +192,8 @@ pub struct View3D {
     pub show_axes: bool,
     /// draw joints, motors, gears and belts as parts (revolute pin, motor housing and rotor, gear teeth, belt)
     pub show_glyphs: bool,
+    /// parts hidden via the Animation viewer's Parts tree
+    pub hidden_parts: HashSet<PartKey>,
     /// caches of the scene extraction (smoothed normals, adjacency of the meshes)
     pub(super) scene_cache: SceneCache,
     /// the frame shown last (reused while its inputs do not change)
@@ -233,6 +281,7 @@ impl Default for View3D {
             show_ground: true,
             show_axes: false,
             show_glyphs: true,
+            hidden_parts: HashSet::new(),
             scene_cache: Default::default(),
             frame: None,
             cpu_pick: None,
@@ -667,10 +716,11 @@ impl View3D {
         self.comp_appearances.clear();
     }
 
-    /// Screen rectangle occupied by the right-side live render preset selector (positioned below the
-    /// top-right orientation gizmo when present), or `None` when hidden.
+    /// Screen rectangle occupied by the top-left render preset + View/Persp controls bar, or `None` when hidden.
     pub fn live_ui_rect(&self, rect: Rect) -> Option<Rect> {
-        if !(self.live_ui && view3d_gpu::available() && rect.width() > 220.0) {
+        let show_render = self.live_ui && view3d_gpu::available() && rect.width() > 220.0;
+        let show_nav_vp = self.ext_nav || (rect.width() > 260.0 && rect.height() > 180.0);
+        if !show_render && !show_nav_vp {
             return None;
         }
         if let Some(r) = self.live_ui_rect
@@ -678,21 +728,77 @@ impl View3D {
         {
             return Some(r);
         }
-        let has_gizmo = self.ext_nav || (rect.width() > 260.0 && rect.height() > 180.0);
-        let top_y = if has_gizmo {
-            geom_nav::gizmo_overlay_rect(rect, None).bottom() + 8.0
-        } else {
-            rect.top() + 6.0
-        };
+        let est_w: f32 = if show_render && show_nav_vp { 276.0 } else if show_render { 164.0 } else { 112.0 };
+        let w = est_w.min(rect.width() - 16.0);
         Some(Rect::from_min_max(
-            Pos2::new(rect.right() - 180.0_f32.min(rect.width() - 16.0), top_y),
-            Pos2::new(rect.right() - 8.0, top_y + 32.0),
+            Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+            Pos2::new(rect.left() + 8.0 + w, rect.top() + 40.0),
         ))
     }
 
     /// Whether `p` lies over any rendered colorbar legend card or collapsed side tab.
     pub fn over_legend(&self, p: Pos2) -> bool {
         self.legend_rects.iter().any(|r| r.contains(p))
+    }
+
+    /// Screen rectangle of the viewport from the most recently rendered frame.
+    pub fn last_rect(&self) -> Option<Rect> {
+        self.frame.as_ref().map(|f| f.cam.view)
+    }
+
+    /// Intersects the camera ray through screen position `ptr` against a triangulated world-space
+    /// surface mesh (`verts`, `tris`), returning `(tri_idx, world_hit, [w0, w1, w2], t)` for the
+    /// closest hit. Works identically in Raster, Enhanced, and Path Traced modes.
+    pub fn pick_surface_mesh(
+        &self,
+        ptr: Pos2,
+        verts: &[[f64; 3]],
+        tris: &[[u32; 3]],
+    ) -> Option<(usize, [f64; 3], [f64; 3], f64)> {
+        let cam = &self.frame.as_ref()?.cam;
+        if !cam.view.contains(ptr) || verts.is_empty() || tris.is_empty() {
+            return None;
+        }
+        let dx = (ptr.x - cam.c.x) as f64;
+        let dy = (cam.c.y - ptr.y) as f64;
+        let (orig, dir) = if cam.ortho {
+            let inv = 1.0 / cam.ortho_scale.max(1e-12);
+            (add(cam.eye, add(scale(cam.r, dx * inv), scale(cam.u, dy * inv))), cam.f)
+        } else {
+            let inv_f = 1.0 / cam.focal.max(1e-12);
+            (cam.eye, norm(add(cam.f, add(scale(cam.r, dx * inv_f), scale(cam.u, dy * inv_f)))))
+        };
+        let mut best: Option<(usize, [f64; 3], [f64; 3], f64)> = None;
+        for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize)) else {
+                continue;
+            };
+            let e1 = sub(v1, v0);
+            let e2 = sub(v2, v0);
+            let pvec = cross(dir, e2);
+            let det = dot(e1, pvec);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = sub(orig, v0);
+            let u = dot(tvec, pvec) * inv_det;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let qvec = cross(tvec, e1);
+            let v = dot(dir, qvec) * inv_det;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = dot(e2, qvec) * inv_det;
+            if t > 1e-9 && best.as_ref().is_none_or(|b| t < b.3) {
+                let w0 = 1.0 - u - v;
+                let hit = add(orig, scale(dir, t));
+                best = Some((ti, hit, [w0, u, v], t));
+            }
+        }
+        best
     }
 
     /// Camera mode menu: fixed, following the whole model, or following one part.
@@ -727,6 +833,11 @@ impl View3D {
                 }
             }
         });
+    }
+
+    /// True when `v` has been hidden in the Animation viewer's Parts tree.
+    pub fn is_part_hidden(&self, v: &Visual) -> bool {
+        !self.hidden_parts.is_empty() && self.hidden_parts.contains(&part_key(v))
     }
 
     /// Fits the camera to a bounding box.
@@ -789,6 +900,16 @@ impl View3D {
     /// Existing thermal `fe_solid` (`NodeSrc::Mp`, `scalar = false`, non-empty `tris`) visuals pass
     /// through `RenderScene::extract` unchanged.
     fn extract_render_scene(&self, cam: &Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool) -> RenderScene {
+        let visible_buf: Vec<Visual>;
+        let hidden_full_bounds = if !self.hidden_parts.is_empty() {
+            let b = bbox_opts_valid(visuals, reference, o);
+            visible_buf = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
+            b
+        } else {
+            visible_buf = Vec::new();
+            None
+        };
+        let visuals: &[Visual] = if !self.hidden_parts.is_empty() { &visible_buf } else { visuals };
         let particle_field_active = self.field == Field::Displacement && o.reference.is_some();
         let intercept = |v: &Visual| -> bool {
             match v {
@@ -803,12 +924,15 @@ impl View3D {
         };
         let has_custom = visuals.iter().any(intercept);
         if !has_custom {
-            let so = self.scene_opts(o, reference, dark);
+            let mut so = self.scene_opts(o, reference, dark);
+            if hidden_full_bounds.is_some() {
+                so.bounds = so.bounds.or(hidden_full_bounds);
+            }
             return RenderScene::extract(visuals, snap, &so, cam, true, &self.scene_cache);
         }
 
-        // Keep full scene bounds (including intercepted visuals) so ground grid sizing stays identical
-        let full_bounds = bbox_opts_valid(visuals, reference, o);
+        // Keep full scene bounds (including intercepted & hidden visuals) so ground grid sizing stays identical
+        let full_bounds = hidden_full_bounds.or_else(|| bbox_opts_valid(visuals, reference, o));
         let pass_visuals: Vec<Visual> = visuals.iter().filter(|v| !intercept(v)).cloned().collect();
         let mut so = self.scene_opts(o, reference, dark);
         so.bounds = full_bounds;
@@ -1268,6 +1392,33 @@ impl View3D {
         for v in visuals {
             k.visual(v);
         }
+        if self.hidden_parts.is_empty() {
+            k.u64(0);
+        } else {
+            let mut hkeys: Vec<&PartKey> = self.hidden_parts.iter().collect();
+            hkeys.sort();
+            k.u64(hkeys.len() as u64);
+            for pk in hkeys {
+                match pk {
+                    PartKey::Named { comp, name } => {
+                        k.u64(1);
+                        k.u64(*comp as u64);
+                        k.str(name);
+                    }
+                    PartKey::Link(c) => {
+                        k.u64(2);
+                        k.u64(*c as u64);
+                    }
+                    PartKey::Terrain(c) => {
+                        k.u64(3);
+                        k.u64(*c as u64);
+                    }
+                    PartKey::Floor => {
+                        k.u64(4);
+                    }
+                }
+            }
+        }
         k.snapshot(snap);
         if std::ptr::eq(snap, reference) {
             k.u64(1);
@@ -1444,12 +1595,18 @@ impl View3D {
 
     pub fn show(&mut self, ui: &mut egui::Ui, visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> ViewEvents {
         let reference = o.reference.unwrap_or(snap);
-        if !self.fitted
-            && let Some((lo, hi)) = bbox_opts_valid(visuals, reference, o)
-        {
-            self.fit_box(lo, hi);
-            if let Some(c) = o.orbit_center {
-                self.target = c;
+        if !self.fitted {
+            let fit_bounds = if !self.hidden_parts.is_empty() {
+                let vis: Vec<Visual> = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
+                bbox_opts_valid(&vis, reference, o).or_else(|| bbox_opts_valid(visuals, reference, o))
+            } else {
+                bbox_opts_valid(visuals, reference, o)
+            };
+            if let Some((lo, hi)) = fit_bounds {
+                self.fit_box(lo, hi);
+                if let Some(c) = o.orbit_center {
+                    self.target = c;
+                }
             }
         }
         if let Some(c) = o.orbit_center
@@ -1458,8 +1615,18 @@ impl View3D {
             self.target = c;
         }
         if self.follow {
-            let tracked = |v: &&Visual| matches!(v, Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if Some(*comp) == self.track);
-            let (lo, hi) = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) { bbox_iter(visuals.iter().filter(tracked), snap) } else { bbox_opts(visuals, snap, o) };
+            let tracked = |v: &&Visual| {
+                !self.is_part_hidden(v)
+                    && matches!(v, Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if Some(*comp) == self.track)
+            };
+            let (lo, hi) = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) {
+                bbox_iter(visuals.iter().filter(tracked), snap)
+            } else if !self.hidden_parts.is_empty() {
+                let vis: Vec<Visual> = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
+                bbox_opts_valid(&vis, snap, o).unwrap_or_else(|| bbox_opts(visuals, snap, o))
+            } else {
+                bbox_opts(visuals, snap, o)
+            };
             self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
         }
         let mut ev = ViewEvents::default();
@@ -1650,7 +1817,8 @@ impl View3D {
                 for (c, p) in &sc.anchors {
                     anchors.entry(*c).or_insert(*p);
                 }
-                self.frame = Some(Frame { key, cam, labels: sc.labels, anchors, legend, overlay: sc.overlay, tex, on_gpu, low_res, live: false });
+                let overlay = sc.overlay.into_iter().map(|(pts, s)| (pts, Stroke::new(s.width, s.color))).collect();
+                self.frame = Some(Frame { key, cam, labels: sc.labels, anchors, legend, overlay, tex, on_gpu, low_res, live: false });
             }
         }
         let Some(fr) = self.frame.as_ref() else { return ev };
@@ -1823,7 +1991,7 @@ impl View3D {
         let scrim = theme::scrim_fill(dark);
         let scrim_stroke = Stroke::new(1.0, theme::popover_stroke(dark));
 
-        // Built-in navigation overlay at the top-right (orientation gizmo) + top-left (Fit/Reset/View/Persp bar)
+        // Built-in navigation overlay at the top-right (orientation gizmo + 2-row Fit/Reset & View/Persp bar below it)
         let mut results_gizmo_rect: Option<Rect> = None;
         let mut results_bar_rect: Option<Rect> = None;
         if show_results_nav {
@@ -1834,30 +2002,43 @@ impl View3D {
             results_bar_rect = Some(bar_r);
         }
 
-        // Render preset selector directly below the top-right orientation gizmo (compact, fixed width;
-        // performance status is drawn at the bottom-right so this box never resizes)
-        let gz_bottom = results_gizmo_rect
+        // Top-left bar: Render preset/settings controls with View & Persp immediately to their right
+        let right_nav_bottom = results_bar_rect
             .map(|r| r.bottom())
+            .or_else(|| results_gizmo_rect.map(|r| r.bottom()))
             .or_else(|| self.ext_nav.then(|| geom_nav::gizmo_overlay_rect(rect, None).bottom()));
         self.live_ui_rect = None;
         let mut perf_rect: Option<Rect> = None;
-        if self.live_ui && view3d_gpu::available() && rect.width() > 220.0 {
-            let live_top = gz_bottom.map_or(rect.top() + 6.0, |b| b + 8.0);
+        let show_render = self.live_ui && view3d_gpu::available() && rect.width() > 220.0;
+        let show_vp = show_results_nav || self.ext_nav;
+        if show_render || show_vp {
+            let max_w = (rect.right() - rect.left() - 132.0).max(160.0);
             let bar = Rect::from_min_max(
-                Pos2::new(rect.right() - 200.0f32.min(rect.width() - 16.0), live_top),
-                Pos2::new(rect.right() - 8.0, live_top + 44.0),
+                Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+                Pos2::new((rect.left() + 8.0 + max_w).min(rect.right() - 8.0), rect.top() + 48.0),
             );
             let salt = format!("v3d_live_{:p}", self as *const Self);
             let mut changed = false;
-            let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
-            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Max)), |ui| {
+            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
                 egui::Frame::NONE
                     .fill(scrim)
                     .stroke(scrim_stroke)
                     .corner_radius(theme::R_MD)
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        changed = render_panel::overlay(ui, &mut self.live, info, &salt);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if show_render {
+                                let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
+                                changed |= render_panel::overlay(ui, &mut self.live, info, &salt);
+                            }
+                            if show_render && show_vp {
+                                ui.separator();
+                            }
+                            if show_vp {
+                                changed |= geom_nav::draw_view_persp(ui, self);
+                            }
+                        });
                     });
             });
             self.live_ui_rect = Some(resp.response.rect);
@@ -1865,24 +2046,26 @@ impl View3D {
                 ui.ctx().request_repaint();
             }
 
-            // Bottom-right rendering performance readout (separate from the controls box)
-            let info_status = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
-            if let Some((status_txt, status_col)) = render_panel::status_text(&self.live, info_status, dark) {
-                let max_perf_w = (rect.width() - 24.0).max(120.0);
-                let g = painter.layout(status_txt, FontId::proportional(theme::FONT_MIN), status_col, max_perf_w);
-                let pad = Vec2::new(7.0, 3.0);
-                let sz = g.size() + pad * 2.0;
-                let pill = Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sz.x, rect.bottom() - 8.0 - sz.y), sz);
-                painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
-                painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
-                painter.galley(pill.min + pad, g, status_col);
-                perf_rect = Some(pill);
+            // Bottom-right rendering performance readout in fixed monospace columns (zero horizontal jitter)
+            if show_render {
+                let info_status = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
+                if let Some((status_txt, status_col)) = render_panel::status_text(&self.live, info_status, dark) {
+                    let max_perf_w = (rect.width() - 24.0).max(120.0);
+                    let g = painter.layout(status_txt, FontId::monospace(theme::FONT_MIN), status_col, max_perf_w);
+                    let pad = Vec2::new(7.0, 3.0);
+                    let sz = g.size() + pad * 2.0;
+                    let pill = Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sz.x, rect.bottom() - 8.0 - sz.y), sz);
+                    painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
+                    painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
+                    painter.galley(pill.min + pad, g, status_col);
+                    perf_rect = Some(pill);
+                }
             }
         }
 
-        // Top-left overlay readout (multi-line safe, plated with themed scrim, positioned below nav bar if shown)
-        let mut left_y = results_bar_rect.map_or(rect.top() + 8.0, |r| r.bottom() + 6.0);
-        let mut left_right = results_bar_rect.map_or(rect.left() + 8.0, |r| r.right());
+        // Top-left overlay readout (multi-line safe, plated with themed scrim, positioned below render controls if shown)
+        let mut left_y = self.live_ui_rect.map_or(rect.top() + 8.0, |r| r.bottom() + 6.0);
+        let mut left_right = self.live_ui_rect.map_or(rect.left() + 8.0, |r| r.right());
         if !o.overlay.is_empty() {
             let max_ov_w = (rect.width() * 0.56).max(160.0).min((rect.width() - 120.0).max(120.0));
             let ov_galley = painter.layout(o.overlay.clone(), FontId::monospace(12.0), tc, max_ov_w);
@@ -1955,23 +2138,29 @@ impl View3D {
             all_legends.push((lab.clone(), *lo, *hi));
         }
         if !all_legends.is_empty() {
-            let top_guard = self
-                .live_ui_rect
-                .map_or(rect.top() + 8.0, |r| r.bottom() + 8.0)
-                .max(gz_bottom.map_or(rect.top() + 8.0, |b| b + 8.0));
+            let top_guard = right_nav_bottom.map_or(rect.top() + 8.0, |b| b + 8.0);
             let bottom_guard = perf_rect.map_or(rect.bottom() - 34.0, |p| p.top() - 8.0);
             let avail_h = (bottom_guard - top_guard).max(0.0);
 
-            let card_w = 102.0_f32.min((rect.right() - (left_right + 14.0)).max(84.0));
+            let card_w = 112.0_f32.min((rect.right() - (left_right + 14.0)).max(84.0));
             let tab_h = 24.0_f32;
             let gap = 6.0_f32;
+            let title_px = 6.0_f32;
+            let title_py = 3.0_f32;
+            let bar_pad = 3.0_f32;
+            let gap_x = 5.0_f32;
+            let gap_y = 4.0_f32;
+            let btn_h = 18.0_f32;
             let bar_h = if all_legends.len() > 1 { 112.0_f32 } else { 136.0_f32 };
 
             let galleys: Vec<Arc<egui::Galley>> = all_legends
                 .iter()
-                .map(|(lab, _, _)| painter.layout(lab.clone(), FontId::proportional(theme::FONT_MIN), tc, (card_w - 26.0).max(48.0)))
+                .map(|(lab, _, _)| painter.layout(lab.clone(), FontId::proportional(theme::FONT_MIN), tc, (card_w - 2.0 * title_px).max(52.0)))
                 .collect();
-            let exp_heights: Vec<f32> = galleys.iter().map(|g| g.size().y.max(14.0) + 14.0 + bar_h + 10.0).collect();
+            let exp_heights: Vec<f32> = galleys
+                .iter()
+                .map(|g| (g.size().y.max(13.0) + 2.0 * title_py) + gap_y + (bar_h + 2.0 * bar_pad) + gap_y + btn_h)
+                .collect();
 
             // Auto-collapse to fit the most expanded legends that fit vertically on the screen,
             // while honoring manual expand/collapse toggles.
@@ -1999,6 +2188,7 @@ impl View3D {
                 }
             }
 
+            let right_x = rect.right() - 8.0;
             let mut cur_y = top_guard;
             let view_salt = format!("v3d_leg_{:p}", self as *const Self);
             for (i, ((lab, lo, hi), g)) in all_legends.into_iter().zip(galleys).enumerate() {
@@ -2007,20 +2197,27 @@ impl View3D {
                 }
                 if expanded[i] {
                     let h_card = exp_heights[i].min((bottom_guard - cur_y).max(tab_h));
-                    let hdr_h = g.size().y.max(14.0) + 8.0;
-                    let actual_bar_h = (h_card - hdr_h - 14.0).max(36.0);
-                    let plate = Rect::from_min_max(
-                        Pos2::new((rect.right() - 8.0 - card_w).max(rect.left() + 4.0), cur_y),
-                        Pos2::new(rect.right() - 8.0, cur_y + h_card),
-                    );
-                    let bar_top = plate.top() + hdr_h + 4.0;
-                    draw_legend(&painter, plate, bar_top, actual_bar_h, g, lo, hi, tc, dark, &cm);
+                    let title_box_h = g.size().y.max(13.0) + 2.0 * title_py;
+                    let actual_bar_h = (h_card - title_box_h - gap_y - 2.0 * bar_pad - gap_y - btn_h).max(36.0);
+                    let bar_box = draw_legend(&painter, rect, right_x, cur_y, actual_bar_h, g, lo, hi, tc, dark, &cm, &mut self.legend_rects);
 
-                    // Collapse button in the top-right corner of the legend card
-                    let btn_rect = Rect::from_min_size(Pos2::new(plate.right() - 20.0, plate.top() + 3.0), Vec2::splat(16.0));
+                    // Collapse button placed in its own compact pill UNDER the tick text (not in the top corner or bar box)
+                    let btn_font = FontId::proportional(theme::FONT_MIN);
+                    let btn_col_base = ui.visuals().weak_text_color();
+                    let g_btn_measure = painter.layout_no_wrap("▸ Hide".to_string(), btn_font.clone(), tc);
+                    let btn_w = g_btn_measure.size().x + 10.0;
+                    let btn_right = (bar_box.left() - gap_x).max(rect.left() + 4.0 + btn_w).min(right_x);
+                    let btn_rect = Rect::from_min_size(
+                        Pos2::new((btn_right - btn_w).max(rect.left() + 4.0), bar_box.bottom() + gap_y),
+                        Vec2::new(btn_w, btn_h),
+                    );
                     let btn_resp = ui.interact(btn_rect, egui::Id::unique((&view_salt, "min", i)), Sense::click());
-                    let btn_col = if btn_resp.hovered() { tc } else { ui.visuals().weak_text_color() };
-                    painter.text(btn_rect.center(), Align2::CENTER_CENTER, "▸", FontId::proportional(11.0), btn_col);
+                    let btn_fill = if btn_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
+                    let btn_stroke = if btn_resp.hovered() { Stroke::new(1.0, theme::accent(dark)) } else { scrim_stroke };
+                    painter.rect_filled(btn_rect, CornerRadius::same(theme::R_SM), btn_fill);
+                    painter.rect_stroke(btn_rect, CornerRadius::same(theme::R_SM), btn_stroke, StrokeKind::Inside);
+                    let btn_col = if btn_resp.hovered() { tc } else { btn_col_base };
+                    painter.text(btn_rect.center(), Align2::CENTER_CENTER, "▸ Hide", btn_font, btn_col);
                     if btn_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -2028,8 +2225,8 @@ impl View3D {
                         self.legend_collapsed.insert(lab, true);
                         ui.ctx().request_repaint();
                     }
-                    self.legend_rects.push(plate);
-                    cur_y = plate.bottom() + gap;
+                    self.legend_rects.push(btn_rect);
+                    cur_y = btn_rect.bottom() + gap;
                 } else {
                     // Minimized side tab docked to the right edge with label + mini gradient swatch
                     let max_lbl_w = (rect.right() - (left_right + 48.0)).clamp(56.0, 168.0);
@@ -2054,6 +2251,7 @@ impl View3D {
                         let y0 = sw.bottom() - (s + 1) as f32 / 7.0 * sw.height();
                         painter.rect_filled(Rect::from_min_max(Pos2::new(sw.left(), y0), Pos2::new(sw.right(), y1)), 0.0, cm(t0 + 0.5 / 7.0));
                     }
+                    painter.rect_stroke(sw, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
                     let clip_lbl = Rect::from_min_max(Pos2::new(sw.right() + 5.0, tab.top()), Pos2::new(tab.right() - 6.0, tab.bottom()));
                     painter.with_clip_rect(clip_lbl).galley(Pos2::new(clip_lbl.left(), tab.center().y - tg.size().y * 0.5), tg, tc);
 
@@ -2180,11 +2378,51 @@ fn ray_pick_live_scene(cam: &Cam, pp: Pos2, scene: &RenderScene, want_comp: u32)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_legend(painter: &egui::Painter, plate: Rect, bar_top: f32, h: f32, g: Arc<egui::Galley>, lo: f32, hi: f32, tc: Color32, dark: bool, cm: &dyn Fn(f32) -> Color32) {
-    painter.rect_filled(plate, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-    painter.rect_stroke(plate, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+fn draw_legend(
+    painter: &egui::Painter,
+    rect: Rect,
+    right_x: f32,
+    top_y: f32,
+    h: f32,
+    g: Arc<egui::Galley>,
+    lo: f32,
+    hi: f32,
+    tc: Color32,
+    dark: bool,
+    cm: &dyn Fn(f32) -> Color32,
+    legend_rects: &mut Vec<Rect>,
+) -> Rect {
+    let title_px = 6.0;
+    let title_py = 3.0;
+    let bar_w = 14.0;
+    let bar_pad = 3.0;
+    let bar_box_w = bar_w + 2.0 * bar_pad;
+    let tick_px = 4.0;
+    let tick_py = 1.5;
+    let gap_x = 5.0;
+    let gap_y = 4.0;
 
-    let bar = Rect::from_min_size(Pos2::new(plate.right() - 22.0, bar_top), Vec2::new(14.0, h));
+    // Separate compact background box for the title text
+    let title_w = (g.size().x + 2.0 * title_px).min((rect.width() - 12.0).max(40.0));
+    let title_h = g.size().y.max(13.0) + 2.0 * title_py;
+    let title_left = (right_x - title_w).max(rect.left() + 4.0);
+    let title_box = Rect::from_min_size(Pos2::new(title_left, top_y), Vec2::new(title_w, title_h));
+    super::viewkit::paint_colorbar_pill(painter, title_box, dark);
+    let title_clip = Rect::from_min_max(
+        Pos2::new(title_box.left() + title_px, title_box.top()),
+        Pos2::new((title_box.right() - title_px).max(title_box.left() + title_px), title_box.bottom()),
+    );
+    painter
+        .with_clip_rect(title_clip)
+        .galley(Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g.size().y), g, tc);
+    legend_rects.push(title_box);
+
+    // Tight background box ONLY around the gradient bar strip
+    let bar_box_h = h + 2.0 * bar_pad;
+    let bar_box_left = (right_x - bar_box_w).max(rect.left() + 4.0);
+    let bar_box = Rect::from_min_size(Pos2::new(bar_box_left, title_box.bottom() + gap_y), Vec2::new(bar_box_w, bar_box_h));
+    super::viewkit::paint_colorbar_pill(painter, bar_box, dark);
+    let bar = bar_box.shrink(bar_pad);
     let n = 32;
     for i in 0..n {
         let t0 = i as f32 / n as f32;
@@ -2193,14 +2431,36 @@ fn draw_legend(painter: &egui::Painter, plate: Rect, bar_top: f32, h: f32, g: Ar
         painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(t0 + 0.5 / n as f32));
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
-    let f = |v: f32| super::viewkit::fmt2(v as f64);
-    let mid = 0.5 * (lo + hi);
-    painter.text(bar.left_top() + Vec2::new(-5.0, 2.0), Align2::RIGHT_CENTER, f(hi), FontId::proportional(theme::FONT_MIN), tc);
-    painter.text(Pos2::new(bar.left() - 5.0, bar.center().y), Align2::RIGHT_CENTER, f(mid), FontId::proportional(theme::FONT_MIN), tc);
-    painter.text(bar.left_bottom() + Vec2::new(-5.0, -2.0), Align2::RIGHT_CENTER, f(lo), FontId::proportional(theme::FONT_MIN), tc);
-    // the label over the bar, left-aligned with room on the right for the collapse chevron
-    let x = plate.left() + 7.0;
-    painter.galley(Pos2::new(x, plate.top() + 5.0), g, tc);
+    legend_rects.push(bar_box);
+
+    // Separate compact background pills for the min/mid/max tick labels to the left of the bar box
+    let font = FontId::proportional(theme::FONT_MIN);
+    let g_hi = painter.layout_no_wrap(super::viewkit::fmt2(hi as f64), font.clone(), tc);
+    let g_mid = painter.layout_no_wrap(super::viewkit::fmt2(0.5 * (lo as f64 + hi as f64)), font.clone(), tc);
+    let g_lo = painter.layout_no_wrap(super::viewkit::fmt2(lo as f64), font, tc);
+    let tick_right = bar_box.left() - gap_x;
+    let mut draw_tick = |pill_top: f32, gt: Arc<egui::Galley>| {
+        let pw = gt.size().x + 2.0 * tick_px;
+        let ph = gt.size().y + 2.0 * tick_py;
+        let left = (tick_right - pw).max(rect.left() + 4.0);
+        if left + pw > bar_box.left() - 1.0 {
+            return;
+        }
+        let pill = Rect::from_min_size(Pos2::new(left, pill_top), Vec2::new(pw, ph));
+        super::viewkit::paint_colorbar_pill(painter, pill, dark);
+        painter.galley(Pos2::new(pill.left() + tick_px, pill.center().y - 0.5 * gt.size().y), gt, tc);
+        legend_rects.push(pill);
+    };
+    let hi_h = g_hi.size().y + 2.0 * tick_py;
+    let mid_h = g_mid.size().y + 2.0 * tick_py;
+    let lo_h = g_lo.size().y + 2.0 * tick_py;
+    draw_tick(bar.top(), g_hi);
+    if h >= hi_h + mid_h + lo_h + 6.0 {
+        draw_tick(bar.center().y - 0.5 * mid_h, g_mid);
+    }
+    draw_tick(bar.bottom() - lo_h, g_lo);
+
+    bar_box
 }
 
 /// Renders `visuals` at `snap` into an image (software rasterizer; used for thumbnails).

@@ -40,6 +40,8 @@ mod materials_editor;
 mod model_tree;
 mod motor_view;
 mod opt_view;
+#[cfg(feature = "gui")]
+mod plc_view;
 mod thermal_view;
 mod vehicle_view;
 mod props;
@@ -1399,53 +1401,62 @@ impl OmpApp {
             ui.ctx().request_repaint();
             return;
         }
-        egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| match sel.clone() {
-            Some(Selection::Comp(id)) => {
-                let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_geom_editor: &mut open_geom, sub_action: &mut sub_action };
-                changed |= props::component_editor(ui, &mut d.project, id, &mut ctx);
-                ui.add_space(8.0);
-                if ui.add(icons::button(ic::TRASH, "Delete component")).clicked() {
-                    d.canvas.delete_selected(&mut d.project);
-                    changed = true;
-                }
-            }
-            Some(Selection::Conn(i)) => {
-                changed |= connection_editor(ui, &mut d.project, i, &mut d.canvas);
-            }
-            Some(Selection::Note(i)) => {
-                if let Some(nt) = d.project.notes.get_mut(i) {
-                    changed |= ui.add(egui::TextEdit::multiline(&mut nt.text).desired_width(f32::INFINITY)).changed();
-                }
-            }
-            None => {
-                // several components selected: group them; inside a subassembly: its description, ports and parameters
-                changed |= subasm::multi_panel(ui, d);
-                if !d.project.nav.is_empty() {
-                    changed |= props::definition_editor(ui, &mut d.project);
-                    ui.separator();
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    changed |= ui.text_edit_singleline(&mut d.project.name).changed();
-                });
-                changed |= model_info::description(ui, d, doc_kind);
-                ui.add_space(8.0);
-                let mut counts = [0usize; 4];
-                for c in &d.project.components {
-                    if let Some(d) = library::def(&c.kind) {
-                        counts[Dim::ALL.iter().position(|x| *x == d.dim).unwrap()] += 1;
+        // Constrain content width to the panel's current width and allow horizontal scroll as a
+        // fallback so wide grids, labels, or async auto-hints never ratchet Panel::right wider.
+        let inner_w = ui.available_width().max(200.0);
+        egui::ScrollArea::both()
+            .id_salt("props")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width((inner_w - 10.0).max(180.0));
+                match sel.clone() {
+                    Some(Selection::Comp(id)) => {
+                        let mut ctx = props::EditorCtx { resolved: &resolved, issues: &issues, open_geom_editor: &mut open_geom, sub_action: &mut sub_action };
+                        changed |= props::component_editor(ui, &mut d.project, id, &mut ctx);
+                        ui.add_space(8.0);
+                        if ui.add(icons::button(ic::TRASH, "Delete component")).clicked() {
+                            d.canvas.delete_selected(&mut d.project);
+                            changed = true;
+                        }
+                    }
+                    Some(Selection::Conn(i)) => {
+                        changed |= connection_editor(ui, &mut d.project, i, &mut d.canvas);
+                    }
+                    Some(Selection::Note(i)) => {
+                        if let Some(nt) = d.project.notes.get_mut(i) {
+                            changed |= ui.add(egui::TextEdit::multiline(&mut nt.text).desired_width(f32::INFINITY)).changed();
+                        }
+                    }
+                    None => {
+                        // several components selected: group them; inside a subassembly: its description, ports and parameters
+                        changed |= subasm::multi_panel(ui, d);
+                        if !d.project.nav.is_empty() {
+                            changed |= props::definition_editor(ui, &mut d.project);
+                            ui.separator();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Name");
+                            changed |= ui.text_edit_singleline(&mut d.project.name).changed();
+                        });
+                        changed |= model_info::description(ui, d, doc_kind);
+                        ui.add_space(8.0);
+                        let mut counts = [0usize; 4];
+                        for c in &d.project.components {
+                            if let Some(d) = library::def(&c.kind) {
+                                counts[Dim::ALL.iter().position(|x| *x == d.dim).unwrap()] += 1;
+                            }
+                        }
+                        ui.label(format!("{} components ({} 0D, {} 1D, {} 2D, {} 3D)", d.project.components.len(), counts[0], counts[1], counts[2], counts[3]));
+                        ui.label(format!("{} connections · {} case(s)", d.project.connections.len(), d.project.cases.cases.len()));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Select a component to edit its attributes.").weak());
+                        ui.label(RichText::new("Supports, imposed motions, loads, temperatures and heat loads are boundary-condition components wired to the parts they act on. Wiring several owners (bodies, beam ends, faces, connection areas) to one node welds them together.").small().weak());
+                        ui.add_space(8.0);
+                        ui.separator();
+                        model_info::diagnostics_summary(ui, d, bottom, msgs_open);
                     }
                 }
-                ui.label(format!("{} components ({} 0D, {} 1D, {} 2D, {} 3D)", d.project.components.len(), counts[0], counts[1], counts[2], counts[3]));
-                ui.label(format!("{} connections · {} case(s)", d.project.connections.len(), d.project.cases.cases.len()));
-                ui.add_space(8.0);
-                ui.label(RichText::new("Select a component to edit its attributes.").weak());
-                ui.label(RichText::new("Supports, imposed motions, loads, temperatures and heat loads are boundary-condition components wired to the parts they act on. Wiring several owners (bodies, beam ends, faces, connection areas) to one node welds them together.").small().weak());
-                ui.add_space(8.0);
-                ui.separator();
-                model_info::diagnostics_summary(ui, d, bottom, msgs_open);
-            }
-        });
+            });
         if let Some((id, act)) = sub_action {
             changed |= subasm::apply_panel_action(d, id, act);
         }
@@ -1826,115 +1837,76 @@ impl OmpApp {
     }
 
     /// Compact toolbar controls for the Action Recorder, and glTF/HTML3D export (only offered
-    /// when the shown case has 3D content they can write).
-    fn e1_m3_toolbar(
-        ui: &mut egui::Ui,
-        d: &mut Doc,
-        show_script_window: &mut bool,
-        show_3d_exports: bool,
-    ) {
-        let dark = ui.visuals().dark_mode;
-        // the Materials and Tables buttons are in the title bar's view bar
-        let n_act = d.recorder.actions.len();
-        if d.recorder.recording {
-            let err_bg = theme::solid_error_bg(dark);
-            let err_ink = theme::on_solid(err_bg);
-            let stop_btn = egui::Button::new((
-                icons::atom_colored(ic::STOP, 13.0, err_ink),
-                RichText::new(format!("Stop ({n_act})")).color(err_ink).strong(),
-            ))
-            .fill(err_bg);
-            if ui
-                .add(stop_btn)
-                .on_hover_text("Stop recording GUI actions to pyomp script")
-                .clicked()
-            {
-                d.recorder.stop();
-            }
-        } else if ui
-            .button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record pyomp"))
-            .on_hover_text("Record subsequent model edits, runs, and exports into a reproducible pyomp Python script")
-            .clicked()
-        {
-            d.recorder.start();
-        }
-        let script_lbl = if n_act > 0 {
-            format!("View & Save Script ({n_act})")
-        } else {
-            "View & Save Script".to_string()
+    /// 3D export buttons in the Results view bar when the shown case has 3D content they can write.
+    /// Returns `true` if any buttons were drawn.
+    fn results_3d_export_toolbar(ui: &mut egui::Ui, d: &mut Doc) -> bool {
+        let Some(ci) = Self::exportable_3d_case(ui.ctx(), d) else {
+            return false;
         };
         if ui
-            .toggle_value(show_script_window, script_lbl)
-            .on_hover_text("Inspect, copy, or save the recorded pyomp Python script")
+            .button("Export glTF")
+            .on_hover_text("Export the active case's 3D meshes and scalar vertex colors to binary glTF 2.0 (.glb)")
             .clicked()
-        {}
-
-        if show_3d_exports && let Some(ci) = Self::exportable_3d_case(ui.ctx(), d) {
-            ui.separator();
-            if ui
-                .button("Export glTF")
-                .on_hover_text("Export the active case's 3D meshes and scalar vertex colors to binary glTF 2.0 (.glb)")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("glTF 2.0 Binary", &["glb"])
-                    .set_file_name(format!("{}.glb", d.title().replace(' ', "_")))
-                    .save_file()
-            {
-                let opts = omp::gltf_export::GlbOptions {
-                    animate: d.results[ci].frames.len() > 1,
-                    appearances: omp::materials::component_appearances(&d.project),
-                    texture_dir: d.path.as_ref().and_then(|p| omp::render::export::model_dir(p)),
-                    ..Default::default()
-                };
-                match omp::gltf_export::export_glb_file(&path, &d.results[ci], &opts) {
-                    Ok(bytes) => {
-                        d.recorder.record(omp::recorder::RecordedAction::ExportResults {
-                            format: "glb".into(),
-                            path: path.display().to_string(),
-                            case: Some(ci),
-                        });
-                        d.messages.push((
-                            false,
-                            format!("exported glTF 3D ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
-                        ));
-                    }
-                    Err(e) => d.messages.push((true, format!("glTF export failed: {e}"))),
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("glTF 2.0 Binary", &["glb"])
+                .set_file_name(format!("{}.glb", d.title().replace(' ', "_")))
+                .save_file()
+        {
+            let opts = omp::gltf_export::GlbOptions {
+                animate: d.results[ci].frames.len() > 1,
+                appearances: omp::materials::component_appearances(&d.project),
+                texture_dir: d.path.as_ref().and_then(|p| omp::render::export::model_dir(p)),
+                ..Default::default()
+            };
+            match omp::gltf_export::export_glb_file(&path, &d.results[ci], &opts) {
+                Ok(bytes) => {
+                    d.recorder.record(omp::recorder::RecordedAction::ExportResults {
+                        format: "glb".into(),
+                        path: path.display().to_string(),
+                        case: Some(ci),
+                    });
+                    d.messages.push((
+                        false,
+                        format!("exported glTF 3D ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
+                    ));
                 }
-            }
-            if ui
-                .button("Export HTML 3D")
-                .on_hover_text("Export an interactive Three.js + MuTracer HTML 3D viewer (.html) with all 3D assets, result quantities, and ray-traced export")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("HTML 3D Viewer", &["html"])
-                    .set_file_name(format!("{}_3d.html", d.title().replace(' ', "_")))
-                    .save_file()
-            {
-                let opts = omp::html3d::Html3dOptions {
-                    mode: omp::html3d::HtmlViewerMode::Interactive,
-                    animate: true,
-                    dark: ui.visuals().dark_mode,
-                    appearances: omp::materials::component_appearances(&d.project),
-                    texture_dir: d.path.as_ref().and_then(|p| omp::render::export::model_dir(p)),
-                    ..Default::default()
-                };
-                let title = format!("{} — {}", d.title(), d.results[ci].case_name);
-                match omp::html3d::export_html3d_file(&path, &title, &d.results[ci], &opts) {
-                    Ok(bytes) => {
-                        d.recorder.record(omp::recorder::RecordedAction::ExportResults {
-                            format: "html3d".into(),
-                            path: path.display().to_string(),
-                            case: Some(ci),
-                        });
-                        d.messages.push((
-                            false,
-                            format!("exported HTML 3D ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
-                        ));
-                    }
-                    Err(e) => d.messages.push((true, format!("HTML 3D export failed: {e}"))),
-                }
+                Err(e) => d.messages.push((true, format!("glTF export failed: {e}"))),
             }
         }
+        if ui
+            .button("Export HTML 3D")
+            .on_hover_text("Export an interactive Three.js + MuTracer HTML 3D viewer (.html) with all 3D assets, result quantities, and ray-traced export")
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("HTML 3D Viewer", &["html"])
+                .set_file_name(format!("{}_3d.html", d.title().replace(' ', "_")))
+                .save_file()
+        {
+            let opts = omp::html3d::Html3dOptions {
+                mode: omp::html3d::HtmlViewerMode::Interactive,
+                animate: true,
+                dark: ui.visuals().dark_mode,
+                appearances: omp::materials::component_appearances(&d.project),
+                texture_dir: d.path.as_ref().and_then(|p| omp::render::export::model_dir(p)),
+                ..Default::default()
+            };
+            let title = format!("{} — {}", d.title(), d.results[ci].case_name);
+            match omp::html3d::export_html3d_file(&path, &title, &d.results[ci], &opts) {
+                Ok(bytes) => {
+                    d.recorder.record(omp::recorder::RecordedAction::ExportResults {
+                        format: "html3d".into(),
+                        path: path.display().to_string(),
+                        case: Some(ci),
+                    });
+                    d.messages.push((
+                        false,
+                        format!("exported HTML 3D ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
+                    ));
+                }
+                Err(e) => d.messages.push((true, format!("HTML 3D export failed: {e}"))),
+            }
+        }
+        true
     }
 
     /// Detached native window displaying the recorded `pyomp` Python / `omp-cli` script.
@@ -2958,7 +2930,7 @@ impl eframe::App for OmpApp {
             self.view_bar(ui);
             let modal_open = self.pending.is_some() || self.doc_kind.is_some() || self.cmd_palette_open || self.robot_import.is_some();
             let mut rt_launch = false;
-            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, msgs_seen, show_geom_editor, show_script_window, .. } = self;
+            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, msgs_seen, show_geom_editor, .. } = self;
             {
                 let d = &mut docs[*active];
                 let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
@@ -3011,10 +2983,10 @@ impl eframe::App for OmpApp {
                         d.canvas.show_info = false;
                     }
                     if d.canvas.props_showing() || d.canvas.show_info {
-                        let max_w = (ctx.content_rect().width() * 0.48).max(260.0);
+                        let max_w = (ctx.content_rect().width() * 0.45).max(280.0);
                         // Stable panel ID so user-resized width persists across component selections
                         egui::Panel::right(egui::Id::unique("props_side_panel"))
-                            .default_size(320.0_f32.min(max_w))
+                            .default_size(420.0_f32.min(max_w))
                             .min_size(240.0)
                             .max_size(max_w)
                             .resizable(true)
@@ -3063,8 +3035,6 @@ impl eframe::App for OmpApp {
                                 d.touch();
                             }
                             d.canvas.rlt_toolbar(ui, &d.results);
-                            ui.separator();
-                            Self::e1_m3_toolbar(ui, d, show_script_window, false);
                         });
                         if subasm::breadcrumb(ui, d) {
                             d.touch();
@@ -3165,13 +3135,17 @@ impl eframe::App for OmpApp {
                                 opt_view::DesignSpaceAction::AddAsCase(idx) => d.add_candidate_as_case(idx),
                                 opt_view::DesignSpaceAction::InspectFull(idx) => d.inspect_candidate_full(idx),
                                 opt_view::DesignSpaceAction::TopOpt(act) => {
-                                    let msg = handle_topopt_action(
+                                    let (err, msg, mutated_project) = handle_topopt_action(
                                         &results_arc,
                                         d.rview.anim_case,
                                         d.path.as_deref(),
+                                        &mut d.project,
                                         act,
                                     );
-                                    d.messages.push(msg);
+                                    if mutated_project {
+                                        d.touch();
+                                    }
+                                    d.messages.push((err, msg));
                                 }
                             }
                         }
@@ -3391,25 +3365,114 @@ fn snapshot_bbox_2d(snap: &omp::topopt::TopologySnapshot) -> ([f64; 2], [f64; 2]
     }
 }
 
+fn snapshot_extract_2d_layers(
+    snap: &omp::topopt::TopologySnapshot,
+) -> std::collections::BTreeMap<String, Vec<omp::geom::export_implicit::Contour2D>> {
+    use omp::geom::export_implicit::{Contour2D, extract_contours_2d};
+    use omp::geom::implicit::Implicit2D;
+    use std::collections::BTreeMap;
+
+    let mut layers: BTreeMap<String, Vec<Contour2D>> = BTreeMap::new();
+    if !snap.contours.is_empty() {
+        for poly in &snap.contours {
+            if poly.pts.len() >= 2 {
+                let key = if poly.region.trim().is_empty() {
+                    "contour".to_string()
+                } else {
+                    poly.region.clone()
+                };
+                layers.entry(key).or_default().push(Contour2D {
+                    points: poly.pts.clone(),
+                    closed: poly.closed,
+                });
+            }
+        }
+    } else if snap.grid_nx >= 2
+        && snap.grid_ny >= 2
+        && snap.primary_field.len() == snap.grid_nx * snap.grid_ny
+    {
+        let nx = snap.grid_nx;
+        let ny = snap.grid_ny;
+        let (bmin, bmax) = snapshot_bbox_2d(snap);
+        let dx = (bmax[0] - bmin[0]) / (nx - 1) as f64;
+        let dy = (bmax[1] - bmin[1]) / (ny - 1) as f64;
+        let mut rho_col = vec![0.0_f64; nx * ny];
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for j in 0..ny {
+            for i in 0..nx {
+                let v = snap.primary_field[j * nx + i];
+                let vf = if v.is_finite() { v } else { 0.0 };
+                lo = lo.min(vf);
+                hi = hi.max(vf);
+                rho_col[i * ny + j] = vf;
+            }
+        }
+        let iso = if lo < 0.5 && hi > 0.5 {
+            0.5
+        } else if lo < 0.0 && hi > 0.0 {
+            0.0
+        } else {
+            0.5 * (lo + hi)
+        };
+        let grid_sdf = Implicit2D::DensityGrid2D {
+            origin: bmin,
+            dx,
+            dy,
+            nx,
+            ny,
+            rho: rho_col,
+            iso,
+        };
+        let extracted = extract_contours_2d(
+            &grid_sdf,
+            [bmin, bmax],
+            nx.saturating_sub(1).max(2),
+            ny.saturating_sub(1).max(2),
+            0.0,
+            0,
+        );
+        let layer_name = if snap.primary_label.trim().is_empty() {
+            "density_0p5".to_string()
+        } else {
+            sanitize_export_slug(&snap.primary_label)
+        };
+        if !extracted.is_empty() {
+            layers.insert(layer_name, extracted);
+        }
+    }
+    layers
+}
+
 fn handle_topopt_action(
     results: &[run::CaseResult],
     active_case: usize,
     model_path: Option<&Path>,
+    project: &mut Project,
     action: topopt_view::TopOptViewAction,
-) -> (bool, String) {
+) -> (bool, String, bool) {
     use omp::geom::export_implicit::{
-        Contour2D, SurfaceMesh3D, export_dxf_multi_2d, export_stl_binary_3d,
-        export_vtu_scalar_field_2d, extract_contours_2d,
+        Contour2D, ThreeMfUnit, export_3mf_zip_bytes, export_dxf_multi_2d, export_glb_3d,
+        export_stl_binary_3d, export_vtu_scalar_field_2d,
     };
     use omp::geom::implicit::Implicit2D;
-    use std::collections::BTreeMap;
+    use omp::topopt::{
+        CachedStatorMotorHarness, GearboxHousingTopOpt, MotorHarnessOptions, MotorParamMode,
+        MotorTopOptSpec, export_contours_2d_to_step, gearbox_params_to_solidcraft_host,
+        promote_snapshot_to_assembly, snapshot_to_surface_mesh_3d,
+    };
+    use std::sync::atomic::AtomicBool;
 
     let Some(study) = results
         .get(active_case)
         .and_then(|r| r.topopt.as_ref())
         .or_else(|| results.iter().find_map(|r| r.topopt.as_ref()))
     else {
-        return (true, "No topology optimization study is active.".to_string());
+        return (
+            true,
+            "No topology optimization study is active.".to_string(),
+            false,
+        );
     };
 
     let out_dir = model_path
@@ -3418,84 +3481,142 @@ fn handle_topopt_action(
     let slug = sanitize_export_slug(&study.problem_name);
 
     match action {
-        topopt_view::TopOptViewAction::ExportDxf(cand_idx) => {
+        topopt_view::TopOptViewAction::ExportStep(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (true, format!("DXF export failed: candidate index {cand_idx} out of range."));
+                return (
+                    true,
+                    format!("STEP export failed: candidate index {cand_idx} out of range."),
+                    false,
+                );
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (true, format!("DXF export failed: Candidate #{} has no geometry snapshot.", cand.id));
-            };
-
-            let mut layers: BTreeMap<String, Vec<Contour2D>> = BTreeMap::new();
-            if !snap.contours.is_empty() {
-                for poly in &snap.contours {
-                    if poly.pts.len() >= 2 {
-                        let key = if poly.region.trim().is_empty() {
-                            "contour".to_string()
-                        } else {
-                            poly.region.clone()
-                        };
-                        layers.entry(key).or_default().push(Contour2D {
-                            points: poly.pts.clone(),
-                            closed: poly.closed,
-                        });
-                    }
-                }
-            } else if snap.grid_nx >= 2
-                && snap.grid_ny >= 2
-                && snap.primary_field.len() == snap.grid_nx * snap.grid_ny
-            {
-                let nx = snap.grid_nx;
-                let ny = snap.grid_ny;
-                let (bmin, bmax) = snapshot_bbox_2d(snap);
-                let dx = (bmax[0] - bmin[0]) / (nx - 1) as f64;
-                let dy = (bmax[1] - bmin[1]) / (ny - 1) as f64;
-                let mut rho_col = vec![0.0_f64; nx * ny];
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let v = snap.primary_field[j * nx + i];
-                        let vf = if v.is_finite() { v } else { 0.0 };
-                        lo = lo.min(vf);
-                        hi = hi.max(vf);
-                        rho_col[i * ny + j] = vf;
-                    }
-                }
-                let iso = if lo < 0.5 && hi > 0.5 {
-                    0.5
-                } else if lo < 0.0 && hi > 0.0 {
-                    0.0
-                } else {
-                    0.5 * (lo + hi)
-                };
-                let grid_sdf = Implicit2D::DensityGrid2D {
-                    origin: bmin,
-                    dx,
-                    dy,
-                    nx,
-                    ny,
-                    rho: rho_col,
-                    iso,
-                };
-                let extracted = extract_contours_2d(
-                    &grid_sdf,
-                    [bmin, bmax],
-                    nx.saturating_sub(1).max(2),
-                    ny.saturating_sub(1).max(2),
-                    0.0,
-                    0,
+                return (
+                    true,
+                    format!(
+                        "STEP export failed: Candidate #{} has no geometry snapshot.",
+                        cand.id
+                    ),
+                    false,
                 );
-                let layer_name = if snap.primary_label.trim().is_empty() {
-                    "density_0p5".to_string()
-                } else {
-                    sanitize_export_slug(&snap.primary_label)
-                };
-                if !extracted.is_empty() {
-                    layers.insert(layer_name, extracted);
+            };
+            let part_name = format!("{slug}_cand{}", cand.id);
+            let path = out_dir.join(format!("{part_name}.step"));
+
+            // 1. Exact parametric 3D B-Rep STEP for the ribbed cast gearbox housing study.
+            if study.problem_name.to_ascii_lowercase().contains("gearbox") && cand.theta.len() >= 8 {
+                match GearboxHousingTopOpt::default()
+                    .params_from_theta(&cand.theta[..8])
+                    .and_then(|p| gearbox_params_to_solidcraft_host(&p, &part_name))
+                {
+                    Ok(mut host) => match host.export_step(&path.to_string_lossy()) {
+                        Ok(_) => {
+                            return (
+                                false,
+                                format!(
+                                    "Exported parametric 3D B-Rep STEP ('{part_name}') to {}",
+                                    path.display()
+                                ),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            return (
+                                true,
+                                format!("STEP export failed ({}): {e}", path.display()),
+                                false,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        return (
+                            true,
+                            format!(
+                                "STEP B-Rep rebuild failed for '{}' Candidate #{}: {e}",
+                                study.problem_name, cand.id
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
 
+            // 2. Extruded exact B-Rep STEP from 2D contours (only for genuine 2D / extruded studies;
+            // do not silently extrude a 2D mid-plane slice of an arbitrary 3D TPMS/lattice mesh).
+            let can_extrude_2d = snap.extrusion_thickness_m.is_some() || snap.mesh_3d.is_none();
+            if !can_extrude_2d {
+                return (
+                    false,
+                    format!(
+                        "Exact B-Rep STEP export is unavailable for 3D lattice/surface geometry '{}' Candidate #{} — use STL, 3MF, or GLB export instead.",
+                        study.problem_name, cand.id
+                    ),
+                    false,
+                );
+            }
+
+            let mut layers = snapshot_extract_2d_layers(snap);
+            let rotor_iron_contours = layers
+                .iter()
+                .find(|(k, v)| k.eq_ignore_ascii_case("rotor_iron") && !v.is_empty())
+                .map(|(k, _)| k.clone())
+                .and_then(|k| layers.remove(&k));
+            let (export_contours, region_note) = if let Some(ri) = rotor_iron_contours {
+                (ri, ", rotor_iron lamination")
+            } else {
+                (layers.into_values().flatten().collect::<Vec<Contour2D>>(), "")
+            };
+            if !export_contours.is_empty() {
+                let thickness_m = snap
+                    .extrusion_thickness_m
+                    .filter(|t| t.is_finite() && *t > 1e-6)
+                    .unwrap_or(0.010);
+                match export_contours_2d_to_step(&export_contours, thickness_m, &part_name, &path) {
+                    Ok(saved_path) => (
+                        false,
+                        format!(
+                            "Exported extruded B-Rep STEP ({} contour(s){region_note}, thickness {} mm) to {saved_path}",
+                            export_contours.len(),
+                            viewkit::fmt2(thickness_m * 1e3),
+                        ),
+                        false,
+                    ),
+                    Err(e) => (
+                        true,
+                        format!("STEP export failed ({}): {e}", path.display()),
+                        false,
+                    ),
+                }
+            } else {
+                (
+                    false,
+                    format!(
+                        "STEP B-Rep export is not available for '{}' Candidate #{} (no 2D contours or parametric B-Rep recipe) — use STL, 3MF, or GLB export instead.",
+                        study.problem_name, cand.id
+                    ),
+                    false,
+                )
+            }
+        }
+        topopt_view::TopOptViewAction::ExportDxf(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (
+                    true,
+                    format!("DXF export failed: candidate index {cand_idx} out of range."),
+                    false,
+                );
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (
+                    true,
+                    format!(
+                        "DXF export failed: Candidate #{} has no geometry snapshot.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+
+            let layers = snapshot_extract_2d_layers(snap);
             if layers.is_empty() {
                 return (
                     true,
@@ -3503,6 +3624,7 @@ fn handle_topopt_action(
                         "DXF export failed: Candidate #{} has no 2D contours or extractable scalar field.",
                         cand.id
                     ),
+                    false,
                 );
             }
 
@@ -3511,96 +3633,213 @@ fn handle_topopt_action(
                 .map(|(k, v)| (k.as_str(), v.as_slice()))
                 .collect();
             let n_polys: usize = layers.values().map(Vec::len).sum();
-            let dxf = export_dxf_multi_2d(&layer_refs, 1.0, 6);
+            // Export in millimeters ($INSUNITS = 4, scale = 1000.0) for standard CAD/CAM import.
+            let dxf = export_dxf_multi_2d(&layer_refs, 1000.0, 4);
             let path = out_dir.join(format!("{slug}_cand{}.dxf", cand.id));
             match std::fs::write(&path, dxf) {
                 Ok(()) => (
                     false,
                     format!(
-                        "Exported DXF ({n_polys} contours across {} layer(s)) to {}",
+                        "Exported millimeter DXF ({n_polys} contours across {} layer(s), mm) to {}",
                         layers.len(),
                         path.display()
                     ),
+                    false,
                 ),
-                Err(e) => (true, format!("DXF export failed ({}): {e}", path.display())),
+                Err(e) => (
+                    true,
+                    format!("DXF export failed ({}): {e}", path.display()),
+                    false,
+                ),
             }
         }
         topopt_view::TopOptViewAction::ExportStl(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (true, format!("STL export failed: candidate index {cand_idx} out of range."));
-            };
-            let Some(snap) = cand.snapshot.as_ref() else {
-                return (true, format!("STL export failed: Candidate #{} has no geometry snapshot.", cand.id));
-            };
-            let Some(mesh) = snap
-                .mesh_3d
-                .as_ref()
-                .filter(|m| !m.verts.is_empty() && !m.tris.is_empty())
-            else {
                 return (
+                    true,
+                    format!("STL export failed: candidate index {cand_idx} out of range."),
                     false,
-                    format!(
-                        "Candidate #{} has no 3D surface mesh (2D topology study) — use Export DXF or Export VTU instead.",
-                        cand.id
-                    ),
                 );
             };
-
-            let verts: Vec<[f64; 3]> = mesh
-                .verts
-                .iter()
-                .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
-                .collect();
-            let nv = verts.len();
-            let mut tris = Vec::with_capacity(mesh.tris.len());
-            let mut normals = Vec::with_capacity(mesh.tris.len());
-            for &t in &mesh.tris {
-                let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
-                if i0 >= nv || i1 >= nv || i2 >= nv {
-                    continue;
-                }
-                let a = verts[i0];
-                let b = verts[i1];
-                let c = verts[i2];
-                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-                let n = [
-                    e1[1] * e2[2] - e1[2] * e2[1],
-                    e1[2] * e2[0] - e1[0] * e2[2],
-                    e1[0] * e2[1] - e1[1] * e2[0],
-                ];
-                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                let unit_n = if len > 1e-30 {
-                    [n[0] / len, n[1] / len, n[2] / len]
-                } else {
-                    [0.0, 0.0, 1.0]
-                };
-                tris.push(t);
-                normals.push(unit_n);
-            }
-            let mesh3d = SurfaceMesh3D { verts, tris, normals };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (
+                    true,
+                    format!(
+                        "STL export failed: Candidate #{} has no geometry snapshot.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+            let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) else {
+                return (
+                    true,
+                    format!(
+                        "STL export failed: Candidate #{} has no 3D surface mesh or extrudable 2D profile.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
             let header = format!("OpenMultiPhysics {slug} cand{}", cand.id);
             let stl_bytes = export_stl_binary_3d(&mesh3d, &header);
+            let wt = if mesh3d.is_watertight_manifold() {
+                "watertight"
+            } else {
+                "open"
+            };
             let path = out_dir.join(format!("{slug}_cand{}.stl", cand.id));
             match std::fs::write(&path, stl_bytes) {
                 Ok(()) => (
                     false,
                     format!(
-                        "Exported binary STL ({} vertices, {} triangles) to {}",
+                        "Exported binary STL ({} vertices, {} triangles, {wt}) to {}",
                         mesh3d.verts.len(),
                         mesh3d.tris.len(),
                         path.display()
                     ),
+                    false,
                 ),
-                Err(e) => (true, format!("STL export failed ({}): {e}", path.display())),
+                Err(e) => (
+                    true,
+                    format!("STL export failed ({}): {e}", path.display()),
+                    false,
+                ),
+            }
+        }
+        topopt_view::TopOptViewAction::Export3mf(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (
+                    true,
+                    format!("3MF export failed: candidate index {cand_idx} out of range."),
+                    false,
+                );
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (
+                    true,
+                    format!(
+                        "3MF export failed: Candidate #{} has no geometry snapshot.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+            let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) else {
+                return (
+                    true,
+                    format!(
+                        "3MF export failed: Candidate #{} has no 3D surface mesh or extrudable 2D profile.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+            let part_name = format!("{slug}_cand{}", cand.id);
+            let zip_bytes = export_3mf_zip_bytes(&mesh3d, ThreeMfUnit::Millimeter, &part_name);
+            let path = out_dir.join(format!("{part_name}.3mf"));
+            match std::fs::write(&path, &zip_bytes) {
+                Ok(()) => (
+                    false,
+                    format!(
+                        "Exported OPC-ZIP 3MF ({} vertices, {} triangles, mm, {} KB) to {}",
+                        mesh3d.verts.len(),
+                        mesh3d.tris.len(),
+                        (zip_bytes.len() + 512) / 1024,
+                        path.display()
+                    ),
+                    false,
+                ),
+                Err(e) => (
+                    true,
+                    format!("3MF export failed ({}): {e}", path.display()),
+                    false,
+                ),
+            }
+        }
+        topopt_view::TopOptViewAction::ExportGlb(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (
+                    true,
+                    format!("GLB export failed: candidate index {cand_idx} out of range."),
+                    false,
+                );
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (
+                    true,
+                    format!(
+                        "GLB export failed: Candidate #{} has no geometry snapshot.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+            let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) else {
+                return (
+                    true,
+                    format!(
+                        "GLB export failed: Candidate #{} has no 3D surface mesh or extrudable 2D profile.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+            let part_name = format!("{slug}_cand{}", cand.id);
+            let color = snap
+                .mesh_3d
+                .as_ref()
+                .map(|m| m.color)
+                .filter(|c| c[3] > 0)
+                .unwrap_or([160, 180, 200, 255]);
+            let vertex_scalars = snap
+                .mesh_3d
+                .as_ref()
+                .map(|m| m.vertex_scalars.as_slice())
+                .filter(|s| !s.is_empty() && s.len() == mesh3d.verts.len());
+            let glb_bytes = export_glb_3d(&mesh3d, color, vertex_scalars, &part_name);
+            let scalar_note = if vertex_scalars.is_some() {
+                ", Turbo vertex scalars"
+            } else {
+                ""
+            };
+            let path = out_dir.join(format!("{part_name}.glb"));
+            match std::fs::write(&path, &glb_bytes) {
+                Ok(()) => (
+                    false,
+                    format!(
+                        "Exported binary glTF GLB ({} vertices, {} triangles{scalar_note}, {} KB) to {}",
+                        mesh3d.verts.len(),
+                        mesh3d.tris.len(),
+                        (glb_bytes.len() + 512) / 1024,
+                        path.display()
+                    ),
+                    false,
+                ),
+                Err(e) => (
+                    true,
+                    format!("GLB export failed ({}): {e}", path.display()),
+                    false,
+                ),
             }
         }
         topopt_view::TopOptViewAction::ExportVtu(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (true, format!("VTU export failed: candidate index {cand_idx} out of range."));
+                return (
+                    true,
+                    format!("VTU export failed: candidate index {cand_idx} out of range."),
+                    false,
+                );
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (true, format!("VTU export failed: Candidate #{} has no field snapshot.", cand.id));
+                return (
+                    true,
+                    format!(
+                        "VTU export failed: Candidate #{} has no field snapshot.",
+                        cand.id
+                    ),
+                    false,
+                );
             };
             let nx = snap.grid_nx;
             let ny = snap.grid_ny;
@@ -3611,6 +3850,7 @@ fn handle_topopt_action(
                         "VTU export failed: Candidate #{} has no 2D scalar field grid.",
                         cand.id
                     ),
+                    false,
                 );
             }
             let (bmin, bmax) = snapshot_bbox_2d(snap);
@@ -3655,18 +3895,86 @@ fn handle_topopt_action(
                         field_name,
                         path.display()
                     ),
+                    false,
                 ),
-                Err(e) => (true, format!("VTU export failed ({}): {e}", path.display())),
+                Err(e) => (
+                    true,
+                    format!("VTU export failed ({}): {e}", path.display()),
+                    false,
+                ),
+            }
+        }
+        topopt_view::TopOptViewAction::PromoteToCad(cand_idx) => {
+            let Some(cand) = study.candidates.get(cand_idx) else {
+                return (
+                    true,
+                    format!("Send to CAD failed: candidate index {cand_idx} out of range."),
+                    false,
+                );
+            };
+            let Some(snap) = cand.snapshot.as_ref() else {
+                return (
+                    true,
+                    format!(
+                        "Send to CAD failed: Candidate #{} has no geometry snapshot.",
+                        cand.id
+                    ),
+                    false,
+                );
+            };
+            let base_name = format!("{slug}_cand{}", cand.id);
+            let mut asm_name = base_name.clone();
+            let mut suffix = 2usize;
+            while project.assemblies.iter().any(|a| a.name == asm_name) {
+                asm_name = format!("{base_name}_{suffix}");
+                suffix += 1;
+            }
+            match promote_snapshot_to_assembly(snap, &asm_name, None) {
+                Ok((asm, meta)) => {
+                    let report = omp_cad::verify_asset_physics_report(&asm, &meta);
+                    let n_parts = asm.parts.len();
+                    let has_brep = asm.solidcraft_json.is_some();
+                    let vol_note = snapshot_to_surface_mesh_3d(snap)
+                        .map(|m| format!(", V = {} cm³", viewkit::fmt2(m.volume().abs() * 1e6)))
+                        .unwrap_or_default();
+                    let brep_note = if has_brep {
+                        "exact parametric B-Rep attached"
+                    } else {
+                        "watertight mesh solid attached"
+                    };
+                    project.assemblies.push(asm);
+                    (
+                        false,
+                        format!(
+                            "Added CAD assembly '{}' ({n_parts} part(s){vol_note}, mass = {} kg, {brep_note}) to project assemblies.",
+                            asm_name,
+                            viewkit::fmt2(report.total_mass_kg)
+                        ),
+                        true,
+                    )
+                }
+                Err(e) => (
+                    true,
+                    format!(
+                        "Send to CAD failed for '{}' Candidate #{}: {e}",
+                        study.problem_name, cand.id
+                    ),
+                    false,
+                ),
             }
         }
         topopt_view::TopOptViewAction::RunHighFidelity(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (true, format!("High-fidelity check: candidate index {cand_idx} out of range."));
+                return (
+                    true,
+                    format!("High-fidelity verification: candidate index {cand_idx} out of range."),
+                    false,
+                );
             };
             let feas = if cand.feasible {
-                "feasible".to_string()
+                "meets optimization criteria".to_string()
             } else {
-                format!("infeasible (max viol {})", viewkit::fmt2(cand.max_violation))
+                format!("max violation {}", viewkit::fmt2(cand.max_violation))
             };
             let obj_summary: Vec<String> = study
                 .objective_specs
@@ -3687,47 +3995,124 @@ fn handle_topopt_action(
                 .max_by(|a, b| a.violation.total_cmp(&b.violation))
                 .map(|c| {
                     format!(
-                        "tightest constraint {} = {} vs {} (viol {})",
+                        "tightest margin {} = {} vs {} (viol {})",
                         c.name,
                         viewkit::fmt_unit(c.measured, &c.unit),
                         viewkit::fmt_unit(c.limit, &c.unit),
                         viewkit::fmt_unit(c.violation, &c.unit)
                     )
                 });
-            let params_summary: Vec<String> = cand
-                .theta
-                .iter()
-                .enumerate()
-                .take(6)
-                .map(|(k, &v)| {
-                    let pname = study
-                        .var_names
-                        .get(k)
-                        .map(String::as_str)
-                        .unwrap_or("p");
-                    format!("{pname}={}", viewkit::fmt2(v))
-                })
-                .collect();
+
             let mut parts = vec![format!(
-                "High-fidelity verification queued for '{}' Candidate #{} ({feas})",
+                "Verified '{}' Candidate #{} ({feas})",
                 study.problem_name, cand.id
             )];
+
+            if let Some(snap) = cand.snapshot.as_ref() {
+                if let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) {
+                    let wt = if mesh3d.is_watertight_manifold() {
+                        "watertight"
+                    } else {
+                        "open"
+                    };
+                    let vol_cm3 = mesh3d.volume().abs() * 1e6;
+                    let area_cm2 = mesh3d.surface_area() * 1e4;
+                    let wall_str = omp::opt::kpi::estimate_mesh_min_wall_thickness(
+                        &mesh3d.verts,
+                        &mesh3d.tris,
+                    )
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .map(|w| format!(", min wall = {} mm", viewkit::fmt2(w * 1e3)))
+                    .unwrap_or_default();
+                    parts.push(format!(
+                        "3D geometry: {wt} ({} tris, V = {} cm³, A = {} cm²{wall_str})",
+                        mesh3d.tris.len(),
+                        viewkit::fmt2(vol_cm3),
+                        viewkit::fmt2(area_cm2)
+                    ));
+                }
+
+                let check_name = format!("{slug}_cand{}_verify", cand.id);
+                if let Ok((asm, meta)) = promote_snapshot_to_assembly(snap, &check_name, None) {
+                    let report = omp_cad::verify_asset_physics_report(&asm, &meta);
+                    let crit = if report.meets_criteria {
+                        "meets geometry criteria"
+                    } else {
+                        "review geometry criteria"
+                    };
+                    parts.push(format!(
+                        "CAD physics: mass = {} kg, interferences = {} ({crit})",
+                        viewkit::fmt2(report.total_mass_kg),
+                        report.interference_count
+                    ));
+                }
+            }
+
+            // Refined Tri6 + active-set gap contact + full 1800-s WLTC verification for IPM motor studies.
+            let pname_lc = study.problem_name.to_ascii_lowercase();
+            if (pname_lc.contains("ipm") || pname_lc.contains("motor")) && !cand.theta.is_empty() {
+                let mut spec = if pname_lc.contains("prius") {
+                    MotorTopOptSpec::prius_2010_ipm()
+                } else {
+                    MotorTopOptSpec::ev_150kw_hairpin_ipm()
+                };
+                let mode = if cand.theta.len() == 17 {
+                    MotorParamMode::BSplineVShape {
+                        nu: 4,
+                        nv: 3,
+                        theta_margin_rad: 0.04,
+                    }
+                } else {
+                    let n_layers = (cand.theta.len() / 11).clamp(1, 3);
+                    MotorParamMode::MmvVShape { n_layers }
+                };
+                spec = spec.with_mode(mode);
+                if cand.theta.len() == spec.var_bounds().len() {
+                    let opts = MotorHarnessOptions {
+                        stator_mesh_size_m: 0.0038,
+                        rotor_mesh_size_m: 0.0030,
+                        stator_n_arc: 24,
+                        stator_n_rad: 8,
+                        rotor_n_arc: 24,
+                        rotor_n_rad: 8,
+                        rotor_refine_passes: 2,
+                        n_angles: 3,
+                        id_grid_n: 4,
+                        iq_grid_n: 4,
+                        effmap_n_speed: 17,
+                        effmap_n_torque: 15,
+                        snapshot_nx: 48,
+                        snapshot_ny: 48,
+                    };
+                    let cancel = AtomicBool::new(false);
+                    match CachedStatorMotorHarness::new(spec, opts)
+                        .and_then(|h| h.verify_candidate_high_fidelity(&cand.theta, &cancel))
+                    {
+                        Ok(hf) => {
+                            parts.push(format!(
+                                "Motor Tri6+WLTC: σ_max = {} MPa (SF {}), T_peak = {} N·m, demag margin = {}%, WLTC η = {}%, PM mass = {} kg",
+                                viewkit::fmt2(hf.stress.max_von_mises_pa * 1e-6),
+                                viewkit::fmt2(hf.stress.safety_factor),
+                                viewkit::fmt2(hf.peak_torque_nm),
+                                viewkit::fmt2(hf.min_demag_margin_pct),
+                                viewkit::fmt2(hf.wltc_full.mean_motor_efficiency * 100.0),
+                                viewkit::fmt2(hf.magnet_mass_kg)
+                            ));
+                        }
+                        Err(e) => {
+                            parts.push(format!("Motor Tri6+WLTC check note: {e}"));
+                        }
+                    }
+                }
+            }
+
             if !obj_summary.is_empty() {
                 parts.push(format!("objectives: {}", obj_summary.join(", ")));
             }
             if let Some(t) = tightest {
                 parts.push(t);
             }
-            if !params_summary.is_empty() {
-                let more = if cand.theta.len() > 6 {
-                    format!(", +{} more", cand.theta.len() - 6)
-                } else {
-                    String::new()
-                };
-                parts.push(format!("params: {}{more}", params_summary.join(", ")));
-            }
-            parts.push("Export DXF/STL/VTU to verify on refined CAD/FEA mesh.".to_string());
-            (false, parts.join(" — "))
+            (false, parts.join(" — "), false)
         }
     }
 }

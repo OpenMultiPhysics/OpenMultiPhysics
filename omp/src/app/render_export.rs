@@ -10,8 +10,8 @@ use super::view3d::View3D;
 use eframe::egui::{self, Align2, RichText, Stroke};
 use omp::assemble::Visual;
 use omp::render::export::{
-    Aovs, CameraKey, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, ExportReport, FrameSel, ImageFormat, MagDisplay, MagSetting, Ortho, Preset,
-    StillRequest, StillSource, VideoFormat, ffmpeg_path, run_export_cancellable,
+    AnimationOptions, Aovs, CameraKey, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, ExportReport, FrameSel, ImageFormat, MagDisplay, MagSetting, Ortho,
+    Preset, StillRequest, StillSource, VideoFormat, ffmpeg_path, follow_case_pos, run_export_with_options,
 };
 use omp::render::pt::ColorMode;
 use omp::run::CaseResult;
@@ -127,6 +127,10 @@ pub struct RenderExport {
     follow_body: String,
     follow_offset: [f64; 3],
     video: Vid,
+    /// also keep individual PNG / EXR frame images when exporting MP4 or GIF
+    keep_frames: bool,
+    /// include active CFD / 3D magnetics cut slices in exported frames
+    export_slices: bool,
     fps: f64,
     crf: u8,
     oidn: bool,
@@ -167,6 +171,8 @@ impl Default for RenderExport {
             follow_body: String::new(),
             follow_offset: [2.0, -2.0, 1.0],
             video: Vid::None,
+            keep_frames: false,
+            export_slices: true,
             fps: 30.0,
             crf: 18,
             oidn: false,
@@ -225,8 +231,8 @@ fn fmt_dur(s: f64) -> String {
     }
 }
 
-/// The names of the parts of the model (the bodies a camera can follow), sorted.
-fn body_names(visuals: &[Visual]) -> Vec<String> {
+/// The names of the parts of the model (the bodies a camera can follow, including CFD immersed bodies), sorted.
+fn body_names(visuals: &[Visual], cfd: Option<&omp::cfd::viz::CfdViz>) -> Vec<String> {
     let mut v: Vec<String> = visuals
         .iter()
         .filter_map(|x| match x {
@@ -234,6 +240,18 @@ fn body_names(visuals: &[Visual]) -> Vec<String> {
             _ => None,
         })
         .collect();
+    if let Some(c) = cfd {
+        for d in &c.domains {
+            if d.size[0] <= 0.0 || d.frames.is_empty() {
+                continue;
+            }
+            for s in &d.shapes {
+                if !s.comp.is_empty() {
+                    v.push(s.comp.clone());
+                }
+            }
+        }
+    }
     v.sort();
     v.dedup();
     v
@@ -335,7 +353,14 @@ impl RenderExport {
     }
 
     /// Draws the dialog (when open) and polls a running job. `case` is the result of the 3D view, `frame` the frame it shows.
-    pub fn show(&mut self, ctx: &egui::Context, case: &CaseResult, view: &View3D, frame: usize) -> Action {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        case: &CaseResult,
+        view: &View3D,
+        frame: usize,
+        cfd_slices: Option<super::cfd3d::SliceExportCfg>,
+    ) -> Action {
         self.poll();
         if !self.open {
             self.show_background_badge(ctx);
@@ -354,10 +379,10 @@ impl RenderExport {
         egui::Window::new("Render export").open(&mut open).default_width(430.0).default_height(560.0).resizable(true).show(ctx, |ui| {
             let busy = self.job.is_some();
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                ui.add_enabled_ui(!busy, |ui| self.form(ui, case, view, n, frame));
+                ui.add_enabled_ui(!busy, |ui| self.form(ui, case, view, n, frame, cfd_slices.as_ref()));
                 ui.add_space(6.0);
                 ui.separator();
-                action = self.run_panel(ui, case, view, n, frame);
+                action = self.run_panel(ui, case, view, n, frame, cfd_slices.as_ref());
             });
         });
         // a running export keeps running in the background; closing the window hides it behind a compact progress badge
@@ -382,20 +407,39 @@ impl RenderExport {
         egui::Window::new("Render export").open(&mut open).default_width(430.0).default_height(560.0).resizable(true).show(ctx, |ui| {
             let busy = self.job.is_some();
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                ui.add_enabled_ui(!busy, |ui| self.form_inner(ui, "Geometry Preview", preview_visuals, view, 1, 0));
+                ui.add_enabled_ui(!busy, |ui| self.form_inner(ui, "Geometry Preview", preview_visuals, None, view, 1, 0, None));
                 ui.add_space(6.0);
                 ui.separator();
-                let _ = self.run_panel_inner(ui, ExportSrc::Preview(project), view, 1, 0);
+                let _ = self.run_panel_inner(ui, ExportSrc::Preview(project), view, 1, 0, None);
             });
         });
         self.open = open;
     }
 
-    fn form(&mut self, ui: &mut egui::Ui, case: &CaseResult, view: &View3D, n: usize, frame: usize) {
-        self.form_inner(ui, &case.case_name, &case.visuals, view, n, frame);
+    fn form(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: &CaseResult,
+        view: &View3D,
+        n: usize,
+        frame: usize,
+        cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
+    ) {
+        self.form_inner(ui, &case.case_name, &case.visuals, Some(case), view, n, frame, cfd_slices);
     }
 
-    fn form_inner(&mut self, ui: &mut egui::Ui, case_name: &str, visuals: &[Visual], view: &View3D, n: usize, frame: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn form_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        case_name: &str,
+        visuals: &[Visual],
+        case: Option<&CaseResult>,
+        view: &View3D,
+        n: usize,
+        frame: usize,
+        cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
+    ) {
         let last = n - 1;
         ui.label(RichText::new(format!("Case {case_name} - {n} frame(s)")).small().weak());
         egui::Grid::new("render_export_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -467,16 +511,22 @@ impl RenderExport {
                 ui.end_row();
             }
 
+            let multi_now = self.frames != Frames::Current && n > 1;
+            let video_only_now = multi_now && self.video != Vid::None && !self.keep_frames;
             ui.label("Format");
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.format, Fmt::Png8, "PNG");
-                ui.radio_value(&mut self.format, Fmt::Png16, "PNG 16-bit");
-                ui.radio_value(&mut self.format, Fmt::Exr, "EXR");
-            });
+            ui.add_enabled_ui(!video_only_now, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut self.format, Fmt::Png8, "PNG");
+                    ui.radio_value(&mut self.format, Fmt::Png16, "PNG 16-bit");
+                    ui.radio_value(&mut self.format, Fmt::Exr, "EXR");
+                });
+            })
+            .response
+            .on_disabled_hover_text("Enable 'keep image frames' under Video to also save individual PNG / EXR frames");
             ui.end_row();
 
             ui.label("");
-            ui.add_enabled_ui(self.format == Fmt::Exr, |ui| {
+            ui.add_enabled_ui(!video_only_now && self.format == Fmt::Exr, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.aovs.albedo, "albedo");
                     ui.checkbox(&mut self.aovs.normal, "normal");
@@ -566,13 +616,30 @@ impl RenderExport {
                 }
             }
             Cam::Follow => {
-                let names = body_names(visuals);
+                let names = body_names(visuals, case.and_then(|c| c.cfd.as_ref()));
                 if !names.iter().any(|x| *x == self.follow_body) {
                     self.follow_body = names.first().cloned().unwrap_or_default();
                 }
-                egui::ComboBox::from_id_salt("rexp_follow").selected_text(if self.follow_body.is_empty() { "no body".to_string() } else { self.follow_body.clone() }).show_ui(ui, |ui| {
-                    for nm in &names {
-                        ui.selectable_value(&mut self.follow_body, nm.clone(), nm);
+                let body_pos = case
+                    .filter(|_| !self.follow_body.is_empty())
+                    .and_then(|c| follow_case_pos(c, frame, &self.follow_body));
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("rexp_follow")
+                        .selected_text(if self.follow_body.is_empty() { "no body".to_string() } else { self.follow_body.clone() })
+                        .show_ui(ui, |ui| {
+                            for nm in &names {
+                                ui.selectable_value(&mut self.follow_body, nm.clone(), nm);
+                            }
+                        });
+                    if ui
+                        .add_enabled(body_pos.is_some(), egui::Button::new("Use current camera"))
+                        .on_hover_text("Capture the current 3D view camera position relative to this body at the current frame")
+                        .on_disabled_hover_text("Selected body has no pose at the current frame")
+                        .clicked()
+                        && let Some(p) = body_pos
+                    {
+                        let (_, _, _, eye) = omp::render::project::Cam::basis(view.yaw, view.pitch, view.dist, view.target);
+                        self.follow_offset = [eye[0] - p[0], eye[1] - p[1], eye[2] - p[2]];
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -581,11 +648,37 @@ impl RenderExport {
                         super::numfield::bounded_drag(ui, v, -1.0e5, 1.0e5, |d| d.speed(0.05).prefix(format!("{l} ")).suffix(" m"));
                     }
                 });
+                ui.label(
+                    RichText::new("Camera tracks the body at body + offset. Position the 3D view and click 'Use current camera' to capture the offset.")
+                        .small()
+                        .weak(),
+                );
             }
         }
 
         ui.add_space(4.0);
+        let prev_video = self.video;
+        let prev_keep = self.keep_frames;
+        let has_cfd = cfd_slices.is_some();
+        let has_mag3d = case.and_then(|c| c.mag_3d.as_ref()).is_some_and(|m| m.domains.iter().any(|d| !d.frames.is_empty()));
+        let active_slices = cfd_slices.map_or(0, |c| c.active_count()) + usize::from(has_mag3d && view.mag3d.show_slice);
         egui::Grid::new("render_export_grid2").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            if has_cfd || has_mag3d {
+                ui.label("Slices");
+                let lbl = if active_slices > 0 {
+                    format!("Export active slices ({active_slices} active)")
+                } else {
+                    "Export active slices (none enabled)".to_string()
+                };
+                ui.add_enabled_ui(active_slices > 0, |ui| {
+                    ui.checkbox(&mut self.export_slices, lbl)
+                        .on_hover_text("Include the active CFD / 3D magnetics cut slice planes from the Animation sidebar");
+                })
+                .response
+                .on_disabled_hover_text("Enable at least one slice in the Animation sidebar (CFD domains → Slices or Magnetics → cut slice plane)");
+                ui.end_row();
+            }
+
             let multi = self.frames != Frames::Current && n > 1;
             ui.label("Video");
             ui.horizontal_wrapped(|ui| {
@@ -610,8 +703,26 @@ impl RenderExport {
                     if self.video == Vid::Mp4 {
                         super::numfield::bounded_drag(ui, &mut self.crf, 0.0, 51.0, |d| d.speed(0.2).prefix("CRF "));
                     }
+                    ui.checkbox(&mut self.keep_frames, "keep image frames")
+                        .on_hover_text("Also keep the individual PNG / EXR frame files alongside the encoded video");
                 });
                 ui.end_row();
+            }
+
+            let video_only = multi && self.video != Vid::None && !self.keep_frames;
+            if (self.video != prev_video || self.keep_frames != prev_keep)
+                && let Some(p) = &mut self.out
+            {
+                let ext = if video_only {
+                    match self.video {
+                        Vid::Mp4 => "mp4",
+                        Vid::Gif => "gif",
+                        Vid::None => self.format.ext(),
+                    }
+                } else {
+                    self.format.ext()
+                };
+                *p = p.with_extension(ext);
             }
 
             ui.label("Denoise");
@@ -625,10 +736,17 @@ impl RenderExport {
             ui.label("Output");
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose…").clicked() {
-                    let multi_img = multi;
-                    let stem = if multi_img { "frame" } else { "render" };
-                    let mut dlg = rfd::FileDialog::new().set_title("Output file").set_file_name(format!("{stem}.{}", self.format.ext()));
-                    dlg = dlg.add_filter(self.format.ext().to_uppercase(), &[self.format.ext()]);
+                    let (stem, ext) = if video_only {
+                        match self.video {
+                            Vid::Mp4 => ("animation", "mp4"),
+                            Vid::Gif => ("animation", "gif"),
+                            Vid::None => (if multi { "frame" } else { "render" }, self.format.ext()),
+                        }
+                    } else {
+                        (if multi { "frame" } else { "render" }, self.format.ext())
+                    };
+                    let mut dlg = rfd::FileDialog::new().set_title("Output file").set_file_name(format!("{stem}.{ext}"));
+                    dlg = dlg.add_filter(ext.to_uppercase(), &[ext]);
                     if let Some(p) = dlg.save_file() {
                         self.out = Some(p);
                     }
@@ -645,16 +763,32 @@ impl RenderExport {
             });
             ui.end_row();
         });
-        if self.frames != Frames::Current && n > 1 {
+        if self.frames != Frames::Current && n > 1 && (self.video == Vid::None || self.keep_frames) {
             ui.label(RichText::new("With several frames the frame number is added to the file name.").small().weak());
         }
     }
 
-    fn run_panel(&mut self, ui: &mut egui::Ui, case: &CaseResult, view: &View3D, n: usize, frame: usize) -> Action {
-        self.run_panel_inner(ui, ExportSrc::Case(case), view, n, frame)
+    fn run_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: &CaseResult,
+        view: &View3D,
+        n: usize,
+        frame: usize,
+        cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
+    ) -> Action {
+        self.run_panel_inner(ui, ExportSrc::Case(case), view, n, frame, cfd_slices)
     }
 
-    fn run_panel_inner(&mut self, ui: &mut egui::Ui, src: ExportSrc<'_>, view: &View3D, n: usize, frame: usize) -> Action {
+    fn run_panel_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        src: ExportSrc<'_>,
+        view: &View3D,
+        n: usize,
+        frame: usize,
+        cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
+    ) -> Action {
         let mut action = Action::None;
         if let Some(job) = &self.job {
             let p = &job.progress;
@@ -690,7 +824,7 @@ impl RenderExport {
         let can_start = self.out.is_some() && (self.cam != Cam::Keys || !self.keys.is_empty()) && (self.cam != Cam::Follow || !self.follow_body.is_empty());
         ui.horizontal(|ui| {
             if ui.add_enabled(can_start, egui::Button::new("Start export")).on_disabled_hover_text("Choose the output file first (and add a key or a body for those cameras)").clicked() {
-                self.start(ui.ctx(), src, view, n, frame);
+                self.start(ui.ctx(), src, view, n, frame, cfd_slices);
             }
             if ui.button("Close").clicked() {
                 self.open = false;
@@ -700,7 +834,12 @@ impl RenderExport {
         match &self.report {
             Some(Ok(r)) => {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("Done: {} image(s) in {}", r.files.len(), fmt_dur(r.seconds))).strong());
+                let done_lbl = if r.files.is_empty() && r.video.is_some() {
+                    format!("Done: video saved in {}", fmt_dur(r.seconds))
+                } else {
+                    format!("Done: {} image(s) in {}", r.files.len(), fmt_dur(r.seconds))
+                };
+                ui.label(RichText::new(done_lbl).strong());
                 if let Some(v) = &r.video {
                     ui.label(RichText::new(format!("video {}", short_path(v, 48))).small())
                         .on_hover_text(v.display().to_string());
@@ -732,7 +871,15 @@ impl RenderExport {
         action
     }
 
-    fn start(&mut self, ctx: &egui::Context, target: ExportSrc<'_>, view: &View3D, n: usize, frame: usize) {
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        target: ExportSrc<'_>,
+        view: &View3D,
+        n: usize,
+        frame: usize,
+        cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
+    ) {
         self.report = None;
         let Some(out) = self.out.clone() else { return };
         let built = match target {
@@ -747,6 +894,15 @@ impl RenderExport {
                 }
                 if view.model_dir.is_some() {
                     s.base_dir = view.model_dir.clone();
+                }
+                if !view.hidden_parts.is_empty() {
+                    s.visuals.retain(|v| !view.is_part_hidden(v));
+                }
+                if self.export_slices
+                    && let Some(cfd) = s.cfd.clone()
+                    && let Some(scfg) = cfd_slices.filter(|c| c.active_count() > 0)
+                {
+                    s.extra_surfaces = Some(super::cfd3d::build_export_slice_provider(cfd, scfg.clone(), view.cmap, false));
                 }
                 s
             }
@@ -763,6 +919,10 @@ impl RenderExport {
             Frames::All => FrameSel::All,
             Frames::Range => FrameSel::Range { first: self.first.min(n - 1), last: self.last.min(n - 1).max(self.first.min(n - 1)), step: self.step.max(1) },
         };
+        let mut mag_opts = view.mag3d;
+        if !self.export_slices {
+            mag_opts.show_slice = false;
+        }
         let request = StillRequest {
             frame: Some(cur),
             preset,
@@ -770,7 +930,7 @@ impl RenderExport {
             height: self.height,
             spp,
             camera: CameraSpec::Custom(view_camera(view)),
-            mag3d: MagSetting::Custom(MagDisplay { opts: view.mag3d, phase: None }),
+            mag3d: MagSetting::Custom(MagDisplay { opts: mag_opts, phase: None }),
             color_mode: Some(self.color_mode),
             exposure_ev: self.exposure_ev,
             time_budget_ms: (preset != Preset::Raster && self.samples == Samples::Budget).then_some(self.budget_s * 1000.0),
@@ -790,7 +950,9 @@ impl RenderExport {
             (Vid::Gif, true) => VideoFormat::Gif { fps: self.fps },
             _ => VideoFormat::None,
         };
-        let job = ExportJob { frames, request, format: self.format.image(), aovs: if self.format == Fmt::Exr { Aovs { albedo: self.aovs.albedo, normal: self.aovs.normal, depth: self.aovs.depth, value: self.aovs.value } } else { Aovs::default() }, camera_path, out, video, oidn: self.oidn && self.oidn_ok && preset != Preset::Raster };
+        let video_only = video != VideoFormat::None && !self.keep_frames;
+        let anim_opts = AnimationOptions { video_only, ..Default::default() };
+        let job = ExportJob { frames, request, format: self.format.image(), aovs: if !video_only && self.format == Fmt::Exr { Aovs { albedo: self.aovs.albedo, normal: self.aovs.normal, depth: self.aovs.depth, value: self.aovs.value } } else { Aovs::default() }, camera_path, out, video, oidn: self.oidn && self.oidn_ok && preset != Preset::Raster };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -800,7 +962,7 @@ impl RenderExport {
             .spawn(move || {
                 let tx2 = tx.clone();
                 let ctx2 = ctx.clone();
-                let res = run_export_cancellable(&src, &job, Some(flag.clone()), &mut |p: &ExportProgress| {
+                let res = run_export_with_options(&src, &job, &anim_opts, None, Some(flag.clone()), &mut |p: &ExportProgress| {
                     let _ = tx2.send(Msg::Progress(ExportProgress { done: p.done, total: p.total, eta_s: p.eta_s, last_file: p.last_file.clone(), stage: p.stage.clone() }));
                     ctx2.request_repaint();
                     !flag.load(Ordering::Relaxed)

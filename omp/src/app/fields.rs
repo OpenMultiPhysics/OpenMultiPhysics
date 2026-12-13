@@ -646,7 +646,7 @@ impl FieldView {
         let o = DrawOpts {
             overlay,
             legend: Some((q.label(&us.shown, anim_val), lo as f32, hi as f32)),
-            surfaces: vec![(verts.clone(), plane_t, slice_colors, false), (verts, surf_t, colors, true)],
+            surfaces: vec![(verts.clone(), plane_t.clone(), slice_colors, false), (verts.clone(), surf_t.clone(), colors, true)],
             lines3d,
             points,
             full_quality_export: export.full_quality_active(),
@@ -654,6 +654,43 @@ impl FieldView {
             ..Default::default()
         };
         let empty = Snapshot::default();
-        self.view.show(ui, &[], &empty, &o);
+        let ev = self.view.show(ui, &[], &empty, &o);
+        if ev.hovered
+            && let Some(ptr) = ui.input(|i| i.pointer.hover_pos())
+            && let Some(vrect) = self.view.last_rect()
+            && vrect.contains(ptr)
+        {
+            let h_plane = self.view.pick_surface_mesh(ptr, &verts, &plane_t).map(|h| (true, h));
+            let h_surf = self.view.pick_surface_mesh(ptr, &verts, &surf_t).map(|h| (false, h));
+            let best = match (h_plane, h_surf) {
+                (Some(a), Some(b)) => if a.1.3 <= b.1.3 { Some(a) } else { Some(b) },
+                (a, b) => a.or(b),
+            };
+            if let Some((is_slice, (ti, hit, bary, _))) = best {
+                let tri = if is_slice { plane_t[ti] } else { surf_t[ti] };
+                let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                if let (Some(&s0), Some(&s1), Some(&s2)) = (sv.get(i0), sv.get(i1), sv.get(i2)) {
+                    let val = bary[0] * s0 + bary[1] * s1 + bary[2] * s2;
+                    let kind = if is_slice { "cut slice" } else { "boundary surface" };
+                    let mut txt = format!(
+                        "x = {} m, y = {} m, z = {} m ({kind})\n{} = {}",
+                        fmt2(hit[0]),
+                        fmt2(hit[1]),
+                        fmt2(hit[2]),
+                        q.label(&us.shown, anim_val),
+                        fmt2(val)
+                    );
+                    if let (Some(&c0), Some(&c1), Some(&c2)) = (vals.get(i0), vals.get(i1), vals.get(i2)) {
+                        let re = bary[0] * c0[0] as f64 + bary[1] * c1[0] as f64 + bary[2] * c2[0] as f64;
+                        let im = bary[0] * c0[1] as f64 + bary[1] * c1[1] as f64 + bary[2] * c2[1] as f64;
+                        let mag = re.hypot(im);
+                        let ph = im.atan2(re).to_degrees();
+                        txt.push_str(&format!("\n|value| = {} {} · phase = {:.1}°", fmt2(us.v(mag)), us.shown, ph));
+                    }
+                    txt.push_str(&format!("\nf = {} {}", fmt2(hz.v(f.freqs[self.freq])), hz.shown));
+                    super::viewkit::tip(&ui.painter_at(vrect.expand(200.0)), ui.ctx().content_rect(), ptr, &txt, dark);
+                }
+            }
+        }
     }
 }

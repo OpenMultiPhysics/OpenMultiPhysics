@@ -201,8 +201,11 @@ struct PendingDeleteModal {
 
 pub struct GeomEditorState {
     pub stage: GeomEditorStage,
-    pub cad: CadWorkspaceState,
-    pub solidcraft: super::solidcraft_ui::SolidCraftWorkspace,
+    /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small.
+    pub cad: Box<CadWorkspaceState>,
+    /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small while preserving
+    /// direct deref field access for `solidcraft_ui`.
+    pub solidcraft: Box<super::solidcraft_ui::SolidCraftWorkspace>,
     pub selected_asset: Option<u32>,
     pub step: GeomStep,
     pub selected_feature: Option<usize>,
@@ -281,8 +284,8 @@ impl Default for GeomEditorState {
     fn default() -> Self {
         Self {
             stage: GeomEditorStage::MeshingInterfaces,
-            cad: CadWorkspaceState::default(),
-            solidcraft: super::solidcraft_ui::SolidCraftWorkspace::default(),
+            cad: Box::new(CadWorkspaceState::default()),
+            solidcraft: Box::new(super::solidcraft_ui::SolidCraftWorkspace::default()),
             selected_asset: None,
             step: GeomStep::Setup,
             selected_feature: None,
@@ -692,7 +695,7 @@ fn titlebar_vsep(ui: &mut egui::Ui) {
 
 fn resolve_material_tint(materials: &[omp::materials::MaterialDef], mat_id: &str) -> Color32 {
     let app = omp::materials::resolve_appearance(materials, mat_id);
-    let alpha = ((app.color[3] as f32) * app.opacity.clamp(0.0, 1.0)).round() as u8;
+    let alpha = ((app.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(app.color[3].max(13));
     Color32::from_rgba_unmultiplied(app.color[0], app.color[1], app.color[2], alpha)
 }
 
@@ -1252,6 +1255,7 @@ fn editor_contents(ui: &mut egui::Ui, d: &mut Doc) -> EditorOut {
         });
 
     // ---- Right viewport (3D/1D View3D or 2D orthographic canvas)
+    d.geom_editor.view3d.apply_project_materials(&d.project);
     let mat_tint = asset_material_color(&d.project, &asset);
     let model_preview = d.preview.as_ref();
     let preview_rev = d.preview_rev;
@@ -7230,6 +7234,7 @@ fn stage2_assembly_materials_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut Editor
                                             verts: solid.verts,
                                             tris: solid.tris,
                                             tag: stem.clone(),
+                                            face_ids: Vec::new(),
                                         },
                                     );
                                     asm.parts.push(part);
@@ -7256,6 +7261,7 @@ fn stage2_assembly_materials_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut Editor
                                             verts: solid.verts,
                                             tris: solid.tris,
                                             tag: stem.clone(),
+                                            face_ids: Vec::new(),
                                         },
                                     );
                                     asm.parts.push(part);
@@ -7712,6 +7718,7 @@ fn stage2_assembly_materials_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut Editor
                         hint: Some("drag: orbit · scroll: zoom".into()),
                         ..Default::default()
                     };
+                    d.geom_editor.view3d.apply_project_materials(&d.project);
                     d.geom_editor.view3d.ext_nav = true;
                     let nav_rect = super::geom_nav::viewport_rect(ui);
                     super::geom_nav::begin(ui, &mut d.geom_editor.view3d, &mut d.geom_editor.solidcraft.nav, nav_rect, nav_bounds, false);

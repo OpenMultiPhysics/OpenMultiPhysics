@@ -29,21 +29,29 @@ use eframe::egui::{
 };
 use egui_plot::{Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points};
 use omp::topopt::{
-    ConstraintMargin, ContourPoly, SurfaceMeshPreview, ToleranceUqReport, TopOptCandidate,
-    TopOptStudyResult, TopologySnapshot,
+    ConstraintMargin, ContourPoly, SurfaceMeshPreview, ToleranceUqReport, TopOptAnnotation2D,
+    TopOptCandidate, TopOptStudyResult, TopologySnapshot,
 };
 use wbm::render::Colormap;
 
 /// User actions emitted from the Topology & Pareto Morph Inspector action bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopOptViewAction {
+    /// Export the selected candidate's B-Rep geometry to STEP.
+    ExportStep(usize),
     /// Export the selected candidate's 2D contour geometry to DXF.
     ExportDxf(usize),
-    /// Export the selected candidate's 3D/extruded surface mesh to STL.
+    /// Export the selected candidate's 3D/extruded surface mesh to binary STL.
     ExportStl(usize),
+    /// Export the selected candidate's 3D/extruded surface mesh to OPC-ZIP 3MF.
+    Export3mf(usize),
+    /// Export the selected candidate's 3D/extruded surface mesh to binary glTF (GLB).
+    ExportGlb(usize),
     /// Export the selected candidate's multiphysics field snapshot to VTU.
     ExportVtu(usize),
-    /// Launch a full high-fidelity verification solve for the selected candidate.
+    /// Promote the selected candidate into a CAD assembly asset in the active project.
+    PromoteToCad(usize),
+    /// Run quantitative geometry, DFM, and high-fidelity verification for the selected candidate.
     RunHighFidelity(usize),
 }
 
@@ -102,6 +110,7 @@ struct TexCacheKey {
     overlay_key: String,
     cmap: Colormap,
     log_scale: bool,
+    smooth_texture: bool,
     lo_bits: u64,
     hi_bits: u64,
     nx: usize,
@@ -121,6 +130,7 @@ impl TexCacheKey {
         overlay_key: &str,
         cmap: Colormap,
         log_scale: bool,
+        smooth_texture: bool,
         lo_bits: u64,
         hi_bits: u64,
         nx: usize,
@@ -134,6 +144,7 @@ impl TexCacheKey {
             && self.cand_id == cand_id
             && self.cmap == cmap
             && self.log_scale == log_scale
+            && self.smooth_texture == smooth_texture
             && self.lo_bits == lo_bits
             && self.hi_bits == hi_bits
             && self.nx == nx
@@ -159,6 +170,8 @@ struct MeshBoundsKey {
     cand_id: usize,
     n_verts: usize,
     n_tris: usize,
+    n_vnormals: usize,
+    n_vscalars: usize,
     first_bits: [u32; 3],
     last_bits: [u32; 3],
 }
@@ -168,6 +181,10 @@ struct MeshBoundsCache {
     key: MeshBoundsKey,
     center: [f32; 3],
     radius: f32,
+    z_min: f32,
+    z_max: f32,
+    scalar_min: f32,
+    scalar_max: f32,
     /// Precomputed unit face normals aligned 1:1 with `mesh.tris`; `[0.0; 3]` marks invalid or degenerate triangles.
     face_normals: Vec<[f32; 3]>,
     /// Deduplicated undirected mesh edges `[min_idx, max_idx]` across valid triangles.
@@ -183,11 +200,14 @@ struct MeshRenderKey {
     zoom_bits: u32,
     rect_bits: [u32; 4],
     dark: bool,
+    show_scalars: bool,
+    clip_z_bits: u32,
 }
 
 struct MeshRenderCache {
     key: MeshRenderKey,
     mesh: Arc<egui::Mesh>,
+    visible_tris: usize,
 }
 
 const DEFAULT_YAW: f32 = 0.65;
@@ -226,6 +246,14 @@ pub struct TopOptInspectorView {
     pub zoom: f32,
     /// Overlay subtle triangle wireframe strokes in 3D view.
     pub show_wireframe: bool,
+    /// Color 3D mesh faces by `mesh.vertex_scalars` through Turbo colormap when present.
+    pub show_3d_scalars: bool,
+    /// Interactive Z-section clipping fraction in `0.05..=1.0` (`1.0` = unclipped).
+    pub clip_z_frac: f32,
+    /// Overlay engineering 2D annotations (fixtures, forces, pin holes, ports, symmetry axes).
+    pub show_annotations: bool,
+    /// Bilinear texture filtering in 2D slice view (`false` = crisp nearest-neighbor cells).
+    pub smooth_texture: bool,
     /// Wrap playback to the first candidate after reaching the end.
     looping: bool,
     /// Unified colormap / range / log-scale configuration for the 2D scalar field viewport.
@@ -248,8 +276,8 @@ pub struct TopOptInspectorView {
     mesh_render_cache: Option<MeshRenderCache>,
     /// Reusable vertex projection scratch buffer `[screen_x, screen_y, z_cam]` (kept synced with `mesh_render_cache`).
     proj_verts: Vec<[f32; 3]>,
-    /// Reusable depth-sorted triangle buffer `(z_cam, tri_idx, shaded_color)`.
-    tri_order: Vec<(f32, usize, Color32)>,
+    /// Reusable depth-sorted triangle buffer `(z_cam, tri_idx, per_vertex_colors)`.
+    tri_order: Vec<(f32, usize, [Color32; 3])>,
     /// Reusable O(1) Pareto membership lookup mask indexed by candidate index.
     pareto_mask: Vec<bool>,
     /// Reusable plotted candidate coordinates for allocation-free Pareto hover picking.
@@ -274,6 +302,10 @@ impl Default for TopOptInspectorView {
             pitch: DEFAULT_PITCH,
             zoom: DEFAULT_ZOOM,
             show_wireframe: false,
+            show_3d_scalars: true,
+            clip_z_frac: 1.0,
+            show_annotations: true,
+            smooth_texture: true,
             looping: true,
             color_scale: ColorScaleCfg {
                 cmap: Colormap::Viridis,
@@ -306,6 +338,7 @@ impl TopOptInspectorView {
         self.yaw = DEFAULT_YAW;
         self.pitch = DEFAULT_PITCH;
         self.zoom = DEFAULT_ZOOM;
+        self.clip_z_frac = 1.0;
         self.slice_pan = Vec2::ZERO;
         self.slice_zoom = 1.0;
     }
@@ -325,6 +358,8 @@ impl TopOptInspectorView {
         self.yaw = DEFAULT_YAW;
         self.pitch = DEFAULT_PITCH;
         self.zoom = DEFAULT_ZOOM;
+        self.clip_z_frac = 1.0;
+        self.show_3d_scalars = true;
         self.slice_pan = Vec2::ZERO;
         self.slice_zoom = 1.0;
         let Some(study) = study else {
@@ -683,6 +718,15 @@ impl TopOptInspectorView {
             .as_ref()
             .and_then(|s| s.mesh_3d.as_ref())
             .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty());
+        let has_3d_scalars = cand
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.mesh_3d.as_ref())
+            .is_some_and(|m| !m.vertex_scalars.is_empty() && m.vertex_scalars.len() == m.verts.len());
+        let has_annotations = cand
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.annotations_2d.is_empty());
         let active_3d = has_mesh_3d && self.view_3d;
 
         // Viewport toolbar: [3D Geometry | 2D Slice] toggle (when 3D mesh exists), view controls, candidate badge.
@@ -696,16 +740,30 @@ impl TopOptInspectorView {
             }
 
             if active_3d {
+                if has_3d_scalars {
+                    ui.checkbox(&mut self.show_3d_scalars, "Scalars")
+                        .on_hover_text("Color the 3D surface mesh by its physics scalar field (Turbo colormap)");
+                }
                 ui.checkbox(&mut self.show_wireframe, "Wireframe")
                     .on_hover_text("Overlay triangle edges on the 3D surface mesh");
+                ui.label(RichText::new("Z-Clip:").small().weak());
+                let prev_sw = ui.spacing().slider_width;
+                ui.spacing_mut().slider_width = 74.0;
+                ui.add(
+                    egui::Slider::new(&mut self.clip_z_frac, 0.05..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+                .on_hover_text("Slice open the 3D geometry along Z to inspect internal ribs, channels, or lattice cores");
+                ui.spacing_mut().slider_width = prev_sw;
                 if ui
                     .button("Reset Cam")
-                    .on_hover_text("Reset 3D orbit orientation and zoom")
+                    .on_hover_text("Reset 3D orbit orientation, zoom, and Z-section clip")
                     .clicked()
                 {
                     self.yaw = DEFAULT_YAW;
                     self.pitch = DEFAULT_PITCH;
                     self.zoom = DEFAULT_ZOOM;
+                    self.clip_z_frac = 1.0;
                 }
             } else {
                 ui.label(RichText::new("Field:").small().weak());
@@ -771,6 +829,12 @@ impl TopOptInspectorView {
                     .on_hover_text(
                         "Overlay extracted 2D region contours color-coded by material/region",
                     );
+                if has_annotations {
+                    ui.checkbox(&mut self.show_annotations, "Annotations")
+                        .on_hover_text("Overlay engineering fixtures, loads, pin holes, symmetry axes, and ports");
+                }
+                ui.checkbox(&mut self.smooth_texture, "Smooth")
+                    .on_hover_text("Bilinear field smoothing (uncheck for crisp cell-by-cell grid)");
                 if (self.slice_zoom - 1.0).abs() > 1e-3 || self.slice_pan.length_sq() > 1.0 {
                     if ui.small_button("Fit 2D").on_hover_text("Reset 2D slice pan and zoom (or double-click canvas)").clicked() {
                         self.slice_pan = Vec2::ZERO;
@@ -887,16 +951,24 @@ impl TopOptInspectorView {
             return;
         }
 
-        // Cache mesh bounding sphere, unit face normals, and deduplicated wireframe edges
+        // Cache mesh bounding sphere, Z range, scalar range, unit face normals, and deduplicated edges
         // per candidate so orbiting and idle frames avoid redundant geometry scans.
         let first_v = mesh.verts[0];
         let last_v = mesh.verts[nv - 1];
+        let has_vnormals = mesh.vertex_normals.len() == nv;
+        let has_vscalars = !mesh.vertex_scalars.is_empty() && mesh.vertex_scalars.len() == nv;
+        let use_scalars = self.show_3d_scalars && has_vscalars;
+        let clip_frac = self.clip_z_frac.clamp(0.05, 1.0);
+        let clip_active = clip_frac < 0.999;
+
         let bkey = MeshBoundsKey {
             study_ptr: study as *const TopOptStudyResult as usize,
             cand_idx,
             cand_id: cand.id,
             n_verts: nv,
             n_tris: nt,
+            n_vnormals: mesh.vertex_normals.len(),
+            n_vscalars: mesh.vertex_scalars.len(),
             first_bits: [first_v[0].to_bits(), first_v[1].to_bits(), first_v[2].to_bits()],
             last_bits: [last_v[0].to_bits(), last_v[1].to_bits(), last_v[2].to_bits()],
         };
@@ -906,17 +978,24 @@ impl TopOptInspectorView {
             .is_some_and(|c| c.key == bkey);
         if !bounds_hit {
             let (center, radius) = compute_mesh_bounds(&mesh.verts);
+            let (z_min, z_max) = compute_mesh_z_range(&mesh.verts);
+            let (scalar_min, scalar_max) = field_min_max_f32(&mesh.vertex_scalars);
             let (face_normals, unique_edges) = precompute_mesh_topology(&mesh.verts, &mesh.tris);
             self.mesh_bounds_cache = Some(MeshBoundsCache {
                 key: bkey,
                 center,
                 radius,
+                z_min,
+                z_max,
+                scalar_min,
+                scalar_max,
                 face_normals,
                 unique_edges,
             });
             self.mesh_render_cache = None;
         }
         let bounds_cache = self.mesh_bounds_cache.as_ref().unwrap();
+        let z_clip = z_clip_threshold(bounds_cache.z_min, bounds_cache.z_max, clip_frac);
 
         let cam = OrbitCam3D {
             yaw: self.yaw,
@@ -924,7 +1003,14 @@ impl TopOptInspectorView {
             zoom: self.zoom,
         };
         let basis = cam.basis();
-        let draw_rect = rect.shrink2(Vec2::new(12.0, 22.0));
+        let right_pad = if use_scalars { 94.0 } else { 12.0 };
+        let draw_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 12.0, rect.top() + 22.0),
+            Pos2::new(
+                (rect.right() - right_pad).max(rect.left() + 40.0),
+                (rect.bottom() - 22.0).max(rect.top() + 40.0),
+            ),
+        );
         let rect_bits = [
             draw_rect.min.x.to_bits(),
             draw_rect.min.y.to_bits(),
@@ -939,6 +1025,8 @@ impl TopOptInspectorView {
             zoom_bits: self.zoom.to_bits(),
             rect_bits,
             dark,
+            show_scalars: use_scalars,
+            clip_z_bits: clip_frac.to_bits(),
         };
 
         // Reuse the cached projected/sorted/shaded egui::Mesh on idle frames (zero projection,
@@ -947,36 +1035,53 @@ impl TopOptInspectorView {
             .mesh_render_cache
             .as_ref()
             .filter(|c| c.key == rkey)
-            .map(|c| Arc::clone(&c.mesh));
-        let render_mesh = if let Some(arc_mesh) = cached_mesh {
-            arc_mesh
+            .map(|c| (Arc::clone(&c.mesh), c.visible_tris));
+        let (render_mesh, visible_tris) = if let Some(hit) = cached_mesh {
+            hit
         } else {
             let center = bounds_cache.center;
             let inv_r = 1.0 / bounds_cache.radius.max(1e-6);
             let half = 0.42 * draw_rect.width().min(draw_rect.height()).max(1.0);
             let half_zoom = half * cam.zoom.max(0.05);
-            let vp_center = draw_rect.center();
+            let proj = viewkit::OrbitProjection::perspective(
+                cam.yaw,
+                cam.pitch,
+                center,
+                inv_r,
+                3.2,
+                half_zoom,
+                draw_rect.center(),
+            );
 
-            // Project all vertices once into reusable scratch buffer using the hoisted camera basis.
+            // Project all vertices once into reusable scratch buffer using the shared orbit helper.
             self.proj_verts.clear();
             self.proj_verts.reserve(nv);
             for &v in &mesh.verts {
-                self.proj_verts.push(project_point_3d_with_basis(
-                    v, center, inv_r, basis, half_zoom, vp_center,
-                ));
+                self.proj_verts.push(proj.project_clamped(v, 0.25));
             }
 
-            // Shade and collect visible triangles using precomputed unit face normals.
+            let base_alpha = if mesh.color[3] == 0 { 255u8 } else { mesh.color[3] };
+            let s_min = bounds_cache.scalar_min;
+            let s_max = bounds_cache.scalar_max;
+
+            // Shade and collect visible triangles using smooth vertex normals (when present) and
+            // optional Turbo physics-scalar coloring with Z-section clipping.
             self.tri_order.clear();
             self.tri_order.reserve(nt);
             for (ti, tri) in mesh.tris.iter().enumerate() {
-                let n = bounds_cache.face_normals[ti];
-                if n == [0.0, 0.0, 0.0] {
+                let face_n = bounds_cache.face_normals[ti];
+                if face_n == [0.0, 0.0, 0.0] {
                     continue;
                 }
-                let p0 = self.proj_verts[tri[0] as usize];
-                let p1 = self.proj_verts[tri[1] as usize];
-                let p2 = self.proj_verts[tri[2] as usize];
+                if clip_active && !is_tri_below_z_clip(&mesh.verts, *tri, z_clip) {
+                    continue;
+                }
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                let p0 = self.proj_verts[i0];
+                let p1 = self.proj_verts[i1];
+                let p2 = self.proj_verts[i2];
                 if !p0[0].is_finite()
                     || !p0[1].is_finite()
                     || !p1[0].is_finite()
@@ -987,26 +1092,47 @@ impl TopOptInspectorView {
                     continue;
                 }
                 let z_cam = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
-                let col = shade_unit_normal_3d(n, mesh.color, basis);
-                self.tri_order.push((z_cam, ti, col));
+                let base_rgba = if use_scalars {
+                    let s_avg = tri_average_scalar(&mesh.vertex_scalars, *tri);
+                    scalar_to_turbo_rgba(s_avg, s_min, s_max, base_alpha)
+                } else {
+                    mesh.color
+                };
+                let cols = if has_vnormals {
+                    let avg_n = resolve_tri_normal_3d(face_n, *tri, &mesh.vertex_normals);
+                    let flip = dot3_f32(avg_n, basis.2) < 0.0;
+                    let n0 = resolve_vert_normal_3d(i0, avg_n, &mesh.vertex_normals);
+                    let n1 = resolve_vert_normal_3d(i1, avg_n, &mesh.vertex_normals);
+                    let n2 = resolve_vert_normal_3d(i2, avg_n, &mesh.vertex_normals);
+                    [
+                        shade_unit_normal_signed_3d(n0, flip, base_rgba, basis),
+                        shade_unit_normal_signed_3d(n1, flip, base_rgba, basis),
+                        shade_unit_normal_signed_3d(n2, flip, base_rgba, basis),
+                    ]
+                } else {
+                    let c = shade_unit_normal_3d(face_n, base_rgba, basis);
+                    [c, c, c]
+                };
+                self.tri_order.push((z_cam, ti, cols));
             }
 
             // Sort farthest first (smaller z_cam) to closest last (larger z_cam).
             self.tri_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let vis_tris = self.tri_order.len();
 
             // Single-batch egui::Mesh keeps 5k-20k+ triangles at smooth 60 FPS with zero seams.
             let mut egui_mesh = egui::Mesh::default();
-            egui_mesh.vertices.reserve(self.tri_order.len() * 3);
-            egui_mesh.indices.reserve(self.tri_order.len() * 3);
-            for &(_, ti, col) in &self.tri_order {
+            egui_mesh.vertices.reserve(vis_tris * 3);
+            egui_mesh.indices.reserve(vis_tris * 3);
+            for &(_, ti, cols) in &self.tri_order {
                 let tri = mesh.tris[ti];
                 let p0 = self.proj_verts[tri[0] as usize];
                 let p1 = self.proj_verts[tri[1] as usize];
                 let p2 = self.proj_verts[tri[2] as usize];
                 let base = egui_mesh.vertices.len() as u32;
-                egui_mesh.colored_vertex(Pos2::new(p0[0], p0[1]), col);
-                egui_mesh.colored_vertex(Pos2::new(p1[0], p1[1]), col);
-                egui_mesh.colored_vertex(Pos2::new(p2[0], p2[1]), col);
+                egui_mesh.colored_vertex(Pos2::new(p0[0], p0[1]), cols[0]);
+                egui_mesh.colored_vertex(Pos2::new(p1[0], p1[1]), cols[1]);
+                egui_mesh.colored_vertex(Pos2::new(p2[0], p2[1]), cols[2]);
                 egui_mesh.add_triangle(base, base + 1, base + 2);
             }
 
@@ -1014,8 +1140,9 @@ impl TopOptInspectorView {
             self.mesh_render_cache = Some(MeshRenderCache {
                 key: rkey,
                 mesh: Arc::clone(&arc_mesh),
+                visible_tris: vis_tris,
             });
-            arc_mesh
+            (arc_mesh, vis_tris)
         };
 
         let clip_painter = ui.painter_at(rect.shrink(1.0));
@@ -1029,6 +1156,16 @@ impl TopOptInspectorView {
             };
             let wire = Stroke::new(0.55, wire_col);
             for &[ia, ib] in &bounds_cache.unique_edges {
+                if clip_active {
+                    let (Some(&va), Some(&vb)) =
+                        (mesh.verts.get(ia as usize), mesh.verts.get(ib as usize))
+                    else {
+                        continue;
+                    };
+                    if 0.5 * (va[2] + vb[2]) > z_clip {
+                        continue;
+                    }
+                }
                 if let (Some(&pa), Some(&pb)) = (
                     self.proj_verts.get(ia as usize),
                     self.proj_verts.get(ib as usize),
@@ -1045,6 +1182,25 @@ impl TopOptInspectorView {
             }
         }
 
+        // Compact vertical Turbo colorbar legend when 3D physics scalar overlay is active.
+        if use_scalars {
+            let legend_title = format_3d_scalar_title(&mesh.scalar_label, &mesh.scalar_unit);
+            let s_min = bounds_cache.scalar_min;
+            let s_max = bounds_cache.scalar_max;
+            viewkit::legend(
+                &painter,
+                rect,
+                &legend_title,
+                s_min,
+                s_max,
+                tc,
+                &|v| {
+                    let c = scalar_to_turbo_rgba(v, s_min, s_max, 255);
+                    Color32::from_rgb(c[0], c[1], c[2])
+                },
+            );
+        }
+
         // Top-left label & vertex/triangle count readout.
         let title = if !mesh.label.trim().is_empty() {
             mesh.label.as_str()
@@ -1053,10 +1209,18 @@ impl TopOptInspectorView {
         } else {
             "3D Surface Mesh"
         };
+        let mesh_info = if clip_active {
+            format!(
+                "{title}  ({nv} verts · {visible_tris}/{nt} tris · Z ≤ {:.0}%)",
+                clip_frac * 100.0
+            )
+        } else {
+            format!("{title}  ({nv} verts · {nt} tris)")
+        };
         painter.text(
             Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
             Align2::LEFT_TOP,
-            format!("{title}  ({nv} verts · {nt} tris)"),
+            mesh_info,
             FontId::proportional(11.5),
             tc.gamma_multiply(0.9),
         );
@@ -1282,6 +1446,7 @@ impl TopOptInspectorView {
             let lo_bits = eff_lo.to_bits();
             let hi_bits = eff_hi.to_bits();
             let log_scale = self.color_scale.log_scale;
+            let smooth_texture = self.smooth_texture;
             let need_rebuild = !self.tex_cache.as_ref().is_some_and(|c| {
                 c.key.matches(
                     study_ptr,
@@ -1290,6 +1455,7 @@ impl TopOptInspectorView {
                     active_key,
                     resolved_cmap,
                     log_scale,
+                    smooth_texture,
                     lo_bits,
                     hi_bits,
                     nx,
@@ -1307,6 +1473,7 @@ impl TopOptInspectorView {
                     overlay_key: active_key.to_string(),
                     cmap: resolved_cmap,
                     log_scale,
+                    smooth_texture,
                     lo_bits,
                     hi_bits,
                     nx,
@@ -1337,11 +1504,12 @@ impl TopOptInspectorView {
                     }
                 }
                 let ci = ColorImage::from_rgba_unmultiplied([nx, ny], &rgba);
-                let tex = ui.ctx().load_texture(
-                    "omp_topopt_morph_field",
-                    ci,
-                    TextureOptions::LINEAR,
-                );
+                let tex_opts = if smooth_texture {
+                    TextureOptions::LINEAR
+                } else {
+                    TextureOptions::NEAREST
+                };
+                let tex = ui.ctx().load_texture("omp_topopt_morph_field", ci, tex_opts);
                 self.tex_cache = Some(SnapshotTexCache { key, tex, lo: eff_lo, hi: eff_hi });
             }
 
@@ -1374,6 +1542,22 @@ impl TopOptInspectorView {
         if self.show_contours && !snap.contours.is_empty() {
             for poly in &snap.contours {
                 paint_contour_poly(&slice_clip, poly, has_grid, dark, &world_to_screen);
+            }
+        }
+
+        // 2b. Overlay 2D engineering context annotations (fixtures, loads, pin holes, symmetry axes, ports).
+        if self.show_annotations && !snap.annotations_2d.is_empty() {
+            for ann in &snap.annotations_2d {
+                paint_annotation_2d(
+                    &slice_clip,
+                    ann,
+                    draw_rect,
+                    scale,
+                    wx,
+                    wy,
+                    dark,
+                    &world_to_screen,
+                );
             }
         }
 
@@ -2093,43 +2277,82 @@ impl TopOptInspectorView {
 
         ui.add_space(6.0);
 
-        // Action Bar emitting TopOptViewAction.
+        // Compact Export, CAD Promotion, and Verification Action Bar.
+        let snap = cand.snapshot.as_ref();
+        let has_snap = snap.is_some();
+        let has_grid = snap.is_some_and(|s| {
+            s.grid_nx >= 2 && s.grid_ny >= 2 && s.primary_field.len() == s.grid_nx * s.grid_ny
+        });
+        let can_export_3d = snap.is_some_and(|s| {
+            s.mesh_3d
+                .as_ref()
+                .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty())
+                || !s.contours.is_empty()
+                || has_grid
+        });
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
             if ui
-                .button("Export DXF")
-                .on_hover_text("Export the selected candidate's 2D contour profile to DXF")
+                .add_enabled(has_snap, egui::Button::new("STEP"))
+                .on_hover_text("Export exact B-Rep CAD geometry to STEP (AP214/AP242)")
                 .clicked()
             {
-                action = Some(TopOptViewAction::ExportDxf(active_idx));
+                action = Some(TopOptViewAction::ExportStep(active_idx));
             }
             if ui
-                .button("Export STL")
-                .on_hover_text("Export the selected candidate's solid surface mesh to STL")
+                .add_enabled(can_export_3d, egui::Button::new("STL"))
+                .on_hover_text("Export 3D or extruded 2D surface mesh to binary STL")
                 .clicked()
             {
                 action = Some(TopOptViewAction::ExportStl(active_idx));
             }
             if ui
-                .button("Export VTU")
-                .on_hover_text("Export the selected candidate's multiphysics field snapshot to VTU")
+                .add_enabled(can_export_3d, egui::Button::new("3MF"))
+                .on_hover_text("Export 3D or extruded 2D surface mesh to OPC-ZIP 3MF (mm)")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::Export3mf(active_idx));
+            }
+            if ui
+                .add_enabled(can_export_3d, egui::Button::new("GLB"))
+                .on_hover_text("Export 3D or extruded 2D mesh (with scalar colors when present) to binary glTF (GLB)")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::ExportGlb(active_idx));
+            }
+            if ui
+                .add_enabled(has_snap, egui::Button::new("DXF"))
+                .on_hover_text("Export cleaned 2D contour profile to millimeter DXF")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::ExportDxf(active_idx));
+            }
+            if ui
+                .add_enabled(has_grid, egui::Button::new("VTU"))
+                .on_hover_text("Export 2D multiphysics scalar field snapshot to VTU")
                 .clicked()
             {
                 action = Some(TopOptViewAction::ExportVtu(active_idx));
             }
             ui.separator();
+            if ui
+                .add_enabled(can_export_3d, egui::Button::new("Send to CAD"))
+                .on_hover_text("Promote this topology candidate into a CAD assembly in the active project")
+                .clicked()
+            {
+                action = Some(TopOptViewAction::PromoteToCad(active_idx));
+            }
             let acc_bg = theme::solid_accent_bg(dark);
             let acc_ink = theme::on_solid(acc_bg);
             let hf_btn = egui::Button::new((
                 icons::atom_colored(icons::ui::PLAY, 14.0, acc_ink),
-                RichText::new("Run High-Fidelity")
-                    .color(acc_ink)
-                    .strong(),
+                RichText::new("Verify Hi-Fi").color(acc_ink).strong(),
             ))
             .fill(acc_bg);
             if ui
                 .add(hf_btn)
                 .on_hover_text(
-                    "Launch a full high-fidelity coupled verification simulation for the selected candidate",
+                    "Run quantitative geometry, wall-thickness DFM, CAD physics, and high-fidelity verification",
                 )
                 .clicked()
             {
@@ -2192,6 +2415,227 @@ fn paint_contour_poly(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_annotation_2d(
+    painter: &egui::Painter,
+    ann: &TopOptAnnotation2D,
+    draw_rect: Rect,
+    scale: f64,
+    wx: f64,
+    wy: f64,
+    dark: bool,
+    world_to_screen: &impl Fn(f64, f64) -> Pos2,
+) {
+    let (_, tc, _) = viewkit::theme(dark);
+    let halo_col = if dark {
+        Color32::from_rgba_unmultiplied(12, 15, 20, 175)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+    };
+    let paint_label_pill = |pos: Pos2, align: Align2, text: &str, col: Color32| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(theme::FONT_MIN), col);
+        let size = g.size() + Vec2::new(8.0, 3.0);
+        let min = match align {
+            Align2::CENTER_CENTER => pos - size * 0.5,
+            Align2::LEFT_CENTER => Pos2::new(pos.x, pos.y - size.y * 0.5),
+            Align2::RIGHT_CENTER => Pos2::new(pos.x - size.x, pos.y - size.y * 0.5),
+            Align2::CENTER_BOTTOM => Pos2::new(pos.x - size.x * 0.5, pos.y - size.y),
+            Align2::CENTER_TOP => Pos2::new(pos.x - size.x * 0.5, pos.y),
+            _ => pos,
+        };
+        let pill = Rect::from_min_size(min, size);
+        painter.rect_filled(pill, CornerRadius::same(3), theme::scrim_fill(dark));
+        painter.galley(pill.min + Vec2::new(4.0, 1.5), g, col);
+    };
+
+    match ann {
+        TopOptAnnotation2D::FixedEdge { a, b, label } => {
+            if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+                return;
+            }
+            let pa = world_to_screen(a[0], a[1]);
+            let pb = world_to_screen(b[0], b[1]);
+            let d = pb - pa;
+            let len = d.length();
+            if len < 1.0 {
+                return;
+            }
+            let col = if dark {
+                Color32::from_rgb(80, 165, 245)
+            } else {
+                Color32::from_rgb(24, 92, 185)
+            };
+            painter.line_segment([pa, pb], Stroke::new(4.4, halo_col));
+            painter.line_segment([pa, pb], Stroke::new(2.6, col));
+
+            // Hatched structural ground ticks along the edge.
+            let t_dir = d / len;
+            let mut n_dir = Vec2::new(-t_dir.y, t_dir.x);
+            let mid = pa + d * 0.5;
+            if (mid + n_dir - draw_rect.center()).length_sq()
+                < (mid - n_dir - draw_rect.center()).length_sq()
+            {
+                n_dir = -n_dir;
+            }
+            let hatch_dir = (n_dir * 0.78 - t_dir * 0.62).normalized() * 7.5;
+            let n_ticks = ((len / 7.5).floor() as usize).clamp(2, 32);
+            for k in 0..=n_ticks {
+                let frac = k as f32 / n_ticks as f32;
+                let base = pa + d * frac;
+                painter.line_segment([base, base + hatch_dir], Stroke::new(1.4, col));
+            }
+            paint_label_pill(mid + n_dir * 14.0, Align2::CENTER_CENTER, label, col);
+        }
+        TopOptAnnotation2D::ForceArrow { origin, dir, label } => {
+            if !origin[0].is_finite()
+                || !origin[1].is_finite()
+                || !dir[0].is_finite()
+                || !dir[1].is_finite()
+            {
+                return;
+            }
+            let p0 = world_to_screen(origin[0], origin[1]);
+            let s_dx = (dir[0] / wx) as f32 * draw_rect.width();
+            let s_dy = -(dir[1] / wy) as f32 * draw_rect.height();
+            let s_vec = Vec2::new(s_dx, s_dy);
+            let s_len = s_vec.length();
+            if s_len < 1e-6 {
+                return;
+            }
+            let u = s_vec / s_len;
+            let arrow_len = s_len.clamp(28.0, 48.0);
+            let tip = p0 + u * arrow_len;
+            let col = if dark {
+                Color32::from_rgb(255, 108, 66)
+            } else {
+                Color32::from_rgb(208, 52, 22)
+            };
+            painter.circle_filled(p0, 3.4, halo_col);
+            painter.circle_filled(p0, 2.3, col);
+            painter.line_segment([p0, tip - u * 5.0], Stroke::new(4.2, halo_col));
+            viewkit::arrow(painter, p0, tip, col, 2.5, 9.5);
+            let lbl_pos = tip + u * 10.0;
+            paint_label_pill(lbl_pos, Align2::CENTER_CENTER, label, col);
+        }
+        TopOptAnnotation2D::PinHole {
+            center,
+            radius,
+            keep_in_radius,
+            label,
+        } => {
+            if !center[0].is_finite() || !center[1].is_finite() || !radius.is_finite() || *radius <= 0.0 {
+                return;
+            }
+            let pc = world_to_screen(center[0], center[1]);
+            let r_px = (*radius * scale) as f32;
+            let hole_col = tc.gamma_multiply(0.92);
+            paint_dashed_circle(painter, pc, r_px.max(3.0), Stroke::new(1.6, hole_col));
+            if let Some(kr) = keep_in_radius.filter(|v| v.is_finite() && *v > *radius) {
+                let kr_px = (kr * scale) as f32;
+                let keep_col = theme::success(dark);
+                painter.circle_stroke(pc, kr_px, Stroke::new(1.8, keep_col));
+            }
+            let ch = (r_px * 0.65).clamp(4.5, 9.0);
+            let ch_stroke = Stroke::new(1.1, hole_col.gamma_multiply(0.8));
+            painter.line_segment([Pos2::new(pc.x - ch, pc.y), Pos2::new(pc.x + ch, pc.y)], ch_stroke);
+            painter.line_segment([Pos2::new(pc.x, pc.y - ch), Pos2::new(pc.x, pc.y + ch)], ch_stroke);
+            let lbl_r = keep_in_radius
+                .filter(|v| v.is_finite() && *v > *radius)
+                .map(|v| (v * scale) as f32)
+                .unwrap_or(r_px);
+            paint_label_pill(
+                Pos2::new(pc.x, pc.y - lbl_r.max(6.0) - 8.0),
+                Align2::CENTER_BOTTOM,
+                label,
+                hole_col,
+            );
+        }
+        TopOptAnnotation2D::SymmetryAxis { a, b, label } => {
+            if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+                return;
+            }
+            let pa = world_to_screen(a[0], a[1]);
+            let pb = world_to_screen(b[0], b[1]);
+            let col = if dark {
+                Color32::from_rgb(125, 208, 238)
+            } else {
+                Color32::from_rgb(32, 112, 148)
+            };
+            paint_dash_dot_line(painter, pa, pb, Stroke::new(1.5, col));
+            let mid = pa + (pb - pa) * 0.5;
+            paint_label_pill(mid + Vec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, label, col);
+        }
+        TopOptAnnotation2D::PortZone {
+            min,
+            max,
+            label,
+            color,
+        } => {
+            if !min[0].is_finite() || !min[1].is_finite() || !max[0].is_finite() || !max[1].is_finite() {
+                return;
+            }
+            let p0 = world_to_screen(min[0], max[1]);
+            let p1 = world_to_screen(max[0], min[1]);
+            let zone = Rect::from_two_pos(p0, p1);
+            let base = if color[3] == 0 {
+                theme::info(dark)
+            } else {
+                Color32::from_rgb(color[0], color[1], color[2])
+            };
+            let fill_alpha = if color[3] == 0 {
+                55u8
+            } else {
+                color[3].clamp(36, 95)
+            };
+            let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), fill_alpha);
+            painter.rect_filled(zone, CornerRadius::same(2), fill);
+            painter.rect_stroke(
+                zone,
+                CornerRadius::same(2),
+                Stroke::new(1.6, base),
+                StrokeKind::Inside,
+            );
+            paint_label_pill(zone.center(), Align2::CENTER_CENTER, label, base);
+        }
+    }
+}
+
+fn paint_dashed_circle(painter: &egui::Painter, center: Pos2, radius: f32, stroke: Stroke) {
+    let n_seg = ((radius * 0.85).round() as usize).clamp(16, 48);
+    let step = std::f32::consts::TAU / n_seg as f32;
+    for k in (0..n_seg).step_by(2) {
+        let a0 = k as f32 * step;
+        let a1 = (k as f32 + 1.0) * step;
+        let p0 = Pos2::new(center.x + radius * a0.cos(), center.y + radius * a0.sin());
+        let p1 = Pos2::new(center.x + radius * a1.cos(), center.y + radius * a1.sin());
+        painter.line_segment([p0, p1], stroke);
+    }
+}
+
+fn paint_dash_dot_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1.0 {
+        return;
+    }
+    let u = d / len;
+    let mut s = 0.0_f32;
+    while s < len {
+        let dash_end = (s + 10.0).min(len);
+        painter.line_segment([a + u * s, a + u * dash_end], stroke);
+        let dot_start = dash_end + 4.0;
+        if dot_start >= len {
+            break;
+        }
+        let dot_end = (dot_start + 2.2).min(len);
+        painter.line_segment([a + u * dot_start, a + u * dot_end], stroke);
+        s = dot_end + 4.0;
+    }
+}
+
 fn study_prefers_3d(study: &TopOptStudyResult, selected_idx: Option<usize>) -> bool {
     let selected_has = selected_idx
         .and_then(|i| study.candidates.get(i))
@@ -2219,14 +2663,7 @@ impl OrbitCam3D {
     /// Returns orthonormal right-handed camera basis `(right, up, eye_dir)` in Z-up world coordinates,
     /// where `eye_dir` points from the model origin toward the camera (`right × up = eye_dir`).
     pub(crate) fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
-        let cy = self.yaw.cos();
-        let sy = self.yaw.sin();
-        let cp = self.pitch.cos();
-        let sp = self.pitch.sin();
-        let eye_dir = [cp * cy, cp * sy, sp];
-        let right = [-sy, cy, 0.0];
-        let up = [-sp * cy, -sp * sy, cp];
-        (right, up, eye_dir)
+        viewkit::orbit_basis(self.yaw, self.pitch)
     }
 }
 
@@ -2245,7 +2682,6 @@ fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-#[cfg(test)]
 fn normalize3_f32(v: [f32; 3]) -> [f32; 3] {
     let l = dot3_f32(v, v).sqrt();
     if l > 1e-12 && l.is_finite() {
@@ -2285,6 +2721,158 @@ pub(crate) fn compute_mesh_bounds(verts: &[[f32; 3]]) -> ([f32; 3], f32) {
         }
     }
     (center, r2.sqrt().max(1e-6))
+}
+
+/// Computes the finite `(z_min, z_max)` span of 3D mesh vertices.
+pub(crate) fn compute_mesh_z_range(verts: &[[f32; 3]]) -> (f32, f32) {
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
+    for &v in verts {
+        if v[2].is_finite() {
+            z_min = z_min.min(v[2]);
+            z_max = z_max.max(v[2]);
+        }
+    }
+    if !z_min.is_finite() || !z_max.is_finite() {
+        (0.0, 1.0)
+    } else {
+        (z_min, z_max)
+    }
+}
+
+/// Computes the Z-section clipping cut plane `z_min + clip_z_frac * (z_max - z_min)`.
+/// At full extent (`clip_z_frac >= 1.0 - 1e-6`), returns `f32::INFINITY` so top-cap triangles at
+/// `z = z_max` are never culled by 1-ULP `f32` rounding.
+#[inline]
+pub(crate) fn z_clip_threshold(z_min: f32, z_max: f32, clip_z_frac: f32) -> f32 {
+    let f = clip_z_frac.clamp(0.05, 1.0);
+    if f >= 1.0 - 1e-6 {
+        return f32::INFINITY;
+    }
+    z_min + f * (z_max - z_min).max(0.0)
+}
+
+/// Returns `true` when triangle `tri`'s Z-centroid lies at or below `z_clip`.
+#[inline]
+pub(crate) fn is_tri_below_z_clip(verts: &[[f32; 3]], tri: [u32; 3], z_clip: f32) -> bool {
+    let (Some(&v0), Some(&v1), Some(&v2)) = (
+        verts.get(tri[0] as usize),
+        verts.get(tri[1] as usize),
+        verts.get(tri[2] as usize),
+    ) else {
+        return false;
+    };
+    let zc = (v0[2] + v1[2] + v2[2]) * (1.0 / 3.0);
+    zc.is_finite() && zc <= z_clip
+}
+
+fn field_min_max_f32(vals: &[f32]) -> (f32, f32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for &v in vals {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        (0.0, 1.0)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Averages the finite vertex scalar values at triangle `tri`'s three vertices.
+#[inline]
+pub(crate) fn tri_average_scalar(vertex_scalars: &[f32], tri: [u32; 3]) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut cnt = 0.0_f32;
+    for idx in tri {
+        if let Some(&s) = vertex_scalars.get(idx as usize)
+            && s.is_finite()
+        {
+            sum += s;
+            cnt += 1.0;
+        }
+    }
+    if cnt > 0.0 { sum / cnt } else { 0.0 }
+}
+
+/// Evaluates the Turbo colormap in sRGB for a scalar value normalized to `[s_min, s_max]`.
+#[inline]
+pub(crate) fn scalar_to_turbo_rgba(val: f32, s_min: f32, s_max: f32, alpha: u8) -> [u8; 4] {
+    let span = s_max - s_min;
+    let t = if val.is_finite() && span.abs() > 1e-12 {
+        ((val - s_min) / span).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let rgb = omp::colormap::eval_srgb(omp::colormap::Colormap::Turbo, t as f64);
+    [
+        (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        alpha,
+    ]
+}
+
+fn format_3d_scalar_title(label: &str, unit: &str) -> String {
+    let l = label.trim();
+    let u = unit.trim();
+    match (l.is_empty(), u.is_empty()) {
+        (false, false) => format!("{l} [{u}]"),
+        (false, true) => l.to_string(),
+        (true, false) => format!("Field [{u}]"),
+        (true, true) => "Field".to_string(),
+    }
+}
+
+/// Averages `vertex_normals` across triangle `tri`'s 3 vertices when valid, falling back to `face_normal`.
+pub(crate) fn resolve_tri_normal_3d(
+    face_normal: [f32; 3],
+    tri: [u32; 3],
+    vertex_normals: &[[f32; 3]],
+) -> [f32; 3] {
+    let mut sum = [0.0_f32; 3];
+    let mut valid = 0usize;
+    for idx in tri {
+        if let Some(&vn) = vertex_normals.get(idx as usize)
+            && vn[0].is_finite()
+            && vn[1].is_finite()
+            && vn[2].is_finite()
+            && dot3_f32(vn, vn) > 1e-12
+        {
+            sum[0] += vn[0];
+            sum[1] += vn[1];
+            sum[2] += vn[2];
+            valid += 1;
+        }
+    }
+    if valid > 0 && dot3_f32(sum, sum) > 1e-12 {
+        normalize3_f32(sum)
+    } else {
+        face_normal
+    }
+}
+
+#[inline]
+fn resolve_vert_normal_3d(
+    v_idx: usize,
+    fallback: [f32; 3],
+    vertex_normals: &[[f32; 3]],
+) -> [f32; 3] {
+    if let Some(&vn) = vertex_normals.get(v_idx)
+        && vn[0].is_finite()
+        && vn[1].is_finite()
+        && vn[2].is_finite()
+    {
+        let n2 = dot3_f32(vn, vn);
+        if n2 > 1e-12 {
+            let inv = 1.0 / n2.sqrt();
+            return [vn[0] * inv, vn[1] * inv, vn[2] * inv];
+        }
+    }
+    fallback
 }
 
 /// Pre-normalized camera-space key light direction (`normalize([0.45, 0.55, 0.70])`).
@@ -2334,31 +2922,6 @@ fn precompute_mesh_topology(
     (face_normals, edges)
 }
 
-#[inline]
-fn project_point_3d_with_basis(
-    p: [f32; 3],
-    center: [f32; 3],
-    inv_r: f32,
-    basis: ([f32; 3], [f32; 3], [f32; 3]),
-    half_zoom: f32,
-    vp_center: Pos2,
-) -> [f32; 3] {
-    let (right, up, eye_dir) = basis;
-    let q = [
-        (p[0] - center[0]) * inv_r,
-        (p[1] - center[1]) * inv_r,
-        (p[2] - center[2]) * inv_r,
-    ];
-    let cx = dot3_f32(q, right);
-    let cy = dot3_f32(q, up);
-    let cz = dot3_f32(q, eye_dir);
-    let cam_dist = 3.2_f32;
-    let depth = (cam_dist - cz).max(0.25);
-    let persp = cam_dist / depth;
-    let scale = half_zoom * persp;
-    [vp_center.x + cx * scale, vp_center.y - cy * scale, cz]
-}
-
 /// Projects a world-space 3D vertex into viewport screen coordinates `[screen_x, screen_y, z_cam]`,
 /// where larger `z_cam` is closer to the camera for painter's-algorithm depth sorting.
 #[cfg(test)]
@@ -2372,25 +2935,32 @@ pub(crate) fn project_point_3d(
     let inv_r = 1.0 / radius.max(1e-6);
     let half = 0.42 * viewport.width().min(viewport.height()).max(1.0);
     let half_zoom = half * cam.zoom.max(0.05);
-    project_point_3d_with_basis(p, center, inv_r, cam.basis(), half_zoom, viewport.center())
+    viewkit::OrbitProjection::perspective(
+        cam.yaw,
+        cam.pitch,
+        center,
+        inv_r,
+        3.2,
+        half_zoom,
+        viewport.center(),
+    )
+    .project_clamped(p, 0.25)
 }
 
 #[inline]
-fn shade_unit_normal_3d(
+fn shade_unit_normal_signed_3d(
     unit_normal_world: [f32; 3],
+    flip: bool,
     base_rgba: [u8; 4],
     basis: ([f32; 3], [f32; 3], [f32; 3]),
 ) -> Color32 {
     let (right, up, eye_dir) = basis;
-    let mut n_cam = [
-        dot3_f32(unit_normal_world, right),
-        dot3_f32(unit_normal_world, up),
-        dot3_f32(unit_normal_world, eye_dir),
+    let s = if flip { -1.0_f32 } else { 1.0_f32 };
+    let n_cam = [
+        dot3_f32(unit_normal_world, right) * s,
+        dot3_f32(unit_normal_world, up) * s,
+        dot3_f32(unit_normal_world, eye_dir) * s,
     ];
-    // Two-sided illumination so thin shells and TPMS sheets stay readable from both sides.
-    if n_cam[2] < 0.0 {
-        n_cam = [-n_cam[0], -n_cam[1], -n_cam[2]];
-    }
     let key = dot3_f32(n_cam, KEY_DIR).max(0.0);
     let fill = dot3_f32(n_cam, FILL_DIR).max(0.0);
     let rim = (1.0 - n_cam[2].clamp(0.0, 1.0)).powi(2) * 0.12;
@@ -2403,6 +2973,16 @@ fn shade_unit_normal_3d(
     };
     let scale_c = |c: u8| ((c as f32 * lit).round().clamp(0.0, 255.0)) as u8;
     Color32::from_rgba_unmultiplied(scale_c(r0), scale_c(g0), scale_c(b0), a0)
+}
+
+#[inline]
+fn shade_unit_normal_3d(
+    unit_normal_world: [f32; 3],
+    base_rgba: [u8; 4],
+    basis: ([f32; 3], [f32; 3], [f32; 3]),
+) -> Color32 {
+    let flip = dot3_f32(unit_normal_world, basis.2) < 0.0;
+    shade_unit_normal_signed_3d(unit_normal_world, flip, base_rgba, basis)
 }
 
 /// Computes two-sided Lambert + key/fill/rim shaded color for a triangle face normal in world space.
@@ -2846,50 +3426,17 @@ pub(crate) fn auto_ramp_for_field(field_key: &str) -> ResolvedRamp {
     }
 }
 
-/// Samples a clean Viridis, Plasma, or Coolwarm color ramp at normalized `t in [0, 1]`.
+/// Samples a Viridis, Plasma, or Coolwarm color ramp at normalized `t in [0, 1]`,
+/// delegating to the shared [`omp::colormap`] LUTs.
 #[allow(dead_code)]
 pub(crate) fn sample_ramp(ramp: ResolvedRamp, t: f32) -> Color32 {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    const VIRIDIS: [[u8; 3]; 6] = [
-        [68, 1, 84],
-        [65, 68, 135],
-        [42, 120, 142],
-        [34, 168, 132],
-        [122, 209, 81],
-        [253, 231, 37],
-    ];
-    const PLASMA: [[u8; 3]; 6] = [
-        [13, 8, 135],
-        [106, 0, 168],
-        [177, 42, 144],
-        [225, 100, 98],
-        [252, 166, 54],
-        [240, 249, 33],
-    ];
-    const COOLWARM: [[u8; 3]; 5] = [
-        [59, 76, 192],
-        [125, 160, 240],
-        [221, 221, 221],
-        [235, 130, 100],
-        [180, 4, 38],
-    ];
-    match ramp {
-        ResolvedRamp::Viridis => sample_lut(&VIRIDIS, t),
-        ResolvedRamp::Plasma => sample_lut(&PLASMA, t),
-        ResolvedRamp::Coolwarm => sample_lut(&COOLWARM, t),
-    }
-}
-
-#[allow(dead_code)]
-fn sample_lut(stops: &[[u8; 3]], t: f32) -> Color32 {
-    let n = stops.len() - 1;
-    let scaled = t * n as f32;
-    let i = (scaled.floor() as usize).min(n - 1);
-    let f = (scaled - i as f32).clamp(0.0, 1.0);
-    let a = stops[i];
-    let b = stops[i + 1];
-    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
-    Color32::from_rgb(lerp(a[0], b[0]), lerp(a[1], b[1]), lerp(a[2], b[2]))
+    let cmap = match ramp {
+        ResolvedRamp::Viridis => omp::colormap::Colormap::Viridis,
+        ResolvedRamp::Plasma => omp::colormap::Colormap::Plasma,
+        ResolvedRamp::Coolwarm => omp::colormap::Colormap::Coolwarm,
+    };
+    let [r, g, b] = omp::colormap::eval_rgb(cmap, t as f64);
+    Color32::from_rgb(r, g, b)
 }
 
 /// Visual stroke styling for an extracted [`ContourPoly`] region.
@@ -3310,6 +3857,7 @@ mod tests {
             overlay_key: "Primary".to_string(),
             cmap: Colormap::Viridis,
             log_scale: false,
+            smooth_texture: true,
             lo_bits: 0.0_f64.to_bits(),
             hi_bits: 1.0_f64.to_bits(),
             nx: 16,
@@ -3324,6 +3872,23 @@ mod tests {
             7,
             "Primary",
             Colormap::Viridis,
+            false,
+            true,
+            0.0_f64.to_bits(),
+            1.0_f64.to_bits(),
+            16,
+            16,
+            256,
+            1,
+            2
+        ));
+        assert!(!key.matches(
+            42,
+            3,
+            7,
+            "Primary",
+            Colormap::Viridis,
+            false,
             false,
             0.0_f64.to_bits(),
             1.0_f64.to_bits(),
@@ -3340,6 +3905,7 @@ mod tests {
             "stress",
             Colormap::Viridis,
             false,
+            true,
             0.0_f64.to_bits(),
             1.0_f64.to_bits(),
             16,
@@ -3348,5 +3914,69 @@ mod tests {
             1,
             2
         ));
+    }
+
+    #[test]
+    fn scalar_3d_coloring_smooth_normals_and_z_clipping_behave_consistently() {
+        // Two stacked horizontal triangles at z = 0.2 and z = 0.8.
+        let verts = [
+            [0.0_f32, 0.0, 0.2],
+            [1.0, 0.0, 0.2],
+            [0.0, 1.0, 0.2],
+            [0.0, 0.0, 0.8],
+            [1.0, 0.0, 0.8],
+            [0.0, 1.0, 0.8],
+        ];
+        let tri_low = [0u32, 1, 2];
+        let tri_high = [3u32, 4, 5];
+
+        let (z_min, z_max) = compute_mesh_z_range(&verts);
+        assert!((z_min - 0.2).abs() < 1e-6);
+        assert!((z_max - 0.8).abs() < 1e-6);
+
+        // Unclipped (1.0) keeps both triangles; 50% clip (z <= 0.5) culls only the upper triangle.
+        let z_full = z_clip_threshold(z_min, z_max, 1.0);
+        assert!(is_tri_below_z_clip(&verts, tri_low, z_full));
+        assert!(is_tri_below_z_clip(&verts, tri_high, z_full));
+        let z_half = z_clip_threshold(z_min, z_max, 0.5);
+        assert!((z_half - 0.5).abs() < 1e-6);
+        assert!(is_tri_below_z_clip(&verts, tri_low, z_half));
+        assert!(!is_tri_below_z_clip(&verts, tri_high, z_half));
+
+        // Smooth vertex-normal averaging overrides flat face normal when present, and falls back when empty.
+        let flat_n = [0.0_f32, 0.0, 1.0];
+        let vnormals = [
+            [0.0_f32, 0.6, 0.8],
+            [0.0, 0.6, 0.8],
+            [0.0, 0.6, 0.8],
+        ];
+        let resolved = resolve_tri_normal_3d(flat_n, tri_low, &vnormals);
+        assert!((resolved[1] - 0.6).abs() < 1e-5 && (resolved[2] - 0.8).abs() < 1e-5);
+        assert_eq!(resolve_tri_normal_3d(flat_n, tri_low, &[]), flat_n);
+
+        // Physics scalar averaging + Turbo colormap shading distinguishes low, mid, and high values.
+        let scalars = [10.0_f32, 20.0, 30.0, 180.0, 200.0, 220.0];
+        let s_low = tri_average_scalar(&scalars, tri_low);
+        let s_high = tri_average_scalar(&scalars, tri_high);
+        assert!((s_low - 20.0).abs() < 1e-5);
+        assert!((s_high - 200.0).abs() < 1e-5);
+        let rgba_low = scalar_to_turbo_rgba(s_low, 10.0, 220.0, 255);
+        let rgba_mid = scalar_to_turbo_rgba(115.0, 10.0, 220.0, 255);
+        let rgba_high = scalar_to_turbo_rgba(s_high, 10.0, 220.0, 255);
+        assert_ne!(rgba_low, rgba_high);
+        assert_ne!(rgba_low, rgba_mid);
+        // Turbo low is cool blue-dominant; high is warm red-dominant.
+        assert!(rgba_low[2] > rgba_low[0]);
+        assert!(rgba_high[0] > rgba_high[2]);
+        // Shaded scalar color remains visible and respects lighting direction.
+        let cam = OrbitCam3D {
+            yaw: DEFAULT_YAW,
+            pitch: DEFAULT_PITCH,
+            zoom: 1.0,
+        };
+        let shaded_high = shade_triangle_3d(resolved, rgba_high, &cam);
+        assert!(shaded_high.r() > shaded_high.b() && shaded_high.a() == 255);
+        assert_eq!(format_3d_scalar_title("von Mises", "MPa"), "von Mises [MPa]");
+        assert_eq!(format_3d_scalar_title("Density", ""), "Density");
     }
 }

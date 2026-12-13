@@ -1188,6 +1188,7 @@ pub fn show_solidcraft_cad_ui(ui: &mut egui::Ui, d: &mut Doc, out: &mut EditorOu
                     hint: Some(String::new()),
                     ..Default::default()
                 };
+                view3d.apply_project_materials(project);
                 view3d.show(ui, vis_slice, snap_ref, &opts)
             };
             geom_nav::gizmo_draw(ui, &mut sc.nav, rect);

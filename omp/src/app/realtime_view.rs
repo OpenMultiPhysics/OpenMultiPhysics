@@ -213,6 +213,7 @@ impl RealtimeView {
         self.live_mag = None;
         self.live_mag_3d = None;
 
+        self.view3d.apply_project_materials(&project);
         let wake_ctx = ctx.clone();
         let wake: Box<dyn Fn() + Send> = Box::new(move || wake_ctx.request_repaint());
         let (cmd, rx, stop_flag) = omp::realtime::spawn_realtime(project, case, wake);

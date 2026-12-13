@@ -107,24 +107,25 @@ pub struct PanelInfo<'a> {
     pub note: Option<&'a str>,
 }
 
-/// One line about the running preset: preset, tracing tier, geometry path, samples, frame time, convergence.
+/// Fixed-column status line for the running preset (monospace-aligned so rapidly updating values
+/// never shift neighboring fields horizontally).
 pub fn status_line(preset: LivePreset, s: &LiveStatus) -> String {
-    let mut parts = vec![preset_name(preset).to_string()];
-    if !s.tier.is_empty() {
-        parts.push(s.tier.clone());
-    }
-    if !s.geometry_path.is_empty() {
-        parts.push(s.geometry_path.clone());
-    }
-    parts.push(format!("{} spp", s.spp));
-    parts.push(format!("{:.1} ms", s.frame_ms));
-    if s.resolution_scale < 0.995 {
-        parts.push(format!("{:.0}% res", s.resolution_scale * 100.0));
-    }
-    if s.converged {
-        parts.push("converged".into());
-    }
-    parts.join(" · ")
+    let preset_col = format!("{:<11}", preset_name(preset));
+    let tier_col = format!("{:<2}", s.tier);
+    let geom_col = if s.geometry_path.len() > 16 {
+        let mut end = 16;
+        while end > 0 && !s.geometry_path.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{:<16}", &s.geometry_path[..end])
+    } else {
+        format!("{:<16}", s.geometry_path)
+    };
+    let spp_col = format!("{:>4} spp", s.spp);
+    let ms_col = format!("{:>5.1} ms", s.frame_ms);
+    let res_col = format!("{:>3.0}% res", (s.resolution_scale * 100.0).clamp(1.0, 100.0));
+    let conv_col = if s.converged { "converged" } else { "refining " };
+    format!("{preset_col} | {tier_col} | {geom_col} | {spp_col} | {ms_col} | {res_col} | {conv_col}")
 }
 
 /// Unified user-facing label for a [`ColorMode`] shared across live render settings and render export.

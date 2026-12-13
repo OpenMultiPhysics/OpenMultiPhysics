@@ -436,28 +436,11 @@ pub const RLT_QUANTITY_PRESETS: &[(&str, &str)] = &[
     ("flux density", "Flux density"),
 ];
 
-/// Turbo-inspired colormap for the Schematic RLT Contour Overlay:
-/// `0.0 -> blue`, `0.33 -> cyan/green`, `0.66 -> amber`, `1.0 -> crimson`.
+/// Blue -> cyan -> green -> yellow -> red colormap for the Schematic RLT Contour Overlay,
+/// backed by the shared [`omp::colormap::Colormap::Default`] LUT.
 fn rlt_colormap(t: f32) -> Color32 {
-    const STOPS: [(f32, [f32; 3]); 4] = [
-        (0.00, [42.0, 110.0, 232.0]),  // vivid blue
-        (0.33, [34.0, 190.0, 148.0]),  // cyan / green
-        (0.66, [242.0, 172.0, 38.0]),  // amber
-        (1.00, [216.0, 46.0, 62.0]),   // crimson
-    ];
-    let t = t.clamp(0.0, 1.0);
-    for w in STOPS.windows(2) {
-        let (t0, c0) = w[0];
-        let (t1, c1) = w[1];
-        if t <= t1 {
-            let f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
-            let r = (c0[0] + (c1[0] - c0[0]) * f).round() as u8;
-            let g = (c0[1] + (c1[1] - c0[1]) * f).round() as u8;
-            let b = (c0[2] + (c1[2] - c0[2]) * f).round() as u8;
-            return Color32::from_rgb(r, g, b);
-        }
-    }
-    Color32::from_rgb(216, 46, 62)
+    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Default, t as f64);
+    Color32::from_rgb(r, g, b)
 }
 
 /// High-contrast text color (dark ink or white) over a colored badge fill.

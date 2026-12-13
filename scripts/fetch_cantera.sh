@@ -120,5 +120,35 @@ esac
 "$INST" create -y -p "$(native "$DEST")" --override-channels -c conda-forge \
   "libcantera-devel=$CT_VER" "${BLAS[@]}"
 
+# Copy each installed package's info/licenses into $DEST/conda-licenses/<stem> so a cached
+# build/cantera environment (without the external micromamba pkgs/ cache) retains its license texts.
+mkdir -p "$DEST/conda-licenses"
+LIC_COUNT=0
+for meta in "$DEST"/conda-meta/*.json; do
+  [ -f "$meta" ] || continue
+  stem="$(basename "$meta" .json)"
+  pkg_dir="$(sed -n 's/.*"extracted_package_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" | head -1 | sed 's|\\\\|/|g')"
+  lic_src=""
+  for cand in \
+    "$pkg_dir" \
+    "${CONDA_PKGS_DIRS:+$CONDA_PKGS_DIRS/$stem}" \
+    "${MAMBA_ROOT_PREFIX:+$MAMBA_ROOT_PREFIX/pkgs/$stem}" \
+    "$HOME/micromamba/pkgs/$stem" \
+    "$HOME/.local/share/mamba/pkgs/$stem" \
+    "$HOME/AppData/Roaming/mamba/pkgs/$stem" \
+    "$HOME/AppData/Local/mamba/pkgs/$stem"; do
+    if [ -n "$cand" ] && [ -d "$cand/info/licenses" ]; then
+      lic_src="$cand/info/licenses"
+      break
+    fi
+  done
+  if [ -n "$lic_src" ]; then
+    mkdir -p "$DEST/conda-licenses/$stem"
+    cp -R "$lic_src/." "$DEST/conda-licenses/$stem/"
+    LIC_COUNT=$((LIC_COUNT + 1))
+  fi
+done
+echo "== saved conda-forge license texts for $LIC_COUNT packages in $DEST/conda-licenses"
+
 have_layout || { echo "Cantera layout check failed under $PREFIX (include/cantera, lib/libcantera.a, share/cantera/data)" >&2; layout_report; exit 1; }
 publish

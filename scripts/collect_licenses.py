@@ -125,7 +125,10 @@ def copy_file(src, dst_dir, name=None):
 # each returns (origin, version, license id, number of license files copied) or None
 
 def conda_license_dir(record, env, stem):
-    """info/licenses of the extracted package of a conda-meta record, in the package cache of conda / micromamba."""
+    """info/licenses of the extracted package of a conda-meta record (saved inside env/conda-licenses or in the pkgs cache)."""
+    saved = os.path.join(env, "conda-licenses", stem)
+    if os.path.isdir(saved):
+        return saved
     caches = [os.environ.get("CONDA_PKGS_DIRS")]
     for root in (os.environ.get("MAMBA_ROOT_PREFIX"), os.environ.get("CONDA"), os.path.join(env, "..", ".."),
                  "~/micromamba", "~/.local/share/mamba", "~/AppData/Roaming/mamba"):

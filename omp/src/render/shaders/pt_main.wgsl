@@ -230,6 +230,19 @@ struct Result {
     clipped: bool,
 }
 
+// Deferred secondary path continuation queued from a primary hit so `trace_bounce` has a single
+// call site in `radiance` (avoids 11x inlining blow-up in SPIR-V / NIR / LLVM shader compilers).
+struct BounceJob {
+    o: vec3<f32>,
+    d: vec3<f32>,
+    beta: vec3<f32>,
+    eta_scale: f32,
+    medium: vec3<f32>,
+    prev_delta: bool,
+    prev_pdf: f32,
+    diffuse_depth: u32,
+}
+
 // The volume/foreground in front of the surface (or of the background) over a sample: display-referred radiance `l`
 // and its transmittance `tr`.
 fn vol_composite(r: Result, l: vec3<f32>, tr: f32) -> Result {
@@ -668,6 +681,8 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
         }
 
         let u = rand4(px, sidx, 64u * passes, seed);
+        var b_jobs: array<BounceJob, 3>;
+        var n_jobs = 0u;
         if (!opaque_hit) {
             // Semi-transparent shaded layer (e.g., shaded cut slice / isosurface / translucent CAD):
             // direct illumination is deterministic; indirect bounce is traced for significant layers.
@@ -687,7 +702,8 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                     let wi_w = to_world(bs, g.wi);
                     let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
                     let b_col = select(vec3<f32>(1.0), alb, g.wi.z < 0.0) * g.w;
-                    l_sum += trace_bounce(px, sidx, o_b, wi_w, b_col, g.eta2, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
+                    b_jobs[n_jobs] = BounceJob(o_b, wi_w, b_col, g.eta2, vec3<f32>(0.0), true, 1.0, 0u);
+                    n_jobs += 1u;
                 } else if (do_diel) {
                     let eta = select(1.0 / mat.ior, mat.ior, s.front);
                     let ecomp = diel_albedo(mat, s.front, wo_l.z);
@@ -695,17 +711,127 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
                     if (ds.ok) {
                         let wi_w = to_world(bs, ds.wi);
                         let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
-                        l_sum += trace_bounce(px, sidx, o_b, wi_w, ds.w, ds.eta2, vec3<f32>(0.0), !ds.refl, ds.pdf, s.ns, select(0u, 1u, ds.refl), 1u, false, rays);
+                        b_jobs[n_jobs] = BounceJob(o_b, wi_w, ds.w, ds.eta2, vec3<f32>(0.0), !ds.refl, ds.pdf, select(0u, 1u, ds.refl));
+                        n_jobs += 1u;
                     }
                 } else {
                     let bsmp = bsdf_sample(mat_b, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
                     if (bsmp.ok) {
                         let wi_w = to_world(bs, bsmp.wi);
                         let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
-                        l_sum += trace_bounce(px, sidx, o_b, wi_w, bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, s.ns, 1u, 1u, false, rays);
+                        b_jobs[n_jobs] = BounceJob(o_b, wi_w, bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, 1u);
+                        n_jobs += 1u;
                     }
                 }
             }
+        } else if (mat.kind == 1u) {
+            // Opaque or fully covering (op == 1) primary surface: split reflection/refraction & transmissive lobes at depth == 0.
+            let eta = select(1.0 / mat.ior, mat.ior, s.front);
+            let ci = max(wo_l.z, 1.0e-6);
+            let fr = fresnel_dielectric(ci, eta);
+            if (fr > 1.0e-6) {
+                let d_r = to_world(bs, vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z));
+                let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(d_r, s.ng) > 0.0));
+                b_jobs[n_jobs] = BounceJob(o_r, d_r, vec3<f32>(fr), 1.0, vec3<f32>(0.0), true, 1.0, 0u);
+                n_jobs += 1u;
+            }
+            if (1.0 - fr > 1.0e-6) {
+                let st2 = (1.0 - ci * ci) / (eta * eta);
+                if (st2 < 1.0) {
+                    let ct = sqrt(max(1.0 - st2, 0.0));
+                    let d_t = to_world(bs, vec3<f32>(-wo_l.x / eta, -wo_l.y / eta, -ct));
+                    let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(d_t, s.ng) > 0.0));
+                    let med = select(vec3<f32>(0.0), hit_absorption(h), s.front);
+                    b_jobs[n_jobs] = BounceJob(o_t, d_t, vec3<f32>((1.0 - fr) / (eta * eta)), eta * eta, med, true, 1.0, 0u);
+                    n_jobs += 1u;
+                }
+            }
+        } else if (mat.trans > 0.0) {
+            let p_tr = (1.0 - mat.metallic) * mat.trans;
+            let w_std = 1.0 - p_tr;
+            if (w_std > 1.0e-6) {
+                var mat_std = mat;
+                mat_std.metallic = min(mat.metallic / max(1.0 - p_tr, 1.0e-6), 1.0);
+                let bsmp = bsdf_sample(mat_std, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
+                if (bsmp.ok) {
+                    let wi_w = to_world(bs, bsmp.wi);
+                    let o_s = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                    b_jobs[n_jobs] = BounceJob(o_s, wi_w, w_std * bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, 1u);
+                    n_jobs += 1u;
+                }
+            }
+            if (p_tr > 1.0e-6) {
+                let eta = select(1.0 / mat.ior, mat.ior, s.front);
+                if (is_smooth_refr) {
+                    let ci = max(wo_l.z, 1.0e-6);
+                    let fr = fresnel_dielectric(ci, eta);
+                    if (fr > 1.0e-6) {
+                        let d_r = to_world(bs, vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z));
+                        let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(d_r, s.ng) > 0.0));
+                        b_jobs[n_jobs] = BounceJob(o_r, d_r, vec3<f32>(p_tr * fr), 1.0, vec3<f32>(0.0), true, 1.0, 0u);
+                        n_jobs += 1u;
+                    }
+                    if (1.0 - fr > 1.0e-6) {
+                        let st2 = (1.0 - ci * ci) / (eta * eta);
+                        if (st2 < 1.0) {
+                            let ct = sqrt(max(1.0 - st2, 0.0));
+                            let d_t = to_world(bs, vec3<f32>(-wo_l.x / eta, -wo_l.y / eta, -ct));
+                            let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(d_t, s.ng) > 0.0));
+                            b_jobs[n_jobs] = BounceJob(o_t, d_t, alb * (p_tr * (1.0 - fr) / (eta * eta)), eta * eta, vec3<f32>(0.0), true, 1.0, 0u);
+                            n_jobs += 1u;
+                        }
+                    }
+                } else {
+                    let a = alpha_of(mat.rough);
+                    let ecomp = diel_albedo(mat, s.front, wo_l.z);
+                    let wm = sample_vndf(wo_l, a, u.xy);
+                    let c = dot(wo_l, wm);
+                    if (c > 0.0 && wo_l.z > 0.0) {
+                        let fr = fresnel_dielectric(min(c, 1.0), eta);
+                        let lo = ggx_lambda(wo_l.z, a);
+                        let g1 = 1.0 / (1.0 + lo);
+                        let dwo = g1 * ggx_d(wm.z, a) / wo_l.z;
+                        let wi_r = 2.0 * c * wm - wo_l;
+                        if (wi_r.z > 0.0 && fr > 1.0e-6) {
+                            let wi_w = to_world(bs, wi_r);
+                            let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                            let w_r = p_tr * fr * (1.0 + lo) / (1.0 + lo + ggx_lambda(wi_r.z, a)) / ecomp;
+                            let pdf_r = dwo * 0.25 * fr;
+                            b_jobs[n_jobs] = BounceJob(o_r, wi_w, vec3<f32>(w_r), 1.0, vec3<f32>(0.0), false, pdf_r, 1u);
+                            n_jobs += 1u;
+                        }
+                        let st2 = (1.0 - c * c) / (eta * eta);
+                        if (st2 < 1.0 && (1.0 - fr) > 1.0e-6) {
+                            let ct = sqrt(1.0 - st2);
+                            let wi_t = -wo_l / eta + (c / eta - ct) * wm;
+                            if (wi_t.z < 0.0) {
+                                let wi_w = to_world(bs, wi_t);
+                                let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                                let g2_g1 = (1.0 + lo) / (1.0 + lo + ggx_lambda(max(-wi_t.z, 1.0e-7), a));
+                                let w_t = alb * (p_tr * (1.0 - fr) * g2_g1 / (ecomp * eta * eta));
+                                b_jobs[n_jobs] = BounceJob(o_t, wi_w, w_t, eta * eta, vec3<f32>(0.0), true, 1.0, 0u);
+                                n_jobs += 1u;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let bsmp = bsdf_sample(mat, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
+            if (bsmp.ok) {
+                let wi_w = to_world(bs, bsmp.wi);
+                let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
+                b_jobs[n_jobs] = BounceJob(o_b, wi_w, bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, 1u);
+                n_jobs += 1u;
+            }
+        }
+
+        for (var ji = 0u; ji < n_jobs; ji++) {
+            let jb = b_jobs[ji];
+            l_sum += trace_bounce(px, sidx, jb.o, jb.d, jb.beta, jb.eta_scale, jb.medium, jb.prev_delta, jb.prev_pdf, s.ns, jb.diffuse_depth, 1u, false, rays);
+        }
+
+        if (!opaque_hit) {
             var layer_rgb = l_sum * F.light.z;
             if (prim_cmap) {
                 let s_val = F.light.z * lum(l_sum);
@@ -728,100 +854,6 @@ fn radiance(px: vec2<u32>, o_in: vec3<f32>, d_in: vec3<f32>, sidx: u32, rays: pt
             passes += 1u;
             o = offset_ray(s.p, -s.ng);
             continue;
-        }
-
-        // Opaque or fully covering (op == 1) primary surface: split reflection/refraction & transmissive lobes at depth == 0.
-        if (mat.kind == 1u) {
-            let eta = select(1.0 / mat.ior, mat.ior, s.front);
-            let ci = max(wo_l.z, 1.0e-6);
-            let fr = fresnel_dielectric(ci, eta);
-            if (fr > 1.0e-6) {
-                let d_r = to_world(bs, vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z));
-                let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(d_r, s.ng) > 0.0));
-                l_sum += trace_bounce(px, sidx, o_r, d_r, vec3<f32>(fr), 1.0, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
-            }
-            if (1.0 - fr > 1.0e-6) {
-                let st2 = (1.0 - ci * ci) / (eta * eta);
-                if (st2 < 1.0) {
-                    let ct = sqrt(max(1.0 - st2, 0.0));
-                    let d_t = to_world(bs, vec3<f32>(-wo_l.x / eta, -wo_l.y / eta, -ct));
-                    let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(d_t, s.ng) > 0.0));
-                    let med = select(vec3<f32>(0.0), hit_absorption(h), s.front);
-                    l_sum += trace_bounce(px, sidx, o_t, d_t, vec3<f32>((1.0 - fr) / (eta * eta)), eta * eta, med, true, 1.0, s.ns, 0u, 1u, false, rays);
-                }
-            }
-        } else if (mat.trans > 0.0) {
-            let p_tr = (1.0 - mat.metallic) * mat.trans;
-            let w_std = 1.0 - p_tr;
-            if (w_std > 1.0e-6) {
-                var mat_std = mat;
-                mat_std.metallic = min(mat.metallic / max(1.0 - p_tr, 1.0e-6), 1.0);
-                let bsmp = bsdf_sample(mat_std, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
-                if (bsmp.ok) {
-                    let wi_w = to_world(bs, bsmp.wi);
-                    let o_s = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
-                    l_sum += trace_bounce(px, sidx, o_s, wi_w, w_std * bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, s.ns, 1u, 1u, false, rays);
-                }
-            }
-            if (p_tr > 1.0e-6) {
-                let eta = select(1.0 / mat.ior, mat.ior, s.front);
-                if (is_smooth_refr) {
-                    let ci = max(wo_l.z, 1.0e-6);
-                    let fr = fresnel_dielectric(ci, eta);
-                    if (fr > 1.0e-6) {
-                        let d_r = to_world(bs, vec3<f32>(-wo_l.x, -wo_l.y, wo_l.z));
-                        let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(d_r, s.ng) > 0.0));
-                        l_sum += trace_bounce(px, sidx, o_r, d_r, vec3<f32>(p_tr * fr), 1.0, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
-                    }
-                    if (1.0 - fr > 1.0e-6) {
-                        let st2 = (1.0 - ci * ci) / (eta * eta);
-                        if (st2 < 1.0) {
-                            let ct = sqrt(max(1.0 - st2, 0.0));
-                            let d_t = to_world(bs, vec3<f32>(-wo_l.x / eta, -wo_l.y / eta, -ct));
-                            let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(d_t, s.ng) > 0.0));
-                            l_sum += trace_bounce(px, sidx, o_t, d_t, alb * (p_tr * (1.0 - fr) / (eta * eta)), eta * eta, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
-                        }
-                    }
-                } else {
-                    let a = alpha_of(mat.rough);
-                    let ecomp = diel_albedo(mat, s.front, wo_l.z);
-                    let wm = sample_vndf(wo_l, a, u.xy);
-                    let c = dot(wo_l, wm);
-                    if (c > 0.0 && wo_l.z > 0.0) {
-                        let fr = fresnel_dielectric(min(c, 1.0), eta);
-                        let lo = ggx_lambda(wo_l.z, a);
-                        let g1 = 1.0 / (1.0 + lo);
-                        let dwo = g1 * ggx_d(wm.z, a) / wo_l.z;
-                        let wi_r = 2.0 * c * wm - wo_l;
-                        if (wi_r.z > 0.0 && fr > 1.0e-6) {
-                            let wi_w = to_world(bs, wi_r);
-                            let o_r = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
-                            let w_r = p_tr * fr * (1.0 + lo) / (1.0 + lo + ggx_lambda(wi_r.z, a)) / ecomp;
-                            let pdf_r = dwo * 0.25 * fr;
-                            l_sum += trace_bounce(px, sidx, o_r, wi_w, vec3<f32>(w_r), 1.0, vec3<f32>(0.0), false, pdf_r, s.ns, 1u, 1u, false, rays);
-                        }
-                        let st2 = (1.0 - c * c) / (eta * eta);
-                        if (st2 < 1.0 && (1.0 - fr) > 1.0e-6) {
-                            let ct = sqrt(1.0 - st2);
-                            let wi_t = -wo_l / eta + (c / eta - ct) * wm;
-                            if (wi_t.z < 0.0) {
-                                let wi_w = to_world(bs, wi_t);
-                                let o_t = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
-                                let g2_g1 = (1.0 + lo) / (1.0 + lo + ggx_lambda(max(-wi_t.z, 1.0e-7), a));
-                                let w_t = alb * (p_tr * (1.0 - fr) * g2_g1 / (ecomp * eta * eta));
-                                l_sum += trace_bounce(px, sidx, o_t, wi_w, w_t, eta * eta, vec3<f32>(0.0), true, 1.0, s.ns, 0u, 1u, false, rays);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let bsmp = bsdf_sample(mat, alb, wo_l, vec3<f32>(u.z, u.x, u.y));
-            if (bsmp.ok) {
-                let wi_w = to_world(bs, bsmp.wi);
-                let o_b = offset_ray(s.p, select(-s.ng, s.ng, dot(wi_w, s.ng) > 0.0));
-                l_sum += trace_bounce(px, sidx, o_b, wi_w, bsmp.f * (bsmp.wi.z / bsmp.pdf), 1.0, vec3<f32>(0.0), false, bsmp.pdf, s.ns, 1u, 1u, false, rays);
-            }
         }
 
         var rgb = l_sum * F.light.z;

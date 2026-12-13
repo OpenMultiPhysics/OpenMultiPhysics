@@ -25,6 +25,16 @@ on:
   push:
     tags: ["v*", "rolling"]
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Platforms to run: all, or comma-separated subset (linux-x86_64,windows-x86_64,macos-arm64)"
+        required: false
+        default: "all"
+      skip_prebuilt_cache:
+        description: "Ignore cached dist/ package & wheel artifacts and force a full rebuild"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -55,6 +65,11 @@ env:
 jobs:
   package:
     name: ${{ matrix.name }}
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == '' ||
+      contains(inputs.platforms, matrix.name)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     strategy:
@@ -75,9 +90,61 @@ jobs:
           fetch-tags: true
           submodules: true   # chrono (OpenMultiPhysics/chrono, develop); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
 
+      # ---- prebuilt package & wheel cache (reused when only CI workflows, smoke scripts or docs change) ----
+      - name: Compute build input hash
+        id: src-hash
+        run: |
+          TAG_KEY="dev"
+          case "${GITHUB_REF:-}" in
+            refs/tags/v*) TAG_KEY="${GITHUB_REF_NAME}" ;;
+            refs/tags/rolling) TAG_KEY="rolling" ;;
+          esac
+          HASH="$({
+            echo "tag=${TAG_KEY}"
+            echo "profile=${OMP_PROFILE}"
+            git rev-parse HEAD:chrono HEAD:solidcraft 2>/dev/null || true
+            git ls-tree -r HEAD -- \
+              Cargo.toml Cargo.lock .cargo/config.toml \
+              omp cad lbm mpm vbd wbm omp-fmu pyomp web assets licenses \
+              LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md \
+              scripts/package.sh scripts/repair_pyomp_wheel.py scripts/collect_licenses.py \
+              scripts/fetch_chrono.sh scripts/fetch_cantera.sh scripts/fetch_ffmpeg.sh \
+              scripts/fetch_occt_windows.sh scripts/bridge_dir.sh scripts/web_licenses.sh
+          } | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
+          echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+          echo "build input hash (${TAG_KEY}): ${HASH}"
+
+      - name: Restore prebuilt package and wheel cache
+        if: ${{ inputs.skip_prebuilt_cache != true }}
+        id: prebuilt-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: |
+            dist/OpenMultiPhysics-*
+            dist/*.tar.gz
+            dist/*.zip
+            dist/wheels
+            dist/omp-web
+          key: prebuilt-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.hash }}
+
+      - name: Prebuilt cache status
+        run: |
+          if [ "${{ steps.prebuilt-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "::notice::Reusing cached package and pyomp wheel for ${{ matrix.name }} (build inputs unchanged); skipping compile & package steps"
+            ls -la dist dist/wheels 2>/dev/null || true
+          else
+            echo "Prebuilt cache miss for ${{ matrix.name }}; running full build"
+          fi
+
       # ---- system dependencies ----------------------------------------------------------------
+      - name: Dependencies (Linux, runtime only for cached package)
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+
       - name: Dependencies (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build lld libeigen3-dev patchelf pkg-config \
@@ -111,7 +178,7 @@ jobs:
           fi
 
       - name: Dependencies (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           # libomp: OpenMP runtime of the prebuilt Chrono (Chrono::Multicore), bundled into the package
           # hdf5: C++ library of Chrono::FSI-TDPF, bundled into the package
@@ -119,27 +186,27 @@ jobs:
           echo "OMP_OCC_DIR=$(brew --prefix opencascade)/lib/cmake/opencascade" >> "$GITHUB_ENV"
 
       - name: Dependencies (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/vcpkg-cache"
           echo "VCPKG_DEFAULT_BINARY_CACHE=$(cygpath -w "$RUNNER_TEMP/vcpkg-cache")" >> "$GITHUB_ENV"
           echo "CMAKE_TOOLCHAIN_FILE=$(cygpath -m "$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake")" >> "$GITHUB_ENV"
 
       - name: Cache vcpkg binaries (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: WarpBuilds/cache@v2
         with:
           path: ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-${{ matrix.name }}-eigen3-v2
 
       - name: Install Eigen with vcpkg (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 --triplet x64-windows
 
       # Intel oneMKL for Chrono::PardisoMKL (conda-forge package: headers, import libs, DLLs, CMake config)
       - name: Install oneMKL (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: mkl
@@ -149,7 +216,7 @@ jobs:
           init-shell: none
 
       - name: Configure oneMKL (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           MKL="$(cygpath -m "$RUNNER_TEMP/micromamba/envs/mkl/Library")"
           [ -f "$MKL/lib/cmake/mkl/MKLConfig.cmake" ] || { echo "::error::MKLConfig.cmake not found under $MKL"; ls "$MKL/lib" | head -30; exit 1; }
@@ -159,7 +226,7 @@ jobs:
 
       # Prebuilt OpenCASCADE from the official OCCT release (building it via vcpkg takes ~1 h)
       - name: Cache prebuilt OpenCASCADE (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         id: occt-cache
         uses: WarpBuilds/cache@v2
         with:
@@ -167,7 +234,7 @@ jobs:
           key: occt-${{ matrix.name }}-${{ hashFiles('scripts/fetch_occt_windows.sh') }}
 
       - name: Fetch prebuilt OpenCASCADE (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           if [ "${{ steps.occt-cache.outputs.cache-hit }}" != "true" ]; then
             scripts/fetch_occt_windows.sh "$RUNNER_TEMP/occt"
@@ -181,7 +248,7 @@ jobs:
           fi
 
       - name: MSVC environment (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -189,20 +256,24 @@ jobs:
       # The bash shell puts Git's /usr/bin first on PATH, and its GNU `link.exe` (a coreutils
       # hard-link tool) shadows MSVC's linker, so rustc fails with "extra operand ...". Remove it.
       - name: Remove Git's link.exe shadowing the MSVC linker (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           rm -f "/usr/bin/link.exe"
           which -a link || true
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         with:
           key: ${{ matrix.name }}
           cache-provider: warpbuild
+          cache-on-failure: true
 
       # ---- Project Chrono: prebuilt release package only (no build from source) --------------------
       - name: Fetch prebuilt Chrono package
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -233,15 +304,18 @@ jobs:
       # dependencies (fmt, yaml-cpp, SUNDIALS, HDF5, OpenBLAS), cached via WarpBuilds/cache.
       # scripts/fetch_cantera.sh is idempotent and sets OMP_CANTERA_DIR for the later steps.
       - name: Cache prebuilt Cantera
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: WarpBuilds/cache@v2
         with:
           path: build/cantera
           key: cantera-${{ matrix.name }}-3.2.0-${{ hashFiles('scripts/fetch_cantera.sh') }}
 
       - name: Fetch prebuilt Cantera
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: scripts/fetch_cantera.sh
 
       - name: Cantera status
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           D="${OMP_CANTERA_DIR:-build/cantera}"
           echo "OMP_CANTERA_DIR=${OMP_CANTERA_DIR:-<unset, using build/cantera>}"
@@ -259,6 +333,7 @@ jobs:
       # library the prebuilt Chrono was linked against (soname on Linux; the DLL names do not change with the version).
       # Two HDF5 versions in one Linux process would share their symbols, so no other copy is used there.
       - name: Verify HDF5 runtime of Chrono::FSI-TDPF
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           CHRONO="${OMP_CHRONO_DIR:-$PWD/build/chrono}"
           CANTERA="${OMP_CANTERA_DIR:-$PWD/build/cantera}"
@@ -293,6 +368,7 @@ jobs:
       # macOS runners have 28 GB RAM / 12 vCPU, so build --lib first and link each binary sequentially with full
       # 12-core ThinLTO parallelism to avoid swapping.
       - name: Build omp (dist)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
             cargo build --profile dist -p omp --lib --locked
@@ -306,7 +382,7 @@ jobs:
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
       # Only when the crate exists (guarded by file); built once, on Linux. `trunk` bundles it when web/index.html exists.
       - name: Build web portal (wasm32)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         env:
           RUSTFLAGS: ""
         run: |
@@ -317,13 +393,13 @@ jobs:
           ls -la target/wasm32-unknown-unknown/release/*.wasm
 
       - name: Install trunk (web portal)
-        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: trunk
 
       - name: Bundle web portal (trunk)
-        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         working-directory: web
         env:
           RUSTFLAGS: ""
@@ -331,7 +407,7 @@ jobs:
 
       # The .wasm bundles the egui fonts (SIL OFL 1.1, Ubuntu Font Licence) and many crates: ship their notices with it
       - name: Add licenses to the web portal
-        if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           scripts/web_licenses.sh dist/omp-web
           for f in LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md RUST_CRATES.txt licenses/fonts/OFL.txt licenses/fonts/UFL.txt; do
@@ -350,6 +426,7 @@ jobs:
       # The bridge directory of THIS build: a restored build cache can hold older omp-<hash> build directories whose
       # CMakeCache.txt / libraries would give a wrong answer (scripts/bridge_dir.sh asks cargo which one is current).
       - name: Verify CAD import, multicore and sparse direct solver are enabled
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           BRIDGE="$(scripts/bridge_dir.sh)"
           echo "bridge build directory: $BRIDGE"
@@ -363,6 +440,7 @@ jobs:
           echo "CAD import, Chrono::Multicore, Chrono::FSI-TDPF and sparse direct solver enabled"
 
       - name: Verify Cantera is linked into the bridge
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           BRIDGE="$(scripts/bridge_dir.sh)"
           CACHE="$BRIDGE/CMakeCache.txt"
@@ -380,6 +458,7 @@ jobs:
       # the workspace's +crt-static (.cargo/config.toml). Build omp-lbm with the dynamic CRT (/MD); the
       # MSVC runtime DLLs are already bundled in lib/runtime and put on PATH by omp::platform::init().
       - name: Build omp-lbm (dist)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
             RUSTFLAGS="-C target-feature=-crt-static" cargo build --profile dist -p lbm --bin omp-lbm --locked
@@ -388,6 +467,7 @@ jobs:
           fi
 
       - name: Verify omp-lbm --selftest
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         timeout-minutes: 5
         run: |
           BIN=./target/dist/omp-lbm
@@ -422,23 +502,27 @@ jobs:
       # Same environment as the omp build, so cargo reuses the omp library and the bridge. The package script bundles it
       # into lib/fmu (OMP_REQUIRE_FMU). Windows: static C runtime like the executables, the bridge DLLs are delay-loaded.
       - name: Build omp-fmu (dist)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: cargo build --profile dist -p omp-fmu --locked
 
       # ---- ffmpeg for the MP4 export of the animations -----------------------------------------------
       # LGPL build of the stand-alone program (Linux / Windows: BtbN static build; macOS: built from source, VideoToolbox
       # H.264), bundled into lib/ffmpeg by package.sh; scripts/fetch_ffmpeg.sh refuses GPL / nonfree builds
       - name: Cache ffmpeg
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         uses: WarpBuilds/cache@v2
         with:
           path: build/ffmpeg
           key: ffmpeg-${{ matrix.name }}-${{ hashFiles('scripts/fetch_ffmpeg.sh') }}
 
       - name: Fetch ffmpeg (MP4 export)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: scripts/fetch_ffmpeg.sh
 
       # assembles dist/<package> (libraries grouped below lib/, macOS: .app), then smoke-tests the packaged omp-cli with
       # only the bundled libraries, including `omp-cli info --require-cantera --require-lbm`, and `lib/lbm/omp-lbm` (HELLO, DEVICES)
       - name: Package
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: scripts/package.sh
 
       # the package must carry its license, the third-party notices, the license texts and the documentation
@@ -466,6 +550,42 @@ jobs:
           ls "$PKG"/lib/fmu/ | grep -Eq '^(lib)?omp_fmu\.(so|dylib|dll)$' || { echo "::error::lib/fmu has no omp-fmu library"; ls -la "$PKG/lib/fmu"; exit 1; }
           echo "packaged: $(ls "$PKG" | tr '\n' ' ')"
 
+      # ---- pyomp: self-contained abi3 wheel ------------------------------------------------------------------------
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # maturin builds pyomp/_native against the same bridge and Chrono as the executables (the build script reads
+      # DEP_OMP_BRIDGE_*); scripts/repair_pyomp_wheel.py then adds the libraries and data of the package that was just
+      # assembled and replaces the build tree rpaths. Not auditwheel / delocate / delvewheel: they cannot repair Chrono +
+      # oneMKL + OpenCASCADE (oneMKL and Cantera dlopen libraries by name).
+      - name: Build pyomp wheel
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --upgrade pip maturin
+          # Skip maturin's built-in auditwheel/delocate on all platforms: scripts/repair_pyomp_wheel.py bundles the
+          # libraries from the assembled package and rewrites rpaths (maturin's macOS repair fails on @rpath/libgcc_s).
+          COMPAT=(--auditwheel skip)
+          [ "$RUNNER_OS" = "Linux" ] && COMPAT+=(--compatibility linux)
+          maturin build --profile dist --locked -m pyomp/Cargo.toml --out target/wheels "${COMPAT[@]}"
+          PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
+          python scripts/repair_pyomp_wheel.py --wheel "$(ls target/wheels/pyomp-*.whl | head -1)" --package "$PKG" --out dist/wheels --plat-tag auto
+          ls -la dist/wheels
+
+      # Save the assembled package, archives, web portal, and repaired wheel BEFORE running smoke / FMU checks so
+      # any later CI-only edit or smoke-test retry reuses them in ~15 s instead of recompiling for 40-60 min.
+      - name: Save prebuilt package and wheel cache
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: |
+            dist/OpenMultiPhysics-*
+            dist/*.tar.gz
+            dist/*.zip
+            dist/wheels
+            dist/omp-web
+          key: prebuilt-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.hash }}
+
       # Fast representative direct-solver smoke on the packaged omp-cli (oneMKL Pardiso on Linux/Windows, Apple
       # Accelerate on macOS) without compiling a separate ThinLTO integration test binary.
       - name: Direct solver smoke (packaged omp-cli)
@@ -482,11 +602,6 @@ jobs:
               exit 1
             fi
           done
-
-      # ---- pyomp: self-contained abi3 wheel ------------------------------------------------------------------------
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       # ---- 3D renderer smoke test (omp::render) ----------------------------------------------------------------------
       # The packaged omp-cli (only the bundled libraries) writes a raster still of csg_bracket, which must exit 0 and
@@ -532,22 +647,6 @@ jobs:
           path: render-smoke
           if-no-files-found: ignore
           retention-days: 14
-
-      # maturin builds pyomp/_native against the same bridge and Chrono as the executables (the build script reads
-      # DEP_OMP_BRIDGE_*); scripts/repair_pyomp_wheel.py then adds the libraries and data of the package that was just
-      # assembled and replaces the build tree rpaths. Not auditwheel / delocate / delvewheel: they cannot repair Chrono +
-      # oneMKL + OpenCASCADE (oneMKL and Cantera dlopen libraries by name).
-      - name: Build pyomp wheel
-        run: |
-          python -m pip install --upgrade pip maturin
-          # Skip maturin's built-in auditwheel/delocate on all platforms: scripts/repair_pyomp_wheel.py bundles the
-          # libraries from the assembled package and rewrites rpaths (maturin's macOS repair fails on @rpath/libgcc_s).
-          COMPAT=(--auditwheel skip)
-          [ "$RUNNER_OS" = "Linux" ] && COMPAT+=(--compatibility linux)
-          maturin build --profile dist --locked -m pyomp/Cargo.toml --out target/wheels "${COMPAT[@]}"
-          PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
-          python scripts/repair_pyomp_wheel.py --wheel "$(ls target/wheels/pyomp-*.whl | head -1)" --package "$PKG" --out dist/wheels --plat-tag auto
-          ls -la dist/wheels
 
       # install into a fresh virtual environment and run everything with no library search path: the libraries can only
       # come from the wheel

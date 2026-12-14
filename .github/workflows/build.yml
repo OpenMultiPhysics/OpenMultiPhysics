@@ -88,8 +88,11 @@ jobs:
           fetch-tags: true
           submodules: true   # chrono (OpenMultiPhysics/chrono, develop); the cantera submodule is only a fallback for the mechanism files (Cantera itself is downloaded prebuilt)
 
-      # ---- prebuilt package & wheel cache (reused when only CI workflows, smoke scripts or docs change) ----
-      - name: Compute build input hash
+      # ---- two-tier artifact cache:
+      #   1. prebuilt-v1 (dist/ + repaired wheels): reused when only CI workflows, smoke scripts or docs change
+      #   2. compiled-v1 (compiled bins, bridge, maturin wheel, web bundle): reused when only packaging/license/fetch
+      #      scripts change, skipping the 35-50 min Rust/ThinLTO/maturin compile and running only Package + checks ----
+      - name: Compute build input hashes
         id: src-hash
         run: |
           TAG_KEY="dev"
@@ -97,20 +100,26 @@ jobs:
             refs/tags/v*) TAG_KEY="${GITHUB_REF_NAME}" ;;
             refs/tags/rolling) TAG_KEY="rolling" ;;
           esac
-          HASH="$({
+          COMPILE_HASH="$({
             echo "tag=${TAG_KEY}"
             echo "profile=${OMP_PROFILE}"
             git rev-parse HEAD:chrono HEAD:solidcraft 2>/dev/null || true
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml \
-              omp cad lbm mpm vbd wbm omp-fmu pyomp web assets licenses \
-              LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md \
+              omp cad lbm mpm vbd wbm omp-fmu pyomp web assets
+          } | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
+          PKG_HASH="$({
+            echo "compile=${COMPILE_HASH}"
+            git ls-tree -r HEAD -- \
+              licenses LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md \
               scripts/package.sh scripts/repair_pyomp_wheel.py scripts/collect_licenses.py \
               scripts/fetch_chrono.sh scripts/fetch_cantera.sh scripts/fetch_ffmpeg.sh \
               scripts/fetch_occt_windows.sh scripts/bridge_dir.sh scripts/web_licenses.sh
           } | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
-          echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
-          echo "build input hash (${TAG_KEY}): ${HASH}"
+          echo "compile_hash=${COMPILE_HASH}" >> "$GITHUB_OUTPUT"
+          echo "pkg_hash=${PKG_HASH}" >> "$GITHUB_OUTPUT"
+          echo "compile hash (${TAG_KEY}): ${COMPILE_HASH}"
+          echo "package hash (${TAG_KEY}): ${PKG_HASH}"
 
       - name: Restore prebuilt package and wheel cache
         if: inputs.skip_prebuilt_cache != true
@@ -123,15 +132,47 @@ jobs:
             dist/*.zip
             dist/wheels
             dist/omp-web
-          key: prebuilt-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.hash }}
+          key: prebuilt-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.pkg_hash }}
 
-      - name: Prebuilt cache status
+      - name: Restore compiled binaries cache
+        if: inputs.skip_prebuilt_cache != true && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        id: compiled-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: |
+            target/dist/omp
+            target/dist/omp.exe
+            target/dist/omp-cli
+            target/dist/omp-cli.exe
+            target/dist/omp-mcp
+            target/dist/omp-mcp.exe
+            target/dist/omp-worker
+            target/dist/omp-worker.exe
+            target/dist/omp-server
+            target/dist/omp-server.exe
+            target/dist/omp-stream
+            target/dist/omp-stream.exe
+            target/dist/omp-lbm
+            target/dist/omp-lbm.exe
+            target/dist/libomp_fmu.so
+            target/dist/libomp_fmu.dylib
+            target/dist/omp_fmu.dll
+            build/compiled/bridge
+            target/wheels
+            dist/omp-web
+          key: compiled-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+
+      - name: Artifact cache status
         run: |
           if [ "${{ steps.prebuilt-cache.outputs.cache-hit }}" = "true" ]; then
-            echo "::notice::Reusing cached package and pyomp wheel for ${{ matrix.name }} (build inputs unchanged); skipping compile & package steps"
+            echo "::notice::Reusing cached package and pyomp wheel for ${{ matrix.name }} (build & packaging inputs unchanged); skipping compile & package steps"
             ls -la dist dist/wheels 2>/dev/null || true
+          elif [ "${{ steps.compiled-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "::notice::Reusing cached compiled binaries and maturin wheel for ${{ matrix.name }} (Rust/C++ sources unchanged); skipping compile steps and running Package + checks"
+            echo "OMP_BRIDGE_DIR=$PWD/build/compiled/bridge" >> "$GITHUB_ENV"
+            ls -la target/dist target/wheels build/compiled/bridge 2>/dev/null || true
           else
-            echo "Prebuilt cache miss for ${{ matrix.name }}; running full build"
+            echo "Artifact cache miss for ${{ matrix.name }}; running full compile and package"
           fi
 
       # ---- system dependencies ----------------------------------------------------------------
@@ -366,7 +407,7 @@ jobs:
       # macOS runners have 28 GB RAM / 12 vCPU, so build --lib first and link each binary sequentially with full
       # 12-core ThinLTO parallelism to avoid swapping.
       - name: Build omp (dist)
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
             cargo build --profile dist -p omp --lib --locked
@@ -380,7 +421,7 @@ jobs:
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
       # Only when the crate exists (guarded by file); built once, on Linux. `trunk` bundles it when web/index.html exists.
       - name: Build web portal (wasm32)
-        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         env:
           RUSTFLAGS: ""
         run: |
@@ -391,13 +432,13 @@ jobs:
           ls -la target/wasm32-unknown-unknown/release/*.wasm
 
       - name: Install trunk (web portal)
-        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: trunk
 
       - name: Bundle web portal (trunk)
-        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         working-directory: web
         env:
           RUSTFLAGS: ""
@@ -456,7 +497,7 @@ jobs:
       # the workspace's +crt-static (.cargo/config.toml). Build omp-lbm with the dynamic CRT (/MD); the
       # MSVC runtime DLLs are already bundled in lib/runtime and put on PATH by omp::platform::init().
       - name: Build omp-lbm (dist)
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
             RUSTFLAGS="-C target-feature=-crt-static" cargo build --profile dist -p lbm --bin omp-lbm --locked
@@ -465,7 +506,7 @@ jobs:
           fi
 
       - name: Verify omp-lbm --selftest
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         timeout-minutes: 5
         run: |
           BIN=./target/dist/omp-lbm
@@ -500,8 +541,62 @@ jobs:
       # Same environment as the omp build, so cargo reuses the omp library and the bridge. The package script bundles it
       # into lib/fmu (OMP_REQUIRE_FMU). Windows: static C runtime like the executables, the bridge DLLs are delay-loaded.
       - name: Build omp-fmu (dist)
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: cargo build --profile dist -p omp-fmu --locked
+
+      # ---- pyomp: self-contained abi3 wheel (compile before Package so compile cache saves even if Package fails) ----
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build pyomp wheel (maturin)
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --upgrade pip maturin
+          # Skip maturin's built-in auditwheel/delocate on all platforms: scripts/repair_pyomp_wheel.py bundles the
+          # libraries from the assembled package and rewrites rpaths (maturin's macOS repair fails on @rpath/libgcc_s).
+          COMPAT=(--auditwheel skip)
+          [ "$RUNNER_OS" = "Linux" ] && COMPAT+=(--compatibility linux)
+          maturin build --profile dist --locked -m pyomp/Cargo.toml --out target/wheels "${COMPAT[@]}"
+          ls -la target/wheels
+
+      - name: Stage bridge for compiled cache
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
+        run: |
+          BRIDGE="$(scripts/bridge_dir.sh)"
+          rm -rf build/compiled/bridge
+          mkdir -p build/compiled/bridge
+          cp -R "$BRIDGE/." build/compiled/bridge/
+          echo "OMP_BRIDGE_DIR=$PWD/build/compiled/bridge" >> "$GITHUB_ENV"
+
+      # Save compiled binaries, bridge, maturin wheel, and web bundle BEFORE Package so any packaging/license script
+      # fix skips the 35-50 min Rust/ThinLTO/maturin compile on the next run.
+      - name: Save compiled binaries cache
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: |
+            target/dist/omp
+            target/dist/omp.exe
+            target/dist/omp-cli
+            target/dist/omp-cli.exe
+            target/dist/omp-mcp
+            target/dist/omp-mcp.exe
+            target/dist/omp-worker
+            target/dist/omp-worker.exe
+            target/dist/omp-server
+            target/dist/omp-server.exe
+            target/dist/omp-stream
+            target/dist/omp-stream.exe
+            target/dist/omp-lbm
+            target/dist/omp-lbm.exe
+            target/dist/libomp_fmu.so
+            target/dist/libomp_fmu.dylib
+            target/dist/omp_fmu.dll
+            build/compiled/bridge
+            target/wheels
+            dist/omp-web
+          key: compiled-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
 
       # ---- ffmpeg for the MP4 export of the animations -----------------------------------------------
       # LGPL build of the stand-alone program (Linux / Windows: BtbN static build; macOS: built from source, VideoToolbox
@@ -548,24 +643,10 @@ jobs:
           ls "$PKG"/lib/fmu/ | grep -Eq '^(lib)?omp_fmu\.(so|dylib|dll)$' || { echo "::error::lib/fmu has no omp-fmu library"; ls -la "$PKG/lib/fmu"; exit 1; }
           echo "packaged: $(ls "$PKG" | tr '\n' ' ')"
 
-      # ---- pyomp: self-contained abi3 wheel ------------------------------------------------------------------------
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      # maturin builds pyomp/_native against the same bridge and Chrono as the executables (the build script reads
-      # DEP_OMP_BRIDGE_*); scripts/repair_pyomp_wheel.py then adds the libraries and data of the package that was just
-      # assembled and replaces the build tree rpaths. Not auditwheel / delocate / delvewheel: they cannot repair Chrono +
-      # oneMKL + OpenCASCADE (oneMKL and Cantera dlopen libraries by name).
-      - name: Build pyomp wheel
+      # Repair the compiled maturin wheel by bundling libraries and data from the assembled package and rewriting rpaths.
+      - name: Repair pyomp wheel
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --upgrade pip maturin
-          # Skip maturin's built-in auditwheel/delocate on all platforms: scripts/repair_pyomp_wheel.py bundles the
-          # libraries from the assembled package and rewrites rpaths (maturin's macOS repair fails on @rpath/libgcc_s).
-          COMPAT=(--auditwheel skip)
-          [ "$RUNNER_OS" = "Linux" ] && COMPAT+=(--compatibility linux)
-          maturin build --profile dist --locked -m pyomp/Cargo.toml --out target/wheels "${COMPAT[@]}"
           PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
           python scripts/repair_pyomp_wheel.py --wheel "$(ls target/wheels/pyomp-*.whl | head -1)" --package "$PKG" --out dist/wheels --plat-tag auto
           ls -la dist/wheels
@@ -582,7 +663,7 @@ jobs:
             dist/*.zip
             dist/wheels
             dist/omp-web
-          key: prebuilt-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.hash }}
+          key: prebuilt-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.pkg_hash }}
 
       # Fast representative direct-solver smoke on the packaged omp-cli (oneMKL Pardiso on Linux/Windows, Apple
       # Accelerate on macOS) without compiling a separate ThinLTO integration test binary.

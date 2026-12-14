@@ -18,6 +18,12 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+if [ -n "${OMP_BRIDGE_DIR:-}" ] && [ -f "$OMP_BRIDGE_DIR/CMakeCache.txt" ]; then
+  printf '%s\n' "$OMP_BRIDGE_DIR"
+  exit 0
+fi
+
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
 PROFILE="${OMP_PROFILE:-release}"
 

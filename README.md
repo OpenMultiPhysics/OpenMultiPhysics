@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="#flagship-multiphysics-gallery">Demos</a> •
+  <a href="#internal-combustion-engines--simulated-exhaust-audio">Engine Audio</a> •
   <a href="#physics-domains--solver-methods">Solvers</a> •
   <a href="#why-openmultiphysics-in-20262027">2026/2027 Highlights</a> •
   <a href="#application-areas">Applications</a> •
@@ -103,6 +104,35 @@ Every animation below is simulated and path-traced directly by OpenMultiPhysics 
 > Reproduce animations locally, e.g.:
 > `omp-cli render cfd_drone --run --preset pt --spp 256 --volume speed --no-cfd-box --camera-path follow:Airframe:0.44,-0.55,0.28 --env studio,ground=catcher --video gif --out cfd_drone.png`
 > `omp-cli render mfg_virtual_welding_cell_flagship --run --preset enhanced --spp 64 --video gif --out virtual_welding_cell.png`
+
+---
+
+## Internal Combustion Engines &amp; Simulated Exhaust Audio
+
+OpenMultiPhysics natively models **0D/1D internal combustion engines** by coupling shock-capturing quasi-1D compressible Euler gas exchange (HLLC/HLLE, MUSCL–Venkatakrishnan, SSP-RK2), [Cantera](https://cantera.org) v3.2 thermochemistry (`gri30.yaml` or custom mechanisms), Wiebe / finite-rate combustion with knock-integral tracking, Woschni / Hohenberg wall heat transfer, port fuel injection with wall-film transport, closed-loop ECU control (drive-by-wire throttle, speed-density fueling with closed-loop $\lambda$ trim, spark maps, idle PI, rev limiter, deceleration fuel cut-off), cam-driven valvetrains, and Project Chrono crankshaft mechanics — and synthesizes **48 kHz WAV exhaust audio directly from simulated tailpipe pressure waves** (`omp-cli audio`).
+
+### Single-Cylinder SI Engine (`gas_engine_single`)
+
+0.5 L · 86×86 mm · CR 10 · premixed $\text{CH}_4$–air · Wiebe + Woschni · 4 pipes (360 FV cells) · Chrono flywheel &amp; dyno · **Sim:** `3.47 s` · **M4 Max wall time:** **`44.40 s`**
+
+<video src="assets/audio/gas_engine_single.mp4" controls width="100%"></video>
+
+### Inline-Four SI Engine with ECU (`gas_engine_i4_ecu`)
+
+2.0 L I4 · firing `1-3-4-2` · DBW throttle, PFI wall film, closed-loop $\lambda$, DFCO · 12 pipes (470 FV cells) · idle → 70% tip-in rev → idle · **Sim:** `5.50 s` · **M4 Max wall time:** **`57.70 s`**
+
+<video src="assets/audio/gas_engine_i4.mp4" controls width="100%"></video>
+
+### Cross-Plane V8 with ECU &amp; Dual Exhaust (`gas_engine_v8_ecu`)
+
+5.7 L 90° V8 · firing `1-8-4-3-6-5-7-2` · dual 4-into-1 banks (`90°/180°/270°` burble) · 23 pipes (990 FV cells) · idle → 55% throttle blip → DFCO · **Sim:** `3.00 s` · **M4 Max wall time:** **`108.21 s`**
+
+<video src="assets/audio/gas_engine_v8.mp4" controls width="100%"></video>
+
+> Export audio clips from any engine model or saved `.ompr` archive locally:
+> `omp-cli audio gas_engine_single --source "TailPipe pressure b"`
+> `omp-cli audio gas_engine_i4_ecu --source "TailPipe pressure mid"`
+> `omp-cli audio gas_engine_v8_ecu --source "TailPipeL pressure a"`
 
 ---
 

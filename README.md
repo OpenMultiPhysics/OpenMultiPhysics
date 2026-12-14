@@ -115,19 +115,19 @@ OpenMultiPhysics natively models **0D/1D internal combustion engines** by coupli
 
 0.5 L · 86×86 mm · CR 10 · premixed $\text{CH}_4$–air · Wiebe + Woschni · 4 pipes (360 FV cells) · Chrono flywheel &amp; dyno · **Sim:** `3.47 s` · **M4 Max wall time:** **`44.40 s`**
 
-<video src="assets/audio/gas_engine_single.mp4" controls width="100%"></video>
+https://github.com/user-attachments/assets/024154a6-458c-46f1-9444-2647df9fc552
 
 ### Inline-Four SI Engine with ECU (`gas_engine_i4_ecu`)
 
 2.0 L I4 · firing `1-3-4-2` · DBW throttle, PFI wall film, closed-loop $\lambda$, DFCO · 12 pipes (470 FV cells) · idle → 70% tip-in rev → idle · **Sim:** `5.50 s` · **M4 Max wall time:** **`57.70 s`**
 
-<video src="assets/audio/gas_engine_i4.mp4" controls width="100%"></video>
+https://github.com/user-attachments/assets/91b3a841-9b5f-4326-8899-4391badb8373
 
 ### Cross-Plane V8 with ECU &amp; Dual Exhaust (`gas_engine_v8_ecu`)
 
 5.7 L 90° V8 · firing `1-8-4-3-6-5-7-2` · dual 4-into-1 banks (`90°/180°/270°` burble) · 23 pipes (990 FV cells) · idle → 55% throttle blip → DFCO · **Sim:** `3.00 s` · **M4 Max wall time:** **`108.21 s`**
 
-<video src="assets/audio/gas_engine_v8.mp4" controls width="100%"></video>
+https://github.com/user-attachments/assets/5102549a-0695-4a83-942a-b2bdd19affb1
 
 > Export audio clips from any engine model or saved `.ompr` archive locally:
 > `omp-cli audio gas_engine_single --source "TailPipe pressure b"`

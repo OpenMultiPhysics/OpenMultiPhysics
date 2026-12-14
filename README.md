@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="#flagship-multiphysics-gallery">Demos</a> •
+  <a href="#coupled-multiphysics-examples">Demos</a> •
   <a href="#internal-combustion-engines--simulated-exhaust-audio">Engine Audio</a> •
   <a href="#physics-domains--solver-methods">Solvers</a> •
   <a href="#why-openmultiphysics-in-20262027">2026/2027 Highlights</a> •
@@ -32,71 +32,71 @@
 
 ---
 
-**OpenMultiPhysics** unifies 0D/1D system modeling and 2D/3D continuum physics inside one fast, self-contained Rust desktop application, headless CLI, Python SDK (`pyomp`), web portal, and MCP server. Built from the ground up to be **multi-platform and hardware-agnostic**, it runs natively on **Linux, macOS (Apple Silicon), and Windows** across **Apple Metal, Vulkan, DirectX 12, and optional CUDA GPUs** alongside multi-core CPUs (Apple Accelerate, Intel oneMKL, pure-Rust `faer` &amp; Rayon) — avoiding OS, cloud, and GPU vendor lock-in while delivering workstation-class performance across laptops, desktops, and compute nodes.
+**OpenMultiPhysics** unifies 0D/1D system modeling and 2D/3D continuum physics inside one fast, self-contained Rust desktop application, headless CLI, Python SDK (`pyomp`), web portal, and MCP server. Built to be **multi-platform and hardware-agnostic**, it runs natively on **Linux, macOS (Apple Silicon), and Windows** across **Apple Metal, Vulkan, DirectX 12, and optional CUDA GPUs** alongside multi-core CPUs (Apple Accelerate, Intel oneMKL, pure-Rust `faer` &amp; Rayon) — avoiding OS, cloud, and GPU vendor lock-in while delivering fast local solves across laptops, desktops, and compute nodes.
 
-Designed as an **AI-native modeling environment**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **150 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
+For **scriptable and agent-assisted engineering workflows**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **150 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
 
 ---
 
-## Flagship Multiphysics Gallery
+## Coupled Multiphysics Examples
 
 Every animation below is simulated and path-traced directly by OpenMultiPhysics (`omp-cli render --preset pt --spp 256 --env studio,ground=catcher --video gif`) with zero external rendering software. All wall-clock solve times were measured on an **Apple M4 Max MacBook Pro** (`--release` profile):
 
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="assets/demos/klippel_woofer.gif" alt="Nonlinear Klippel Woofer Vibro-Acoustics" width="100%"><br>
+      <strong>Nonlinear Klippel Woofer &amp; Vibro-Acoustics</strong> (<code>klippel_nonlinear_woofer_binaural</code>)<br>
+      <sub>Voice-coil electro-mechanics + thermal compression + WBM acoustic radiation (0.05&times; playback, 135 frames)</sub><br>
+      <sub><strong>Sim duration:</strong> 0.20 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 1.03 s</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/demos/robot_arm6_pick_place.gif" alt="Six-Axis Robot Pick and Place" width="100%"><br>
+      <strong>Six-Axis Robot Pick and Place</strong> (<code>robot_arm6_pick_place</code>)<br>
+      <sub>6-DOF articulated manipulator with FOC PMSM joint drives, PID loops &amp; physical SMC parallel-jaw grasp</sub><br>
+      <sub><strong>Sim duration:</strong> 7.80 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 4.42 s</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <img src="assets/demos/cfd_drone.gif" alt="5-Domain Electric Quadcopter Take-Off" width="100%"><br>
       <strong>5-Domain Electric Quadcopter Take-Off</strong> (<code>cfd_drone</code>)<br>
       <sub>GPU LBM 3D rotor airflow volume + spinning rotors + PMSM drives + ESCs + battery thermal + aeroacoustics</sub><br>
-      <sub><strong>Sim duration:</strong> 0.80 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 108.8 s</sub>
+      <sub><strong>Sim duration:</strong> 0.80 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 76.8 s</sub>
     </td>
+    <td width="50%" align="center">
+      <img src="assets/demos/ev_battery_crush.gif" alt="EV Battery Pole-Impact Crush to Thermal Runaway" width="100%"><br>
+      <strong>EV Battery Pole-Impact Crush &amp; Runaway</strong> (<code>ev_battery_pole_impact_crush</code>, super-critical 1500 kg)<br>
+      <sub>3D elastoplastic indentation &rarr; internal short &rarr; 4-stage Arrhenius thermal runaway &amp; venting (slow-motion playback)</sub><br>
+      <sub><strong>Sim duration:</strong> 0.85 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 3.90 s</sub>
+    </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <img src="assets/demos/aeroelastic_wing_flutter.gif" alt="3D Aeroelastic Wing Flutter FSI" width="100%"><br>
       <strong>3D Aeroelastic Flexible Wing Flutter</strong> (<code>aeroelastic_wing_flutter_vg</code>, 16 m/s)<br>
       <sub>Two-way GPU LBM airflow volume + Reissner shell FEA fluid–structure interaction</sub><br>
       <sub><strong>Sim duration:</strong> 1.10 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 56.2 s</sub>
     </td>
+    <td width="50%" align="center">
+      <img src="assets/demos/virtual_welding_cell.gif" alt="Virtual Robotic Welding and Manufacturing Cell" width="100%"><br>
+      <strong>Virtual Robotic Welding &amp; Manufacturing Cell</strong> (<code>mfg_virtual_welding_cell_flagship</code>)<br>
+      <sub>IEC 61131-3 PLC + 6-axis welding robot + VBD tarp + Goldak thermal FEA + thermal vision + AMR LiDAR &amp; conveyor</sub><br>
+      <sub><strong>Sim duration:</strong> 2.00 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 6.95 s</sub>
+    </td>
   </tr>
   <tr>
-    <td width="50%" align="center">
-      <img src="assets/demos/ev_battery_crush.gif" alt="EV Battery Pole-Impact Crush to Thermal Runaway" width="100%"><br>
-      <strong>EV Battery Pole-Impact Crush &amp; Runaway</strong> (<code>ev_battery_pole_impact_crush</code>, super-critical 1500 kg)<br>
-      <sub>3D elastoplastic indentation &rarr; internal short &rarr; 4-stage Arrhenius thermal runaway &amp; venting (slow-motion playback)</sub><br>
-      <sub><strong>Sim duration:</strong> 0.85 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 10.1 s</sub>
-    </td>
     <td width="50%" align="center">
       <img src="assets/demos/mpm_excavation.gif" alt="GPU MLS-MPM Granular Soil Excavation" width="100%"><br>
       <strong>GPU MLS-MPM Granular Soil Excavation</strong> (<code>mpm_bucket_mesh_excavation</code>, 20k particles)<br>
       <sub>Cross-vendor GPU Drucker–Prager continuum sand two-way coupled to curved blade mesh</sub><br>
       <sub><strong>Sim duration:</strong> 1.71 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 5.23 s</sub>
     </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="assets/demos/klippel_woofer.gif" alt="Nonlinear Klippel Woofer Vibro-Acoustics" width="100%"><br>
-      <strong>Nonlinear Klippel Woofer &amp; Vibro-Acoustics</strong> (<code>klippel_nonlinear_woofer_binaural</code>)<br>
-      <sub>Voice-coil electro-mechanics + thermal compression + WBM acoustic radiation (0.05&times; playback, 135 frames)</sub><br>
-      <sub><strong>Sim duration:</strong> 0.20 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 1.24 s</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="assets/demos/robot_arm6_pick_place.gif" alt="Six-Axis Robot Pick and Place" width="100%"><br>
-      <strong>Six-Axis Robot Pick and Place</strong> (<code>robot_arm6_pick_place</code>)<br>
-      <sub>6-DOF articulated manipulator with FOC PMSM joint drives, PID loops &amp; physical SMC parallel-jaw grasp</sub><br>
-      <sub><strong>Sim duration:</strong> 7.80 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 4.88 s</sub>
-    </td>
-  </tr>
-  <tr>
     <td width="50%" align="center">
       <img src="assets/demos/chiplet_2p5d.gif" alt="2.5D Chiplet Interposer Thermal and CTE Warpage" width="100%"><br>
       <strong>2.5D Chiplet Interposer Thermal &amp; Warpage</strong> (<code>pcb_chiplet_2p5d_tsv_thermal_warpage</code>)<br>
       <sub>DELPHI chiplet stack + TSV thermal spreading + micro-bump fatigue + 3D thermo-elastic CTE warpage</sub><br>
-      <sub><strong>Sim duration:</strong> 2400 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 1.83 s</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="assets/demos/virtual_welding_cell.gif" alt="Virtual Robotic Welding and Manufacturing Cell" width="100%"><br>
-      <strong>Virtual Robotic Welding &amp; Manufacturing Cell</strong> (<code>mfg_virtual_welding_cell_flagship</code>)<br>
-      <sub>IEC 61131-3 PLC + 6-axis welding robot + VBD tarp + Goldak thermal FEA + thermal vision + AMR LiDAR &amp; conveyor</sub><br>
-      <sub><strong>Sim duration:</strong> 2.00 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 18.5 s</sub>
+      <sub><strong>Sim duration:</strong> 2400 s &nbsp;&bull;&nbsp; <strong>M4 Max wall time:</strong> 1.28 s</sub>
     </td>
   </tr>
 </table>
@@ -148,14 +148,14 @@ Every domain below is natively co-simulated on one model map — combining exact
 | **GPU MPM &amp; VBD Continua (`omp-mpm`, `omp-vbd`)** | CubeCL GPU + Rayon CPU **MLS-MPM / APIC** (explicit &amp; implicit; Drucker–Prager sand, snow, Neo-Hookean, viscous) and atomic-free graph-colored **Vertex Block Descent (VBD / AVBD)** (cloth, Neo-Hookean tet solids, cables, spatial-hash self-collision &amp; IRLS friction) | **0.43 s** Metal GPU sand slump (`mass_err = 8.38e-8`, CPU/GPU parity `4.85e-7 m`); **1.26 s** Metal GPU nonlinear cloth drape with zero interpenetration; two-way SDF/mesh contact with Chrono rigid bodies |
 | **Lagrangian SPH &amp; 2D FVM Flow** | Pure-Rust multi-core **DFSPH** &amp; **$\delta$-WCSPH** (`sph_*`, Carreau–Yasuda rheology, thermal, surface tension); 2D incompressible **FVM** (`SIMPLEC`/`SIMPLE`/`PISO`, $k\text{-}\omega$ SST, GEKO, RSM, DDES, WALE LES, $S_N$ discrete-ordinates radiation, cavitation, Euler–Euler RPI wall boiling) | Meshless free-surface &amp; violent slosh FSI via SPH plus RANS/LES/two-fluid boiling with discrete-adjoint shape optimization in 2D FVM |
 | **Electrical Circuits, Semiconductors, PCB &amp; Electrochemistry** | Pure-Rust MNA (TR-BDF2 / trapezoidal / BDF2, adaptive LTE, located switching events, Newton step-halving to `1e-15 s`, dense &rarr; `faer` sparse LU), EKV v2.6 MOSFETs, Gummel–Poon BJTs, FOC/V/Hz drives, KiCad/IPC-2581 L0–L3 PCB SI/PI/PDN + AC adjoints, DFN P2D/SPMe batteries &amp; fuel cells | **0.0002%** RC transient &amp; **0.0006%** RLC AC resonance error; sub-10 ms L0 PCB rule/impedance checks to full 2.5D thermal/warpage &amp; AC-adjoint decap optimization; strong electro-thermal-mechanical coupling |
-| **Magnetics, MHD, STOP Optics &amp; RF** | Pure-Rust 0D MMNA reluctance (PCHIP $B(H)$, Steinmetz/iGSE/Bertotti loss, Jiles–Atherton hysteresis), 2D planar/axisymmetric FEM + fixed-topology sliding-band mortar (Arkkio/MST/virtual work), 3D scalar &amp; $H(\mathrm{curl})$ Whitney edge FEM (tree-cotree gauge, Hiptmair–Xu AMS), Hartmann MHD FVM, 3D ray-traced Zernike/MTF STOP, 2D UPML RF | **0.0000%** nonlinear M19 C-core saturation &amp; **0.0029%** 3D Helmholtz FEM accuracy; zero remeshing noise on rotating machines via sliding-band mortar; seamless FE-to-optics STOP athermalization |
-| **Heat Transfer, Radiation, AM &amp; Bioheat** | Implicit multi-rate lumped thermal networks (H211b adaptive step control), BVH ray-cast surface-to-surface gray-diffuse radiation (Oppenheim), 1D Stefan-front PCM &amp; moist air, JEDEC 2R / 7-port DELPHI, 4-stage battery runaway kinetics, induction hardening &amp; LPBF inherent-strain FEM, Pennes bioheat | **0.0000%** 3D FE conduction &amp; JEDEC JESD51-14 error; couples seamlessly across electrical self-heating, FE temperature fields, CFD convective cooling, coolant loops, and gas walls |
+| **Magnetics, MHD, STOP Optics &amp; RF** | Pure-Rust 0D MMNA reluctance (PCHIP $B(H)$, Steinmetz/iGSE/Bertotti loss, Jiles–Atherton hysteresis), 2D planar/axisymmetric FEM + fixed-topology sliding-band mortar (Arkkio/MST/virtual work), 3D scalar &amp; $H(\mathrm{curl})$ Whitney edge FEM (tree-cotree gauge, Hiptmair–Xu AMS), Hartmann MHD FVM, 3D ray-traced Zernike/MTF STOP, 2D UPML RF | **0.0000%** nonlinear M19 C-core saturation &amp; **0.0029%** 3D Helmholtz FEM accuracy; zero remeshing noise on rotating machines via sliding-band mortar; direct FE-to-optics STOP athermalization |
+| **Heat Transfer, Radiation, AM &amp; Bioheat** | Implicit multi-rate lumped thermal networks (H211b adaptive step control), BVH ray-cast surface-to-surface gray-diffuse radiation (Oppenheim), 1D Stefan-front PCM &amp; moist air, JEDEC 2R / 7-port DELPHI, 4-stage battery runaway kinetics, induction hardening &amp; LPBF inherent-strain FEM, Pennes bioheat | **0.0000%** 3D FE conduction &amp; JEDEC JESD51-14 error; couples directly across electrical self-heating, FE temperature fields, CFD convective cooling, coolant loops, and gas walls |
 | **Gas Dynamics, Combustion &amp; Propulsion** | Quasi-1D &amp; 2D/3D shock-capturing finite-volume Euler (HLLC/HLLE, MUSCL/Venkatakrishnan, SSP-RK2, double-flux multicomponent contacts), [Cantera](https://cantera.org) v3.2 detailed kinetics / equilibrium / flames / ROS2 stiff ODEs, IC engines, turbo &amp; PD compressors, rocket nozzles | **0.0000%** muffler transmission loss &amp; **0.0124%** Cantera $\text{CH}_4$ PSR accuracy; captures shocks, detonation waves, surge, and detailed chemical kinetics coupled directly to crank mechanics and 3D CFD plumes |
 | **Real-Fluid Refrigeration &amp; Liquid Hydraulics** | Pure-Rust multiparameter **Helmholtz EOS** (13 pure fluids + 4 **GERG-2008** blends) &amp; Cantera cryogens with dynamic/quasi-steady FV loops (AHRI 540, EN 14825 SCOP, frost/defrost); 1D hydraulic damped-Newton networks &amp; **Method of Characteristics (MOC)** water hammer with viscoelastic hoses &amp; Rayleigh–Plesset cavitation | **0.0000%** transcritical $\text{CO}_2$ (90 bar) first-law energy balance; zero C++ CoolProp dependency with millisecond tabulated property lookups; resolves column separation, pressure surges, and thermal transport |
 | **Acoustics, Vibro-Acoustics &amp; Psychoacoustics** | **Wave Based Method (WBM)** Trefftz solver &amp; hybrid FE–WB (`wbm`, Accelerate / oneMKL sparse direct + parallel frequency sweeps), 1D thermoviscous TMM ducts, Rayleigh fluid-loaded radiation, modal-FE `vibroacoustic_cavity`, FW-H Formulation 1A / BPM rotor noise, ISO 532-1 Zwicker loudness, EPNL &amp; KEMAR binaural audio | **0.0000%** pulsating-sphere radiated power error; dramatically fewer DOFs than conventional acoustic FEM at mid/high frequencies; direct playback &amp; WAV synthesis of simulated sound fields |
 | **Manufacturing, Virtual Commissioning &amp; PLC** | IEC 61131-3 PLC runtime (Structured Text, Ladder, SFC, function blocks, deterministic scan cycles &amp; live PLC GUI view), moving Goldak heat source &amp; weld element birth, 3D solid contact, AMR LiDAR localization, synthetic camera/thermal vision inspection | Co-simulate PLC logic, 6-axis robots, conveyors, CNC spindles, VBD fixtures, thermal FEA distortion &amp; AMRs in one closed-loop workcell (`mfg_virtual_welding_cell_flagship` + 17 manufacturing demos) |
 | **Embedded B-Rep CAD, Optimization, TopOpt &amp; PINNs** | Embedded NURBS/B-rep CAD (`solidcraft` + `omp-cad` routing &amp; sim-ready assembly prep + `pyomp.cad` fluent builder + `fabkit` asset kits + optional OpenCASCADE), **4-mode Topology Optimization** (MMC/MMV, Level-Set, SIMP/RAMP + Langelaar AM overhang + MMA/GCMMA, TPMS lattices, CAD geometry extraction &amp; map workflow driver), forward AD (`Dual64`/`DualC64`) &amp; exact discrete adjoints, pure-Rust `MlpPinn` / GP / PCE / Co-Kriging / POD-DMD-OpInf ROMs, BO / CMA-ES / NSGA-II / UQ / EnKF-UKF | **0.0000%** signed-tetrahedron B-rep inertia accuracy; single-factorization exact adjoint sensitivities accelerate high-dimensional inverse design &amp; lights-out parametric CAD rebuilds by orders of magnitude |
-| **Physically Based 3D Rendering** | Native `wgpu` GPU **Raster**, **Enhanced** (ray-traced shadows/AO/reflections + à-trous denoiser), and progressive **Path Traced / Offline** (compute BVH &amp; hardware ray queries, Woodcock volume ray-marching, water/glass refraction, CC0 HDRIs, HUD telemetry/legend compositor, 16-bit PNG / 32-bit OpenEXR AOVs, GIF/MP4, optional Intel OIDN) | Publication-ready legend-faithful visualizations &amp; animations directly inside the GUI, CLI (`omp-cli render`), and MCP tools — zero external post-rendering pipeline required |
+| **Physically Based 3D Rendering** | Native `wgpu` GPU **Raster**, **Enhanced** (ray-traced shadows/AO/reflections + à-trous denoiser), and progressive **Path Traced / Offline** (compute BVH &amp; hardware ray queries, Woodcock volume ray-marching, water/glass refraction, CC0 HDRIs, HUD telemetry/legend compositor, 16-bit PNG / 32-bit OpenEXR AOVs, GIF/MP4, optional Intel OIDN) | High-resolution, legend-accurate visualizations &amp; animations directly inside the GUI, CLI (`omp-cli render`), and MCP tools — no external post-rendering pipeline required |
 
 ---
 
@@ -167,7 +167,7 @@ OpenMultiPhysics is built around five core goals:
 
 1. **True Strong &amp; Modular Multiphysics on One Canvas:** Wire **367 components** across **14 physical interface domains** (Mechanics, Shafts, Vehicles, Acoustics, Electrical, Magnetic, Signal, Heat, Gas, Fluid, Refrigerant, Valvetrain, Liquid, Duct) and **0D/1D/2D/3D** fidelities on one visual model map — backed by [Project Chrono](https://projectchrono.org), [Cantera](https://cantera.org), pure-Rust PDE/circuit/magnetics/EOS solvers, and GPU continuum kernels.
 2. **Vendor-Neutral GPU Acceleration Everywhere:** Run Lattice Boltzmann CFD (`omp-lbm`), Material Point Method (`omp-mpm`), Vertex Block Descent (`omp-vbd`), sparse Krylov linear algebra (`omp::pde::gpu`), and path-traced rendering natively on **Apple Metal, Vulkan, DirectX 12, and optional CUDA** via CubeCL and `wgpu`.
-3. **AI-Native &amp; Differentiable from Day One:** Give engineers and AI agents first-class programmatic control through **150 MCP tools**, built-in ACP agent integration, forward-mode AD &amp; discrete adjoints, pure-Rust PINNs/surrogates, topology optimization, and vectorized Python RL (`pyomp.VecEnv`).
+3. **Scriptable, Differentiable &amp; Agent-Accessible:** Give engineers and coding agents structured programmatic control through **150 MCP tools**, built-in ACP agent integration, forward-mode AD &amp; discrete adjoints, pure-Rust PINNs/surrogates, topology optimization, and vectorized Python RL (`pyomp.VecEnv`).
 4. **Clean-Room Open Science &amp; Verifiable Accuracy:** Derive every constitutive law, solver, and correlation from peer-reviewed papers, textbooks, and open standards (documented in [`BIBLIOGRAPHY.md`](BIBLIOGRAPHY.md)) and verify continuously against closed-form analytical and public benchmark criteria ([`BENCHMARKS.md`](BENCHMARKS.md)).
 5. **Zero Local Gatekeeping (`MIT OR Apache-2.0`):** Keep every physics solver, local CPU core, local GPU, Python binding, FMU export, VTKHDF/OpenUSD pipeline, and MCP server 100% permissive and open source.
 
@@ -175,11 +175,11 @@ OpenMultiPhysics is built around five core goals:
 
 ## Why OpenMultiPhysics in 2026/2027
 
-Designed for the workflows defining next-generation Computer-Aided Engineering:
+Built for practical engineering and automated simulation workflows:
 
-| Pillar | State-of-the-Art Capabilities in OpenMultiPhysics |
+| Pillar | Capabilities in OpenMultiPhysics |
 |---|---|
-| **Agentic &amp; AI-Native CAE** | **150 MCP tools** (`omp-mcp`, including CAD authoring, geometry, materials &amp; post-processing) plus a built-in chat assistant supporting signed-in **ACP coding agents** (Claude Code, Codex, Antigravity) and Anthropic / OpenAI-compatible / local Ollama &amp; LM Studio models — authoring, validating, running, optimizing, and rendering live in the GUI with full undo. |
+| **Built-In Assistant, ACP &amp; MCP Automation** | **150 MCP tools** (`omp-mcp`, including CAD authoring, geometry, materials &amp; post-processing) plus a built-in chat assistant supporting signed-in **ACP coding agents** (Claude Code, Codex, Antigravity) and Anthropic / OpenAI-compatible / local Ollama &amp; LM Studio models — authoring, validating, running, optimizing, and rendering live in the GUI with full undo. |
 | **Cross-Vendor GPU Physics** | Three pure-Rust CubeCL (`wgpu` Metal/Vulkan/DX12 + CUDA) GPU engines: **`omp-lbm`** (D2Q9/D3Q19/D3Q27, FP16S/FP32, LES, VOF free surface, Airy/JONSWAP waves, particles, MHD, weighted multi-GPU), **`omp-mpm`** (explicit/implicit MLS-MPM/APIC sand, snow, soft solids), and **`omp-vbd`** (graph-colored cloth, Neo-Hookean solids, cables, self-collision) — plus `wgpu` GPU CSR SpMV/CG/BiCGStab. |
 | **Differentiable Physics, TopOpt &amp; PINNs** | Forward AD (`Dual64`/`DualC64`) and **exact discrete adjoints** across structural, thermal, Darcy–Brinkman fluid/CHT, nonlinear magnetics, Wirtinger RF/acoustics, and PCB PDN `Z(f)`. **4-mode Topology Optimization** (MMC/MMV, Level-Set, SIMP/RAMP + Langelaar AM overhang + MMA/GCMMA, graded TPMS Gyroid/Schwarz-P lattices, CAD geometry extraction &amp; map workflow driver). Pure-Rust **`MlpPinn`**, ARD Matérn-5/2 GP, PCE, Co-Kriging, `Mop` surrogate tournament, ONNX NPU export, Bayesian optimization, CMA-ES, NSGA-II, FORM/SORM/Subset reliability, and POD/DMD/OpInf ROMs. |
 | **Embodied AI, Robotics, PLC &amp; Digital Twins** | Clean-room **Featherstone 6D dynamics** (RNEA/CRBA/ABA) + analytical derivatives, LM &amp; differential IK, Khatib operational-space force/motion control, iLQR &amp; Hermite–Simpson direct collocation, **IEC 61131-3 PLC** virtual commissioning (ST/LD/SFC + live PLC view), AMR LiDAR localization &amp; vision inspection, URDF &amp; **MuJoCo MJCF** import, **`ctl_onnx`** neural policy blocks, Rayon-parallel **`pyomp.VecEnv`** (1–256 envs, zero-copy **DLPack** camera/LiDAR tensors), **60 Hz interactive real-time mode**, and **`omp-stream`** (WebSocket / MQTT / Zenoh + online EnKF/LETKF/UKF data assimilation). |
@@ -190,9 +190,9 @@ Designed for the workflows defining next-generation Computer-Aided Engineering:
 
 ## Application Areas
 
-OpenMultiPhysics ships with **628 ready-to-run examples** (**33 flagship**, 151 advanced, 320 intermediate, 124 simple) across **47 engineering topics**:
+OpenMultiPhysics ships with **628 ready-to-run examples** (**33 full-system**, 151 advanced, 320 intermediate, 124 simple) across **47 engineering topics**:
 
-| Industry &amp; Application Area | Coupled Physics &amp; Capabilities | Flagship Examples |
+| Industry &amp; Application Area | Coupled Physics &amp; Capabilities | Built-In Examples |
 |---|---|---|
 | **EV Powertrains, 800 V SiC Drives &amp; Battery Safety** | 3D elastoplastic pole crush &rarr; internal short &rarr; 4-stage Arrhenius runaway &amp; venting; DFN P2D/SPMe Li-ion cells; WLTP multi-loop heat-pump thermal management; 800 V SiC IPM drive + 2-stage gearbox NVH + solder/bondwire life; WLTC IPM rotor topology optimization | `ev_battery_pole_impact_crush`, `ev_battery_pack_runaway_propagation`, `sic_edrive_800v_nvh_life`, `ev_multiloop_thermal_wltp`, `topopt_ipm_motor_wltc`, `opt_ev_battery_cold_plate_pareto` |
 | **AI Data Centers, PCB SI/PI &amp; 2.5D Chiplets** | Multi-rack 4&times;120 kW direct-to-chip liquid cooling pods with N+1 CDU failover &amp; heat reuse; JEDEC JESD51-14 2R / 7-port DELPHI thermal models; KiCad 7–9 &amp; IPC-2581 L0–L3 SI/PI/PDN/thermal/warpage with AC-adjoint decap optimization; TSV spreading &amp; CTE warpage | `ai_datacenter_liquid_cooling_pod`, `pcb_chiplet_2p5d_tsv_thermal_warpage`, `pcb_buck_hot_loop_thermal`, `topopt_coldplate_cht` |
@@ -416,8 +416,8 @@ cargo run --release -p omp                                               # Launc
 cargo run --release -p omp --bin omp-cli -- info --require-lbm           # Verify Chrono, Cantera & GPU helpers
 cargo run --release -p omp --bin omp-cli -- cfd-devices                  # List Metal / Vulkan / DX12 / CUDA GPUs
 cargo run --release -p omp --bin omp-cli -- scorecard --md               # Run 19-case Open V&V Scorecard (~3.4 s)
-cargo run --release -p omp --bin omp-cli -- list --complexity flagship   # List 33 flagship multiphysics demos
-cargo run --release -p omp --bin omp-cli -- run cfd_drone                # Run a flagship demo headless
+cargo run --release -p omp --bin omp-cli -- list --complexity flagship   # List 33 full-system multiphysics demos
+cargo run --release -p omp --bin omp-cli -- run cfd_drone                # Run a coupled system demo headless
 cargo run --release -p omp --bin omp-cli -- render cfd_drone --run --preset pt --out drone.png
 cargo run --release -p omp --bin omp-mcp                                 # Start MCP server on stdio (150 tools)
 cargo run --release -p wbm --bin wbm                                     # Standalone WBM acoustics app
@@ -457,7 +457,7 @@ python3 scripts/dev.py new component th_my_block --domain thermal
 
 ## Contributing
 
-Contributions from engineers, physicists, numerical analysts, and Rust/C++/GPU developers are warmly welcome! Whether you are adding a new physics component, improving a GPU kernel, building a flagship example model, expanding analytical verification tests, or refining documentation:
+Contributions from engineers, physicists, numerical analysts, and Rust/C++/GPU developers are welcome. Whether you are adding a new physics component, improving a GPU kernel, building a coupled system example, expanding analytical verification tests, or refining documentation:
 
 * Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and **[ARCHITECTURE.md](ARCHITECTURE.md)** for onboarding, the repo layout, and the unified developer CLI (`python3 scripts/dev.py doctor`, `impact`, `check`, `baseline`, `new`).
 * **Dual-licensed contributions:** All contributions are accepted under `MIT OR Apache-2.0` (inbound = outbound per Apache-2.0 §5) and require a Developer Certificate of Origin sign-off (`git commit -s`).

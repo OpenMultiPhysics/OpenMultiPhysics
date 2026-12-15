@@ -403,11 +403,22 @@ jobs:
         if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cargo build --profile dist -p omp --bin omp --bin omp-cli -p omp-shim --bin omp-shim -p omp-fmu --lib --locked
+            BUILD_ARGS=(build --profile dist -p omp --bin omp --bin omp-cli -p omp-shim --bin omp-shim -p omp-fmu --lib --locked)
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            cargo build --profile dist -p omp --bin omp -p omp-fmu --lib --locked
+            BUILD_ARGS=(build --profile dist -p omp --bin omp -p omp-fmu --lib --locked)
           else
-            cargo build --profile dist -p omp --bin omp -p omp-fmu --lib -p lbm --bin omp-lbm --locked
+            BUILD_ARGS=(build --profile dist -p omp --bin omp -p omp-fmu --lib -p lbm --bin omp-lbm --locked)
+          fi
+          cargo "${BUILD_ARGS[@]}"
+          # Replay the exact build-script-executed message (0.3s, zero recompilation) and export OMP_BRIDGE_DIR so
+          # downstream steps (Verify CAD/Cantera, Stage bridge, Package) never invoke cargo with a mismatched feature set.
+          OUT="$(cargo "${BUILD_ARGS[@]}" --message-format=json 2>/dev/null \
+            | grep '"reason":"build-script-executed"' | grep 'OMP_CHRONO_DATA' | tail -1 \
+            | sed -n 's/.*"out_dir":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g')"
+          if [ -n "$OUT" ]; then
+            if command -v cygpath >/dev/null 2>&1; then OUT="$(cygpath -u "$OUT")"; fi
+            [ -f "$OUT/bridge/CMakeCache.txt" ] && echo "OMP_BRIDGE_DIR=$OUT/bridge" >> "$GITHUB_ENV"
+            echo "Exported OMP_BRIDGE_DIR=$OUT/bridge"
           fi
 
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------

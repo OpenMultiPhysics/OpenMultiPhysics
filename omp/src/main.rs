@@ -17,6 +17,11 @@ fn app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // Multi-call dispatch: on Unix portable packages, omp-cli / omp-mcp / omp-server / omp-stream / omp-worker
+    // are symlinks to this single binary, sharing the entire solver & CAD payload without duplicating it.
+    if omp::entrypoints::dispatch_multicall() {
+        return Ok(());
+    }
     // first: puts the bundled libraries on the search path (Windows) before anything reaches the C bridges
     omp::platform::init();
     // before MKL / OpenMP start: the Intel OpenMP runtime must not busy-wait next to the other threads
@@ -54,7 +59,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     // graphics backend: DX12 first on Windows (Vulkan flickers on many setups); OMP_RENDERER=wgpu|dx12|vulkan|gl|glow overrides
-    let mut options = wbm::gpu::configure(options);
+    let mut options = configure_renderer(options);
     // the device request of the renderer: the optional hardware features (mesh shaders, ray queries) the adapter reports, with the
     // limits its geometry and tracing paths need; an adapter without them gets the plain request
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
@@ -62,4 +67,57 @@ fn main() -> eframe::Result<()> {
         setup.device_descriptor = std::sync::Arc::new(|adapter| device_descriptor(adapter, &GpuCaps::from_adapter(adapter), DeviceWant::default(), "omp device").0);
     }
     eframe::run_native("OpenMultiPhysics", options, Box::new(|cc| Ok(Box::new(app::OmpApp::new(cc)))))
+}
+
+fn configure_renderer(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    use eframe::egui_wgpu::WgpuSetup;
+    use eframe::wgpu::{Backend, Backends, DeviceType};
+    let choice = ["OMP_RENDERER", "WBM_RENDERER"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let explicit = choice.as_deref().filter(|c| !matches!(*c, "wgpu" | "auto" | "default"));
+    if explicit == Some("glow") {
+        options.renderer = eframe::Renderer::Glow;
+        return options;
+    }
+    options.renderer = eframe::Renderer::Wgpu;
+    let only = match explicit {
+        Some("dx12" | "d3d12") => Some(Backends::DX12),
+        Some("vulkan" | "vk") => Some(Backends::VULKAN),
+        Some("metal") => Some(Backends::METAL),
+        Some("gl" | "opengl" | "gles") => Some(Backends::GL),
+        _ => None,
+    };
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        if let Some(b) = only {
+            setup.instance_descriptor.backends = b;
+        } else if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+            setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+                adapters
+                    .iter()
+                    .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                    .max_by_key(|a| {
+                        let i = a.get_info();
+                        let api = match i.backend {
+                            Backend::Dx12 => 3,
+                            Backend::Vulkan => 2,
+                            _ => 1,
+                        };
+                        let kind = match i.device_type {
+                            DeviceType::DiscreteGpu => 4,
+                            DeviceType::IntegratedGpu => 3,
+                            DeviceType::VirtualGpu => 2,
+                            DeviceType::Other => 1,
+                            DeviceType::Cpu => 0,
+                        };
+                        (kind > 0, api, kind)
+                    })
+                    .cloned()
+                    .ok_or_else(|| "no graphics adapter can present to the window".to_string())
+            }));
+        }
+    }
+    options
 }

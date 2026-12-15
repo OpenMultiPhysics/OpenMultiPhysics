@@ -1162,6 +1162,7 @@ impl NativeVecEnv {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    omp::init_runtime();
     m.add_class::<Session>()?;
     m.add_class::<Stepper>()?;
     m.add_class::<NativeVecEnv>()?;

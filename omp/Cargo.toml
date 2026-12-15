@@ -3,67 +3,45 @@ name = "omp"
 version = "0.6.2"
 edition.workspace = true
 license.workspace = true
-description = "OpenMultiPhysics: multiphysics system builder and post-processor"
+description = "OpenMultiPhysics: multiphysics system builder, desktop GUI, CLI, MCP server, and post-processor"
 build = "build.rs"
 autobins = false
-# lets the FMU runtime (omp-fmu) and the Python SDK (pyomp) find the bridge / Chrono libraries through DEP_OMP_BRIDGE_* variables
-links = "omp_bridge"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui_plot", "dep:rfd", "wbm/gpu"]
+gui = ["dep:eframe", "dep:egui_plot", "dep:rfd"]
 
 [dependencies]
+omp-core = { path = "../omp-core" }
+omp-demos = { path = "../omp-demos" }
+omp-cad = { path = "../cad" }
+solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
+wbm = { path = "../wbm", default-features = false }
 eframe = { workspace = true, default-features = true, optional = true }
 egui_plot = { workspace = true, optional = true }
 rfd = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 flate2.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-# hdr: Radiance .hdr environment maps of the renderer (omp::render)
 image = { workspace = true, features = ["png", "jpeg", "hdr"] }
 num-complex.workspace = true
 rayon.workspace = true
-wbm = { path = "../wbm", default-features = false }
-omp-cad = { path = "../cad" }
-solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 ureq = { workspace = true, features = ["json"] }
-serde_yaml = "0.9"
 faer.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-rand_distr.workspace = true
-# FMI: runtime loading of FMU shared libraries (import) and modelDescription.xml parsing
-libloading = "0.8"
-roxmltree.workspace = true
-# user code: sandboxed WebAssembly plugins (ctl_wasm, material laws, correlations, sources, KPIs). Pure-Rust interpreter
-# with fuel metering and memory limits (MIT OR Apache-2.0); the default features add the WAT text parser (`wat`)
-wasmi = "2.0.5"
-# live streaming (omp-stream): WebSocket server and MQTT client, both sync and without TLS
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-rumqttc = { version = "0.25", default-features = false }
-bytes = "1"
-# platform: model / package hashes, Ed25519-signed evidence packs, package version resolution
-sha2 = "0.10"
-ed25519-dalek = "2"
-semver = "1"
+ecolor.workspace = true
+emath.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# GPU sparse linear algebra (omp::pde::gpu). wgpu 30 is already in Cargo.lock (CubeCL / omp-lbm); pollster blocks on
-# device init, no async runtime
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+omp-render = { path = "../omp-render" }
 wgpu.workspace = true
 pollster.workspace = true
-# GPU result rendering (omp::render): BVH construction for the path tracer, Pod buffers for the shaders
-obvhs = { version = "0.4", features = ["parallel"] }
-# OpenEXR stills with AOV layers (albedo, normal, depth, field value) of the offline renderer
 exr = "1"
-# colors and 2D points of the headless scene / raster (the egui types, without the windowing; same version as egui)
-ecolor.workspace = true
-emath.workspace = true
-bytemuck = { workspace = true, features = ["derive"] }
 
 # Windows: embeds assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
 [target.'cfg(windows)'.build-dependencies]
@@ -94,7 +72,5 @@ path = "src/bin/omp-worker.rs"
 name = "omp-server"
 path = "src/bin/omp-server.rs"
 
-# omp-stream's Zenoh transport (`stream::zenoh_tx`) is written behind `cfg(feature = "zenoh")` but the optional dependency
-# is not declared yet (about 300 crates in Cargo.lock; add `zenoh = { version = "1.10", optional = true, default-features = false, features = ["transport_tcp", "transport_udp", "transport_unixsock-stream"] }` when online): declare the name so the cfg does not warn
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zenoh"))'] }

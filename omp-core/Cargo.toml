@@ -1,0 +1,49 @@
+[package]
+name = "omp-core"
+version = "0.6.2"
+edition.workspace = true
+license.workspace = true
+description = "OpenMultiPhysics core physics solvers, model graph, CAD, and Chrono/Cantera C++ bridge (headless, no demos/render/GUI)"
+build = "build.rs"
+# lets omp, omp-fmu, and pyomp find the bridge / Chrono libraries through DEP_OMP_BRIDGE_* variables
+links = "omp_bridge"
+
+[dependencies]
+serde = { workspace = true, features = ["rc"] }
+flate2.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+image = { workspace = true, features = ["png", "jpeg", "hdr"] }
+num-complex.workspace = true
+rayon.workspace = true
+wbm = { path = "../wbm", default-features = false }
+omp-cad = { path = "../cad" }
+solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
+ureq = { workspace = true, features = ["json"] }
+serde_yaml = "0.9"
+faer.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_distr.workspace = true
+# FMI: runtime loading of FMU shared libraries (import) and modelDescription.xml parsing
+libloading = "0.8"
+roxmltree.workspace = true
+# user code: sandboxed WebAssembly plugins (ctl_wasm, material laws, correlations, sources, KPIs)
+wasmi = "2.0.5"
+# live streaming (omp-stream): WebSocket server and MQTT client, both sync and without TLS
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rumqttc = { version = "0.25", default-features = false }
+bytes = "1"
+# platform: model / package hashes, Ed25519-signed evidence packs, package version resolution
+sha2 = "0.10"
+ed25519-dalek = "2"
+semver = "1"
+# colors and 2D points used by headless scene/material/visual structs (pure data types, no windowing/GPU)
+ecolor.workspace = true
+emath.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zenoh", "demo-tests"))'] }

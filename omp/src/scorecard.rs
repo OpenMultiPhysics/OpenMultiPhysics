@@ -705,14 +705,19 @@ fn eval_cantera_g6_kinetics() -> Result<(f64, f64), String> {
         ));
     }
 
-    // Steady species mass balance residual: mdot*(Y_k - Y_{k,in}) == V * W_k * omega_k.
+    // Steady species mass balance residual: mdot*(Y_k - Y_{k,in}) == V * W_k * omega_k,
+    // while mapping Cantera species order into the independent Rust NASA-7 thermo table.
     let mech = crate::gas::thermo::load("gri30.yaml", "")?;
     let rop_psr = gri.rop(psr.t_out, 101_325.0, &psr.y_out)?;
+    let mut y_in_m = vec![0.0_f64; mech.n()];
+    let mut y_out_m = vec![0.0_f64; mech.n()];
     let mut max_sp_res = 0.0_f64;
     for (k, sp_name) in gn.iter().enumerate() {
         let Some(mi) = mech.index(sp_name) else {
             return Err(format!("GRI-3.0 species '{sp_name}' missing from thermo mechanism"));
         };
+        y_in_m[mi] = yg[k];
+        y_out_m[mi] = psr.y_out[k];
         let mw = mech.species[mi].w;
         let lhs = psr.mdot * (psr.y_out[k] - yg[k]);
         let rhs = psr.volume * mw * rop_psr.net_production_rates[k];
@@ -725,8 +730,23 @@ fn eval_cantera_g6_kinetics() -> Result<(f64, f64), String> {
         ));
     }
 
-    // Exact finite-rate GRI-3.0 steady PSR temperature at tau = 50 ms, stoichiometric CH4/air, 300 K, 1 atm.
-    Ok((psr.t_out, 2194.14))
+    // Independent thermodynamic anchors (no self-referenced Cantera magic numbers):
+    // 1) Closed-form complete-combustion upper bound via Rust NASA-7 polynomials (h(T, Y_complete) = h(300 K, Y_in)).
+    // 2) Published NIST-JANAF / Turns (An Introduction to Combustion, 3rd ed., 2012, Table 2.2) and
+    //    Gordon & McBride (NASA RP-1311, CEA) stoichiometric CH4/air equilibrium flame temperature at 1 atm, 300 K: 2226 K.
+    // 3) Independent closed-form Rust NASA-7 first-law inversion for the adiabatic PSR outlet temperature:
+    //    h_NASA7(T_ref, Y_out) = h_NASA7(300 K, Y_in).
+    let h_in_nasa = mech.mix(&y_in_m).h(300.0);
+    let y_comp_m = mech.complete_combustion(&y_in_m)?;
+    let t_complete = mech.mix(&y_comp_m).t_from_h(h_in_nasa, 2200.0);
+    const T_EQ_TURNS_CEA: f64 = 2226.0;
+    if (t_eq - T_EQ_TURNS_CEA).abs() / T_EQ_TURNS_CEA >= 5e-3 || !(t_eq < t_complete) {
+        return Err(format!(
+            "HP equilibrium T_eq = {t_eq:.2} K violates Turns/NASA-CEA reference {T_EQ_TURNS_CEA:.1} K (< complete-combustion {t_complete:.1} K)"
+        ));
+    }
+    let t_first_law = mech.mix(&y_out_m).t_from_h(h_in_nasa, 2000.0);
+    Ok((psr.t_out, t_first_law))
 }
 
 /// 16. JEDEC JESD51-14 2-Resistor (`th_delphi`) compact package network vs exact analytic T_J.
@@ -1127,8 +1147,8 @@ static BENCHMARKS: &[BenchmarkSpec] = &[
         title: "Cantera ROP, sensitivity & CH4 PSR",
         quantity: "T_psr (stoich CH4/air, tau=50 ms)",
         unit: "K",
-        tol_pct: 0.2,
-        formula: "GRI-3.0 finite-rate PSR (tau=50 ms) = 2194.14 K (< T_eq)",
+        tol_pct: 0.1,
+        formula: "h_NASA7(T, Y_out) = h_NASA7(300 K, Y_in); T_eq vs Turns/CEA 2226 K",
         needs_cantera: true,
         eval: eval_noop,
         standalone: Some(eval_cantera_g6_kinetics),

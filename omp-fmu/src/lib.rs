@@ -16,7 +16,7 @@
 #[cfg(windows)]
 mod winload;
 
-use omp::fmu_export::FmuRuntime;
+use omp_core::fmu_export::FmuRuntime;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -205,7 +205,7 @@ pub unsafe extern "C" fn fmi2Instantiate(
         say("this FMU supports Co-Simulation only");
         return std::ptr::null_mut();
     }
-    let dir = omp::fmu_import::file_uri_to_path(&cstr(resource_location));
+    let dir = omp_core::fmu_import::file_uri_to_path(&cstr(resource_location));
     match catch_unwind(AssertUnwindSafe(|| create(&dir, &name, log_clone(&log), logging_on != 0))) {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {

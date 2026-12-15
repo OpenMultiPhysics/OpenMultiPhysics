@@ -5920,9 +5920,7 @@ name = "omp"
 version = "0.6.2"
 dependencies = [
  "bytemuck",
- "bytes",
  "ecolor",
- "ed25519-dalek",
  "eframe",
  "egui_plot",
  "emath",
@@ -5932,27 +5930,20 @@ dependencies = [
  "flate2",
  "image",
  "libc",
- "libloading 0.8.9",
  "num-complex",
- "obvhs",
  "omp-cad",
+ "omp-core",
+ "omp-demos",
+ "omp-render",
  "pollster 0.4.0",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
- "rand_distr",
  "rayon",
  "rfd",
- "roxmltree",
- "rumqttc",
- "semver",
  "serde",
  "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
  "solidcraft-embed",
- "tungstenite",
  "ureq",
- "wasmi",
  "wbm",
  "wgpu",
 ]
@@ -5968,11 +5959,92 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-core"
+version = "0.6.2"
+dependencies = [
+ "bytemuck",
+ "bytes",
+ "ecolor",
+ "ed25519-dalek",
+ "emath",
+ "faer",
+ "flate2",
+ "image",
+ "libc",
+ "libloading 0.8.9",
+ "num-complex",
+ "omp-cad",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
+ "rand_distr",
+ "rayon",
+ "roxmltree",
+ "rumqttc",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "solidcraft-embed",
+ "tungstenite",
+ "ureq",
+ "wasmi",
+ "wbm",
+]
+
+[[package]]
+name = "omp-demos"
+version = "0.6.2"
+dependencies = [
+ "ecolor",
+ "emath",
+ "omp-cad",
+ "omp-core",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
+ "rayon",
+ "serde",
+ "serde_json",
+ "solidcraft-embed",
+ "wbm",
+]
+
+[[package]]
 name = "omp-fmu"
 version = "0.6.2"
 dependencies = [
- "omp",
+ "omp-core",
 ]
+
+[[package]]
+name = "omp-render"
+version = "0.6.2"
+dependencies = [
+ "bytemuck",
+ "ecolor",
+ "emath",
+ "exr",
+ "faer",
+ "flate2",
+ "image",
+ "libloading 0.8.9",
+ "obvhs",
+ "omp-cad",
+ "omp-core",
+ "pollster 0.4.0",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solidcraft-embed",
+ "ureq",
+ "wbm",
+ "wgpu",
+]
+
+[[package]]
+name = "omp-shim"
+version = "0.6.2"
 
 [[package]]
 name = "omp-web"
@@ -6931,6 +7003,7 @@ name = "pyomp"
 version = "0.6.2"
 dependencies = [
  "omp",
+ "omp-core",
  "pyo3",
  "rayon",
  "serde_json",

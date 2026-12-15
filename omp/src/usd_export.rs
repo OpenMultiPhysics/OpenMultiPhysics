@@ -93,6 +93,63 @@ const CACHE_BYTES: usize = 768 * 1024 * 1024;
 /// A group of at most this many spheres of constant count becomes `UsdGeomSphere` prims, else one `UsdGeomPoints`.
 const MAX_SPHERE_PRIMS: usize = 16;
 
+/// Registers USDZ scene/physics export callbacks with `omp_core::demo_registry`.
+pub fn register() {
+    omp_core::demo_registry::register_usdz_hooks(omp_core::demo_registry::UsdzHooks {
+        scene_export: |project, res| {
+            let scratch = std::env::temp_dir().join(format!(
+                "omp_usdz_stage_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&scratch);
+            let usda_path = scratch.join("scene.usda");
+            let mut archive_entries: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut prim_count = 0usize;
+            let mut warnings: Vec<String> = Vec::new();
+            let build_res = (|| -> Result<(), String> {
+                let src = crate::render::export::StillSource::from_result(&project.name, res)?
+                    .with_materials(project, None);
+                let req = crate::render::export::StillRequest { width: 640, height: 480, ..Default::default() };
+                let opts = UsdOptions {
+                    appearances: crate::materials::component_appearances(project),
+                    physics_project: Some(project.clone()),
+                    ..Default::default()
+                };
+                let rep = export_usda_with(
+                    &src,
+                    &crate::render::export::FrameSel::All,
+                    &req,
+                    &usda_path,
+                    &opts,
+                    &mut |_, _| true,
+                )?;
+                prim_count = rep.prims;
+                warnings.extend(rep.warnings);
+                let usda_bytes = std::fs::read(&usda_path)
+                    .map_err(|e| format!("cannot read staged scene.usda: {e}"))?;
+                archive_entries.push(("scene.usda".to_string(), usda_bytes));
+                for extra in rep.files.into_iter().skip(1) {
+                    if let Ok(rel) = extra.strip_prefix(&scratch)
+                        && let Ok(bytes) = std::fs::read(&extra)
+                    {
+                        let rel_name = rel.to_string_lossy().replace('\\', "/");
+                        archive_entries.push((rel_name, bytes));
+                    }
+                }
+                Ok(())
+            })();
+            let _ = std::fs::remove_dir_all(&scratch);
+            build_res?;
+            Ok((prim_count, warnings, archive_entries))
+        },
+        physics_usda: write_usd_physics_usda,
+    });
+}
+
 /// What an export wrote.
 #[derive(Clone, Debug, Default)]
 pub struct UsdReport {

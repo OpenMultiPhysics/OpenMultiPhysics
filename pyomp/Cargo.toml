@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 omp = { path = "../omp", default-features = false }
+omp-core = { path = "../omp-core" }
 # abi3: one wheel per platform for Python 3.9 and later
 pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39"] }
 rayon.workspace = true

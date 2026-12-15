@@ -171,34 +171,35 @@ jobs:
       - name: Dependencies (Linux, runtime only for cached package)
         if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
+          retry sudo apt-get "${APT_OPTS[@]}" update
+          retry sudo apt-get "${APT_OPTS[@]}" install -y mesa-vulkan-drivers vulkan-tools
 
       - name: Dependencies (Linux)
         if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build lld pigz libeigen3-dev patchelf pkg-config \
+          APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
+          retry sudo apt-get "${APT_OPTS[@]}" update
+          retry sudo apt-get "${APT_OPTS[@]}" install -y cmake ninja-build lld pigz libeigen3-dev patchelf pkg-config \
             libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev \
             libocct-data-exchange-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxi-dev libxrandr-dev libgl1-mesa-dev
+            libxi-dev libxrandr-dev libgl1-mesa-dev \
+            libtbb-dev libfontconfig1-dev libfreetype-dev libfreeimage-dev \
+            mesa-vulkan-drivers vulkan-tools
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-          # TBB: the prebuilt Chrono's exported CMake targets (via oneMKL) reference
-          # /usr/lib/x86_64-linux-gnu/libtbb.so, so the bridge link fails without it
-          sudo apt-get install -y libtbb-dev
-          # OpenCASCADE's exported link interface (libTKService etc.) names these directly
-          sudo apt-get install -y libfontconfig1-dev libfreetype-dev libfreeimage-dev
-          # omp-lbm CFD helper: Mesa lavapipe software Vulkan ICD + vulkaninfo for --selftest on headless Linux CI
-          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
           OCC_CFG="$(dpkg -L libocct-foundation-dev | grep -i 'OpenCASCADEConfig.cmake$' | head -1 || true)"
           [ -n "$OCC_CFG" ] || { echo "::error::OpenCASCADE CMake config not found"; exit 1; }
           echo "OMP_OCC_DIR=$(dirname "$OCC_CFG")" >> "$GITHUB_ENV"
           # Intel oneMKL (Chrono::PardisoMKL sparse direct solver); required for release builds
-          if wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+          if curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 --max-time 120 \
+               https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
                | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null \
              && echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
                | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null \
-             && sudo apt-get update && sudo apt-get install -y intel-oneapi-mkl-devel; then
+             && retry sudo apt-get "${APT_OPTS[@]}" update \
+             && retry sudo apt-get "${APT_OPTS[@]}" install -y intel-oneapi-mkl-devel; then
             MKL=/opt/intel/oneapi/mkl/latest
             echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
             echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"   # for the bridge build (find_package(Chrono) -> MKL)
@@ -213,7 +214,8 @@ jobs:
         run: |
           # libomp: OpenMP runtime of the prebuilt Chrono (Chrono::Multicore), bundled into the package
           # hdf5: C++ library of Chrono::FSI-TDPF, bundled into the package
-          brew install cmake ninja eigen opencascade libomp hdf5
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
+          retry brew install cmake ninja eigen opencascade libomp hdf5
           echo "OMP_OCC_DIR=$(brew --prefix opencascade)/lib/cmake/opencascade" >> "$GITHUB_ENV"
 
       - name: Dependencies (Windows)
@@ -233,7 +235,8 @@ jobs:
       - name: Install Eigen with vcpkg (Windows)
         if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
-          "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 --triplet x64-windows
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
+          retry "$VCPKG_INSTALLATION_ROOT/vcpkg" install eigen3 --triplet x64-windows
 
       # Intel oneMKL for Chrono::PardisoMKL (conda-forge package: headers, import libs, DLLs, CMake config)
       - name: Install oneMKL (Windows)
@@ -267,8 +270,9 @@ jobs:
       - name: Fetch prebuilt OpenCASCADE (Windows)
         if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
           if [ "${{ steps.occt-cache.outputs.cache-hit }}" != "true" ]; then
-            scripts/fetch_occt_windows.sh "$RUNNER_TEMP/occt"
+            retry scripts/fetch_occt_windows.sh "$RUNNER_TEMP/occt"
           else
             DEST="$(cd "$RUNNER_TEMP/occt" && pwd)"
             OCCT_ROOT="$(ls -d "$DEST"/opencascade-*-vc14-64 | head -1)"
@@ -308,7 +312,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the OpenMultiPhysics/chrono release first)"; exit 1; }
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
+          retry scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the OpenMultiPhysics/chrono release first)"; exit 1; }
           CFG="$(find build/chrono -name ChronoConfig.cmake 2>/dev/null | head -1)"
           # every package must contain Chrono::Multicore (and its Thrust headers)
           [ -n "$CFG" ] && grep -Eqi 'Chrono_MULTICORE_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
@@ -343,7 +348,9 @@ jobs:
 
       - name: Fetch prebuilt Cantera
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
-        run: scripts/fetch_cantera.sh
+        run: |
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
+          retry scripts/fetch_cantera.sh
 
       - name: Cantera status
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -429,7 +436,8 @@ jobs:
           RUSTFLAGS: ""
         run: |
           if [ ! -f web/Cargo.toml ]; then echo "no web/ crate yet: skipped"; exit 0; fi
-          rustup target add wasm32-unknown-unknown
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
+          retry rustup target add wasm32-unknown-unknown
           WEB_PKG="$(sed -n 's/^name *= *"\(.*\)"/\1/p' web/Cargo.toml | head -1)"
           cargo build --release -p "$WEB_PKG" --target wasm32-unknown-unknown --locked
           ls -la target/wasm32-unknown-unknown/release/*.wasm
@@ -445,7 +453,30 @@ jobs:
         working-directory: web
         env:
           RUSTFLAGS: ""
-        run: trunk build --release --dist ../dist/omp-web
+          TRUNK_TOOLS_WASM_OPT: "version_131"
+        run: |
+          # Pre-install binaryen (wasm-opt) with curl retries and a 5-min timeout so trunk's internal 30s
+          # reqwest downloader never fails on a transient GitHub CDN stall.
+          BIN_DIR="$RUNNER_TEMP/binaryen"
+          if [ ! -x "$BIN_DIR/binaryen-version_131/bin/wasm-opt" ]; then
+            mkdir -p "$BIN_DIR"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 --max-time 300 \
+              "https://github.com/WebAssembly/binaryen/releases/download/version_131/binaryen-version_131-x86_64-linux.tar.gz" \
+              -o "$BIN_DIR/binaryen.tar.gz"
+            tar -xzf "$BIN_DIR/binaryen.tar.gz" -C "$BIN_DIR"
+            rm -f "$BIN_DIR/binaryen.tar.gz"
+          fi
+          export PATH="$BIN_DIR/binaryen-version_131/bin:$PATH"
+          wasm-opt --version
+          for attempt in 1 2 3 4 5; do
+            if trunk build --release --dist ../dist/omp-web; then
+              exit 0
+            fi
+            echo "::warning::trunk build failed (attempt $attempt/5); clearing trunk tool cache and retrying in 10s"
+            rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/trunk"
+            [ "$attempt" -eq 5 ] && exit 1
+            sleep 10
+          done
 
       # The .wasm bundles the egui fonts (SIL OFL 1.1, Ubuntu Font Licence) and many crates: ship their notices with it
       - name: Add licenses to the web portal
@@ -549,7 +580,8 @@ jobs:
       - name: Build pyomp wheel (maturin)
         if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --upgrade pip maturin
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
+          retry python -m pip install --upgrade --retries 5 --timeout 60 pip maturin
           # Skip maturin's built-in auditwheel/delocate on all platforms: scripts/repair_pyomp_wheel.py bundles the
           # libraries from the assembled package and rewrites rpaths (maturin's macOS repair fails on @rpath/libgcc_s).
           # omp-core, omp-demos, and omp-render have no GUI feature, so pyomp automatically reuses their compiled rlibs.
@@ -600,7 +632,9 @@ jobs:
 
       - name: Fetch ffmpeg (MP4 export)
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
-        run: scripts/fetch_ffmpeg.sh
+        run: |
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
+          retry scripts/fetch_ffmpeg.sh
 
       # assembles dist/<package> (libraries grouped below lib/, macOS: .app), then smoke-tests the packaged omp-cli with
       # only the bundled libraries, including `omp-cli info --require-cantera --require-lbm`, and `lib/lbm/omp-lbm` (HELLO, DEVICES)
@@ -724,8 +758,9 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/pyvenv"
           if [ "$RUNNER_OS" = "Windows" ]; then VBIN="$(cygpath -u "$RUNNER_TEMP")/pyvenv/Scripts"; else VBIN="$RUNNER_TEMP/pyvenv/bin"; fi
-          "$VBIN/python" -m pip install --upgrade pip
-          "$VBIN/python" -m pip install "$(ls dist/wheels/pyomp-*.whl | head -1)" pytest pandas fmpy
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
+          retry "$VBIN/python" -m pip install --upgrade --retries 5 --timeout 60 pip
+          retry "$VBIN/python" -m pip install --retries 5 --timeout 60 "$(ls dist/wheels/pyomp-*.whl | head -1)" pytest pandas fmpy
           REPO="$PWD"
           mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
           export CLEAN_RUN_PATH="$VBIN"
@@ -791,7 +826,9 @@ jobs:
           path: assets/fabkit
           key: fabkit-v1-${{ hashFiles('scripts/fetch_fabkit.sh') }}
       - name: Package OpenUSD assets
-        run: bash scripts/package_openusd_assets.sh
+        run: |
+          retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
+          retry bash scripts/package_openusd_assets.sh
       - name: Verify OpenUSD assets archive
         run: |
           ZIP="$(ls dist/OpenMultiPhysics-*-openusd-assets.zip | head -1)"

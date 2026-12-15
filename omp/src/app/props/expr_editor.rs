@@ -10,10 +10,30 @@ use omp::opt::kpi::check_measurement_expr;
 use omp::opt::schema::{DesignVar, Distribution, McSetup, OptSetup, UncertainVar, VarKind};
 use std::collections::BTreeMap;
 
+/// Attaches a wrapped hoverover info tooltip (`max_width = 380 px`) to `resp` when `help` is non-empty.
+/// Invalid `numfield` responses clear `Flags::ENABLED`, so `on_hover_ui` does not double-stack over
+/// range-validation error tooltips.
+pub(in crate::app) fn attach_help(resp: egui::Response, help: &str) -> egui::Response {
+    if help.is_empty() {
+        resp
+    } else {
+        resp.on_hover_ui(|ui| {
+            ui.set_max_width(380.0);
+            ui.label(help);
+        })
+    }
+}
+
 /// Number editor: drag or type. Typed values may use scientific notation (`1e-6`, `2.5E-8`, `1x10^-6`);
 /// small and large values are shown the same way, so values like 1e-9 are not rounded to 0.
 pub(in crate::app) fn num_edit(ui: &mut egui::Ui, v: &mut f64) -> bool {
     num_edit_range(ui, v, f64::NEG_INFINITY, f64::INFINITY)
+}
+
+/// [`num_edit`] returning the `DragValue` response so callers can attach hover tooltips.
+pub(super) fn num_edit_resp(ui: &mut egui::Ui, v: &mut f64) -> egui::Response {
+    let speed = (v.abs() * 0.01).max(1e-4);
+    numfield::bounded_sci(ui, v, f64::NEG_INFINITY, f64::INFINITY, speed)
 }
 
 /// Number editor that shows the stored value `v` as `a·v + b` (a display unit of the attribute's unit
@@ -51,7 +71,8 @@ pub fn unit_selector(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt
     let alts = omp::units::alternatives(base_unit);
     if alts.is_empty() {
         if !base_unit.is_empty() {
-            ui.label(RichText::new(base_unit).weak());
+            ui.label(RichText::new(base_unit).weak())
+                .on_hover_text(format!("Stored unit: {base_unit}"));
         }
         return false;
     }
@@ -60,14 +81,24 @@ pub fn unit_selector(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt
     }
     let cur = if display_unit.is_empty() { alts[0].to_string() } else { display_unit.clone() };
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id_salt).selected_text(RichText::new(&cur).weak()).width(42.0).show_ui(ui, |ui| {
-        for (i, u) in alts.iter().enumerate() {
-            if ui.selectable_label(cur == *u, *u).clicked() && cur != *u {
-                *display_unit = if i == 0 { String::new() } else { u.to_string() };
-                changed = true;
+    let tip = if base_unit.is_empty() {
+        "Display unit (values are stored in SI base units)".to_string()
+    } else {
+        format!("Display unit (values are stored in SI base unit: {base_unit})")
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(RichText::new(&cur).weak())
+        .width(42.0)
+        .show_ui(ui, |ui| {
+            for (i, u) in alts.iter().enumerate() {
+                if ui.selectable_label(cur == *u, *u).clicked() && cur != *u {
+                    *display_unit = if i == 0 { String::new() } else { u.to_string() };
+                    changed = true;
+                }
             }
-        }
-    });
+        })
+        .response
+        .on_hover_text(tip);
     changed
 }
 
@@ -89,10 +120,23 @@ pub fn num_with_unit_speed(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + st
 
 /// Three numeric inputs sharing one unit dropdown (see [`num_with_unit`]); true when a component changed.
 pub fn vec3_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, v: &mut [f64; 3], base_unit: &str, display_unit: &mut String) -> bool {
+    vec3_with_unit_help(ui, id_salt, v, base_unit, display_unit, "")
+}
+
+/// [`vec3_with_unit`] attaching `help` as a wrapped hover tooltip to each of the 3 component inputs.
+pub(super) fn vec3_with_unit_help(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut [f64; 3],
+    base_unit: &str,
+    display_unit: &mut String,
+    help: &str,
+) -> bool {
     let (a, b) = display_affine(base_unit, display_unit);
     let mut c = false;
     for val in v {
-        c |= num_edit_aff(ui, val, a, b).changed();
+        let r = num_edit_aff(ui, val, a, b);
+        c |= attach_help(r, help).changed();
     }
     unit_selector(ui, id_salt, base_unit, display_unit);
     c
@@ -121,12 +165,14 @@ pub(super) fn abs_tol_tag(ui: &mut egui::Ui, v: &mut f64, default: f64, zero_is_
     }
 }
 
-pub(super) fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str]) -> bool {
+pub(super) fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &[&str], help: &str) -> bool {
     let mut changed = false;
+    let tip = if help.is_empty() { "Path to the selected file" } else { help };
     ui.horizontal(|ui| {
         let w = (ui.available_width() - 30.0).clamp(90.0, 220.0);
-        changed |= ui.add(egui::TextEdit::singleline(path).desired_width(w).hint_text("file path")).changed();
-        if ui.add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small()).on_hover_text("Browse").clicked() {
+        let r = ui.add(egui::TextEdit::singleline(path).desired_width(w).hint_text("file path"));
+        changed |= attach_help(r, tip).changed();
+        if ui.add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small()).on_hover_text("Browse for a file").clicked() {
             let mut d = rfd::FileDialog::new();
             if !ext.is_empty() {
                 d = d.add_filter(desc, ext);
@@ -270,6 +316,19 @@ fn layout_expr(ui: &egui::Ui, t: &str, wrap: f32, ex: &ExprCtx, unit: &str, dark
 /// colored by what it is (numbers, parameters, unknown names, functions, units), the outline and the tooltip
 /// by the verdict of the dimension check against `unit`, the attribute's unit. True when the text changed.
 pub(in crate::app) fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprCtx, unit: &str, width: f32, hint: &str) -> bool {
+    expr_edit_help(ui, text, ex, unit, width, hint, "")
+}
+
+/// [`expr_edit`] that also displays the attribute's `help` text above the expression check verdict tooltip.
+pub(super) fn expr_edit_help(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    ex: &ExprCtx,
+    unit: &str,
+    width: f32,
+    hint: &str,
+    help: &str,
+) -> bool {
     let dark = ui.visuals().dark_mode;
     let checks = ex.cases.check_attr(text, ex.case, unit);
     let worst = worst_verdict(&checks);
@@ -280,6 +339,10 @@ pub(in crate::app) fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprC
     let changed = resp.changed();
     resp.on_hover_ui(|ui| {
         ui.set_max_width(420.0);
+        if !help.is_empty() {
+            ui.label(help);
+            ui.separator();
+        }
         for (i, c) in checks.iter().enumerate() {
             let col = verdict_color(dark, c.verdict);
             let who = if checks.len() == 3 { ["x: ", "y: ", "z: "][i] } else { "" };
@@ -324,6 +387,21 @@ pub(super) fn show_attr_expr_modal(
     unit: &str,
     is_vec3: bool,
 ) -> bool {
+    show_attr_expr_modal_help(ctx, modal_key, title, text, ex, unit, is_vec3, "")
+}
+
+/// [`show_attr_expr_modal`] showing the attribute's `help` text inside the modal and on the input field.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_attr_expr_modal_help(
+    ctx: &egui::Context,
+    modal_key: &str,
+    title: &str,
+    text: &mut String,
+    ex: &ExprCtx,
+    unit: &str,
+    is_vec3: bool,
+    help: &str,
+) -> bool {
     if !is_expr_modal_open(ctx, modal_key) {
         return false;
     }
@@ -342,6 +420,10 @@ pub(super) fn show_attr_expr_modal(
             let checks = ex.cases.check_attr(text, ex.case, unit);
             let worst = worst_verdict(&checks);
 
+            if !help.is_empty() {
+                ui.label(RichText::new(help).small());
+                ui.add_space(4.0);
+            }
             if is_vec3 {
                 ui.label(
                     RichText::new("Separate x, y, z components with semicolons (e.g. L*cos(a); L*sin(a); 0).")
@@ -379,7 +461,12 @@ pub(super) fn show_attr_expr_modal(
                 egui::Stroke::new(1.5, oc),
                 egui::StrokeKind::Outside,
             );
-            changed |= te_resp.changed();
+            let te_tip = if help.is_empty() {
+                "Mathematical expression over Case Setup parameters, constants, functions, and optional [unit] tags."
+            } else {
+                help
+            };
+            changed |= attach_help(te_resp, te_tip).changed();
 
             ui.add_space(6.0);
             // Live evaluation preview
@@ -434,7 +521,11 @@ pub(super) fn show_attr_expr_modal(
                         } else {
                             format!("{} ({val_str} {})", p.name, p.unit.trim())
                         };
-                        if ui.small_button(chip).clicked() {
+                        if ui
+                            .small_button(chip)
+                            .on_hover_text(format!("Insert case parameter '{}'", p.name))
+                            .clicked()
+                        {
                             insert_token(text, &p.name);
                             changed = true;
                         }
@@ -448,7 +539,11 @@ pub(super) fn show_attr_expr_modal(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 for fn_name in ["sin(", "cos(", "tan(", "sqrt(", "abs(", "exp(", "ln(", "min(", "max(", "pi"] {
-                    if ui.small_button(fn_name).clicked() {
+                    if ui
+                        .small_button(fn_name)
+                        .on_hover_text(format!("Insert '{fn_name}' into the expression"))
+                        .clicked()
+                    {
                         insert_token(text, fn_name);
                         changed = true;
                     }
@@ -459,7 +554,11 @@ pub(super) fn show_attr_expr_modal(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 for u_tag in ["[mm]", "[m]", "[deg]", "[rad]", "[kN]", "[MPa]", "[degC]", "[rpm]", "[ms]", "[kHz]"] {
-                    if ui.small_button(u_tag).clicked() {
+                    if ui
+                        .small_button(u_tag)
+                        .on_hover_text(format!("Append unit tag {u_tag} to the expression"))
+                        .clicked()
+                    {
                         text.push_str(u_tag);
                         changed = true;
                     }
@@ -723,24 +822,31 @@ pub(super) fn unit_edit_w(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt
             r.on_hover_text("Unit not recognised: the values are used as typed and the unit is not checked. Examples: mm, N/m, N·m, kg/m^3, L/min, rpm, deg, degC, - (plain number).");
         } else if unit.trim().is_empty() {
             r.on_hover_text("Unit the values are given in (mm, N/m, rpm, - for a plain number). Leave empty when not known: dimensions are then not checked.");
+        } else {
+            r.on_hover_text(format!("Unit '{}' for this case parameter (e.g. mm, N/m, rpm, - for a plain number).", unit.trim()));
         }
-        egui::ComboBox::from_id_salt(id).selected_text("").width(12.0).show_ui(ui, |ui| {
-            ui.set_min_width(150.0);
-            if ui.selectable_label(unit.trim() == "-", "- (plain number)").clicked() {
-                *unit = "-".into();
-                changed = true;
-            }
-            for (fam, us) in omp::units::FAMILIES {
-                egui::CollapsingHeader::new(*fam).id_salt(*fam).show(ui, |ui| {
-                    for u in us.iter() {
-                        if ui.selectable_label(unit.trim() == u.name, u.name).clicked() {
-                            *unit = u.name.to_string();
-                            changed = true;
+        egui::ComboBox::from_id_salt(id)
+            .selected_text("")
+            .width(12.0)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(150.0);
+                if ui.selectable_label(unit.trim() == "-", "- (plain number)").clicked() {
+                    *unit = "-".into();
+                    changed = true;
+                }
+                for (fam, us) in omp::units::FAMILIES {
+                    egui::CollapsingHeader::new(*fam).id_salt(*fam).show(ui, |ui| {
+                        for u in us.iter() {
+                            if ui.selectable_label(unit.trim() == u.name, u.name).clicked() {
+                                *unit = u.name.to_string();
+                                changed = true;
+                            }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            })
+            .response
+            .on_hover_text("Pick a unit from standard physical unit families");
     });
     changed
 }
@@ -761,9 +867,19 @@ impl FnExprs<'_, '_> {
 
 /// One numeric field of a function: a number input, or an expression field when the field is given as an
 /// expression of case parameters (`fx` switches between the two). `y` fields are shown in the display
-/// unit map `(ya, yb)`; `funit` is the unit the field's expression is checked against. True when changed.
+/// unit map `(ya, yb)`; `funit` is the unit the field's expression is checked against; `help` is shown on
+/// hover over the field input. True when changed.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fn_field(ui: &mut egui::Ui, key: Option<String>, fx: &mut Option<FnExprs>, v: &mut f64, y: bool, (ya, yb): (f64, f64), funit: &str) -> bool {
+pub(super) fn fn_field(
+    ui: &mut egui::Ui,
+    key: Option<String>,
+    fx: &mut Option<FnExprs>,
+    v: &mut f64,
+    y: bool,
+    (ya, yb): (f64, f64),
+    funit: &str,
+    help: &str,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let on = match (&key, fx.as_ref()) {
@@ -773,7 +889,7 @@ pub(super) fn fn_field(ui: &mut egui::Ui, key: Option<String>, fx: &mut Option<F
         if on {
             let (Some(k), Some(fx)) = (key.as_ref(), fx.as_mut()) else { return };
             let mut text = fx.map.get(k).cloned().unwrap_or_default();
-            if expr_edit(ui, &mut text, fx.cx, funit, 130.0, "expression") {
+            if expr_edit_help(ui, &mut text, fx.cx, funit, 130.0, "expression", help) {
                 fx.map.insert(k.clone(), text.clone());
                 changed = true;
             }
@@ -782,14 +898,16 @@ pub(super) fn fn_field(ui: &mut egui::Ui, key: Option<String>, fx: &mut Option<F
                 *v = x;
             }
             if !funit.is_empty() {
-                ui.label(RichText::new(funit).weak());
+                ui.label(RichText::new(funit).weak())
+                    .on_hover_text(format!("Expected unit: {funit}"));
             }
             if ui.small_button("#").on_hover_text("Use a fixed number").clicked() {
                 fx.map.remove(k);
                 changed = true;
             }
         } else {
-            changed |= if y { num_edit_aff(ui, v, ya, yb).changed() } else { num_edit(ui, v) };
+            let r = if y { num_edit_aff(ui, v, ya, yb) } else { num_edit_resp(ui, v) };
+            changed |= attach_help(r, help).changed();
             if let (Some(k), Some(fx)) = (key.as_ref(), fx.as_mut())
                 && ui.small_button("fx").on_hover_text("Give this value as an expression of case parameters, e.g. 2*L + 5[mm]").clicked()
             {

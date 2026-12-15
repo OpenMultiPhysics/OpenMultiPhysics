@@ -10,7 +10,7 @@ use super::label_info;
 use eframe::egui::{self, RichText};
 use omp::library;
 use omp::model::{Integrator, Project, StudyKind};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -107,7 +107,7 @@ fn sweep_rows(ui: &mut egui::Ui, st: &mut omp::model::Study, label: &str) -> boo
     changed
 }
 
-pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
+pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BTreeSet<usize>) -> bool {
     let mut changed = false;
     let scope = omp::scope::RunScope::of(project);
     if scope.has_study() && !scope.allows(project.study.kind) {
@@ -173,7 +173,7 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             && !omp::topopt::comps::is_topopt_comp(k)
             && !omp::soft::cavity_link::is_soft(k)
     });
-    let st = &mut project.study;
+    let (cases_setup, st) = (&mut project.cases, &mut project.study);
     ui.heading("Run Setup");
     ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases. Only the settings of the physics placed on the model map are shown.").weak());
     ui.add_space(6.0);
@@ -188,6 +188,80 @@ pub fn run_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
     egui::ScrollArea::vertical().id_salt("runsetup_scroll").show(ui, |ui| {
         ui.label(RichText::new(format!("Model physics: {}", families.join(", "))).small().weak());
         ui.add_space(4.0);
+        if cases_setup.cases.len() > 1 {
+            let dark = ui.visuals().dark_mode;
+            let total = cases_setup.cases.len();
+            let active_n = cases_setup.cases.iter().filter(|c| c.active).count();
+            let any_completed = (0..total).any(|i| completed_cases.contains(&i));
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(theme::R_MD)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Cases to run").strong());
+                        ui.label(RichText::new(format!("({active_n}/{total} active)")).small().weak());
+                        ui.add_space(6.0);
+                        if ui
+                            .small_button("All")
+                            .on_hover_text("Enable all cases for the next run")
+                            .clicked()
+                        {
+                            for c in &mut cases_setup.cases {
+                                if !c.active {
+                                    c.active = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if any_completed
+                            && ui
+                                .small_button("Only uncomputed")
+                                .on_hover_text("Disable cases that already have unmodified results so their results are preserved without re-running")
+                                .clicked()
+                        {
+                            for (i, c) in cases_setup.cases.iter_mut().enumerate() {
+                                let want = !completed_cases.contains(&i);
+                                if c.active != want {
+                                    c.active = want;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for (i, c) in cases_setup.cases.iter_mut().enumerate() {
+                            let label = if c.name.trim().is_empty() {
+                                format!("Case {}", i + 1)
+                            } else {
+                                c.name.clone()
+                            };
+                            let has_res = completed_cases.contains(&i);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui.checkbox(&mut c.active, label).changed() {
+                                    changed = true;
+                                }
+                                if has_res {
+                                    egui::Frame::new()
+                                        .fill(theme::success_bg(dark))
+                                        .corner_radius(theme::R_SM)
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("has result").small().color(theme::success(dark)))
+                                                .on_hover_text("Unmodified result already exists — disable this case to preserve it without re-running");
+                                        });
+                                }
+                            });
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
         // ------------------------------------------------------------------ study
         if scope.has_study() {
             section(ui, "Study settings", "What is computed: the study type and its time / frequency range or number of modes.", |ui| {

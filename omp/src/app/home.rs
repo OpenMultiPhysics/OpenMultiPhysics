@@ -5,7 +5,7 @@
 use super::comp_library::{CompType, Entry as CompEntry, index as comp_index};
 use super::icons::{self, Icon, ui as ic};
 use super::titlebar::paint_logo;
-use super::{ExampleBrowser, OmpApp, draw_sketch, spawn_thumbs, theme, viewkit};
+use super::{ExampleBrowser, OmpApp, ThumbWorker, draw_sketch, theme, viewkit};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use omp::library::{self, Cat, Dim, Domain, Physics};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -59,8 +59,9 @@ impl OmpApp {
         let mut go: Option<Go> = None;
         let dark = ui.visuals().dark_mode;
         if self.home_tab != HomeTab::Recent {
-            self.poll_thumbs(&ctx);
+            self.drain_thumbs(&ctx, dark);
         }
+        self.examples.thumb_wanted.clear();
         egui::Panel::left("home_nav")
             .exact_size(236.0)
             .resizable(false)
@@ -80,6 +81,7 @@ impl OmpApp {
                 }
             }
         });
+        self.sync_thumbs(&ctx, dark);
         match go {
             Some(Go::Back) => self.home = false,
             Some(Go::Tab(t)) => self.home_tab = t,
@@ -100,22 +102,37 @@ impl OmpApp {
         }
     }
 
-    /// Starts the background thumbnail renderer (once) and takes the thumbnails it has finished.
-    fn poll_thumbs(&mut self, ctx: &egui::Context) {
-        let n = omp::demos::demos().len();
-        if self.examples.thumb_rx.is_none() && self.examples.thumbs.len() < n {
-            self.examples.thumb_rx = Some(spawn_thumbs(ctx.style_of(ctx.theme()).visuals.dark_mode, ctx.clone()));
+    /// Receives finished thumbnails from the on-demand worker and clears cached textures when
+    /// the UI theme changes.
+    fn drain_thumbs(&mut self, ctx: &egui::Context, dark: bool) {
+        if self.examples.thumbs_dark != Some(dark) {
+            self.examples.thumbs.clear();
+            self.examples.thumbs_dark = Some(dark);
         }
-        if let Some(rx) = &self.examples.thumb_rx {
-            while let Ok((i, img, sk)) = rx.try_recv() {
-                let tex = img.map(|im| ctx.load_texture(format!("thumb_{i}"), im, egui::TextureOptions::LINEAR));
-                self.examples.thumbs.insert(i, tex);
-                self.examples.sketches.insert(i, sk);
+        if let Some(w) = &self.examples.thumb_worker {
+            while let Ok((i, msg_dark, img, sk)) = w.try_recv() {
+                if let Some(sk) = sk {
+                    self.examples.sketches.insert(i, sk);
+                }
+                if msg_dark == dark {
+                    let tex = img.map(|im| ctx.load_texture(format!("thumb_{i}"), im, egui::TextureOptions::LINEAR));
+                    self.examples.thumbs.insert(i, tex);
+                }
             }
         }
-        if self.examples.thumbs.len() < n {
-            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    }
+
+    /// Sends only the currently visible missing thumbnails to the low-priority worker (or clears
+    /// its queue so it sleeps at 0% CPU when nothing visible is waiting).
+    fn sync_thumbs(&mut self, ctx: &egui::Context, dark: bool) {
+        if self.home_tab == HomeTab::Recent || self.examples.thumb_wanted.is_empty() {
+            if let Some(w) = &self.examples.thumb_worker {
+                w.clear_wanted();
+            }
+            return;
         }
+        let w = self.examples.thumb_worker.get_or_insert_with(|| ThumbWorker::spawn(ctx.clone()));
+        w.set_wanted(dark, &self.examples.thumb_wanted);
     }
 
     // ---- sidebar -----------------------------------------------------------------------------
@@ -248,7 +265,7 @@ impl OmpApp {
                 ui.spacing_mut().item_spacing.x = gap;
                 for i in row {
                     let d = &demos[*i];
-                    if example_card(ui, &self.examples, *i, cw, d.name, &format!("{} · {}", d.dim, d.topic)).clicked() {
+                    if example_card(ui, &mut self.examples, *i, cw, d.name, &format!("{} · {}", d.dim, d.topic)).clicked() {
                         *go = Some(Go::Example(*i));
                     }
                 }
@@ -564,7 +581,7 @@ impl OmpApp {
                 egui::ScrollArea::vertical().id_salt("ex_detail").auto_shrink([false, false]).show(ui, |ui| {
                     let wpx = ui.available_width();
                     let (r, resp) = ui.allocate_exact_size(vec2(wpx, wpx / THUMB_ASPECT), Sense::click());
-                    paint_thumb(ui, &self.examples, sel, r, 8);
+                    paint_thumb(ui, &mut self.examples, sel, r, 8);
                     if resp.on_hover_text("Double-click to open").double_clicked() {
                         load = Some(sel);
                     }
@@ -622,7 +639,8 @@ impl OmpApp {
                     ui.add_space(2.0);
                     last = d.topic;
                 }
-                let r = example_row(ui, &self.examples, *i, w, d.name, &format!("{} · {} · {}", d.dim, d.topic, d.complexity.name()), self.examples.selected == *i);
+                let is_sel = self.examples.selected == *i;
+                let r = example_row(ui, &mut self.examples, *i, w, d.name, &format!("{} · {} · {}", d.dim, d.topic, d.complexity.name()), is_sel);
                 if r.clicked() {
                     self.examples.selected = *i;
                 }
@@ -1104,59 +1122,13 @@ pub(super) fn stdcell_filter_key(name: &str) -> String {
     format!("stdcell:{name}")
 }
 
-fn collect_components_slice(
-    comps: &[omp::model::Component],
-    subs: &[omp::subassembly::SubDef],
-    visited_subs: &mut HashSet<String>,
-    out: &mut HashSet<String>,
-) {
-    for c in comps {
-        if let Some(sref) = &c.sub {
-            if omp::circuit::stdcells::STDCELL_NAMES.contains(&sref.def.as_str()) {
-                out.insert(stdcell_filter_key(&sref.def));
-            }
-            collect_subdef_by_name(&sref.def, subs, visited_subs, out);
-        } else if !c.kind.is_empty() && c.kind != omp::subassembly::KIND {
-            out.insert(c.kind.clone());
-        }
-    }
-}
-
-fn collect_subdef_by_name(
-    name: &str,
-    subs: &[omp::subassembly::SubDef],
-    visited_subs: &mut HashSet<String>,
-    out: &mut HashSet<String>,
-) {
-    if !visited_subs.insert(name.to_string()) {
-        return;
-    }
-    if let Some(def) = subs.iter().find(|s| s.name == name) {
-        if omp::circuit::stdcells::STDCELL_NAMES.contains(&def.name.as_str()) {
-            out.insert(stdcell_filter_key(&def.name));
-        }
-        collect_components_slice(&def.components, subs, visited_subs, out);
-        for var in def.variants.values() {
-            collect_components_slice(&var.components, subs, visited_subs, out);
-        }
-    }
-}
-
 /// Collects all component `kind` strings used anywhere in `project`: top-level `project.components`,
 /// any open `project.nav` frames, and recursively all nested `project.subs` definitions (including
 /// swappable-fidelity `variants`), guarding against reference cycles. Built-in CMOS standard-cell
 /// subassemblies are also recorded under `"stdcell:<name>"`.
+#[cfg(test)]
 pub(super) fn collect_project_component_kinds(project: &omp::model::Project) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let mut visited_subs = HashSet::new();
-    collect_components_slice(&project.components, &project.subs, &mut visited_subs, &mut out);
-    for frame in &project.nav {
-        collect_components_slice(&frame.components, &project.subs, &mut visited_subs, &mut out);
-    }
-    for sub in &project.subs {
-        collect_subdef_by_name(&sub.name, &project.subs, &mut visited_subs, &mut out);
-    }
-    out
+    omp::demos::collect_component_kinds(project)
 }
 
 /// Cached index mapping each demo index to all component kinds it uses, plus the reverse index
@@ -1198,18 +1170,15 @@ impl DemoComponentIndex {
 
 static DEMO_COMP_INDEX: OnceLock<DemoComponentIndex> = OnceLock::new();
 
-/// Builds (once) and returns the cached demo-component index.
+/// Builds (once) and returns the cached demo-component index, reusing the layout-free metadata
+/// pass shared with `omp::demos::demo_physics`.
 fn demo_component_index() -> &'static DemoComponentIndex {
     DEMO_COMP_INDEX.get_or_init(|| {
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(|| {
                 let demos = omp::demos::demos();
-                let mut by_demo = Vec::with_capacity(demos.len());
-                for d in &demos {
-                    let p = (d.build)();
-                    by_demo.push(collect_project_component_kinds(&p));
-                }
+                let by_demo = omp::demos::demo_component_kinds().to_vec();
                 DemoComponentIndex::from_demo_kinds(&demos, by_demo)
             })
             .expect("spawn demo component index")
@@ -1453,12 +1422,15 @@ fn chip(ui: &mut egui::Ui, selected: bool, icon: Option<Icon>, text: &str) -> eg
 }
 
 /// Paints the thumbnail of example `i` into `rect`: the 3D rendering, the model-map sketch of a
-/// model without 3D geometry, or a placeholder while it is rendered.
-fn paint_thumb(ui: &egui::Ui, ex: &ExampleBrowser, i: usize, rect: Rect, radius: u8) {
+/// model without 3D geometry, or a placeholder while it is rendered on demand.
+fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect, radius: u8) {
     match (ex.thumbs.get(&i), ex.sketches.get(&i)) {
         (Some(Some(t)), _) => egui::Image::new(t).corner_radius(radius).paint_at(ui, rect),
         (Some(None), Some(sk)) => draw_sketch(ui, sk, rect),
         _ => {
+            if ui.is_rect_visible(rect) && !ex.thumb_wanted.contains(&i) {
+                ex.thumb_wanted.push(i);
+            }
             ui.painter().rect_filled(rect, radius as f32, ui.visuals().extreme_bg_color);
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "…", FontId::proportional((rect.height() * 0.3).min(28.0)), ui.visuals().weak_text_color());
         }
@@ -1466,10 +1438,13 @@ fn paint_thumb(ui: &egui::Ui, ex: &ExampleBrowser, i: usize, rect: Rect, radius:
 }
 
 /// Start page example card: thumbnail, name and kind.
-fn example_card(ui: &mut egui::Ui, ex: &ExampleBrowser, i: usize, w: f32, name: &str, sub: &str) -> egui::Response {
+fn example_card(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, name: &str, sub: &str) -> egui::Response {
     let pad = 8.0;
     let th = (w - 2.0 * pad) / THUMB_ASPECT;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, pad + th + 56.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let dark = ui.visuals().dark_mode;
     let hov = resp.hovered();
     ui.painter().rect(rect, 10.0, theme::card_fill(dark, hov), Stroke::new(1.0, if hov { theme::accent(dark) } else { theme::card_stroke(dark) }), StrokeKind::Inside);
@@ -1486,9 +1461,12 @@ fn example_card(ui: &mut egui::Ui, ex: &ExampleBrowser, i: usize, w: f32, name: 
 }
 
 /// Example library list row: thumbnail, name and kind.
-fn example_row(ui: &mut egui::Ui, ex: &ExampleBrowser, i: usize, w: f32, name: &str, sub: &str, selected: bool) -> egui::Response {
+fn example_row(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, name: &str, sub: &str, selected: bool) -> egui::Response {
     let h = 62.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let dark = ui.visuals().dark_mode;
     let accent = theme::accent(dark);
     if selected {

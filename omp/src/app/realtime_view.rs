@@ -10,14 +10,13 @@ use super::viewkit::{self, fmt2, fmt_unit};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use egui_plot::LineStyle;
 use omp::model::Project;
-use omp::realtime::{RtAssessment, RtCmd, RtEvent, RtFrame, RtInit, RtRisk, VehicleTelemetry};
-use omp::run::{CaseResult, Snapshot};
+use omp::realtime::{RealtimeHandle, RtAssessment, RtCmd, RtEvent, RtFrame, RtInit, RtRisk, VehicleTelemetry};
+use omp::run::{CaseResult, Snapshot, SnapshotMask};
 use omp::stream::rt_tap::RtTap;
 use omp::stream::{Format, MultiTransport, StreamConfig, Topics, Transport, endpoint};
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::Duration;
 
 /// Action bubbled up from [`RealtimeView::show`] to the parent app.
@@ -80,18 +79,25 @@ struct ControlInputState {
 }
 
 pub struct RealtimeView {
-    cmd: Option<Sender<RtCmd>>,
-    rx: Option<Receiver<RtEvent>>,
-    stop_flag: Option<Arc<AtomicBool>>,
+    handle: Option<RealtimeHandle>,
     pub assessment: Option<RtAssessment>,
     pub init: Option<RtInit>,
     /// Initial `t = 0` snapshot kept as the reference pose for rotating glyphs (gears, pulleys,
     /// belts, motors, revolute ticks) and FEA displacement fields.
     reference_snap: Option<Snapshot>,
+    /// Accumulated deformable terrain tiles across all received real-time frames (worker frames
+    /// carry incremental tile deltas only, so keeping the merged tile map in memory prevents
+    /// unchanged tiles from flickering or disappearing).
+    live_soil: omp::run::SoilAccum,
+    live_soil_tiles: Vec<Vec<omp::run::TerrainTile>>,
     pub frame: Option<RtFrame>,
     pub error: Option<String>,
     pub paused: bool,
     pub speed: f64,
+    recording: bool,
+    fast_profile: bool,
+    last_sent_mask: Option<SnapshotMask>,
+    last_sent_watched: Option<Vec<usize>>,
     show_warnings_detail: bool,
     veh_inputs: Vec<VehicleInputState>,
     active_vehicle: usize,
@@ -103,7 +109,9 @@ pub struct RealtimeView {
     live_mag_3d: Option<omp::mag::viz::Mag3dViz>,
     selected_channels: Vec<usize>,
     channel_filter: String,
-    history: VecDeque<(f64, Vec<f64>)>,
+    /// Column-major ring buffers for watched/plotted channels (time axis + per-channel value queues).
+    history_time: VecDeque<f64>,
+    history_cols: HashMap<usize, VecDeque<f64>>,
     window_s: f64,
     default_window_s: f64,
     split_by_unit: bool,
@@ -131,16 +139,20 @@ pub struct RealtimeView {
 impl Default for RealtimeView {
     fn default() -> Self {
         Self {
-            cmd: None,
-            rx: None,
-            stop_flag: None,
+            handle: None,
             assessment: None,
             init: None,
             reference_snap: None,
+            live_soil: omp::run::SoilAccum::default(),
+            live_soil_tiles: Vec::new(),
             frame: None,
             error: None,
             paused: false,
             speed: 1.0,
+            recording: false,
+            fast_profile: true,
+            last_sent_mask: None,
+            last_sent_watched: None,
             show_warnings_detail: false,
             veh_inputs: Vec::new(),
             active_vehicle: 0,
@@ -152,7 +164,8 @@ impl Default for RealtimeView {
             live_mag_3d: None,
             selected_channels: Vec::new(),
             channel_filter: String::new(),
-            history: VecDeque::new(),
+            history_time: VecDeque::new(),
+            history_cols: HashMap::new(),
             window_s: 10.0,
             default_window_s: 10.0,
             split_by_unit: true,
@@ -177,11 +190,16 @@ impl Default for RealtimeView {
 
 impl RealtimeView {
     pub fn is_running(&self) -> bool {
-        self.rx.is_some()
+        self.handle.is_some()
     }
 
     pub fn has_session(&self) -> bool {
-        self.rx.is_some() || self.init.is_some()
+        self.handle.is_some() || self.init.is_some()
+    }
+
+    fn clear_history(&mut self) {
+        self.history_time.clear();
+        self.history_cols.clear();
     }
 
     /// Starts a new real-time simulation session on a background worker thread.
@@ -190,10 +208,16 @@ impl RealtimeView {
         self.assessment = Some(assessment);
         self.init = None;
         self.reference_snap = None;
+        self.live_soil.reset();
+        self.live_soil_tiles.clear();
         self.frame = None;
         self.error = None;
         self.paused = false;
         self.speed = 1.0;
+        self.recording = false;
+        self.fast_profile = true;
+        self.last_sent_mask = None;
+        self.last_sent_watched = None;
         self.window_s = 10.0;
         self.default_window_s = 10.0;
         self.split_by_unit = true;
@@ -205,7 +229,7 @@ impl RealtimeView {
         self.ctrl_inputs.clear();
         self.active_control = 0;
         self.selected_channels.clear();
-        self.history.clear();
+        self.clear_history();
         self.view3d.fitted = false;
         self.view3d.follow = false;
         self.view3d.track = None;
@@ -216,30 +240,27 @@ impl RealtimeView {
         self.view3d.apply_project_materials(&project);
         let wake_ctx = ctx.clone();
         let wake: Box<dyn Fn() + Send> = Box::new(move || wake_ctx.request_repaint());
-        let (cmd, rx, stop_flag) = omp::realtime::spawn_realtime(project, case, wake);
-        self.cmd = Some(cmd);
-        self.rx = Some(rx);
-        self.stop_flag = Some(stop_flag);
+        self.handle = Some(omp::realtime::spawn_realtime_handle(project, case, wake));
     }
 
     /// Immediately aborts the worker without packaging results (used on app quit / relaunch).
     fn abort_worker(&mut self) {
         self.save_on_stop = false;
-        if let Some(cmd) = &self.cmd {
-            let _ = cmd.send(RtCmd::Stop { save_to_results: false });
-        }
-        if let Some(flag) = &self.stop_flag {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(h) = &self.handle {
+            let _ = h.cmd.send(RtCmd::Stop { save_to_results: false });
+            h.cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Signals the worker to stop and package its recorded `CaseResult`.
+    /// Signals the worker to stop and optionally package its recorded `CaseResult`.
     /// When `save_to_results` is true, `poll()` immediately forwards the result into `View::Results`;
-    /// otherwise it is cached in `last_result` so the user can still save results after stopping.
+    /// when `recording` is enabled and `save_to_results` is false, it is cached in `last_result`
+    /// so the user can still click "Save Results" after stopping.
     pub fn stop(&mut self, save_to_results: bool) {
         self.save_on_stop = save_to_results;
-        if let Some(cmd) = &self.cmd {
-            let _ = cmd.send(RtCmd::Stop { save_to_results: true });
+        let package = save_to_results || self.recording;
+        if let Some(h) = &self.handle {
+            let _ = h.cmd.send(RtCmd::Stop { save_to_results: package });
         }
     }
 
@@ -253,22 +274,136 @@ impl RealtimeView {
         self.stop_stream();
         self.abort_worker();
         let mut idle = true;
-        if let Some(rx) = self.rx.take() {
-            idle &= super::wait_worker(&rx, |e| matches!(e, RtEvent::Stopped(_) | RtEvent::Error(_)), Duration::from_secs(3));
+        if let Some(h) = self.handle.take() {
+            idle &= super::wait_worker(&h.rx, |e| matches!(e, RtEvent::Stopped(_) | RtEvent::Error(_)), Duration::from_secs(3));
         }
-        self.cmd = None;
-        self.stop_flag = None;
         idle
     }
 
-    /// Drains pending events from the real-time worker. Returns a saved `CaseResult` if the
-    /// session stopped with `save_to_results = true`.
+    /// Syncs `SnapshotMask` and `WatchedChannels` hints to the real-time worker whenever UI
+    /// overlays, selected plot channels, or live streaming state change.
+    fn sync_worker_hints(&mut self) {
+        let (Some(h), Some(init)) = (self.handle.as_ref(), self.init.as_ref()) else {
+            return;
+        };
+        let has_mag = init.mag_static.is_some()
+            || init.mag_3d_static.is_some()
+            || self.frame.as_ref().is_some_and(|f| f.mag_telemetry.is_some());
+        let mask = SnapshotMask {
+            fe_stress: self.view3d.field == Field::Stress,
+            plastic: self.view3d.field == Field::Plastic,
+            contacts: false,
+            energy: false,
+            flow: false,
+            mag: has_mag && (self.mag3d_overlay.enabled || self.view3d.field == Field::MagB || self.show_hud),
+        };
+        if self.last_sent_mask != Some(mask) {
+            let _ = h.cmd.send(RtCmd::SetSnapshotMask(mask));
+            self.last_sent_mask = Some(mask);
+        }
+        let watched: Vec<usize> = if self.tap.is_some() {
+            (0..init.channels.len()).collect()
+        } else {
+            let mut w = self.selected_channels.clone();
+            w.sort_unstable();
+            w.dedup();
+            w
+        };
+        if self.last_sent_watched.as_ref() != Some(&watched) {
+            let _ = h.cmd.send(RtCmd::SetWatchedChannels(watched.clone()));
+            self.last_sent_watched = Some(watched);
+        }
+    }
+
+    fn apply_frame(&mut self, mut frame: Box<RtFrame>, soil_dirty: &mut bool) {
+        if let Some(t) = self.tap.as_mut() {
+            let ev = RtEvent::Frame(frame);
+            t.on_event(&ev);
+            let RtEvent::Frame(returned) = ev else { unreachable!() };
+            frame = returned;
+        }
+        self.paused = frame.paused;
+        if self.reference_snap.is_none() {
+            self.reference_snap = Some(frame.snap.clone());
+        }
+        if self.history_time.back().is_some_and(|&t| frame.sim_time + 1e-15 < t) {
+            self.clear_history();
+            self.live_soil.reset();
+            self.live_soil_tiles.clear();
+            *soil_dirty = false;
+        }
+        if self.live_soil.apply(&frame.snap.soil) {
+            *soil_dirty = true;
+        }
+        let duplicate = self.history_time.back().is_some_and(|&t| frame.sim_time <= t);
+        if !frame.paused && !duplicate {
+            let keep_span = (self.window_s * 3.5).max(self.default_window_s * 3.5).max(1e-12);
+            let cur_len = self.history_time.len();
+            // Prune unselected channel columns and lazily allocate newly selected ones aligned with history_time.
+            let sel = &self.selected_channels;
+            self.history_cols.retain(|ch, _| sel.contains(ch));
+            for &ch_idx in sel {
+                self.history_cols.entry(ch_idx).or_insert_with(|| {
+                    let mut q = VecDeque::with_capacity(cur_len + 1);
+                    q.resize(cur_len, f64::NAN);
+                    q
+                });
+            }
+            self.history_time.push_back(frame.sim_time);
+            for (&ch_idx, col) in &mut self.history_cols {
+                col.push_back(frame.sample.get(ch_idx).copied().unwrap_or(f64::NAN));
+            }
+            while self.history_time.len() > 4000
+                || self.history_time.front().is_some_and(|&t| frame.sim_time - t > keep_span)
+            {
+                self.history_time.pop_front();
+                for col in self.history_cols.values_mut() {
+                    col.pop_front();
+                }
+            }
+        }
+        // Update live 2D/axi/device and 3D magnetics payloads for live 3D rendering without cloning frame payloads.
+        if !frame.mag_2d_frames.is_empty()
+            && let Some(mv) = self.live_mag.as_mut()
+        {
+            for (dom, fr) in mv.domains.iter_mut().zip(frame.mag_2d_frames.drain(..)) {
+                dom.frames.clear();
+                dom.frames.push(fr);
+            }
+        }
+        if let Some(dev_mv) = frame.mag_devices.take() {
+            let mv = self.live_mag.get_or_insert_with(Default::default);
+            mv.devices = dev_mv.devices;
+        }
+        if !frame.mag_3d_frames.is_empty()
+            && let Some(m3) = self.live_mag_3d.as_mut()
+        {
+            for (dom, fr) in m3.domains.iter_mut().zip(frame.mag_3d_frames.drain(..)) {
+                dom.frames.clear();
+                dom.frames.push(fr);
+            }
+        }
+        // Track observed peak engine RPM per vehicle for dynamic HUD redline scaling
+        for (vi, vt) in frame.vehicles.iter().enumerate() {
+            if let Some(st) = self.veh_inputs.get_mut(vi)
+                && vt.engine_rpm.is_finite()
+            {
+                st.peak_rpm = st.peak_rpm.max(vt.engine_rpm.max(0.0));
+            }
+        }
+        self.frame = Some(*frame);
+    }
+
+    /// Drains pending lifecycle events and takes the latest frame from the worker mailbox.
+    /// Returns a saved `CaseResult` if the session stopped with `save_to_results = true`.
     pub fn poll(&mut self, messages: &mut Vec<(bool, String)>) -> Option<Box<CaseResult>> {
         let mut saved = None;
         let mut ended = false;
+        let mut got_frame = false;
+        let mut soil_dirty = false;
         loop {
-            let ev = match self.rx.as_ref() {
-                Some(rx) => match rx.try_recv() {
+            let ev = match self.handle.as_ref() {
+                Some(h) => match h.rx.try_recv() {
                     Ok(ev) => ev,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -278,57 +413,14 @@ impl RealtimeView {
                 },
                 None => break,
             };
-            if let Some(t) = self.tap.as_mut() {
-                t.on_event(&ev);
-            }
             match ev {
                 RtEvent::Ready(init) => {
                     self.on_ready(*init);
+                    soil_dirty = false;
                 }
                 RtEvent::Frame(frame) => {
-                    self.paused = frame.paused;
-                    if self.reference_snap.is_none() {
-                        self.reference_snap = Some(frame.snap.clone());
-                    }
-                    if self.history.back().is_some_and(|(t, _)| frame.sim_time + 1e-15 < *t) {
-                        self.history.clear();
-                    }
-                    let duplicate = self.history.back().is_some_and(|(t, _)| frame.sim_time <= *t);
-                    if !frame.paused && !duplicate {
-                        let keep_span = (self.window_s * 3.5).max(self.default_window_s * 3.5).max(1e-12);
-                        self.history.push_back((frame.sim_time, frame.sample.clone()));
-                        while self.history.len() > 4000 || self.history.front().is_some_and(|(t, _)| frame.sim_time - *t > keep_span) {
-                            self.history.pop_front();
-                        }
-                    }
-                    // Update live 2D/axi/device and 3D magnetics payloads for live 3D rendering
-                    if !frame.mag_2d_frames.is_empty()
-                        && let Some(mv) = self.live_mag.as_mut()
-                    {
-                        for (dom, fr) in mv.domains.iter_mut().zip(frame.mag_2d_frames.iter()) {
-                            dom.frames.clear();
-                            dom.frames.push(fr.clone());
-                        }
-                    }
-                    if let Some(dev_mv) = &frame.mag_devices {
-                        let mv = self.live_mag.get_or_insert_with(Default::default);
-                        mv.devices = dev_mv.devices.clone();
-                    }
-                    if !frame.mag_3d_frames.is_empty()
-                        && let Some(m3) = self.live_mag_3d.as_mut()
-                    {
-                        for (dom, fr) in m3.domains.iter_mut().zip(frame.mag_3d_frames.iter()) {
-                            dom.frames.clear();
-                            dom.frames.push(fr.clone());
-                        }
-                    }
-                    // Track observed peak engine RPM per vehicle for dynamic HUD redline scaling
-                    for (vi, vt) in frame.vehicles.iter().enumerate() {
-                        if let Some(st) = self.veh_inputs.get_mut(vi) && vt.engine_rpm.is_finite() {
-                            st.peak_rpm = st.peak_rpm.max(vt.engine_rpm.max(0.0));
-                        }
-                    }
-                    self.frame = Some(*frame);
+                    self.apply_frame(frame, &mut soil_dirty);
+                    got_frame = true;
                 }
                 RtEvent::Log(line) => {
                     messages.push((super::results::log_kind(&line) == 2, format!("[live] {line}")));
@@ -352,13 +444,27 @@ impl RealtimeView {
                 }
             }
         }
-        if let (Some(t), Some(cmd)) = (self.tap.as_mut(), self.cmd.as_ref()) {
-            self.stream_inputs += t.pump(cmd) as u64;
+        // Consume at most one latest frame from the mailbox (never drains queued stale frames).
+        if let Some(latest) = self.handle.as_ref().and_then(|h| h.take_latest_frame()) {
+            self.apply_frame(latest, &mut soil_dirty);
+            got_frame = true;
+        }
+        if soil_dirty {
+            self.live_soil_tiles = self.live_soil.snapshot_tiles();
+        }
+        if got_frame && !self.live_soil_tiles.is_empty() {
+            if let Some(f) = self.frame.as_mut() {
+                f.snap.soil = self.live_soil_tiles.clone();
+            }
+        }
+        if !ended {
+            self.sync_worker_hints();
+        }
+        if let (Some(t), Some(h)) = (self.tap.as_mut(), self.handle.as_ref()) {
+            self.stream_inputs += t.pump(&h.cmd) as u64;
         }
         if ended {
-            self.cmd = None;
-            self.rx = None;
-            self.stop_flag = None;
+            self.handle = None;
             self.stop_stream();
         }
         saved
@@ -399,12 +505,14 @@ impl RealtimeView {
         };
         self.tap = Some(RtTap::new(Box::new(MultiTransport::new(backends)), &cfg, init));
         self.stream_inputs = 0;
+        self.sync_worker_hints();
     }
 
     fn stop_stream(&mut self) {
         if let Some(mut t) = self.tap.take() {
             t.close();
         }
+        self.sync_worker_hints();
     }
 
     /// Live Streaming & HIL Setup dialog: protocol presets, endpoints, prefix, human-readable format,
@@ -544,9 +652,10 @@ impl RealtimeView {
         self.veh_inputs = init.vehicles.iter().map(|_| VehicleInputState::default()).collect();
         self.active_vehicle = 0;
         // Put vehicles into manual drive immediately on launch
+        let cmd_tx = self.handle.as_ref().map(|h| &h.cmd);
         for (idx, v) in init.vehicles.iter().enumerate() {
             if let Some(st) = self.veh_inputs.get_mut(idx) {
-                send_vehicle_cmd(self.cmd.as_ref(), v.index, st);
+                send_vehicle_cmd(cmd_tx, v.index, st);
             }
         }
         self.ctrl_inputs = init
@@ -587,12 +696,17 @@ impl RealtimeView {
         }
         self.view3d.fitted = false;
         self.reference_snap = None;
+        self.live_soil.reset();
+        self.live_soil_tiles.clear();
+        self.last_sent_mask = None;
+        self.last_sent_watched = None;
         self.init = Some(init);
+        self.sync_worker_hints();
     }
 
     fn send_cmd(&self, cmd: RtCmd) {
-        if let Some(tx) = &self.cmd {
-            let _ = tx.send(cmd);
+        if let Some(h) = &self.handle {
+            let _ = h.cmd.send(cmd);
         }
     }
 
@@ -681,11 +795,16 @@ impl RealtimeView {
             });
         }
 
+        if self.is_running() {
+            self.sync_worker_hints();
+        }
+
         action
     }
 
     fn release_kb_held_inputs(&mut self) {
         let Some(init) = &self.init else { return };
+        let cmd_tx = self.handle.as_ref().map(|h| &h.cmd);
         for (vi, v) in init.vehicles.iter().enumerate() {
             if let Some(st) = self.veh_inputs.get_mut(vi) {
                 let mut changed = false;
@@ -705,7 +824,7 @@ impl RealtimeView {
                     changed = true;
                 }
                 if changed {
-                    send_vehicle_cmd(self.cmd.as_ref(), v.index, st);
+                    send_vehicle_cmd(cmd_tx, v.index, st);
                 }
             }
         }
@@ -731,7 +850,7 @@ impl RealtimeView {
 
         if reset_pressed {
             self.send_cmd(RtCmd::Reset);
-            self.history.clear();
+            self.clear_history();
             for st in &mut self.veh_inputs {
                 st.throttle = 0.0;
                 st.steering = 0.0;
@@ -828,8 +947,8 @@ impl RealtimeView {
                             || (cur.3 - veh_st.last_sent.3).abs() > 1e-4;
                         if changed {
                             veh_st.last_sent = cur;
-                            if let Some(tx) = &self.cmd {
-                                let _ = tx.send(RtCmd::SetVehicle {
+                            if let Some(h) = &self.handle {
+                                let _ = h.cmd.send(RtCmd::SetVehicle {
                                     index: vehicle_index,
                                     manual: cur.0,
                                     throttle: cur.1,
@@ -849,8 +968,8 @@ impl RealtimeView {
                     cst.value = (cst.value + dir * span * 0.35 * dt).clamp(cst.min, cst.max);
                     cst.manual = true;
                     let val = cst.value;
-                    if let Some(tx) = &self.cmd {
-                        let _ = tx.send(RtCmd::SetControl { id: ctrl_id, manual: true, value: val });
+                    if let Some(h) = &self.handle {
+                        let _ = h.cmd.send(RtCmd::SetControl { id: ctrl_id, manual: true, value: val });
                     }
                 }
             }
@@ -881,7 +1000,7 @@ impl RealtimeView {
                 }
                 if ui.add(icons::button(ic::RELOAD, "Reset")).on_hover_text("Reset simulation to t = 0 (R)").clicked() {
                     self.send_cmd(RtCmd::Reset);
-                    self.history.clear();
+                    self.clear_history();
                     for st in &mut self.veh_inputs {
                         st.throttle = 0.0;
                         st.steering = 0.0;
@@ -961,6 +1080,20 @@ impl RealtimeView {
                     .on_hover_text("Toggle the live telemetry HUD overlay");
             }
             if running {
+                if ui
+                    .toggle_value(&mut self.recording, (icons::atom(ic::SAVE), "Record"))
+                    .on_hover_text("Opt-in recording of time-series and 3D animation frames (<= 20 Hz) for Save Results")
+                    .changed()
+                {
+                    self.send_cmd(RtCmd::SetRecording(self.recording));
+                }
+                if ui
+                    .toggle_value(&mut self.fast_profile, (icons::atom(ic::SLIDERS), "Fast RT"))
+                    .on_hover_text("Real-time fast solver profile (caps VI iterations for responsive 60 Hz stepping)")
+                    .changed()
+                {
+                    self.send_cmd(RtCmd::SetFastProfile(self.fast_profile));
+                }
                 ui.toggle_value(&mut self.stream_open, (icons::atom(ic::LINK), "Stream…"))
                     .on_hover_text("Stream live channels over WebSocket / MQTT / UDP and receive external HIL inputs");
             }
@@ -1073,7 +1206,21 @@ impl RealtimeView {
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(init) = self.init.as_ref() else {
+        // Split-borrow `self` so `init` metadata (vehicles, controls, channels) is read in place with zero per-frame clones.
+        let Self {
+            init,
+            veh_inputs,
+            active_vehicle,
+            ctrl_inputs,
+            active_control,
+            view3d,
+            selected_channels,
+            channel_filter,
+            left_tab,
+            handle,
+            ..
+        } = self;
+        let Some(init) = init.as_ref() else {
             ui.vertical_centered(|ui| {
                 ui.add_space(20.0);
                 ui.spinner();
@@ -1081,39 +1228,35 @@ impl RealtimeView {
             });
             return;
         };
+        let send_rt = |cmd: RtCmd| {
+            if let Some(h) = handle.as_ref() {
+                let _ = h.cmd.send(cmd);
+            }
+        };
 
-        // Snapshot metadata so we can mutate `self.veh_inputs`, `self.ctrl_inputs`, `self.view3d` freely
-        let vehicles: Vec<(usize, u32, String, bool)> = init.vehicles.iter().map(|v| (v.index, v.comp_id, v.comp_name.clone(), v.is_tracked)).collect();
-        let controls: Vec<(usize, String, String, String, f64, bool)> = init
-            .controls
-            .iter()
-            .map(|c| {
-                let low = c.label.to_lowercase();
-                let is_switch = c.min == 0.0 && c.max == 1.0 && (low.contains("enable") || low.contains("switch"));
-                (c.id, c.comp_name.clone(), c.label.clone(), c.unit.clone(), c.initial, is_switch)
-            })
-            .collect();
-        let channels: Vec<(String, String, String)> = init.channels.clone();
+        let vehicles = &init.vehicles;
+        let controls = &init.controls;
+        let channels = &init.channels;
 
         let has_controls = !vehicles.is_empty() || !controls.is_empty();
         if !has_controls {
-            self.left_tab = RtLeftTab::Channels;
+            *left_tab = RtLeftTab::Channels;
         }
         ui.horizontal_wrapped(|ui| {
             if has_controls {
                 let n_ctrl = vehicles.len() + controls.len();
-                ui.selectable_value(&mut self.left_tab, RtLeftTab::Controls, format!("Controls ({n_ctrl})"));
+                ui.selectable_value(left_tab, RtLeftTab::Controls, format!("Controls ({n_ctrl})"));
             }
             ui.selectable_value(
-                &mut self.left_tab,
+                left_tab,
                 RtLeftTab::Channels,
-                format!("Channels ({}/{})", self.selected_channels.len(), channels.len()),
+                format!("Channels ({}/{})", selected_channels.len(), channels.len()),
             );
         });
         ui.separator();
 
         let dark = ui.visuals().dark_mode;
-        match self.left_tab {
+        match *left_tab {
             RtLeftTab::Controls => {
                 egui::ScrollArea::vertical().id_salt("rt_left_controls_scroll").show(ui, |ui| {
                     // ---- Vehicle Drive Section ----
@@ -1127,22 +1270,21 @@ impl RealtimeView {
                         if vehicles.len() > 1 {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("Keyboard:").small().weak());
-                                for (vi, (_, _, name, _)) in vehicles.iter().enumerate() {
-                                    if ui.selectable_label(self.active_vehicle == vi, name).clicked() {
-                                        self.active_vehicle = vi;
+                                for (vi, v) in vehicles.iter().enumerate() {
+                                    if ui.selectable_label(*active_vehicle == vi, &v.comp_name).clicked() {
+                                        *active_vehicle = vi;
                                     }
                                 }
                             });
                             ui.add_space(4.0);
                         }
 
-                        for (vi, (veh_idx, comp_id, comp_name, is_tracked)) in vehicles.iter().enumerate() {
-                            let mut cmds: Vec<RtCmd> = Vec::new();
-                            if let Some(st) = self.veh_inputs.get_mut(vi) {
+                        for (vi, v) in vehicles.iter().enumerate() {
+                            if let Some(st) = veh_inputs.get_mut(vi) {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(comp_name).strong());
-                                        if *is_tracked {
+                                        ui.label(RichText::new(&v.comp_name).strong());
+                                        if v.is_tracked {
                                             ui.label(RichText::new("(tracked)").small().weak());
                                         }
                                     });
@@ -1151,8 +1293,8 @@ impl RealtimeView {
                                     ui.horizontal_wrapped(|ui| {
                                         if ui.selectable_label(st.manual, "Manual Drive").clicked() && !st.manual {
                                             st.manual = true;
-                                            cmds.push(RtCmd::SetVehicle {
-                                                index: *veh_idx,
+                                            send_rt(RtCmd::SetVehicle {
+                                                index: v.index,
                                                 manual: true,
                                                 throttle: st.throttle,
                                                 steering: st.steering,
@@ -1161,8 +1303,8 @@ impl RealtimeView {
                                         }
                                         if ui.selectable_label(!st.manual, "Model Driver").clicked() && st.manual {
                                             st.manual = false;
-                                            cmds.push(RtCmd::SetVehicle {
-                                                index: *veh_idx,
+                                            send_rt(RtCmd::SetVehicle {
+                                                index: v.index,
                                                 manual: false,
                                                 throttle: st.throttle,
                                                 steering: st.steering,
@@ -1177,17 +1319,17 @@ impl RealtimeView {
                                         for (mode, lbl) in [(0, "D"), (1, "N"), (2, "R")] {
                                             if ui.selectable_label(st.drive_mode == mode, RichText::new(lbl).strong()).clicked() {
                                                 st.drive_mode = mode;
-                                                cmds.push(RtCmd::SetVehicleDriveMode { index: *veh_idx, mode });
+                                                send_rt(RtCmd::SetVehicleDriveMode { index: v.index, mode });
                                             }
                                         }
                                         ui.separator();
-                                        let following = self.view3d.follow && self.view3d.track == Some(*comp_id);
+                                        let following = view3d.follow && view3d.track == Some(v.comp_id);
                                         if ui.selectable_label(following, if following { "Follow" } else { "Free Orbit" }).on_hover_text("Toggle camera tracking on this vehicle").clicked() {
                                             if following {
-                                                self.view3d.follow = false;
+                                                view3d.follow = false;
                                             } else {
-                                                self.view3d.follow = true;
-                                                self.view3d.track = Some(*comp_id);
+                                                view3d.follow = true;
+                                                view3d.track = Some(v.comp_id);
                                             }
                                         }
                                     });
@@ -1231,8 +1373,8 @@ impl RealtimeView {
                                         });
                                         if slider_changed {
                                             st.last_sent = (st.manual, st.throttle, st.steering, st.braking);
-                                            cmds.push(RtCmd::SetVehicle {
-                                                index: *veh_idx,
+                                            send_rt(RtCmd::SetVehicle {
+                                                index: v.index,
                                                 manual: st.manual,
                                                 throttle: st.throttle,
                                                 steering: st.steering,
@@ -1241,9 +1383,6 @@ impl RealtimeView {
                                         }
                                     });
                                 });
-                            }
-                            for c in cmds {
-                                self.send_cmd(c);
                             }
                             ui.add_space(4.0);
                         }
@@ -1267,80 +1406,84 @@ impl RealtimeView {
                         }
                         ui.add_space(4.0);
 
-                        for (ci, (ctrl_id, comp_name, label, unit, initial, is_switch)) in controls.iter().enumerate() {
-                            let mut cmd_to_send: Option<RtCmd> = None;
-                            if let Some(cst) = self.ctrl_inputs.get_mut(ci) {
+                        for (ci, c) in controls.iter().enumerate() {
+                            let is_switch = c.min == 0.0
+                                && c.max == 1.0
+                                && (c.label.eq_ignore_ascii_case("enable")
+                                    || c.label.to_ascii_lowercase().contains("enable")
+                                    || c.label.to_ascii_lowercase().contains("switch"));
+                            if let Some(cst) = ctrl_inputs.get_mut(ci) {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         if vehicles.is_empty() {
-                                            let active = self.active_control == ci;
-                                            if ui.selectable_label(active, RichText::new(format!("{comp_name}: {label}")).strong()).clicked() {
-                                                self.active_control = ci;
+                                            let active = *active_control == ci;
+                                            if ui.selectable_label(active, RichText::new(format!("{}: {}", c.comp_name, c.label)).strong()).clicked() {
+                                                *active_control = ci;
                                             }
                                         } else {
-                                            ui.label(RichText::new(format!("{comp_name}: {label}")).strong());
+                                            ui.label(RichText::new(format!("{}: {}", c.comp_name, c.label)).strong());
                                         }
-                                        if *is_switch {
+                                        if is_switch {
                                             let on = cst.value >= 0.5;
                                             let col = if on { theme::success(dark) } else { ui.visuals().weak_text_color() };
                                             ui.label(RichText::new(if on { "ON" } else { "OFF" }).monospace().small().strong().color(col));
                                         } else {
-                                            ui.label(RichText::new(fmt_unit(cst.value, unit)).monospace().small());
+                                            ui.label(RichText::new(fmt_unit(cst.value, &c.unit)).monospace().small());
                                         }
                                     });
-                                    if *is_switch {
+                                    if is_switch {
                                         ui.horizontal_wrapped(|ui| {
                                             if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
                                             if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
                                                 cst.manual = false;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: false, value: cst.value });
                                             }
                                             ui.separator();
                                             let is_on = cst.value >= 0.5;
                                             if ui.selectable_label(!is_on, "OFF").clicked() {
                                                 cst.value = 0.0;
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 0.0 });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: 0.0 });
                                             }
                                             if ui.selectable_label(is_on, RichText::new("ON").strong()).clicked() {
                                                 cst.value = 1.0;
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: 1.0 });
                                             }
                                         });
                                     } else {
                                         ui.horizontal_wrapped(|ui| {
                                             if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
                                             if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
                                                 cst.manual = false;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: false, value: cst.value });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: false, value: cst.value });
                                             }
                                             if ui.small_button("0").on_hover_text("Set to zero").clicked() {
                                                 cst.value = 0.0_f64.clamp(cst.min, cst.max);
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
                                             if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
                                                 cst.value = 1.0;
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: 1.0 });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: 1.0 });
                                             }
                                             if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
-                                                cst.value = *initial;
+                                                cst.value = c.initial;
                                                 cst.manual = true;
-                                                cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
                                             ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
                                         });
                                         if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
                                             cst.manual = true;
-                                            cmd_to_send = Some(RtCmd::SetControl { id: *ctrl_id, manual: true, value: cst.value });
+                                            send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                         }
                                         if cst.show_range {
                                             let step = ((cst.max - cst.min).abs() * 0.01).max(0.01);
@@ -1351,9 +1494,6 @@ impl RealtimeView {
                                     }
                                 });
                             }
-                            if let Some(c) = cmd_to_send {
-                                self.send_cmd(c);
-                            }
                             ui.add_space(4.0);
                         }
                     }
@@ -1363,12 +1503,12 @@ impl RealtimeView {
                 // ---- Output Channels Selector ----
                 ui.horizontal_wrapped(|ui| {
                     icons::show(ui, ic::CHART, 15.0, theme::accent(dark));
-                    ui.label(RichText::new(format!("Output Channels ({})", self.selected_channels.len())).strong());
-                    if !self.selected_channels.is_empty() && ui.small_button("Clear").clicked() {
-                        self.selected_channels.clear();
+                    ui.label(RichText::new(format!("Output Channels ({})", selected_channels.len())).strong());
+                    if !selected_channels.is_empty() && ui.small_button("Clear").clicked() {
+                        selected_channels.clear();
                     }
                 });
-                let flt_pre = self.channel_filter.trim().to_lowercase();
+                let flt_pre = channel_filter.trim().to_lowercase();
                 let matched_ch = if flt_pre.is_empty() {
                     channels.len()
                 } else {
@@ -1381,13 +1521,13 @@ impl RealtimeView {
                 viewkit::search_box(
                     ui,
                     ui.make_persistent_id("rt_ch_search"),
-                    &mut self.channel_filter,
+                    channel_filter,
                     "Filter channels…",
                     badge.as_deref(),
                 );
                 ui.add_space(4.0);
 
-                let flt = self.channel_filter.trim().to_lowercase();
+                let flt = channel_filter.trim().to_lowercase();
                 let mut by_comp: BTreeMap<&str, Vec<(usize, &str, &str)>> = BTreeMap::new();
                 for (idx, (comp, name, unit)) in channels.iter().enumerate() {
                     if !flt.is_empty() && !comp.to_lowercase().contains(&flt) && !name.to_lowercase().contains(&flt) {
@@ -1403,19 +1543,19 @@ impl RealtimeView {
                         ui.label(RichText::new("No matching channels.").small().weak());
                     }
                     for (comp, list) in by_comp {
-                        let any_sel = list.iter().any(|(idx, _, _)| self.selected_channels.contains(idx));
+                        let any_sel = list.iter().any(|(idx, _, _)| selected_channels.contains(idx));
                         egui::CollapsingHeader::new(RichText::new(comp).strong())
                             .id_salt(("rt_ch_grp", comp))
                             .default_open(any_sel || !flt.is_empty())
                             .show(ui, |ui| {
                                 for (idx, name, unit) in list {
-                                    let mut checked = self.selected_channels.contains(&idx);
+                                    let mut checked = selected_channels.contains(&idx);
                                     let lbl = if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") };
                                     if ui.checkbox(&mut checked, lbl).changed() {
                                         if checked {
-                                            self.selected_channels.push(idx);
+                                            selected_channels.push(idx);
                                         } else {
-                                            self.selected_channels.retain(|x| *x != idx);
+                                            selected_channels.retain(|x| *x != idx);
                                         }
                                     }
                                 }
@@ -1535,7 +1675,8 @@ impl RealtimeView {
                 }
             }
             if ui.small_button("Clear History").clicked() {
-                self.history.clear();
+                self.history_time.clear();
+                self.history_cols.clear();
             }
             if interactive_plots
                 && ui.add(icons::button(ic::RESET, "Reset Zoom")).on_hover_text("Fit plot bounds to recorded history").clicked()
@@ -1627,6 +1768,8 @@ impl RealtimeView {
         let t_hi = t_lo + self.window_s;
         let (t_scale, x_unit) = time_axis_scale(self.window_s);
         let t_margin = 0.05 * self.window_s;
+        let plot_w_px = (ui.available_width() * ui.ctx().pixels_per_point()).max(128.0);
+        let t_min_filter = (!interactive_plots).then_some(t_lo - t_margin);
 
         if expanded && self.split_by_unit && multi_unit {
             let n_groups = unit_groups.len();
@@ -1656,12 +1799,11 @@ impl RealtimeView {
                             } else {
                                 format!("{comp}: {name} [{unit}]")
                             };
-                            let pts: Vec<[f64; 2]> = self
-                                .history
-                                .iter()
-                                .filter(|(t, _)| interactive_plots || *t >= t_lo - t_margin)
-                                .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
-                                .collect();
+                            let pts = self
+                                .history_cols
+                                .get(&ch_idx)
+                                .map(|col| decimate_minmax_series(&self.history_time, col, t_min_filter, t_scale, plot_w_px))
+                                .unwrap_or_default();
                             hv.line(pu, label, viewkit::pal_for(trace_i, dark), 1.8, LineStyle::Solid, unit, pts);
                         }
                         hv
@@ -1693,12 +1835,11 @@ impl RealtimeView {
                     } else {
                         format!("{comp}: {name} [{unit}]")
                     };
-                    let pts: Vec<[f64; 2]> = self
-                        .history
-                        .iter()
-                        .filter(|(t, _)| interactive_plots || *t >= t_lo - t_margin)
-                        .filter_map(|(t, sample)| sample.get(ch_idx).copied().filter(|v| v.is_finite()).map(|v| [*t * t_scale, v]))
-                        .collect();
+                    let pts = self
+                        .history_cols
+                        .get(&ch_idx)
+                        .map(|col| decimate_minmax_series(&self.history_time, col, t_min_filter, t_scale, plot_w_px))
+                        .unwrap_or_default();
                     hv.line(pu, label, viewkit::pal_for(trace_i, dark), 1.8, LineStyle::Solid, unit, pts);
                 }
                 hv
@@ -1826,6 +1967,120 @@ impl RealtimeView {
             paint_mag_hud(ui, vp_rect, mt, dark);
         }
     }
+}
+
+/// Decimates a monotonically-ordered `(time, value)` ring buffer into at most `2 * plot_width_px`
+/// points by preserving the `(min, max)` extrema in each horizontal pixel column (in chronological order).
+fn decimate_minmax_series(
+    times: &VecDeque<f64>,
+    vals: &VecDeque<f64>,
+    t_min: Option<f64>,
+    t_scale: f64,
+    plot_width_px: f32,
+) -> Vec<[f64; 2]> {
+    let n = times.len().min(vals.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let start = match t_min {
+        Some(lo) => {
+            // Binary search over monotonically increasing `times` ring buffer.
+            let (mut l, mut r) = (0usize, n);
+            while l < r {
+                let m = l + (r - l) / 2;
+                if times[m] < lo {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
+            }
+            l
+        }
+        None => 0,
+    };
+    let vis = n.saturating_sub(start);
+    if vis == 0 {
+        return Vec::new();
+    }
+    let max_bins = (plot_width_px.ceil() as usize).clamp(64, 4096);
+    if vis <= 2 * max_bins {
+        let mut pts = Vec::with_capacity(vis);
+        for i in start..n {
+            let v = vals[i];
+            if v.is_finite() {
+                pts.push([times[i] * t_scale, v]);
+            }
+        }
+        return pts;
+    }
+
+    let t0 = times[start];
+    let t1 = times[n - 1];
+    let span = t1 - t0;
+    let mut out = Vec::with_capacity(2 * max_bins);
+    if !(span.is_finite() && span > 0.0) {
+        for i in start..n {
+            let v = vals[i];
+            if v.is_finite() {
+                out.push([times[i] * t_scale, v]);
+                if out.len() >= 2 * max_bins {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    let inv_span = (max_bins as f64) / span;
+    let mut cur_bin = usize::MAX;
+    let mut min_idx = 0usize;
+    let mut max_idx = 0usize;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut has_any = false;
+
+    let flush = |out: &mut Vec<[f64; 2]>, has_any: bool, min_idx: usize, min_v: f64, max_idx: usize, max_v: f64| {
+        if !has_any {
+            return;
+        }
+        if min_idx == max_idx {
+            out.push([times[min_idx] * t_scale, min_v]);
+        } else if min_idx < max_idx {
+            out.push([times[min_idx] * t_scale, min_v]);
+            out.push([times[max_idx] * t_scale, max_v]);
+        } else {
+            out.push([times[max_idx] * t_scale, max_v]);
+            out.push([times[min_idx] * t_scale, min_v]);
+        }
+    };
+
+    for i in start..n {
+        let v = vals[i];
+        if !v.is_finite() {
+            continue;
+        }
+        let bin = (((times[i] - t0) * inv_span) as usize).min(max_bins - 1);
+        if bin != cur_bin {
+            flush(&mut out, has_any, min_idx, min_v, max_idx, max_v);
+            cur_bin = bin;
+            min_idx = i;
+            max_idx = i;
+            min_v = v;
+            max_v = v;
+            has_any = true;
+        } else {
+            if v < min_v {
+                min_v = v;
+                min_idx = i;
+            }
+            if v > max_v {
+                max_v = v;
+                max_idx = i;
+            }
+        }
+    }
+    flush(&mut out, has_any, min_idx, min_v, max_idx, max_v);
+    out
 }
 
 fn send_vehicle_cmd(cmd: Option<&Sender<RtCmd>>, vehicle_index: usize, st: &mut VehicleInputState) {

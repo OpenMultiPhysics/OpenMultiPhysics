@@ -13,6 +13,7 @@ use omp::fmu_export::{self, FmiVersion, FmuOptions};
 use omp::model::Project;
 use omp::run::CaseResult;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -95,6 +96,14 @@ struct St {
     gltf_animate: bool,
     html_animate: bool,
     html_dark: Option<bool>,
+    /// Selected result quantity keys for HTML 3D export (`None` before initialization -> all selected).
+    html_quantities: Option<HashSet<String>>,
+    /// Cache key `(results_ptr, result_ix, n_frames, n_modes)` for `html_qty_cache`.
+    html_qty_res_key: Option<(usize, usize, usize, usize)>,
+    /// Cached available quantities of the currently selected HTML 3D result case.
+    html_qty_cache: Vec<omp::html3d::Html3dQuantity>,
+    /// Search filter inside the HTML 3D quantity picker when many quantities exist.
+    html_qty_filter: String,
     job: Option<Answer>,
     answer: Option<Result<String, String>>,
 }
@@ -128,6 +137,10 @@ impl St {
             gltf_animate: true,
             html_animate: true,
             html_dark: None,
+            html_quantities: None,
+            html_qty_res_key: None,
+            html_qty_cache: Vec::new(),
+            html_qty_filter: String::new(),
             job: None,
             answer: None,
         }
@@ -155,6 +168,21 @@ pub fn open(ctx: &egui::Context, kind: ExportKind) {
             st.answer = None;
         }
         st.kind = kind;
+    });
+    ctx.data_mut(|d| d.insert_temp(open_id(), true));
+    ctx.request_repaint();
+}
+
+/// Opens the window on the tab of `kind`, pre-selecting result case `result_ix`.
+pub fn open_for_case(ctx: &egui::Context, kind: ExportKind, result_ix: usize) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = s.get_or_insert_with(St::new);
+        if st.kind != kind || st.result_ix != result_ix {
+            st.answer = None;
+        }
+        st.kind = kind;
+        st.result_ix = result_ix;
     });
     ctx.data_mut(|d| d.insert_temp(open_id(), true));
     ctx.request_repaint();
@@ -617,7 +645,7 @@ fn body(
                 }
             }
             ExportKind::Html3d => {
-                ui.label(RichText::new("Self-contained interactive 3D HTML viewer (.html) with all 3D assets, result quantities, playback controls, and offline ray-traced export.").small().weak());
+                ui.label(RichText::new("Self-contained interactive 3D HTML viewer (.html) with 3D assets, selected result quantities, playback controls, and offline ray-traced export.").small().weak());
                 ui.add_space(theme::SP_XS);
                 if let Some(res) = results.get(st.result_ix) {
                     if !omp::html3d::has_exportable_3d(res) {
@@ -627,6 +655,149 @@ fn body(
                         ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.html_animate, format!("Include animation playback ({} frame(s))", res.frames.len())));
                         let html_dark = st.html_dark.get_or_insert(dark);
                         ui.checkbox(html_dark, "Dark viewer background");
+
+                        let res_key = (Arc::as_ptr(results) as usize, st.result_ix, res.frames.len(), res.modes.len());
+                        if st.html_qty_res_key != Some(res_key) {
+                            let avail = omp::html3d::available_quantities(res);
+                            let all_keys: HashSet<String> = avail.iter().map(|q| q.key.clone()).collect();
+                            st.html_qty_cache = avail;
+                            st.html_quantities = Some(all_keys);
+                            st.html_qty_res_key = Some(res_key);
+                            st.html_qty_filter.clear();
+                        }
+                        if st.html_quantities.is_none() {
+                            st.html_quantities = Some(st.html_qty_cache.iter().map(|q| q.key.clone()).collect());
+                        }
+
+                        ui.add_space(theme::SP_SM);
+                        let qty_cache = &st.html_qty_cache;
+                        let total = qty_cache.len();
+                        if total == 0 {
+                            ui.label(
+                                RichText::new("No scalar result field overlays in this case — 3D geometry and motion will be exported.")
+                                    .small()
+                                    .weak(),
+                            );
+                        } else if let Some(selected) = st.html_quantities.as_mut() {
+                            let n_sel = qty_cache.iter().filter(|q| selected.contains(&q.key)).count();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("Result quantities to include ({n_sel} / {total} selected)")).strong());
+                                if ui.small_button("Select all").clicked() {
+                                    selected.clear();
+                                    selected.extend(qty_cache.iter().map(|q| q.key.clone()));
+                                }
+                                if ui.small_button("Select none").clicked() {
+                                    selected.clear();
+                                }
+                            });
+
+                            if total > 6 {
+                                ui.add_space(theme::SP_XS);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut st.html_qty_filter)
+                                            .hint_text("Filter quantities…")
+                                            .desired_width(220.0),
+                                    );
+                                    if !st.html_qty_filter.is_empty()
+                                        && icons::tool_button(ui, ic::CLOSE, 12.0, "Clear filter").clicked()
+                                    {
+                                        st.html_qty_filter.clear();
+                                    }
+                                });
+                            }
+
+                            ui.add_space(theme::SP_XS);
+                            let filter_q = st.html_qty_filter.trim().to_ascii_lowercase();
+                            let mut groups: BTreeMap<&str, Vec<&omp::html3d::Html3dQuantity>> = BTreeMap::new();
+                            for q in qty_cache {
+                                if !filter_q.is_empty()
+                                    && !q.label.to_ascii_lowercase().contains(&filter_q)
+                                    && !q.group.to_ascii_lowercase().contains(&filter_q)
+                                    && !q.unit.to_ascii_lowercase().contains(&filter_q)
+                                {
+                                    continue;
+                                }
+                                let grp = if q.group.trim().is_empty() { "General" } else { q.group.as_str() };
+                                groups.entry(grp).or_default().push(q);
+                            }
+                            for list in groups.values_mut() {
+                                list.sort_by_key(|q| q.label.to_ascii_lowercase());
+                            }
+
+                            egui::Frame::new()
+                                .fill(ui.visuals().faint_bg_color)
+                                .corner_radius(theme::R_SM)
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("html3d_qty_list")
+                                        .max_height(210.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            if groups.is_empty() {
+                                                ui.label(RichText::new("No quantities match the current filter.").small().weak());
+                                                return;
+                                            }
+                                            let multi_group = groups.len() > 1;
+                                            for (grp, list) in &groups {
+                                                let grp_sel = list.iter().filter(|q| selected.contains(&q.key)).count();
+                                                let hdr = format!("{grp} ({grp_sel}/{})", list.len());
+                                                if multi_group {
+                                                    let mut ch = egui::CollapsingHeader::new(RichText::new(hdr).strong())
+                                                        .id_salt(("html3d_qty_grp", *grp))
+                                                        .default_open(true);
+                                                    if !filter_q.is_empty() {
+                                                        ch = ch.open(Some(true));
+                                                    }
+                                                    ch.show(ui, |ui| {
+                                                        for q in list {
+                                                            let mut checked = selected.contains(&q.key);
+                                                            ui.horizontal(|ui| {
+                                                                if ui.checkbox(&mut checked, &q.label).changed() {
+                                                                    if checked {
+                                                                        selected.insert(q.key.clone());
+                                                                    } else {
+                                                                        selected.remove(&q.key);
+                                                                    }
+                                                                }
+                                                                if !q.unit.is_empty() {
+                                                                    ui.label(RichText::new(format!("[{}]", q.unit)).small().weak());
+                                                                }
+                                                            });
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.label(RichText::new(hdr).small().strong());
+                                                    for q in list {
+                                                        let mut checked = selected.contains(&q.key);
+                                                        ui.horizontal(|ui| {
+                                                            if ui.checkbox(&mut checked, &q.label).changed() {
+                                                                if checked {
+                                                                    selected.insert(q.key.clone());
+                                                                } else {
+                                                                    selected.remove(&q.key);
+                                                                }
+                                                            }
+                                                            if !q.unit.is_empty() {
+                                                                ui.label(RichText::new(format!("[{}]", q.unit)).small().weak());
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+
+                            if n_sel == 0 {
+                                ui.add_space(theme::SP_XS);
+                                ui.label(
+                                    RichText::new("No scalar result overlays selected — only 3D geometry and motion will be exported.")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -713,6 +884,16 @@ fn start(
     let gltf_animate = st.gltf_animate;
     let html_animate = st.html_animate;
     let html_dark = st.html_dark.unwrap_or(dark);
+    let html_include_quantities: Option<HashSet<String>> = if st.kind == ExportKind::Html3d {
+        match &st.html_quantities {
+            Some(sel) if !st.html_qty_cache.is_empty() && st.html_qty_cache.iter().any(|q| !sel.contains(&q.key)) => {
+                Some(sel.clone())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let texture_dir = model_path.and_then(|p| omp::render::export::model_dir(p));
     let appearances = omp::materials::component_appearances(&project);
 
@@ -757,6 +938,7 @@ fn start(
                     mode: omp::html3d::HtmlViewerMode::Interactive,
                     animate: html_animate && res.frames.len() > 1,
                     dark: html_dark,
+                    include_quantities: html_include_quantities,
                     appearances,
                     texture_dir,
                     ..Default::default()

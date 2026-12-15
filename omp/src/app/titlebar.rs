@@ -577,6 +577,7 @@ impl OmpApp {
         let mut open_tab = None;
         let msgs_open = self.msgs_open;
         let bottom = self.bottom;
+        let unseen_err = self.unseen_err_msgs;
         let other_errors: usize = self
             .docs
             .iter()
@@ -616,7 +617,11 @@ impl OmpApp {
                 });
                 ui.separator();
                 let results_view = d.view == View::Results;
-                let (mat_open, tbl_open) = (super::materials_editor::is_open(ui.ctx()), super::tables_window::is_open(ui.ctx()));
+                let (mat_open, tbl_open, code_open) = (
+                    super::materials_editor::is_open(ui.ctx()),
+                    super::tables_window::is_open(ui.ctx()),
+                    super::code_editor::is_open(ui.ctx()),
+                );
                 if results_view {
                     if !compact && OmpApp::results_3d_export_toolbar(ui, d) {
                         ui.separator();
@@ -646,6 +651,9 @@ impl OmpApp {
                         if ui.selectable_label(tbl_open, RichText::new("Tables").size(14.0)).on_hover_text("Open the Tables window: lookup tables and tabular inputs of this model").clicked() {
                             super::tables_window::set_open(ui.ctx(), !tbl_open);
                         }
+                        if ui.selectable_label(code_open, RichText::new("PLC/Code").size(14.0)).on_hover_text("Open the PLC/Code editor: centralized PLC programs, scripts, JSON configs, and expressions").clicked() {
+                            super::code_editor::set_open(ui.ctx(), !code_open);
+                        }
                     }
                 }
                 ui.menu_button((RichText::new("Tools").size(14.0), icons::atom_sized(ic::CHEVRON_DOWN, 11.0)), |ui| {
@@ -666,6 +674,10 @@ impl OmpApp {
                         }
                         if ui.selectable_label(tbl_open, "Tables…").clicked() {
                             super::tables_window::set_open(ui.ctx(), !tbl_open);
+                            ui.close();
+                        }
+                        if ui.selectable_label(code_open, "PLC/Code…").clicked() {
+                            super::code_editor::set_open(ui.ctx(), !code_open);
                             ui.close();
                         }
                         ui.separator();
@@ -690,7 +702,7 @@ impl OmpApp {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if results_view {
                         ui.add_space(4.0);
-                        Self::run_controls(ui, d, tiny, false, msgs_open, bottom, other_errors, &mut run_action, &mut open_tab);
+                        Self::run_controls(ui, d, tiny, false, msgs_open, bottom, unseen_err, other_errors, &mut run_action, &mut open_tab);
                         if !d.results.is_empty() && !d.results_belong_to_doc() {
                             vsep(ui);
                             ui.add(egui::Label::new(RichText::new(format!("Results of '{}'", d.results_name)).weak()).truncate())
@@ -729,7 +741,7 @@ impl OmpApp {
                         d.view = View::RunSetup;
                     }
                     vsep(ui);
-                    Self::run_controls(ui, d, tiny, true, msgs_open, bottom, other_errors, &mut run_action, &mut open_tab);
+                    Self::run_controls(ui, d, tiny, true, msgs_open, bottom, unseen_err, other_errors, &mut run_action, &mut open_tab);
                 });
             });
         });
@@ -741,20 +753,10 @@ impl OmpApp {
             }
         }
         match run_action {
-            Some(RunAction::Regular) => self.run_clicked(),
+            Some(RunAction::Regular) => self.request_run(super::doc::RunKind::Regular),
             Some(RunAction::Realtime) => self.realtime_clicked(&ctx),
-            Some(RunAction::Optimization) => {
-                if let Some(t) = self.docs[self.active].start_optimization() {
-                    self.open_msgs(t);
-                } else if self.docs[self.active].opt_rx.is_some() {
-                    self.open_msgs(BottomTab::Messages);
-                }
-            }
-            Some(RunAction::MonteCarlo) => {
-                if let Some(t) = self.docs[self.active].start_monte_carlo() {
-                    self.open_msgs(t);
-                }
-            }
+            Some(RunAction::Optimization) => self.request_run(super::doc::RunKind::Optimization),
+            Some(RunAction::MonteCarlo) => self.request_run(super::doc::RunKind::MonteCarlo),
             Some(RunAction::StopRealtime) => self.docs[self.active].stop_realtime(false),
             None => {}
         }
@@ -770,6 +772,7 @@ impl OmpApp {
         check_badge: bool,
         msgs_open: bool,
         bottom: BottomTab,
+        unseen_err: usize,
         other_errors: usize,
         run_action: &mut Option<RunAction>,
         open_tab: &mut Option<BottomTab>,
@@ -801,23 +804,30 @@ impl OmpApp {
         {
             *open_tab = Some(BottomTab::Checks);
         }
-        let log_col = if other_errors > 0 { theme::error(dark) } else { ui.visuals().text_color() };
-        let log_tip = if other_errors > 0 {
-            format!("Diagnostics & Console drawer (Run Log · All Models: {other_errors} error(s) in other open tabs)")
-        } else {
-            "Diagnostics & Console drawer (Run Log, Model Check, and All Models)".to_string()
+        let has_log_alert = unseen_err > 0 || other_errors > 0;
+        let log_col = if has_log_alert { theme::error(dark) } else { ui.visuals().text_color() };
+        let log_tip = match (unseen_err > 0, other_errors > 0) {
+            (true, true) => format!(
+                "Diagnostics & Console drawer (Run Log: {unseen_err} unread error(s) · {other_errors} error(s) in other open tabs)"
+            ),
+            (true, false) => format!("Diagnostics & Console drawer (Run Log: {unseen_err} unread error(s))"),
+            (false, true) => format!("Diagnostics & Console drawer (Run Log · All Models: {other_errors} error(s) in other open tabs)"),
+            (false, false) => "Diagnostics & Console drawer (Run Log, Model Check, and All Models)".to_string(),
         };
-        if ui
-            .add(
-                egui::Button::selectable(
-                    msgs_open && matches!(bottom, BottomTab::Messages | BottomTab::AllModels),
-                    icons::atom_colored(icons::views::LOG, 16.0, log_col),
-                )
-                .frame_when_inactive(false),
+        let log_btn = if unseen_err > 0 {
+            egui::Button::selectable(
+                msgs_open && matches!(bottom, BottomTab::Messages | BottomTab::AllModels),
+                (icons::atom_colored(icons::views::LOG, 16.0, log_col), RichText::new(unseen_err.to_string()).small().strong().color(log_col)),
             )
-            .on_hover_text(log_tip)
-            .clicked()
-        {
+            .frame_when_inactive(false)
+        } else {
+            egui::Button::selectable(
+                msgs_open && matches!(bottom, BottomTab::Messages | BottomTab::AllModels),
+                icons::atom_colored(icons::views::LOG, 16.0, log_col),
+            )
+            .frame_when_inactive(false)
+        };
+        if ui.add(log_btn).on_hover_text(log_tip).clicked() {
             *open_tab = Some(BottomTab::Messages);
         }
         if d.saving() {

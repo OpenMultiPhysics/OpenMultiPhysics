@@ -12,6 +12,7 @@ mod chem_view;
 mod comp_library;
 mod geom2d_editor;
 mod circuit_view;
+mod code_editor;
 mod curves;
 mod detach;
 mod doc;
@@ -142,12 +143,17 @@ struct ExampleBrowser {
     /// 3D thumbnails (None: the example has no 3D geometry)
     thumbs: std::collections::HashMap<usize, Option<egui::TextureHandle>>,
     sketches: std::collections::HashMap<usize, Sketch>,
-    thumb_rx: Option<Receiver<(usize, Option<egui::ColorImage>, Sketch)>>,
+    /// Theme (`dark_mode`) that `thumbs` currently holds.
+    thumbs_dark: Option<bool>,
+    /// Demo indices visible on screen this frame whose thumbnail is not yet loaded.
+    thumb_wanted: Vec<usize>,
+    /// On-demand background thumbnail worker (single low-priority thread; idle when not on Home).
+    thumb_worker: Option<ThumbWorker>,
 }
 
 /// Model-map sketch of an example (thumbnail of models without 3D geometry).
 #[derive(Default, Clone)]
-struct Sketch {
+pub(super) struct Sketch {
     boxes: Vec<([f32; 2], [u8; 3])>,
     lines: Vec<([f32; 2], [f32; 2], [u8; 3])>,
 }
@@ -203,58 +209,337 @@ fn thumb_dir() -> PathBuf {
     base.join("thumbs")
 }
 
-/// Renders (or loads from the cache) the 3D thumbnail of every example, in the background.
-fn spawn_thumbs(dark: bool, ctx: egui::Context) -> Receiver<(usize, Option<egui::ColorImage>, Sketch)> {
-    let (tx, rx) = channel();
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(move || {
-            let dir = thumb_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let demos = omp::demos::demos();
-            // the examples featured on the home page's Start page first, then library order
-            let mut order: Vec<usize> = home::FEATURED.iter().filter_map(|id| demos.iter().position(|d| d.id == *id)).collect();
-            let rest: Vec<usize> = (0..demos.len()).filter(|i| !order.contains(i)).collect();
-            order.extend(rest);
-            for i in order {
-                let d = &demos[i];
-                let p = (d.build)();
-                // the cache key changes when the example changes
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                serde_json::to_string(&p).unwrap_or_default().hash(&mut h);
-                dark.hash(&mut h);
-                // bump when the renderer or the visuals change
-                "thumbs-v5".hash(&mut h);
-                let file = dir.join(format!("{}-{:016x}.png", d.id, h.finish()));
-                let none = dir.join(format!("{}-{:016x}.none", d.id, h.finish()));
-                let img = if none.exists() {
-                    None
-                } else if let Ok(im) = image::open(&file) {
-                    let im = im.to_rgba8();
-                    Some(egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw()))
-                } else {
-                    let pv = run::preview(&p);
-                    if pv.visuals.is_empty() {
-                        let _ = std::fs::write(&none, "");
-                        None
-                    } else {
-                        let img = view3d::render_image(&pv.visuals, &pv.snap, 320, 200, dark);
-                        let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                        if let Some(buf) = image::RgbaImage::from_raw(320, 200, bytes) {
-                            let _ = buf.save(&file);
-                        }
-                        Some(img)
-                    }
-                };
-                if tx.send((i, img, sketch_of(&p))).is_err() {
-                    return;
-                }
-                ctx.request_repaint();
+/// Deterministic 64-bit FNV-1a hasher used for disk cache keys (stable across Rust releases).
+struct Fnv64(u64);
+
+impl Fnv64 {
+    const fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl std::io::Write for Fnv64 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_bytes(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Geometry-only projection of `Component` for stable thumbnail cache keys (ignores 2D canvas
+/// layout, notes, units, and non-visual metadata).
+#[derive(serde::Serialize)]
+struct ThumbCompRef<'a> {
+    id: u32,
+    kind: &'a str,
+    name: &'a str,
+    params: &'a std::collections::BTreeMap<String, omp::model::Value>,
+    sub: &'a Option<omp::subassembly::SubRef>,
+    geom: &'a Option<omp::geom::GeomRef>,
+    mag_regions: &'a Option<String>,
+    material: &'a Option<String>,
+    table_links: &'a std::collections::BTreeMap<String, String>,
+}
+
+/// Geometry-only projection of `Project` for stable thumbnail cache keys (excludes `OMP_VERSION`,
+/// `study`, `description`, `notes`, `opt`, `mc`, and `scripts` so version bumps and non-visual
+/// edits do not invalidate cached thumbnails).
+#[derive(serde::Serialize)]
+struct ThumbProjectRef<'a> {
+    components: Vec<ThumbCompRef<'a>>,
+    connections: &'a [omp::model::Connection],
+    subs: &'a [omp::subassembly::SubDef],
+    geometries: &'a [omp::geom::GeometryAsset],
+    materials: &'a [omp::materials::MaterialDef],
+    tables: &'a [omp::materials::TableAsset],
+    assemblies: &'a [omp_cad::AssemblyAsset],
+    case_params: &'a [omp::model::CaseParam],
+    choice_params: &'a [omp::model::ChoiceCaseParam],
+    case0: Option<&'a omp::model::Case>,
+}
+
+fn thumb_cache_hash(p: &Project, dark: bool) -> u64 {
+    let mut h = Fnv64::new();
+    // bump when the renderer or the visuals change
+    h.write_bytes(b"thumbs-v6:");
+    h.write_bytes(if dark { b"dark:" } else { b"light:" });
+    let view = ThumbProjectRef {
+        components: p
+            .components
+            .iter()
+            .map(|c| ThumbCompRef {
+                id: c.id,
+                kind: &c.kind,
+                name: &c.name,
+                params: &c.params,
+                sub: &c.sub,
+                geom: &c.geom,
+                mag_regions: &c.mag_regions,
+                material: &c.material,
+                table_links: &c.table_links,
+            })
+            .collect(),
+        connections: &p.connections,
+        subs: &p.subs,
+        geometries: &p.geometries,
+        materials: &p.materials,
+        tables: &p.tables,
+        assemblies: &p.assemblies,
+        case_params: &p.cases.params,
+        choice_params: &p.cases.choice_params,
+        case0: p.cases.cases.first(),
+    };
+    let _ = serde_json::to_writer(&mut h, &view);
+    h.finish()
+}
+
+/// Lowers the current thread's OS scheduling priority so background thumbnail generation stays on
+/// efficiency cores (macOS) and never competes with interactive UI or simulations.
+fn set_background_thread_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        // QOS_CLASS_BACKGROUND = 0x09 (pthread/qos.h)
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            pthread_set_qos_class_self_np(0x09, 0);
+        }
+    }
+}
+
+/// Indexes existing cache files in `dir` by demo id prefix so stale files can be pruned in O(1)
+/// when a demo thumbnail is regenerated.
+fn index_existing_thumbs(dir: &Path) -> std::collections::HashMap<String, Vec<PathBuf>> {
+    let mut by_id: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return by_id };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some((id, _)) = name.split_once('-')
+        {
+            by_id.entry(id.to_string()).or_default().push(path);
+        }
+    }
+    by_id
+}
+
+/// Removes stale cache files for `id` on the same theme (`tag` = `"d"` or `"l"`) as well as legacy
+/// un-themed `{id}-<hex>.{png|none}` files, keeping `keep`.
+fn prune_stale_thumbs(
+    existing: &mut std::collections::HashMap<String, Vec<PathBuf>>,
+    id: &str,
+    tag: &str,
+    keep: &Path,
+) {
+    let other_prefix = format!("{id}-{}-", if tag == "d" { "l" } else { "d" });
+    if let Some(paths) = existing.get_mut(id) {
+        paths.retain(|p| {
+            if p == keep {
+                return true;
             }
-        })
-        .ok();
-    rx
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with(&other_prefix)
+            {
+                return true;
+            }
+            let _ = std::fs::remove_file(p);
+            false
+        });
+        if !paths.iter().any(|p| p == keep) {
+            paths.push(keep.to_path_buf());
+        }
+    } else {
+        existing.insert(id.to_string(), vec![keep.to_path_buf()]);
+    }
+}
+
+struct ThumbQueue {
+    dark: bool,
+    pending: Vec<usize>,
+    in_flight: Option<(usize, bool)>,
+    stop: bool,
+}
+
+/// On-demand, single-threaded, low-priority background worker for example thumbnails.
+/// Only loads/renders examples currently visible in the Home/Examples views and executes all
+/// rasterization inside a 1-thread Rayon pool so it never wakes up all CPU cores.
+pub(super) struct ThumbWorker {
+    state: std::sync::Arc<(std::sync::Mutex<ThumbQueue>, std::sync::Condvar)>,
+    has_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: Receiver<(usize, bool, Option<egui::ColorImage>, Option<Sketch>)>,
+}
+
+impl ThumbWorker {
+    pub(super) fn spawn(ctx: egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(ThumbQueue { dark: true, pending: Vec::new(), in_flight: None, stop: false }),
+            std::sync::Condvar::new(),
+        ));
+        let has_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st_bg = state.clone();
+        let hp_bg = has_pending.clone();
+        let busy_bg = busy.clone();
+        let _ = std::thread::Builder::new()
+            .name("omp-thumbs".into())
+            .stack_size(64 << 20)
+            .spawn(move || {
+                set_background_thread_priority();
+                // Scope all nested Rayon calls (scene extraction, projection, CPU rasterization)
+                // to a single background-priority thread so thumbnail caching never pegs all cores.
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .stack_size(64 << 20)
+                    .thread_name(|_| "omp-thumb-rayon".into())
+                    .start_handler(|_| set_background_thread_priority())
+                    .build()
+                    .ok();
+                let dir = thumb_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let mut existing = index_existing_thumbs(&dir);
+                let demos = omp::demos::demos();
+                loop {
+                    let (idx, dark) = {
+                        let (lock, cv) = &*st_bg;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if q.stop {
+                                q.in_flight = None;
+                                hp_bg.store(false, std::sync::atomic::Ordering::Release);
+                                return;
+                            }
+                            if !q.pending.is_empty() {
+                                let i = q.pending.remove(0);
+                                let d = q.dark;
+                                q.in_flight = Some((i, d));
+                                hp_bg.store(!q.pending.is_empty(), std::sync::atomic::Ordering::Release);
+                                break (i, d);
+                            }
+                            q.in_flight = None;
+                            hp_bg.store(false, std::sync::atomic::Ordering::Release);
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    busy_bg.store(true, std::sync::atomic::Ordering::Release);
+                    let (img, sk, rendered_miss) = match &pool {
+                        Some(p) => p.install(|| build_one_thumb(&demos, idx, dark, &dir, &mut existing)),
+                        None => build_one_thumb(&demos, idx, dark, &dir, &mut existing),
+                    };
+                    {
+                        let (lock, _) = &*st_bg;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        q.in_flight = None;
+                    }
+                    busy_bg.store(false, std::sync::atomic::Ordering::Release);
+                    if tx.send((idx, dark, img, sk)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                    if rendered_miss {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                }
+            });
+        Self { state, has_pending, busy, rx }
+    }
+
+    pub(super) fn set_wanted(&self, dark: bool, wanted: &[usize]) {
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let next: Vec<usize> = wanted.iter().copied().filter(|&i| q.in_flight != Some((i, dark))).collect();
+        if q.dark == dark && q.pending == next {
+            return;
+        }
+        q.dark = dark;
+        q.pending = next;
+        let non_empty = !q.pending.is_empty();
+        self.has_pending.store(non_empty, std::sync::atomic::Ordering::Release);
+        if non_empty {
+            cv.notify_one();
+        }
+    }
+
+    pub(super) fn clear_wanted(&self) {
+        if !self.has_pending.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let (lock, _) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending.clear();
+        self.has_pending.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn try_recv(&self) -> Result<(usize, bool, Option<egui::ColorImage>, Option<Sketch>), std::sync::mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Signals the worker to stop and returns true if it is not currently executing Chrono/preview code.
+    pub(super) fn shutdown(&self) -> bool {
+        let (lock, cv) = &*self.state;
+        {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.stop = true;
+            q.pending.clear();
+            self.has_pending.store(false, std::sync::atomic::Ordering::Release);
+            cv.notify_all();
+        }
+        !self.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn build_one_thumb(
+    demos: &[omp::demos::Demo],
+    idx: usize,
+    dark: bool,
+    dir: &Path,
+    existing: &mut std::collections::HashMap<String, Vec<PathBuf>>,
+) -> (Option<egui::ColorImage>, Option<Sketch>, bool) {
+    let Some(d) = demos.get(idx) else { return (None, None, false) };
+    // Skip 2D auto-layout unless the demo has no 3D visuals and needs a model-map sketch.
+    let p_raw = omp::demos::build_raw(idx).unwrap_or_else(|| (d.build)());
+    let hash = thumb_cache_hash(&p_raw, dark);
+    let tag = if dark { "d" } else { "l" };
+    let file = dir.join(format!("{}-{}-{:016x}.png", d.id, tag, hash));
+    let none = dir.join(format!("{}-{}-{:016x}.none", d.id, tag, hash));
+    if none.exists() {
+        let sk = sketch_of(&(d.build)());
+        return (None, Some(sk), false);
+    }
+    if let Ok(im) = image::open(&file) {
+        let im = im.to_rgba8();
+        let img = egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw());
+        return (Some(img), None, false);
+    }
+    let pv = run::preview(&p_raw);
+    if pv.visuals.is_empty() {
+        let _ = std::fs::write(&none, "");
+        prune_stale_thumbs(existing, d.id, tag, &none);
+        let sk = sketch_of(&(d.build)());
+        (None, Some(sk), true)
+    } else {
+        let img = view3d::render_image(&pv.visuals, &pv.snap, 320, 200, dark);
+        let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+        if let Some(buf) = image::RgbaImage::from_raw(320, 200, bytes) {
+            if buf.save(&file).is_ok() {
+                prune_stale_thumbs(existing, d.id, tag, &file);
+            }
+        }
+        (Some(img), None, true)
+    }
 }
 
 /// Action waiting for the user's answer in a dialog.
@@ -263,8 +548,15 @@ enum Pending {
     CloseTab(u64),
     /// quit the application (some tabs have unsaved changes)
     Quit,
-    /// run the study of this document although its results are already calculated
-    Rerun(u64),
+    /// run the study / optimization / DOE / Monte Carlo although some active cases already have up-to-date results
+    Rerun { doc_id: u64, kind: doc::RunKind },
+    /// pre-run system resource warning (Caution / HighRisk) requiring explicit user confirmation
+    ResourceWarning {
+        doc_id: u64,
+        kind: doc::RunKind,
+        cases: Vec<usize>,
+        assessment: omp::preflight::PreflightAssessment,
+    },
     /// first save of this document: with or without results?
     SaveChoice(u64, AfterSave),
     /// pre-launch complexity warning for real-time mode (Moderate / High risk)
@@ -280,6 +572,22 @@ enum AfterSave {
     CloseTab,
     /// go on saving the other changed models, then quit
     Quit,
+}
+
+/// Formats an estimated runtime in seconds into a concise human-readable duration.
+fn format_duration_secs(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "< 1 s".to_string();
+    }
+    if secs < 1.0 {
+        "< 1 s".to_string()
+    } else if secs < 60.0 {
+        format!("{:.0} s", secs.round())
+    } else if secs < 3600.0 {
+        format!("{:.1} min", secs / 60.0)
+    } else {
+        format!("{:.1} h", secs / 3600.0)
+    }
 }
 
 /// Where the list of recently used model files is kept.
@@ -345,8 +653,10 @@ pub struct OmpApp {
     /// Persistent collapsible bottom Diagnostics & Console drawer (Model Check, Run Log, All Models)
     msgs_open: bool,
     bottom: BottomTab,
-    /// tab and selection seen last frame, and the number of error messages already announced
+    /// tab and selection seen last frame, and the number of error messages already counted
     msgs_seen: (u64, usize, Option<Selection>),
+    /// count of unread error messages on the active tab while the Run Log drawer is minimized
+    unseen_err_msgs: usize,
     examples: ExampleBrowser,
     /// component documentation dialog
     doc_kind: Option<&'static str>,
@@ -359,6 +669,8 @@ pub struct OmpApp {
     manual_scroll_to_match: bool,
     /// AI assistant window, MCP endpoint and tool-edit queue
     assistant: assistant::Assistant,
+    /// Copied components and their internal connections (shared across open model tabs)
+    clipboard: Option<canvas::ComponentClipboard>,
 }
 
 /// Summary of the active GUI/3D GPU adapter and graphics backend (`wgpu` or `glow` OpenGL), shown in the info panels.
@@ -464,6 +776,7 @@ impl OmpApp {
             msgs_open: false,
             bottom: BottomTab::Messages,
             msgs_seen: (0, 0, None),
+            unseen_err_msgs: 0,
             examples: ExampleBrowser {
                 filter: String::new(),
                 physics: None,
@@ -478,7 +791,9 @@ impl OmpApp {
                 descriptions: Default::default(),
                 thumbs: Default::default(),
                 sketches: Default::default(),
-                thumb_rx: None,
+                thumbs_dark: None,
+                thumb_wanted: Vec::new(),
+                thumb_worker: None,
             },
             doc_kind: None,
             manual: None,
@@ -488,6 +803,7 @@ impl OmpApp {
             manual_page_matches: 0,
             manual_scroll_to_match: false,
             assistant: assistant::Assistant::new(&cc.egui_ctx),
+            clipboard: None,
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
         if let Ok(path) = std::env::var("OMP_OPEN")
@@ -535,6 +851,7 @@ impl OmpApp {
                 "export" => export_menu::open(&cc.egui_ctx, export_menu::ExportKind::Vtu),
                 "materials" => materials_editor::set_open(&cc.egui_ctx, true),
                 "tables" => tables_window::set_open(&cc.egui_ctx, true),
+                "code" | "plc" => code_editor::set_open(&cc.egui_ctx, true),
                 "diagnostics" | "messages" => app.msgs_open = true,
                 "cmd_palette" | "palette" => app.cmd_palette_open = true,
                 "library" => app.lib_open = true,
@@ -874,7 +1191,7 @@ impl OmpApp {
             let has_res = d.has_saveable_results();
             let why = if d.running() {
                 "Not available while the run is in progress."
-            } else if d.results.is_empty() && d.opt_result.is_none() && d.mc_result.is_none() {
+            } else if d.results.is_empty() && d.opt_results.is_empty() && d.mc_results.is_empty() && d.opt_result.is_none() && d.mc_result.is_none() {
                 "Not available: run the model first."
             } else {
                 "Not available: the results belong to another model."
@@ -897,19 +1214,113 @@ impl OmpApp {
         choice
     }
 
-    /// The Run button / F5: asks first when results of this very model already exist.
-    fn run_clicked(&mut self) {
-        let d = &mut self.docs[self.active];
-        if d.running() || d.rt_running() {
-            return;
-        }
-        if d.results_current() {
-            self.pending = Some(Pending::Rerun(d.id));
-            return;
-        }
-        if let Some(b) = d.start_run() {
+    /// Launches `kind` on `cases` for `docs[doc_idx]`, opening Diagnostics only if validation
+    /// blocks starting the run.
+    fn launch_run_cases(&mut self, doc_idx: usize, kind: doc::RunKind, cases: Vec<usize>) {
+        let err_tab = {
+            let d = &mut self.docs[doc_idx];
+            match kind {
+                doc::RunKind::Regular => d.start_run_cases(cases),
+                doc::RunKind::Optimization => d.start_optimization_cases(cases),
+                doc::RunKind::Doe => d.start_doe_cases(cases),
+                doc::RunKind::MonteCarlo => d.start_monte_carlo_cases(cases),
+            }
+        };
+        if let Some(b) = err_tab {
             self.open_msgs(b);
         }
+    }
+
+    /// Evaluation count multiplier for pre-run resource estimation across run kinds.
+    fn eval_multiplier(project: &Project, kind: doc::RunKind) -> usize {
+        match kind {
+            doc::RunKind::Regular => 1,
+            doc::RunKind::Optimization => project
+                .opt
+                .as_ref()
+                .map(|o| {
+                    let base = o.settings.max_evals.max(1);
+                    if o.settings.rdo_sigma_weight > 0.0 {
+                        base.saturating_mul(o.settings.rdo_samples.max(1))
+                    } else {
+                        base
+                    }
+                })
+                .unwrap_or(1),
+            doc::RunKind::Doe => project
+                .opt
+                .as_ref()
+                .map(|o| o.settings.doe_samples.max(1))
+                .unwrap_or(1),
+            doc::RunKind::MonteCarlo => project
+                .mc
+                .as_ref()
+                .map(|m| {
+                    if m.settings.use_surrogate {
+                        m.settings.surrogate_train_samples.max(1)
+                    } else {
+                        m.settings.n_samples.max(1)
+                    }
+                })
+                .unwrap_or(1),
+        }
+    }
+
+    /// Checks system capability via `omp::preflight::assess_run` before launching `cases`.
+    /// Launches immediately if validation errors will already block the run or if severity is `Ok`;
+    /// otherwise opens the `ResourceWarning` confirmation modal.
+    fn proceed_or_warn_resources(&mut self, doc_idx: usize, kind: doc::RunKind, cases: Vec<usize>) {
+        let Some((doc_id, blocked, assessment)) = self.docs.get(doc_idx).map(|d| {
+            let blocked = cases.is_empty() || omp::subassembly::validate(&d.project).iter().any(|i| i.error);
+            let assessment = if blocked {
+                None
+            } else {
+                let mult = Self::eval_multiplier(&d.project, kind);
+                Some(omp::preflight::assess_run(&d.project, &cases, mult))
+            };
+            (d.id, blocked, assessment)
+        }) else {
+            return;
+        };
+        if blocked {
+            self.launch_run_cases(doc_idx, kind, cases);
+            return;
+        }
+        let Some(assessment) = assessment else {
+            self.launch_run_cases(doc_idx, kind, cases);
+            return;
+        };
+        if matches!(assessment.severity, omp::preflight::PreflightSeverity::Ok) {
+            self.launch_run_cases(doc_idx, kind, cases);
+        } else {
+            self.pending = Some(Pending::ResourceWarning {
+                doc_id,
+                kind,
+                cases,
+                assessment,
+            });
+        }
+    }
+
+    /// Unified entry point for Regular, Optimization, DOE, and Monte Carlo runs.
+    /// Runs preflight capability check when no active case already has an unmodified result;
+    /// otherwise opens the case-aware overwrite warning modal first.
+    pub(super) fn request_run(&mut self, kind: doc::RunKind) {
+        let idx = self.active;
+        if self.docs[idx].running() || self.docs[idx].rt_running() {
+            return;
+        }
+        let plan = self.docs[idx].plan_run(kind);
+        if plan.up_to_date.is_empty() {
+            self.proceed_or_warn_resources(idx, kind, plan.active_cases);
+        } else {
+            self.pending = Some(Pending::Rerun { doc_id: self.docs[idx].id, kind });
+        }
+    }
+
+    /// The Run button / F5: asks first when any active case already has up-to-date results.
+    fn run_clicked(&mut self) {
+        self.request_run(doc::RunKind::Regular);
     }
 
     /// The Real-Time button: assesses model suitability and either launches immediately,
@@ -952,6 +1363,9 @@ impl OmpApp {
     pub(super) fn open_msgs(&mut self, tab: BottomTab) {
         self.bottom = tab;
         self.msgs_open = true;
+        if matches!(tab, BottomTab::Messages | BottomTab::AllModels) {
+            self.unseen_err_msgs = 0;
+        }
     }
 
     /// Global & workspace keyboard shortcuts.
@@ -1055,27 +1469,63 @@ impl OmpApp {
             }
         }
 
-        // Model Map canvas shortcuts (F = Fit, Cmd+D = Duplicate, Cmd+G = Group, Cmd+A = Select All)
+        // Model Map canvas shortcuts (F = Fit, Cmd+C = Copy, Cmd+V = Paste, Cmd+D = Duplicate, Cmd+G = Group, Cmd+A = Select All)
         if self.docs[self.active].view == View::Map
             && self.doc_kind.is_none()
             && !self.docs[self.active].geom_editor.interacting
             && !egui::Popup::is_any_open(ctx)
         {
-            let (fit, dup, grp, sel_all) = ctx.input_mut(|i| {
-                (
-                    i.consume_key(M::NONE, Key::F),
-                    i.consume_shortcut(&K::new(M::COMMAND, Key::D)),
-                    i.consume_shortcut(&K::new(M::COMMAND, Key::G)),
-                    i.consume_shortcut(&K::new(M::COMMAND, Key::A)),
-                )
+            let has_sel = self.docs[self.active].canvas.has_component_selection();
+            let has_clip = self.clipboard.is_some();
+            let (fit, copy, paste, dup, grp, sel_all) = ctx.input_mut(|i| {
+                let fit = i.consume_key(M::NONE, Key::F);
+                let mut copy = has_sel && i.consume_shortcut(&K::new(M::COMMAND, Key::C));
+                let mut paste = has_clip && i.consume_shortcut(&K::new(M::COMMAND, Key::V));
+                let dup = i.consume_shortcut(&K::new(M::COMMAND, Key::D));
+                let grp = i.consume_shortcut(&K::new(M::COMMAND, Key::G));
+                let sel_all = i.consume_shortcut(&K::new(M::COMMAND, Key::A));
+                if has_sel || has_clip {
+                    i.events.retain(|e| match e {
+                        egui::Event::Copy if has_sel => {
+                            copy = true;
+                            false
+                        }
+                        egui::Event::Paste(_) if has_clip => {
+                            paste = true;
+                            false
+                        }
+                        _ => true,
+                    });
+                }
+                (fit, copy, paste, dup, grp, sel_all)
             });
-            let d = &mut self.docs[self.active];
             if fit {
-                d.canvas.fit_request = true;
+                self.docs[self.active].canvas.fit_request = true;
             }
-            if dup && d.canvas.duplicate_selected(&mut d.project) {
-                d.touch();
+            if copy && let Some(clip) = self.docs[self.active].copy_selected() {
+                let n = clip.components.len();
+                self.clipboard = Some(clip);
+                self.docs[self.active].canvas.info = Some(if n == 1 {
+                    "Copied 1 component".into()
+                } else {
+                    format!("Copied {n} components")
+                });
             }
+            if paste
+                && let Some(clip) = self.clipboard.as_mut()
+                && self.docs[self.active].paste_clipboard(clip, None)
+            {
+                let n = clip.components.len();
+                self.docs[self.active].canvas.info = Some(if n == 1 {
+                    "Pasted 1 component".into()
+                } else {
+                    format!("Pasted {n} components")
+                });
+            }
+            if dup {
+                self.docs[self.active].duplicate_selected();
+            }
+            let d = &mut self.docs[self.active];
             if grp && d.canvas.group_selected(&mut d.project) {
                 d.touch();
             }
@@ -1173,19 +1623,337 @@ impl OmpApp {
                     doc::SaveOutcome::CancelledOrFailed => {}
                 }
             }
-            Pending::Rerun(id) => {
-                let Some(i) = self.docs.iter().position(|d| d.id == id) else {
+            Pending::Rerun { doc_id, kind } => {
+                let Some(i) = self.docs.iter().position(|d| d.id == doc_id) else {
                     return;
                 };
-                match Self::modal_choice(ctx, "Run again?", "Results for this model are already calculated. Run again and replace them?", &["Run again", "Cancel"]) {
-                    Some(0) => {
-                        self.activate(i);
-                        if let Some(b) = self.docs[i].start_run() {
-                            self.open_msgs(b);
+                let plan = self.docs[i].plan_run(kind);
+                if plan.up_to_date.is_empty() {
+                    return;
+                }
+                #[derive(Clone, Copy)]
+                enum RerunChoice {
+                    RunPendingOnly,
+                    RerunAllActive,
+                    OpenRunSetup,
+                    Cancel,
+                }
+                let mut choice: Option<RerunChoice> = None;
+                egui::Modal::new(egui::Id::unique("rerun_cases_confirm")).show(ctx, |ui| {
+                    ui.set_width(470.0);
+                    let dark = ui.visuals().dark_mode;
+                    ui.horizontal(|ui| {
+                        icons::show(ui, ic::WARNING, 20.0, theme::warn(dark));
+                        ui.heading(format!("Overwrite existing {} results?", kind.label()));
+                    });
+                    ui.add_space(6.0);
+                    let up_names: Vec<&str> = plan.up_to_date.iter().map(|(_, n)| n.as_str()).collect();
+                    let pend_names: Vec<&str> = plan.pending.iter().map(|(_, n)| n.as_str()).collect();
+                    ui.label(format!(
+                        "{} active case(s) already have up-to-date {} results for the current settings:",
+                        plan.up_to_date.len(),
+                        kind.label()
+                    ));
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(theme::R_SM)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(110.0).id_salt("rerun_case_lists").show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Already up to date:").strong().color(theme::success(dark)));
+                                    ui.label(up_names.join(", "));
+                                });
+                                if !pend_names.is_empty() {
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("New or modified:").strong());
+                                        ui.label(pend_names.join(", "));
+                                    });
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Tip: Disable cases that already have a result in Run Setup (or Case Setup) so their existing results are preserved without re-running them.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !plan.pending.is_empty() {
+                            if ui
+                                .button(RichText::new(format!("Run new/modified only ({})", plan.pending.len())).strong())
+                                .on_hover_text("Run only the new or modified cases and preserve all up-to-date results")
+                                .clicked()
+                            {
+                                choice = Some(RerunChoice::RunPendingOnly);
+                            }
+                            if ui
+                                .button(format!("Re-run all active ({})", plan.active_cases.len()))
+                                .on_hover_text("Recompute every currently enabled case")
+                                .clicked()
+                            {
+                                choice = Some(RerunChoice::RerunAllActive);
+                            }
+                        } else if ui
+                            .button(RichText::new(format!("Re-run all active ({})", plan.active_cases.len())).strong())
+                            .on_hover_text("Recompute every currently enabled case")
+                            .clicked()
+                        {
+                            choice = Some(RerunChoice::RerunAllActive);
                         }
+                        if ui
+                            .button("Open Run Setup")
+                            .on_hover_text("Jump to Run Setup to toggle which cases are active")
+                            .clicked()
+                        {
+                            choice = Some(RerunChoice::OpenRunSetup);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            choice = Some(RerunChoice::Cancel);
+                        }
+                    });
+                });
+                match choice {
+                    Some(RerunChoice::RunPendingOnly) => {
+                        self.activate(i);
+                        let cases: Vec<usize> = plan.pending.into_iter().map(|(ci, _)| ci).collect();
+                        self.proceed_or_warn_resources(i, kind, cases);
                     }
-                    Some(_) => {}
-                    None => self.pending = Some(Pending::Rerun(id)),
+                    Some(RerunChoice::RerunAllActive) => {
+                        self.activate(i);
+                        self.proceed_or_warn_resources(i, kind, plan.active_cases);
+                    }
+                    Some(RerunChoice::OpenRunSetup) => {
+                        self.activate(i);
+                        self.docs[i].view = View::RunSetup;
+                    }
+                    Some(RerunChoice::Cancel) => {}
+                    None => self.pending = Some(Pending::Rerun { doc_id, kind }),
+                }
+            }
+            Pending::ResourceWarning { doc_id, kind, cases, assessment } => {
+                let Some(i) = self.docs.iter().position(|d| d.id == doc_id) else {
+                    return;
+                };
+                #[derive(Clone, Copy)]
+                enum ResourceChoice {
+                    RunAnyway,
+                    OpenRunSetup,
+                    Cancel,
+                }
+                let mut choice: Option<ResourceChoice> = None;
+                egui::Modal::new(egui::Id::unique("preflight_resource_warning")).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    let dark = ui.visuals().dark_mode;
+                    let is_high = matches!(assessment.severity, omp::preflight::PreflightSeverity::HighRisk);
+                    let col = if is_high { theme::error(dark) } else { theme::warn(dark) };
+                    let hdr_icon = if is_high { ic::ERROR } else { ic::WARNING };
+                    let title = if is_high {
+                        "High System Resource Demand"
+                    } else {
+                        "System Performance Warning"
+                    };
+
+                    ui.horizontal(|ui| {
+                        icons::show(ui, hdr_icon, 20.0, col);
+                        ui.heading(RichText::new(title).color(col));
+                    });
+                    if !assessment.summary.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(&assessment.summary);
+                    }
+                    ui.add_space(8.0);
+
+                    // Hardware vs. estimated footprint comparison table
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(theme::R_SM)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            egui::Grid::new("preflight_hw_est_grid")
+                                .num_columns(2)
+                                .spacing([14.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Detected system").strong());
+                                    ui.label("");
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("System memory").small().weak());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} total · {} available",
+                                            omp::preflight::format_bytes(assessment.host.total_ram_bytes),
+                                            omp::preflight::format_bytes(assessment.host.available_ram_bytes),
+                                        ))
+                                        .small(),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("CPU threads").small().weak());
+                                    ui.label(RichText::new(format!("{} logical thread(s)", assessment.host.logical_cpus)).small());
+                                    ui.end_row();
+
+                                    if assessment.host.gpu_name.is_some() || assessment.host.gpu_vram_bytes.is_some() {
+                                        let gpu_text = match (&assessment.host.gpu_name, assessment.host.gpu_vram_bytes) {
+                                            (Some(name), Some(vram)) => {
+                                                format!("{name} ({} VRAM)", omp::preflight::format_bytes(vram))
+                                            }
+                                            (Some(name), None) => name.clone(),
+                                            (None, Some(vram)) => {
+                                                format!("{} VRAM", omp::preflight::format_bytes(vram))
+                                            }
+                                            (None, None) => String::new(),
+                                        };
+                                        ui.label(RichText::new("GPU").small().weak());
+                                        ui.label(RichText::new(gpu_text).small());
+                                        ui.end_row();
+                                    }
+
+                                    ui.label(RichText::new(format!("Estimated {} footprint ({} case(s))", kind.label(), cases.len())).strong());
+                                    ui.label("");
+                                    ui.end_row();
+
+                                    let ram_over = assessment.estimate.peak_ram_bytes > assessment.host.available_ram_bytes;
+                                    ui.label(RichText::new("Estimated peak RAM").small().weak());
+                                    let ram_txt = omp::preflight::format_bytes(assessment.estimate.peak_ram_bytes);
+                                    let ram_rt = if ram_over || is_high {
+                                        RichText::new(ram_txt).small().strong().color(col)
+                                    } else {
+                                        RichText::new(ram_txt).small().strong()
+                                    };
+                                    ui.label(ram_rt);
+                                    ui.end_row();
+
+                                    if assessment.estimate.gpu_vram_bytes > 0 {
+                                        ui.label(RichText::new("Estimated GPU VRAM").small().weak());
+                                        ui.label(
+                                            RichText::new(omp::preflight::format_bytes(assessment.estimate.gpu_vram_bytes))
+                                                .small()
+                                                .strong(),
+                                        );
+                                        ui.end_row();
+                                    }
+
+                                    if assessment.estimate.recommended_threads > 0 {
+                                        ui.label(RichText::new("Recommended threads").small().weak());
+                                        ui.label(RichText::new(format!("{}", assessment.estimate.recommended_threads)).small());
+                                        ui.end_row();
+                                    }
+
+                                    if let Some(secs) = assessment.estimate.estimated_wall_secs {
+                                        ui.label(RichText::new("Estimated runtime").small().weak());
+                                        ui.label(RichText::new(format_duration_secs(secs)).small());
+                                        ui.end_row();
+                                    }
+
+                                    if !assessment.estimate.primary_driver.is_empty() {
+                                        ui.label(RichText::new("Primary driver").small().weak());
+                                        ui.label(RichText::new(&assessment.estimate.primary_driver).small());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+
+                    if !assessment.warnings.is_empty() {
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("preflight_warnings_scroll")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                for w in &assessment.warnings {
+                                    let wc = match w.severity {
+                                        omp::preflight::PreflightSeverity::HighRisk => theme::error(dark),
+                                        omp::preflight::PreflightSeverity::Caution => theme::warn(dark),
+                                        omp::preflight::PreflightSeverity::Ok => ui.visuals().text_color(),
+                                    };
+                                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                                        ui.label(RichText::new(&w.title).color(wc).strong());
+                                        if !w.detail.is_empty() {
+                                            ui.label(RichText::new(&w.detail).small());
+                                        }
+                                        if !w.mitigation.is_empty() {
+                                            ui.label(RichText::new(format!("Mitigation: {}", w.mitigation)).small().weak());
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+
+                    ui.add_space(6.0);
+                    let banner_bg = if is_high { theme::error_bg(dark) } else { theme::warn_bg(dark) };
+                    egui::Frame::new()
+                        .fill(banner_bg)
+                        .stroke(egui::Stroke::new(1.0, col))
+                        .corner_radius(theme::R_SM)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Proceeding may cause the application or system to slow down, become unresponsive, lock up, or crash if system memory is exhausted.",
+                                )
+                                .small()
+                                .color(col),
+                            );
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let run_btn = if is_high {
+                            let bg = theme::solid_error_bg(dark);
+                            let ink = theme::on_solid(bg);
+                            egui::Button::new(RichText::new("Run Anyway").color(ink).strong()).fill(bg)
+                        } else {
+                            let bg = theme::warn_bg(dark);
+                            egui::Button::new(RichText::new("Run Anyway").color(col).strong())
+                                .fill(bg)
+                                .stroke(egui::Stroke::new(1.0, col))
+                        };
+                        if ui
+                            .add(run_btn)
+                            .on_hover_text("Start the simulation despite the system performance warning")
+                            .clicked()
+                        {
+                            choice = Some(ResourceChoice::RunAnyway);
+                        }
+                        if ui
+                            .button("Open Run Setup")
+                            .on_hover_text("Jump to Run Setup to adjust mesh, time step, solver, or active cases")
+                            .clicked()
+                        {
+                            choice = Some(ResourceChoice::OpenRunSetup);
+                        }
+                        if ui.button(RichText::new("Cancel").strong()).clicked()
+                            || ui.input(|inp| inp.key_pressed(egui::Key::Escape))
+                        {
+                            choice = Some(ResourceChoice::Cancel);
+                        }
+                    });
+                });
+
+                match choice {
+                    Some(ResourceChoice::RunAnyway) => {
+                        self.activate(i);
+                        self.launch_run_cases(i, kind, cases);
+                    }
+                    Some(ResourceChoice::OpenRunSetup) => {
+                        self.activate(i);
+                        self.docs[i].view = View::RunSetup;
+                    }
+                    Some(ResourceChoice::Cancel) => {}
+                    None => {
+                        self.pending = Some(Pending::ResourceWarning {
+                            doc_id,
+                            kind,
+                            cases,
+                            assessment,
+                        });
+                    }
                 }
             }
             Pending::RealtimeUnsupported(msg) => {
@@ -1874,37 +2642,11 @@ impl OmpApp {
             }
         }
         if ui
-            .button("Export HTML 3D")
-            .on_hover_text("Export an interactive Three.js + MuTracer HTML 3D viewer (.html) with all 3D assets, result quantities, and ray-traced export")
+            .button("Export HTML 3D…")
+            .on_hover_text("Open Export Center to choose result quantities and export an interactive HTML 3D viewer (.html)")
             .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("HTML 3D Viewer", &["html"])
-                .set_file_name(format!("{}_3d.html", d.title().replace(' ', "_")))
-                .save_file()
         {
-            let opts = omp::html3d::Html3dOptions {
-                mode: omp::html3d::HtmlViewerMode::Interactive,
-                animate: true,
-                dark: ui.visuals().dark_mode,
-                appearances: omp::materials::component_appearances(&d.project),
-                texture_dir: d.path.as_ref().and_then(|p| omp::render::export::model_dir(p)),
-                ..Default::default()
-            };
-            let title = format!("{} — {}", d.title(), d.results[ci].case_name);
-            match omp::html3d::export_html3d_file(&path, &title, &d.results[ci], &opts) {
-                Ok(bytes) => {
-                    d.recorder.record(omp::recorder::RecordedAction::ExportResults {
-                        format: "html3d".into(),
-                        path: path.display().to_string(),
-                        case: Some(ci),
-                    });
-                    d.messages.push((
-                        false,
-                        format!("exported HTML 3D ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()),
-                    ));
-                }
-                Err(e) => d.messages.push((true, format!("HTML 3D export failed: {e}"))),
-            }
+            export_menu::open_for_case(ui.ctx(), export_menu::ExportKind::Html3d, ci);
         }
         true
     }
@@ -2073,7 +2815,7 @@ impl OmpApp {
                     egui::ScrollArea::vertical().id_salt("prefs_shortcuts").show(ui, |ui| {
                         ui.heading("Keyboard Shortcuts");
                         ui.add_space(theme::SP_SM);
-                        let rows: [(&str, String); 18] = [
+                        let rows: [(&str, String); 20] = [
                             ("Command Palette / Quick Insert", format!("{m}K")),
                             ("New model tab", format!("{m}N")),
                             ("Open model…", format!("{m}O")),
@@ -2086,6 +2828,8 @@ impl OmpApp {
                             ("Switch view (Map / Cases / Run / Results)", format!("{m}1 … {m}4")),
                             ("Search Model Tree", format!("{m}F")),
                             ("Fit Model Map to view", "F".into()),
+                            ("Copy selected component(s)", format!("{m}C")),
+                            ("Paste copied component(s)", format!("{m}V")),
                             ("Duplicate selected component(s)", format!("{m}D")),
                             ("Group selection into subassembly", format!("{m}G")),
                             ("Select all components on map", format!("{m}A")),
@@ -2124,11 +2868,15 @@ impl OmpApp {
             View(View),
             RunStudy,
             FitMap,
+            CopySelected,
+            PasteClipboard,
+            DuplicateSelected,
             ToggleLib,
             TogglePreview,
             ToggleGeom,
             ToggleMaterials,
             ToggleTables,
+            ToggleCodeEditor,
             OpenExport,
             OpenRecorder,
             ToggleDiagnostics(BottomTab),
@@ -2163,11 +2911,15 @@ impl OmpApp {
             ("View", ic::CHART, "Results", format!("{m}4"), Cmd::View(View::Results)),
             ("Action", ic::PLAY, "Run Study", "F5".into(), Cmd::RunStudy),
             ("Action", ic::FIT, "Fit Model Map", "F".into(), Cmd::FitMap),
+            ("Action", ic::COPY, "Copy Selected Component(s)", format!("{m}C"), Cmd::CopySelected),
+            ("Action", ic::COPY, "Paste Copied Component(s)", format!("{m}V"), Cmd::PasteClipboard),
+            ("Action", ic::COPY, "Duplicate Selected Component(s)", format!("{m}D"), Cmd::DuplicateSelected),
             ("Action", ic::LIBRARY, "Toggle Component Library", "Sidebar".into(), Cmd::ToggleLib),
             ("Action", ic::CUBE, "Toggle 3D Model Preview", "Window".into(), Cmd::TogglePreview),
             ("Action", icons::GEOM, "Toggle Geometry Editor", "Window".into(), Cmd::ToggleGeom),
             ("Tool", ic::SLIDERS, "Materials Editor", "Window".into(), Cmd::ToggleMaterials),
             ("Tool", ic::CASES, "Tables Window", "Window".into(), Cmd::ToggleTables),
+            ("Tool", ic::EDIT, "PLC / Code Editor", "Window".into(), Cmd::ToggleCodeEditor),
             ("Tool", ic::EXPORT, "Export Center (VTU / Touchstone / SPICE / FMU / glTF / HTML 3D)", "Window".into(), Cmd::OpenExport),
             ("Tool", ic::DOT, "Action Recorder (pyomp / CLI Script)", "Window".into(), Cmd::OpenRecorder),
             ("Tool", ic::ERROR, "Diagnostics: Model Check", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::Checks)),
@@ -2329,6 +3081,38 @@ impl OmpApp {
                     self.docs[self.active].view = View::Map;
                     self.docs[self.active].canvas.fit_request = true;
                 }
+                Cmd::CopySelected => {
+                    self.home = false;
+                    self.docs[self.active].view = View::Map;
+                    if let Some(clip) = self.docs[self.active].copy_selected() {
+                        let n = clip.components.len();
+                        self.clipboard = Some(clip);
+                        self.docs[self.active].canvas.info = Some(if n == 1 {
+                            "Copied 1 component".into()
+                        } else {
+                            format!("Copied {n} components")
+                        });
+                    }
+                }
+                Cmd::PasteClipboard => {
+                    self.home = false;
+                    self.docs[self.active].view = View::Map;
+                    if let Some(clip) = self.clipboard.as_mut()
+                        && self.docs[self.active].paste_clipboard(clip, None)
+                    {
+                        let n = clip.components.len();
+                        self.docs[self.active].canvas.info = Some(if n == 1 {
+                            "Pasted 1 component".into()
+                        } else {
+                            format!("Pasted {n} components")
+                        });
+                    }
+                }
+                Cmd::DuplicateSelected => {
+                    self.home = false;
+                    self.docs[self.active].view = View::Map;
+                    self.docs[self.active].duplicate_selected();
+                }
                 Cmd::ToggleLib => {
                     self.home = false;
                     self.docs[self.active].view = View::Map;
@@ -2343,6 +3127,10 @@ impl OmpApp {
                 Cmd::ToggleTables => {
                     let on = tables_window::is_open(ctx);
                     tables_window::set_open(ctx, !on);
+                }
+                Cmd::ToggleCodeEditor => {
+                    let on = code_editor::is_open(ctx);
+                    code_editor::set_open(ctx, !on);
                 }
                 Cmd::OpenExport => export_menu::open(ctx, export_menu::ExportKind::Vtu),
                 Cmd::OpenRecorder => self.show_script_window = true,
@@ -2832,15 +3620,8 @@ impl OmpApp {
         for d in &mut self.docs {
             idle &= d.shutdown_workers();
         }
-        if let Some(rx) = self.examples.thumb_rx.take() {
-            // the thumbnail thread walks every example; only ask whether it has finished
-            idle &= loop {
-                match rx.try_recv() {
-                    Ok(_) => {}
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break false,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
-                }
-            };
+        if let Some(w) = self.examples.thumb_worker.take() {
+            idle &= w.shutdown();
         }
         if !idle {
             unsafe extern "C" {
@@ -2927,26 +3708,36 @@ impl eframe::App for OmpApp {
         if self.home {
             self.home_page(ui);
         } else {
+            if let Some(w) = &self.examples.thumb_worker {
+                w.clear_wanted();
+            }
+            {
+                let d = &mut self.docs[self.active];
+                let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
+                if self.msgs_seen.0 == d.id {
+                    if d.canvas.selected.is_some() && d.canvas.selected != self.msgs_seen.2 && !d.canvas.props_decided {
+                        d.canvas.props_open = true;
+                    }
+                    if nerr_msgs > self.msgs_seen.1
+                        && !(self.msgs_open && matches!(self.bottom, BottomTab::Messages | BottomTab::AllModels))
+                    {
+                        self.unseen_err_msgs = self.unseen_err_msgs.saturating_add(nerr_msgs - self.msgs_seen.1);
+                    }
+                } else {
+                    self.unseen_err_msgs = 0;
+                }
+                if (self.msgs_open && matches!(self.bottom, BottomTab::Messages | BottomTab::AllModels)) || nerr_msgs == 0 {
+                    self.unseen_err_msgs = 0;
+                }
+                d.canvas.props_decided = false;
+                self.msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
+            }
             self.view_bar(ui);
             let modal_open = self.pending.is_some() || self.doc_kind.is_some() || self.cmd_palette_open || self.robot_import.is_some();
             let mut rt_launch = false;
-            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, msgs_seen, show_geom_editor, .. } = self;
-            {
-                let d = &mut docs[*active];
-                let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
-                if msgs_seen.0 == d.id {
-                    if d.canvas.selected.is_some() && d.canvas.selected != msgs_seen.2 && !d.canvas.props_decided {
-                        d.canvas.props_open = true;
-                    }
-                    if nerr_msgs > msgs_seen.1 {
-                        *bottom = BottomTab::Messages;
-                        *msgs_open = true;
-                    }
-                }
-                d.canvas.props_decided = false;
-                *msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
-            }
-            // Persistent collapsible bottom Diagnostics & Console drawer (spans bottom cleanly, never competes with Properties)
+            let mut req_run: Option<doc::RunKind> = None;
+            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, unseen_err_msgs, show_geom_editor, clipboard, .. } = self;
+            // Persistent collapsible bottom Diagnostics & Console drawer (minimized to a slim bar by default)
             if *msgs_open {
                 let max_h = (ctx.content_rect().height() * 0.45).max(160.0);
                 let mut close = false;
@@ -2964,6 +3755,23 @@ impl eframe::App for OmpApp {
                 }
                 if close {
                     *msgs_open = false;
+                }
+            } else {
+                let fill = ui.visuals().panel_fill;
+                let mut expand = false;
+                egui::Panel::bottom("diagnostics_bar_minimized")
+                    .exact_size(24.0)
+                    .resizable(false)
+                    .show_separator_line(true)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 2)))
+                    .show(ui, |ui| {
+                        expand = model_info::minimized_bar(ui, docs, *active, bottom, *unseen_err_msgs);
+                    });
+                if expand {
+                    *msgs_open = true;
+                    if matches!(*bottom, BottomTab::Messages | BottomTab::AllModels) {
+                        *unseen_err_msgs = 0;
+                    }
                 }
             }
             let d = &mut docs[*active];
@@ -3041,7 +3849,7 @@ impl eframe::App for OmpApp {
                         }
                         let issues = d.issues.clone();
                         d.canvas.set_rlt_data(&d.results);
-                        if d.canvas.show(ui, &mut d.project, &issues) {
+                        if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
                             d.touch();
                         }
                         let tree_out = model_tree::show(ui.ctx(), d.id, &mut d.canvas, &d.project, &issues);
@@ -3080,26 +3888,19 @@ impl eframe::App for OmpApp {
                         if changed {
                             d.touch();
                         }
-                        let opt_start = matches!(action, props::CaseSetupAction::RunDoe | props::CaseSetupAction::RunOptimization);
-                        let open_err = match action {
-                            props::CaseSetupAction::None => None,
-                            props::CaseSetupAction::RunDoe => d.start_doe(),
-                            props::CaseSetupAction::RunOptimization => d.start_optimization(),
-                            props::CaseSetupAction::RunMonteCarlo => d.start_monte_carlo(),
-                        };
-                        if let Some(b) = open_err {
-                            *bottom = b;
-                            *msgs_open = true;
-                        } else if opt_start && d.opt_rx.is_some() {
-                            *bottom = BottomTab::Messages;
-                            *msgs_open = true;
+                        match action {
+                            props::CaseSetupAction::None => {}
+                            props::CaseSetupAction::RunDoe => req_run = Some(doc::RunKind::Doe),
+                            props::CaseSetupAction::RunOptimization => req_run = Some(doc::RunKind::Optimization),
+                            props::CaseSetupAction::RunMonteCarlo => req_run = Some(doc::RunKind::MonteCarlo),
                         }
                     });
                 }
                 View::RunSetup => {
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.set_max_width(ui.available_width().min(1040.0));
-                        if props::run_setup(ui, &mut d.project) {
+                        let completed = d.completed_cases();
+                        if props::run_setup_with_status(ui, &mut d.project, &completed) {
                             d.touch();
                         }
                     });
@@ -3112,7 +3913,8 @@ impl eframe::App for OmpApp {
                         if opt_running {
                             Self::opt_live_banner(ui, d);
                         }
-                        if opt_running && d.opt_live.result.is_none() && d.results.is_empty() {
+                        let opt_shown_vec = d.shown_opt_results();
+                        if opt_running && opt_shown_vec.is_empty() && d.results.is_empty() && d.mc_results.is_empty() {
                             ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(RichText::new("Waiting for the first evaluation — the Design Space plots fill in as candidates finish.").weak());
@@ -3123,17 +3925,16 @@ impl eframe::App for OmpApp {
                         d.rview.set_cases(&d.project.cases);
                         d.rview.view.apply_project_materials(&d.project);
                         d.rview.view.model_dir = d.path.as_ref().and_then(|p| omp::render::export::model_dir(p));
-                        let opt_shown = d.shown_opt().cloned();
                         let results_arc = d.results.clone();
                         let topopt_shown = results_arc
                             .get(d.rview.anim_case)
                             .and_then(|r| r.topopt.as_ref())
                             .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
-                        if let Some(action) = d.rview.show(ui, &results_arc, running, opt_shown.as_deref(), d.mc_result.as_deref(), topopt_shown) {
+                        if let Some(action) = d.rview.show(ui, &results_arc, running, &opt_shown_vec, &d.mc_results, topopt_shown) {
                             match action {
-                                opt_view::DesignSpaceAction::ApplyToModel(idx) => d.apply_candidate(idx),
-                                opt_view::DesignSpaceAction::AddAsCase(idx) => d.add_candidate_as_case(idx),
-                                opt_view::DesignSpaceAction::InspectFull(idx) => d.inspect_candidate_full(idx),
+                                opt_view::DesignSpaceAction::ApplyToModel { case, cand } => d.apply_candidate(case, cand),
+                                opt_view::DesignSpaceAction::AddAsCase { case, cand } => d.add_candidate_as_case(case, cand),
+                                opt_view::DesignSpaceAction::InspectFull { case, cand } => d.inspect_candidate_full(case, cand),
                                 opt_view::DesignSpaceAction::TopOpt(act) => {
                                     let (err, msg, mutated_project) = handle_topopt_action(
                                         &results_arc,
@@ -3164,6 +3965,9 @@ impl eframe::App for OmpApp {
             if rt_launch {
                 self.realtime_clicked(&ctx);
             }
+            if let Some(kind) = req_run {
+                self.request_run(kind);
+            }
         }
         // Windows of their own (native OS windows where the backend allows, or embedded windows)
         // and modals: called after main panels + map overlays so embedded windows open cleanly on top.
@@ -3176,11 +3980,15 @@ impl eframe::App for OmpApp {
             geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
             Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
             materials_editor::set_model_dir(&ctx, self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
-            let (mat_changed, tbl_changed) = {
+            let (mat_changed, tbl_changed, code_changed) = {
                 let project = &mut self.docs[self.active].project;
-                (materials_editor::show(&ctx, project), tables_window::show(&ctx, project))
+                (
+                    materials_editor::show(&ctx, project),
+                    tables_window::show(&ctx, project),
+                    code_editor::show(&ctx, project),
+                )
             };
-            if mat_changed || tbl_changed {
+            if mat_changed || tbl_changed || code_changed {
                 self.docs[self.active].touch();
             }
             {

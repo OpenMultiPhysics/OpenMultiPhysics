@@ -228,7 +228,7 @@ pub(super) fn bottom_drawer(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = icons::tool_button(ui, ic::CLOSE, 14.0, "Hide Diagnostics & Console drawer").clicked();
+            close = icons::tool_button(ui, ic::CHEVRON_DOWN, 14.0, "Minimize Diagnostics & Console drawer").clicked();
             match *tab {
                 BottomTab::Messages => {
                     if ui.small_button("Clear").on_hover_text("Clear run log of this model").clicked() {
@@ -285,6 +285,139 @@ pub(super) fn bottom_drawer(
     }
 
     (goto, close)
+}
+
+/// Slim single-row minimized bottom bar for Diagnostics & Console.
+/// Shows expand button, unread error / message counts, Model Check status, and latest message snippet.
+/// Returns `true` when the user clicks to expand the drawer (and updates `tab` accordingly).
+pub(super) fn minimized_bar(
+    ui: &mut egui::Ui,
+    docs: &[Doc],
+    active: usize,
+    tab: &mut BottomTab,
+    unseen_err: usize,
+) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let d = &docs[active];
+    let nerr = d.issues.iter().filter(|i| i.error).count();
+    let nwarn = d.issues.len() - nerr;
+    let nmsg = d.messages.len();
+    let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
+    let other_errors: usize = docs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != active)
+        .map(|(_, doc)| doc.issues.iter().filter(|x| x.error).count() + doc.messages.iter().filter(|m| m.0).count())
+        .sum();
+    let mut expand = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        let msg_col = if unseen_err > 0 || nerr_msgs > 0 {
+            theme::error(dark)
+        } else {
+            ui.visuals().text_color()
+        };
+        let msg_lbl = if unseen_err > 0 {
+            format!("Messages ({nmsg} · {unseen_err} new error{})", if unseen_err == 1 { "" } else { "s" })
+        } else if nmsg > 0 {
+            format!("Messages ({nmsg})")
+        } else {
+            "Messages".to_string()
+        };
+        let mut msg_rt = RichText::new(msg_lbl).small().color(msg_col);
+        if unseen_err > 0 {
+            msg_rt = msg_rt.strong();
+        }
+        if ui
+            .add(egui::Button::new((icons::atom_colored(ic::CHEVRON_UP, 11.0, msg_col), msg_rt)).frame_when_inactive(false))
+            .on_hover_text("Expand Diagnostics & Console drawer (Run Log)")
+            .clicked()
+        {
+            *tab = BottomTab::Messages;
+            expand = true;
+        }
+
+        let chk_col = if nerr > 0 {
+            theme::error(dark)
+        } else if nwarn > 0 {
+            theme::warn(dark)
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let chk_icon = if nerr > 0 { ic::ERROR } else if nwarn > 0 { ic::WARNING } else { ic::CHECK };
+        let chk_lbl = if nerr == 0 && nwarn == 0 {
+            "Model Check".to_string()
+        } else {
+            format!("{nerr} err, {nwarn} warn")
+        };
+        if ui
+            .add(
+                egui::Button::new((icons::atom_colored(chk_icon, 12.0, chk_col), RichText::new(chk_lbl).small().color(chk_col)))
+                    .frame_when_inactive(false),
+            )
+            .on_hover_text("Expand Diagnostics & Console drawer (Model Check)")
+            .clicked()
+        {
+            *tab = BottomTab::Checks;
+            expand = true;
+        }
+
+        if docs.len() > 1 && other_errors > 0 {
+            let err_col = theme::error(dark);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("Other tabs: {other_errors} err"))
+                            .small()
+                            .color(err_col),
+                    )
+                    .frame_when_inactive(false),
+                )
+                .on_hover_text("Expand All Models tab to inspect errors in other open models")
+                .clicked()
+            {
+                *tab = BottomTab::AllModels;
+                expand = true;
+            }
+        }
+
+        if let Some((is_err, latest)) = d.messages.last() {
+            ui.separator();
+            let line = latest.lines().next().unwrap_or(latest.as_str()).trim();
+            let snippet_col = if *is_err {
+                theme::error(dark)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            let avail = (ui.available_width() - 26.0).max(0.0);
+            if avail > 40.0 {
+                ui.allocate_ui_with_layout(egui::vec2(avail, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let resp = ui
+                        .add(
+                            egui::Label::new(RichText::new(line).small().color(snippet_col))
+                                .sense(egui::Sense::click())
+                                .truncate(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(latest);
+                    if resp.clicked() {
+                        *tab = BottomTab::Messages;
+                        expand = true;
+                    }
+                });
+            }
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::tool_button(ui, ic::CHEVRON_UP, 12.0, "Expand Diagnostics & Console drawer").clicked() {
+                expand = true;
+            }
+        });
+    });
+
+    expand
 }
 
 fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option<usize> {

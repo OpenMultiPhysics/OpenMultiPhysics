@@ -1539,19 +1539,25 @@ pub fn material_field(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut 
     }
     let mut changed = false;
     let cur = current_material_name(&comp.kind, &comp.params, &comp.material, project);
+    const MATERIAL_HELP: &str = "Fills the physical attributes of this component from a material of the model or a built-in preset (at 293.15 K). The material is recognized again while the attributes still match it.";
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Material").small().strong()).on_hover_text("Fills the physical attributes of this component from a material of the model or a built-in preset (at 293.15 K). The material is recognized again while the attributes still match it.");
+        props::attach_help(ui.label(RichText::new("Material").small().strong()), MATERIAL_HELP);
+        props::info(ui, MATERIAL_HELP);
         let mut chosen: Option<MaterialDef> = None;
         let mut new_mat = false;
         let w = (ui.available_width() - 56.0).clamp(90.0, 190.0);
-        egui::ComboBox::from_id_salt(("e1_mat_combo", id)).selected_text(cur.clone().unwrap_or_else(|| "Select material…".into())).width(w).show_ui(ui, |ui| {
-            chosen = material_menu(ui, &project.materials);
-            ui.separator();
-            if ui.button("New material…").on_hover_text("Create a user material and open the Materials editor").clicked() {
-                new_mat = true;
-                ui.close();
-            }
-        });
+        let cb = egui::ComboBox::from_id_salt(("e1_mat_combo", id))
+            .selected_text(cur.clone().unwrap_or_else(|| "Select material…".into()))
+            .width(w)
+            .show_ui(ui, |ui| {
+                chosen = material_menu(ui, &project.materials);
+                ui.separator();
+                if ui.button("New material…").on_hover_text("Create a user material and open the Materials editor").clicked() {
+                    new_mat = true;
+                    ui.close();
+                }
+            });
+        props::attach_help(cb.response, MATERIAL_HELP);
         if ui.small_button("Edit…").on_hover_text("Open the Materials editor").clicked() {
             request_open(ui.ctx(), cur.as_deref());
         }
@@ -1734,17 +1740,14 @@ fn edit_assignment_param(
     use omp::model::FnSpec;
     let mut changed = false;
 
-    let lbl = ui.label(p.label);
-    let mut tip = p.help.to_string();
+    let mut tip = omp::docs::param_help(&comp.kind, p.key);
     if let Some(note) = inactive_note {
         if !tip.is_empty() {
             tip.push_str("\n\n");
         }
         tip.push_str(note);
     }
-    if !tip.is_empty() {
-        lbl.on_hover_text(tip);
-    }
+    props::label_info(ui, p.label, &tip);
 
     let cur = comp.params.get(p.key).cloned().unwrap_or_else(|| p.default.clone());
     match &p.kind {
@@ -1755,7 +1758,8 @@ fn edit_assignment_param(
             let shown_u = props::shown_unit(unit, &disp_unit);
             ui.horizontal(|ui| match cur {
                 Value::Param(mut expr) => {
-                    if ui.add(egui::TextEdit::singleline(&mut expr).desired_width(130.0).hint_text("parameter name")).changed() {
+                    let te = ui.add(egui::TextEdit::singleline(&mut expr).desired_width(130.0).hint_text("parameter name"));
+                    if props::attach_help(te, &tip).changed() {
                         comp.params.insert(p.key.to_string(), Value::Param(expr));
                         changed = true;
                     }
@@ -1769,7 +1773,8 @@ fn edit_assignment_param(
                     }
                 }
                 Value::Num(mut v) => {
-                    if numfield::checked_aff_unit(ui, &mut v, a, b, 1e-9, lo, hi, false, &shown_u).changed() {
+                    let r = numfield::checked_aff_unit(ui, &mut v, a, b, 1e-9, lo, hi, false, &shown_u);
+                    if props::attach_help(r, &tip).changed() {
                         comp.params.insert(p.key.to_string(), Value::Num(v));
                         changed = true;
                     }
@@ -1783,7 +1788,8 @@ fn edit_assignment_param(
                         Value::Num(d) => *d,
                         _ => 0.0,
                     };
-                    if numfield::checked_aff_unit(ui, &mut v, a, b, 1e-9, lo, hi, false, &shown_u).changed() {
+                    let r = numfield::checked_aff_unit(ui, &mut v, a, b, 1e-9, lo, hi, false, &shown_u);
+                    if props::attach_help(r, &tip).changed() {
                         comp.params.insert(p.key.to_string(), Value::Num(v));
                         changed = true;
                     }
@@ -1813,7 +1819,8 @@ fn edit_assignment_param(
                     _ => 0,
                 },
             };
-            if numfield::bounded_drag(ui, &mut v, i64::MIN as f64, i64::MAX as f64, |dv| dv.speed(1.0)).changed() {
+            let r = numfield::bounded_drag(ui, &mut v, i64::MIN as f64, i64::MAX as f64, |dv| dv.speed(1.0));
+            if props::attach_help(r, &tip).changed() {
                 comp.params.insert(p.key.to_string(), Value::Int(v));
                 changed = true;
             }
@@ -1827,7 +1834,7 @@ fn edit_assignment_param(
                     _ => false,
                 },
             };
-            if ui.checkbox(&mut b, "").changed() {
+            if props::attach_help(ui.checkbox(&mut b, ""), &tip).changed() {
                 comp.params.insert(p.key.to_string(), Value::Bool(b));
                 changed = true;
             }
@@ -1843,7 +1850,7 @@ fn edit_assignment_param(
                 },
             };
             let prev = s.clone();
-            egui::ComboBox::from_id_salt(("mat_asg_choice", comp_id, p.key))
+            let cb = egui::ComboBox::from_id_salt(("mat_asg_choice", comp_id, p.key))
                 .selected_text(&s)
                 .width(175.0)
                 .show_ui(ui, |ui| {
@@ -1851,6 +1858,7 @@ fn edit_assignment_param(
                         ui.selectable_value(&mut s, (*opt).to_string(), *opt);
                     }
                 });
+            props::attach_help(cb.response, &tip);
             if s != prev {
                 comp.params.insert(p.key.to_string(), Value::Choice(s));
                 changed = true;
@@ -1875,20 +1883,36 @@ fn edit_assignment_param(
                             let can_del = pts.len() > 2;
                             for (k, pt) in pts.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
-                                    ed |= sci(ui, &mut pt[0]);
-                                    ed |= sci(ui, &mut pt[1]);
-                                    if ui.add_enabled(can_del, egui::Button::new("×").small()).clicked() {
+                                    let sp0 = (pt[0].abs() * 0.01).max(1e-9);
+                                    let r0 = numfield::bounded_sci(ui, &mut pt[0], f64::NEG_INFINITY, f64::INFINITY, sp0);
+                                    ed |= props::attach_help(r0, &format!("Table abscissa ({x_lbl})")).changed();
+                                    let sp1 = (pt[1].abs() * 0.01).max(1e-9);
+                                    let r1 = numfield::bounded_sci(ui, &mut pt[1], f64::NEG_INFINITY, f64::INFINITY, sp1);
+                                    ed |= props::attach_help(r1, &format!("Table value ({y_lbl})")).changed();
+                                    if ui
+                                        .add_enabled(can_del, egui::Button::new("×").small())
+                                        .on_hover_text("Delete this table point (at least 2 points required)")
+                                        .clicked()
+                                    {
                                         del = Some(k);
                                     }
                                 });
                             }
                             ui.horizontal(|ui| {
-                                if ui.small_button("+ point").clicked() {
+                                if ui
+                                    .small_button("+ point")
+                                    .on_hover_text("Append a new point to the table")
+                                    .clicked()
+                                {
                                     let last = pts.last().copied().unwrap_or([0.0, 0.0]);
                                     pts.push([last[0] + 100.0, last[1]]);
                                     ed = true;
                                 }
-                                if ui.small_button("sort").clicked() {
+                                if ui
+                                    .small_button("sort")
+                                    .on_hover_text("Sort table points in ascending order of the independent variable")
+                                    .clicked()
+                                {
                                     pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
                                     ed = true;
                                 }
@@ -1906,7 +1930,9 @@ fn edit_assignment_param(
                     }
                 }
                 FnSpec::Const { v } => {
-                    if sci(ui, v) {
+                    let sp = (v.abs() * 0.01).max(1e-9);
+                    let r = numfield::bounded_sci(ui, v, f64::NEG_INFINITY, f64::INFINITY, sp);
+                    if props::attach_help(r, &tip).changed() {
                         comp.params.insert(p.key.to_string(), Value::Func(spec));
                         changed = true;
                     }
@@ -1922,7 +1948,8 @@ fn edit_assignment_param(
                 Value::Text(v) | Value::Choice(v) => v,
                 _ => String::new(),
             };
-            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(160.0)).changed() {
+            let te = ui.add(egui::TextEdit::singleline(&mut s).desired_width(160.0));
+            if props::attach_help(te, &tip).changed() {
                 comp.params.insert(p.key.to_string(), Value::Text(s));
                 changed = true;
             }

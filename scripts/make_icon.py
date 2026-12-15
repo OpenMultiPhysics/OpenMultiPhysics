@@ -29,9 +29,9 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 OUT = os.path.join(ROOT, "assets")
 SVG = os.path.join(OUT, "logo-icon.svg")
 
-# Normalized geometry of the rounded-square tile in assets/logo-icon.svg (viewBox 512x512: x=24..488, rx=108).
-TILE_HALF = 232.0 / 512.0
-TILE_RADIUS = 108.0 / 512.0
+# Normalized geometry of the rounded-square tile in assets/logo-icon.svg (viewBox 24 24 464 464: full bleed, rx=108).
+TILE_HALF = 232.0 / 464.0
+TILE_RADIUS = 108.0 / 464.0
 
 
 def find_rasterizer():
@@ -175,8 +175,9 @@ def strip_white_matte(size, rows):
         for i in range(size):
             px = (i + 0.5) / size
             d = rrect_dist(px, py, TILE_HALF, TILE_HALF, TILE_RADIUS)
-            # Inset mask by 0.25 px so any outer white-matte bleed is fully clipped cleanly.
-            cov = smooth(d + 0.25 * px_w, px_w)
+            # Crisp 0.75 px anti-aliased edge: reaches 1.0 at d = -0.5 px (keeping full-bleed
+            # straight edges 100% opaque) and 0.0 at d = +0.25 px (clipping outer white matte).
+            cov = smooth(d + 0.125 * px_w, 0.75 * px_w)
             off = 4 * i
             if cov <= 0.0:
                 continue  # (0, 0, 0, 0)

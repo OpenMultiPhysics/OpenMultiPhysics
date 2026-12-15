@@ -13,9 +13,9 @@ use super::geom_nav;
 use super::render_panel::{self, MediaInput, PanelInfo};
 use super::robotics_viz;
 use super::theme;
-use super::view3d_gpu::{self, GpuView, LiveView};
+use super::view3d_gpu::{self, BodyTransform, GpuView, LiveView, RetainedDraw, RetainedFrame, RetainedMeshCache, RetainedVert};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
-use omp::assemble::{Anchor, NodeSrc, Visual};
+use omp::assemble::{Anchor, NodeSrc, TriSurf, Visual, qrot};
 use omp::render::cpu_raster::{self, PickBuffer};
 use omp::render::export::{VolumeChoice, VolumeSetting};
 use omp::render::live::{LivePreset, LiveSettings, LiveStatus};
@@ -25,7 +25,7 @@ pub use omp::render::scene::{BG_ID, BodyPaint, CadPreview, Field, LiquidSurfaceS
 use omp::render::scene::{RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris, apply_cmap, bbox_iter, corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub};
 use omp::run::Snapshot;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Component and depth per pixel of a software-rendered frame.
 pub(super) type CpuPick = PickBuffer;
@@ -245,6 +245,36 @@ pub struct View3D {
     pub(super) legend_collapsed: HashMap<String, bool>,
     /// screen rects of rendered legend cards / collapsed side tabs on the last frame (for input exclusion)
     pub(super) legend_rects: Vec<Rect>,
+    /// persistent GPU-retained static rigid-body mesh & incremental soil tile cache
+    pub(super) retained: RetainedState,
+    /// cached content hashes of immutable `TriSurf` buffers (avoids re-hashing megabytes per frame in `frame_key`)
+    pub(super) surf_hashes: HashMap<usize, (Weak<TriSurf>, u64)>,
+    /// cached content hashes of immutable soil tile height buffers
+    pub(super) soil_hashes: HashMap<usize, (Weak<Vec<f32>>, u64)>,
+}
+
+/// Host-side synchronization state for [`RetainedMeshCache`]: tracks the current `Visual` list
+/// generation, weak pointer guards against ABA address reuse, precomputed local AABBs for O(1)
+/// per-frame bounding boxes, and lightweight body-size stubs for dynamic joint/glyph sizing.
+#[derive(Default)]
+pub(super) struct RetainedState {
+    visuals_key: u64,
+    scene_gen: u64,
+    frame_stamp: u64,
+    surf_guards: Vec<(usize, Weak<TriSurf>)>,
+    height_guards: Vec<(usize, Weak<Vec<f32>>)>,
+    body_local_aabbs: HashMap<usize, ([f64; 3], [f64; 3])>,
+    body_size_stubs: Vec<Visual>,
+    cache: RetainedMeshCache,
+}
+
+impl RetainedState {
+    fn is_synced(&self, vkey: u64) -> bool {
+        self.scene_gen != 0
+            && self.visuals_key == vkey
+            && self.surf_guards.iter().all(|(_, w)| w.strong_count() > 0)
+            && self.height_guards.iter().all(|(_, w)| w.strong_count() > 0)
+    }
 }
 
 pub(super) struct LabelCache {
@@ -307,6 +337,9 @@ impl Default for View3D {
             label_cache: None,
             legend_collapsed: HashMap::new(),
             legend_rects: Vec::new(),
+            retained: RetainedState::default(),
+            surf_hashes: HashMap::new(),
+            soil_hashes: HashMap::new(),
         }
     }
 }
@@ -462,10 +495,6 @@ fn bbox_opts_valid(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> Option<
     expand_bbox_for_1d_meshes(visuals, snap, b)
 }
 
-fn bbox_opts(visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> ([f64; 3], [f64; 3]) {
-    bbox_opts_valid(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3]))
-}
-
 /// The frame shown last: its inputs (hashed), camera, the overlay drawn by egui and the image.
 pub(super) struct Frame {
     key: u64,
@@ -537,7 +566,7 @@ impl KeyHasher {
     fn color(&mut self, c: Color32) {
         self.u64(u32::from_le_bytes(c.to_array()) as u64);
     }
-    fn visual(&mut self, v: &Visual) {
+    fn visual(&mut self, v: &Visual, surf_hashes: &mut HashMap<usize, (Weak<TriSurf>, u64)>) {
         match v {
             Visual::Body { id, comp, shape, dims, offset, color, name, surf } => {
                 self.u64(1);
@@ -552,8 +581,22 @@ impl KeyHasher {
                     let p = Arc::as_ptr(s) as usize;
                     self.u64(p as u64);
                     if self.seen.insert(p) {
-                        self.pod(&s.verts);
-                        self.pod(&s.tris);
+                        let h = if let Some((w, h)) = surf_hashes.get(&p)
+                            && w.strong_count() > 0
+                        {
+                            *h
+                        } else {
+                            let mut kh = KeyHasher { h: 0x517C_C1B7_2722_0A95, seen: HashSet::new() };
+                            kh.pod(&s.verts);
+                            kh.pod(&s.tris);
+                            let h = kh.h;
+                            if surf_hashes.len() > 256 {
+                                surf_hashes.retain(|_, (w, _)| w.strong_count() > 0);
+                            }
+                            surf_hashes.insert(p, (Arc::downgrade(s), h));
+                            h
+                        };
+                        self.u64(h);
                     }
                 }
             }
@@ -644,7 +687,7 @@ impl KeyHasher {
             }
         }
     }
-    fn snapshot(&mut self, s: &Snapshot) {
+    fn snapshot(&mut self, s: &Snapshot, soil_hashes: &mut HashMap<usize, (Weak<Vec<f32>>, u64)>) {
         self.f64(s.t);
         self.pod(&s.bodies);
         self.pod(&s.nodes);
@@ -676,7 +719,25 @@ impl KeyHasher {
             for t in tiles {
                 self.u64(t.i as u64);
                 self.u64(t.j as u64);
-                self.arc(&t.h);
+                let p = Arc::as_ptr(&t.h) as usize;
+                self.u64(p as u64);
+                if self.seen.insert(p) {
+                    let h = if let Some((w, h)) = soil_hashes.get(&p)
+                        && w.strong_count() > 0
+                    {
+                        *h
+                    } else {
+                        let mut kh = KeyHasher { h: 0x517C_C1B7_2722_0A95, seen: HashSet::new() };
+                        kh.pod(t.h.as_slice());
+                        let h = kh.h;
+                        if soil_hashes.len() > 2048 {
+                            soil_hashes.retain(|_, (w, _)| w.strong_count() > 0);
+                        }
+                        soil_hashes.insert(p, (Arc::downgrade(&t.h), h));
+                        h
+                    };
+                    self.u64(h);
+                }
             }
         }
     }
@@ -900,14 +961,19 @@ impl View3D {
     /// Existing thermal `fe_solid` (`NodeSrc::Mp`, `scalar = false`, non-empty `tris`) visuals pass
     /// through `RenderScene::extract` unchanged.
     fn extract_render_scene(&self, cam: &Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool) -> RenderScene {
+        self.extract_render_scene_with_bounds(cam, visuals, snap, reference, o, dark, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_render_scene_with_bounds(&self, cam: &Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool, extra_bounds: Option<([f64; 3], [f64; 3])>) -> RenderScene {
         let visible_buf: Vec<Visual>;
         let hidden_full_bounds = if !self.hidden_parts.is_empty() {
-            let b = bbox_opts_valid(visuals, reference, o);
+            let b = extra_bounds.or_else(|| bbox_opts_valid(visuals, reference, o));
             visible_buf = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
             b
         } else {
             visible_buf = Vec::new();
-            None
+            extra_bounds
         };
         let visuals: &[Visual] = if !self.hidden_parts.is_empty() { &visible_buf } else { visuals };
         let particle_field_active = self.field == Field::Displacement && o.reference.is_some();
@@ -926,7 +992,7 @@ impl View3D {
         if !has_custom {
             let mut so = self.scene_opts(o, reference, dark);
             if hidden_full_bounds.is_some() {
-                so.bounds = so.bounds.or(hidden_full_bounds);
+                so.bounds = hidden_full_bounds.or(so.bounds);
             }
             return RenderScene::extract(visuals, snap, &so, cam, true, &self.scene_cache);
         }
@@ -1318,6 +1384,484 @@ impl View3D {
         (project(&rs, cam), rs.legend)
     }
 
+    /// Synchronizes the persistent GPU mesh cache (`RetainedMeshCache`) and precomputed local AABBs
+    /// with `visuals`. Only uploads local static rigid-body / floor / static-terrain meshes when
+    /// `visuals` actually changes — animation frames hit the O(visuals) fast path with zero uploads.
+    fn sync_retained_scene(&mut self, visuals: &[Visual]) {
+        let vkey = visuals_geom_key(visuals);
+        if self.retained.is_synced(vkey) {
+            return;
+        }
+        let sgen = self.retained.scene_gen.wrapping_add(1).max(1);
+        self.retained.scene_gen = sgen;
+        self.retained.visuals_key = vkey;
+        self.retained.cache.set_scene_gen(sgen);
+        self.retained.surf_guards.clear();
+        self.retained.height_guards.clear();
+        self.retained.body_local_aabbs.clear();
+        self.retained.body_size_stubs.clear();
+
+        let dyn_terrain_comps: HashSet<u32> = visuals
+            .iter()
+            .filter_map(|v| match v {
+                Visual::Terrain { comp, dynamic: Some(_), .. } => Some(*comp),
+                _ => None,
+            })
+            .collect();
+        let mut seen_surfs: HashSet<usize> = HashSet::new();
+        let mut seen_heights: HashSet<usize> = HashSet::new();
+        let mut body_sizes: HashMap<i32, f64> = HashMap::new();
+        let upload_gpu = view3d_gpu::retained_supported();
+
+        for (idx, v) in visuals.iter().enumerate() {
+            match v {
+                Visual::Body { id, shape, dims, surf, .. } => {
+                    if let Some(s) = surf {
+                        if !s.verts.is_empty() {
+                            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                            for p in &s.verts {
+                                for k in 0..3 {
+                                    let val = p[k] as f64;
+                                    lo[k] = lo[k].min(val);
+                                    hi[k] = hi[k].max(val);
+                                }
+                            }
+                            if lo[0].is_finite() {
+                                self.retained.body_local_aabbs.insert(idx, (lo, hi));
+                            }
+                        }
+                        let ptr = Arc::as_ptr(s) as usize;
+                        if seen_surfs.insert(ptr) {
+                            self.retained.surf_guards.push((ptr, Arc::downgrade(s)));
+                        }
+                    }
+                    // Frame-invariant characteristic body size (matches omp::render::scene::compute_body_sizes)
+                    if *id >= 0 {
+                        let s = match *shape {
+                            0 => body_box_char_size(dims[0], dims[1], dims[2]),
+                            1 => 2.0 * dims[0].abs(),
+                            2 => {
+                                let d = 2.0 * dims[0].abs();
+                                let l = dims[1].abs();
+                                if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
+                            }
+                            3 => 2.0 * body_box_char_size(dims[0], dims[1], dims[2]),
+                            4 => {
+                                if let Some(&(lo, hi)) = self.retained.body_local_aabbs.get(&idx) {
+                                    body_box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+                                } else {
+                                    body_box_char_size(dims[0], dims[1], dims[2])
+                                }
+                            }
+                            _ => 0.0,
+                        };
+                        if s > 1e-9 && s.is_finite() {
+                            body_sizes.entry(*id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
+                        }
+                    }
+                    if upload_gpu {
+                        match *shape {
+                            0 => {
+                                let (verts, rad) = build_box_mesh(*dims);
+                                self.retained.cache.insert_verts(sgen, idx, &verts, rad);
+                            }
+                            // Analytic opaque spheres stay on the instanced ray-traced sphere path;
+                            // translucent or near-plane spheres are lazily cached on first need.
+                            1 | 5 => {}
+                            2 => {
+                                let (verts, rad) = build_cylinder_mesh(*dims);
+                                self.retained.cache.insert_verts(sgen, idx, &verts, rad);
+                            }
+                            3 => {
+                                let (verts, rad) = build_ellipsoid_mesh(*dims);
+                                self.retained.cache.insert_verts(sgen, idx, &verts, rad);
+                            }
+                            _ => {
+                                if let Some(s) = surf
+                                    && !s.verts.is_empty()
+                                    && !s.tris.is_empty()
+                                {
+                                    self.retained.cache.get_or_insert_surf(sgen, idx, s, || build_trisurf_mesh(s));
+                                }
+                            }
+                        }
+                    }
+                }
+                Visual::Floor { size, .. } => {
+                    if upload_gpu {
+                        let (verts, rad) = build_floor_mesh(*size);
+                        self.retained.cache.insert_verts(sgen, idx, &verts, rad);
+                    }
+                }
+                Visual::Terrain { comp, dynamic: None, dx, dy, nx, ny, heights, .. } => {
+                    let ptr = Arc::as_ptr(heights) as usize;
+                    if seen_heights.insert(ptr) {
+                        self.retained.height_guards.push((ptr, Arc::downgrade(heights)));
+                    }
+                    if upload_gpu && !dyn_terrain_comps.contains(comp) && *nx >= 2 && *ny >= 2 && heights.len() >= *nx * *ny {
+                        let (verts, rad) = build_static_terrain_mesh(*dx, *dy, *nx, *ny, heights);
+                        self.retained.cache.insert_verts(sgen, idx, &verts, rad);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut sorted_sizes: Vec<(i32, f64)> = body_sizes.into_iter().collect();
+        sorted_sizes.sort_unstable_by_key(|(id, _)| *id);
+        for (id, s) in sorted_sizes {
+            self.retained.body_size_stubs.push(Visual::Body {
+                id,
+                comp: u32::MAX,
+                shape: 4,
+                dims: [s, s, s],
+                offset: [0.0; 3],
+                color: [0; 3],
+                name: String::new(),
+                surf: None,
+            });
+        }
+    }
+
+    /// O(visuals) bounding box using precomputed local AABBs for `TriSurf` rigid bodies (avoids
+    /// transforming hundreds of thousands of CAD vertices on the CPU every frame).
+    fn bbox_opts_valid_fast(&self, visuals: &[Visual], snap: &Snapshot, o: &DrawOpts) -> Option<([f64; 3], [f64; 3])> {
+        if self.retained.body_local_aabbs.is_empty() || !self.retained.is_synced(visuals_geom_key(visuals)) {
+            return bbox_opts_valid(visuals, snap, o);
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut addp = |p: [f64; 3]| {
+            if !p.iter().all(|v| v.is_finite()) {
+                return;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        };
+        if let Some((a, b)) = omp::render::scene::bbox_with(&[], snap, o.bounds, o.cad_preview, o.mag_3d) {
+            addp(a);
+            addp(b);
+        }
+        for (idx, v) in visuals.iter().enumerate() {
+            if let Visual::Body { id, surf: Some(s), .. } = v
+                && !s.verts.is_empty()
+                && let Some(&(alo, ahi)) = self.retained.body_local_aabbs.get(&idx)
+            {
+                if let Some(b) = snap.bodies.get(*id as usize) {
+                    let pos = [b[0], b[1], b[2]];
+                    let q = [b[3], b[4], b[5], b[6]];
+                    for &cx in &[alo[0], ahi[0]] {
+                        for &cy in &[alo[1], ahi[1]] {
+                            for &cz in &[alo[2], ahi[2]] {
+                                addp(add(pos, qrot(q, [cx, cy, cz])));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((a, b)) = omp::render::scene::bbox_iter_opt(std::iter::once(v), snap) {
+                addp(a);
+                addp(b);
+            }
+        }
+        let b = lo[0].is_finite().then_some((lo, hi));
+        expand_bbox_for_1d_meshes(visuals, snap, b)
+    }
+
+    /// Fast GPU-retained scene path: builds ONLY the tiny `Vec<BodyTransform>` pose array (~1-5 KB)
+    /// for static rigid bodies, floors, static terrains, and incrementally cached deformable soil
+    /// tiles, bypassing CPU `RenderScene::extract` and CPU triangle projection for all cached geometry.
+    /// Dynamic visuals (FEA/MPM/SPH/VBD meshes, links, joints, glyphs, particles, overlays) still run
+    /// through the dynamic extraction and projection pipeline as before.
+    #[allow(clippy::too_many_arguments)]
+    fn build_gpu_scene_retained<'c>(
+        &mut self,
+        cam: &'c Cam,
+        visuals: &[Visual],
+        snap: &Snapshot,
+        reference: &Snapshot,
+        o: &DrawOpts,
+        dark: bool,
+    ) -> (Scene<'c>, RetainedFrame, Option<(&'static str, f32, f32)>) {
+        const BODY_HL_COL: Color32 = Color32::from_rgb(255, 210, 60);
+        self.sync_retained_scene(visuals);
+        self.retained.frame_stamp = self.retained.frame_stamp.wrapping_add(1).max(1);
+        let sgen = self.retained.scene_gen;
+        let frame_stamp = self.retained.frame_stamp;
+
+        let highlight: HashSet<u32> = o.highlight.iter().copied().collect();
+        let fixed: HashMap<u32, Color32> = o.comp_colors.iter().copied().collect();
+        let dyn_terrain_comps: HashSet<u32> = visuals
+            .iter()
+            .filter_map(|v| match v {
+                Visual::Terrain { comp, dynamic: Some(_), .. } => Some(*comp),
+                _ => None,
+            })
+            .collect();
+        let tc = if dark { Color32::WHITE } else { Color32::BLACK };
+        let mut named: HashSet<(u32, &str)> = HashSet::new();
+
+        let mut rf = RetainedFrame::default();
+        let mut dyn_visuals: Vec<Visual> = Vec::new();
+        let mut has_joint_glyph_marker = false;
+        let mut extra_spheres: Vec<WorldSphere> = Vec::new();
+        let mut extra_tris: Vec<WorldTri> = Vec::new();
+        let mut extra_anchors: Vec<(u32, [f64; 3])> = Vec::new();
+        let mut extra_labels: Vec<([f64; 3], String, Color32)> = Vec::new();
+        let mut any_soil_terrain = false;
+
+        for (idx, v) in visuals.iter().enumerate() {
+            if self.is_part_hidden(v) {
+                continue;
+            }
+            match v {
+                Visual::Body { id, comp, shape, dims, offset, color, name, .. } => {
+                    let Some(b) = snap.bodies.get(*id as usize) else { continue };
+                    let hl = highlight.contains(comp);
+                    if o.paint.is_some_and(|pt| pt.bodies.contains(id) && !hl) {
+                        dyn_visuals.push(v.clone());
+                        continue;
+                    }
+                    let q = [b[3], b[4], b[5], b[6]];
+                    let x = [b[0], b[1], b[2]];
+                    let center = add(x, qrot(q, *offset));
+                    let app = if fixed.contains_key(comp) || hl { None } else { self.comp_appearances.get(comp) };
+                    let mut col = if let Some(a) = app {
+                        let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                        Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+                    } else {
+                        fixed.get(comp).copied().unwrap_or(Color32::from_rgb(color[0], color[1], color[2]))
+                    };
+                    if hl {
+                        col = BODY_HL_COL;
+                    }
+                    let mat = app.map(|a| (a.metallic, a.roughness));
+
+                    if cam.p(center).is_some() {
+                        extra_anchors.push((*comp, center));
+                    }
+                    if self.show_names && !name.is_empty() && named.insert((*comp, name.as_str())) && cam.p(x).is_some() {
+                        extra_labels.push((x, name.clone(), tc));
+                    }
+
+                    if *shape == 1 || *shape == 5 {
+                        let r = dims[0].max(1e-9);
+                        let zc = cam.depth(center);
+                        if zc + r < NEAR || !cam.visible(center, r) {
+                            continue;
+                        }
+                        if col.a() == 255 && zc - r >= NEAR {
+                            extra_spheres.push(WorldSphere {
+                                center,
+                                radius: r,
+                                q,
+                                colors: [col, shade_rgb_u8(col, 0.82)],
+                                comp: *comp,
+                                look: u32::MAX,
+                            });
+                            continue;
+                        }
+                        let mesh = if let Some(m) = self.retained.cache.get(sgen, idx) {
+                            Some(m.clone())
+                        } else {
+                            let (verts, rad) = build_ellipsoid_mesh([r, r, r]);
+                            self.retained.cache.insert_verts(sgen, idx, &verts, rad)
+                        };
+                        if let Some(mesh) = mesh {
+                            let body_idx = rf.transforms.len() as u32;
+                            rf.transforms.push(make_body_transform(sub(center, cam.eye), q, col, mat, *comp));
+                            rf.draws.push(RetainedDraw { mesh, body_idx, depth: zc as f32, translucent: col.a() < 255 });
+                        }
+                        continue;
+                    }
+
+                    if let Some(mesh) = self.retained.cache.get(sgen, idx).cloned() {
+                        if !cam.visible(center, mesh.local_radius) {
+                            continue;
+                        }
+                        let body_idx = rf.transforms.len() as u32;
+                        rf.transforms.push(make_body_transform(sub(center, cam.eye), q, col, mat, *comp));
+                        rf.draws.push(RetainedDraw {
+                            mesh,
+                            body_idx,
+                            depth: cam.depth(center) as f32,
+                            translucent: col.a() < 255,
+                        });
+                    }
+                }
+                Visual::Floor { height, .. } => {
+                    if self.show_ground
+                        && let Some(mesh) = self.retained.cache.get(sgen, idx).cloned()
+                    {
+                        let col = if dark { Color32::from_rgb(60, 64, 72) } else { Color32::from_rgb(190, 194, 200) };
+                        let body_idx = rf.transforms.len() as u32;
+                        rf.transforms.push(make_static_transform([-cam.eye[0], -cam.eye[1], *height - cam.eye[2]], col, u32::MAX));
+                        rf.draws.push(RetainedDraw { mesh, body_idx, depth: cam.depth([0.0, 0.0, *height]) as f32, translucent: false });
+                    }
+                }
+                Visual::Terrain { comp, dynamic: None, x0, y0, .. } => {
+                    if self.show_ground
+                        && !dyn_terrain_comps.contains(comp)
+                        && let Some(mesh) = self.retained.cache.get(sgen, idx).cloned()
+                    {
+                        let col = if dark { Color32::from_rgb(70, 76, 70) } else { Color32::from_rgb(178, 184, 172) };
+                        let body_idx = rf.transforms.len() as u32;
+                        rf.transforms.push(make_static_transform([*x0 - cam.eye[0], *y0 - cam.eye[1], -cam.eye[2]], col, *comp));
+                        rf.draws.push(RetainedDraw { mesh, body_idx, depth: cam.depth([*x0, *y0, 0.0]) as f32, translucent: false });
+                    }
+                }
+                Visual::Terrain { comp, dynamic: Some(k), x0, y0, dx, nx, ny, base, .. } => {
+                    if !self.show_ground || *nx < 2 || *ny < 2 || *dx <= 0.0 {
+                        continue;
+                    }
+                    any_soil_terrain = true;
+                    let tiles = snap.soil.get(*k).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let n = omp::run::TERRAIN_TILE;
+                    let dx = *dx;
+                    let base = *base;
+                    let ts = dx * n as f64;
+                    let (xe, ye) = (x0 + dx * (*nx as f64 - 1.0), y0 + dx * (*ny as f64 - 1.0));
+                    let (ia, ib) = ((x0 / ts).floor() as i32, (xe / ts).ceil() as i32 - 1);
+                    let (ja, jb) = ((y0 / ts).floor() as i32, (ye / ts).ceil() as i32 - 1);
+                    let mut covered: HashSet<(i32, i32)> = HashSet::with_capacity(tiles.len());
+
+                    for t in tiles {
+                        if t.h.len() < (n + 1) * (n + 1) {
+                            continue;
+                        }
+                        if t.i >= ia && t.i <= ib && t.j >= ja && t.j <= jb {
+                            covered.insert((t.i, t.j));
+                        }
+                        let (ox, oy) = (t.i as f64 * ts, t.j as f64 * ts);
+                        let (i_lo, i_hi) = soil_cell_span(ox, *x0, xe, dx, n);
+                        let (j_lo, j_hi) = soil_cell_span(oy, *y0, ye, dx, n);
+                        if i_lo >= i_hi || j_lo >= j_hi {
+                            continue;
+                        }
+                        let Some(mesh) = self.retained.cache.get_or_update_soil_tile(sgen, idx, t.i, t.j, &t.h, frame_stamp, || {
+                            build_soil_tile_mesh(dx, base, n, i_lo, i_hi, j_lo, j_hi, t.h.as_slice())
+                        }) else {
+                            continue;
+                        };
+                        let tile_center = [ox + 0.5 * (i_lo + i_hi) as f64 * dx, oy + 0.5 * (j_lo + j_hi) as f64 * dx, base];
+                        if !cam.visible(tile_center, mesh.local_radius) {
+                            continue;
+                        }
+                        let body_idx = rf.transforms.len() as u32;
+                        rf.transforms.push(make_static_transform([ox - cam.eye[0], oy - cam.eye[1], base - cam.eye[2]], Color32::WHITE, *comp));
+                        rf.draws.push(RetainedDraw { mesh, body_idx, depth: cam.depth(tile_center) as f32, translucent: false });
+                    }
+
+                    // Fill any uncovered tiles (sparse terrain or pre-run preview) with coalesced flat sandy quads
+                    let full_count = ((ib - ia + 1).max(0) as usize).saturating_mul((jb - ja + 1).max(0) as usize);
+                    if covered.len() < full_count {
+                        let flat_col = Color32::from_rgb(196, 172, 124);
+                        for tj in ja..=jb {
+                            let oy = tj as f64 * ts;
+                            let (j_lo, j_hi) = soil_cell_span(oy, *y0, ye, dx, n);
+                            if j_lo >= j_hi {
+                                continue;
+                            }
+                            let (ya, yb) = (oy + j_lo as f64 * dx, oy + j_hi as f64 * dx);
+                            let mut ti = ia;
+                            while ti <= ib {
+                                if covered.contains(&(ti, tj)) {
+                                    ti += 1;
+                                    continue;
+                                }
+                                let ox0 = ti as f64 * ts;
+                                let (i_lo0, i_hi0) = soil_cell_span(ox0, *x0, xe, dx, n);
+                                if i_lo0 >= i_hi0 {
+                                    ti += 1;
+                                    continue;
+                                }
+                                let xa = ox0 + i_lo0 as f64 * dx;
+                                let mut xb = ox0 + i_hi0 as f64 * dx;
+                                ti += 1;
+                                while ti <= ib && !covered.contains(&(ti, tj)) {
+                                    let ox = ti as f64 * ts;
+                                    let (i_lo, i_hi) = soil_cell_span(ox, *x0, xe, dx, n);
+                                    if i_lo >= i_hi {
+                                        break;
+                                    }
+                                    xb = ox + i_hi as f64 * dx;
+                                    ti += 1;
+                                }
+                                let a = [xa, ya, base];
+                                let b = [xb, ya, base];
+                                let c = [xb, yb, base];
+                                let d = [xa, yb, base];
+                                let up = [0.0, 0.0, 1.0];
+                                for tri in [[a, b, c], [a, c, d]] {
+                                    extra_tris.push(WorldTri {
+                                        v: tri,
+                                        n: [up; 3],
+                                        col: [flat_col; 3],
+                                        val: [f32::NAN; 3],
+                                        mat: None,
+                                        comp: *comp,
+                                        shade: true,
+                                        raw: false,
+                                        blend: false,
+                                        look: u32::MAX,
+                                        tex: u32::MAX,
+                                        no_shadow: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Visual::Joint { .. } | Visual::Glyph { .. } | Visual::Marker { .. } => {
+                    has_joint_glyph_marker = true;
+                    dyn_visuals.push(v.clone());
+                }
+                _ => {
+                    dyn_visuals.push(v.clone());
+                }
+            }
+        }
+
+        if any_soil_terrain {
+            self.retained.cache.prune_soil_tiles(frame_stamp);
+        }
+
+        let full_bounds = self.bbox_opts_valid_fast(visuals, reference, o);
+        let has_dyn_opts = !o.surfaces.is_empty()
+            || !o.meshes.is_empty()
+            || !o.lines3d.is_empty()
+            || !o.polylines.is_empty()
+            || !o.dots.is_empty()
+            || !o.spheres.is_empty()
+            || !o.sphere_batches.is_empty()
+            || o.cad_preview.is_some()
+            || o.mag_3d.is_some();
+
+        let mut rs = if dyn_visuals.is_empty() && !has_dyn_opts {
+            let mut rs = RenderScene::new(cam, true, self.cmap);
+            append_ground_grid(&mut rs, full_bounds.unwrap_or(([-1.0; 3], [1.0; 3])), self.target, dark);
+            rs
+        } else {
+            if has_joint_glyph_marker {
+                dyn_visuals.extend(self.retained.body_size_stubs.iter().cloned());
+            }
+            self.extract_render_scene_with_bounds(cam, &dyn_visuals, snap, reference, o, dark, full_bounds)
+        };
+
+        rs.spheres.extend(extra_spheres);
+        rs.tris.extend(extra_tris);
+        if !extra_anchors.is_empty() {
+            extra_anchors.extend(rs.anchors);
+            rs.anchors = extra_anchors;
+        }
+        rs.labels.extend(extra_labels);
+
+        (project(&rs, cam), rf, rs.legend)
+    }
+
     /// Hash of the camera and the viewport (the part of the frame key that the live renderer's scene does not depend on).
     fn cam_key(&self, rect: Rect, px: (usize, usize)) -> u64 {
         let mut k = KeyHasher { h: 0x1319_8A2E_0370_7344, seen: HashSet::new() };
@@ -1368,7 +1912,8 @@ impl View3D {
         }
     }
 
-    fn frame_key(&self, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, rect: Rect, px: (usize, usize), dark: bool, gpu: bool, with_cam: bool) -> u64 {
+    #[allow(clippy::too_many_arguments)]
+    fn frame_key(&mut self, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, rect: Rect, px: (usize, usize), dark: bool, gpu: bool, with_cam: bool) -> u64 {
         let mut k = KeyHasher { h: 0x243F_6A88_85A3_08D3, seen: HashSet::new() };
         if with_cam {
             for x in [self.yaw, self.pitch, self.dist] {
@@ -1390,7 +1935,7 @@ impl View3D {
         k.str(self.cmap.map(|c| c.name()).unwrap_or(""));
         k.u64(visuals.len() as u64);
         for v in visuals {
-            k.visual(v);
+            k.visual(v, &mut self.surf_hashes);
         }
         if self.hidden_parts.is_empty() {
             k.u64(0);
@@ -1419,7 +1964,7 @@ impl View3D {
                 }
             }
         }
-        k.snapshot(snap);
+        k.snapshot(snap, &mut self.soil_hashes);
         if std::ptr::eq(snap, reference) {
             k.u64(1);
         } else {
@@ -1614,6 +2159,9 @@ impl View3D {
         {
             self.target = c;
         }
+        if !self.gpu_failed && view3d_gpu::retained_supported() && !self.live_active() {
+            self.sync_retained_scene(visuals);
+        }
         if self.follow {
             let tracked = |v: &&Visual| {
                 !self.is_part_hidden(v)
@@ -1623,9 +2171,9 @@ impl View3D {
                 bbox_iter(visuals.iter().filter(tracked), snap)
             } else if !self.hidden_parts.is_empty() {
                 let vis: Vec<Visual> = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
-                bbox_opts_valid(&vis, snap, o).unwrap_or_else(|| bbox_opts(visuals, snap, o))
+                bbox_opts_valid(&vis, snap, o).unwrap_or_else(|| self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3])))
             } else {
-                bbox_opts(visuals, snap, o)
+                self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3]))
             };
             self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
         }
@@ -1642,7 +2190,7 @@ impl View3D {
         let bg = theme::vp_bg(dark);
         painter.rect_filled(rect, 0.0, bg);
 
-        let nav_bounds = bbox_opts_valid(visuals, snap, o);
+        let nav_bounds = self.bbox_opts_valid_fast(visuals, snap, o);
         let (min_dist, max_dist) = geom_nav::limits(nav_bounds);
         let show_results_nav = !self.ext_nav && rect.width() > 260.0 && rect.height() > 180.0;
         let mut moved = false;
@@ -1711,7 +2259,7 @@ impl View3D {
         }
         let focal = rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan();
         let (ortho_scale, ortho_inv_far) = if self.ortho {
-            let (lo, hi) = bbox_opts(visuals, reference, o);
+            let (lo, hi) = self.bbox_opts_valid_fast(visuals, reference, o).unwrap_or(([-1.0; 3], [1.0; 3]));
             let rad = 0.5 * dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-4);
             let eye_dist = self.dist.max(rad * 4.0 + rad.max(1e-3));
             eye = sub(self.target, scale(f, eye_dist));
@@ -1775,20 +2323,38 @@ impl View3D {
                     self.frame = Some(Frame { key, cam, labels, anchors, legend: ls.legend, overlay, tex: egui::TextureId::default(), on_gpu: false, low_res: false, live: true });
                 }
             } else {
-                let (mut sc, legend) = self.build_scene(&cam, visuals, snap, reference, o, dark);
-                let mut shown = None;
-                if use_gpu {
+                let use_retained = use_gpu && view3d_gpu::retained_supported();
+                let (mut sc, legend, shown) = if use_retained {
+                    let (sc_ret, retained_frame, legend) = self.build_gpu_scene_retained(&cam, visuals, snap, reference, o, dark);
                     let liquid_tris = project_liquids(&o.liquids, &cam);
                     let gv = self.gpu.get_or_insert_with(GpuView::default);
-                    match gv.render(&sc, &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
-                        Ok(id) => shown = Some((id, true)),
+                    match gv.render(&sc_ret, Some(&retained_frame), &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
+                        Ok(id) => (sc_ret, legend, Some((id, true))),
                         Err(e) => {
                             eprintln!("3D view: GPU rendering failed, switching to the software renderer: {e}");
                             self.gpu_failed = true;
                             self.gpu = None;
+                            let (sc_cpu, leg_cpu) = self.build_scene(&cam, visuals, snap, reference, o, dark);
+                            (sc_cpu, leg_cpu, None)
                         }
                     }
-                }
+                } else {
+                    let (sc_cpu, legend) = self.build_scene(&cam, visuals, snap, reference, o, dark);
+                    let mut shown = None;
+                    if use_gpu {
+                        let liquid_tris = project_liquids(&o.liquids, &cam);
+                        let gv = self.gpu.get_or_insert_with(GpuView::default);
+                        match gv.render(&sc_cpu, None, &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
+                            Ok(id) => shown = Some((id, true)),
+                            Err(e) => {
+                                eprintln!("3D view: GPU rendering failed, switching to the software renderer: {e}");
+                                self.gpu_failed = true;
+                                self.gpu = None;
+                            }
+                        }
+                    }
+                    (sc_cpu, legend, shown)
+                };
                 let (tex, on_gpu) = match shown {
                     Some(s) => s,
                     None => {
@@ -2728,5 +3294,415 @@ pub(super) fn baseline_mag_frame(scenario: &omp::render::baseline::MagScenario, 
     let sc = project(&b.scene, &b.cam);
     hash(&sc);
     Some(zbuffer_image(&sc, Pos2::ZERO, w, h, 1.0, bg, false).0)
+}
+
+// ---- GPU-retained static rigid-body & incremental soil-tile builders ------------------------------------------------
+
+fn visuals_geom_key(visuals: &[Visual]) -> u64 {
+    let mut k = KeyHasher { h: 0x6A09_E667_F3BC_C908, seen: HashSet::new() };
+    k.u64(visuals.len() as u64);
+    for v in visuals {
+        match v {
+            Visual::Body { id, comp, shape, dims, offset, surf, .. } => {
+                k.u64(1);
+                k.u64(*id as u64);
+                k.u64(*comp as u64);
+                k.u64(*shape as u64);
+                k.pod(dims);
+                k.pod(offset);
+                if let Some(s) = surf {
+                    k.u64(Arc::as_ptr(s) as usize as u64);
+                    k.u64(s.verts.len() as u64);
+                    k.u64(s.tris.len() as u64);
+                } else {
+                    k.u64(0);
+                }
+            }
+            Visual::Floor { height, size } => {
+                k.u64(2);
+                k.f64(*height);
+                k.f64(*size);
+            }
+            Visual::Terrain { comp, dynamic, x0, y0, dx, dy, nx, ny, heights, base, deformable } => {
+                k.u64(7);
+                k.u64(*comp as u64);
+                k.u64(dynamic.map(|d| d as u64).unwrap_or(u64::MAX));
+                for x in [*x0, *y0, *dx, *dy, *base] {
+                    k.f64(x);
+                }
+                k.u64(*nx as u64);
+                k.u64(*ny as u64);
+                k.u64(Arc::as_ptr(heights) as usize as u64);
+                k.u64(heights.len() as u64);
+                k.u64(*deformable as u64);
+            }
+            Visual::Mesh { comp, .. } => {
+                k.u64(3);
+                k.u64(*comp as u64);
+            }
+            Visual::Link { comp, .. } => {
+                k.u64(4);
+                k.u64(*comp as u64);
+            }
+            Visual::Joint { comp, .. } => {
+                k.u64(5);
+                k.u64(*comp as u64);
+            }
+            Visual::Marker { comp, .. } => {
+                k.u64(6);
+                k.u64(*comp as u64);
+            }
+            Visual::Particles { comp, .. } => {
+                k.u64(8);
+                k.u64(*comp as u64);
+            }
+            Visual::Glyph { comp, .. } => {
+                k.u64(9);
+                k.u64(*comp as u64);
+            }
+            Visual::Valvetrain { comp, .. } => {
+                k.u64(10);
+                k.u64(*comp as u64);
+            }
+        }
+    }
+    k.h
+}
+
+fn body_box_char_size(dx: f64, dy: f64, dz: f64) -> f64 {
+    let mut prod = 1.0;
+    let mut n = 0;
+    for d in [dx.abs(), dy.abs(), dz.abs()] {
+        if d > 1e-9 && d.is_finite() {
+            prod *= d;
+            n += 1;
+        }
+    }
+    match n {
+        0 => 0.0,
+        1 => prod,
+        2 => prod.sqrt(),
+        _ => prod.cbrt(),
+    }
+}
+
+fn shade_rgb_u8(c: Color32, k: f32) -> Color32 {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    let s = |u: u8| ((u as f32 * k).round().clamp(0.0, 255.0)) as u8;
+    Color32::from_rgba_unmultiplied(s(r), s(g), s(b), a)
+}
+
+fn make_body_transform(rel_pos: [f64; 3], q: [f64; 4], col: Color32, mat: Option<(f32, f32)>, pick_id: u32) -> BodyTransform {
+    let ql2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    let qn = if ql2 > 1e-24 {
+        let inv = ql2.sqrt().recip();
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    };
+    let c0 = qrot(qn, [1.0, 0.0, 0.0]);
+    let c1 = qrot(qn, [0.0, 1.0, 0.0]);
+    let c2 = qrot(qn, [0.0, 0.0, 1.0]);
+    let model_mat = [
+        [c0[0] as f32, c0[1] as f32, c0[2] as f32, 0.0],
+        [c1[0] as f32, c1[1] as f32, c1[2] as f32, 0.0],
+        [c2[0] as f32, c2[1] as f32, c2[2] as f32, 0.0],
+        [rel_pos[0] as f32, rel_pos[1] as f32, rel_pos[2] as f32, 1.0],
+    ];
+    let normal_mat = [
+        [c0[0] as f32, c0[1] as f32, c0[2] as f32, 0.0],
+        [c1[0] as f32, c1[1] as f32, c1[2] as f32, 0.0],
+        [c2[0] as f32, c2[1] as f32, c2[2] as f32, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let [r, g, b, a] = col.to_srgba_unmultiplied();
+    let tint = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0];
+    let mat_params = match mat {
+        Some((m, rough)) => [m, rough, 1.0, 0.0],
+        None => [0.0, 0.0, 0.0, 0.0],
+    };
+    BodyTransform { model_mat, normal_mat, tint, mat_params, meta: [pick_id, 0, 0, 0] }
+}
+
+fn make_static_transform(rel_pos: [f64; 3], col: Color32, pick_id: u32) -> BodyTransform {
+    let [r, g, b, a] = col.to_srgba_unmultiplied();
+    BodyTransform {
+        model_mat: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [rel_pos[0] as f32, rel_pos[1] as f32, rel_pos[2] as f32, 1.0],
+        ],
+        normal_mat: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        tint: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
+        mat_params: [0.0, 0.0, 0.0, 0.0],
+        meta: [pick_id, 0, 0, 0],
+    }
+}
+
+fn append_ground_grid(rs: &mut RenderScene, bounds: ([f64; 3], [f64; 3]), target: [f64; 3], dark: bool) {
+    let (lo, hi) = bounds;
+    let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(0.05);
+    let step = 10f64.powf((ext / 4.0).log10().floor());
+    let zg = lo[2].min(0.0);
+    let n = ((ext * 1.5) / step).ceil().min(60.0) as i32;
+    let gc = if dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16).to_srgba_unmultiplied()
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 22).to_srgba_unmultiplied()
+    };
+    let cx = (target[0] / step).round() * step;
+    let cy = (target[1] / step).round() * step;
+    let span = n as f64 * step;
+    rs.segs.reserve((2 * n as usize + 1) * 2 + 3);
+    for i in -n..=n {
+        let x = cx + i as f64 * step;
+        let y = cy + i as f64 * step;
+        rs.segs.push(WorldSeg { a: [x, cy - span, zg], b: [x, cy + span, zg], half: 0.5, rgba: gc, id: u32::MAX });
+        rs.segs.push(WorldSeg { a: [cx - span, y, zg], b: [cx + span, y, zg], half: 0.5, rgba: gc, id: u32::MAX });
+    }
+    let al = step;
+    rs.segs.push(WorldSeg { a: [0.0; 3], b: [al, 0.0, 0.0], half: 1.0, rgba: [220, 70, 70, 255], id: u32::MAX });
+    rs.segs.push(WorldSeg { a: [0.0; 3], b: [0.0, al, 0.0], half: 1.0, rgba: [70, 190, 70, 255], id: u32::MAX });
+    rs.segs.push(WorldSeg { a: [0.0; 3], b: [0.0, 0.0, al], half: 1.0, rgba: [80, 120, 230, 255], id: u32::MAX });
+}
+
+fn soil_cell_span(origin: f64, lo: f64, hi: f64, dx: f64, n: usize) -> (usize, usize) {
+    let mut c0 = ((lo - origin) / dx - 0.5).floor() as isize + 1;
+    let mut c1 = ((hi - origin) / dx + 0.5).ceil() as isize - 1;
+    c0 = c0.clamp(0, n as isize);
+    c1 = c1.clamp(0, n as isize);
+    while c0 > 0 && origin + (c0 as f64 - 0.5) * dx > lo {
+        c0 -= 1;
+    }
+    while (c0 as usize) < n && origin + (c0 as f64 + 0.5) * dx <= lo {
+        c0 += 1;
+    }
+    while (c1 as usize) < n && origin + (c1 as f64 + 0.5) * dx < hi {
+        c1 += 1;
+    }
+    while c1 > 0 && origin + (c1 as f64 - 0.5) * dx >= hi {
+        c1 -= 1;
+    }
+    (c0 as usize, (c1 as usize).max(c0 as usize))
+}
+
+#[inline]
+fn push_retained_quad(out: &mut Vec<RetainedVert>, v: [[f32; 3]; 4], n: [[f32; 3]; 4], color: [u8; 4]) {
+    out.push(RetainedVert { pos: v[0], normal: n[0], color });
+    out.push(RetainedVert { pos: v[1], normal: n[1], color });
+    out.push(RetainedVert { pos: v[2], normal: n[2], color });
+    out.push(RetainedVert { pos: v[0], normal: n[0], color });
+    out.push(RetainedVert { pos: v[2], normal: n[2], color });
+    out.push(RetainedVert { pos: v[3], normal: n[3], color });
+}
+
+fn build_box_mesh(dims: [f64; 3]) -> (Vec<RetainedVert>, f64) {
+    let h = [(dims[0] * 0.5) as f32, (dims[1] * 0.5) as f32, (dims[2] * 0.5) as f32];
+    let c = |sx: f32, sy: f32, sz: f32| [sx * h[0], sy * h[1], sz * h[2]];
+    let faces: [([[f32; 3]; 4], [f32; 3]); 6] = [
+        ([c(-1., -1., -1.), c(1., -1., -1.), c(1., 1., -1.), c(-1., 1., -1.)], [0.0, 0.0, -1.0]),
+        ([c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.)], [0.0, 0.0, 1.0]),
+        ([c(-1., -1., -1.), c(1., -1., -1.), c(1., -1., 1.), c(-1., -1., 1.)], [0.0, -1.0, 0.0]),
+        ([c(-1., 1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(-1., 1., 1.)], [0.0, 1.0, 0.0]),
+        ([c(-1., -1., -1.), c(-1., 1., -1.), c(-1., 1., 1.), c(-1., -1., 1.)], [-1.0, 0.0, 0.0]),
+        ([c(1., -1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(1., -1., 1.)], [1.0, 0.0, 0.0]),
+    ];
+    let mut out = Vec::with_capacity(36);
+    for (v, n) in faces {
+        push_retained_quad(&mut out, v, [n; 4], [255, 255, 255, 255]);
+    }
+    let rad = 0.5 * dot(dims, dims).sqrt();
+    (out, rad)
+}
+
+fn build_cylinder_mesh(dims: [f64; 3]) -> (Vec<RetainedVert>, f64) {
+    let (rr, h, ax) = (dims[0], dims[1] * 0.5, dims[2] as usize);
+    let map = |v: [f64; 3]| -> [f32; 3] {
+        let m = match ax {
+            0 => [v[2], v[0], v[1]],
+            1 => [v[1], v[2], v[0]],
+            _ => v,
+        };
+        [m[0] as f32, m[1] as f32, m[2] as f32]
+    };
+    const NS: usize = 32;
+    let pt = |i: usize, z: f64| {
+        let th = std::f64::consts::TAU * i as f64 / NS as f64;
+        map([rr * th.cos(), rr * th.sin(), z])
+    };
+    let nrm = |i: usize| {
+        let th = std::f64::consts::TAU * i as f64 / NS as f64;
+        map([th.cos(), th.sin(), 0.0])
+    };
+    let cap_top_c = map([0.0, 0.0, h]);
+    let cap_bot_c = map([0.0, 0.0, -h]);
+    let cap_top_n = map([0.0, 0.0, 1.0]);
+    let cap_bot_n = map([0.0, 0.0, -1.0]);
+    let mut out = Vec::with_capacity(NS * 12);
+    for i in 0..NS {
+        let band = if (i * 8 / NS) % 2 == 0 { [255, 255, 255, 255] } else { [217, 217, 217, 255] };
+        push_retained_quad(&mut out, [pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)], band);
+        out.push(RetainedVert { pos: cap_top_c, normal: cap_top_n, color: band });
+        out.push(RetainedVert { pos: pt(i, h), normal: cap_top_n, color: band });
+        out.push(RetainedVert { pos: pt(i + 1, h), normal: cap_top_n, color: band });
+        out.push(RetainedVert { pos: cap_bot_c, normal: cap_bot_n, color: band });
+        out.push(RetainedVert { pos: pt(i + 1, -h), normal: cap_bot_n, color: band });
+        out.push(RetainedVert { pos: pt(i, -h), normal: cap_bot_n, color: band });
+    }
+    let rad = (rr * rr + h * h).sqrt();
+    (out, rad)
+}
+
+fn build_ellipsoid_mesh(s: [f64; 3]) -> (Vec<RetainedVert>, f64) {
+    let sx = s[0].abs().max(1e-9);
+    let sy = s[1].abs().max(1e-9);
+    let sz = s[2].abs().max(1e-9);
+    const NU: usize = 32;
+    const NV: usize = 16;
+    let loc = |i: usize, j: usize| {
+        let th = std::f64::consts::TAU * i as f64 / NU as f64;
+        let ph = std::f64::consts::PI * j as f64 / NV as f64;
+        [ph.sin() * th.cos(), ph.sin() * th.sin(), ph.cos()]
+    };
+    let pt = |i: usize, j: usize| {
+        let u = loc(i, j);
+        [(sx * u[0]) as f32, (sy * u[1]) as f32, (sz * u[2]) as f32]
+    };
+    let nrm = |i: usize, j: usize| {
+        let u = loc(i, j);
+        let nn = norm([u[0] / sx, u[1] / sy, u[2] / sz]);
+        [nn[0] as f32, nn[1] as f32, nn[2] as f32]
+    };
+    let mut out = Vec::with_capacity(NU * NV * 6);
+    for i in 0..NU {
+        for j in 0..NV {
+            let band = if (i * 4 / NU + j * 2 / NV) % 2 == 0 { [255, 255, 255, 255] } else { [209, 209, 209, 255] };
+            push_retained_quad(&mut out, [pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)], band);
+        }
+    }
+    let rad = sx.max(sy).max(sz);
+    (out, rad)
+}
+
+fn build_trisurf_mesh(s: &TriSurf) -> (Vec<RetainedVert>, f64) {
+    let pos64: Vec<[f64; 3]> = s.verts.iter().map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect();
+    let rad = pos64.iter().map(|v| dot(*v, *v)).fold(0.0, f64::max).sqrt();
+    let cn = corner_normals(&pos64, &s.tris);
+    let mut out = Vec::with_capacity(s.tris.len() * 3);
+    for (t, n) in s.tris.iter().zip(&cn) {
+        if t.iter().any(|&k| (k as usize) >= s.verts.len()) {
+            continue;
+        }
+        for m in 0..3 {
+            let v = s.verts[t[m] as usize];
+            out.push(RetainedVert {
+                pos: v,
+                normal: [n[m][0] as f32, n[m][1] as f32, n[m][2] as f32],
+                color: [255, 255, 255, 255],
+            });
+        }
+    }
+    (out, rad)
+}
+
+fn build_floor_mesh(size: f64) -> (Vec<RetainedVert>, f64) {
+    let s = size as f32;
+    let up = [0.0, 0.0, 1.0];
+    let mut out = Vec::with_capacity(6);
+    push_retained_quad(&mut out, [[-s, -s, 0.0], [s, -s, 0.0], [s, s, 0.0], [-s, s, 0.0]], [up; 4], [255, 255, 255, 255]);
+    (out, size.abs() * std::f64::consts::SQRT_2)
+}
+
+fn build_static_terrain_mesh(dx: f64, dy: f64, nx: usize, ny: usize, heights: &[f32]) -> (Vec<RetainedVert>, f64) {
+    let mut out = Vec::with_capacity((nx - 1) * (ny - 1) * 6);
+    let pt = |i: usize, j: usize| [i as f64 * dx, j as f64 * dy, heights[j * nx + i] as f64];
+    let mut push_tri = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        let nn = norm(cross(sub(b, a), sub(c, a)));
+        let nf = [nn[0] as f32, nn[1] as f32, nn[2] as f32];
+        for p in [a, b, c] {
+            out.push(RetainedVert { pos: [p[0] as f32, p[1] as f32, p[2] as f32], normal: nf, color: [255, 255, 255, 255] });
+        }
+    };
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let (a, b, c, d) = (pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
+            push_tri(a, b, c);
+            push_tri(a, c, d);
+        }
+    }
+    let sx = (nx as f64 - 1.0) * dx;
+    let sy = (ny as f64 - 1.0) * dy;
+    let rad = (sx * sx + sy * sy).sqrt();
+    (out, rad)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_soil_tile_mesh(dx: f64, base: f64, n: usize, i_lo: usize, i_hi: usize, j_lo: usize, j_hi: usize, h: &[f32]) -> (Vec<RetainedVert>, f64) {
+    let z = |i: usize, j: usize| h[j * (n + 1) + i] as f64;
+    let sand_col = |hv: f64| -> [u8; 4] {
+        let s = ((base - hv) / 0.12).clamp(0.0, 1.0) as f32;
+        [(196.0 - 90.0 * s) as u8, (172.0 - 90.0 * s) as u8, (124.0 - 70.0 * s) as u8, 255]
+    };
+    let flat_col = sand_col(base);
+    let up = [0.0f32, 0.0, 1.0];
+    let sx = (i_hi - i_lo) as f64 * dx;
+    let sy = (j_hi - j_lo) as f64 * dx;
+
+    let mut max_dz = 0.0f64;
+    let mut all_flat = true;
+    for j in j_lo..=j_hi {
+        for i in i_lo..=i_hi {
+            let dz = (z(i, j) - base).abs();
+            if dz >= 5e-4 {
+                all_flat = false;
+                max_dz = max_dz.max(dz);
+            }
+        }
+    }
+    let rad = (0.25 * (sx * sx + sy * sy) + max_dz * max_dz).sqrt().max(dx);
+
+    if all_flat {
+        let (xa, xb, ya, yb) = ((i_lo as f64 * dx) as f32, (i_hi as f64 * dx) as f32, (j_lo as f64 * dx) as f32, (j_hi as f64 * dx) as f32);
+        let mut out = Vec::with_capacity(6);
+        push_retained_quad(&mut out, [[xa, ya, 0.0], [xb, ya, 0.0], [xb, yb, 0.0], [xa, yb, 0.0]], [up; 4], flat_col);
+        return (out, rad);
+    }
+
+    let mut out = Vec::with_capacity((i_hi - i_lo) * (j_hi - j_lo) * 6);
+    let p = |i: usize, j: usize| [i as f64 * dx, j as f64 * dx, z(i, j) - base];
+    let flat = |i: usize, j: usize| [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| (z(a, b) - base).abs() < 5e-4);
+    let push_tri = |out: &mut Vec<RetainedVert>, a: [f64; 3], b: [f64; 3], c: [f64; 3], col: [u8; 4]| {
+        let nn = norm(cross(sub(b, a), sub(c, a)));
+        let nf = [nn[0] as f32, nn[1] as f32, nn[2] as f32];
+        for pt in [a, b, c] {
+            out.push(RetainedVert { pos: [pt[0] as f32, pt[1] as f32, pt[2] as f32], normal: nf, color: col });
+        }
+    };
+    for j in j_lo..j_hi {
+        let mut i = i_lo;
+        while i < i_hi {
+            if flat(i, j) {
+                let s0 = i;
+                while i < i_hi && flat(i, j) {
+                    i += 1;
+                }
+                let (xa, xb, ya, yb) = ((s0 as f64 * dx) as f32, (i as f64 * dx) as f32, (j as f64 * dx) as f32, ((j + 1) as f64 * dx) as f32);
+                push_retained_quad(&mut out, [[xa, ya, 0.0], [xb, ya, 0.0], [xb, yb, 0.0], [xa, yb, 0.0]], [up; 4], flat_col);
+                continue;
+            }
+            let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
+            let cc = sand_col(base + (a[2] + b[2] + c[2] + d[2]) * 0.25);
+            push_tri(&mut out, a, b, c, cc);
+            push_tri(&mut out, a, c, d, cc);
+            i += 1;
+        }
+    }
+    (out, rad)
 }
 

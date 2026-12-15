@@ -44,6 +44,7 @@ use super::icons::{self, ui, views};
 use super::viewkit::{self, Hover, Orders, UnitSel};
 use egui_plot::LineStyle;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Plot mode inside `RTab::Plots`: standard time/sweep traces or 2D operating-point contour/carpet map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -735,10 +736,6 @@ impl ResultsView {
         self.mag.get_or_insert_with(Default::default)
     }
 
-    fn mag3_mut(&mut self) -> &mut super::mag3d::MagOverlay3d {
-        self.mag3.get_or_insert_with(Default::default)
-    }
-
     fn timing_for_mut(&mut self, results: &[CaseResult]) -> &mut super::timing_view::TimingView {
         self.timing.get_or_insert_with(|| {
             let mut v = Box::new(super::timing_view::TimingView::default());
@@ -1113,8 +1110,8 @@ impl ResultsView {
         ui: &mut egui::Ui,
         results: &[CaseResult],
         running: bool,
-        opt_result: Option<&OptimizationResult>,
-        mc_result: Option<&MonteCarloResult>,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
         topopt_result: Option<&omp::topopt::TopOptStudyResult>,
     ) -> Option<super::opt_view::DesignSpaceAction> {
         self.running = running;
@@ -1124,7 +1121,7 @@ impl ResultsView {
         if self.export.active() && !std::mem::take(&mut self.export.touched) {
             self.export.cancel();
         }
-        let has_opt_mc = opt_result.is_some() || mc_result.is_some() || topopt_result.is_some();
+        let has_opt_mc = !opt_results.is_empty() || !mc_results.is_empty() || topopt_result.is_some();
         if running && results.is_empty() && !has_opt_mc {
             self.live_view(ui);
             return None;
@@ -1162,7 +1159,7 @@ impl ResultsView {
             egui::Panel::left("res_tree")
                 .default_size(290.0)
                 .resizable(true)
-                .show(ui, |ui| self.tree(ui, results, opt_result, mc_result, topopt_result));
+                .show(ui, |ui| self.tree(ui, results, opt_results, mc_results, topopt_result));
         }
         ui.scope(|ui| {
             let sp = ui.spacing_mut();
@@ -1447,7 +1444,7 @@ impl ResultsView {
                     });
                     ui.separator();
                 }
-                ds_action = self.opt_view.show(ui, opt_result, mc_result, active_topopt);
+                ds_action = self.opt_view.show(ui, opt_results, mc_results, active_topopt);
             }
         }
         // the render export dialog stays on screen (and its job is followed) whichever tab is open
@@ -1516,13 +1513,13 @@ impl ResultsView {
         &mut self,
         ui: &mut egui::Ui,
         results: &[CaseResult],
-        opt_result: Option<&OptimizationResult>,
-        mc_result: Option<&MonteCarloResult>,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
         topopt_result: Option<&omp::topopt::TopOptStudyResult>,
     ) {
         if self.tab == RTab::DesignSpace {
             egui::ScrollArea::vertical().id_salt("ds_tree_scroll").show(ui, |ui| {
-                self.opt_view.tree_summary(ui, opt_result, mc_result, topopt_result);
+                self.opt_view.tree_summary(ui, opt_results, mc_results, topopt_result);
             });
             return;
         }
@@ -4500,7 +4497,9 @@ impl ResultsView {
             // deformable terrain: the frames store the changed tiles only, the shown ground accumulates them
             let key = (self.anim_case, sf, r.frames.len());
             let mut soil = self.soil_snap.take().filter(|(k, _)| *k == key);
-            if soil.is_none() && r.frames[0].soil.iter().any(|t| !t.is_empty()) {
+            let has_soil = r.visuals.iter().any(|v| matches!(v, omp::assemble::Visual::Terrain { dynamic: Some(_), .. }))
+                || r.frames[0].soil.iter().any(|t| !t.is_empty());
+            if soil.is_none() && has_soil {
                 let mut s = r.frames[sf].clone();
                 s.soil = self.soil_acc.at(&r.frames, sf);
                 soil = Some((key, s));
@@ -6659,7 +6658,8 @@ fn contour_nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
 /// Quantity types of the channel tree, in display order ("Other" last).
 pub const QUANTITY_GROUPS: &[&str] = &[
     "Position", "Angle", "Velocity", "Angular velocity", "Acceleration", "Force", "Torque", "Pressure", "Stress / strain", "Mass / density", "Time", "Voltage", "Current",
-    "Charge", "Power", "Energy", "Temperature", "Heat flow", "Transport", "Flow rate", "Frequency", "Resistance / impedance", "Flux", "Acoustic", "Ratio / efficiency", "Other",
+    "Charge", "Power", "Energy", "Temperature", "Heat flow", "Transport", "Flow rate", "Frequency", "Resistance / impedance", "Flux", "Acoustic", "Ratio / efficiency",
+    "Solver convergence", "Other",
 ];
 
 /// Quantity type of a channel (one of [`QUANTITY_GROUPS`]), judged from its unit and, for dimensionless or
@@ -6667,6 +6667,23 @@ pub const QUANTITY_GROUPS: &[&str] = &[
 pub fn quantity_group(name: &str, unit: &str) -> &'static str {
     let n = name.to_lowercase();
     let has = |ks: &[&str]| ks.iter().any(|k| n.contains(k));
+    if has(&[
+        "residual",
+        "iteration",
+        "constraint violation",
+        "non-converged",
+        "unconverged",
+        "rejected step",
+        "step size",
+        "wall time per step",
+        "real-time factor",
+        "continuity error",
+        "courant",
+        "lattice velocity",
+        "power-bond",
+    ]) {
+        return "Solver convergence";
+    }
     match unit.trim() {
         "m" | "mm" | "cm" | "km" | "µm" | "um" | "in" | "ft" | "m²" | "m³" => return "Position",
         "rad" | "deg" | "°" | "deg BTDC" | "deg ATDC" | "rev" => return "Angle",

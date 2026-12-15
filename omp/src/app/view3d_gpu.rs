@@ -17,7 +17,7 @@ use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use omp::render::scene::{LiquidMat, ProjectedLiquids};
 use rayon::prelude::*;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Color target: gamma-encoded 8-bit (blending in gamma space, as the software renderer), the
 /// format egui samples user textures in.
@@ -32,6 +32,30 @@ struct Gpu {
     rs: RenderState,
     p: Pipes,
 }
+
+/// Dedicated 2-thread Rayon pool for UI 3D vertex/instance packing and depth sorting so 60 Hz
+/// rendering never contends with background physics workers on the global Rayon pool.
+///
+/// The cap of 2 threads is a performance tuning limit (not a core-count restriction) to avoid
+/// oversubscribing interactive solver threads; it can be overridden via `OMP_UI_3D_THREADS`.
+fn ui_rayon_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("OMP_UI_3D_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(2);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("omp-ui-3d-{i}"))
+            .build()
+            .expect("failed to build omp-ui-3d Rayon thread pool")
+    })
+}
+
+/// Minimum primitive count before offloading GPU buffer packing / depth sorting to [`ui_rayon_pool`].
+const UI_PAR_PRIM_THRESHOLD: usize = 10_000;
 
 static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
 
@@ -164,6 +188,208 @@ struct LiqV {
     shallow_foam: [u8; 4],
     depth_cue: f32,
     mat_idx: u32,
+}
+
+/// Local-space triangle vertex of a persistent GPU-retained rigid body or terrain tile (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RetainedVert {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    /// Unmultiplied sRGB vertex color / shading band multiplier (`Unorm8x4`, multiplied by `BodyTransform::tint`).
+    pub color: [u8; 4],
+}
+
+/// Per-body (or per-tile) GPU transform and material record uploaded each frame (176 bytes).
+///
+/// `model_mat` transforms local-space vertices into camera-relative world space (`world - cam.eye`),
+/// preserving full `f64` translational precision even kilometers from the origin.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BodyTransform {
+    /// Column-major 4x4 local -> camera-relative world matrix.
+    pub model_mat: [[f32; 4]; 4],
+    /// Column-major 4x4 local -> world normal rotation matrix (upper 3x3).
+    pub normal_mat: [[f32; 4]; 4],
+    /// Per-body RGBA tint in `[0, 1]` (multiplies `RetainedVert::color`).
+    pub tint: [f32; 4],
+    /// `[metallic, roughness, use_mat (1.0 or 0.0), 0.0]`.
+    pub mat_params: [f32; 4],
+    /// `[pick_id, 0, 0, 0]`.
+    pub meta: [u32; 4],
+}
+
+/// Camera uniform for the GPU-retained rigid-body pipeline (96 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RetainedCam {
+    /// Column-major 4x4 camera-relative world -> clip matrix (reversed-Z perspective or linear ortho).
+    view_proj: [[f32; 4]; 4],
+    /// Camera forward unit vector `(fx, fy, fz, 0)` for exact camera depth `z = dot(cam_f, world_rel)`.
+    cam_f: [f32; 4],
+    /// World-space directional light unit vector `(lx, ly, lz, 0)`.
+    light_world: [f32; 4],
+}
+
+/// Persistent GPU-retained triangle mesh in local coordinates (owned by [`RetainedMeshCache`]).
+#[derive(Clone)]
+pub struct RetainedMesh {
+    buf: Arc<wgpu::Buffer>,
+    pub vert_count: u32,
+    /// Bounding sphere radius in local coordinates (for fast CPU frustum culling).
+    pub local_radius: f64,
+}
+
+/// One draw call in the GPU-retained pass: persistent vertex buffer + index into `RetainedFrame::transforms`.
+pub struct RetainedDraw {
+    pub mesh: RetainedMesh,
+    pub body_idx: u32,
+    /// Camera depth of the body center (used for back-to-front sorting of translucent bodies).
+    pub depth: f32,
+    pub translucent: bool,
+}
+
+/// Per-frame GPU-retained rigid-body & terrain payload (~1-5 KB for typical models).
+#[derive(Default)]
+pub struct RetainedFrame {
+    pub transforms: Vec<BodyTransform>,
+    pub draws: Vec<RetainedDraw>,
+}
+
+struct CachedSoilTile {
+    heights: Weak<Vec<f32>>,
+    ptr: usize,
+    mesh: RetainedMesh,
+    last_used_frame: u64,
+}
+
+/// Persistent GPU cache of static local-space rigid-body meshes and incremental terrain tiles.
+///
+/// Static rigid-body meshes are keyed by `(scene_gen, visual_idx)` and uploaded ONCE when the
+/// `Visual` list changes (never on animation frames). Deformable soil tiles are keyed by
+/// `(scene_gen, visual_idx, tile_i, tile_j)` and versioned by `Weak<Vec<f32>>` pointer identity so
+/// unchanged tiles reuse their persistent GPU buffers with zero CPU triangulation or re-upload.
+#[derive(Default)]
+pub struct RetainedMeshCache {
+    scene_gen: u64,
+    meshes: HashMap<(u64, usize), RetainedMesh>,
+    shared_surfs: HashMap<usize, (Weak<omp::assemble::TriSurf>, RetainedMesh)>,
+    soil_tiles: HashMap<(u64, usize, i32, i32), CachedSoilTile>,
+}
+
+impl RetainedMeshCache {
+    /// Advances the cache to `scene_gen`, dropping persistent buffers from previous `Visual` lists.
+    pub fn set_scene_gen(&mut self, scene_gen: u64) {
+        if self.scene_gen != scene_gen {
+            self.scene_gen = scene_gen;
+            self.meshes.clear();
+            self.shared_surfs.clear();
+            self.soil_tiles.clear();
+        }
+    }
+
+    pub fn get(&self, scene_gen: u64, visual_idx: usize) -> Option<&RetainedMesh> {
+        self.meshes.get(&(scene_gen, visual_idx))
+    }
+
+    /// Uploads `verts` into a persistent GPU vertex buffer keyed by `(scene_gen, visual_idx)`.
+    pub fn insert_verts(&mut self, scene_gen: u64, visual_idx: usize, verts: &[RetainedVert], local_radius: f64) -> Option<RetainedMesh> {
+        let g = gpu()?;
+        if verts.is_empty() {
+            return None;
+        }
+        let data = bytes(verts);
+        let buf = g.rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d retained mesh"),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        g.rs.queue.write_buffer(&buf, 0, data);
+        let mesh = RetainedMesh { buf: Arc::new(buf), vert_count: verts.len() as u32, local_radius };
+        self.meshes.insert((scene_gen, visual_idx), mesh.clone());
+        Some(mesh)
+    }
+
+    /// Looks up a shared `TriSurf` mesh already uploaded in this `scene_gen`, or builds and uploads it once.
+    pub fn get_or_insert_surf(
+        &mut self,
+        scene_gen: u64,
+        visual_idx: usize,
+        surf: &Arc<omp::assemble::TriSurf>,
+        build: impl FnOnce() -> (Vec<RetainedVert>, f64),
+    ) -> Option<RetainedMesh> {
+        if let Some(m) = self.meshes.get(&(scene_gen, visual_idx)) {
+            return Some(m.clone());
+        }
+        let ptr = Arc::as_ptr(surf) as usize;
+        if let Some((weak, mesh)) = self.shared_surfs.get(&ptr)
+            && weak.strong_count() > 0
+        {
+            self.meshes.insert((scene_gen, visual_idx), mesh.clone());
+            return Some(mesh.clone());
+        }
+        let (verts, radius) = build();
+        let mesh = self.insert_verts(scene_gen, visual_idx, &verts, radius)?;
+        self.shared_surfs.insert(ptr, (Arc::downgrade(surf), mesh.clone()));
+        Some(mesh)
+    }
+
+    /// Incremental deformable soil tile lookup/upload. Rebuilds the tile GPU buffer ONLY when its
+    /// `Arc<Vec<f32>>` height array changed since it was cached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_update_soil_tile(
+        &mut self,
+        scene_gen: u64,
+        visual_idx: usize,
+        tile_i: i32,
+        tile_j: i32,
+        heights: &Arc<Vec<f32>>,
+        frame_stamp: u64,
+        build: impl FnOnce() -> (Vec<RetainedVert>, f64),
+    ) -> Option<RetainedMesh> {
+        let key = (scene_gen, visual_idx, tile_i, tile_j);
+        let ptr = Arc::as_ptr(heights) as usize;
+        if let Some(entry) = self.soil_tiles.get_mut(&key)
+            && entry.ptr == ptr
+            && entry.heights.strong_count() > 0
+        {
+            entry.last_used_frame = frame_stamp;
+            return Some(entry.mesh.clone());
+        }
+        let g = gpu()?;
+        let (verts, radius) = build();
+        if verts.is_empty() {
+            self.soil_tiles.remove(&key);
+            return None;
+        }
+        let data = bytes(&verts);
+        let buf = g.rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d retained soil tile"),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        g.rs.queue.write_buffer(&buf, 0, data);
+        let mesh = RetainedMesh { buf: Arc::new(buf), vert_count: verts.len() as u32, local_radius: radius };
+        self.soil_tiles.insert(
+            key,
+            CachedSoilTile { heights: Arc::downgrade(heights), ptr, mesh: mesh.clone(), last_used_frame: frame_stamp },
+        );
+        Some(mesh)
+    }
+
+    /// Evicts cached soil tiles not referenced in the current frame (e.g., when scrubbing backwards).
+    pub fn prune_soil_tiles(&mut self, frame_stamp: u64) {
+        if self.soil_tiles.len() > 64 {
+            self.soil_tiles.retain(|_, v| v.last_used_frame == frame_stamp);
+        }
+    }
+}
+
+/// Whether the GPU-retained rigid-body pipeline is available on the active wgpu device.
+pub fn retained_supported() -> bool {
+    gpu().is_some_and(|g| g.p.retained.is_some())
 }
 
 const SHADER: &str = r#"
@@ -775,6 +1001,176 @@ fn liquid_fs(i: LiqOut, @builtin(front_facing) is_front: bool) -> @location(0) v
 }
 "#;
 
+const RETAINED_SHADER: &str = r#"
+struct RetainedCam {
+    view_proj: mat4x4<f32>,
+    cam_f: vec4<f32>,
+    light_world: vec4<f32>,
+};
+
+struct BodyTransform {
+    model_mat: mat4x4<f32>,
+    normal_mat: mat4x4<f32>,
+    tint: vec4<f32>,
+    mat_params: vec4<f32>,
+    body_meta: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rcam: RetainedCam;
+@group(0) @binding(1) var<storage, read> bodies: array<BodyTransform>;
+
+struct RetOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) normal_w: vec3<f32>,
+    @location(1) base_col: vec4<f32>,
+    @location(2) @interpolate(flat) mat_params: vec4<f32>,
+    @location(3) z: f32,
+    @location(4) @interpolate(flat) id: u32,
+};
+
+@vertex
+fn retained_vs(
+    @builtin(instance_index) body_idx: u32,
+    @location(0) local_pos: vec3<f32>,
+    @location(1) local_n: vec3<f32>,
+    @location(2) vert_col: vec4<f32>,
+) -> RetOut {
+    let b = bodies[body_idx];
+    let world_rel = b.model_mat * vec4<f32>(local_pos, 1.0);
+    let n_w = (b.normal_mat * vec4<f32>(local_n, 0.0)).xyz;
+    var o: RetOut;
+    o.pos = rcam.view_proj * world_rel;
+    o.normal_w = n_w;
+    o.base_col = vert_col * b.tint;
+    o.mat_params = b.mat_params;
+    o.z = dot(rcam.cam_f.xyz, world_rel.xyz);
+    o.id = b.body_meta.x;
+    return o;
+}
+
+// Matches omp::render::project::{shade_k, shade_mat} in gamma-encoded sRGB space.
+fn shade_retained(base: vec3<f32>, n_world: vec3<f32>, mat_params: vec4<f32>) -> vec3<f32> {
+    let n_len2 = dot(n_world, n_world);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), n_world * inverseSqrt(n_len2), n_len2 > 1.0e-12);
+    let d = abs(dot(n, rcam.light_world.xyz));
+    if (mat_params.z > 0.5) {
+        let m = clamp(mat_params.x, 0.0, 1.0);
+        let r = clamp(mat_params.y, 0.04, 1.0);
+        let gloss = max(1.0 - r, 0.0);
+        let exp_val = 4.0 + 96.0 * gloss * gloss;
+        let spec = (0.04 + 0.52 * pow(gloss, 1.4)) * (0.55 + 0.45 * m) * pow(max(d, 0.0), exp_val);
+        let amb = 0.28 - 0.10 * m;
+        let diff = (0.64 - 0.14 * m) * d + 0.12 * m * d * d;
+        let k = amb + diff;
+        let spec_tint = vec3<f32>(1.0 - m) + m * (vec3<f32>(0.35) + 0.65 * base);
+        return clamp(base * k + vec3<f32>(spec) * spec_tint, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d2 = d * d;
+    let d4 = d2 * d2;
+    let d8 = d4 * d4;
+    let d24 = d8 * d8 * d8;
+    let k = 0.32 + 0.6 * d + 0.12 * d24;
+    return clamp(base * k, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn retained_fs(i: RetOut) -> @location(0) vec4<f32> {
+    let rgb = shade_retained(i.base_col.rgb, i.normal_w, i.mat_params);
+    return vec4<f32>(rgb, 1.0);
+}
+
+@fragment
+fn retained_a_fs(i: RetOut) -> @location(0) vec4<f32> {
+    let rgb = shade_retained(i.base_col.rgb, i.normal_w, i.mat_params);
+    return vec4<f32>(rgb, i.base_col.a);
+}
+
+@fragment
+fn retained_id_fs(i: RetOut) -> @location(0) vec2<u32> {
+    return vec2<u32>(i.id, bitcast<u32>(i.z));
+}
+"#;
+
+struct RetainedPipes {
+    layout: wgpu::BindGroupLayout,
+    body: wgpu::RenderPipeline,
+    body_a: wgpu::RenderPipeline,
+    body_id: wgpu::RenderPipeline,
+}
+
+impl RetainedPipes {
+    fn new(dev: &wgpu::Device, samples: u32) -> Option<Self> {
+        if dev.limits().max_storage_buffers_per_shader_stage < 1 {
+            return None;
+        }
+        let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("view3d retained"),
+            source: wgpu::ShaderSource::Wgsl(RETAINED_SHADER.into()),
+        });
+        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view3d retained"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("view3d retained"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let attr = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4];
+        let vbuf = wgpu::VertexBufferLayout {
+            array_stride: size_of::<RetainedVert>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attr,
+        };
+        let make = |fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, s: u32, write: bool| {
+            dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("retained_vs"), compilation_options: Default::default(), buffers: &[Some(vbuf.clone())] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: s, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let body = make("retained_fs", COLOR, None, samples, true);
+        let body_a = make("retained_a_fs", COLOR, Some(wgpu::BlendState::ALPHA_BLENDING), samples, false);
+        let body_id = make("retained_id_fs", ID, None, 1, true);
+        if let Some(e) = block_on(scope.pop()).flatten() {
+            eprintln!("3D view: retained GPU pipeline unavailable ({e}); using dynamic GPU path");
+            return None;
+        }
+        Some(RetainedPipes { layout, body, body_a, body_id })
+    }
+}
+
 struct Pipes {
     layout: wgpu::BindGroupLayout,
     samples: u32,
@@ -786,6 +1182,7 @@ struct Pipes {
     seg: wgpu::RenderPipeline,
     seg_id: wgpu::RenderPipeline,
     liq: wgpu::RenderPipeline,
+    retained: Option<RetainedPipes>,
 }
 
 impl Pipes {
@@ -861,7 +1258,8 @@ impl Pipes {
         if let Some(e) = block_on(scope.pop()).flatten() {
             return Err(e.to_string());
         }
-        Ok(Pipes { layout, samples, tri, tri_a, tri_id, sph, sph_id, seg, seg_id, liq })
+        let retained = RetainedPipes::new(dev, samples);
+        Ok(Pipes { layout, samples, tri, tri_a, tri_id, sph, sph_id, seg, seg_id, liq, retained })
     }
 }
 
@@ -894,6 +1292,10 @@ struct Res {
     ubuf: wgpu::Buffer,
     liq_mbuf: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    ret_cam_buf: wgpu::Buffer,
+    body_buf: Option<wgpu::Buffer>,
+    body_cap: u64,
+    ret_bind: Option<wgpu::BindGroup>,
     tri: Buf,
     sph: Buf,
     seg: Buf,
@@ -914,8 +1316,47 @@ impl Res {
                 wgpu::BindGroupEntry { binding: 1, resource: liq_mbuf.as_entire_binding() },
             ],
         });
+        let ret_cam_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d retained cam"),
+            size: size_of::<RetainedCam>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let readback = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d pick"), size: 256, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Res { ubuf, liq_mbuf, bind, tri: Buf::default(), sph: Buf::default(), seg: Buf::default(), liq: Buf::default(), readback }
+        Res { ubuf, liq_mbuf, bind, ret_cam_buf, body_buf: None, body_cap: 0, ret_bind: None, tri: Buf::default(), sph: Buf::default(), seg: Buf::default(), liq: Buf::default(), readback }
+    }
+
+    fn upload_retained(&mut self, g: &Gpu, cam: &RetainedCam, transforms: &[BodyTransform]) {
+        let Some(rp) = &g.p.retained else { return };
+        if transforms.is_empty() {
+            return;
+        }
+        let (dev, q) = (&g.rs.device, &g.rs.queue);
+        q.write_buffer(&self.ret_cam_buf, 0, bytes(std::slice::from_ref(cam)));
+        let data = bytes(transforms);
+        let n = data.len() as u64;
+        if self.body_buf.is_none() || self.body_cap < n {
+            let cap = n.next_power_of_two().max((64 * size_of::<BodyTransform>()) as u64);
+            let buf = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("view3d retained bodies"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.ret_bind = Some(dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("view3d retained"),
+                layout: &rp.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.ret_cam_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: buf.as_entire_binding() },
+                ],
+            }));
+            self.body_buf = Some(buf);
+            self.body_cap = cap;
+        }
+        if let Some(b) = &self.body_buf {
+            q.write_buffer(b, 0, data);
+        }
     }
 }
 
@@ -975,6 +1416,8 @@ pub struct GpuView {
     n_blend: u32,
     /// vertices of the translucent liquid triangles
     n_liq: u32,
+    /// opaque GPU-retained draws from the last render, kept for lazy picking (`id_pass`)
+    retained_opaque: Vec<(Arc<wgpu::Buffer>, u32, u32)>,
     /// the picking target is older than the image
     id_dirty: bool,
     /// render generation (picks of older images are stale)
@@ -1006,8 +1449,66 @@ fn draw(pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline, buf: &Buf,
     }
 }
 
+fn draw_retained(pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, items: &[(Arc<wgpu::Buffer>, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, bind, &[]);
+    let mut last_ptr: usize = 0;
+    for (buf, vert_count, body_idx) in items {
+        if *vert_count == 0 {
+            continue;
+        }
+        let ptr = Arc::as_ptr(buf) as usize;
+        if ptr != last_ptr {
+            pass.set_vertex_buffer(0, buf.slice(..));
+            last_ptr = ptr;
+        }
+        pass.draw(0..*vert_count, *body_idx..(*body_idx + 1));
+    }
+}
+
+/// Builds the column-major camera-relative view-projection matrix matching `tri_vs` / `z_to_depth`
+/// in both reversed-Z perspective and linear orthographic modes.
+fn build_retained_cam(cam: &omp::render::project::Cam, light: [f64; 3], origin: Pos2, w: u32, h: u32, px: f32) -> RetainedCam {
+    let wf = (w as f64 / px as f64).max(1e-6);
+    let hf = (h as f64 / px as f64).max(1e-6);
+    let cx = (cam.c.x - origin.x) as f64;
+    let cy = (cam.c.y - origin.y) as f64;
+    let ax = 2.0 / wf;
+    let bx = 2.0 * cx / wf - 1.0;
+    let ay = 2.0 / hf;
+    let by = 1.0 - 2.0 * cy / hf;
+    let (r, u, f) = (cam.r, cam.u, cam.f);
+    let view_proj = if cam.ortho {
+        let s = cam.ortho_scale;
+        let inv_far = cam.ortho_inv_far;
+        [
+            [(ax * s * r[0]) as f32, (ay * s * u[0]) as f32, (-inv_far * f[0]) as f32, 0.0],
+            [(ax * s * r[1]) as f32, (ay * s * u[1]) as f32, (-inv_far * f[1]) as f32, 0.0],
+            [(ax * s * r[2]) as f32, (ay * s * u[2]) as f32, (-inv_far * f[2]) as f32, 0.0],
+            [bx as f32, by as f32, 1.0, 1.0],
+        ]
+    } else {
+        let fl = cam.focal;
+        [
+            [(ax * fl * r[0] + bx * f[0]) as f32, (ay * fl * u[0] + by * f[0]) as f32, 0.0, f[0] as f32],
+            [(ax * fl * r[1] + bx * f[1]) as f32, (ay * fl * u[1] + by * f[1]) as f32, 0.0, f[1] as f32],
+            [(ax * fl * r[2] + bx * f[2]) as f32, (ay * fl * u[2] + by * f[2]) as f32, 0.0, f[2] as f32],
+            [0.0, 0.0, NEAR_Z, 0.0],
+        ]
+    };
+    let ll = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt().max(1e-12);
+    RetainedCam {
+        view_proj,
+        cam_f: [f[0] as f32, f[1] as f32, f[2] as f32, 0.0],
+        light_world: [(light[0] / ll) as f32, (light[1] / ll) as f32, (light[2] / ll) as f32, 0.0],
+    }
+}
+
 /// Renders the components and depths of the surfaces into the picking target.
-fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, counts: [u32; 3]) {
+fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, counts: [u32; 3], retained_opaque: &[(Arc<wgpu::Buffer>, u32, u32)]) {
     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("view3d pick"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1021,6 +1522,11 @@ fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, coun
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    if let (Some(rp), Some(ret_bind)) = (&g.p.retained, &res.ret_bind)
+        && !retained_opaque.is_empty()
+    {
+        draw_retained(&mut pass, &rp.body_id, ret_bind, retained_opaque);
+    }
     pass.set_bind_group(0, &res.bind, &[]);
     draw(&mut pass, &g.p.tri_id, &res.tri, counts[0], false);
     draw(&mut pass, &g.p.sph_id, &res.sph, counts[1], true);
@@ -1028,10 +1534,10 @@ fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, coun
 }
 
 impl GpuView {
-    /// Renders `sc` and translucent `liquids` (view corner `origin`, w × h pixels, `px` pixels per point);
-    /// returns the egui texture of the image.
+    /// Renders `sc`, optional GPU-retained rigid bodies (`retained`), and translucent `liquids`
+    /// (view corner `origin`, w × h pixels, `px` pixels per point); returns the egui texture of the image.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&mut self, sc: &Scene, liquids: &ProjectedLiquids, origin: Pos2, w: u32, h: u32, px: f32, bg: Color32) -> Result<egui::TextureId, String> {
+    pub fn render(&mut self, sc: &Scene, retained: Option<&RetainedFrame>, liquids: &ProjectedLiquids, origin: Pos2, w: u32, h: u32, px: f32, bg: Color32) -> Result<egui::TextureId, String> {
         let g = gpu().ok_or("no GPU")?;
         let (dev, q) = (&g.rs.device, &g.rs.queue);
         let lim = dev.limits().max_texture_dimension_2d;
@@ -1056,72 +1562,110 @@ impl GpuView {
                 TriV { p: [t.p[k].x - o.x, t.p[k].y - o.y], z: t.d[k].max(1e-6), c: [r, g, b, if blend { a } else { 255 }], id: t.comp }
             })
         };
-        let mut tris: Vec<TriV> = sc
-            .tris
-            .par_iter()
-            .filter(|t| !t.blend)
-            .flat_map_iter(|t| make_tri_v(t, false))
-            .collect();
-        let n_opaque = tris.len();
-        // Translucent triangles (slices) sorted back-to-front in parallel via compact (depth_key, index) pairs
-        let mut blend_keys: Vec<(u32, usize)> = sc
-            .tris
-            .par_iter()
-            .enumerate()
-            .filter(|(_, t)| t.blend)
-            .map(|(i, t)| {
-                let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
-                (!sum.to_bits(), i)
-            })
-            .collect();
-        blend_keys.par_sort_unstable_by_key(|&(k, _)| k);
-        let blended_verts: Vec<TriV> = blend_keys.par_iter().flat_map_iter(|&(_, i)| make_tri_v(&sc.tris[i], true)).collect();
-        self.n_blend = blended_verts.len() as u32;
-        tris.extend(blended_verts);
         let rgb = |c: [f32; 3]| [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255];
-        let sph: Vec<SphI> = sc
-            .spheres
-            .par_iter()
-            .map(|s| SphI {
-                c: [s.c[0], s.c[1], s.c[2], s.r],
-                ax: s.axes[0],
-                ay: s.axes[1],
-                az: s.axes[2],
-                b: [s.bounds.min.x - o.x, s.bounds.min.y - o.y, s.bounds.max.x - o.x, s.bounds.max.y - o.y],
-                c0: rgb(s.colors[0]),
-                c1: rgb(s.colors[1]),
-                id: s.comp,
+        let make_sph = |s: &omp::render::project::Sphere| SphI {
+            c: [s.c[0], s.c[1], s.c[2], s.r],
+            ax: s.axes[0],
+            ay: s.axes[1],
+            az: s.axes[2],
+            b: [s.bounds.min.x - o.x, s.bounds.min.y - o.y, s.bounds.max.x - o.x, s.bounds.max.y - o.y],
+            c0: rgb(s.colors[0]),
+            c1: rgb(s.colors[1]),
+            id: s.comp,
+        };
+        let make_seg = |s: &omp::render::project::Seg| SegI {
+            ab: [s.a.x - o.x, s.a.y - o.y, s.b.x - o.x, s.b.y - o.y],
+            z: [s.za.max(1e-6), s.zb.max(1e-6)],
+            r: (s.r * px).max(0.5),
+            c: s.rgba,
+            id: s.id,
+        };
+        let make_liq = |idx: u32| -> [LiqV; 3] {
+            let t = &liquids.tris[idx as usize];
+            let mat_idx = t.mat_idx.min((MAX_LIQ_MATS - 1) as u32);
+            [0, 1, 2].map(|k| LiqV {
+                p: [t.p[k].x - o.x, t.p[k].y - o.y],
+                z: t.d[k].max(1e-6),
+                cam_p: t.cam_p[k],
+                cam_n: t.cam_n[k],
+                shallow_foam: t.shallow_foam[k],
+                depth_cue: t.depth_cue[k],
+                mat_idx,
             })
-            .collect();
-        let seg: Vec<SegI> = sc.segs.par_iter().map(|s| SegI { ab: [s.a.x - o.x, s.a.y - o.y, s.b.x - o.x, s.b.y - o.y], z: [s.za.max(1e-6), s.zb.max(1e-6)], r: (s.r * px).max(0.5), c: s.rgba, id: s.id }).collect();
-        // Translucent liquid triangles: sort compact 8-byte (depth_key, index) keys in parallel, build [LiqV; 3]
-        // directly in sorted order, and upload contiguous bytes without a redundant flatten allocation.
-        let mut liq_keys: Vec<(u32, u32)> = liquids
-            .tris
-            .par_iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
-                (!sum.to_bits(), i as u32)
+        };
+
+        let total_prims = sc.tris.len() + sc.spheres.len() + sc.segs.len() + liquids.tris.len();
+        let (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris) = if total_prims >= UI_PAR_PRIM_THRESHOLD {
+            ui_rayon_pool().install(|| {
+                let mut tris: Vec<TriV> = sc
+                    .tris
+                    .par_iter()
+                    .filter(|t| !t.blend)
+                    .flat_map_iter(|t| make_tri_v(t, false))
+                    .collect();
+                let n_opaque = tris.len();
+                let mut blend_keys: Vec<(u32, usize)> = sc
+                    .tris
+                    .par_iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.blend)
+                    .map(|(i, t)| {
+                        let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                        (!sum.to_bits(), i)
+                    })
+                    .collect();
+                blend_keys.par_sort_unstable_by_key(|&(k, _)| k);
+                let blended_verts: Vec<TriV> = blend_keys.par_iter().flat_map_iter(|&(_, i)| make_tri_v(&sc.tris[i], true)).collect();
+                let blended_len = blended_verts.len();
+                tris.extend(blended_verts);
+                let sph: Vec<SphI> = sc.spheres.par_iter().map(&make_sph).collect();
+                let seg: Vec<SegI> = sc.segs.par_iter().map(&make_seg).collect();
+                let mut liq_keys: Vec<(u32, u32)> = liquids
+                    .tris
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                        (!sum.to_bits(), i as u32)
+                    })
+                    .collect();
+                liq_keys.par_sort_unstable_by_key(|&(k, _)| k);
+                let liq_tris: Vec<[LiqV; 3]> = liq_keys.par_iter().map(|&(_, idx)| make_liq(idx)).collect();
+                (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris)
             })
-            .collect();
-        liq_keys.par_sort_unstable_by_key(|&(k, _)| k);
-        let liq_tris: Vec<[LiqV; 3]> = liq_keys
-            .par_iter()
-            .map(|&(_, idx)| {
-                let t = &liquids.tris[idx as usize];
-                let mat_idx = t.mat_idx.min((MAX_LIQ_MATS - 1) as u32);
-                [0, 1, 2].map(|k| LiqV {
-                    p: [t.p[k].x - o.x, t.p[k].y - o.y],
-                    z: t.d[k].max(1e-6),
-                    cam_p: t.cam_p[k],
-                    cam_n: t.cam_n[k],
-                    shallow_foam: t.shallow_foam[k],
-                    depth_cue: t.depth_cue[k],
-                    mat_idx,
+        } else {
+            let mut tris: Vec<TriV> = Vec::with_capacity(sc.tris.len() * 3);
+            let mut blend_keys: Vec<(u32, usize)> = Vec::new();
+            for (i, t) in sc.tris.iter().enumerate() {
+                if !t.blend {
+                    tris.extend_from_slice(&make_tri_v(t, false));
+                } else {
+                    let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                    blend_keys.push((!sum.to_bits(), i));
+                }
+            }
+            let n_opaque = tris.len();
+            blend_keys.sort_unstable_by_key(|&(k, _)| k);
+            let blended_len = blend_keys.len() * 3;
+            for &(_, i) in &blend_keys {
+                tris.extend_from_slice(&make_tri_v(&sc.tris[i], true));
+            }
+            let sph: Vec<SphI> = sc.spheres.iter().map(&make_sph).collect();
+            let seg: Vec<SegI> = sc.segs.iter().map(&make_seg).collect();
+            let mut liq_keys: Vec<(u32, u32)> = liquids
+                .tris
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                    (!sum.to_bits(), i as u32)
                 })
-            })
-            .collect();
+                .collect();
+            liq_keys.sort_unstable_by_key(|&(k, _)| k);
+            let liq_tris: Vec<[LiqV; 3]> = liq_keys.iter().map(|&(_, idx)| make_liq(idx)).collect();
+            (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris)
+        };
+        self.n_blend = blended_len as u32;
         self.n_liq = (liq_tris.len() * 3) as u32;
         if !liquids.mats.is_empty() {
             let mut lm = LiqMats::default();
@@ -1140,6 +1684,30 @@ impl GpuView {
         let ortho_inv_far = if cam.ortho { cam.ortho_inv_far as f32 } else { 0.0 };
         let un = Uniforms { size: [w as f32 / px, h as f32 / px], center: [cam.c.x - o.x, cam.c.y - o.y], light: [light[0], light[1], light[2], 0.0], focal: cam.focal as f32, near: NEAR_Z, px, ortho_scale, ortho_inv_far, pad0: 0.0, pad1: 0.0, pad2: 0.0 };
         q.write_buffer(&res.ubuf, 0, bytes(std::slice::from_ref(&un)));
+
+        // Upload tiny per-frame BodyTransform array (~1-5 KB) for GPU-retained rigid bodies & terrain tiles
+        self.retained_opaque.clear();
+        let mut retained_trans_sorted: Vec<(Arc<wgpu::Buffer>, u32, u32, f32)> = Vec::new();
+        if g.p.retained.is_some()
+            && let Some(rf) = retained
+            && !rf.draws.is_empty()
+            && !rf.transforms.is_empty()
+        {
+            let ret_cam = build_retained_cam(cam, sc.light, origin, w, h, px);
+            res.upload_retained(g, &ret_cam, &rf.transforms);
+            self.retained_opaque.reserve(rf.draws.len());
+            for d in &rf.draws {
+                if d.translucent {
+                    retained_trans_sorted.push((d.mesh.buf.clone(), d.mesh.vert_count, d.body_idx, d.depth));
+                } else {
+                    self.retained_opaque.push((d.mesh.buf.clone(), d.mesh.vert_count, d.body_idx));
+                }
+            }
+            if retained_trans_sorted.len() > 1 {
+                retained_trans_sorted.sort_unstable_by(|a, b| b.3.total_cmp(&a.3));
+            }
+        }
+        let retained_trans: Vec<(Arc<wgpu::Buffer>, u32, u32)> = retained_trans_sorted.into_iter().map(|(b, v, i, _)| (b, v, i)).collect();
 
         // Interleave translucent slices (`tri_a`) and liquids (`liq`) in back-to-front depth slabs when both exist,
         // so slices in front of a liquid are not occluded behind it while capping pipeline switches at <= 64.
@@ -1217,9 +1785,20 @@ impl GpuView {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let (Some(rp), Some(ret_bind)) = (&g.p.retained, &res.ret_bind)
+                && !self.retained_opaque.is_empty()
+            {
+                draw_retained(&mut pass, &rp.body, ret_bind, &self.retained_opaque);
+            }
             pass.set_bind_group(0, &res.bind, &[]);
             draw(&mut pass, &g.p.tri, &res.tri, self.counts[0], false);
             draw(&mut pass, &g.p.sph, &res.sph, self.counts[1], true);
+            if let (Some(rp), Some(ret_bind)) = (&g.p.retained, &res.ret_bind)
+                && !retained_trans.is_empty()
+            {
+                draw_retained(&mut pass, &rp.body_a, ret_bind, &retained_trans);
+                pass.set_bind_group(0, &res.bind, &[]);
+            }
             for (kind, start, end) in trans_runs {
                 match kind {
                     TransKind::Slice => {
@@ -1275,7 +1854,7 @@ impl GpuView {
             let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d pick") });
             if self.id_dirty {
-                id_pass(&mut enc, g, t, res, self.counts);
+                id_pass(&mut enc, g, t, res, self.counts, &self.retained_opaque);
                 self.id_dirty = false;
             }
             enc.copy_texture_to_buffer(

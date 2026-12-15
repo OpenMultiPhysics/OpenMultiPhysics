@@ -11,13 +11,14 @@ use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::mc::pearson_r;
 use omp::opt::schema::{Candidate, EvalStatus, KpiStats, MonteCarloResult, OptimizationResult, SurrogateDiagnostics, SurrogateKind};
 use omp::topopt::TopOptStudyResult;
+use std::sync::Arc;
 
 /// User actions emitted from the Design Space candidate action bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesignSpaceAction {
-    ApplyToModel(usize),
-    AddAsCase(usize),
-    InspectFull(usize),
+    ApplyToModel { case: usize, cand: usize },
+    AddAsCase { case: usize, cand: usize },
+    InspectFull { case: usize, cand: usize },
     TopOpt(TopOptViewAction),
 }
 
@@ -75,12 +76,18 @@ struct GpCache {
 pub struct DesignSpaceView {
     pub tab: DsTab,
     pub selected_cand: Option<usize>,
+    /// Multi-case optimization selector: `None` = "All Cases (Compare)" when `opt_results.len() > 1`,
+    /// `Some(case_idx)` = specific `OptimizationResult` matching `.case == case_idx`.
+    pub opt_case_sel: Option<usize>,
+    /// Selected `.case` index for Monte Carlo results when `mc_results.len() > 1`.
+    pub mc_case_sel: usize,
     reset: bool,
     // Pareto controls
     pareto_x: usize,
     pareto_y: usize,
     pareto_color: usize,
     pareto_show_infeasible: bool,
+    pareto_cmp_show_all: bool,
     // Parallel coordinates brushing
     pc_filters: Vec<[f64; 2]>,
     pc_include_infeasible: bool,
@@ -108,11 +115,14 @@ impl Default for DesignSpaceView {
         Self {
             tab: DsTab::Convergence,
             selected_cand: None,
+            opt_case_sel: None,
+            mc_case_sel: 0,
             reset: false,
             pareto_x: 0,
             pareto_y: 1,
             pareto_color: 0,
             pareto_show_infeasible: true,
+            pareto_cmp_show_all: false,
             pc_filters: Vec::new(),
             pc_include_infeasible: false,
             pm_axes: Vec::new(),
@@ -150,6 +160,7 @@ impl DesignSpaceView {
         self.gp_cache = None;
         let Some(opt) = opt else {
             self.selected_cand = None;
+            self.opt_case_sel = None;
             return;
         };
         self.selected_cand = opt.best_index.or_else(|| opt.pareto_indices.first().copied()).or_else(|| {
@@ -179,10 +190,16 @@ impl DesignSpaceView {
         }
     }
 
+    fn select_opt_case(&mut self, opt: &OptimizationResult) {
+        self.opt_case_sel = Some(opt.case);
+        self.sync_opt(Some(opt));
+    }
+
     pub fn sync_mc(&mut self, mc: Option<&MonteCarloResult>) {
         self.mc_kpi = 0;
         self.mc_band = 0;
         if let Some(mc) = mc {
+            self.mc_case_sel = mc.case;
             let has_sobol_or_prcc = mc.stats.iter().any(|s| !s.sensitivities.is_empty());
             if !matches!(self.tab, DsTab::Sensitivity | DsTab::MonteCarlo) {
                 self.tab = if !mc.stats.is_empty() {
@@ -193,6 +210,8 @@ impl DesignSpaceView {
                     self.tab
                 };
             }
+        } else {
+            self.mc_case_sel = 0;
         }
     }
 
@@ -213,10 +232,11 @@ impl DesignSpaceView {
     pub fn tree_summary(
         &mut self,
         ui: &mut egui::Ui,
-        opt: Option<&OptimizationResult>,
-        mc: Option<&MonteCarloResult>,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
         topopt: Option<&TopOptStudyResult>,
     ) {
+        let dark = ui.visuals().dark_mode;
         ui.label(RichText::new("Design Space").strong());
         if let Some(study) = topopt {
             let n_feas = study.candidates.iter().filter(|c| c.feasible).count();
@@ -271,80 +291,194 @@ impl DesignSpaceView {
                     }
                 });
         }
-        if let Some(opt) = opt {
-            let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
-            let n_feas = opt
-                .candidates
-                .iter()
-                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                .count();
+        if opt_results.len() > 1 {
+            if let Some(ci) = self.opt_case_sel
+                && !opt_results.iter().any(|r| r.case == ci)
+            {
+                self.opt_case_sel = None;
+            }
+            let mut pick: Option<Option<usize>> = None;
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Optimization / DOE ({} cases)", opt_results.len())).strong(),
+            )
+            .id_salt("ds_tree_opt")
+            .default_open(true)
+            .show(ui, |ui| {
+                if ui
+                    .selectable_label(self.opt_case_sel.is_none(), format!("All Cases ({})", opt_results.len()))
+                    .clicked()
+                {
+                    pick = Some(None);
+                }
+                for (i, opt) in opt_results.iter().enumerate() {
+                    let n_feas = opt
+                        .candidates
+                        .iter()
+                        .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                        .count();
+                    let best_str = opt
+                        .best_index
+                        .and_then(|bi| opt.candidates.get(bi))
+                        .and_then(|c| {
+                            opt.obj_names.first().zip(c.objectives.first()).map(|(n, &v)| {
+                                let u = opt.obj_units.first().map(|s| s.as_str()).unwrap_or("");
+                                format!("{n}={}", fmt_unit(v, u))
+                            })
+                        })
+                        .unwrap_or_default();
+                    let sel = self.opt_case_sel == Some(opt.case);
+                    let col = theme::series_line(i, dark);
+                    let lbl = opt_case_label(opt);
+                    if ui
+                        .add(egui::Button::selectable(
+                            sel,
+                            (RichText::new("●").color(col), RichText::new(lbl)),
+                        ))
+                        .clicked()
+                    {
+                        pick = Some(Some(i));
+                    }
+                    let meta = if best_str.is_empty() {
+                        format!("  {n_feas}/{} feasible", opt.candidates.len())
+                    } else {
+                        format!("  {n_feas}/{} feas · {best_str}", opt.candidates.len())
+                    };
+                    ui.label(RichText::new(meta).small().weak());
+                }
+                if let Some(ci) = self.opt_case_sel
+                    && let Some(opt) = opt_results.iter().find(|r| r.case == ci)
+                {
+                    ui.separator();
+                    self.render_opt_tree_details(ui, opt);
+                }
+            });
+            if let Some(choice) = pick {
+                match choice {
+                    None => {
+                        self.opt_case_sel = None;
+                        if matches!(self.tab, DsTab::Sensitivity | DsTab::MonteCarlo | DsTab::TopologyMorph) {
+                            self.tab = DsTab::Convergence;
+                        }
+                    }
+                    Some(idx) => {
+                        self.select_opt_case(opt_results[idx].as_ref());
+                    }
+                }
+            }
+        } else if let Some(opt) = opt_results.first() {
             egui::CollapsingHeader::new(RichText::new("Optimization / DOE").strong())
                 .id_salt("ds_tree_opt")
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(format!("Method: {}", opt.method_used)).small());
-                    ui.label(RichText::new(format!("Evaluations: {} ({n_ok} ok, {n_feas} feasible)", opt.candidates.len())).small());
-                    ui.label(RichText::new(format!("Pareto points: {}", opt.pareto_indices.len())).small());
-                    ui.label(RichText::new(format!("Wall time: {}", fmt_time(opt.wall_time))).small());
-                    if let Some(reason) = &opt.stopped_reason {
-                        ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
-                    }
-                    if let Some(bi) = opt.best_index
-                        && let Some(c) = opt.candidates.get(bi)
-                    {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Best: #{}", c.id)).strong().small());
-                            if ui.small_button("Select").clicked() {
-                                self.selected_cand = Some(bi);
-                            }
-                        });
-                        for (j, name) in opt.var_names.iter().enumerate() {
-                            if let Some(&v) = c.params.get(j) {
-                                let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
-                                ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, u))).small());
-                            }
-                        }
-                        for (k, name) in opt.obj_names.iter().enumerate() {
-                            if let Some(&v) = c.objectives.get(k) {
-                                let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
-                                ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, u))).small());
-                            }
-                        }
-                    }
+                    self.render_opt_tree_details(ui, opt);
                 });
         }
-        if let Some(mc) = mc {
+        if mc_results.len() > 1 {
+            if !mc_results.iter().any(|m| m.case == self.mc_case_sel) {
+                self.mc_case_sel = mc_results[0].case;
+            }
+            let mut pick_mc: Option<usize> = None;
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Monte Carlo UQ ({} cases)", mc_results.len())).strong(),
+            )
+            .id_salt("ds_tree_mc")
+            .default_open(true)
+            .show(ui, |ui| {
+                for (i, mc) in mc_results.iter().enumerate() {
+                    let sel = self.mc_case_sel == mc.case;
+                    let col = theme::series_line(i, dark);
+                    let lbl = mc_case_label(mc);
+                    if ui
+                        .add(egui::Button::selectable(
+                            sel,
+                            (RichText::new("●").color(col), RichText::new(lbl)),
+                        ))
+                        .clicked()
+                    {
+                        pick_mc = Some(mc.case);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "  Pf={:.2}% · β={} · n={}",
+                            mc.pf * 100.0,
+                            fmt2(mc.reliability_beta),
+                            mc.samples_x.len()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+                if let Some(mc) = mc_results.iter().find(|m| m.case == self.mc_case_sel) {
+                    ui.separator();
+                    render_mc_tree_details(ui, mc);
+                }
+            });
+            if let Some(ci) = pick_mc {
+                self.mc_case_sel = ci;
+                self.mc_kpi = 0;
+                self.mc_band = 0;
+                if !matches!(self.tab, DsTab::MonteCarlo | DsTab::Sensitivity) {
+                    self.tab = DsTab::MonteCarlo;
+                }
+            }
+        } else if let Some(mc) = mc_results.first() {
             egui::CollapsingHeader::new(RichText::new("Monte Carlo UQ").strong())
                 .id_salt("ds_tree_mc")
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(format!("Samples: {} ({} feasible, {} failed)", mc.samples_x.len(), mc.n_feasible, mc.n_failed)).small());
-                    ui.label(RichText::new(format!("Pf: {:.3}% (95% CI [{:.3}%, {:.3}%])", mc.pf * 100.0, mc.pf_ci95[0] * 100.0, mc.pf_ci95[1] * 100.0)).small());
-                    if let Some(pf_p) = mc.pf_pessimistic {
-                        ui.label(RichText::new(format!("Pessimistic Pf: {:.3}%", pf_p * 100.0)).small());
-                    }
-                    ui.label(RichText::new(format!("Reliability β: {}", fmt2(mc.reliability_beta))).small());
-                    ui.label(RichText::new(format!("Wall time: {}", fmt_time(mc.wall_time))).small());
-                    if let Some(reason) = &mc.stopped_reason {
-                        ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
-                    }
-                    for s in &mc.stats {
-                        ui.label(RichText::new(format!("  {}: {} ± {}", s.name, fmt_unit(s.mean, &s.unit), fmt2(s.std))).small());
-                    }
+                    render_mc_tree_details(ui, mc);
                 });
+        }
+    }
+
+    fn render_opt_tree_details(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
+        let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
+        let n_feas = opt
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+            .count();
+        ui.label(RichText::new(format!("Method: {}", opt.method_used)).small());
+        ui.label(RichText::new(format!("Evaluations: {} ({n_ok} ok, {n_feas} feasible)", opt.candidates.len())).small());
+        ui.label(RichText::new(format!("Pareto points: {}", opt.pareto_indices.len())).small());
+        ui.label(RichText::new(format!("Wall time: {}", fmt_time(opt.wall_time))).small());
+        if let Some(reason) = &opt.stopped_reason {
+            ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
+        }
+        if let Some(bi) = opt.best_index
+            && let Some(c) = opt.candidates.get(bi)
+        {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Best: #{}", c.id)).strong().small());
+                if ui.small_button("Select").clicked() {
+                    self.selected_cand = Some(bi);
+                }
+            });
+            for (j, name) in opt.var_names.iter().enumerate() {
+                if let Some(&v) = c.params.get(j) {
+                    let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                    ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, u))).small());
+                }
+            }
+            for (k, name) in opt.obj_names.iter().enumerate() {
+                if let Some(&v) = c.objectives.get(k) {
+                    let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                    ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, u))).small());
+                }
+            }
         }
     }
 
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        opt: Option<&OptimizationResult>,
-        mc: Option<&MonteCarloResult>,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
         topopt: Option<&TopOptStudyResult>,
     ) -> Option<DesignSpaceAction> {
         let mut action = None;
-        if opt.is_none() && mc.is_none() && topopt.is_none() {
+        if opt_results.is_empty() && mc_results.is_empty() && topopt.is_none() {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
@@ -354,14 +488,28 @@ impl DesignSpaceView {
             return None;
         }
 
+        // Validate case selectors against current results
+        if opt_results.len() > 1 {
+            if let Some(ci) = self.opt_case_sel
+                && !opt_results.iter().any(|r| r.case == ci)
+            {
+                self.opt_case_sel = None;
+            }
+        }
+        if !mc_results.is_empty() && !mc_results.iter().any(|m| m.case == self.mc_case_sel) {
+            self.mc_case_sel = mc_results[0].case;
+        }
+
         // Auto-switch away from unavailable sub-tabs
+        let has_opt = !opt_results.is_empty();
+        let has_mc = !mc_results.is_empty();
         let tab_ok = |t: DsTab| match t {
-            DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => opt.is_some(),
-            DsTab::Sensitivity | DsTab::MonteCarlo => mc.is_some(),
+            DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => has_opt,
+            DsTab::Sensitivity | DsTab::MonteCarlo => has_mc,
             DsTab::TopologyMorph => topopt.is_some(),
         };
         if !tab_ok(self.tab) {
-            self.tab = if opt.is_some() {
+            self.tab = if has_opt {
                 DsTab::Convergence
             } else if topopt.is_some() {
                 DsTab::TopologyMorph
@@ -369,6 +517,118 @@ impl DesignSpaceView {
                 DsTab::MonteCarlo
             };
         }
+
+        let dark = ui.visuals().dark_mode;
+
+        // Multi-case pill bar for Optimization / DOE results
+        if opt_results.len() > 1
+            && matches!(
+                self.tab,
+                DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface
+            )
+        {
+            let mut pick_case: Option<Option<usize>> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Case:").small().strong().weak());
+                let all_sel = self.opt_case_sel.is_none();
+                if ui
+                    .selectable_label(all_sel, format!("All Cases ({})", opt_results.len()))
+                    .on_hover_text("Compare all optimization cases side by side with overlaid plots")
+                    .clicked()
+                    && !all_sel
+                {
+                    pick_case = Some(None);
+                }
+                for (i, r) in opt_results.iter().enumerate() {
+                    let sel = self.opt_case_sel == Some(r.case);
+                    let col = theme::series_line(i, dark);
+                    let lbl = opt_case_label(r);
+                    let n_feas = r
+                        .candidates
+                        .iter()
+                        .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                        .count();
+                    let resp = ui
+                        .add(egui::Button::selectable(
+                            sel,
+                            (RichText::new("●").color(col), RichText::new(lbl)),
+                        ))
+                        .on_hover_text(format!(
+                            "{} · {n_feas}/{} feasible · {}",
+                            r.method_used,
+                            r.candidates.len(),
+                            fmt_time(r.wall_time),
+                        ));
+                    if resp.clicked() && !sel {
+                        pick_case = Some(Some(i));
+                    }
+                }
+            });
+            if let Some(choice) = pick_case {
+                match choice {
+                    None => {
+                        self.opt_case_sel = None;
+                    }
+                    Some(idx) => {
+                        self.select_opt_case(opt_results[idx].as_ref());
+                    }
+                }
+            }
+            ui.separator();
+        }
+
+        // Multi-case pill bar for Monte Carlo UQ results
+        if mc_results.len() > 1 && matches!(self.tab, DsTab::MonteCarlo | DsTab::Sensitivity) {
+            let mut pick_mc: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("MC Case:").small().strong().weak());
+                for (i, m) in mc_results.iter().enumerate() {
+                    let sel = self.mc_case_sel == m.case;
+                    let col = theme::series_line(i, dark);
+                    let lbl = mc_case_label(m);
+                    let resp = ui
+                        .add(egui::Button::selectable(
+                            sel,
+                            (RichText::new("●").color(col), RichText::new(lbl)),
+                        ))
+                        .on_hover_text(format!(
+                            "n={} ({} feasible) · Pf={:.3}% · β={}",
+                            m.samples_x.len(),
+                            m.n_feasible,
+                            m.pf * 100.0,
+                            fmt2(m.reliability_beta),
+                        ));
+                    if resp.clicked() && !sel {
+                        pick_mc = Some(m.case);
+                    }
+                }
+            });
+            if let Some(ci) = pick_mc {
+                self.mc_case_sel = ci;
+                self.mc_kpi = 0;
+                self.mc_band = 0;
+            }
+            ui.separator();
+        }
+
+        // Resolve active opt / mc after any pill click
+        let compare_opt = opt_results.len() > 1 && self.opt_case_sel.is_none();
+        let active_opt: Option<&OptimizationResult> = if opt_results.len() <= 1 {
+            opt_results.first().map(|r| r.as_ref())
+        } else {
+            match self.opt_case_sel {
+                Some(ci) => opt_results.iter().find(|r| r.case == ci).map(|r| r.as_ref()),
+                None => opt_results.first().map(|r| r.as_ref()),
+            }
+        };
+        let active_mc: Option<&MonteCarloResult> = mc_results
+            .iter()
+            .find(|m| m.case == self.mc_case_sel)
+            .or_else(|| mc_results.first())
+            .map(|m| m.as_ref());
+
+        let single_case_opt_tab = matches!(self.tab, DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface);
+        let show_single_opt_controls = !compare_opt || single_case_opt_tab;
 
         ui.horizontal_wrapped(|ui| {
             for t in DsTab::ALL {
@@ -379,7 +639,7 @@ impl DesignSpaceView {
                     self.tab = t;
                 }
             }
-            if let Some(opt) = opt {
+            if show_single_opt_controls && let Some(opt) = active_opt {
                 ui.separator();
                 if ui
                     .add(icons::button(icons::ui::CUBE, "3D Explorer"))
@@ -432,9 +692,23 @@ impl DesignSpaceView {
         }
         ui.separator();
 
-        // Direct Action Bar when a candidate is selected in opt_result
-        if self.tab != DsTab::TopologyMorph
-            && let Some(opt) = opt
+        // Helper banner on single-case optimization tabs when "All Cases" is active
+        if compare_opt && single_case_opt_tab && let Some(opt) = active_opt {
+            ui.label(
+                RichText::new(format!(
+                    "Showing {} — pick a case above to switch.",
+                    opt_case_label(opt)
+                ))
+                .small()
+                .weak(),
+            );
+            ui.add_space(2.0);
+        }
+
+        // Direct Action Bar when a candidate is selected in the active opt_result
+        if show_single_opt_controls
+            && !matches!(self.tab, DsTab::TopologyMorph | DsTab::MonteCarlo | DsTab::Sensitivity)
+            && let Some(opt) = active_opt
             && let Some(idx) = self.selected_cand
             && let Some(cand) = opt.candidates.get(idx)
         {
@@ -444,32 +718,52 @@ impl DesignSpaceView {
 
         match self.tab {
             DsTab::Convergence => {
-                if let Some(opt) = opt {
-                    self.show_convergence(ui, opt, mc);
+                if compare_opt {
+                    self.show_convergence_compare(ui, opt_results);
+                } else if let Some(opt) = active_opt {
+                    let matching_mc = mc_results
+                        .iter()
+                        .find(|m| m.case == opt.case)
+                        .map(|m| m.as_ref())
+                        .or_else(|| mc_results.first().filter(|_| mc_results.len() == 1).map(|m| m.as_ref()));
+                    self.show_convergence(ui, opt, matching_mc);
                 }
             }
             DsTab::Pareto => {
-                if let Some(opt) = opt {
+                if compare_opt {
+                    self.show_pareto_compare(ui, opt_results);
+                } else if let Some(opt) = active_opt {
                     self.show_pareto(ui, opt);
                 }
             }
             DsTab::Parallel => {
-                if let Some(opt) = opt {
+                if let Some(opt) = active_opt {
                     self.show_parallel(ui, opt);
                 }
             }
             DsTab::PairMatrix => {
-                if let Some(opt) = opt {
+                if let Some(opt) = active_opt {
                     self.show_pair_matrix(ui, opt);
                 }
             }
             DsTab::Sensitivity => {
-                if let Some(mc) = mc {
+                if let Some(mc) = active_mc {
+                    if mc_results.len() > 1 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Showing {} — pick an MC case above to switch.",
+                                mc_case_label(mc)
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(2.0);
+                    }
                     self.show_sensitivity(ui, mc);
                 }
             }
             DsTab::ResponseSurface => {
-                if let Some(opt) = opt {
+                if let Some(opt) = active_opt {
                     self.show_response_surface(ui, opt);
                 }
             }
@@ -479,8 +773,8 @@ impl DesignSpaceView {
                 }
             }
             DsTab::MonteCarlo => {
-                if let Some(mc) = mc {
-                    self.show_monte_carlo(ui, mc);
+                if let Some(mc) = active_mc {
+                    self.show_monte_carlo(ui, mc_results, mc);
                 }
             }
         }
@@ -549,17 +843,536 @@ impl DesignSpaceView {
                     }
                     ui.separator();
                     if ui.button("Apply Design to Model").on_hover_text("Write this candidate's design variables into Case Setup (undoable)").clicked() {
-                        action = Some(DesignSpaceAction::ApplyToModel(idx));
+                        action = Some(DesignSpaceAction::ApplyToModel { case: opt.case, cand: idx });
                     }
                     if ui.button("Add as Case").on_hover_text("Append a new case in Case Setup with these design parameters").clicked() {
-                        action = Some(DesignSpaceAction::AddAsCase(idx));
+                        action = Some(DesignSpaceAction::AddAsCase { case: opt.case, cand: idx });
                     }
                     if ui.button("Inspect Full 3D/CFD Results").on_hover_text("Re-run this single design with full 3D animation, fields, and CFD outputs").clicked() {
-                        action = Some(DesignSpaceAction::InspectFull(idx));
+                        action = Some(DesignSpaceAction::InspectFull { case: opt.case, cand: idx });
                     }
                 });
             });
         action
+    }
+
+    // ----------------------------------------------------------------------- Multi-Case Comparison
+
+    fn show_convergence_compare(&mut self, ui: &mut egui::Ui, opt_results: &[Arc<OptimizationResult>]) {
+        let dark = ui.visuals().dark_mode;
+        let total_evals: usize = opt_results.iter().map(|r| r.candidates.len()).sum();
+        let total_feas: usize = opt_results
+            .iter()
+            .flat_map(|r| r.candidates.iter())
+            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+            .count();
+        let total_wall: f64 = opt_results.iter().map(|r| r.wall_time).sum();
+
+        egui::ScrollArea::vertical().id_salt("ds_conv_cmp_scroll").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                stat_card(ui, "Cases", &opt_results.len().to_string(), "multi-case comparison");
+                stat_card(
+                    ui,
+                    "Total Evaluations",
+                    &total_evals.to_string(),
+                    &format!("{total_feas} feasible across all cases"),
+                );
+                stat_card(ui, "Total Wall Time", &fmt_time(total_wall), "sum across cases");
+            });
+            ui.add_space(8.0);
+
+            self.show_opt_comparison_table(ui, opt_results);
+            ui.add_space(10.0);
+
+            let any_conv = opt_results
+                .iter()
+                .any(|r| r.convergence.iter().any(|(_, y)| y.is_finite()));
+            if any_conv {
+                let (obj0_name, obj0_unit) = opt_results
+                    .iter()
+                    .find_map(|r| {
+                        r.obj_names.first().map(|n| {
+                            let u = r.obj_units.first().map(|s| s.as_str()).unwrap_or("");
+                            (n.as_str(), u)
+                        })
+                    })
+                    .unwrap_or(("Objective", ""));
+                let ys = viewkit::UnitSel::get(ui.ctx(), obj0_unit);
+                let h = 300.0_f32.min((ui.available_height() * 0.5).max(200.0));
+                ui.label(RichText::new("Overlaid Convergence Curves").strong());
+                let mut plot = viewkit::with_legend(
+                    ui,
+                    viewkit::plot(("opt_conv_cmp_plot", opt_results.len(), &ys.shown)).height(h),
+                );
+                if self.reset {
+                    plot = plot.reset();
+                }
+                let resp = plot.show(ui, |pu| {
+                    let mut hv = viewkit::Hover::begin(pu, None);
+                    for (i, opt) in opt_results.iter().enumerate() {
+                        let pts: Vec<[f64; 2]> = opt
+                            .convergence
+                            .iter()
+                            .filter(|(_, y)| y.is_finite())
+                            .map(|&(id, y)| [id as f64, ys.v(y)])
+                            .collect();
+                        if pts.is_empty() {
+                            continue;
+                        }
+                        let col = theme::series_line(i, dark);
+                        let lbl = opt_case_label(opt);
+                        hv.line(pu, lbl, col, 2.2, LineStyle::Solid, &ys.shown, pts.clone());
+                        pu.points(Points::new("", pts).radius(3.2).color(col));
+                    }
+                    hv
+                });
+                resp.inner.paint(ui, &resp.transform, "Evaluation", "");
+                viewkit::axis_chips(
+                    ui,
+                    &resp.response,
+                    &resp.transform,
+                    Some(("Evaluation", "")),
+                    Some((obj0_name, obj0_unit)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No scalar convergence traces recorded across these cases.")
+                        .weak(),
+                );
+            }
+        });
+    }
+
+    fn show_opt_comparison_table(&mut self, ui: &mut egui::Ui, opt_results: &[Arc<OptimizationResult>]) {
+        let dark = ui.visuals().dark_mode;
+        ui.label(RichText::new("Multi-Case Optimization Comparison").strong());
+
+        // Union of objective (name, unit) across cases in order of first appearance.
+        let mut obj_cols: Vec<(String, String)> = Vec::new();
+        for opt in opt_results {
+            for (k, name) in opt.obj_names.iter().enumerate() {
+                if !obj_cols.iter().any(|(n, _)| n == name) {
+                    let u = opt.obj_units.get(k).cloned().unwrap_or_default();
+                    obj_cols.push((name.clone(), u));
+                }
+            }
+        }
+
+        // Best candidate per case (preferring best_index; noting feasibility).
+        let best_cands: Vec<Option<&Candidate>> = opt_results
+            .iter()
+            .map(|opt| opt.best_index.and_then(|bi| opt.candidates.get(bi)))
+            .collect();
+
+        // Determine per-objective highlight direction and best case index across feasible winners.
+        let mut best_case_for_obj: Vec<Option<usize>> = vec![None; obj_cols.len()];
+        for (oi, (obj_name, _)) in obj_cols.iter().enumerate() {
+            let mut votes_max = 0usize;
+            let mut votes_min = 0usize;
+            for (ci, opt) in opt_results.iter().enumerate() {
+                let Some(k) = opt.obj_names.iter().position(|n| n == obj_name) else {
+                    continue;
+                };
+                let Some(bc) = best_cands[ci] else { continue };
+                if !bc.feasible {
+                    continue;
+                }
+                let Some(&bv) = bc.objectives.get(k) else { continue };
+                if !bv.is_finite() {
+                    continue;
+                }
+                let mut fmin = f64::INFINITY;
+                let mut fmax = f64::NEG_INFINITY;
+                for c in &opt.candidates {
+                    if matches!(c.status, EvalStatus::Ok)
+                        && c.feasible
+                        && let Some(&v) = c.objectives.get(k)
+                        && v.is_finite()
+                    {
+                        fmin = fmin.min(v);
+                        fmax = fmax.max(v);
+                    }
+                }
+                if fmax - fmin > 1e-12 {
+                    if (fmax - bv).abs() < (bv - fmin).abs() {
+                        votes_max += 1;
+                    } else {
+                        votes_min += 1;
+                    }
+                }
+            }
+            let prefer_max = votes_max > votes_min;
+            let mut best_ci: Option<(usize, f64)> = None;
+            for (ci, opt) in opt_results.iter().enumerate() {
+                let Some(k) = opt.obj_names.iter().position(|n| n == obj_name) else {
+                    continue;
+                };
+                let Some(bc) = best_cands[ci] else { continue };
+                if !bc.feasible {
+                    continue;
+                }
+                let Some(&bv) = bc.objectives.get(k) else { continue };
+                if !bv.is_finite() {
+                    continue;
+                }
+                let better = match best_ci {
+                    None => true,
+                    Some((_, prev)) => {
+                        if prefer_max {
+                            bv > prev
+                        } else {
+                            bv < prev
+                        }
+                    }
+                };
+                if better {
+                    best_ci = Some((ci, bv));
+                }
+            }
+            best_case_for_obj[oi] = best_ci.map(|(ci, _)| ci);
+        }
+
+        let obj_sels: Vec<viewkit::UnitSel> = obj_cols
+            .iter()
+            .map(|(_, u)| viewkit::UnitSel::get(ui.ctx(), u))
+            .collect();
+
+        let mut inspect_idx: Option<usize> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("ds_opt_cmp_table_scroll")
+            .show(ui, |ui| {
+                egui::Grid::new("ds_opt_cmp_grid")
+                    .striped(true)
+                    .spacing([12.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Case").strong());
+                        ui.label(RichText::new("Method").strong());
+                        ui.label(RichText::new("Candidates").strong());
+                        for (oi, (name, _)) in obj_cols.iter().enumerate() {
+                            let shown_u = &obj_sels[oi].shown;
+                            let hdr = if shown_u.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{name} [{shown_u}]")
+                            };
+                            ui.label(RichText::new(hdr).strong());
+                        }
+                        ui.label(RichText::new("Best Design").strong());
+                        ui.label(RichText::new("Wall time").strong());
+                        ui.label("");
+                        ui.end_row();
+
+                        for (i, opt) in opt_results.iter().enumerate() {
+                            let col = theme::series_line(i, dark);
+                            let lbl = opt_case_label(opt);
+                            let n_ok = opt
+                                .candidates
+                                .iter()
+                                .filter(|c| matches!(c.status, EvalStatus::Ok))
+                                .count();
+                            let n_feas = opt
+                                .candidates
+                                .iter()
+                                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                                .count();
+                            let n_fail = opt.candidates.len().saturating_sub(n_ok);
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("●").color(col));
+                                ui.label(RichText::new(lbl).strong());
+                            });
+                            ui.label(&opt.method_used);
+                            let cand_txt = format!("{n_feas} / {}", opt.candidates.len());
+                            let cand_resp = if n_feas == 0 {
+                                ui.colored_label(theme::warn(dark), cand_txt)
+                            } else {
+                                ui.label(RichText::new(cand_txt).monospace())
+                            };
+                            cand_resp.on_hover_text(format!(
+                                "{n_ok} ok · {n_feas} feasible · {n_fail} failed · {} Pareto",
+                                opt.pareto_indices.len()
+                            ));
+
+                            let bc = best_cands[i];
+                            for (oi, (obj_name, _)) in obj_cols.iter().enumerate() {
+                                let us = &obj_sels[oi];
+                                if let Some(k) = opt.obj_names.iter().position(|n| n == obj_name)
+                                    && let Some(c) = bc
+                                    && let Some(&v) = c.objectives.get(k)
+                                    && v.is_finite()
+                                {
+                                    let val_str = fmt_unit(us.v(v), &us.shown);
+                                    if c.feasible {
+                                        if best_case_for_obj[oi] == Some(i) {
+                                            ui.colored_label(
+                                                theme::success(dark),
+                                                RichText::new(val_str).monospace().strong(),
+                                            )
+                                            .on_hover_text("Best feasible value across cases");
+                                        } else {
+                                            ui.label(RichText::new(val_str).monospace());
+                                        }
+                                    } else {
+                                        ui.colored_label(
+                                            theme::warn(dark),
+                                            RichText::new(format!("{val_str}*")).monospace(),
+                                        )
+                                        .on_hover_text("Best infeasible candidate (no feasible design found)");
+                                    }
+                                } else {
+                                    ui.label(RichText::new("–").weak());
+                                }
+                            }
+
+                            if let Some(c) = bc {
+                                let parts: Vec<String> = opt
+                                    .var_names
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(j, n)| {
+                                        c.params.get(j).map(|&v| {
+                                            let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                                            let us = viewkit::UnitSel::get(ui.ctx(), u);
+                                            format!("{n}={}", fmt_unit(us.v(v), &us.shown))
+                                        })
+                                    })
+                                    .collect();
+                                let full = parts.join(", ");
+                                let short = if parts.len() > 3 {
+                                    format!("{}, …", parts[..3].join(", "))
+                                } else {
+                                    full.clone()
+                                };
+                                let resp = ui.label(RichText::new(short).small().monospace());
+                                if parts.len() > 3 {
+                                    resp.on_hover_text(full);
+                                }
+                            } else {
+                                ui.label(RichText::new("–").weak());
+                            }
+
+                            ui.label(RichText::new(fmt_time(opt.wall_time)).monospace());
+                            if ui
+                                .small_button("Inspect")
+                                .on_hover_text("Jump to this case's full Design Space view")
+                                .clicked()
+                            {
+                                inspect_idx = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        if let Some(i) = inspect_idx {
+            self.select_opt_case(opt_results[i].as_ref());
+        }
+    }
+
+    fn show_pareto_compare(&mut self, ui: &mut egui::Ui, opt_results: &[Arc<OptimizationResult>]) {
+        let Some(ref_opt) = opt_results
+            .iter()
+            .find(|r| Self::axis_count(r) > 0 && !r.candidates.is_empty())
+            .map(|r| r.as_ref())
+        else {
+            viewkit::empty_state(
+                ui,
+                icons::ui::CHART,
+                "No Pareto Candidates",
+                "Evaluate designs to compare Pareto fronts across cases.",
+            );
+            return;
+        };
+        let n_axes = Self::axis_count(ref_opt);
+        self.pareto_x = self.pareto_x.min(n_axes - 1);
+        self.pareto_y = self.pareto_y.min(n_axes - 1);
+
+        let dark = ui.visuals().dark_mode;
+        let mut jump_to: Option<(usize, usize)> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("ds_pareto_cmp_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let axis_text = |i: usize| {
+                        let (n, u) = Self::axis_label(ref_opt, i);
+                        if u.is_empty() { n } else { format!("{n} [{u}]") }
+                    };
+                    ui.label("X:");
+                    egui::ComboBox::from_id_salt("pareto_cmp_x")
+                        .selected_text(axis_text(self.pareto_x))
+                        .show_ui(ui, |ui| {
+                            for i in 0..n_axes {
+                                ui.selectable_value(&mut self.pareto_x, i, axis_text(i));
+                            }
+                        });
+                    ui.label("Y:");
+                    egui::ComboBox::from_id_salt("pareto_cmp_y")
+                        .selected_text(axis_text(self.pareto_y))
+                        .show_ui(ui, |ui| {
+                            for i in 0..n_axes {
+                                ui.selectable_value(&mut self.pareto_y, i, axis_text(i));
+                            }
+                        });
+                    ui.checkbox(&mut self.pareto_cmp_show_all, "Show Non-Pareto Feasible");
+                    ui.label(
+                        RichText::new("Click any point to inspect that case & candidate")
+                            .small()
+                            .weak(),
+                    );
+                });
+
+                let (x_name, x_unit) = Self::axis_label(ref_opt, self.pareto_x);
+                let (y_name, y_unit) = Self::axis_label(ref_opt, self.pareto_y);
+                let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
+                let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
+
+                let mut hit_pts: Vec<(usize, usize, [f64; 2])> = Vec::new();
+                struct CaseParetoSeries {
+                    label: String,
+                    color: Color32,
+                    pareto_line: Vec<[f64; 2]>,
+                    pareto_pts: Vec<[f64; 2]>,
+                    feas_non_p: Vec<[f64; 2]>,
+                }
+                let mut series: Vec<CaseParetoSeries> = Vec::with_capacity(opt_results.len());
+                for (ci, opt) in opt_results.iter().enumerate() {
+                    let col = theme::series_line(ci, dark);
+                    let lbl = opt_case_label(opt);
+                    let mut pareto_pts = Vec::new();
+                    let mut feas_non_p = Vec::new();
+                    for (idx, c) in opt.candidates.iter().enumerate() {
+                        if !matches!(c.status, EvalStatus::Ok) || !c.feasible {
+                            continue;
+                        }
+                        let rx = axis_value_matched(opt, c, self.pareto_x, ref_opt);
+                        let ry = axis_value_matched(opt, c, self.pareto_y, ref_opt);
+                        if !rx.is_finite() || !ry.is_finite() {
+                            continue;
+                        }
+                        let pt = [xs.v(rx), ys.v(ry)];
+                        if opt.pareto_indices.contains(&idx) {
+                            pareto_pts.push(pt);
+                            hit_pts.push((ci, idx, pt));
+                        } else {
+                            feas_non_p.push(pt);
+                            if self.pareto_cmp_show_all || opt.pareto_indices.is_empty() {
+                                hit_pts.push((ci, idx, pt));
+                            }
+                        }
+                    }
+                    let mut pareto_line = pareto_pts.clone();
+                    pareto_line.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    series.push(CaseParetoSeries {
+                        label: lbl,
+                        color: col,
+                        pareto_line,
+                        pareto_pts,
+                        feas_non_p,
+                    });
+                }
+
+                let h = ui.available_height().max(280.0);
+                let mut plot = viewkit::with_legend(
+                    ui,
+                    viewkit::plot((
+                        "opt_pareto_cmp_plot",
+                        opt_results.len(),
+                        self.pareto_x,
+                        self.pareto_y,
+                        &xs.shown,
+                        &ys.shown,
+                    ))
+                    .height(h),
+                );
+                if self.reset {
+                    plot = plot.reset();
+                }
+                let resp = plot.show(ui, |pu| {
+                    viewkit::axis_input(pu, [true, true]);
+                    for s in series {
+                        if self.pareto_cmp_show_all && !s.feas_non_p.is_empty() {
+                            pu.points(
+                                Points::new("", s.feas_non_p.clone())
+                                    .shape(MarkerShape::Circle)
+                                    .radius(3.2)
+                                    .color(s.color.gamma_multiply(0.45)),
+                            );
+                        }
+                        if s.pareto_line.len() >= 2 {
+                            pu.line(Line::new(s.label, s.pareto_line).color(s.color).width(2.0));
+                            pu.points(
+                                Points::new("", s.pareto_pts)
+                                    .shape(MarkerShape::Diamond)
+                                    .radius(5.5)
+                                    .color(s.color),
+                            );
+                        } else if !s.pareto_pts.is_empty() {
+                            pu.points(
+                                Points::new(s.label, s.pareto_pts)
+                                    .shape(MarkerShape::Diamond)
+                                    .radius(5.5)
+                                    .color(s.color),
+                            );
+                        } else if !s.feas_non_p.is_empty() {
+                            pu.points(
+                                Points::new(s.label, s.feas_non_p)
+                                    .shape(MarkerShape::Circle)
+                                    .radius(4.0)
+                                    .color(s.color),
+                            );
+                        }
+                    }
+                });
+
+                let frame = *resp.transform.frame();
+                let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
+                let nearest = ptr.and_then(|p| {
+                    hit_pts
+                        .iter()
+                        .map(|&(ci, idx, pt)| {
+                            let s = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                            (ci, idx, s.distance(p))
+                        })
+                        .filter(|(_, _, d)| *d <= 18.0)
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(ci, idx, _)| (ci, idx))
+                });
+                if resp.response.clicked()
+                    && !resp.response.dragged()
+                    && let Some((ci, idx)) = nearest
+                {
+                    jump_to = Some((ci, idx));
+                }
+                if let Some((ci, idx)) = nearest
+                    && let Some(p) = ptr
+                    && let Some(opt) = opt_results.get(ci)
+                    && let Some(c) = opt.candidates.get(idx)
+                {
+                    let txt = format!(
+                        "[{}]\n{}",
+                        opt_case_label(opt),
+                        format_candidate_tooltip(ui.ctx(), opt, idx, c)
+                    );
+                    viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
+                }
+
+                viewkit::axis_chips(
+                    ui,
+                    &resp.response,
+                    &resp.transform,
+                    Some((&x_name, &x_unit)),
+                    Some((&y_name, &y_unit)),
+                );
+            });
+
+        if let Some((ci, idx)) = jump_to
+            && let Some(opt) = opt_results.get(ci)
+        {
+            self.select_opt_case(opt.as_ref());
+            self.selected_cand = Some(idx);
+        }
     }
 
     // --------------------------------------------------------------------------------- Convergence
@@ -604,7 +1417,7 @@ impl DesignSpaceView {
                     .collect();
                 let h = 280.0_f32.min((ui.available_height() * 0.45).max(180.0));
                 let col = theme::accent(dark);
-                let mut plot = viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", &ys.shown)).height(h));
+                let mut plot = viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", opt.case, &ys.shown)).height(h));
                 if self.reset {
                     plot = plot.reset();
                 }
@@ -899,7 +1712,7 @@ impl DesignSpaceView {
         let sel_col = theme::error(dark);
 
         let has_colorbar = c_max > c_min && c_min.is_finite() && c_max.is_finite();
-        let mut plot = viewkit::plot(("opt_pareto_plot", self.pareto_x, self.pareto_y, &xs.shown, &ys.shown)).height(h);
+        let mut plot = viewkit::plot(("opt_pareto_plot", opt.case, self.pareto_x, self.pareto_y, &xs.shown, &ys.shown)).height(h);
         if self.reset {
             plot = plot.reset();
         }
@@ -1514,7 +2327,7 @@ impl DesignSpaceView {
                     let names_x = names.clone();
                     let mut plot = viewkit::with_legend(
                         ui,
-                        viewkit::plot(("ds_sobol", self.mc_kpi))
+                        viewkit::plot(("ds_sobol", mc.case, self.mc_kpi))
                             .width(w)
                             .height(plot_h)
                             .x_axis_formatter(move |m, _| {
@@ -1896,7 +2709,7 @@ impl DesignSpaceView {
 
             let col = theme::accent(dark);
             let band_col = col.gamma_multiply(0.14);
-            let mut plot = viewkit::with_legend(ui, viewkit::plot(("rs_1d", rs_obj, rs_x, &xs.shown, &ys.shown)).height(h));
+            let mut plot = viewkit::with_legend(ui, viewkit::plot(("rs_1d", opt.case, rs_obj, rs_x, &xs.shown, &ys.shown)).height(h));
             if self.reset {
                 plot = plot.reset();
             }
@@ -1967,7 +2780,7 @@ impl DesignSpaceView {
                 [xs.v(hi[rs_x]), ys.v(hi[rs_y])],
             ];
 
-            let mut plot = viewkit::plot(("rs_2d", rs_obj, rs_x, rs_y, &xs.shown, &ys.shown)).height(h);
+            let mut plot = viewkit::plot(("rs_2d", opt.case, rs_obj, rs_x, rs_y, &xs.shown, &ys.shown)).height(h);
             if self.reset {
                 plot = plot.reset();
             }
@@ -2071,9 +2884,133 @@ impl DesignSpaceView {
 
     // --------------------------------------------------------------------------------- Monte Carlo
 
-    fn show_monte_carlo(&mut self, ui: &mut egui::Ui, mc: &MonteCarloResult) {
+    fn show_mc_comparison_table(&mut self, ui: &mut egui::Ui, mc_results: &[Arc<MonteCarloResult>]) {
+        let dark = ui.visuals().dark_mode;
+        let mut kpi_cols: Vec<(String, String)> = Vec::new();
+        for mc in mc_results {
+            for s in &mc.stats {
+                if !kpi_cols.iter().any(|(n, _)| n == &s.name) {
+                    kpi_cols.push((s.name.clone(), s.unit.clone()));
+                }
+            }
+        }
+        let kpi_sels: Vec<viewkit::UnitSel> = kpi_cols
+            .iter()
+            .map(|(_, u)| viewkit::UnitSel::get(ui.ctx(), u))
+            .collect();
+        let best_pf_ci = mc_results
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.pf.is_finite())
+            .min_by(|(_, a), (_, b)| a.pf.total_cmp(&b.pf))
+            .map(|(i, _)| i);
+
+        let mut pick_mc: Option<usize> = None;
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Multi-Case Monte Carlo Summary ({} cases)", mc_results.len())).strong(),
+        )
+        .id_salt("ds_mc_cmp_hdr")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("ds_mc_cmp_scroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("ds_mc_cmp_grid")
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Case").strong());
+                            ui.label(RichText::new("Samples").strong());
+                            ui.label(RichText::new("Pf").strong());
+                            ui.label(RichText::new("Reliability β").strong());
+                            for (ki, (name, _)) in kpi_cols.iter().enumerate() {
+                                let shown_u = &kpi_sels[ki].shown;
+                                let hdr = if shown_u.is_empty() {
+                                    format!("{name} (mean ± σ)")
+                                } else {
+                                    format!("{name} [{shown_u}]")
+                                };
+                                ui.label(RichText::new(hdr).strong());
+                            }
+                            ui.label(RichText::new("Wall time").strong());
+                            ui.label("");
+                            ui.end_row();
+
+                            for (i, mc) in mc_results.iter().enumerate() {
+                                let col = theme::series_line(i, dark);
+                                let lbl = mc_case_label(mc);
+                                let is_active = self.mc_case_sel == mc.case;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("●").color(col));
+                                    if ui.selectable_label(is_active, RichText::new(lbl).strong()).clicked() && !is_active {
+                                        pick_mc = Some(mc.case);
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("{} ({} feas)", mc.samples_x.len(), mc.n_feasible))
+                                        .monospace(),
+                                );
+                                let pf_txt = format!("{:.3}%", mc.pf * 100.0);
+                                if best_pf_ci == Some(i) {
+                                    ui.colored_label(theme::success(dark), RichText::new(pf_txt).monospace().strong())
+                                        .on_hover_text("Lowest failure probability across cases");
+                                } else {
+                                    ui.label(RichText::new(pf_txt).monospace());
+                                }
+                                ui.label(RichText::new(fmt2(mc.reliability_beta)).monospace());
+                                for (ki, (name, _)) in kpi_cols.iter().enumerate() {
+                                    if let Some(s) = mc.stats.iter().find(|s| &s.name == name) {
+                                        let us = &kpi_sels[ki];
+                                        let mean_s = fmt_unit(us.v(s.mean), &us.shown);
+                                        let std_s = fmt2(s.std * us.a.abs());
+                                        ui.label(RichText::new(format!("{mean_s} ± {std_s}")).monospace());
+                                    } else {
+                                        ui.label(RichText::new("–").weak());
+                                    }
+                                }
+                                ui.label(RichText::new(fmt_time(mc.wall_time)).monospace());
+                                if is_active {
+                                    ui.label(RichText::new("Active").small().weak());
+                                } else if ui.small_button("Inspect").clicked() {
+                                    pick_mc = Some(mc.case);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+
+        if let Some(ci) = pick_mc {
+            self.mc_case_sel = ci;
+            self.mc_kpi = 0;
+            self.mc_band = 0;
+        }
+    }
+
+    fn show_monte_carlo(
+        &mut self,
+        ui: &mut egui::Ui,
+        mc_results: &[Arc<MonteCarloResult>],
+        mc: &MonteCarloResult,
+    ) {
         let dark = ui.visuals().dark_mode;
         egui::ScrollArea::vertical().id_salt("ds_mc_scroll").show(ui, |ui| {
+            let mc = if mc_results.len() > 1 {
+                self.show_mc_comparison_table(ui, mc_results);
+                let active = mc_results
+                    .iter()
+                    .find(|m| m.case == self.mc_case_sel)
+                    .or_else(|| mc_results.first())
+                    .map(|m| m.as_ref())
+                    .unwrap_or(mc);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new(format!("Detailed Distributions — {}", mc_case_label(active))).strong());
+                ui.add_space(4.0);
+                active
+            } else {
+                mc
+            };
             // Reliability & summary cards
             ui.horizontal_wrapped(|ui| {
                 stat_card(
@@ -2156,7 +3093,7 @@ impl DesignSpaceView {
                                 )
                             })
                             .collect();
-                        let mut plot = viewkit::plot(("mc_hist", self.mc_kpi, &xs.shown)).width(w).height(plot_h);
+                        let mut plot = viewkit::plot(("mc_hist", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
                         if self.reset {
                             plot = plot.reset();
                         }
@@ -2186,7 +3123,7 @@ impl DesignSpaceView {
                             .enumerate()
                             .map(|(i, &v)| [xs.v(v), (i as f64 + 0.5) / n.max(1) as f64])
                             .collect();
-                        let mut plot = viewkit::plot(("mc_cdf", self.mc_kpi, &xs.shown)).width(w).height(plot_h);
+                        let mut plot = viewkit::plot(("mc_cdf", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
                         if self.reset {
                             plot = plot.reset();
                         }
@@ -2250,7 +3187,7 @@ impl DesignSpaceView {
                     let col = theme::accent(dark);
                     let c_outer = col.gamma_multiply(0.12);
                     let c_inner = col.gamma_multiply(0.22);
-                    let mut plot = viewkit::with_legend(ui, viewkit::plot(("mc_band_plot", self.mc_band, &ys.shown)).height(260.0));
+                    let mut plot = viewkit::with_legend(ui, viewkit::plot(("mc_band_plot", mc.case, self.mc_band, &ys.shown)).height(260.0));
                     if self.reset {
                         plot = plot.reset();
                     }
@@ -2285,6 +3222,80 @@ impl DesignSpaceView {
             }
         });
     }
+}
+
+fn opt_case_label(opt: &OptimizationResult) -> String {
+    if !opt.case_name.trim().is_empty() {
+        opt.case_name.clone()
+    } else {
+        format!("Case {}", opt.case + 1)
+    }
+}
+
+fn mc_case_label(mc: &MonteCarloResult) -> String {
+    if !mc.case_name.trim().is_empty() {
+        mc.case_name.clone()
+    } else {
+        format!("Case {}", mc.case + 1)
+    }
+}
+
+fn render_mc_tree_details(ui: &mut egui::Ui, mc: &MonteCarloResult) {
+    ui.label(
+        RichText::new(format!(
+            "Samples: {} ({} feasible, {} failed)",
+            mc.samples_x.len(),
+            mc.n_feasible,
+            mc.n_failed
+        ))
+        .small(),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Pf: {:.3}% (95% CI [{:.3}%, {:.3}%])",
+            mc.pf * 100.0,
+            mc.pf_ci95[0] * 100.0,
+            mc.pf_ci95[1] * 100.0
+        ))
+        .small(),
+    );
+    if let Some(pf_p) = mc.pf_pessimistic {
+        ui.label(RichText::new(format!("Pessimistic Pf: {:.3}%", pf_p * 100.0)).small());
+    }
+    ui.label(RichText::new(format!("Reliability β: {}", fmt2(mc.reliability_beta))).small());
+    ui.label(RichText::new(format!("Wall time: {}", fmt_time(mc.wall_time))).small());
+    if let Some(reason) = &mc.stopped_reason {
+        ui.label(RichText::new(format!("Stopped: {reason}")).small().weak());
+    }
+    for s in &mc.stats {
+        ui.label(RichText::new(format!("  {}: {} ± {}", s.name, fmt_unit(s.mean, &s.unit), fmt2(s.std))).small());
+    }
+}
+
+fn axis_value_matched(
+    opt: &OptimizationResult,
+    cand: &Candidate,
+    ref_idx: usize,
+    ref_opt: &OptimizationResult,
+) -> f64 {
+    let ref_no = ref_opt.obj_names.len();
+    let ref_nv = ref_opt.var_names.len();
+    if ref_idx < ref_no {
+        let name = &ref_opt.obj_names[ref_idx];
+        if let Some(k) = opt.obj_names.iter().position(|n| n == name) {
+            return cand.objectives.get(k).copied().unwrap_or(f64::NAN);
+        }
+        return cand.objectives.get(ref_idx).copied().unwrap_or(f64::NAN);
+    }
+    if ref_idx - ref_no < ref_nv {
+        let vi = ref_idx - ref_no;
+        let name = &ref_opt.var_names[vi];
+        if let Some(j) = opt.var_names.iter().position(|n| n == name) {
+            return cand.params.get(j).copied().unwrap_or(f64::NAN);
+        }
+        return cand.params.get(vi).copied().unwrap_or(f64::NAN);
+    }
+    cand.max_violation
 }
 
 fn draw_surrogate_diag(ui: &mut egui::Ui, grid_id: &str, diag: &[&SurrogateDiagnostics], dark: bool) {

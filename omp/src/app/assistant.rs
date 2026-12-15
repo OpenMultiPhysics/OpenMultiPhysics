@@ -1551,16 +1551,12 @@ impl Assistant {
             .collect();
         let mut pick: Option<String> = None;
         let scroll_h = ui.available_height().max(80.0);
-        let mut sa = egui::ScrollArea::vertical()
+        let sa = egui::ScrollArea::vertical()
             .id_salt(("chat", chat_id))
             .max_height(scroll_h)
             .min_scrolled_height(scroll_h)
             .auto_shrink([false, false])
             .stick_to_bottom(chat.stick);
-        if chat.jump_bottom {
-            sa = sa.vertical_scroll_offset(f32::MAX);
-            chat.jump_bottom = false;
-        }
         let scroll_out = sa.show(ui, |ui| {
             if chat.history.is_empty() {
                 ui.add_space(8.0);
@@ -1633,6 +1629,10 @@ impl Assistant {
                     ui.spinner();
                     ui.label(RichText::new(&chat.status).weak());
                 });
+            }
+            if chat.jump_bottom {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                chat.jump_bottom = false;
             }
         });
         // Detect upward user scroll to unlock stick_to_bottom; re-lock when returned to bottom.

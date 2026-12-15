@@ -384,9 +384,9 @@ impl FlowView {
         }
     }
 
-    /// Color range of the cylinder gas for the field (None: no cylinders, or the field has no value in a cylinder).
+    /// Color range of the cylinder / rotary gas for the field (None: no cylinders/rotors, or the field has no value).
     fn cyl_range(&mut self, l: &FlowLayout, frames: &[FlowFrame], fr: usize) -> Option<(f32, f32)> {
-        if l.cyls.is_empty() {
+        if l.cyls.is_empty() && l.rotors.is_empty() {
             return None;
         }
         let f = self.field;
@@ -398,6 +398,14 @@ impl FlowView {
                     if let Some(v) = vol_val(f, x, cy.vol, &c.mean_vol).filter(|v| v.is_finite()) {
                         lo = lo.min(v);
                         hi = hi.max(v);
+                    }
+                }
+                for ro in &l.rotors {
+                    for &vi in &ro.vols {
+                        if let Some(v) = vol_val(f, x, vi, &c.mean_vol).filter(|v| v.is_finite()) {
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
                     }
                 }
             }
@@ -469,8 +477,8 @@ impl FlowView {
             self.scale.global_range = self.global_range;
             self.scale.manual = false;
         }
-        if !l.cyls.is_empty() {
-            ui.checkbox(&mut self.cyl_own, "cylinders on their own color range").on_hover_text("Cylinder gas is colored on its own scale (legend at the bottom right): combustion pressures and temperatures would otherwise saturate the pipe range; off: the same scale as the pipes");
+        if !l.cyls.is_empty() || !l.rotors.is_empty() {
+            ui.checkbox(&mut self.cyl_own, "cylinders on their own color range").on_hover_text("Cylinder/rotor gas is colored on its own scale (legend at the bottom right): combustion pressures and temperatures would otherwise saturate the pipe range; off: the same scale as the pipes");
         }
         if l.pipes.iter().any(|p| p.outline.is_some()) {
             ui.horizontal_wrapped(|ui| {
@@ -520,6 +528,13 @@ impl FlowView {
         for cy in &l.cyls {
             if self.qs.node(ui, np + cy.vol, &format!("{} (cylinder)", cy.comp), sel == Some(np + cy.vol), &|| qtys(r, l, np + cy.vol)) {
                 self.comp = Some((true, cy.vol));
+                self.pipe = None;
+                self.extra_comp = None;
+            }
+        }
+        for ro in &l.rotors {
+            if self.qs.node(ui, np + ro.vols[0], &format!("{} (rotary rotor)", ro.comp), sel == Some(np + ro.vols[0]), &|| qtys(r, l, np + ro.vols[0])) {
+                self.comp = Some((true, ro.vols[0]));
                 self.pipe = None;
                 self.extra_comp = None;
             }
@@ -1321,6 +1336,49 @@ impl FlowView {
             if self.labels {
                 let up = if l.plugs.iter().any(|p| p.cyl == Some(ci)) { 36.0 } else { 18.0 };
                 labels.push((Pos2::new(c.x, y_h - up * zoom), cy.comp.clone()));
+            }
+        }
+
+        // ------------------------------------------------------------ rotary rotors
+        for (ri, ro) in l.rotors.iter().enumerate() {
+            let st = fr.rotors.get(ri).copied().unwrap_or([0.0; 10]);
+            let c = to(ro.pos);
+            let scale = 34.0 * zoom / (ro.r_gen + ro.e).max(1e-6) as f32;
+            let epi: Vec<Pos2> = omp::gas::rotary::epitrochoid_housing_points(ro.e, ro.r_gen, 0.0, 48)
+                .into_iter()
+                .map(|[u, v]| Pos2::new(c.x + u as f32 * scale, c.y - v as f32 * scale))
+                .collect();
+            let th_yam = st[0] as f64 + std::f64::consts::FRAC_PI_2;
+            let (cy, cz) = (-ro.e * th_yam.sin(), ro.e * th_yam.cos());
+            let rot_rad = std::f64::consts::FRAC_PI_2 + th_yam / 3.0;
+            let (sr, cr) = rot_rad.sin_cos();
+            let tri: Vec<Pos2> = omp::gas::rotary::rotor_flank_points(ro.e, ro.r_gen, 0.0, 36)
+                .into_iter()
+                .map(|[rx, ry]| {
+                    let wy = cy + cr * rx - sr * ry;
+                    let wz = cz + sr * rx + cr * ry;
+                    Pos2::new(c.x + wy as f32 * scale, c.y - wz as f32 * scale)
+                })
+                .collect();
+            let chamber_fill = vol_val(self.field, fr, ro.vols[0], &cache.mean_vol).map(&cmc).unwrap_or(Color32::from_gray(145));
+            painter.add(Shape::convex_polygon(epi, chamber_fill, Stroke::new((2.2 * zoom.sqrt()).max(1.4), wall)));
+            painter.add(Shape::convex_polygon(tri, Color32::from_gray(if dark { 125 } else { 185 }), Stroke::new(1.2, wall)));
+            painter.circle_filled(Pos2::new(c.x + cy as f32 * scale, c.y - cz as f32 * scale), (ro.e as f32 * scale).max(2.5), wall);
+            for (pi_port, col, frac) in [(ro.interfaces[0], vin_c, st[7]), (ro.interfaces[1], vex_c, st[8])] {
+                let pp = to(pi_port);
+                painter.line_segment([pp, c], Stroke::new((5.0 * zoom).max(2.0), mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.65 * frac.clamp(0.0, 1.0))));
+            }
+            if self.values {
+                painter.text(
+                    c + Vec2::new(38.0 * zoom, -18.0 * zoom),
+                    Align2::LEFT_TOP,
+                    format!("{} bar\n{} K\n{} N·m", fmt2(st[1] as f64 * 1e-5), fmt2(st[4] as f64), fmt2(st[6] as f64)),
+                    small.clone(),
+                    tc,
+                );
+            }
+            if self.labels {
+                labels.push((Pos2::new(c.x, c.y - 44.0 * zoom), ro.comp.clone()));
             }
         }
 

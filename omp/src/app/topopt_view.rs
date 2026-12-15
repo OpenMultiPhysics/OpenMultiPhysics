@@ -17,6 +17,7 @@
 //!   convergence history plot with dashed baseline reference line, active/binding constraint
 //!   margin bars sorted most-binding first, and an export / high-fidelity verification action bar.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::icons;
@@ -28,9 +29,11 @@ use eframe::egui::{
     StrokeKind, TextureHandle, TextureOptions, Vec2, epaint::PathShape,
 };
 use egui_plot::{Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points};
+use omp::geom::export_implicit::{SdfGrid3D, extract_surface_3d_from_grid};
 use omp::topopt::{
     ConstraintMargin, ContourPoly, SurfaceMeshPreview, ToleranceUqReport, TopOptAnnotation2D,
-    TopOptCandidate, TopOptStudyResult, TopologySnapshot,
+    TopOptAnnotation3D, TopOptCandidate, TopOptStudyResult, TopologySnapshot, VolumeField3D,
+    build_surface_mesh_preview_multi,
 };
 use wbm::render::Colormap;
 
@@ -163,6 +166,35 @@ struct SnapshotTexCache {
     hi: f64,
 }
 
+/// Clip-plane axis selector for the 3D topology inspector viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ClipAxis3D {
+    X,
+    Y,
+    #[default]
+    Z,
+}
+
+impl ClipAxis3D {
+    #[inline]
+    pub fn index(self) -> usize {
+        match self {
+            ClipAxis3D::X => 0,
+            ClipAxis3D::Y => 1,
+            ClipAxis3D::Z => 2,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipAxis3D::X => "X",
+            ClipAxis3D::Y => "Y",
+            ClipAxis3D::Z => "Z",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MeshBoundsKey {
     study_ptr: usize,
@@ -172,6 +204,7 @@ struct MeshBoundsKey {
     n_tris: usize,
     n_vnormals: usize,
     n_vscalars: usize,
+    scalar_field_hash: u64,
     first_bits: [u32; 3],
     last_bits: [u32; 3],
 }
@@ -181,8 +214,8 @@ struct MeshBoundsCache {
     key: MeshBoundsKey,
     center: [f32; 3],
     radius: f32,
-    z_min: f32,
-    z_max: f32,
+    bbox_min: [f32; 3],
+    bbox_max: [f32; 3],
     scalar_min: f32,
     scalar_max: f32,
     /// Precomputed unit face normals aligned 1:1 with `mesh.tris`; `[0.0; 3]` marks invalid or degenerate triangles.
@@ -201,6 +234,8 @@ struct MeshRenderKey {
     rect_bits: [u32; 4],
     dark: bool,
     show_scalars: bool,
+    clip_axis: ClipAxis3D,
+    clip_flip: bool,
     clip_z_bits: u32,
 }
 
@@ -208,6 +243,24 @@ struct MeshRenderCache {
     key: MeshRenderKey,
     mesh: Arc<egui::Mesh>,
     visible_tris: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IsoMeshKey3D {
+    study_ptr: usize,
+    cand_idx: usize,
+    cand_id: usize,
+    iso_bits: u32,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    first_bits: u32,
+    last_bits: u32,
+}
+
+struct IsoMeshCache3D {
+    key: IsoMeshKey3D,
+    preview: SurfaceMeshPreview,
 }
 
 const DEFAULT_YAW: f32 = 0.65;
@@ -246,11 +299,19 @@ pub struct TopOptInspectorView {
     pub zoom: f32,
     /// Overlay subtle triangle wireframe strokes in 3D view.
     pub show_wireframe: bool,
-    /// Color 3D mesh faces by `mesh.vertex_scalars` through Turbo colormap when present.
+    /// Color 3D mesh faces by active 3D scalar field (`vertex_fields` or `vertex_scalars`) through Turbo colormap.
     pub show_3d_scalars: bool,
-    /// Interactive Z-section clipping fraction in `0.05..=1.0` (`1.0` = unclipped).
+    /// Active key selected in `mesh.vertex_fields` (`""` = auto-select primary field).
+    pub active_3d_field: String,
+    /// Interactive section clipping axis (`X`, `Y`, or `Z`).
+    pub clip_axis: ClipAxis3D,
+    /// Reverse clip-plane keep side (`false` = keep `<= thresh`, `true` = keep `>= thresh`).
+    pub clip_flip: bool,
+    /// Interactive section clipping fraction in `0.05..=1.0` (`1.0` = unclipped).
     pub clip_z_frac: f32,
-    /// Overlay engineering 2D annotations (fixtures, forces, pin holes, ports, symmetry axes).
+    /// Live 3D iso-threshold in `[0.1, 0.9]` when `snapshot.volume_field_3d` is available.
+    pub iso_threshold_3d: f32,
+    /// Overlay engineering 2D/3D annotations (fixtures, forces, pin holes, keep zones, cylinder axes).
     pub show_annotations: bool,
     /// Bilinear texture filtering in 2D slice view (`false` = crisp nearest-neighbor cells).
     pub smooth_texture: bool,
@@ -274,6 +335,8 @@ pub struct TopOptInspectorView {
     mesh_bounds_cache: Option<MeshBoundsCache>,
     /// Cached projected/sorted/shaded triangle mesh for zero-work idle frames.
     mesh_render_cache: Option<MeshRenderCache>,
+    /// Cached live re-extracted 3D isosurface when `iso_threshold_3d` is scrubbed on `volume_field_3d`.
+    iso_mesh_cache: Option<IsoMeshCache3D>,
     /// Reusable vertex projection scratch buffer `[screen_x, screen_y, z_cam]` (kept synced with `mesh_render_cache`).
     proj_verts: Vec<[f32; 3]>,
     /// Reusable depth-sorted triangle buffer `(z_cam, tri_idx, per_vertex_colors)`.
@@ -303,7 +366,11 @@ impl Default for TopOptInspectorView {
             zoom: DEFAULT_ZOOM,
             show_wireframe: false,
             show_3d_scalars: true,
+            active_3d_field: String::new(),
+            clip_axis: ClipAxis3D::Z,
+            clip_flip: false,
             clip_z_frac: 1.0,
+            iso_threshold_3d: 0.5,
             show_annotations: true,
             smooth_texture: true,
             looping: true,
@@ -321,6 +388,7 @@ impl Default for TopOptInspectorView {
             tex_cache: None,
             mesh_bounds_cache: None,
             mesh_render_cache: None,
+            iso_mesh_cache: None,
             proj_verts: Vec::new(),
             tri_order: Vec::new(),
             pareto_mask: Vec::new(),
@@ -338,7 +406,10 @@ impl TopOptInspectorView {
         self.yaw = DEFAULT_YAW;
         self.pitch = DEFAULT_PITCH;
         self.zoom = DEFAULT_ZOOM;
+        self.clip_axis = ClipAxis3D::Z;
+        self.clip_flip = false;
         self.clip_z_frac = 1.0;
+        self.iso_threshold_3d = 0.5;
         self.slice_pan = Vec2::ZERO;
         self.slice_zoom = 1.0;
     }
@@ -350,15 +421,20 @@ impl TopOptInspectorView {
         self.tex_cache = None;
         self.mesh_bounds_cache = None;
         self.mesh_render_cache = None;
+        self.iso_mesh_cache = None;
         self.proj_verts.clear();
         self.tri_order.clear();
         self.pareto_mask.clear();
         self.pareto_plotted.clear();
         self.overlay_mode = "Primary".to_string();
+        self.active_3d_field.clear();
         self.yaw = DEFAULT_YAW;
         self.pitch = DEFAULT_PITCH;
         self.zoom = DEFAULT_ZOOM;
+        self.clip_axis = ClipAxis3D::Z;
+        self.clip_flip = false;
         self.clip_z_frac = 1.0;
+        self.iso_threshold_3d = 0.5;
         self.show_3d_scalars = true;
         self.slice_pan = Vec2::ZERO;
         self.slice_zoom = 1.0;
@@ -713,20 +789,60 @@ impl TopOptInspectorView {
         let dark = ui.visuals().dark_mode;
         let cand = &study.candidates[active_idx];
         let is_pareto = study.pareto_indices.contains(&active_idx);
-        let has_mesh_3d = cand
+        let has_vol_3d = cand
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.volume_field_3d.as_ref())
+            .is_some_and(volume_field_is_valid);
+        let has_stored_mesh_3d = cand
             .snapshot
             .as_ref()
             .and_then(|s| s.mesh_3d.as_ref())
             .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty());
-        let has_3d_scalars = cand
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.mesh_3d.as_ref())
-            .is_some_and(|m| !m.vertex_scalars.is_empty() && m.vertex_scalars.len() == m.verts.len());
+        let has_mesh_3d = has_stored_mesh_3d || has_vol_3d;
+        let use_live_iso = has_vol_3d
+            && (!has_stored_mesh_3d || (self.iso_threshold_3d - 0.5).abs() > 1e-3);
+
+        // Refresh cached live 3D iso-surface preview when needed before inspecting scalar fields.
+        if use_live_iso
+            && let Some(snap) = cand.snapshot.as_ref()
+            && let Some(vf) = snap.volume_field_3d.as_ref()
+        {
+            self.ensure_iso_mesh_3d(study, active_idx, cand.id, vf, snap.mesh_3d.as_ref());
+        }
+
+        let active_mesh_fields: Vec<String> = {
+            let mesh_ref = if use_live_iso {
+                self.iso_mesh_cache.as_ref().map(|c| &c.preview)
+            } else {
+                cand.snapshot.as_ref().and_then(|s| s.mesh_3d.as_ref())
+            };
+            mesh_ref
+                .map(|m| {
+                    m.vertex_fields
+                        .iter()
+                        .filter(|(_, (vals, _))| vals.len() == m.verts.len() && !vals.is_empty())
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let has_3d_scalars = {
+            let mesh_ref = if use_live_iso {
+                self.iso_mesh_cache.as_ref().map(|c| &c.preview)
+            } else {
+                cand.snapshot.as_ref().and_then(|s| s.mesh_3d.as_ref())
+            };
+            mesh_ref.is_some_and(|m| resolve_active_3d_scalars(m, &self.active_3d_field).is_some())
+        };
         let has_annotations = cand
             .snapshot
             .as_ref()
             .is_some_and(|s| !s.annotations_2d.is_empty());
+        let has_annotations_3d = cand
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.annotations_3d.is_empty());
         let active_3d = has_mesh_3d && self.view_3d;
 
         // Viewport toolbar: [3D Geometry | 2D Slice] toggle (when 3D mesh exists), view controls, candidate badge.
@@ -742,28 +858,72 @@ impl TopOptInspectorView {
             if active_3d {
                 if has_3d_scalars {
                     ui.checkbox(&mut self.show_3d_scalars, "Scalars")
-                        .on_hover_text("Color the 3D surface mesh by its physics scalar field (Turbo colormap)");
+                        .on_hover_text("Color the 3D surface mesh by the selected physics scalar field (Turbo colormap)");
+                    if active_mesh_fields.len() > 1 {
+                        let cur_label = if !self.active_3d_field.is_empty()
+                            && active_mesh_fields.iter().any(|k| k == &self.active_3d_field)
+                        {
+                            self.active_3d_field.as_str()
+                        } else {
+                            active_mesh_fields[0].as_str()
+                        };
+                        egui::ComboBox::from_id_salt("topopt_3d_scalar_field")
+                            .selected_text(cur_label)
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                for k in &active_mesh_fields {
+                                    ui.selectable_value(&mut self.active_3d_field, k.clone(), k);
+                                }
+                            });
+                    }
                 }
                 ui.checkbox(&mut self.show_wireframe, "Wireframe")
                     .on_hover_text("Overlay triangle edges on the 3D surface mesh");
-                ui.label(RichText::new("Z-Clip:").small().weak());
+                if has_annotations_3d {
+                    ui.checkbox(&mut self.show_annotations, "Annotations")
+                        .on_hover_text("Overlay 3D engineering loads, fixed supports, keep zones, and shaft axes");
+                }
+
+                // X / Y / Z clip-plane axis selector + position slider + flip toggle.
+                ui.label(RichText::new("Clip:").small().weak());
+                for ax in [ClipAxis3D::X, ClipAxis3D::Y, ClipAxis3D::Z] {
+                    ui.selectable_value(&mut self.clip_axis, ax, ax.label())
+                        .on_hover_text(format!("Section-clip along the {} axis", ax.label()));
+                }
                 let prev_sw = ui.spacing().slider_width;
-                ui.spacing_mut().slider_width = 74.0;
+                ui.spacing_mut().slider_width = 68.0;
                 ui.add(
                     egui::Slider::new(&mut self.clip_z_frac, 0.05..=1.0)
                         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
                 )
-                .on_hover_text("Slice open the 3D geometry along Z to inspect internal ribs, channels, or lattice cores");
+                .on_hover_text("Slice open the 3D geometry along the selected axis to inspect internal ribs, channels, or lattice cores");
+                ui.toggle_value(&mut self.clip_flip, "Flip")
+                    .on_hover_text("Flip the kept side of the 3D section clip plane");
+
+                if has_vol_3d {
+                    ui.label(RichText::new("Iso:").small().weak());
+                    ui.spacing_mut().slider_width = 62.0;
+                    ui.add(
+                        egui::Slider::new(&mut self.iso_threshold_3d, 0.10..=0.90)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{v:.2}")),
+                    )
+                    .on_hover_text("Live 3D density iso-threshold (re-extracts the preview isosurface from VolumeField3D)");
+                }
                 ui.spacing_mut().slider_width = prev_sw;
+
                 if ui
                     .button("Reset Cam")
-                    .on_hover_text("Reset 3D orbit orientation, zoom, and Z-section clip")
+                    .on_hover_text("Reset 3D orbit orientation, zoom, clip plane, and iso-threshold")
                     .clicked()
                 {
                     self.yaw = DEFAULT_YAW;
                     self.pitch = DEFAULT_PITCH;
                     self.zoom = DEFAULT_ZOOM;
+                    self.clip_axis = ClipAxis3D::Z;
+                    self.clip_flip = false;
                     self.clip_z_frac = 1.0;
+                    self.iso_threshold_3d = 0.5;
                 }
             } else {
                 ui.label(RichText::new("Field:").small().weak());
@@ -874,9 +1034,25 @@ impl TopOptInspectorView {
 
         if active_3d
             && let Some(snap) = cand.snapshot.as_ref()
-            && let Some(mesh) = snap.mesh_3d.as_ref()
         {
-            self.paint_topology_3d_canvas(ui, study, active_idx, cand, snap, mesh, rect, &resp);
+            if use_live_iso
+                && let Some(vf) = snap.volume_field_3d.as_ref()
+            {
+                self.ensure_iso_mesh_3d(study, active_idx, cand.id, vf, snap.mesh_3d.as_ref());
+            }
+            let live_preview = if use_live_iso {
+                self.iso_mesh_cache.as_ref().map(|c| c.preview.clone())
+            } else {
+                None
+            };
+            let mesh_opt: Option<&SurfaceMeshPreview> = live_preview
+                .as_ref()
+                .or(snap.mesh_3d.as_ref());
+            if let Some(mesh) = mesh_opt {
+                self.paint_topology_3d_canvas(ui, study, active_idx, cand, snap, mesh, rect, &resp);
+            } else {
+                self.paint_topology_canvas(ui, study, active_idx, cand, rect, &resp);
+            }
         } else {
             self.paint_topology_canvas(ui, study, active_idx, cand, rect, &resp);
         }
@@ -885,6 +1061,37 @@ impl TopOptInspectorView {
 
         // Bottom Morph Timeline Scrubber & Playback Bar.
         self.show_timeline_bar(ui, study, active_idx, seq);
+    }
+
+    /// Re-extracts and caches a live 3D isosurface preview from `vf` at `self.iso_threshold_3d`.
+    fn ensure_iso_mesh_3d(
+        &mut self,
+        study: &TopOptStudyResult,
+        cand_idx: usize,
+        cand_id: usize,
+        vf: &VolumeField3D,
+        base_mesh: Option<&SurfaceMeshPreview>,
+    ) {
+        let iso = self.iso_threshold_3d.clamp(0.10, 0.90);
+        let key = IsoMeshKey3D {
+            study_ptr: study as *const TopOptStudyResult as usize,
+            cand_idx,
+            cand_id,
+            iso_bits: iso.to_bits(),
+            nx: vf.nx,
+            ny: vf.ny,
+            nz: vf.nz,
+            first_bits: vf.density.first().copied().unwrap_or(0.0).to_bits(),
+            last_bits: vf.density.last().copied().unwrap_or(0.0).to_bits(),
+        };
+        if self.iso_mesh_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        if let Some(preview) = extract_preview_from_volume_field_3d(vf, iso, base_mesh) {
+            self.iso_mesh_cache = Some(IsoMeshCache3D { key, preview });
+            self.mesh_bounds_cache = None;
+            self.mesh_render_cache = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -951,13 +1158,18 @@ impl TopOptInspectorView {
             return;
         }
 
-        // Cache mesh bounding sphere, Z range, scalar range, unit face normals, and deduplicated edges
+        // Cache mesh bounding sphere, AABB range, scalar range, unit face normals, and deduplicated edges
         // per candidate so orbiting and idle frames avoid redundant geometry scans.
         let first_v = mesh.verts[0];
         let last_v = mesh.verts[nv - 1];
         let has_vnormals = mesh.vertex_normals.len() == nv;
-        let has_vscalars = !mesh.vertex_scalars.is_empty() && mesh.vertex_scalars.len() == nv;
-        let use_scalars = self.show_3d_scalars && has_vscalars;
+        let resolved_scalars = resolve_active_3d_scalars(mesh, &self.active_3d_field);
+        let use_scalars = self.show_3d_scalars && resolved_scalars.is_some();
+        let (active_scalars, active_scalar_label, active_scalar_unit) =
+            resolved_scalars.unwrap_or((&[], "", ""));
+        let scalar_field_hash = hash_field_key(active_scalar_label, active_scalars);
+        let clip_axis = self.clip_axis;
+        let clip_flip = self.clip_flip;
         let clip_frac = self.clip_z_frac.clamp(0.05, 1.0);
         let clip_active = clip_frac < 0.999;
 
@@ -968,7 +1180,8 @@ impl TopOptInspectorView {
             n_verts: nv,
             n_tris: nt,
             n_vnormals: mesh.vertex_normals.len(),
-            n_vscalars: mesh.vertex_scalars.len(),
+            n_vscalars: active_scalars.len(),
+            scalar_field_hash,
             first_bits: [first_v[0].to_bits(), first_v[1].to_bits(), first_v[2].to_bits()],
             last_bits: [last_v[0].to_bits(), last_v[1].to_bits(), last_v[2].to_bits()],
         };
@@ -978,15 +1191,15 @@ impl TopOptInspectorView {
             .is_some_and(|c| c.key == bkey);
         if !bounds_hit {
             let (center, radius) = compute_mesh_bounds(&mesh.verts);
-            let (z_min, z_max) = compute_mesh_z_range(&mesh.verts);
-            let (scalar_min, scalar_max) = field_min_max_f32(&mesh.vertex_scalars);
+            let (bbox_min, bbox_max) = compute_mesh_aabb(&mesh.verts);
+            let (scalar_min, scalar_max) = field_min_max_f32(active_scalars);
             let (face_normals, unique_edges) = precompute_mesh_topology(&mesh.verts, &mesh.tris);
             self.mesh_bounds_cache = Some(MeshBoundsCache {
                 key: bkey,
                 center,
                 radius,
-                z_min,
-                z_max,
+                bbox_min,
+                bbox_max,
                 scalar_min,
                 scalar_max,
                 face_normals,
@@ -995,7 +1208,12 @@ impl TopOptInspectorView {
             self.mesh_render_cache = None;
         }
         let bounds_cache = self.mesh_bounds_cache.as_ref().unwrap();
-        let z_clip = z_clip_threshold(bounds_cache.z_min, bounds_cache.z_max, clip_frac);
+        let ax_idx = clip_axis.index();
+        let clip_thresh = axis_clip_threshold(
+            bounds_cache.bbox_min[ax_idx],
+            bounds_cache.bbox_max[ax_idx],
+            clip_frac,
+        );
 
         let cam = OrbitCam3D {
             yaw: self.yaw,
@@ -1010,6 +1228,20 @@ impl TopOptInspectorView {
                 (rect.right() - right_pad).max(rect.left() + 40.0),
                 (rect.bottom() - 22.0).max(rect.top() + 40.0),
             ),
+        );
+        let center = bounds_cache.center;
+        let radius = bounds_cache.radius;
+        let inv_r = 1.0 / radius.max(1e-6);
+        let half = 0.42 * draw_rect.width().min(draw_rect.height()).max(1.0);
+        let half_zoom = half * cam.zoom.max(0.05);
+        let proj = viewkit::OrbitProjection::perspective(
+            cam.yaw,
+            cam.pitch,
+            center,
+            inv_r,
+            3.2,
+            half_zoom,
+            draw_rect.center(),
         );
         let rect_bits = [
             draw_rect.min.x.to_bits(),
@@ -1026,6 +1258,8 @@ impl TopOptInspectorView {
             rect_bits,
             dark,
             show_scalars: use_scalars,
+            clip_axis,
+            clip_flip,
             clip_z_bits: clip_frac.to_bits(),
         };
 
@@ -1039,20 +1273,6 @@ impl TopOptInspectorView {
         let (render_mesh, visible_tris) = if let Some(hit) = cached_mesh {
             hit
         } else {
-            let center = bounds_cache.center;
-            let inv_r = 1.0 / bounds_cache.radius.max(1e-6);
-            let half = 0.42 * draw_rect.width().min(draw_rect.height()).max(1.0);
-            let half_zoom = half * cam.zoom.max(0.05);
-            let proj = viewkit::OrbitProjection::perspective(
-                cam.yaw,
-                cam.pitch,
-                center,
-                inv_r,
-                3.2,
-                half_zoom,
-                draw_rect.center(),
-            );
-
             // Project all vertices once into reusable scratch buffer using the shared orbit helper.
             self.proj_verts.clear();
             self.proj_verts.reserve(nv);
@@ -1065,7 +1285,7 @@ impl TopOptInspectorView {
             let s_max = bounds_cache.scalar_max;
 
             // Shade and collect visible triangles using smooth vertex normals (when present) and
-            // optional Turbo physics-scalar coloring with Z-section clipping.
+            // optional Turbo physics-scalar coloring with X/Y/Z section clipping.
             self.tri_order.clear();
             self.tri_order.reserve(nt);
             for (ti, tri) in mesh.tris.iter().enumerate() {
@@ -1073,7 +1293,7 @@ impl TopOptInspectorView {
                 if face_n == [0.0, 0.0, 0.0] {
                     continue;
                 }
-                if clip_active && !is_tri_below_z_clip(&mesh.verts, *tri, z_clip) {
+                if clip_active && !is_tri_kept_by_clip(&mesh.verts, *tri, clip_axis, clip_thresh, clip_flip) {
                     continue;
                 }
                 let i0 = tri[0] as usize;
@@ -1093,7 +1313,7 @@ impl TopOptInspectorView {
                 }
                 let z_cam = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
                 let base_rgba = if use_scalars {
-                    let s_avg = tri_average_scalar(&mesh.vertex_scalars, *tri);
+                    let s_avg = tri_average_scalar(active_scalars, *tri);
                     scalar_to_turbo_rgba(s_avg, s_min, s_max, base_alpha)
                 } else {
                     mesh.color
@@ -1162,7 +1382,13 @@ impl TopOptInspectorView {
                     else {
                         continue;
                     };
-                    if 0.5 * (va[2] + vb[2]) > z_clip {
+                    let mid_c = 0.5 * (va[ax_idx] + vb[ax_idx]);
+                    let keep = if clip_flip {
+                        mid_c >= clip_thresh
+                    } else {
+                        mid_c <= clip_thresh
+                    };
+                    if !keep {
                         continue;
                     }
                 }
@@ -1182,9 +1408,14 @@ impl TopOptInspectorView {
             }
         }
 
+        // Overlay 3D engineering annotations (force arrows, fixed supports, keep zones, cylinder axes).
+        if self.show_annotations && !snap.annotations_3d.is_empty() {
+            paint_annotations_3d(&clip_painter, &snap.annotations_3d, &proj, radius, dark);
+        }
+
         // Compact vertical Turbo colorbar legend when 3D physics scalar overlay is active.
         if use_scalars {
-            let legend_title = format_3d_scalar_title(&mesh.scalar_label, &mesh.scalar_unit);
+            let legend_title = format_3d_scalar_title(active_scalar_label, active_scalar_unit);
             let s_min = bounds_cache.scalar_min;
             let s_max = bounds_cache.scalar_max;
             viewkit::legend(
@@ -1210,8 +1441,10 @@ impl TopOptInspectorView {
             "3D Surface Mesh"
         };
         let mesh_info = if clip_active {
+            let op = if clip_flip { "≥" } else { "≤" };
             format!(
-                "{title}  ({nv} verts · {visible_tris}/{nt} tris · Z ≤ {:.0}%)",
+                "{title}  ({nv} verts · {visible_tris}/{nt} tris · {} {op} {:.0}%)",
+                clip_axis.label(),
                 clip_frac * 100.0
             )
         } else {
@@ -2636,19 +2869,402 @@ fn paint_dash_dot_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke
     }
 }
 
+fn volume_field_is_valid(vf: &VolumeField3D) -> bool {
+    vf.nx >= 3
+        && vf.ny >= 3
+        && vf.nz >= 3
+        && vf.density.len() == vf.nx.saturating_mul(vf.ny).saturating_mul(vf.nz)
+        && vf.spacing.iter().all(|&s| s.is_finite() && s.abs() > 1e-9)
+}
+
+fn trilinear_sample_vol_field(vf: &VolumeField3D, vals: &[f32], p: [f64; 3]) -> f32 {
+    let sx = (vf.spacing[0] as f64).abs().max(1e-9);
+    let sy = (vf.spacing[1] as f64).abs().max(1e-9);
+    let sz = (vf.spacing[2] as f64).abs().max(1e-9);
+    let fx = ((p[0] - vf.origin[0] as f64) / sx).clamp(0.0, (vf.nx - 1) as f64);
+    let fy = ((p[1] - vf.origin[1] as f64) / sy).clamp(0.0, (vf.ny - 1) as f64);
+    let fz = ((p[2] - vf.origin[2] as f64) / sz).clamp(0.0, (vf.nz - 1) as f64);
+    let ix = (fx.floor() as usize).min(vf.nx - 2);
+    let iy = (fy.floor() as usize).min(vf.ny - 2);
+    let iz = (fz.floor() as usize).min(vf.nz - 2);
+    let tx = (fx - ix as f64) as f32;
+    let ty = (fy - iy as f64) as f32;
+    let tz = (fz - iz as f64) as f32;
+    let idx = |i: usize, j: usize, k: usize| (i * vf.ny + j) * vf.nz + k;
+    let c00 = vals[idx(ix, iy, iz)] * (1.0 - tx) + vals[idx(ix + 1, iy, iz)] * tx;
+    let c10 = vals[idx(ix, iy + 1, iz)] * (1.0 - tx) + vals[idx(ix + 1, iy + 1, iz)] * tx;
+    let c01 = vals[idx(ix, iy, iz + 1)] * (1.0 - tx) + vals[idx(ix + 1, iy, iz + 1)] * tx;
+    let c11 = vals[idx(ix, iy + 1, iz + 1)] * (1.0 - tx) + vals[idx(ix + 1, iy + 1, iz + 1)] * tx;
+    let c0 = c00 * (1.0 - ty) + c10 * ty;
+    let c1 = c01 * (1.0 - ty) + c11 * ty;
+    c0 * (1.0 - tz) + c1 * tz
+}
+
+/// Extracts a watertight [`SurfaceMeshPreview`] from a 3D [`VolumeField3D`] at iso-threshold
+/// `iso` using Marching Tetrahedra ([`extract_surface_3d_from_grid`]) on a 1-voxel exterior-padded
+/// [`SdfGrid3D`], mapping any `extra_fields` trilinearly onto the extracted surface vertices.
+pub(crate) fn extract_preview_from_volume_field_3d(
+    vf: &VolumeField3D,
+    iso: f32,
+    base_mesh: Option<&SurfaceMeshPreview>,
+) -> Option<SurfaceMeshPreview> {
+    if !volume_field_is_valid(vf) {
+        return None;
+    }
+    let dx = (vf.spacing[0] as f64).abs();
+    let dy = (vf.spacing[1] as f64).abs();
+    let dz = (vf.spacing[2] as f64).abs();
+    let pnx = vf.nx + 2;
+    let pny = vf.ny + 2;
+    let pnz = vf.nz + 2;
+    let iso64 = iso.clamp(0.05, 0.95) as f64;
+    let halo_phi = iso64.max(0.25);
+    let mut phi = vec![halo_phi; pnx * pny * pnz];
+    for i in 0..vf.nx {
+        for j in 0..vf.ny {
+            for k in 0..vf.nz {
+                let d = vf.density[(i * vf.ny + j) * vf.nz + k];
+                let val = if d.is_finite() { iso64 - d as f64 } else { halo_phi };
+                phi[((i + 1) * pny + (j + 1)) * pnz + (k + 1)] = val;
+            }
+        }
+    }
+    let o = [
+        vf.origin[0] as f64 - dx,
+        vf.origin[1] as f64 - dy,
+        vf.origin[2] as f64 - dz,
+    ];
+    let grid = SdfGrid3D {
+        bbox: [
+            o,
+            [
+                o[0] + (pnx - 1) as f64 * dx,
+                o[1] + (pny - 1) as f64 * dy,
+                o[2] + (pnz - 1) as f64 * dz,
+            ],
+        ],
+        nx: pnx,
+        ny: pny,
+        nz: pnz,
+        dx,
+        dy,
+        dz,
+        phi,
+    };
+    let surf = extract_surface_3d_from_grid(&grid, None, 0.0, 0);
+    if surf.verts.is_empty() || surf.tris.is_empty() {
+        return None;
+    }
+
+    let mut fields: BTreeMap<String, (Vec<f32>, String)> = BTreeMap::new();
+    for (fname, (vals, unit)) in &vf.extra_fields {
+        if vals.len() != vf.density.len() {
+            continue;
+        }
+        let sampled: Vec<f32> = surf
+            .verts
+            .iter()
+            .map(|&p| trilinear_sample_vol_field(vf, vals, p))
+            .collect();
+        fields.insert(fname.clone(), (sampled, unit.clone()));
+    }
+    let color = base_mesh.map(|m| m.color).unwrap_or([168, 184, 204, 255]);
+    let base_lbl = base_mesh
+        .map(|m| m.label.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("3D Iso-Surface");
+    let label = format!("{base_lbl} (iso={iso:.2})");
+    Some(build_surface_mesh_preview_multi(&surf, color, label, fields, None))
+}
+
+/// Resolves the active 3D per-vertex scalar field `(values, label, unit)` from `mesh.vertex_fields`
+/// (matching `selected`, `mesh.scalar_label`, or the first valid entry), gracefully falling back to
+/// legacy `mesh.vertex_scalars`.
+pub(crate) fn resolve_active_3d_scalars<'a>(
+    mesh: &'a SurfaceMeshPreview,
+    selected: &str,
+) -> Option<(&'a [f32], &'a str, &'a str)> {
+    let nv = mesh.verts.len();
+    if nv == 0 {
+        return None;
+    }
+    if !mesh.vertex_fields.is_empty() {
+        if !selected.is_empty()
+            && let Some((k, (vals, unit))) = mesh.vertex_fields.get_key_value(selected)
+            && vals.len() == nv
+        {
+            return Some((vals.as_slice(), k.as_str(), unit.as_str()));
+        }
+        if !mesh.scalar_label.is_empty()
+            && let Some((k, (vals, unit))) = mesh.vertex_fields.get_key_value(&mesh.scalar_label)
+            && vals.len() == nv
+        {
+            return Some((vals.as_slice(), k.as_str(), unit.as_str()));
+        }
+        if let Some((k, (vals, unit))) = mesh
+            .vertex_fields
+            .iter()
+            .find(|(_, (vals, _))| vals.len() == nv && !vals.is_empty())
+        {
+            return Some((vals.as_slice(), k.as_str(), unit.as_str()));
+        }
+    }
+    if !mesh.vertex_scalars.is_empty() && mesh.vertex_scalars.len() == nv {
+        return Some((
+            mesh.vertex_scalars.as_slice(),
+            mesh.scalar_label.as_str(),
+            mesh.scalar_unit.as_str(),
+        ));
+    }
+    None
+}
+
+fn hash_field_key(label: &str, vals: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in label.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= (vals.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if let Some(&f) = vals.first() {
+        h ^= f.to_bits() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if let Some(&l) = vals.last() {
+        h ^= l.to_bits() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn paint_wire_box_3d(
+    painter: &egui::Painter,
+    proj: &viewkit::OrbitProjection,
+    center: [f32; 3],
+    half_extents: [f32; 3],
+    stroke: Stroke,
+) -> Option<Pos2> {
+    let hx = half_extents[0].abs();
+    let hy = half_extents[1].abs();
+    let hz = half_extents[2].abs();
+    let corners = [
+        [center[0] - hx, center[1] - hy, center[2] - hz],
+        [center[0] + hx, center[1] - hy, center[2] - hz],
+        [center[0] + hx, center[1] + hy, center[2] - hz],
+        [center[0] - hx, center[1] + hy, center[2] - hz],
+        [center[0] - hx, center[1] - hy, center[2] + hz],
+        [center[0] + hx, center[1] - hy, center[2] + hz],
+        [center[0] + hx, center[1] + hy, center[2] + hz],
+        [center[0] - hx, center[1] + hy, center[2] + hz],
+    ];
+    let p: [Pos2; 8] = corners.map(|c| {
+        let pr = proj.project_clamped(c, 0.25);
+        Pos2::new(pr[0], pr[1])
+    });
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let mut top_pt: Option<Pos2> = None;
+    for &(a, b) in &EDGES {
+        if p[a].x.is_finite() && p[a].y.is_finite() && p[b].x.is_finite() && p[b].y.is_finite() {
+            painter.line_segment([p[a], p[b]], stroke);
+            if top_pt.is_none_or(|t| p[a].y < t.y) {
+                top_pt = Some(p[a]);
+            }
+            if top_pt.is_none_or(|t| p[b].y < t.y) {
+                top_pt = Some(p[b]);
+            }
+        }
+    }
+    top_pt
+}
+
+fn paint_annotations_3d(
+    painter: &egui::Painter,
+    annotations: &[TopOptAnnotation3D],
+    proj: &viewkit::OrbitProjection,
+    mesh_radius: f32,
+    dark: bool,
+) {
+    let font = FontId::proportional(theme::FONT_MIN);
+    let scrim = theme::scrim_fill(dark);
+    let halo_col = if dark {
+        Color32::from_rgba_unmultiplied(12, 14, 18, 170)
+    } else {
+        Color32::from_rgba_unmultiplied(250, 250, 252, 195)
+    };
+    let paint_label = |pos: Pos2, label: &str, col: Color32| {
+        if label.trim().is_empty() || !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
+        let g = painter.layout_no_wrap(label.to_string(), font.clone(), col);
+        let size = g.size() + Vec2::new(8.0, 3.0);
+        let pill = Rect::from_center_size(pos, size);
+        painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
+        painter.galley(pill.min + Vec2::new(4.0, 1.5), g, col);
+    };
+
+    let arrow_world_len = (0.30 * mesh_radius).max(1e-4);
+    for ann in annotations {
+        match ann {
+            TopOptAnnotation3D::ForceArrow { origin, dir, label } => {
+                let d_unit = normalize3_f32(*dir);
+                let tip_w = [
+                    origin[0] + d_unit[0] * arrow_world_len,
+                    origin[1] + d_unit[1] * arrow_world_len,
+                    origin[2] + d_unit[2] * arrow_world_len,
+                ];
+                let p0 = proj.project_clamped(*origin, 0.25);
+                let p1 = proj.project_clamped(tip_w, 0.25);
+                let a = Pos2::new(p0[0], p0[1]);
+                let b = Pos2::new(p1[0], p1[1]);
+                if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+                    continue;
+                }
+                let col = if dark {
+                    Color32::from_rgb(252, 92, 82)
+                } else {
+                    Color32::from_rgb(208, 36, 28)
+                };
+                painter.circle_filled(a, 3.4, halo_col);
+                painter.circle_filled(a, 2.3, col);
+                painter.line_segment([a, b], Stroke::new(4.0, halo_col));
+                viewkit::arrow(painter, a, b, col, 2.4, 9.5);
+                let u = (b - a).normalized();
+                paint_label(b + u * 12.0, label, col);
+            }
+            TopOptAnnotation3D::FixedSupport {
+                center,
+                half_extents,
+                label,
+            } => {
+                let col = if dark {
+                    Color32::from_rgb(86, 172, 255)
+                } else {
+                    Color32::from_rgb(24, 98, 210)
+                };
+                if let Some(top) =
+                    paint_wire_box_3d(painter, proj, *center, *half_extents, Stroke::new(1.5, col))
+                {
+                    paint_label(top + Vec2::new(0.0, -10.0), label, col);
+                }
+            }
+            TopOptAnnotation3D::KeepZone {
+                center,
+                half_extents,
+                is_void,
+                label,
+            } => {
+                let col = if *is_void {
+                    if dark {
+                        Color32::from_rgb(248, 178, 64)
+                    } else {
+                        Color32::from_rgb(186, 108, 12)
+                    }
+                } else if dark {
+                    Color32::from_rgb(84, 218, 132)
+                } else {
+                    Color32::from_rgb(24, 142, 68)
+                };
+                if let Some(top) =
+                    paint_wire_box_3d(painter, proj, *center, *half_extents, Stroke::new(1.4, col))
+                {
+                    paint_label(top + Vec2::new(0.0, -10.0), label, col);
+                }
+            }
+            TopOptAnnotation3D::CylinderAxis {
+                origin,
+                axis,
+                radius,
+                length,
+                label,
+            } => {
+                let u = normalize3_f32(*axis);
+                let hl = 0.5 * length.abs().max(1e-4);
+                let a_w = [
+                    origin[0] - u[0] * hl,
+                    origin[1] - u[1] * hl,
+                    origin[2] - u[2] * hl,
+                ];
+                let b_w = [
+                    origin[0] + u[0] * hl,
+                    origin[1] + u[1] * hl,
+                    origin[2] + u[2] * hl,
+                ];
+                let pa_p = proj.project_clamped(a_w, 0.25);
+                let pb_p = proj.project_clamped(b_w, 0.25);
+                let pa = Pos2::new(pa_p[0], pa_p[1]);
+                let pb = Pos2::new(pb_p[0], pb_p[1]);
+                let col = if dark {
+                    Color32::from_rgb(72, 224, 240)
+                } else {
+                    Color32::from_rgb(10, 144, 168)
+                };
+                if pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite() {
+                    paint_dash_dot_line(painter, pa, pb, Stroke::new(1.6, col));
+                }
+                let r = radius.abs();
+                if r > 1e-6 {
+                    // Construct orthonormal frame (e1, e2) perpendicular to cylinder axis `u`.
+                    let ref_v = if u[2].abs() < 0.9 {
+                        [0.0_f32, 0.0, 1.0]
+                    } else {
+                        [1.0_f32, 0.0, 0.0]
+                    };
+                    let e1 = normalize3_f32(cross3_f32(u, ref_v));
+                    let e2 = normalize3_f32(cross3_f32(u, e1));
+                    const N_SEG: usize = 24;
+                    let ring_stroke = Stroke::new(1.2, col.gamma_multiply(0.85));
+                    for end_c in [a_w, b_w] {
+                        let mut prev: Option<Pos2> = None;
+                        let mut first: Option<Pos2> = None;
+                        for s in 0..N_SEG {
+                            let ang = std::f32::consts::TAU * (s as f32) / (N_SEG as f32);
+                            let (sa, ca) = ang.sin_cos();
+                            let pt = [
+                                end_c[0] + r * (ca * e1[0] + sa * e2[0]),
+                                end_c[1] + r * (ca * e1[1] + sa * e2[1]),
+                                end_c[2] + r * (ca * e1[2] + sa * e2[2]),
+                            ];
+                            let pr = proj.project_clamped(pt, 0.25);
+                            let pos = Pos2::new(pr[0], pr[1]);
+                            if let Some(p_prev) = prev {
+                                painter.line_segment([p_prev, pos], ring_stroke);
+                            } else {
+                                first = Some(pos);
+                            }
+                            prev = Some(pos);
+                        }
+                        if let (Some(p_last), Some(p_first)) = (prev, first) {
+                            painter.line_segment([p_last, p_first], ring_stroke);
+                        }
+                    }
+                }
+                let mid = pa + (pb - pa) * 0.5;
+                paint_label(mid + Vec2::new(0.0, -10.0), label, col);
+            }
+        }
+    }
+}
+
 fn study_prefers_3d(study: &TopOptStudyResult, selected_idx: Option<usize>) -> bool {
+    let snap_has_3d = |s: &TopologySnapshot| {
+        s.mesh_3d
+            .as_ref()
+            .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty())
+            || s.volume_field_3d.as_ref().is_some_and(volume_field_is_valid)
+    };
     let selected_has = selected_idx
         .and_then(|i| study.candidates.get(i))
         .and_then(|c| c.snapshot.as_ref())
-        .and_then(|s| s.mesh_3d.as_ref())
-        .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty());
+        .is_some_and(snap_has_3d);
     selected_has
-        || study.candidates.iter().any(|c| {
-            c.snapshot
-                .as_ref()
-                .and_then(|s| s.mesh_3d.as_ref())
-                .is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty())
-        })
+        || study
+            .candidates
+            .iter()
+            .any(|c| c.snapshot.as_ref().is_some_and(snap_has_3d))
 }
 
 /// 3D orbit camera state for inspecting [`SurfaceMeshPreview`] geometry.
@@ -2723,7 +3339,27 @@ pub(crate) fn compute_mesh_bounds(verts: &[[f32; 3]]) -> ([f32; 3], f32) {
     (center, r2.sqrt().max(1e-6))
 }
 
+/// Computes the finite `(bbox_min, bbox_max)` axis-aligned extents of 3D mesh vertices.
+pub(crate) fn compute_mesh_aabb(verts: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for &v in verts {
+        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+    }
+    if !lo[0].is_finite() || !hi[0].is_finite() {
+        ([0.0; 3], [1.0; 3])
+    } else {
+        (lo, hi)
+    }
+}
+
 /// Computes the finite `(z_min, z_max)` span of 3D mesh vertices.
+#[cfg(test)]
 pub(crate) fn compute_mesh_z_range(verts: &[[f32; 3]]) -> (f32, f32) {
     let mut z_min = f32::INFINITY;
     let mut z_max = f32::NEG_INFINITY;
@@ -2740,21 +3376,29 @@ pub(crate) fn compute_mesh_z_range(verts: &[[f32; 3]]) -> (f32, f32) {
     }
 }
 
-/// Computes the Z-section clipping cut plane `z_min + clip_z_frac * (z_max - z_min)`.
-/// At full extent (`clip_z_frac >= 1.0 - 1e-6`), returns `f32::INFINITY` so top-cap triangles at
-/// `z = z_max` are never culled by 1-ULP `f32` rounding.
+/// Computes the section clipping cut coordinate `c_min + frac * (c_max - c_min)` along any axis.
 #[inline]
-pub(crate) fn z_clip_threshold(z_min: f32, z_max: f32, clip_z_frac: f32) -> f32 {
-    let f = clip_z_frac.clamp(0.05, 1.0);
+pub(crate) fn axis_clip_threshold(c_min: f32, c_max: f32, frac: f32) -> f32 {
+    let f = frac.clamp(0.05, 1.0);
     if f >= 1.0 - 1e-6 {
         return f32::INFINITY;
     }
-    z_min + f * (z_max - z_min).max(0.0)
+    c_min + f * (c_max - c_min).max(0.0)
 }
 
-/// Returns `true` when triangle `tri`'s Z-centroid lies at or below `z_clip`.
+/// Returns `true` when triangle `tri`'s centroid along `axis` satisfies the clip plane predicate
+/// (`coord <= thresh` when `!flip`, or `coord >= thresh` when `flip`).
 #[inline]
-pub(crate) fn is_tri_below_z_clip(verts: &[[f32; 3]], tri: [u32; 3], z_clip: f32) -> bool {
+pub(crate) fn is_tri_kept_by_clip(
+    verts: &[[f32; 3]],
+    tri: [u32; 3],
+    axis: ClipAxis3D,
+    thresh: f32,
+    flip: bool,
+) -> bool {
+    if !thresh.is_finite() {
+        return true;
+    }
     let (Some(&v0), Some(&v1), Some(&v2)) = (
         verts.get(tri[0] as usize),
         verts.get(tri[1] as usize),
@@ -2762,8 +3406,28 @@ pub(crate) fn is_tri_below_z_clip(verts: &[[f32; 3]], tri: [u32; 3], z_clip: f32
     ) else {
         return false;
     };
-    let zc = (v0[2] + v1[2] + v2[2]) * (1.0 / 3.0);
-    zc.is_finite() && zc <= z_clip
+    let ax = axis.index();
+    let c = (v0[ax] + v1[ax] + v2[ax]) * (1.0 / 3.0);
+    if !c.is_finite() {
+        return false;
+    }
+    if flip { c >= thresh } else { c <= thresh }
+}
+
+/// Computes the Z-section clipping cut plane `z_min + clip_z_frac * (z_max - z_min)`.
+/// At full extent (`clip_z_frac >= 1.0 - 1e-6`), returns `f32::INFINITY` so top-cap triangles at
+/// `z = z_max` are never culled by 1-ULP `f32` rounding.
+#[cfg(test)]
+#[inline]
+pub(crate) fn z_clip_threshold(z_min: f32, z_max: f32, clip_z_frac: f32) -> f32 {
+    axis_clip_threshold(z_min, z_max, clip_z_frac)
+}
+
+/// Returns `true` when triangle `tri`'s Z-centroid lies at or below `z_clip`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_tri_below_z_clip(verts: &[[f32; 3]], tri: [u32; 3], z_clip: f32) -> bool {
+    is_tri_kept_by_clip(verts, tri, ClipAxis3D::Z, z_clip, false)
 }
 
 fn field_min_max_f32(vals: &[f32]) -> (f32, f32) {
@@ -3978,5 +4642,69 @@ mod tests {
         assert!(shaded_high.r() > shaded_high.b() && shaded_high.a() == 255);
         assert_eq!(format_3d_scalar_title("von Mises", "MPa"), "von Mises [MPa]");
         assert_eq!(format_3d_scalar_title("Density", ""), "Density");
+    }
+
+    #[test]
+    fn xyz_clip_flip_multifield_switcher_and_live_iso_extraction() {
+        // 1. X/Y/Z axis clipping + flip toggle
+        let verts = [
+            [0.1_f32, 0.2, 0.2],
+            [0.2, 0.2, 0.2],
+            [0.1, 0.3, 0.2],
+            [0.8, 0.8, 0.8],
+            [0.9, 0.8, 0.8],
+            [0.8, 0.9, 0.8],
+        ];
+        let (lo, hi) = compute_mesh_aabb(&verts);
+        let tx = axis_clip_threshold(lo[0], hi[0], 0.5);
+        assert!(is_tri_kept_by_clip(&verts, [0, 1, 2], ClipAxis3D::X, tx, false));
+        assert!(!is_tri_kept_by_clip(&verts, [3, 4, 5], ClipAxis3D::X, tx, false));
+        assert!(!is_tri_kept_by_clip(&verts, [0, 1, 2], ClipAxis3D::X, tx, true));
+        assert!(is_tri_kept_by_clip(&verts, [3, 4, 5], ClipAxis3D::X, tx, true));
+
+        // 2. Multi-field vertex_fields switcher with legacy fallback
+        let mut fields = BTreeMap::new();
+        fields.insert("Von Mises Stress".to_string(), (vec![100.0; 6], "MPa".to_string()));
+        fields.insert("Displacement".to_string(), (vec![0.25; 6], "mm".to_string()));
+        let preview = SurfaceMeshPreview {
+            verts: verts.to_vec(),
+            tris: vec![[0, 1, 2], [3, 4, 5]],
+            color: [180, 190, 200, 255],
+            label: "Test".to_string(),
+            vertex_normals: Vec::new(),
+            vertex_scalars: vec![100.0; 6],
+            scalar_label: "Von Mises Stress".to_string(),
+            scalar_unit: "MPa".to_string(),
+            vertex_fields: fields,
+        };
+        let (vals, lbl, unit) = resolve_active_3d_scalars(&preview, "Displacement").unwrap();
+        assert_eq!(lbl, "Displacement");
+        assert_eq!(unit, "mm");
+        assert!((vals[0] - 0.25).abs() < 1e-6);
+
+        // 3. Live 3D iso-surface extraction from VolumeField3D
+        let mut density = vec![0.0_f32; 5 * 5 * 5];
+        for i in 1..4 {
+            for j in 1..4 {
+                for k in 1..4 {
+                    density[(i * 5 + j) * 5 + k] = 0.9;
+                }
+            }
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert("Temperature".to_string(), (vec![320.0_f32; 125], "K".to_string()));
+        let vf = VolumeField3D {
+            nx: 5,
+            ny: 5,
+            nz: 5,
+            origin: [0.0; 3],
+            spacing: [0.01; 3],
+            density,
+            extra_fields: extra,
+        };
+        let iso_prev = extract_preview_from_volume_field_3d(&vf, 0.5, None)
+            .expect("live iso-surface extraction should produce mesh");
+        assert!(!iso_prev.verts.is_empty() && !iso_prev.tris.is_empty());
+        assert!(iso_prev.vertex_fields.contains_key("Temperature"));
     }
 }

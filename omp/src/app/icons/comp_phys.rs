@@ -32,7 +32,7 @@ kinds! {
     // heat transfer
     "th_mass", "th_temperature", "th_heat_source", "th_reaction", "th_conduction", "th_convection", "th_radiation", "th_flow", "th_heat_pipe", "th_pump",
     // gas dynamics and engines
-    "gas_setup", "gas_ambient", "gas_volume", "gas_combustor", "gas_cylinder", "gas_pipe", "gas_duct",
+    "gas_setup", "gas_ambient", "gas_volume", "gas_combustor", "gas_cylinder", "gas_rotary_rotor", "gas_pipe", "gas_duct",
     "gas_orifice", "gas_valve", "gas_nozzle", "gas_rocket_nozzle", "gas_compressor", "gas_turbine", "gas_injector", "gas_source",
     "gas_helmholtz", "gas_quarter_wave", "gas_muffler", "gas_throttle", "gas_fuel_injector", "gas_spark_plug",
     "gas_ecu", "gas_mic",
@@ -85,6 +85,15 @@ kinds! {
     "ctl_life_aging",
     "ctl_life_bearing",
     "ctl_life_battery",
+    "ctl_life_alt",
+    "ctl_life_power_module",
+    "ctl_life_semiconductor",
+    "ctl_life_capacitor",
+    "ctl_life_creep",
+    "ctl_life_crack",
+    "ctl_life_gear",
+    "ctl_life_wear",
+    "ctl_life_mission",
     "duct_pipe",
     "duct_chamber",
     "duct_transition",
@@ -120,6 +129,7 @@ kinds! {
     "topopt_implicit_housing",
     "topopt_fluid_cht",
     "topopt_solid_adv",
+    "topopt_solid_3d",
     "topopt_wave",
     "soft_pneumatic_actuator", "soft_nitinol_stent",
 }
@@ -604,6 +614,12 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             flame(p, 12.0, 12.0, 9.0);
         }
         "gas_cylinder" => return super::views::draw("engine", p),
+        "gas_rotary_rotor" => {
+            // 2-lobe epitrochoid housing oval + orbiting Reuleaux rotor triangle
+            p.circle([12.0, 12.0], 3.0);
+            p.closed(&[[4.0, 7.5], [12.0, 4.5], [20.0, 7.5], [21.5, 12.0], [20.0, 16.5], [12.0, 19.5], [4.0, 16.5], [2.5, 12.0]]);
+            p.closed(&[[7.5, 8.5], [17.0, 12.0], [7.5, 15.5]]);
+        }
         "gas_pipe" => {
             p.line([2.5, 6.5], [21.5, 6.5]);
             p.line([2.5, 17.5], [21.5, 17.5]);
@@ -1393,6 +1409,60 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.fill_rect(5.0, 9.5, 9.0, 14.5, 0.5);
             p.thin(|p| p.line([12.0, 12.0], [17.0, 12.0]));
         }
+        "ctl_life_alt" => {
+            p.circle([10.0, 12.0], 7.0);
+            p.poly(&[[10.0, 8.0], [10.0, 12.0], [13.5, 13.5]]);
+            p.arrow([17.0, 18.0], [21.5, 6.0], 2.0);
+        }
+        "ctl_life_power_module" => {
+            p.rect(2.5, 15.5, 21.5, 20.0, 0.8);
+            p.rect(7.5, 11.0, 16.5, 15.5, 0.5);
+            p.bezier([5.0, 15.5], [5.0, 3.5], [12.0, 3.5], [12.0, 11.0]);
+            p.bezier([12.0, 11.0], [12.0, 3.5], [19.0, 3.5], [19.0, 15.5]);
+        }
+        "ctl_life_semiconductor" => {
+            p.rect(6.0, 6.0, 18.0, 18.0, 1.0);
+            p.thin(|p| p.line([6.0, 10.5], [18.0, 10.5]));
+            for y in [9.0, 12.0, 15.0] {
+                p.line([2.5, y], [6.0, y]);
+                p.line([18.0, y], [21.5, y]);
+            }
+        }
+        "ctl_life_capacitor" => {
+            p.line([3.0, 12.0], [9.5, 12.0]);
+            p.line([9.5, 5.0], [9.5, 19.0]);
+            p.line([14.5, 5.0], [14.5, 19.0]);
+            p.line([14.5, 12.0], [21.0, 12.0]);
+            p.dot([12.0, 12.0], 1.5);
+        }
+        "ctl_life_creep" => {
+            p.poly(&[[3.5, 3.5], [3.5, 20.5], [20.5, 20.5]]);
+            p.bezier([3.5, 19.5], [6.0, 14.0], [14.0, 13.5], [19.5, 5.0]);
+        }
+        "ctl_life_crack" => {
+            p.rect(3.5, 4.0, 20.5, 20.0, 0.5);
+            p.poly(&[[3.5, 12.0], [8.5, 12.0], [11.0, 10.0], [13.5, 13.5], [16.5, 11.0]]);
+        }
+        "ctl_life_gear" => {
+            p.circle([12.0, 12.0], 7.0);
+            p.circle([12.0, 12.0], 2.5);
+            for k in 0..8 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                p.line([12.0 + 7.0 * a.cos(), 12.0 + 7.0 * a.sin()], [12.0 + 9.5 * a.cos(), 12.0 + 9.5 * a.sin()]);
+            }
+        }
+        "ctl_life_wear" => {
+            p.rect(6.0, 4.5, 16.0, 11.5, 0.8);
+            p.arrow([17.0, 8.0], [21.5, 8.0], 1.8);
+            p.poly(&[[2.5, 15.0], [7.0, 15.0], [9.5, 18.0], [14.5, 18.0], [17.0, 15.0], [21.5, 15.0]]);
+        }
+        "ctl_life_mission" => {
+            p.poly(&[[3.0, 4.0], [3.0, 20.0], [21.0, 20.0]]);
+            p.fill_rect(5.5, 13.0, 8.5, 20.0, 0.4);
+            p.fill_rect(10.5, 8.5, 13.5, 20.0, 0.4);
+            p.fill_rect(15.5, 11.0, 18.5, 20.0, 0.4);
+            p.arrow([6.5, 7.0], [18.5, 7.0], 1.8);
+        }
 
         // ---------------------------------------------------------------- 1D duct acoustics
         "duct_pipe" => {
@@ -1680,6 +1750,25 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.thin(|p| {
                 p.line([7.5, 6.5], [16.5, 6.5]);
                 p.line([5.5, 12.0], [18.5, 12.0]);
+            });
+        }
+        "topopt_solid_3d" => {
+            // 3D isometric voxel bracket with internal diagonal truss struts
+            p.poly(&[
+                [3.0, 9.0],
+                [12.0, 4.0],
+                [21.0, 9.0],
+                [21.0, 16.5],
+                [12.0, 21.0],
+                [3.0, 16.5],
+                [3.0, 9.0],
+            ]);
+            p.thin(|p| {
+                p.line([3.0, 9.0], [12.0, 13.5]);
+                p.line([21.0, 9.0], [12.0, 13.5]);
+                p.line([12.0, 13.5], [12.0, 21.0]);
+                p.line([5.5, 15.0], [12.0, 7.5]);
+                p.line([18.5, 15.0], [12.0, 7.5]);
             });
         }
         "topopt_wave" => {

@@ -89,6 +89,19 @@ struct SnapGuide {
     span_max: f32,
 }
 
+/// Copied components and their internal connections (plus referenced geometry assets and
+/// subassembly definitions) for copy/paste within or across model tabs.
+#[derive(Clone, Debug)]
+pub struct ComponentClipboard {
+    pub components: Vec<omp::model::Component>,
+    pub connections: Vec<Connection>,
+    pub geometries: HashMap<u32, omp::geom::GeometryAsset>,
+    pub subs: Vec<omp::subassembly::SubDef>,
+    /// Number of default-offset pastes performed from this snapshot so repeated `Cmd/Ctrl+V`
+    /// cascades cleanly instead of stacking copies on top of each other.
+    pub paste_count: u32,
+}
+
 /// Work that changes the level shown or the component lists under the geometry computed for the frame: done after
 /// drawing, like deletions.
 enum Action {
@@ -102,6 +115,10 @@ enum Action {
     SaveLibrary(u32),
     /// store an instance's subassembly in a file
     SaveFile(u32),
+    /// duplicate the selected component(s) and their internal connections
+    Duplicate,
+    /// paste copied components (at an explicit canvas center, or offset from their source positions)
+    Paste(Option<[f32; 2]>),
 }
 
 /// A connection waiting for the user to choose its interfaces (several valid interface pairs).
@@ -552,6 +569,8 @@ pub struct Canvas {
     bend: Option<(usize, usize)>,
     /// segment right-clicked for the context menu: (connection, segment, projected canvas pos)
     ctx_seg: Option<(usize, usize, Pos2)>,
+    /// canvas position of the most recent secondary click (anchor for "Paste here" / "Add text note")
+    ctx_pos: Option<Pos2>,
     pub placing: Option<&'static str>,
     drag: Drag,
     pub message: Option<String>,
@@ -625,6 +644,7 @@ impl Default for Canvas {
             last_hint_h: 44.0,
             bend: None,
             ctx_seg: None,
+            ctx_pos: None,
             placing: None,
             drag: Drag::None,
             message: None,
@@ -868,6 +888,7 @@ impl Canvas {
         self.snap_guides.clear();
         self.bend = None;
         self.ctx_seg = None;
+        self.ctx_pos = None;
         self.pick = None;
         self.pending = None;
         self.multi.clear();
@@ -960,7 +981,7 @@ impl Canvas {
         }
     }
 
-    fn apply_action(&mut self, project: &mut Project, a: Action) -> bool {
+    fn apply_action(&mut self, project: &mut Project, a: Action, clipboard: &mut Option<ComponentClipboard>) -> bool {
         match a {
             Action::Group(ids) => self.group(project, &ids),
             Action::Enter(id) => self.enter_instance(project, id),
@@ -996,6 +1017,22 @@ impl Canvas {
                     }
                 }
                 false
+            }
+            Action::Duplicate => self.duplicate_selected(project),
+            Action::Paste(at) => {
+                let Some(clip) = clipboard.as_mut() else {
+                    return false;
+                };
+                let n = clip.components.len();
+                let ok = self.paste_clipboard(project, clip, at);
+                if ok {
+                    self.info = Some(if n == 1 {
+                        "Pasted 1 component".into()
+                    } else {
+                        format!("Pasted {n} components")
+                    });
+                }
+                ok
             }
         }
     }
@@ -2377,7 +2414,13 @@ impl Canvas {
     }
 
     /// Draws and edits the model map. Returns true if the project changed.
-    pub fn show(&mut self, ui: &mut egui::Ui, project: &mut Project, issues: &[Issue]) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        issues: &[Issue],
+        clipboard: &mut Option<ComponentClipboard>,
+    ) -> bool {
         let mut changed = false;
         let avail = ui.available_size();
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
@@ -3101,6 +3144,7 @@ impl Canvas {
                 self.bend = None;
                 if resp.secondary_clicked() {
                     self.ctx_seg = None;
+                    self.ctx_pos = Some(self.to_canvas(origin, p));
                 }
                 if resp.clicked() {
                     self.info = None;
@@ -3275,44 +3319,28 @@ impl Canvas {
                     }
                     ui.separator();
                 }
-                if ui.button("Duplicate").clicked() {
-                    if let Some(c) = project.comp(id).cloned() {
-                        let nid = project.add(&c.kind, [c.pos[0] + 30.0, c.pos[1] + 30.0]);
-                        let auto_aid = project.comp(nid).and_then(|n| n.geom.as_ref().map(|g| g.asset_id));
-                        let cloned_geom = c.geom.as_ref().map(|gr| {
-                            if let Some(mut asset_copy) = project.geometry(gr.asset_id).cloned() {
-                                asset_copy.name = project.unique_geometry_name(&format!("{} Copy", asset_copy.name));
-                                let new_aid = project.add_geometry(asset_copy);
-                                omp::geom::GeomRef {
-                                    asset_id: new_aid,
-                                    region: gr.region.clone(),
-                                    profile: gr.profile.clone(),
-                                    interfaces: Vec::new(),
-                                }
-                            } else {
-                                gr.clone()
-                            }
+                let multi_sel = self.multi.len() >= 2 && self.multi.contains(&id);
+                let n_sel = if multi_sel { self.multi.len() } else { 1 };
+                let copy_lbl = if n_sel > 1 { format!("Copy ({n_sel})") } else { "Copy".into() };
+                if ui.button(copy_lbl).clicked() {
+                    if let Some(clip) = self.copy_selected(project) {
+                        let n = clip.components.len();
+                        *clipboard = Some(clip);
+                        self.info = Some(if n == 1 {
+                            "Copied 1 component".into()
+                        } else {
+                            format!("Copied {n} components")
                         });
-                        if let Some(n) = project.comp_mut(nid) {
-                            n.params = c.params.clone();
-                            n.units = c.units.clone();
-                            n.fn_exprs = c.fn_exprs.clone();
-                            n.geom = cloned_geom;
-                            if c.sub.is_some() {
-                                n.sub = c.sub.clone();
-                                n.size = c.size;
-                            }
-                        }
-                        if let Some(aid) = auto_aid
-                            && project.comp(nid).is_none_or(|n| n.geom.as_ref().is_none_or(|g| g.asset_id != aid))
-                            && !project.components.iter().any(|x| x.geom.as_ref().is_some_and(|g| g.asset_id == aid))
-                        {
-                            project.geometries.retain(|g| g.id != aid);
-                        }
-                        omp::geom::sync::sync_geometries(project);
-                        self.selected = Some(Selection::Comp(nid));
-                        changed = true;
                     }
+                    ui.close();
+                }
+                if clipboard.is_some() && ui.button("Paste").clicked() {
+                    action = Some(Action::Paste(None));
+                    ui.close();
+                }
+                let dup_lbl = if n_sel > 1 { format!("Duplicate ({n_sel})") } else { "Duplicate".into() };
+                if ui.button(dup_lbl).clicked() {
+                    action = Some(Action::Duplicate);
                     ui.close();
                 }
                 if project.comp(id).map(|c| !c.interface_places.is_empty()).unwrap_or(false) && ui.button("Reset interface positions").clicked() {
@@ -3455,13 +3483,38 @@ impl Canvas {
                 }
             }
             None => {
-                if self.multi.len() >= 2 && ui.button(format!("Create subassembly from the {} selected components", self.multi.len())).clicked() {
-                    action = Some(Action::Group(self.multi.clone()));
+                if self.multi.len() >= 2 {
+                    if ui.button(format!("Create subassembly from the {} selected components", self.multi.len())).clicked() {
+                        action = Some(Action::Group(self.multi.clone()));
+                        ui.close();
+                    }
+                    if ui.button(format!("Copy ({})", self.multi.len())).clicked() {
+                        if let Some(clip) = self.copy_selected(project) {
+                            let n = clip.components.len();
+                            *clipboard = Some(clip);
+                            self.info = Some(format!("Copied {n} components"));
+                        }
+                        ui.close();
+                    }
+                    if ui.button(format!("Duplicate ({})", self.multi.len())).clicked() {
+                        action = Some(Action::Duplicate);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if clipboard.is_some() && ui.button("Paste here").clicked() {
+                    let cp = self.ctx_pos.unwrap_or_else(|| {
+                        let p = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
+                        self.to_canvas(origin, p)
+                    });
+                    action = Some(Action::Paste(Some([cp.x, cp.y])));
                     ui.close();
                 }
                 if ui.button("Add text note").clicked() {
-                    let p = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
-                    let cp = self.to_canvas(origin, p);
+                    let cp = self.ctx_pos.unwrap_or_else(|| {
+                        let p = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
+                        self.to_canvas(origin, p)
+                    });
                     project.notes.push(omp::model::Note { pos: [cp.x, cp.y], text: "note".into() });
                     self.selected = Some(Selection::Note(project.notes.len() - 1));
                     changed = true;
@@ -4255,7 +4308,7 @@ impl Canvas {
             // the geometry above refers to the components and connections of this level
             self.drag = Drag::None;
             self.bend = None;
-            changed |= self.apply_action(project, a);
+            changed |= self.apply_action(project, a, clipboard);
             ui.ctx().request_repaint();
             return changed;
         }
@@ -4383,22 +4436,125 @@ impl Canvas {
         ok
     }
 
-    /// Duplicates the currently selected component(s) offset by (+30, +30) (Cmd/Ctrl+D).
-    pub fn duplicate_selected(&mut self, project: &mut Project) -> bool {
-        let src_ids: Vec<u32> = if self.multi.len() >= 2 {
-            self.multi.clone()
+    /// Whether one or more components are currently selected on the map.
+    pub fn has_component_selection(&self) -> bool {
+        self.multi.len() >= 2 || matches!(self.selected, Some(Selection::Comp(_)))
+    }
+
+    fn selected_comp_ids(&self) -> Vec<u32> {
+        if self.multi.len() >= 2 {
+            let mut ids = Vec::with_capacity(self.multi.len());
+            for &id in &self.multi {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
         } else if let Some(Selection::Comp(id)) = self.selected {
             vec![id]
         } else {
-            return false;
-        };
-        let mut new_ids: Vec<u32> = Vec::with_capacity(src_ids.len());
+            Vec::new()
+        }
+    }
+
+    /// Copies the currently selected component(s), their internal connections (connections whose
+    /// both endpoints belong to the selection), and any referenced geometry assets or subassembly
+    /// definitions into a [`ComponentClipboard`] snapshot (`Cmd/Ctrl+C`).
+    pub fn copy_selected(&self, project: &Project) -> Option<ComponentClipboard> {
+        let src_ids = self.selected_comp_ids();
+        if src_ids.is_empty() {
+            return None;
+        }
+        let mut components = Vec::with_capacity(src_ids.len());
+        let mut src_set = std::collections::HashSet::with_capacity(src_ids.len());
+        let mut geometries: HashMap<u32, omp::geom::GeometryAsset> = HashMap::new();
+        let mut subs: Vec<omp::subassembly::SubDef> = Vec::new();
         for id in src_ids {
-            let Some(c) = project.comp(id).cloned() else { continue };
-            let nid = project.add(&c.kind, [c.pos[0] + 30.0, c.pos[1] + 30.0]);
+            let Some(c) = project.comp(id) else { continue };
+            src_set.insert(c.id);
+            if let Some(gr) = &c.geom
+                && !geometries.contains_key(&gr.asset_id)
+                && let Some(asset) = project.geometry(gr.asset_id)
+            {
+                geometries.insert(gr.asset_id, asset.clone());
+            }
+            if let Some(sr) = &c.sub
+                && !subs.iter().any(|s| s.name == sr.def)
+                && let Some(def) = project.subs.iter().find(|s| s.name == sr.def)
+            {
+                subs.push(def.clone());
+            }
+            components.push(c.clone());
+        }
+        if components.is_empty() {
+            return None;
+        }
+        let connections = project
+            .connections
+            .iter()
+            .filter(|conn| src_set.contains(&conn.a.comp) && src_set.contains(&conn.b.comp))
+            .cloned()
+            .collect();
+        Some(ComponentClipboard {
+            components,
+            connections,
+            geometries,
+            subs,
+            paste_count: 0,
+        })
+    }
+
+    /// Pastes a [`ComponentClipboard`] into `project` (`Cmd/Ctrl+V`), offsetting positions cleanly,
+    /// assigning unique component names, cloning bound geometry assets, recreating all internal
+    /// connections between the newly created copies, and selecting the pasted components.
+    ///
+    /// When `at` is `Some([x, y])`, the bounding-box center of the pasted components is placed at
+    /// `(x, y)`. When `at` is `None`, repeated pastes cascade by `(+30, +30)` per paste.
+    pub fn paste_clipboard(
+        &mut self,
+        project: &mut Project,
+        clip: &mut ComponentClipboard,
+        at: Option<[f32; 2]>,
+    ) -> bool {
+        if clip.components.is_empty() {
+            return false;
+        }
+        // Bring along any subassembly definitions missing from the target project (cross-tab paste).
+        for def in &clip.subs {
+            if !project.subs.iter().any(|s| s.name == def.name) {
+                project.subs.push(def.clone());
+            }
+        }
+        let [dx, dy] = if let Some(target) = at {
+            let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            for c in &clip.components {
+                min_x = min_x.min(c.pos[0]);
+                max_x = max_x.max(c.pos[0]);
+                min_y = min_y.min(c.pos[1]);
+                max_y = max_y.max(c.pos[1]);
+            }
+            let cx = 0.5 * (min_x + max_x);
+            let cy = 0.5 * (min_y + max_y);
+            [target[0] - cx, target[1] - cy]
+        } else {
+            clip.paste_count = clip.paste_count.saturating_add(1);
+            let step = 30.0 * clip.paste_count as f32;
+            [step, step]
+        };
+        let mut id_map: HashMap<u32, u32> = HashMap::with_capacity(clip.components.len());
+        let mut new_ids: Vec<u32> = Vec::with_capacity(clip.components.len());
+        for c in &clip.components {
+            let desired_name = unique_copy_name(project, &c.name);
+            let nid = project.add(&c.kind, [c.pos[0] + dx, c.pos[1] + dy]);
             let auto_aid = project.comp(nid).and_then(|n| n.geom.as_ref().map(|g| g.asset_id));
             let cloned_geom = c.geom.as_ref().map(|gr| {
-                if let Some(mut asset_copy) = project.geometry(gr.asset_id).cloned() {
+                if let Some(mut asset_copy) = clip
+                    .geometries
+                    .get(&gr.asset_id)
+                    .or_else(|| project.geometry(gr.asset_id))
+                    .cloned()
+                {
                     asset_copy.name = project.unique_geometry_name(&format!("{} Copy", asset_copy.name));
                     let new_aid = project.add_geometry(asset_copy);
                     omp::geom::GeomRef {
@@ -4412,13 +4568,22 @@ impl Canvas {
                 }
             });
             if let Some(n) = project.comp_mut(nid) {
+                if let Some(name) = desired_name {
+                    n.name = name;
+                }
                 n.params = c.params.clone();
+                n.note = c.note.clone();
+                n.interface_places = c.interface_places.clone();
+                n.size = c.size;
+                n.image = c.image.clone();
                 n.units = c.units.clone();
                 n.fn_exprs = c.fn_exprs.clone();
                 n.geom = cloned_geom;
+                n.mag_regions = c.mag_regions.clone();
+                n.material = c.material.clone();
+                n.table_links = c.table_links.clone();
                 if c.sub.is_some() {
                     n.sub = c.sub.clone();
-                    n.size = c.size;
                 }
             }
             if let Some(aid) = auto_aid
@@ -4427,12 +4592,25 @@ impl Canvas {
             {
                 project.geometries.retain(|g| g.id != aid);
             }
+            id_map.insert(c.id, nid);
             new_ids.push(nid);
         }
         if new_ids.is_empty() {
             return false;
         }
         omp::geom::sync::sync_geometries(project);
+        // Recreate connections whose both endpoints belong to the copied set.
+        for conn in &clip.connections {
+            if let (Some(&na), Some(&nb)) = (id_map.get(&conn.a.comp), id_map.get(&conn.b.comp))
+                && project.connect((na, &conn.a.interface), (nb, &conn.b.interface))
+                && let Some(added) = project.connections.last_mut()
+            {
+                added.pts = conn.pts.iter().map(|&[x, y]| [x + dx, y + dy]).collect();
+                added.ends = conn.ends;
+                added.auto_sides = conn.auto_sides;
+                added.free_segs = conn.free_segs.clone();
+            }
+        }
         if new_ids.len() == 1 {
             self.multi.clear();
             self.selected = Some(Selection::Comp(new_ids[0]));
@@ -4443,6 +4621,50 @@ impl Canvas {
         }
         self.props_decided = true;
         true
+    }
+
+    /// Duplicates the currently selected component(s) offset by (+30, +30) (Cmd/Ctrl+D),
+    /// preserving any connections whose both endpoints are in the selection.
+    pub fn duplicate_selected(&mut self, project: &mut Project) -> bool {
+        let Some(mut clip) = self.copy_selected(project) else {
+            return false;
+        };
+        self.paste_clipboard(project, &mut clip, None)
+    }
+}
+
+/// Picks a unique component name in `project` based on `src_name` (returns `None` if `src_name` is
+/// blank so callers keep `Project::add`'s auto-generated name).
+fn unique_copy_name(project: &Project, src_name: &str) -> Option<String> {
+    let trimmed = src_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !project.components.iter().any(|c| c.name == trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if let Some((stem, num_str)) = trimmed.rsplit_once('-')
+        && !stem.is_empty()
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(start) = num_str.parse::<usize>()
+    {
+        let mut n = start.saturating_add(1).max(1);
+        loop {
+            let cand = format!("{stem}-{n}");
+            if !project.components.iter().any(|c| c.name == cand) {
+                return Some(cand);
+            }
+            n += 1;
+        }
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{trimmed}-{n}");
+        if !project.components.iter().any(|c| c.name == cand) {
+            return Some(cand);
+        }
+        n += 1;
     }
 }
 

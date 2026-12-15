@@ -203,6 +203,10 @@ struct InitReply {
     kinetic_energy: f64,
     com: [f64; 3],
     max_speed: f64,
+    #[serde(default)]
+    bbox_min: [f64; 3],
+    #[serde(default)]
+    bbox_max: [f64; 3],
     grid_dims: [usize; 3],
     dt_sub: f64,
 }
@@ -217,6 +221,10 @@ struct StepReply {
     kinetic_energy: f64,
     com: [f64; 3],
     max_speed: f64,
+    #[serde(default)]
+    bbox_min: [f64; 3],
+    #[serde(default)]
+    bbox_max: [f64; 3],
     wrenches: Vec<RigidWrench>,
     #[serde(skip_serializing_if = "Option::is_none")]
     particles: Option<Vec<[f64; 6]>>,
@@ -326,6 +334,8 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                             kinetic_energy: stats.kinetic_energy,
                             com: stats.com,
                             max_speed: stats.max_speed,
+                            bbox_min: stats.bbox_min,
+                            bbox_max: stats.bbox_max,
                             grid_dims,
                             dt_sub,
                         };
@@ -366,6 +376,8 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                                 kinetic_energy: stats.kinetic_energy,
                                 com: stats.com,
                                 max_speed: stats.max_speed,
+                                bbox_min: stats.bbox_min,
+                                bbox_max: stats.bbox_max,
                                 wrenches,
                                 particles,
                             },

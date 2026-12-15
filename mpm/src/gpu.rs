@@ -1425,14 +1425,12 @@ fn apply_wall_bc_cube(
     ix: usize,
     iy: usize,
     iz: usize,
-    xix: f32,
-    xiy: f32,
-    xiz: f32,
-    bmax_x: f32,
-    bmax_y: f32,
-    bmax_z: f32,
-    dx: f32,
-    wall_mu: f32,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    floor_mu: f32,
+    side_mu: f32,
+    floor_face: u32,
     vx_in: f32,
     vy_in: f32,
     vz_in: f32,
@@ -1440,27 +1438,38 @@ fn apply_wall_bc_cube(
     let mut vx = vx_in;
     let mut vy = vy_in;
     let mut vz = vz_in;
-    let tol = 1.0e-5_f32 * dx;
 
-    // X walls
-    let nwx = if ix <= 3usize {
-        1.0_f32
-    } else if xix >= bmax_x - tol {
-        -1.0_f32
-    } else {
-        0.0_f32
-    };
-    if nwx != 0.0_f32 {
-        let vn = vx * nwx;
-        if vn < 0.0_f32 {
+    // X walls: face 0 (-x, ix == 3) and face 1 (+x, ix == nx - 4).
+    // Strictly exterior ghost nodes (`ix < 3` / `ix > nx - 4`) apply no-penetration only.
+    let mu_x_lo = if floor_face == 0u32 { floor_mu } else { side_mu };
+    let mu_x_hi = if floor_face == 1u32 { floor_mu } else { side_mu };
+    if ix <= 3usize {
+        if vx < 0.0_f32 {
+            let vn = vx;
             vx = 0.0_f32;
-            if wall_mu > 0.0_f32 {
+            if ix == 3usize && mu_x_lo > 0.0_f32 {
                 let vt_n = (vy * vy + vz * vz).sqrt();
-                if vt_n <= -wall_mu * vn || vt_n < 1.0e-7_f32 {
+                if vt_n <= -mu_x_lo * vn || vt_n < 1.0e-7_f32 {
                     vy = 0.0_f32;
                     vz = 0.0_f32;
                 } else {
-                    let s = 1.0_f32 + wall_mu * vn / vt_n;
+                    let s = 1.0_f32 + mu_x_lo * vn / vt_n;
+                    vy *= s;
+                    vz *= s;
+                }
+            }
+        }
+    } else if ix >= nx - 4usize {
+        if vx > 0.0_f32 {
+            let vn = -vx;
+            vx = 0.0_f32;
+            if ix == nx - 4usize && mu_x_hi > 0.0_f32 {
+                let vt_n = (vy * vy + vz * vz).sqrt();
+                if vt_n <= -mu_x_hi * vn || vt_n < 1.0e-7_f32 {
+                    vy = 0.0_f32;
+                    vz = 0.0_f32;
+                } else {
+                    let s = 1.0_f32 + mu_x_hi * vn / vt_n;
                     vy *= s;
                     vz *= s;
                 }
@@ -1468,25 +1477,36 @@ fn apply_wall_bc_cube(
         }
     }
 
-    // Y walls
-    let nwy = if iy <= 3usize {
-        1.0_f32
-    } else if xiy >= bmax_y - tol {
-        -1.0_f32
-    } else {
-        0.0_f32
-    };
-    if nwy != 0.0_f32 {
-        let vn = vy * nwy;
-        if vn < 0.0_f32 {
+    // Y walls: face 2 (-y, iy == 3) and face 3 (+y, iy == ny - 4).
+    let mu_y_lo = if floor_face == 2u32 { floor_mu } else { side_mu };
+    let mu_y_hi = if floor_face == 3u32 { floor_mu } else { side_mu };
+    if iy <= 3usize {
+        if vy < 0.0_f32 {
+            let vn = vy;
             vy = 0.0_f32;
-            if wall_mu > 0.0_f32 {
+            if iy == 3usize && mu_y_lo > 0.0_f32 {
                 let vt_n = (vx * vx + vz * vz).sqrt();
-                if vt_n <= -wall_mu * vn || vt_n < 1.0e-7_f32 {
+                if vt_n <= -mu_y_lo * vn || vt_n < 1.0e-7_f32 {
                     vx = 0.0_f32;
                     vz = 0.0_f32;
                 } else {
-                    let s = 1.0_f32 + wall_mu * vn / vt_n;
+                    let s = 1.0_f32 + mu_y_lo * vn / vt_n;
+                    vx *= s;
+                    vz *= s;
+                }
+            }
+        }
+    } else if iy >= ny - 4usize {
+        if vy > 0.0_f32 {
+            let vn = -vy;
+            vy = 0.0_f32;
+            if iy == ny - 4usize && mu_y_hi > 0.0_f32 {
+                let vt_n = (vx * vx + vz * vz).sqrt();
+                if vt_n <= -mu_y_hi * vn || vt_n < 1.0e-7_f32 {
+                    vx = 0.0_f32;
+                    vz = 0.0_f32;
+                } else {
+                    let s = 1.0_f32 + mu_y_hi * vn / vt_n;
                     vx *= s;
                     vz *= s;
                 }
@@ -1494,25 +1514,36 @@ fn apply_wall_bc_cube(
         }
     }
 
-    // Z walls
-    let nwz = if iz <= 3usize {
-        1.0_f32
-    } else if xiz >= bmax_z - tol {
-        -1.0_f32
-    } else {
-        0.0_f32
-    };
-    if nwz != 0.0_f32 {
-        let vn = vz * nwz;
-        if vn < 0.0_f32 {
+    // Z walls: face 4 (-z, iz == 3) and face 5 (+z, iz == nz - 4).
+    let mu_z_lo = if floor_face == 4u32 { floor_mu } else { side_mu };
+    let mu_z_hi = if floor_face == 5u32 { floor_mu } else { side_mu };
+    if iz <= 3usize {
+        if vz < 0.0_f32 {
+            let vn = vz;
             vz = 0.0_f32;
-            if wall_mu > 0.0_f32 {
+            if iz == 3usize && mu_z_lo > 0.0_f32 {
                 let vt_n = (vx * vx + vy * vy).sqrt();
-                if vt_n <= -wall_mu * vn || vt_n < 1.0e-7_f32 {
+                if vt_n <= -mu_z_lo * vn || vt_n < 1.0e-7_f32 {
                     vx = 0.0_f32;
                     vy = 0.0_f32;
                 } else {
-                    let s = 1.0_f32 + wall_mu * vn / vt_n;
+                    let s = 1.0_f32 + mu_z_lo * vn / vt_n;
+                    vx *= s;
+                    vy *= s;
+                }
+            }
+        }
+    } else if iz >= nz - 4usize {
+        if vz > 0.0_f32 {
+            let vn = -vz;
+            vz = 0.0_f32;
+            if iz == nz - 4usize && mu_z_hi > 0.0_f32 {
+                let vt_n = (vx * vx + vy * vy).sqrt();
+                if vt_n <= -mu_z_hi * vn || vt_n < 1.0e-7_f32 {
+                    vx = 0.0_f32;
+                    vy = 0.0_f32;
+                } else {
+                    let s = 1.0_f32 + mu_z_hi * vn / vt_n;
                     vx *= s;
                     vy *= s;
                 }
@@ -2953,13 +2984,12 @@ pub fn mpm_grid_update_native_kernel(
     ox: f32,
     oy: f32,
     oz: f32,
-    bmax_x: f32,
-    bmax_y: f32,
-    bmax_z: f32,
     gx: f32,
     gy: f32,
     gz: f32,
     wall_mu: f32,
+    side_mu: f32,
+    floor_face: u32,
     vel_ready: u32,
 ) {
     let n_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_128) + UNIT_POS;
@@ -3025,7 +3055,7 @@ pub fn mpm_grid_update_native_kernel(
     }
 
     let (fx, fy, fz) = apply_wall_bc_cube(
-        ix, iy, iz, xix, xiy, xiz, bmax_x, bmax_y, bmax_z, dx, wall_mu, vx, vy, vz,
+        ix, iy, iz, nx as usize, ny_u, nz_u, wall_mu, side_mu, floor_face, vx, vy, vz,
     );
     grid[n_nodes + nidx] = fx;
     grid[2usize * n_nodes + nidx] = fy;
@@ -3048,13 +3078,12 @@ pub fn mpm_grid_update_cas_kernel(
     ox: f32,
     oy: f32,
     oz: f32,
-    bmax_x: f32,
-    bmax_y: f32,
-    bmax_z: f32,
     gx: f32,
     gy: f32,
     gz: f32,
     wall_mu: f32,
+    side_mu: f32,
+    floor_face: u32,
     vel_ready: u32,
 ) {
     let n_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(WORKGROUP_128) + UNIT_POS;
@@ -3120,7 +3149,7 @@ pub fn mpm_grid_update_cas_kernel(
     }
 
     let (fx, fy, fz) = apply_wall_bc_cube(
-        ix, iy, iz, xix, xiy, xiz, bmax_x, bmax_y, bmax_z, dx, wall_mu, vx, vy, vz,
+        ix, iy, iz, nx as usize, ny_u, nz_u, wall_mu, side_mu, floor_face, vx, vy, vz,
     );
     grid[n_nodes + nidx] = fx;
     grid[2usize * n_nodes + nidx] = fy;
@@ -3643,6 +3672,28 @@ fn clean_speed_sq_bits(v2: f32) -> u32 {
     }
 }
 
+#[cube]
+fn encode_ordered_f32_bits(v: f32) -> u32 {
+    let bits = u32::reinterpret(v);
+    if (bits & 0x7F80_0000_u32) == 0x7F80_0000_u32 {
+        0u32
+    } else if (bits & 0x8000_0000_u32) == 0u32 {
+        bits ^ 0x8000_0000_u32
+    } else {
+        bits ^ 0xFFFF_FFFF_u32
+    }
+}
+
+#[inline]
+fn decode_ordered_u32(ord: u32) -> f32 {
+    let bits = if (ord & 0x8000_0000) != 0 {
+        ord ^ 0x8000_0000
+    } else {
+        !ord
+    };
+    f32::from_bits(bits)
+}
+
 #[cube(launch_unchecked)]
 pub fn mpm_stats_native_kernel(
     p_xv: &[f32],
@@ -3660,6 +3711,12 @@ pub fn mpm_stats_native_kernel(
     let mut l_my = 0.0_f32;
     let mut l_mz = 0.0_f32;
     let mut l_mv2 = 0u32;
+    let mut l_minx = 0u32;
+    let mut l_miny = 0u32;
+    let mut l_minz = 0u32;
+    let mut l_maxx = 0u32;
+    let mut l_maxy = 0u32;
+    let mut l_maxz = 0u32;
 
     while tid < np_u {
         let px = p_xv[tid];
@@ -3680,11 +3737,35 @@ pub fn mpm_stats_native_kernel(
         if b > l_mv2 {
             l_mv2 = b;
         }
+        let b_minx = encode_ordered_f32_bits(-px);
+        if b_minx > l_minx {
+            l_minx = b_minx;
+        }
+        let b_miny = encode_ordered_f32_bits(-py);
+        if b_miny > l_miny {
+            l_miny = b_miny;
+        }
+        let b_minz = encode_ordered_f32_bits(-pz);
+        if b_minz > l_minz {
+            l_minz = b_minz;
+        }
+        let b_maxx = encode_ordered_f32_bits(px);
+        if b_maxx > l_maxx {
+            l_maxx = b_maxx;
+        }
+        let b_maxy = encode_ordered_f32_bits(py);
+        if b_maxy > l_maxy {
+            l_maxy = b_maxy;
+        }
+        let b_maxz = encode_ordered_f32_bits(pz);
+        if b_maxz > l_maxz {
+            l_maxz = b_maxz;
+        }
         tid += total_threads;
     }
 
     let mut sh_f = Shared::<[f32]>::new_slice(1280usize);
-    let mut sh_u = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_u = Shared::<[u32]>::new_slice(1792usize);
     let up = UNIT_POS as usize;
     sh_f[up] = l_m;
     sh_f[256usize + up] = l_ke;
@@ -3692,6 +3773,12 @@ pub fn mpm_stats_native_kernel(
     sh_f[768usize + up] = l_my;
     sh_f[1024usize + up] = l_mz;
     sh_u[up] = l_mv2;
+    sh_u[256usize + up] = l_minx;
+    sh_u[512usize + up] = l_miny;
+    sh_u[768usize + up] = l_minz;
+    sh_u[1024usize + up] = l_maxx;
+    sh_u[1280usize + up] = l_maxy;
+    sh_u[1536usize + up] = l_maxz;
     sync_cube();
 
     let mut stride = 128usize;
@@ -3703,9 +3790,33 @@ pub fn mpm_stats_native_kernel(
             sh_f[512usize + up] += sh_f[512usize + oth];
             sh_f[768usize + up] += sh_f[768usize + oth];
             sh_f[1024usize + up] += sh_f[1024usize + oth];
-            let ob = sh_u[oth];
-            if ob > sh_u[up] {
-                sh_u[up] = ob;
+            let ob0 = sh_u[oth];
+            if ob0 > sh_u[up] {
+                sh_u[up] = ob0;
+            }
+            let ob1 = sh_u[256usize + oth];
+            if ob1 > sh_u[256usize + up] {
+                sh_u[256usize + up] = ob1;
+            }
+            let ob2 = sh_u[512usize + oth];
+            if ob2 > sh_u[512usize + up] {
+                sh_u[512usize + up] = ob2;
+            }
+            let ob3 = sh_u[768usize + oth];
+            if ob3 > sh_u[768usize + up] {
+                sh_u[768usize + up] = ob3;
+            }
+            let ob4 = sh_u[1024usize + oth];
+            if ob4 > sh_u[1024usize + up] {
+                sh_u[1024usize + up] = ob4;
+            }
+            let ob5 = sh_u[1280usize + oth];
+            if ob5 > sh_u[1280usize + up] {
+                sh_u[1280usize + up] = ob5;
+            }
+            let ob6 = sh_u[1536usize + oth];
+            if ob6 > sh_u[1536usize + up] {
+                sh_u[1536usize + up] = ob6;
             }
         }
         sync_cube();
@@ -3719,6 +3830,12 @@ pub fn mpm_stats_native_kernel(
         stats_sums[3usize].fetch_add(sh_f[768usize]);
         stats_sums[4usize].fetch_add(sh_f[1024usize]);
         stats_max_v2[0usize].fetch_max(sh_u[0usize]);
+        stats_max_v2[1usize].fetch_max(sh_u[256usize]);
+        stats_max_v2[2usize].fetch_max(sh_u[512usize]);
+        stats_max_v2[3usize].fetch_max(sh_u[768usize]);
+        stats_max_v2[4usize].fetch_max(sh_u[1024usize]);
+        stats_max_v2[5usize].fetch_max(sh_u[1280usize]);
+        stats_max_v2[6usize].fetch_max(sh_u[1536usize]);
     }
 }
 
@@ -3739,6 +3856,12 @@ pub fn mpm_stats_cas_kernel(
     let mut l_my = 0.0_f32;
     let mut l_mz = 0.0_f32;
     let mut l_mv2 = 0u32;
+    let mut l_minx = 0u32;
+    let mut l_miny = 0u32;
+    let mut l_minz = 0u32;
+    let mut l_maxx = 0u32;
+    let mut l_maxy = 0u32;
+    let mut l_maxz = 0u32;
 
     while tid < np_u {
         let px = p_xv[tid];
@@ -3759,11 +3882,35 @@ pub fn mpm_stats_cas_kernel(
         if b > l_mv2 {
             l_mv2 = b;
         }
+        let b_minx = encode_ordered_f32_bits(-px);
+        if b_minx > l_minx {
+            l_minx = b_minx;
+        }
+        let b_miny = encode_ordered_f32_bits(-py);
+        if b_miny > l_miny {
+            l_miny = b_miny;
+        }
+        let b_minz = encode_ordered_f32_bits(-pz);
+        if b_minz > l_minz {
+            l_minz = b_minz;
+        }
+        let b_maxx = encode_ordered_f32_bits(px);
+        if b_maxx > l_maxx {
+            l_maxx = b_maxx;
+        }
+        let b_maxy = encode_ordered_f32_bits(py);
+        if b_maxy > l_maxy {
+            l_maxy = b_maxy;
+        }
+        let b_maxz = encode_ordered_f32_bits(pz);
+        if b_maxz > l_maxz {
+            l_maxz = b_maxz;
+        }
         tid += total_threads;
     }
 
     let mut sh_f = Shared::<[f32]>::new_slice(1280usize);
-    let mut sh_u = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_u = Shared::<[u32]>::new_slice(1792usize);
     let up = UNIT_POS as usize;
     sh_f[up] = l_m;
     sh_f[256usize + up] = l_ke;
@@ -3771,6 +3918,12 @@ pub fn mpm_stats_cas_kernel(
     sh_f[768usize + up] = l_my;
     sh_f[1024usize + up] = l_mz;
     sh_u[up] = l_mv2;
+    sh_u[256usize + up] = l_minx;
+    sh_u[512usize + up] = l_miny;
+    sh_u[768usize + up] = l_minz;
+    sh_u[1024usize + up] = l_maxx;
+    sh_u[1280usize + up] = l_maxy;
+    sh_u[1536usize + up] = l_maxz;
     sync_cube();
 
     let mut stride = 128usize;
@@ -3782,9 +3935,33 @@ pub fn mpm_stats_cas_kernel(
             sh_f[512usize + up] += sh_f[512usize + oth];
             sh_f[768usize + up] += sh_f[768usize + oth];
             sh_f[1024usize + up] += sh_f[1024usize + oth];
-            let ob = sh_u[oth];
-            if ob > sh_u[up] {
-                sh_u[up] = ob;
+            let ob0 = sh_u[oth];
+            if ob0 > sh_u[up] {
+                sh_u[up] = ob0;
+            }
+            let ob1 = sh_u[256usize + oth];
+            if ob1 > sh_u[256usize + up] {
+                sh_u[256usize + up] = ob1;
+            }
+            let ob2 = sh_u[512usize + oth];
+            if ob2 > sh_u[512usize + up] {
+                sh_u[512usize + up] = ob2;
+            }
+            let ob3 = sh_u[768usize + oth];
+            if ob3 > sh_u[768usize + up] {
+                sh_u[768usize + up] = ob3;
+            }
+            let ob4 = sh_u[1024usize + oth];
+            if ob4 > sh_u[1024usize + up] {
+                sh_u[1024usize + up] = ob4;
+            }
+            let ob5 = sh_u[1280usize + oth];
+            if ob5 > sh_u[1280usize + up] {
+                sh_u[1280usize + up] = ob5;
+            }
+            let ob6 = sh_u[1536usize + oth];
+            if ob6 > sh_u[1536usize + up] {
+                sh_u[1536usize + up] = ob6;
             }
         }
         sync_cube();
@@ -3798,6 +3975,12 @@ pub fn mpm_stats_cas_kernel(
         atomic_add_f32_cas(stats_sums, 3usize, sh_f[768usize]);
         atomic_add_f32_cas(stats_sums, 4usize, sh_f[1024usize]);
         stats_max_v2[0usize].fetch_max(sh_u[0usize]);
+        stats_max_v2[1usize].fetch_max(sh_u[256usize]);
+        stats_max_v2[2usize].fetch_max(sh_u[512usize]);
+        stats_max_v2[3usize].fetch_max(sh_u[768usize]);
+        stats_max_v2[4usize].fetch_max(sh_u[1024usize]);
+        stats_max_v2[5usize].fetch_max(sh_u[1280usize]);
+        stats_max_v2[6usize].fetch_max(sh_u[1536usize]);
     }
 }
 
@@ -3910,7 +4093,7 @@ impl MpmGpuEngine {
         let wrenches_host = vec![0.0_f32; bodies_cap * 6];
         let sdf_dummy = vec![1.0_f32; 8];
         let stats_sums_host = vec![0.0_f32; 5];
-        let stats_max_host = vec![0u32; 1];
+        let stats_max_host = vec![0u32; 7];
         let pos_snap_cap = np.min(crate::protocol::MAX_SNAPSHOT_PARTICLES).max(1);
 
         let p_xv = HostStaging::upload_slice(&client, &xv);
@@ -4249,13 +4432,12 @@ impl MpmGpuEngine {
                         self.cfg.origin[0] as f32,
                         self.cfg.origin[1] as f32,
                         self.cfg.origin[2] as f32,
-                        self.params.box_max[0] as f32,
-                        self.params.box_max[1] as f32,
-                        self.params.box_max[2] as f32,
                         self.params.gravity[0] as f32,
                         self.params.gravity[1] as f32,
                         self.params.gravity[2] as f32,
                         self.cfg.wall_friction as f32,
+                        self.cfg.side_wall_friction as f32,
+                        self.cfg.floor_face as u32,
                         vel_ready,
                     );
                 } else {
@@ -4277,13 +4459,12 @@ impl MpmGpuEngine {
                         self.cfg.origin[0] as f32,
                         self.cfg.origin[1] as f32,
                         self.cfg.origin[2] as f32,
-                        self.params.box_max[0] as f32,
-                        self.params.box_max[1] as f32,
-                        self.params.box_max[2] as f32,
                         self.params.gravity[0] as f32,
                         self.params.gravity[1] as f32,
                         self.params.gravity[2] as f32,
                         self.cfg.wall_friction as f32,
+                        self.cfg.side_wall_friction as f32,
+                        self.cfg.floor_face as u32,
                         vel_ready,
                     );
                 }
@@ -4736,8 +4917,8 @@ impl MpmGpuEngine {
                 &self.client,
                 cc_s,
                 cd_s,
-                BufferArg::from_raw_parts(self.stats_max_v2.clone(), 1),
-                1,
+                BufferArg::from_raw_parts(self.stats_max_v2.clone(), 7),
+                7,
             );
         }
     }
@@ -4771,7 +4952,7 @@ impl MpmGpuEngine {
                     BufferArg::from_raw_parts(self.p_xv.clone(), 6 * self.np),
                     BufferArg::from_raw_parts(self.p_mjp.clone(), 2 * self.np),
                     BufferArg::from_raw_parts(self.stats_sums.clone(), 5),
-                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 1),
+                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 7),
                     self.np as u32,
                 );
             } else {
@@ -4782,7 +4963,7 @@ impl MpmGpuEngine {
                     BufferArg::from_raw_parts(self.p_xv.clone(), 6 * self.np),
                     BufferArg::from_raw_parts(self.p_mjp.clone(), 2 * self.np),
                     BufferArg::from_raw_parts(self.stats_sums.clone(), 5),
-                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 1),
+                    BufferArg::from_raw_parts(self.stats_max_v2.clone(), 7),
                     self.np as u32,
                 );
             }
@@ -4791,7 +4972,8 @@ impl MpmGpuEngine {
 
     fn parse_stats_bytes(&self, sums_raw: &[u8], max_raw: &[u8], substeps: u32) -> Result<StepStats, String> {
         let sums = f32::from_bytes(sums_raw);
-        let max_bits = u32::from_bytes(max_raw)[0];
+        let u = u32::from_bytes(max_raw);
+        let max_bits = u[0];
         let v2_max = f32::from_bits(max_bits);
         if !v2_max.is_finite() {
             return Err("MPM GPU instability detected (non-finite particle velocity)".into());
@@ -4799,6 +4981,21 @@ impl MpmGpuEngine {
         let total_mass = f64::from(sums[0]);
         let ke = f64::from(sums[1]);
         let inv_m = if total_mass > 0.0 { 1.0 / total_mass } else { 0.0 };
+        let (bbox_min, bbox_max) = if self.np > 0 && u.len() >= 7 {
+            let lo = [
+                if u[1] != 0 { f64::from(-decode_ordered_u32(u[1])) } else { 0.0 },
+                if u[2] != 0 { f64::from(-decode_ordered_u32(u[2])) } else { 0.0 },
+                if u[3] != 0 { f64::from(-decode_ordered_u32(u[3])) } else { 0.0 },
+            ];
+            let hi = [
+                if u[4] != 0 { f64::from(decode_ordered_u32(u[4])) } else { 0.0 },
+                if u[5] != 0 { f64::from(decode_ordered_u32(u[5])) } else { 0.0 },
+                if u[6] != 0 { f64::from(decode_ordered_u32(u[6])) } else { 0.0 },
+            ];
+            (lo, hi)
+        } else {
+            ([0.0; 3], [0.0; 3])
+        };
         Ok(StepStats {
             t: self.t,
             substeps,
@@ -4811,6 +5008,8 @@ impl MpmGpuEngine {
                 f64::from(sums[4]) * inv_m,
             ],
             max_speed: f64::from(v2_max.max(0.0).sqrt()),
+            bbox_min,
+            bbox_max,
         })
     }
 

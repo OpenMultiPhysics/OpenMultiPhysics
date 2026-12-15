@@ -49,6 +49,7 @@ fn sand_column_params() -> MpmParams {
         hardening: 10.0,
         viscosity: 1.0,
         wall_friction: -1.0,
+        side_wall_friction: -1.0,
         ppc: 8,
         cfl: 0.4,
         gravity: [0.0, 0.0, -9.81],

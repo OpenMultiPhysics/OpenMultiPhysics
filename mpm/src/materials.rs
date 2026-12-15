@@ -292,9 +292,13 @@ pub struct MpmParams {
     /// Dynamic viscosity `mu_visc` [Pa·s] for `Viscous`.
     #[serde(default = "default_viscosity")]
     pub viscosity: f64,
-    /// Coulomb friction on domain box boundaries (`< 0`: auto from material).
+    /// Coulomb friction on the gravity-floor domain boundary (`< 0`: auto from material).
     #[serde(default = "default_wall_friction")]
     pub wall_friction: f64,
+    /// Coulomb friction on vertical/lateral and top domain box walls (`< 0`: auto -> smooth `0.0`
+    /// when `wall_friction < 0`, or matches explicit `wall_friction >= 0`).
+    #[serde(default = "default_wall_friction")]
+    pub side_wall_friction: f64,
     /// Target particles per grid cell (`1`, `8`, `27`, ...; rounded to nearest integer cube root).
     #[serde(default = "default_ppc")]
     pub ppc: usize,
@@ -330,6 +334,30 @@ pub struct StepStats {
     pub kinetic_energy: f64,
     pub com: [f64; 3],
     pub max_speed: f64,
+    #[serde(default)]
+    pub bbox_min: [f64; 3],
+    #[serde(default)]
+    pub bbox_max: [f64; 3],
+}
+
+/// Identifies which of the 6 domain box faces (`0:-x, 1:+x, 2:-y, 3:+y, 4:-z, 5:+z`)
+/// acts as the gravity floor (defaults to `-z` = `4` when gravity is zero).
+#[inline]
+pub fn floor_face_index(gravity: [f64; 3]) -> usize {
+    let ax = gravity[0].abs();
+    let ay = gravity[1].abs();
+    let az = gravity[2].abs();
+    if ax <= 1e-12 && ay <= 1e-12 && az <= 1e-12 {
+        4
+    } else if az >= ax && az >= ay {
+        if gravity[2] <= 0.0 { 4 } else { 5 }
+    } else if ay >= ax {
+        if gravity[1] <= 0.0 { 2 } else { 3 }
+    } else if gravity[0] <= 0.0 {
+        0
+    } else {
+        1
+    }
 }
 
 /// Derived grid geometry and Lamé constants precomputed from [`MpmParams`].
@@ -342,7 +370,12 @@ pub struct DerivedConfig {
     pub lam0: f64,
     pub bulk: f64,
     pub alpha_dp: f64,
+    /// Coulomb friction on the gravity floor face (`floor_face`).
     pub wall_friction: f64,
+    /// Coulomb friction on the 5 non-floor (vertical/lateral and top) box faces.
+    pub side_wall_friction: f64,
+    /// Gravity floor face index in `0..6` (`0:-x, 1:+x, 2:-y, 3:+y, 4:-z, 5:+z`).
+    pub floor_face: usize,
     pub p_wave_speed: f64,
     /// Squared wave speed `c_imp^2` [m^2/s^2] for the linearized implicit grid stiffness operator.
     pub implicit_wave_speed_sq: f64,
@@ -378,6 +411,12 @@ impl MpmParams {
         }
         if !(self.viscosity.is_finite() && self.viscosity >= 0.0) {
             return Err("viscosity must be finite and >= 0 Pa·s".into());
+        }
+        if !self.wall_friction.is_finite() {
+            return Err("wall_friction must be finite".into());
+        }
+        if !self.side_wall_friction.is_finite() {
+            return Err("side_wall_friction must be finite".into());
         }
         for k in 0..3 {
             if !self.box_min[k].is_finite()
@@ -427,11 +466,22 @@ impl MpmParams {
             self.wall_friction
         } else {
             match self.material {
-                MaterialKind::Sand => phi_rad.tan(),
+                // Soil-structure interface friction angle delta_w ~= 0.6 * phi (Potyondy 1961;
+                // Kulhawy & Mayne 1990), matching typical lab/structural substrates without
+                // over-sticking granular run-out (set explicit wall_friction = tan(phi) for rough beds).
+                MaterialKind::Sand => (0.6 * phi_rad).tan(),
                 MaterialKind::Snow => 0.2,
                 MaterialKind::SoftSolid | MaterialKind::Viscous => 0.0,
             }
         };
+        let side_wall_friction = if self.side_wall_friction >= 0.0 {
+            self.side_wall_friction
+        } else if self.wall_friction >= 0.0 {
+            self.wall_friction
+        } else {
+            0.0
+        };
+        let floor_face = floor_face_index(self.gravity);
 
         // Effective wave speed (accounting for max snow compaction hardening multiplier 20x).
         let stiff_mult = match self.material {
@@ -460,6 +510,8 @@ impl MpmParams {
             bulk,
             alpha_dp,
             wall_friction,
+            side_wall_friction,
+            floor_face,
             p_wave_speed,
             implicit_wave_speed_sq,
             implicit_shear_speed_sq,

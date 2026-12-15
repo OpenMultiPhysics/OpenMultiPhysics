@@ -372,7 +372,10 @@ impl MpmCpuEngine {
         let gravity = self.params.gravity;
         let box_min = self.params.box_min;
         let box_max = self.params.box_max;
-        let wall_mu = self.cfg.wall_friction;
+        let floor_mu = self.cfg.wall_friction;
+        let side_mu = self.cfg.side_wall_friction;
+        let floor_face = self.cfg.floor_face;
+        let dims = self.cfg.dims;
         let nb = bodies.len();
         let grid_m_bits = &self.grid_m_bits;
         let grid_px_bits = &self.grid_px_bits;
@@ -515,21 +518,32 @@ impl MpmCpuEngine {
                         }
                     }
 
-                    // Domain box boundary conditions (unilateral normal + Coulomb wall friction)
+                    // Domain box boundary conditions:
+                    // - Strictly exterior ghost nodes (`idx < 3` or `idx > dims - 4`) enforce
+                    //   unilateral no-penetration only so they do not form a multi-cell sticky layer.
+                    // - Wall contact planes (`idx == 3` / `idx == dims - 4`) apply unilateral
+                    //   no-penetration plus Coulomb friction (`floor_mu` on `floor_face`, `side_mu`
+                    //   on lateral/top faces).
                     let idx_a = [ix, iy, iz];
                     for ax in 0..3 {
-                        let wall_n = if idx_a[ax] <= 3 {
-                            1.0
-                        } else if xi[ax] >= box_max[ax] - 1e-9 * dx {
-                            -1.0
+                        let lo_wall = idx_a[ax] == 3;
+                        let hi_wall = idx_a[ax] == dims[ax] - 4;
+                        let (wall_n, apply_fric, wall_mu) = if idx_a[ax] <= 3 {
+                            let face = 2 * ax;
+                            let mu = if face == floor_face { floor_mu } else { side_mu };
+                            (1.0, lo_wall, mu)
+                        } else if idx_a[ax] >= dims[ax] - 4 {
+                            let face = 2 * ax + 1;
+                            let mu = if face == floor_face { floor_mu } else { side_mu };
+                            (-1.0, hi_wall, mu)
                         } else {
-                            0.0
+                            (0.0, false, 0.0)
                         };
                         if wall_n != 0.0 {
                             let vn = vi[ax] * wall_n;
                             if vn < 0.0 {
                                 vi[ax] = 0.0;
-                                if wall_mu > 0.0 {
+                                if apply_fric && wall_mu > 0.0 {
                                     let vt_n = (vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2]).sqrt();
                                     if vt_n <= -wall_mu * vn || vt_n < 1e-12 {
                                         vi = [0.0; 3];
@@ -917,16 +931,28 @@ impl MpmCpuEngine {
         p2g_mass_sum
     }
 
-    /// Computes summary energy, center of mass, and peak speed across all particles.
+    /// Computes summary energy, center of mass, peak speed, and particle bounding box.
     pub fn stats(&self, substeps: u32) -> StepStats {
-        let (mass, ke, mx, my, mz, max_v2) = self
+        let (mass, ke, mx, my, mz, max_v2, bmin, bmax) = self
             .x
             .par_iter()
             .zip(self.v.par_iter())
             .zip(self.m.par_iter())
             .fold(
-                || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
-                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2), ((xp, vp), &mp)| {
+                || {
+                    (
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        0.0_f64,
+                        [f64::INFINITY; 3],
+                        [f64::NEG_INFINITY; 3],
+                    )
+                },
+                |(mut tm, mut ke, mut mx, mut my, mut mz, mut mv2, mut lo, mut hi),
+                 ((xp, vp), &mp)| {
                     let v2 = vp[0] * vp[0] + vp[1] * vp[1] + vp[2] * vp[2];
                     tm += mp;
                     ke += 0.5 * mp * v2;
@@ -936,15 +962,50 @@ impl MpmCpuEngine {
                     if v2 > mv2 {
                         mv2 = v2;
                     }
-                    (tm, ke, mx, my, mz, mv2)
+                    for k in 0..3 {
+                        if xp[k] < lo[k] {
+                            lo[k] = xp[k];
+                        }
+                        if xp[k] > hi[k] {
+                            hi[k] = xp[k];
+                        }
+                    }
+                    (tm, ke, mx, my, mz, mv2, lo, hi)
                 },
             )
             .reduce(
-                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4, a.5.max(b.5)),
+                || {
+                    (
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        [f64::INFINITY; 3],
+                        [f64::NEG_INFINITY; 3],
+                    )
+                },
+                |a, b| {
+                    (
+                        a.0 + b.0,
+                        a.1 + b.1,
+                        a.2 + b.2,
+                        a.3 + b.3,
+                        a.4 + b.4,
+                        a.5.max(b.5),
+                        [a.6[0].min(b.6[0]), a.6[1].min(b.6[1]), a.6[2].min(b.6[2])],
+                        [a.7[0].max(b.7[0]), a.7[1].max(b.7[1]), a.7[2].max(b.7[2])],
+                    )
+                },
             );
 
         let inv_m = if mass > 0.0 { 1.0 / mass } else { 0.0 };
+        let (bbox_min, bbox_max) = if self.x.is_empty() {
+            ([0.0; 3], [0.0; 3])
+        } else {
+            (bmin, bmax)
+        };
         StepStats {
             t: self.t,
             substeps,
@@ -953,6 +1014,8 @@ impl MpmCpuEngine {
             kinetic_energy: ke,
             com: [mx * inv_m, my * inv_m, mz * inv_m],
             max_speed: max_v2.sqrt(),
+            bbox_min,
+            bbox_max,
         }
     }
 

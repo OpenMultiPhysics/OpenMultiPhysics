@@ -362,12 +362,18 @@ void omp_node_fix(OmpSys* s, int node, int fixed);
 // mismatch in Chrono's LoadResidual_CqL, so a 3-DOF ChLinkNodeFrameGeneric pin to ground
 // is added instead and its item id (>= 0) is returned. Returns -2 on error.
 int omp_node_fix_pos(OmpSys* s, int node);
+// Constrains ANCF director-slope rotation components on a ChNodeFEAxyzD/DD/DDD node to ground
+// according to rot_mask = [rx, ry, rz] (nonzero locks rotation about that global axis by
+// constraining each nonzero slope vector orthogonal to the orthonormalized span of e_j x d0).
+// Plain translational nodes are unaffected. Returns the number of slope constraints added (>= 0), or -1 on error.
+int omp_node_slope_support_add(OmpSys* s, int node, const double rot_mask[3]);
 // Clamps the boundary edges of BST shell elements whose two nodes are all in the node list (the slope across the
 // edge keeps its reference orientation). Returns the number of clamped edges, -1 on error.
 int omp_bst_clamp_edges(OmpSys* s, const int* nodes, int n);
-// Rigidly attach a node to a body (ChLinkMateFix for xyzrot nodes, ChLinkNodeFrame for xyz nodes).
+// Rigidly attach a node to a body (ChLinkMateFix for xyzrot nodes, ChLinkNodeFrame plus director-slope
+// constraints for ANCF xyzD/DD/DDD nodes, ChLinkNodeFrame for plain xyz nodes).
 int omp_node_attach(OmpSys* s, int node, int body);
-// Weld two nodes (ChLinkMateFix for xyzrot nodes, ChLinkNodeNode otherwise).
+// Weld two nodes (ChLinkMateFix for xyzrot nodes, ChLinkNodeNode plus slope constraints for ANCF nodes).
 int omp_node_weld(OmpSys* s, int a, int b);
 // Nodal force f * fn(t), accumulated with other loads on the same node.
 int omp_node_load(OmpSys* s, int node, const double f[3], int fn);
@@ -440,11 +446,17 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max);
 // ---- analysis ----------------------------------------------------------------
 // integrator 0 Euler implicit linearized, 1 Euler implicit (Newton), 2 HHT, 3 Newmark
 void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol);
+// Sets Newmark (gamma, beta) parameters when the active timestepper is ChTimestepperNewmark
+// (clamped by Chrono to 0.5 <= gamma <= 1.0, 0.0 <= beta <= 1.0).
+void omp_set_newmark_params(OmpSys* s, double gamma, double beta);
 // solver: 0 ChSolverSparseLU, 1 direct solver that tolerates redundant constraints (equilibrated fast
 //         sparse LU / LDLᵀ, sparse QR for singular matrices), 2 ChSolverBB, 3 ChSolverAPGD,
 //         4 ChSolverPSOR (iterative VI: clutches, brakes, freewheels; rigid systems only),
 //         5 ChSolverADMM (VI with stiffness blocks: springs, FEA)
 void omp_set_solver(OmpSys* s, int kind);
+// Caps the maximum per-step iterations of iterative VI solvers (BB, APGD, PSOR, ADMM)
+// when explicitly configured by study settings (cap <= 0 leaves the default unchanged).
+void omp_set_vi_iteration_cap(OmpSys* s, int cap);
 // Solver 1: which factorizations it used so far and why it fell back to QR ("" before the first one)
 const char* omp_solver_note(const OmpSys* s);
 int omp_initialize(OmpSys* s);
@@ -454,8 +466,11 @@ int omp_step(OmpSys* s, double h);
 /// Saves the state of the system for omp_state_restore (sub-iterations of a strongly coupled step). 0, or -1 when it
 /// cannot be saved (contacts, vehicles, peridynamics, particle clouds; see the error text).
 int omp_state_save(OmpSys* s);
-/// Returns the system to the state of the last omp_state_save. 0, or -1.
+/// Returns the system to the state of the last omp_state_save and clears solver caches for bit-exact replay. 0, or -1.
 int omp_state_restore(OmpSys* s);
+/// Same-step strong-FSI rollback to the last omp_state_save: restores Chrono state while preserving direct-solver
+/// symbolic/equilibration caches and Jacobian reuse state when no contacts formed during the trial sub-iteration. 0, or -1.
+int omp_state_restore_fsi(OmpSys* s);
 // ---- adaptive stepping, frozen-Jacobian reuse, sleeping & quiescence --------
 // Enables/disables JacobianUpdate::AUTOMATIC on multi-iteration implicit integrators
 // (HHT, Euler implicit, Newmark). When enabled, omp_step forces a Jacobian refresh

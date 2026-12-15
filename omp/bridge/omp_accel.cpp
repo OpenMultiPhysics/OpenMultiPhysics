@@ -67,6 +67,38 @@ class AccelFactor {
             Clear();
             return true;
         }
+        // Fast scalar path for 1×1 systems (e.g. unconstrained 1-DOF flywheel shaft): bypasses
+        // Apple Accelerate sparse symbolic/numeric dispatch overhead (~25 µs/step).
+        if (M.rows() == 1 && M.cols() == 1) {
+            double a00 = 0.0;
+            for (Eigen::SparseMatrix<double, Eigen::RowMajor, int>::InnerIterator it(M, 0); it; ++it) {
+                if (it.col() == 0)
+                    a00 += it.value();
+            }
+            if (!std::isfinite(a00) || std::abs(a00) == 0.0) {
+                Release();
+                m_tiny_n = 0;
+                m_val_map_valid = false;
+                m_n = 1;
+                m_nnz = 0;
+                m_status = SparseMatrixIsSingular;
+                return false;
+            }
+            if (m_have_sym || (m_have_num && m_tiny_n == 0))
+                Release();
+            m_tiny_n = 1;
+            m_tiny_inv1 = 1.0 / a00;
+            m_have_num = true;
+            m_n = 1;
+            m_nnz = 1;
+            m_status = SparseStatusOK;
+            return true;
+        }
+        if (m_tiny_n != 0) {
+            m_tiny_n = 0;
+            m_have_num = false;
+            m_val_map_valid = false;
+        }
         bool reused_pattern = false;
         if (!analyze && m_have_sym && m_val_map_valid && M.isCompressed() &&
             (long)M.rows() == m_n && M.cols() == m_csc.cols() &&
@@ -124,10 +156,8 @@ class AccelFactor {
         A.data = m_csc.valuePtr();
         if (!reused_pattern || analyze || !m_have_sym || m_nnz != (long)m_csc.nonZeros() || m_n != (long)m_csc.rows()) {
             Release();
-            if (m_type == kLU && m_type != SparseFactorizationQR) {
+            {
                 std::lock_guard<std::mutex> lock(g_lu_symbolic);
-                m_sym = SparseFactor(m_type, A.structure);
-            } else {
                 m_sym = SparseFactor(m_type, A.structure);
             }
             m_have_sym = m_sym.status == SparseStatusOK;
@@ -146,7 +176,10 @@ class AccelFactor {
         }
         m_status = m_num.status;
         if (m_status != SparseStatusOK) {
-            SparseCleanup(m_num);  // a failed factorization is not refactorized
+            {
+                std::lock_guard<std::mutex> lock(g_lu_symbolic);
+                SparseCleanup(m_num);  // a failed factorization is not refactorized
+            }
             m_have_num = false;
             return false;
         }
@@ -160,6 +193,10 @@ class AccelFactor {
             return true;
         if (!m_have_num || m_n != (long)n)
             return false;
+        if (m_tiny_n == 1 && n == 1) {
+            x[0] = b[0] * m_tiny_inv1;
+            return true;
+        }
         m_b.assign(b, b + n);
         DenseVector_Double bb{n, m_b.data()};
         DenseVector_Double xx{n, x};
@@ -169,6 +206,7 @@ class AccelFactor {
 
     void Clear() {
         Release();
+        m_tiny_n = 0;
         m_val_map_valid = false;
         m_val_map.clear();
         m_src_outer.clear();
@@ -230,13 +268,21 @@ class AccelFactor {
     }
 
     void Release() {
-        if (m_have_num) {
-            SparseCleanup(m_num);
+        if ((m_have_num && m_tiny_n == 0) || m_have_sym) {
+            std::lock_guard<std::mutex> lock(g_lu_symbolic);
+            if (m_have_num) {
+                if (m_tiny_n == 0)
+                    SparseCleanup(m_num);
+                m_have_num = false;
+                m_tiny_n = 0;
+            }
+            if (m_have_sym) {
+                SparseCleanup(m_sym);
+                m_have_sym = false;
+            }
+        } else {
             m_have_num = false;
-        }
-        if (m_have_sym) {
-            SparseCleanup(m_sym);
-            m_have_sym = false;
+            m_tiny_n = 0;
         }
     }
 
@@ -253,6 +299,8 @@ class AccelFactor {
     SparseOpaqueSymbolicFactorization m_sym{};
     SparseOpaqueFactorization_Double m_num{};
     bool m_have_sym = false, m_have_num = false;
+    int m_tiny_n = 0;
+    double m_tiny_inv1 = 0.0;
     long m_nnz = -1, m_n = -1;
     SparseStatus_t m_status = SparseStatusOK;
 };
@@ -376,13 +424,16 @@ struct OmpPdeAccelHandle {
     bool have_num = false;
 
     ~OmpPdeAccelHandle() {
-        if (have_num) {
-            SparseCleanup(num);
-            have_num = false;
-        }
-        if (have_sym) {
-            SparseCleanup(sym);
-            have_sym = false;
+        if (have_num || have_sym) {
+            std::lock_guard<std::mutex> lock(g_lu_symbolic);
+            if (have_num) {
+                SparseCleanup(num);
+                have_num = false;
+            }
+            if (have_sym) {
+                SparseCleanup(sym);
+                have_sym = false;
+            }
         }
     }
 };
@@ -453,10 +504,8 @@ extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const 
         A.structure = st;
         A.data = h->vals.data();
 
-        if (ftype == kLU && ftype != SparseFactorizationQR) {
+        {
             std::lock_guard<std::mutex> lock(g_lu_symbolic);
-            h->sym = SparseFactor(ftype, A.structure);
-        } else {
             h->sym = SparseFactor(ftype, A.structure);
         }
         h->have_sym = (h->sym.status == SparseStatusOK);
@@ -511,7 +560,10 @@ extern "C" int omp_pde_sparse_refactor(void* handle, const double* vals, int nnz
             h->have_num = true;
         }
         if (h->num.status != SparseStatusOK) {
-            SparseCleanup(h->num);
+            {
+                std::lock_guard<std::mutex> lock(g_lu_symbolic);
+                SparseCleanup(h->num);
+            }
             h->have_num = false;
             return -2;
         }

@@ -9,9 +9,12 @@
 // first object exists), deprecation warnings are switched off (no shared bookkeeping is touched afterwards) and every
 // creation of Cantera objects (solutions, reactors, reservoirs, walls, flame domains) holds g_mu.
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <memory>
 #include <cmath>
@@ -62,6 +65,15 @@ struct CtWall {
   shared_ptr<Wall> wall;
   shared_ptr<ReactorNet> net;
   int mode = -1;
+  bool valid = false;
+  double time = 0.0;
+  double T = 0.0;
+  double rho = 0.0;
+  double ua = 0.0;
+  double T_wall = 0.0;
+  double rtol = -1.0;
+  double atol = -1.0;
+  std::vector<double> Y;
 };
 
 struct CtGas {
@@ -73,10 +85,85 @@ struct CtGas {
   shared_ptr<Reactor> reactor_p;  // persistent constant-pressure reactor (own cloned Solution)
   shared_ptr<ReactorNet> net_p;
   CtWall rw;                      // reactor with a wall (omp_ct_reactor_step)
+  // Post-step CVODE continuation state for omp_ct_react_uv (avoids BDF order/Jacobian reset)
+  bool uv_valid = false;
+  double uv_time = 0.0;
+  double uv_T = 0.0;
+  double uv_rho = 0.0;
+  double uv_rtol = -1.0;
+  double uv_atol = -1.0;
+  std::vector<double> uv_Y;
 };
 
 std::mutex g_mu;
 std::vector<std::unique_ptr<CtGas>> g_gases;
+
+struct SolCacheKey {
+  std::string file;
+  std::string phase;
+  std::string transport;
+  bool operator<(const SolCacheKey& o) const {
+    return std::tie(file, phase, transport) < std::tie(o.file, o.phase, o.transport);
+  }
+};
+
+struct CachedSol {
+  shared_ptr<Solution> tmpl;
+  int64_t mtime = 0;
+  uint64_t fsize = 0;
+};
+
+std::pair<int64_t, uint64_t> file_stamp(const std::string& path) {
+  std::error_code ec;
+  auto st = std::filesystem::status(path, ec);
+  if (ec || !std::filesystem::is_regular_file(st)) return {0, 0};
+  auto wt = std::filesystem::last_write_time(path, ec);
+  int64_t mt = ec ? 0 : (int64_t)wt.time_since_epoch().count();
+  auto sz = std::filesystem::file_size(path, ec);
+  uint64_t fs = ec ? 0 : (uint64_t)sz;
+  return {mt, fs};
+}
+
+// Immortal heap-allocated cache avoids static destruction order issues against Cantera singletons.
+std::map<SolCacheKey, CachedSol>& sol_cache() {
+  static auto* cache = new std::map<SolCacheKey, CachedSol>();
+  return *cache;
+}
+
+// Clones a cached parsed Cantera Solution template (or parses & caches it on first use).
+// Caller must hold g_mu.
+shared_ptr<Solution> create_solution(const std::string& f, const std::string& p, const std::string& transport) {
+  const SolCacheKey key{f, p, transport};
+  const auto stamp = file_stamp(f);
+  auto& cache = sol_cache();
+  auto it = cache.find(key);
+  if (it != cache.end() && it->second.mtime == stamp.first && it->second.fsize == stamp.second) {
+    try {
+      const auto& tmpl = it->second.tmpl;
+      return tmpl->clone({}, tmpl->kinetics() != nullptr, tmpl->transport() != nullptr);
+    } catch (...) {
+      // Phase type does not support clone(): fall through to newSolution.
+    }
+  }
+  shared_ptr<Solution> s;
+  if (transport == "auto") {
+    try {
+      s = newSolution(f, p, "mixture-averaged");
+    } catch (std::exception&) {
+      s = newSolution(f, p, "none");  // mechanism without transport data: thermo + kinetics only
+    }
+  } else {
+    s = newSolution(f, p, transport);
+  }
+  try {
+    auto cloned = s->clone({}, s->kinetics() != nullptr, s->transport() != nullptr);
+    if (cache.size() >= 64) cache.clear();
+    cache[key] = CachedSol{s, stamp.first, stamp.second};
+    return cloned;
+  } catch (...) {
+    return s;
+  }
+}
 
 // Creates every Cantera factory singleton once, in one thread, before any parallel use, and silences the deprecation
 // warnings (Application::warn_deprecated inserts into a shared std::set without a lock; with the flag set it returns
@@ -200,11 +287,7 @@ int omp_ct_gas_new(const char* file, const char* phase, char* err, int errlen) {
     std::lock_guard<std::mutex> lk(g_mu);
     std::string f = file ? file : "", p = phase ? phase : "";
     auto g = std::make_unique<CtGas>();
-    try {
-      g->sol = newSolution(f, p, "mixture-averaged");
-    } catch (std::exception&) {
-      g->sol = newSolution(f, p, "none");  // mechanism without transport data: thermo + kinetics only
-    }
+    g->sol = create_solution(f, p, "auto");
     g->file = f;
     g->phase = p;
     g->n = g->sol->thermo()->nSpecies();
@@ -273,16 +356,48 @@ int omp_ct_react_uv(int h, double* T, double rho, double* Y, double dt, double r
   if (!g) return bad_handle(err, errlen);
   return guarded(err, errlen, [&]() -> int {
     ensure_reactor(*g);
+    const double rt = rtol > 0 ? rtol : 1e-8;
+    const double at = atol > 0 ? atol : 1e-15;
     auto th = g->reactor->phase()->thermo();
-    th->setMassFractions(Y);
-    th->setTemperature(*T);
-    th->setDensity(rho);
-    g->reactor->syncState();
-    g->net->setTolerances(rtol > 0 ? rtol : 1e-8, atol > 0 ? atol : 1e-15);
-    g->net->setInitialTime(0.0);
-    g->net->advance(dt);
+    bool cont = g->uv_valid
+                && rt == g->uv_rtol
+                && at == g->uv_atol
+                && g->uv_Y.size() == g->n
+                && std::abs(*T - g->uv_T) <= 1e-13 * std::max(1.0, std::abs(g->uv_T))
+                && std::abs(rho - g->uv_rho) <= 1e-13 * std::max(1.0, std::abs(g->uv_rho));
+    if (cont) {
+      for (size_t k = 0; k < g->n; ++k) {
+        if (std::abs(Y[k] - g->uv_Y[k]) > 1e-13) {
+          cont = false;
+          break;
+        }
+      }
+    }
+    g->uv_valid = false;
+    if (cont) {
+      const double t_next = g->uv_time + dt;
+      g->net->advance(t_next);
+      g->uv_time = t_next;
+    } else {
+      th->setMassFractions(Y);
+      th->setTemperature(*T);
+      th->setDensity(rho);
+      g->reactor->syncState();
+      if (rt != g->uv_rtol || at != g->uv_atol) {
+        g->net->setTolerances(rt, at);
+        g->uv_rtol = rt;
+        g->uv_atol = at;
+      }
+      g->net->setInitialTime(0.0);
+      g->net->advance(dt);
+      g->uv_time = dt;
+    }
     *T = g->reactor->temperature();
     th->getMassFractions(Y);
+    g->uv_T = *T;
+    g->uv_rho = rho;
+    g->uv_Y.assign(Y, Y + g->n);
+    g->uv_valid = true;
     return 0;
   });
 }
@@ -321,6 +436,9 @@ int omp_ct_ignition_delay_mode(int h, int mode, double T, double p, const double
       net = g->net_p;
     } else {
       ensure_reactor(*g);
+      g->uv_valid = false;
+      g->uv_rtol = -1.0;
+      g->uv_atol = -1.0;
       reactor = g->reactor;
       net = g->net;
     }
@@ -422,6 +540,9 @@ int omp_ct_reactor_run(int h, int mode, double T, double p_or_rho, const double*
       net = g->net_p;
     } else {
       ensure_reactor(*g);
+      g->uv_valid = false;
+      g->uv_rtol = -1.0;
+      g->uv_atol = -1.0;
       reactor = g->reactor;
       net = g->net;
     }
@@ -462,28 +583,70 @@ int omp_ct_reactor_step(int h, int mode, double* T, double p_or_rho, double* Y, 
     ensure_wall_reactor(*g, mode);
     auto& rw = g->rw;
     auto th = rw.reactor->phase()->thermo();
-    rw.reactor->setInitialVolume(1.0);
-    if (mode == 1) {
-      th->setState_TPY(*T, p_or_rho, Y);
-    } else {
-      th->setMassFractions(Y);
-      th->setTemperature(*T);
-      th->setDensity(p_or_rho);
+    const double rt = rtol > 0 ? rtol : 1e-9;
+    const double at = atol > 0 ? atol : 1e-15;
+    const double ua_clamped = ua > 0.0 ? ua : 0.0;
+    bool cont = (mode == 0)
+                && rw.valid
+                && rt == rw.rtol
+                && at == rw.atol
+                && rw.Y.size() == g->n
+                && std::abs(*T - rw.T) <= 1e-13 * std::max(1.0, std::abs(rw.T))
+                && std::abs(p_or_rho - rw.rho) <= 1e-13 * std::max(1.0, std::abs(rw.rho))
+                && std::abs(ua_clamped - rw.ua) <= 1e-13 * std::max(1.0, std::abs(rw.ua))
+                && std::abs(T_wall - rw.T_wall) <= 1e-13 * std::max(1.0, std::abs(rw.T_wall));
+    if (cont) {
+      for (size_t k = 0; k < g->n; ++k) {
+        if (std::abs(Y[k] - rw.Y[k]) > 1e-13) {
+          cont = false;
+          break;
+        }
+      }
     }
-    rw.reactor->syncState();
-    const double e0 = mode == 1 ? th->enthalpy_mass() : th->intEnergy_mass();
-    auto tr = rw.reservoir->phase()->thermo();
-    tr->setTemperature(T_wall);
-    rw.reservoir->syncState();
-    rw.wall->setHeatTransferCoeff(ua > 0.0 ? ua : 0.0);
-    rw.net->setTolerances(rtol > 0 ? rtol : 1e-9, atol > 0 ? atol : 1e-15);
-    rw.net->setInitialTime(0.0);
-    rw.net->advance(dt);
+    rw.valid = false;
+    double e0 = 0.0;
+    if (cont) {
+      e0 = th->intEnergy_mass();
+      const double t_next = rw.time + dt;
+      rw.net->advance(t_next);
+      rw.time = t_next;
+    } else {
+      rw.reactor->setInitialVolume(1.0);
+      if (mode == 1) {
+        th->setState_TPY(*T, p_or_rho, Y);
+      } else {
+        th->setMassFractions(Y);
+        th->setTemperature(*T);
+        th->setDensity(p_or_rho);
+      }
+      rw.reactor->syncState();
+      e0 = mode == 1 ? th->enthalpy_mass() : th->intEnergy_mass();
+      auto tr = rw.reservoir->phase()->thermo();
+      tr->setTemperature(T_wall);
+      rw.reservoir->syncState();
+      rw.wall->setHeatTransferCoeff(ua_clamped);
+      if (rt != rw.rtol || at != rw.atol) {
+        rw.net->setTolerances(rt, at);
+        rw.rtol = rt;
+        rw.atol = at;
+      }
+      rw.net->setInitialTime(0.0);
+      rw.net->advance(dt);
+      rw.time = dt;
+    }
     *T = rw.reactor->temperature();
     th->getMassFractions(Y);
     *p_out = th->pressure();
     *rho_out = th->density();
     *de = (mode == 1 ? th->enthalpy_mass() : th->intEnergy_mass()) - e0;
+    if (mode == 0) {
+      rw.T = *T;
+      rw.rho = p_or_rho;
+      rw.ua = ua_clamped;
+      rw.T_wall = T_wall;
+      rw.Y.assign(Y, Y + g->n);
+      rw.valid = true;
+    }
     return 0;
   });
 }
@@ -543,7 +706,7 @@ int omp_ct_flame_speed(int h, double T, double p, const double* Y, int transport
     shared_ptr<Solution> sol;
     {
       std::lock_guard<std::mutex> lk(g_mu);
-      sol = newSolution(g->file, g->phase, transport == 1 ? "multicomponent" : transport == 2 ? "unity-Lewis-number" : "mixture-averaged");
+      sol = create_solution(g->file, g->phase, transport == 1 ? "multicomponent" : transport == 2 ? "unity-Lewis-number" : "mixture-averaged");
     }
     auto gas = sol->thermo();
     size_t nsp = gas->nSpecies();
@@ -924,7 +1087,7 @@ int omp_ct_burner_flame(int h, double T_burner, double p, const double* Y_in, do
     shared_ptr<Solution> sol;
     {
       std::lock_guard<std::mutex> lk(g_mu);
-      sol = newSolution(g->file, g->phase, "mixture-averaged");
+      sol = create_solution(g->file, g->phase, "mixture-averaged");
     }
     auto gas = sol->thermo();
     const size_t nsp = gas->nSpecies();
@@ -1026,7 +1189,7 @@ int omp_ct_counterflow_flame(int h, double p, double width, double T_fuel, doubl
     shared_ptr<Solution> sol;
     {
       std::lock_guard<std::mutex> lk(g_mu);
-      sol = newSolution(g->file, g->phase, "mixture-averaged");
+      sol = create_solution(g->file, g->phase, "mixture-averaged");
     }
     auto gas = sol->thermo();
     const size_t nsp = gas->nSpecies();
@@ -1158,6 +1321,9 @@ int omp_ct_shock_tube(int h, double T5, double p5, const double* Y, double t_end
   return guarded(err, errlen, [&]() -> int {
     if (t_end <= 0.0) throw CanteraError("omp_ct_shock_tube", "t_end must be > 0");
     ensure_reactor(*g);
+    g->uv_valid = false;
+    g->uv_rtol = -1.0;
+    g->uv_atol = -1.0;
     auto reactor = g->reactor;
     auto net = g->net;
     auto th = reactor->phase()->thermo();

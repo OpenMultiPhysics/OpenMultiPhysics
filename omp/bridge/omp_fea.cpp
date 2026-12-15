@@ -79,11 +79,402 @@
 #include "chrono/fea/multiphysics/ChMaterial3DStressStVenant.h"
 #include "chrono/fea/multiphysics/ChMaterial3DThermalLinear.h"
 #include "chrono/physics/ChLinkMate.h"
+#include "chrono/solver/ChConstraintTwoGeneric.h"
 
 using namespace chrono;
 using namespace chrono::fea;
 using namespace chrono::modal;
 using namespace omp;
+
+namespace {
+
+int AncfSlopeCount(const std::shared_ptr<ChNodeFEAxyzD>& n) {
+    if (std::dynamic_pointer_cast<ChNodeFEAxyzDDD>(n))
+        return 3;
+    if (std::dynamic_pointer_cast<ChNodeFEAxyzDD>(n))
+        return 2;
+    return 1;
+}
+
+ChVector3d AncfSlopeVec(const std::shared_ptr<ChNodeFEAxyzD>& n, int idx) {
+    if (idx == 3)
+        return std::static_pointer_cast<ChNodeFEAxyzDDD>(n)->GetSlope3();
+    if (idx == 2)
+        return std::static_pointer_cast<ChNodeFEAxyzDD>(n)->GetSlope2();
+    return n->GetSlope1();
+}
+
+ChVariables* AncfSlopeVars(const std::shared_ptr<ChNodeFEAxyzD>& n, int idx) {
+    if (idx == 3)
+        return &std::static_pointer_cast<ChNodeFEAxyzDDD>(n)->VariablesSlope3();
+    if (idx == 2)
+        return &std::static_pointer_cast<ChNodeFEAxyzDD>(n)->VariablesSlope2();
+    return &n->VariablesSlope1();
+}
+
+// Constrains ANCF director slope `slope_idx` (1=D, 2=DD, 3=DDD) of a ChNodeFEAxyzD/DD/DDD node to
+// stay orthogonal to 1 or 2 unit directions fixed in `body` (C_m = (R_b * u_loc[m]) . d_k = 0).
+// Leaves the slope magnitude |d_k| free so axial / cross-section Poisson stretch is not locked.
+class OmpLinkAncfSlopeFrame : public ChLinkBase {
+  public:
+    OmpLinkAncfSlopeFrame() : m_slope_idx(1), m_ncons(0), m_react{0.0, 0.0} {}
+    OmpLinkAncfSlopeFrame(const OmpLinkAncfSlopeFrame& other)
+        : ChLinkBase(other),
+          m_node(other.m_node),
+          m_body(other.m_body),
+          m_slope_idx(other.m_slope_idx),
+          m_ncons(other.m_ncons),
+          m_u_loc(other.m_u_loc),
+          m_react(other.m_react) {}
+
+    OmpLinkAncfSlopeFrame* Clone() const override { return new OmpLinkAncfSlopeFrame(*this); }
+
+    void Initialize(std::shared_ptr<ChNodeFEAxyzD> node,
+                    std::shared_ptr<ChBodyFrame> body,
+                    int slope_idx,
+                    const std::vector<ChVector3d>& u_abs) {
+        m_node = std::move(node);
+        m_body = std::move(body);
+        m_slope_idx = slope_idx;
+        m_ncons = std::min<int>(2, (int)u_abs.size());
+        ChVariables* va = AncfSlopeVars(m_node, m_slope_idx);
+        ChVariables* vb = &m_body->Variables();
+        for (int m = 0; m < m_ncons; ++m) {
+            m_u_loc[m] = m_body->TransformDirectionParentToLocal(u_abs[m]).GetNormalized();
+            m_cons[m].SetVariables(va, vb);
+        }
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3 + 4; }
+    unsigned int GetNumConstraintsBilateral() override { return (unsigned int)m_ncons; }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorDynamic<> C(m_ncons);
+        ChMatrix33<> Aow(m_body->GetRot());
+        ChVector3d d = AncfSlopeVec(m_node, m_slope_idx);
+        for (int m = 0; m < m_ncons; ++m)
+            C(m) = (Aow * m_u_loc[m]).Dot(d);
+        return C;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        for (int m = 0; m < m_ncons; ++m)
+            L(off_L + m) = m_react[m];
+    }
+
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        for (int m = 0; m < m_ncons; ++m)
+            m_react[m] = L(off_L + m);
+    }
+
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (int m = 0; m < m_ncons; ++m)
+            m_cons[m].AddJacobianTransposedTimesScalarInto(R, L(off_L + m) * c);
+    }
+
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double /*c_vel*/,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        ChMatrix33<> Aow(m_body->GetRot());
+        ChVector3d d = AncfSlopeVec(m_node, m_slope_idx);
+        for (int m = 0; m < m_ncons; ++m) {
+            double v = c * (Aow * m_u_loc[m]).Dot(d);
+            if (do_clamp)
+                v = std::min(std::max(v, -recovery_clamp), recovery_clamp);
+            Qc(off_L + m) += v;
+        }
+    }
+
+    void IntToDescriptor(const unsigned int /*off_v*/,
+                         const ChStateDelta& /*v*/,
+                         const ChVectorDynamic<>& /*R*/,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (int m = 0; m < m_ncons; ++m) {
+            m_cons[m].SetLagrangeMultiplier(L(off_L + m));
+            m_cons[m].SetRightHandSide(Qc(off_L + m));
+        }
+    }
+
+    void IntFromDescriptor(const unsigned int /*off_v*/,
+                           ChStateDelta& /*v*/,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (int m = 0; m < m_ncons; ++m)
+            L(off_L + m) = m_cons[m].GetLagrangeMultiplier();
+    }
+
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (int m = 0; m < m_ncons; ++m)
+            descriptor.InsertConstraint(&m_cons[m]);
+    }
+
+    void ConstraintsBiReset() override {
+        for (int m = 0; m < m_ncons; ++m)
+            m_cons[m].SetRightHandSide(0.0);
+    }
+
+    void ConstraintsBiLoad_C(double factor = 1.0, double /*recovery_clamp*/ = 0.1, bool /*do_clamp*/ = false) override {
+        ChMatrix33<> Aow(m_body->GetRot());
+        ChVector3d d = AncfSlopeVec(m_node, m_slope_idx);
+        for (int m = 0; m < m_ncons; ++m)
+            m_cons[m].SetRightHandSide(m_cons[m].GetRightHandSide() + factor * (Aow * m_u_loc[m]).Dot(d));
+    }
+
+    void ConstraintsBiLoad_Ct(double /*factor*/ = 1.0) override {}
+
+    void LoadConstraintJacobians() override {
+        ChMatrix33<> Aow(m_body->GetRot());
+        ChVector3d d = AncfSlopeVec(m_node, m_slope_idx);
+        ChVector3d Zo = Aow.transpose() * d;
+        for (int m = 0; m < m_ncons; ++m) {
+            ChVector3d w = Aow * m_u_loc[m];
+            ChVector3d jrb = Vcross(m_u_loc[m], Zo);
+            m_cons[m].Get_Cq_a().segment(0, 3) = w.eigen();
+            m_cons[m].Get_Cq_b().segment(0, 3).setZero();
+            m_cons[m].Get_Cq_b().segment(3, 3) = jrb.eigen();
+        }
+    }
+
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        for (int m = 0; m < m_ncons; ++m)
+            m_react[m] = m_cons[m].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(m_node->GetPos(), m_body->GetRot()); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(m_body->GetPos(), m_body->GetRot()); }
+    ChWrenchd GetReaction1() const override { return {VNULL, -GetReaction2().torque}; }
+    ChWrenchd GetReaction2() const override {
+        ChMatrix33<> Aow(m_body->GetRot());
+        ChVector3d Zo = Aow.transpose() * AncfSlopeVec(m_node, m_slope_idx);
+        ChVector3d trq(0, 0, 0);
+        for (int m = 0; m < m_ncons; ++m)
+            trq += Vcross(m_u_loc[m], Zo) * m_react[m];
+        return {VNULL, trq};
+    }
+
+    std::shared_ptr<ChNodeFEAxyzD> m_node;
+    std::shared_ptr<ChBodyFrame> m_body;
+    int m_slope_idx;
+    int m_ncons;
+    std::array<ChVector3d, 2> m_u_loc;
+    std::array<double, 2> m_react;
+    std::array<ChConstraintTwoGeneric, 2> m_cons;
+};
+
+// Welds ANCF director slope `slope_idx` (1=D, 2=DD, 3=DDD) of node1 to node2: d1 - sign * d2 = 0.
+class OmpLinkAncfSlopeNode : public ChLinkBase {
+  public:
+    OmpLinkAncfSlopeNode() : m_slope_idx(1), m_sign(1.0), m_react(VNULL) {}
+    OmpLinkAncfSlopeNode(const OmpLinkAncfSlopeNode& other)
+        : ChLinkBase(other),
+          m_node1(other.m_node1),
+          m_node2(other.m_node2),
+          m_slope_idx(other.m_slope_idx),
+          m_sign(other.m_sign),
+          m_react(other.m_react) {}
+
+    OmpLinkAncfSlopeNode* Clone() const override { return new OmpLinkAncfSlopeNode(*this); }
+
+    void Initialize(std::shared_ptr<ChNodeFEAxyzD> node1,
+                    std::shared_ptr<ChNodeFEAxyzD> node2,
+                    int slope_idx,
+                    double sign) {
+        m_node1 = std::move(node1);
+        m_node2 = std::move(node2);
+        m_slope_idx = slope_idx;
+        m_sign = sign;
+        ChVariables* v1 = AncfSlopeVars(m_node1, m_slope_idx);
+        ChVariables* v2 = AncfSlopeVars(m_node2, m_slope_idx);
+        for (int k = 0; k < 3; ++k)
+            m_cons[k].SetVariables(v1, v2);
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3 + 3; }
+    unsigned int GetNumConstraintsBilateral() override { return 3; }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVector3d res = AncfSlopeVec(m_node1, m_slope_idx) - AncfSlopeVec(m_node2, m_slope_idx) * m_sign;
+        ChVectorN<double, 3> C;
+        C(0) = res.x();
+        C(1) = res.y();
+        C(2) = res.z();
+        return C;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        L(off_L + 0) = m_react.x();
+        L(off_L + 1) = m_react.y();
+        L(off_L + 2) = m_react.z();
+    }
+
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        m_react.x() = L(off_L + 0);
+        m_react.y() = L(off_L + 1);
+        m_react.z() = L(off_L + 2);
+    }
+
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (int k = 0; k < 3; ++k)
+            m_cons[k].AddJacobianTransposedTimesScalarInto(R, L(off_L + k) * c);
+    }
+
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double /*c_vel*/,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        ChVector3d cres = (AncfSlopeVec(m_node1, m_slope_idx) - AncfSlopeVec(m_node2, m_slope_idx) * m_sign) * c;
+        if (do_clamp) {
+            cres.x() = std::min(std::max(cres.x(), -recovery_clamp), recovery_clamp);
+            cres.y() = std::min(std::max(cres.y(), -recovery_clamp), recovery_clamp);
+            cres.z() = std::min(std::max(cres.z(), -recovery_clamp), recovery_clamp);
+        }
+        Qc(off_L + 0) += cres.x();
+        Qc(off_L + 1) += cres.y();
+        Qc(off_L + 2) += cres.z();
+    }
+
+    void IntToDescriptor(const unsigned int /*off_v*/,
+                         const ChStateDelta& /*v*/,
+                         const ChVectorDynamic<>& /*R*/,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (int k = 0; k < 3; ++k) {
+            m_cons[k].SetLagrangeMultiplier(L(off_L + k));
+            m_cons[k].SetRightHandSide(Qc(off_L + k));
+        }
+    }
+
+    void IntFromDescriptor(const unsigned int /*off_v*/,
+                           ChStateDelta& /*v*/,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (int k = 0; k < 3; ++k)
+            L(off_L + k) = m_cons[k].GetLagrangeMultiplier();
+    }
+
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (int k = 0; k < 3; ++k)
+            descriptor.InsertConstraint(&m_cons[k]);
+    }
+
+    void ConstraintsBiReset() override {
+        for (int k = 0; k < 3; ++k)
+            m_cons[k].SetRightHandSide(0.0);
+    }
+
+    void ConstraintsBiLoad_C(double factor = 1.0, double /*recovery_clamp*/ = 0.1, bool /*do_clamp*/ = false) override {
+        ChVector3d res = AncfSlopeVec(m_node1, m_slope_idx) - AncfSlopeVec(m_node2, m_slope_idx) * m_sign;
+        m_cons[0].SetRightHandSide(m_cons[0].GetRightHandSide() + factor * res.x());
+        m_cons[1].SetRightHandSide(m_cons[1].GetRightHandSide() + factor * res.y());
+        m_cons[2].SetRightHandSide(m_cons[2].GetRightHandSide() + factor * res.z());
+    }
+
+    void ConstraintsBiLoad_Ct(double /*factor*/ = 1.0) override {}
+
+    void LoadConstraintJacobians() override {
+        for (int k = 0; k < 3; ++k) {
+            m_cons[k].Get_Cq_a().setZero();
+            m_cons[k].Get_Cq_a()(k) = 1.0;
+            m_cons[k].Get_Cq_b().setZero();
+            m_cons[k].Get_Cq_b()(k) = -m_sign;
+        }
+    }
+
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        m_react.x() = m_cons[0].GetLagrangeMultiplier() * factor;
+        m_react.y() = m_cons[1].GetLagrangeMultiplier() * factor;
+        m_react.z() = m_cons[2].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(m_node1->GetPos(), QUNIT); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(m_node2->GetPos(), QUNIT); }
+    ChWrenchd GetReaction1() const override { return {VNULL, m_react}; }
+    ChWrenchd GetReaction2() const override { return {VNULL, -m_react}; }
+
+    std::shared_ptr<ChNodeFEAxyzD> m_node1;
+    std::shared_ptr<ChNodeFEAxyzD> m_node2;
+    int m_slope_idx;
+    double m_sign;
+    ChVector3d m_react;
+    std::array<ChConstraintTwoGeneric, 3> m_cons;
+};
+
+// Returns true if `nd` belongs to an ANCF cable element (ChElementCableANCF).
+bool IsCableAncfNode(OmpSys* s, const ChNodeFEAxyzD* nd) {
+    for (const auto& part : s->parts) {
+        if (part.code != OMP_ELEM_CABLE_ANCF)
+            continue;
+        for (const auto& el : part.elems) {
+            if (auto c = std::dynamic_pointer_cast<ChElementCableANCF>(el)) {
+                if (c->GetNodeA().get() == nd || c->GetNodeB().get() == nd)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Adds director-slope orientation constraints between every nonzero ANCF slope vector on `nd`
+// and `frame` (body or xyzrot node), keeping each slope's magnitude free.
+void AddAncfFrameSlopeLinks(OmpSys* s,
+                            const std::shared_ptr<ChNodeFEAxyzD>& nd,
+                            const std::shared_ptr<ChBodyFrame>& frame) {
+    if (nd->IsFixed() && !frame->Variables().IsActive())
+        return;
+    const int n_slopes = AncfSlopeCount(nd);
+    for (int k = 1; k <= n_slopes; ++k) {
+        ChVector3d d0 = AncfSlopeVec(nd, k);
+        if (d0.Length2() < 1e-12)
+            continue;
+        ChMatrix33<> R;
+        R.SetFromAxisX(d0);
+        auto ls = chrono_types::make_shared<OmpLinkAncfSlopeFrame>();
+        ls->Initialize(nd, frame, k, {R.GetAxisY(), R.GetAxisZ()});
+        s->sys.Add(ls);
+    }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -159,6 +550,8 @@ int omp_beam_add(OmpSys* s, int mesh, int nel, const double a[3], const double b
         sec->SetAsCircularSection(mat[4]);
     else
         sec->SetAsRectangularSection(mat[4], mat[5]);
+    double rg2 = (mat[3] > 0.5) ? (mat[4] * mat[4] / 16.0) : ((mat[4] * mat[4] + mat[5] * mat[5]) / 24.0);
+    sec->SetArtificialJyyJzzFactor(1e-6 * std::max(rg2, 1e-8));
     sec->SetRayleighDampingAlpha(mat[6]);
     sec->SetRayleighDampingBeta(mat[7]);
     ChVector3d pa = V(a), pb = V(b);
@@ -309,7 +702,9 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
         double sq = wy * std::pow(3.0 * CH_PI / 16.0, 0.25);
         double ty = circ ? sq : wy, tz = circ ? sq : wz;
         if (code == OMP_ELEM_BEAM_IGA) {
-            // IGA: one B-spline through the polyline control points
+            // IGA: one B-spline through the polyline control points; use consistent mass matrix
+            // so frequencies converge monotonically under h-refinement.
+            ChElementBeamIGA::lumped_mass = false;
             auto sec = circ ? std::static_pointer_cast<ChBeamSectionCosserat>(chrono_types::make_shared<ChBeamSectionCosseratEasyCircular>(wy, E, G, rho))
                             : std::static_pointer_cast<ChBeamSectionCosserat>(chrono_types::make_shared<ChBeamSectionCosseratEasyRectangular>(wy, wz, E, G, rho));
             if (beta > 0)
@@ -412,12 +807,15 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
         std::shared_ptr<ChMaterialBeamANCF> amat;
         std::shared_ptr<ChBeamSectionCableANCF> csec;
         if (code == OMP_ELEM_BEAM_EULER) {
-            if (M(20) > 0.5) {
-                // Rayleigh beam: Euler-Bernoulli with the rotary inertia of the section
+            bool is_rayleigh = (M(20) > 0.5 && M(20) < 1.5);
+            bool is_explicit_euler = (M(20) >= 1.5);
+            if (is_rayleigh) {
+                // Rayleigh beam: Euler-Bernoulli with the physical rotary inertia of the section
                 if (circ)
                     esec = chrono_types::make_shared<ChBeamSectionRayleighEasyCircular>(wy, E, G, rho);
                 else
                     esec = chrono_types::make_shared<ChBeamSectionRayleighEasyRectangular>(wy, wz, E, G, rho);
+                esec->SetArtificialJyyJzzFactor(0.0);
             } else {
                 auto ea = chrono_types::make_shared<ChBeamSectionEulerAdvanced>();
                 ea->SetYoungModulus(E);
@@ -428,6 +826,15 @@ int omp_fe_part_add(OmpSys* s, int mesh, int code, const double* xyz, int nnodes
                 else
                     ea->SetAsRectangularSection(wy, wz);
                 esec = ea;
+                if (!is_explicit_euler) {
+                    // Replace Chrono's dimensional 0.002 m^2 artificial rotary inertia with a tiny
+                    // dimensionless SPD regularization (1e-6 * r_g^2): eliminates the -c/L^2 modal
+                    // bias (< 5e-8 relative shift) while keeping M nonsingular for HHT StateSolveA
+                    // and dense generalized eigensolves. Explicit integrators retain Chrono's
+                    // 1/500 lumped rotational inertia for M^-1 diagonal lumping stability.
+                    double rg2 = (A > 0.0) ? 0.5 * (Iy + Iz) / A : 1e-4;
+                    esec->SetArtificialJyyJzzFactor(1e-6 * std::max(rg2, 1e-8));
+                }
             }
             esec->SetRayleighDampingAlpha(alpha);
             esec->SetRayleighDampingBeta(beta);
@@ -1757,6 +2164,52 @@ int omp_node_fix_pos(OmpSys* s, int node) {
     OMP_CATCH(-2)
 }
 
+int omp_node_slope_support_add(OmpSys* s, int node, const double rot_mask[3]) {
+    OMP_TRY
+    if (node < 0 || node >= (int)s->nodes.size())
+        throw std::runtime_error("invalid node id");
+    auto nd = std::dynamic_pointer_cast<ChNodeFEAxyzD>(s->nodes[node]);
+    if (!nd || nd->IsFixed())
+        return 0;
+    const bool lock[3] = {rot_mask[0] > 0.5, rot_mask[1] > 0.5, rot_mask[2] > 0.5};
+    if (!lock[0] && !lock[1] && !lock[2])
+        return 0;
+    const ChVector3d axes[3] = {ChVector3d(1, 0, 0), ChVector3d(0, 1, 0), ChVector3d(0, 0, 1)};
+    const int n_slopes = AncfSlopeCount(nd);
+    int added = 0;
+    for (int k = 1; k <= n_slopes; ++k) {
+        ChVector3d d0 = AncfSlopeVec(nd, k);
+        const double dlen = d0.Length();
+        if (dlen < 1e-6)
+            continue;
+        ChVector3d dhat = d0 / dlen;
+        // Orthonormalize {e_j x dhat : lock[j]} inside the 2D plane orthogonal to dhat so that
+        // no redundant constraints are ever emitted even on inclined beams or full masks.
+        std::vector<ChVector3d> basis;
+        for (int j = 0; j < 3; ++j) {
+            if (!lock[j])
+                continue;
+            ChVector3d u = Vcross(axes[j], dhat);
+            for (const auto& b : basis)
+                u -= b * u.Dot(b);
+            const double un = u.Length();
+            if (un > 1e-6) {
+                basis.push_back(u / un);
+                if (basis.size() == 2)
+                    break;
+            }
+        }
+        if (!basis.empty()) {
+            auto ls = chrono_types::make_shared<OmpLinkAncfSlopeFrame>();
+            ls->Initialize(nd, s->Ground(), k, basis);
+            s->sys.Add(ls);
+            added += (int)basis.size();
+        }
+    }
+    return added;
+    OMP_CATCH(-1)
+}
+
 int omp_bst_clamp_edges(OmpSys* s, const int* nodes, int n) {
     OMP_TRY
     std::set<ChNodeFEAbase*> want;
@@ -1803,6 +2256,20 @@ int omp_node_attach(OmpSys* s, int node, int body) {
         s->sys.Add(l);
         return s->AddItem(ItemKind::NodeLink, 0, l);
     }
+    if (auto nd = std::dynamic_pointer_cast<ChNodeFEAxyzD>(nb)) {
+        auto l = chrono_types::make_shared<ChLinkNodeFrame>();
+        if (!b->IsFixed() && b->GetPosDt().Length2() == 0)
+            b->SetPosDt(nd->GetPosDt());
+        l->Initialize(nd, b);
+        s->sys.Add(l);
+        // ANCF beams/shells/solids (xyzDD / xyzDDD / 3423 shell) and fixed-anchor cables clamp
+        // director slopes to the body; a cable attached to a moving/auxiliary body (e.g. moving pin
+        // via prescribed_motion, fairlead shackle) stays pinned (position-only) unless an explicit
+        // slope_clamp component is wired.
+        if (AncfSlopeCount(nd) >= 2 || b->IsFixed() || !IsCableAncfNode(s, nd.get()))
+            AddAncfFrameSlopeLinks(s, nd, b);
+        return s->AddItem(ItemKind::NodeLink, 1, l);
+    }
     if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
         auto l = chrono_types::make_shared<ChLinkNodeFrame>();
         if (!b->IsFixed() && b->GetPosDt().Length2() == 0)
@@ -1838,6 +2305,46 @@ int omp_node_weld(OmpSys* s, int a, int b) {
         l->Initialize(ra, rb, ChFrame<>(rb->GetPos(), QUNIT));
         s->sys.Add(l);
         return s->AddItem(ItemKind::NodeLink, 0, l);
+    }
+    auto da = std::dynamic_pointer_cast<ChNodeFEAxyzD>(s->nodes[a]);
+    auto db = std::dynamic_pointer_cast<ChNodeFEAxyzD>(s->nodes[b]);
+    if (da && db) {
+        auto l = chrono_types::make_shared<ChLinkNodeNode>();
+        l->Initialize(da, db);
+        s->sys.Add(l);
+        const int n_slopes = std::min(AncfSlopeCount(da), AncfSlopeCount(db));
+        for (int k = 1; k <= n_slopes; ++k) {
+            ChVector3d sa = AncfSlopeVec(da, k), sb = AncfSlopeVec(db, k);
+            const double la = sa.Length(), lb = sb.Length();
+            if (la < 1e-6 || lb < 1e-6)
+                continue;
+            const double tol = 1e-3 * std::max(la, lb);
+            double sign = 0.0;
+            if ((sa - sb).Length() <= tol)
+                sign = 1.0;
+            else if ((sa + sb).Length() <= tol)
+                sign = -1.0;
+            if (sign != 0.0) {
+                auto ls = chrono_types::make_shared<OmpLinkAncfSlopeNode>();
+                ls->Initialize(da, db, k, sign);
+                s->sys.Add(ls);
+            }
+        }
+        return s->AddItem(ItemKind::NodeLink, 1, l);
+    }
+    if (ra && db) {
+        auto l = chrono_types::make_shared<ChLinkNodeFrame>();
+        l->Initialize(db, ra);
+        s->sys.Add(l);
+        AddAncfFrameSlopeLinks(s, db, ra);
+        return s->AddItem(ItemKind::NodeLink, 1, l);
+    }
+    if (rb && da) {
+        auto l = chrono_types::make_shared<ChLinkNodeFrame>();
+        l->Initialize(da, rb);
+        s->sys.Add(l);
+        AddAncfFrameSlopeLinks(s, da, rb);
+        return s->AddItem(ItemKind::NodeLink, 1, l);
     }
     auto xa = std::dynamic_pointer_cast<ChNodeFEAxyz>(s->nodes[a]);
     auto xb = std::dynamic_pointer_cast<ChNodeFEAxyz>(s->nodes[b]);

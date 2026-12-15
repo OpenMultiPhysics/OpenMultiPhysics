@@ -79,13 +79,13 @@ using namespace omp;
 class OmpLoadBody : public ChLoadCustom {
   public:
     OmpLoadBody(const OmpSys* sys, std::shared_ptr<ChBody> body, std::shared_ptr<ChFunction> fn,
-                const ChVector3d& dir, const ChVector3d& point, bool local, bool is_torque)
+                const ChVector3d& dir, const ChVector3d& point, int local_mode, bool is_torque)
         : ChLoadCustom(body),
           m_sys(sys),
           m_fn(std::move(fn)),
           m_dir(dir),
           m_point(point),
-          m_local(local),
+          m_local(local_mode),
           m_is_torque(is_torque),
           m_scale(1.0) {}
 
@@ -113,17 +113,20 @@ class OmpLoadBody : public ChLoadCustom {
         }
 
         const double scale = m_sys->load_scale * m_fn->GetVal(m_sys->sys.GetChTime());
+        const bool dir_local = (m_local == 1);
+        const bool pt_local = (m_local == 1 || m_local == 2);
         if (m_is_torque) {
             const ChVector3d t_scaled = m_dir * scale;
-            const ChVector3d loc_torque = m_local ? t_scaled : bodycoord.rot.RotateBack(t_scaled);
+            const ChVector3d loc_torque = dir_local ? t_scaled : bodycoord.rot.RotateBack(t_scaled);
             load_Q.segment(0, 3).setZero();
             load_Q.segment(3, 3) = loc_torque.eigen();
         } else {
             const ChVector3d f_scaled = m_dir * scale;
-            const ChVector3d abs_force = m_local ? bodycoord.rot.Rotate(f_scaled) : f_scaled;
+            const ChVector3d abs_force = dir_local ? bodycoord.rot.Rotate(f_scaled) : f_scaled;
             const ChVector3d loc_torque =
-                m_local ? Vcross(m_point, f_scaled)
-                        : bodycoord.rot.RotateBack(Vcross(m_point - bodycoord.pos, abs_force));
+                dir_local ? Vcross(m_point, f_scaled)
+                          : (pt_local ? Vcross(m_point, bodycoord.rot.RotateBack(abs_force))
+                                      : bodycoord.rot.RotateBack(Vcross(m_point - bodycoord.pos, abs_force)));
             load_Q.segment(0, 3) = abs_force.eigen();
             load_Q.segment(3, 3) = loc_torque.eigen();
         }
@@ -145,7 +148,7 @@ class OmpLoadBody : public ChLoadCustom {
     std::shared_ptr<ChFunction> m_fn;
     ChVector3d m_dir;
     ChVector3d m_point;
-    bool m_local;
+    int m_local;
     bool m_is_torque;
     double m_scale;
 };
@@ -157,17 +160,19 @@ int omp_body_load(OmpSys* s, int body, int is_torque, const double point[3], con
     auto b = s->Body(body);
     auto f = s->Fn(fn);
     ChVector3d d = V(dir), pt = V(point);
-    bool loc = local != 0;
-    if (loc) {
+    const int loc_mode = (local == 2) ? 2 : (local != 0 ? 1 : 0);
+    if (loc_mode == 1 || loc_mode == 2) {
         // local vectors are given in the body's reference frame; ChBody coordinates are in the
         // COM frame, which differs for mesh bodies (ChBodyAuxRef)
         if (auto ar = std::dynamic_pointer_cast<ChBodyAuxRef>(b)) {
             const auto& c2r = ar->GetFrameCOMToRef();
             pt = c2r.TransformPointParentToLocal(pt);
-            d = c2r.TransformDirectionParentToLocal(d);
+            if (loc_mode == 1) {
+                d = c2r.TransformDirectionParentToLocal(d);
+            }
         }
     }
-    auto load = chrono_types::make_shared<OmpLoadBody>(s, b, f, d, pt, loc, is_torque != 0);
+    auto load = chrono_types::make_shared<OmpLoadBody>(s, b, f, d, pt, loc_mode, is_torque != 0);
     auto lc = s->Loads();
     lc->Add(load);
     return (int)lc->GetLoadList().size() - 1;
@@ -446,6 +451,147 @@ class OmpLoadBodyBodyLaw : public ChLoadBodyBody {
         // the law gives the wrench on A; ChLoadBodyBody expects the one on B
         loc_force = ChVector3d(-out[0], -out[1], -out[2]);
         loc_torque = ChVector3d(-out[3], -out[4], -out[5]);
+    }
+
+    // Analytic K = -dQ/dq and R = -dQ/dv via mode 3 of the force-law callback, falling back to
+    // Chrono's finite-difference ChLoadCustomMultiple::ComputeJacobian when unsupported.
+    virtual void ComputeJacobian(ChState* state_x, ChStateDelta* state_w) override {
+        if (!m_jacobians)
+            return;
+        auto mbodyA = std::dynamic_pointer_cast<ChBody>(this->loadables[0]);
+        auto mbodyB = std::dynamic_pointer_cast<ChBody>(this->loadables[1]);
+
+        ChFrameMoving<> bodycoordA, bodycoordB;
+        if (state_x) {
+            bodycoordA.SetCoordsys(state_x->segment(0, 7));
+            bodycoordB.SetCoordsys(state_x->segment(7, 7));
+        } else {
+            bodycoordA.SetCoordsys(mbodyA->GetCoordsys());
+            bodycoordB.SetCoordsys(mbodyB->GetCoordsys());
+        }
+        if (state_w) {
+            bodycoordA.SetPosDt(state_w->segment(0, 3));
+            bodycoordA.SetAngVelLocal(state_w->segment(3, 3));
+            bodycoordB.SetPosDt(state_w->segment(6, 3));
+            bodycoordB.SetAngVelLocal(state_w->segment(9, 3));
+        } else {
+            bodycoordA.SetCoordsysDt(mbodyA->GetCoordsysDt());
+            bodycoordB.SetCoordsysDt(mbodyB->GetCoordsysDt());
+        }
+
+        frame_Aw = ChFrameMoving<>(loc_application_A) >> bodycoordA;
+        frame_Bw = ChFrameMoving<>(loc_application_B) >> bodycoordB;
+        ChFrameMoving<> rel_AB = frame_Aw >> frame_Bw.GetInverse();
+
+        double in[13];
+        double out[78];
+        for (int k = 0; k < 78; k++)
+            out[k] = 0.0;
+        Input(rel_AB, mbodyA->GetChTime(), in);
+        if (law(ctx.get(), 3, in, out, 78) != 0) {
+            ChLoadCustomMultiple::ComputeJacobian(state_x, state_w);
+            return;
+        }
+
+        // Populate unperturbed wrench and load_Q (same convention as ChLoadBodyBody::ComputeQ)
+        ChVector3d fA_Bw(out[0], out[1], out[2]);
+        ChVector3d mA_Bw(out[3], out[4], out[5]);
+        locB_force = -fA_Bw;
+        locB_torque = -mA_Bw;
+
+        ChVector3d abs_force = frame_Bw.TransformDirectionLocalToParent(locB_force);
+        ChVector3d abs_torque = frame_Bw.TransformDirectionLocalToParent(locB_torque);
+        ChVector3d F_A_abs = -abs_force;
+        ChVector3d M_A_abs = -abs_torque;
+
+        ChVector3d rA = frame_Aw.GetPos() - bodycoordA.GetPos();
+        ChVector3d rB = frame_Bw.GetPos() - bodycoordB.GetPos();
+        ChVector3d d = frame_Aw.GetPos() - frame_Bw.GetPos();
+        ChVector3d rBd = rB + d;
+
+        ChVector3d loc_ftorque = bodycoordA.GetRot().RotateBack(rA % F_A_abs);
+        ChVector3d loc_torque = bodycoordA.GetRot().RotateBack(M_A_abs);
+        load_Q.segment(0, 3) = F_A_abs.eigen();
+        load_Q.segment(3, 3) = (loc_ftorque + loc_torque).eigen();
+
+        loc_ftorque = bodycoordB.GetRot().RotateBack(rB % abs_force);
+        loc_torque = bodycoordB.GetRot().RotateBack(abs_torque);
+        load_Q.segment(6, 3) = abs_force.eigen();
+        load_Q.segment(9, 3) = (loc_ftorque + loc_torque).eigen();
+
+        auto to_mat3 = [](const ChMatrix33<>& m) -> Eigen::Matrix3d {
+            Eigen::Matrix3d e;
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++)
+                    e(r, c) = m(r, c);
+            return e;
+        };
+        auto skew = [](const ChVector3d& v) -> Eigen::Matrix3d {
+            Eigen::Matrix3d s;
+            s << 0.0, -v.z(), v.y(),
+                 v.z(), 0.0, -v.x(),
+                 -v.y(), v.x(), 0.0;
+            return s;
+        };
+
+        Eigen::Matrix3d RA = to_mat3(bodycoordA.GetRotMat());
+        Eigen::Matrix3d RB = to_mat3(bodycoordB.GetRotMat());
+        Eigen::Matrix3d RBwT = to_mat3(frame_Bw.GetRotMat()).transpose();
+
+        // Wrench-projection Jacobian J_Q (Q = J_Q^T * w_A^{Bw}) and kinematic Jacobian J_v (du_rel/dv = dq_rel/dq)
+        Eigen::Matrix<double, 6, 12> J_Q = Eigen::Matrix<double, 6, 12>::Zero();
+        J_Q.block<3, 3>(0, 0) = RBwT;
+        J_Q.block<3, 3>(0, 3) = -RBwT * skew(rA) * RA;
+        J_Q.block<3, 3>(0, 6) = -RBwT;
+        J_Q.block<3, 3>(0, 9) = RBwT * skew(rB) * RB;
+        J_Q.block<3, 3>(3, 3) = RBwT * RA;
+        J_Q.block<3, 3>(3, 9) = -RBwT * RB;
+
+        Eigen::Matrix<double, 6, 12> J_v = J_Q;
+        J_v.block<3, 3>(0, 9) = RBwT * skew(rBd) * RB;
+
+        // Velocity-from-pose perturbation J_vq = d(u_rel)/dq at fixed state_w
+        ChVector3d wA_abs = bodycoordA.GetRot().Rotate(bodycoordA.GetAngVelLocal());
+        ChVector3d wB_abs = bodycoordB.GetRot().Rotate(bodycoordB.GetAngVelLocal());
+        ChVector3d u_abs = frame_Bw.TransformDirectionLocalToParent(rel_AB.GetPosDt());
+        Eigen::Matrix3d swA = skew(wA_abs);
+        Eigen::Matrix3d swB = skew(wB_abs);
+
+        Eigen::Matrix<double, 6, 12> J_vq = Eigen::Matrix<double, 6, 12>::Zero();
+        J_vq.block<3, 3>(0, 0) = -RBwT * swB;
+        J_vq.block<3, 3>(0, 3) = RBwT * (-skew(Vcross(wA_abs, rA)) + swB * skew(rA)) * RA;
+        J_vq.block<3, 3>(0, 6) = RBwT * swB;
+        J_vq.block<3, 3>(0, 9) = RBwT * (skew(u_abs) - skew(rBd) * swB) * RB;
+        J_vq.block<3, 3>(3, 3) = -RBwT * swA * RA;
+        J_vq.block<3, 3>(3, 9) = RBwT * swA * RB;
+
+        // Geometric stiffness K_geom = -d(J_Q^T * w_A^{Bw})/dq at fixed w_A^{Bw}
+        ChVector3d rA_loc = loc_application_A.GetPos();
+        ChVector3d F_A_locA = bodycoordA.GetRot().RotateBack(F_A_abs);
+        ChVector3d M_A_locA = bodycoordA.GetRot().RotateBack(M_A_abs);
+        Eigen::Matrix3d sF = skew(F_A_abs);
+        Eigen::Matrix3d sM = skew(M_A_abs);
+
+        Eigen::Matrix<double, 12, 12> K_geom = Eigen::Matrix<double, 12, 12>::Zero();
+        K_geom.block<3, 3>(0, 9) = sF * RB;
+        K_geom.block<3, 3>(3, 3) = -(skew(rA_loc) * skew(F_A_locA) + skew(M_A_locA));
+        K_geom.block<3, 3>(3, 9) = RA.transpose() * (skew(rA) * sF + sM) * RB;
+        K_geom.block<3, 3>(6, 9) = -sF * RB;
+
+        Eigen::Matrix<double, 6, 6> K_loc, C_loc;
+        for (int i = 0; i < 6; i++) {
+            for (int j = 0; j < 6; j++) {
+                K_loc(i, j) = out[6 + i * 6 + j];
+                C_loc(i, j) = out[42 + i * 6 + j];
+            }
+        }
+
+        Eigen::Matrix<double, 12, 12> K12 = J_Q.transpose() * (K_loc * J_v + C_loc * J_vq) + K_geom;
+        Eigen::Matrix<double, 12, 12> R12 = J_Q.transpose() * C_loc * J_v;
+
+        m_jacobians->K = K12;
+        m_jacobians->R = R12;
+        m_jacobians->M.setZero();
     }
 
     // law input at the current body states

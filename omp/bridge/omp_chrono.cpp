@@ -182,6 +182,9 @@ double ComputeMaxPlasticStrain(OmpSys* s) {
     return max_peeq;
 }
 
+void SyncSolverForStep(OmpSys* s, double h);
+void ResetSolverCache(OmpSys* s);
+bool HasReusableDirectFactor(OmpSys* s);
 
 }  // namespace omp
 
@@ -262,6 +265,10 @@ OmpSys::OmpSys(bool use_nsc, bool use_multicore)
       default_envelope(use_nsc ? 0.03 : 0.0),
       default_margin(0.01),
       adapt(std::make_unique<OmpAdaptState>()) {
+    // Enable modified-Newton JacobianUpdate::AUTOMATIC by default on constant-dt multi-iteration
+    // implicit integrators (HHT, Newmark, EulerImplicit) even in fixed-step mode; Chrono
+    // automatically refactors whenever convergence degrades, and omp_step forces a refresh on dt changes.
+    adapt->auto_jacobian = true;
 #ifndef OMP_HAVE_MULTICORE
     multicore = false;
 #endif
@@ -1145,17 +1152,20 @@ int omp_state_save(OmpSys* s) {
     OMP_CATCH(-1)
 }
 
-int omp_state_restore(OmpSys* s) {
+static int RestoreStateImpl(OmpSys* s, bool preserve_solver_cache) {
     OMP_TRY
     if (!s->state_saved)
         throw std::runtime_error("no saved state");
     auto ast = AdaptState(s);
     if (ast && ast->fast_state.valid) {
         auto& fs = ast->fast_state;
+        auto cc = s->sys.GetContactContainer();
+        const bool had_contacts = cc && (cc->GetNumContacts() > 0 || cc->GetNumConstraints() > 0);
+        const bool had_plastic_inc = ast->last_plastic_inc > 0.0;
         s->sys.Setup();
         if (s->sys.GetNumCoordsPosLevel() != fs.np || s->sys.GetNumCoordsVelLevel() != fs.nv)
             throw std::runtime_error("inconsistent number of states in binary checkpoint");
-        unsigned int cc_nc = s->sys.GetContactContainer() ? s->sys.GetContactContainer()->GetNumConstraints() : 0;
+        unsigned int cc_nc = cc ? cc->GetNumConstraints() : 0;
         unsigned int nc = s->sys.GetNumConstraints() >= cc_nc ? (s->sys.GetNumConstraints() - cc_nc) : 0;
         if (static_cast<unsigned int>(fs.L_saved.size()) != nc)
             throw std::runtime_error("inconsistent number of constraints in binary checkpoint");
@@ -1178,10 +1188,25 @@ int omp_state_restore(OmpSys* s) {
         internal_reader.CheckAtEnd();
         s->sys.Update(UpdateFlags::UPDATE_ALL_NO_VISUAL);
         s->sys.SetChTime(fs.time);
-        ast->last_jac_h = 0.0;
         ast->curr_max_peeq = CheckPlasticity(s) ? ComputeMaxPlasticStrain(s) : 0.0;
         ast->last_plastic_inc = 0.0;
         s->lin.on = false;
+        if (!preserve_solver_cache || had_contacts) {
+            // Full checkpoint reset (CoSim::reset_in_place) or a trial FSI sub-iteration that formed contacts:
+            // wipe solver caches and force a fresh Jacobian on the next step for bit-exact repeatability and
+            // clean contact-topology re-analysis.
+            ast->last_jac_h = 0.0;
+            ResetSolverCache(s);
+        } else if (had_plastic_inc || ast->step_control || !HasReusableDirectFactor(s)) {
+            // Same-step FSI rollback with fixed sparsity pattern, but the cached numeric tangent may reflect
+            // trial plastic yielding, an internal step-size cut, or an invalid trial factorization: keep the
+            // symbolic/equilibration cache (avoiding pattern re-learning and symbolic LU) while refreshing the
+            // numeric Jacobian on the next step.
+            ast->last_jac_h = 0.0;
+        }
+        // Otherwise (contact-free / zero-contact same-step FSI rollback with unchanged topology and valid factor):
+        // preserve both the direct solver's symbolic/equilibration cache and ast->last_jac_h so modified Newton
+        // (JacobianUpdate::AUTOMATIC) reuses the current-step tangent or performs a fast numeric SparseRefactor.
         return 0;
     }
     // Fallback to ASCII checkpoint if present
@@ -1195,8 +1220,17 @@ int omp_state_restore(OmpSys* s) {
         ast->last_plastic_inc = 0.0;
     }
     s->lin.on = false;
+    ResetSolverCache(s);
     return 0;
     OMP_CATCH(-1)
+}
+
+int omp_state_restore(OmpSys* s) {
+    return RestoreStateImpl(s, false);
+}
+
+int omp_state_restore_fsi(OmpSys* s) {
+    return RestoreStateImpl(s, true);
 }
 
 void omp_set_auto_jacobian(OmpSys* s, int enable) {
@@ -1660,6 +1694,7 @@ int omp_step(OmpSys* s, double h) {
     s->VehicleAdvance(h);
     WrapLimitSolver(s);
     SetViIterations(s);
+    SyncSolverForStep(s, h);
     // (the return value of DoStepDynamics is always true: Newton solves that hit the iteration limit
     // are counted by the implicit timestepper instead)
     auto ast = AdaptState(s);
@@ -1669,10 +1704,12 @@ int omp_step(OmpSys* s, double h) {
         StiffenStiffSpringsForStep(s, h);
     const bool multi_iter = ti && IsMultiIterImplicit(ts);
     bool forced_jac_refresh = false;
-    if (ast && ast->auto_jacobian && multi_iter && ast->last_jac_h > 0.0 &&
-        std::abs(h - ast->last_jac_h) > 0.02 * ast->last_jac_h) {
+    if (ast && ast->auto_jacobian && multi_iter &&
+        (ast->last_jac_h <= 0.0 || std::abs(h - ast->last_jac_h) > 0.02 * ast->last_jac_h)) {
         // ChTimestepperImplicit::OnAdvance does not auto-invalidate the factored tangent matrix
-        // when the caller changes dt; temporarily switch to EVERY_STEP for this step only.
+        // when the caller changes dt or restores a checkpoint (omp_state_restore resets last_jac_h = 0);
+        // temporarily switch to EVERY_STEP for this step only so step 0 after restore computes a
+        // fresh t = 0 Jacobian (bit-exact repeatability under CoSim::reset_in_place).
         ti->SetJacobianUpdateMethod(ChTimestepperImplicit::JacobianUpdate::EVERY_STEP);
         forced_jac_refresh = true;
     }

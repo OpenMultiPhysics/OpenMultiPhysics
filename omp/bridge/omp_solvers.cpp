@@ -226,26 +226,70 @@ class OmpDirectCore {
     // A = [H Cqᵀ; Cq −E] with its nvar variables first (nvar < 0: the constraint rows are the trailing rows
     // with a zero diagonal)
     bool Factorize(const ChSparseMatrix& A, int nvar, bool analyze) {
+        (void)analyze;
         const long n = (long)A.rows(), nnz = (long)A.nonZeros();
+        if (n == 0) {
+            m_nvar = nvar;
+            m_path = Path::Empty;
+            m_refused = false;
+            m_null.resize(0);
+            m_last_raw_vals.clear();
+            return true;
+        }
+        // Bit-exact matrix reuse for linear time-invariant systems (e.g. constant-dt Tet4_P scalar PDEs,
+        // constant-matrix linear FEA, or unchanged ADMM KKT blocks): when CSR structure and raw values are
+        // byte-identical to the last Path::Fast factorization, keep the equilibrated factors untouched.
+        if (m_path == Path::Fast && m_fast != nullptr && !m_refused && m_nvar == nvar &&
+            n == m_pattern_n && nnz == m_pattern_nnz && m_sym_pattern_valid &&
+            A.isCompressed() && m_scaled.isCompressed() &&
+            m_scaled.rows() == A.rows() && m_scaled.cols() == A.cols() && m_scaled.nonZeros() == A.nonZeros() &&
+            (size_t)nnz == m_last_raw_vals.size() &&
+            std::memcmp(m_scaled.outerIndexPtr(), A.outerIndexPtr(), static_cast<size_t>(n + 1) * sizeof(int)) == 0 &&
+            (nnz == 0 ||
+             (std::memcmp(m_scaled.innerIndexPtr(), A.innerIndexPtr(), static_cast<size_t>(nnz) * sizeof(int)) == 0 &&
+              std::memcmp(m_last_raw_vals.data(), A.valuePtr(), static_cast<size_t>(nnz) * sizeof(double)) == 0))) {
+            return true;
+        }
+        // Reject non-finite matrix entries before equilibrating or mutating cached scaling/solver state
+        // (e.g. during a diverging modified-Newton trial iteration that will be rolled back).
+        for (int i = 0; i < A.outerSize(); ++i) {
+            for (ChSparseMatrix::InnerIterator it(A, i); it; ++it) {
+                if (!std::isfinite(it.value()))
+                    return false;
+            }
+        }
+        const bool had_pattern = (n == m_pattern_n && nnz == m_pattern_nnz && m_sym_pattern_valid);
         if (n != m_pattern_n || nnz != m_pattern_nnz) {
             m_prescale = false;
             m_have_equil = false;
             m_sym_pattern_valid = false;
             m_have_good_solve = false;
         }
-        Equilibrate(A, m_prescale);
+        const bool same_pattern = Equilibrate(A, m_prescale);
         m_nvar = nvar;
         m_path = Path::None;
         m_refused = false;
         m_null.resize(0);
-        if (n == 0) {
-            m_path = Path::Empty;
-            return true;
+        m_last_raw_vals.clear();
+        if (!m_rscale.allFinite() || !m_cscale.allFinite() || !std::isfinite(m_norm)) {
+            m_have_equil = false;
+            return false;
         }
-        const bool changed = analyze || n != m_pattern_n || nnz != m_pattern_nnz || !m_sym_pattern_valid;
+        auto save_raw = [&]() {
+            if (A.isCompressed() && nnz > 0)
+                m_last_raw_vals.assign(A.valuePtr(), A.valuePtr() + nnz);
+        };
+        // Even when the caller passes analyze=true (e.g. ChSolverADMM::SetupCurrent()), reuse the symbolic
+        // factorization whenever the compressed CSR pattern (outer & inner indices) is byte-identical.
+        // Allow up to 2 retries out of m_qr_only so transient step-0 zero-stiffness singularities recover to
+        // fast factorization on step 1 without wasting work on permanently singular matrices.
+        const bool pattern_changed = !had_pattern || !same_pattern;
+        const bool retry_from_qr = m_qr_only && m_n_qr <= 2;
+        const bool changed = pattern_changed || retry_from_qr;
         if (changed) {
             m_qr_only = false;
-            m_qr_analyzed = false;
+            if (pattern_changed)
+                m_qr_analyzed = false;
             m_free = false;
             m_have_good_solve = false;
             m_drop.clear();
@@ -261,14 +305,18 @@ class OmpDirectCore {
         m_drop_reused = !changed && !m_drop.empty();
         if (changed)
             FindRedundant(nvar);
-        if (!m_drop.empty() ? TryFast(true) : TryFast(false))
+        if (!m_drop.empty() ? TryFast(true) : TryFast(false)) {
+            save_raw();
             return true;
+        }
         // singular: redundant rows that appeared since (or are no longer the right ones)
         if (m_drop_reused || m_drop.empty()) {
             std::vector<int> old = m_drop;
             m_drop_reused = false;
-            if (FindRedundant(nvar) && m_drop != old && TryFast(true))
+            if (FindRedundant(nvar) && m_drop != old && TryFast(true)) {
+                save_raw();
                 return true;
+            }
         }
         // the Ruiz balance from A can leave a well-posed saddle point nearly singular (see Equilibrate): retry once
         // with the other starting scaling, which is then kept for the following factorizations of this pattern
@@ -277,12 +325,20 @@ class OmpDirectCore {
             m_have_equil = false;
             m_have_good_solve = false;
             Equilibrate(A, m_prescale);
+            if (!m_rscale.allFinite() || !m_cscale.allFinite() || !std::isfinite(m_norm)) {
+                m_prescale = false;
+                m_have_equil = false;
+                m_path = Path::None;
+                return false;
+            }
             m_symmetric = Symmetric();
             m_changed = true;
             m_drop_reused = false;
             FindRedundant(nvar);
-            if (!m_drop.empty() ? TryFast(true) : TryFast(false))
+            if (!m_drop.empty() ? TryFast(true) : TryFast(false)) {
+                save_raw();
                 return true;
+            }
             m_prescale = false;
             m_have_equil = false;
         }
@@ -321,8 +377,17 @@ class OmpDirectCore {
         // no factorization (it failed or was refused): there is nothing to solve with
         if (m_path == Path::None)
             return false;
+        if (!rhs.allFinite())
+            return false;
+        if (rhs.size() != m_rscale.size() || rhs.size() != m_cscale.size() ||
+            rhs.size() != m_scaled.rows() || rhs.size() != m_scaled.cols())
+            return false;
         ChVectorDynamic<double> b = m_rscale.cwiseProduct(rhs);
+        if (!b.allFinite())
+            return false;
         if (m_path == Path::Fast) {
+            if (!m_fast)
+                return false;
             const bool red = !m_drop.empty();
             ChVectorDynamic<double> y, dy, r, best;
             double eta = std::numeric_limits<double>::infinity(), eta_kept = eta;
@@ -383,14 +448,66 @@ class OmpDirectCore {
             if (!FactorizeQR())
                 return false;
         }
+        if (!m_qr_analyzed || m_qr.info() != Eigen::Success ||
+            m_qr.rows() != b.size() || m_qr.cols() != m_cscale.size())
+            return false;
         ChVectorDynamic<double> y = m_qr.solve(b);
-        if (m_qr.info() != Eigen::Success)
+        if (m_qr.info() != Eigen::Success || y.size() != m_cscale.size() || !y.allFinite())
             return false;
         sol = m_cscale.cwiseProduct(y);
-        return true;
+        return sol.allFinite();
     }
 
     std::string QRError() const { return m_qr.lastErrorMessage(); }
+    bool HasValidFastFactor() const { return m_path == Path::Fast && m_fast != nullptr && !m_refused; }
+    bool HasValidFactor() const {
+        return m_path == Path::Empty || (m_path == Path::Fast && m_fast != nullptr && !m_refused) ||
+               (m_path == Path::QR && m_qr_analyzed && !m_refused);
+    }
+    // Resets cached equilibration scaling, sparsity pattern, raw-value cache, and factorization engines
+    // so a restored checkpoint (`omp_state_restore`) or static solve starts bit-identically to step 0.
+    void ResetState() {
+        m_path = Path::None;
+        m_fast = nullptr;
+        m_nvar = -1;
+        m_rscale.resize(0);
+        m_cscale.resize(0);
+        m_scaled.resize(0, 0);
+        m_reduced.resize(0, 0);
+        m_last_raw_vals.clear();
+        m_sym_partner.clear();
+        m_sym_cursor.clear();
+        m_sym_pattern_valid = false;
+        m_is_sym_cached = false;
+        m_have_equil = false;
+        m_have_good_solve = false;
+        m_last_reduced = false;
+        m_norm = 0;
+        m_cond = 0;
+        m_last_eta = 0;
+        m_symmetric = false;
+        m_qr_only = false;
+        m_qr_analyzed = false;
+        m_changed = true;
+        m_fast_failed = false;
+        m_redundant = false;
+        m_drop_reused = false;
+        m_free = false;
+        m_refused = false;
+        m_prescale = false;
+        m_null.resize(0);
+        m_pattern_n = -1;
+        m_pattern_nnz = -1;
+        m_drop.clear();
+        m_engine_drop.clear();
+        for (int sy = 0; sy < 2; sy++) {
+            for (int rd = 0; rd < 2; rd++) {
+                m_engines[sy][rd].reset();
+                m_engine_n[sy][rd] = -1;
+                m_engine_nnz[sy][rd] = -1;
+            }
+        }
+    }
     // the last factorization found motions the matrix does not resist (free motions)
     bool FreeMotion() const { return m_free; }
     // ... and was not solved: too large for sparse QR
@@ -417,7 +534,8 @@ class OmpDirectCore {
     static constexpr long kQRLimit = 6000;
 
     Path m_path = Path::None;
-    Eigen::SparseQR<ChSparseMatrix, Eigen::COLAMDOrdering<int>> m_qr;
+    Eigen::SparseMatrix<double, Eigen::ColMajor, int> m_qr_csc;
+    Eigen::SparseQR<Eigen::SparseMatrix<double, Eigen::ColMajor, int>, Eigen::COLAMDOrdering<int>> m_qr;
     std::unique_ptr<OmpSparseFactor> m_engines[2][2];  // [symmetric][reduced]
     std::string m_engine_name[2][2];
     long m_engine_n[2][2] = {{-1, -1}, {-1, -1}}, m_engine_nnz[2][2] = {{-1, -1}, {-1, -1}};
@@ -427,6 +545,7 @@ class OmpDirectCore {
     ChVectorDynamic<double> m_rscale, m_cscale;  // row and column equilibration factors
     ChVectorDynamic<double> m_fr, m_fc, m_cmax;  // reusable Ruiz equilibration work vectors
     ChSparseMatrix m_scaled, m_reduced;
+    std::vector<double> m_last_raw_vals;  // raw CSR values of the last successful Path::Fast matrix
     std::vector<int> m_sym_partner;  // per-nonzero transpose index in m_scaled (-1 if absent), cached per pattern
     std::vector<int> m_sym_cursor;   // reusable work buffer for BuildSymPartner
     bool m_sym_pattern_valid = false, m_is_sym_cached = false;
@@ -454,7 +573,7 @@ class OmpDirectCore {
     // to 1. From A itself, Ruiz stops at a balance where many rigid constraints sharing a few unknowns (one link per
     // node of a face to the same body, RBE2) keep their node entries at ~1/√k against 1 for the shared body: the rows
     // look nearly dependent (steel solid: condition ~1e11 instead of ~1e8).
-    void Equilibrate(const ChSparseMatrix& A, bool prescale = false) {
+    bool Equilibrate(const ChSparseMatrix& A, bool prescale = false) {
         const int n = (int)A.rows();
         const int nnz = (int)A.nonZeros();
         const bool same_pattern =
@@ -552,6 +671,7 @@ class OmpDirectCore {
         }
         m_have_equil = !prescale && n > 0 && m_rscale.allFinite() && m_cscale.allFinite();
         m_norm = Norm(m_scaled);
+        return same_pattern;
     }
 
     static double Norm(const ChSparseMatrix& M) {
@@ -831,6 +951,7 @@ class OmpDirectCore {
         m_reason = reason;
         m_qr_only = true;
         m_have_good_solve = false;
+        m_last_raw_vals.clear();
         for (auto& row : m_engines)
             for (auto& e : row)
                 e.reset();  // not used until the sparsity pattern changes
@@ -840,15 +961,39 @@ class OmpDirectCore {
     }
 
     bool FactorizeQR() {
-        if (!m_qr_analyzed || m_qr.rows() != m_scaled.rows())
-            m_qr.analyzePattern(m_scaled);
-        m_qr_analyzed = true;
-        m_qr.factorize(m_scaled);
-        m_path = Path::QR;
+        const Eigen::Index nr = m_scaled.rows();
+        const Eigen::Index nc = m_scaled.cols();
+        if (nr <= 0 || nr != nc || m_rscale.size() != nr || m_cscale.size() != nc) {
+            m_path = Path::None;
+            m_qr_analyzed = false;
+            return false;
+        }
+        for (int i = 0; i < m_scaled.outerSize(); ++i) {
+            for (ChSparseMatrix::InnerIterator it(m_scaled, i); it; ++it) {
+                if (!std::isfinite(it.value())) {
+                    m_path = Path::None;
+                    m_qr_analyzed = false;
+                    return false;
+                }
+            }
+        }
+        m_qr_csc = m_scaled;
+        m_qr_csc.makeCompressed();
+        // Always re-analyze on pattern change or size mismatch; SparseQR is already the rare fallback path.
+        if (!m_qr_analyzed || m_qr.rows() != nr || m_qr.cols() != nc)
+            m_qr.analyzePattern(m_qr_csc);
+        m_qr.factorize(m_qr_csc);
         m_have_good_solve = false;
         m_n_qr++;
         m_report_dirty = true;
-        return m_qr.info() == Eigen::Success;
+        if (m_qr.info() != Eigen::Success || m_qr.rows() != nr || m_qr.cols() != nc) {
+            m_path = Path::None;
+            m_qr_analyzed = false;
+            return false;
+        }
+        m_qr_analyzed = true;
+        m_path = Path::QR;
+        return true;
     }
 };
 
@@ -859,14 +1004,55 @@ class OmpSolverSparseQR : public ChDirectSolverLS {
     virtual Type GetType() const override { return Type::SPARSE_QR; }
     const OmpDirectCore* Core() const { return &m_core; }
     void FlushNote() const { m_core.FlushReport(); }
+    bool HasValidFastFactor() const { return m_core.HasValidFastFactor(); }
+    bool HasValidFactor() const { return m_core.HasValidFactor(); }
+    void SyncForStep(bool can_lock_sparsity, bool is_lti_scalar_pde, double h) {
+        if (can_lock_sparsity) {
+            LockSparsityPattern(true);
+        } else {
+            LockSparsityPattern(false);
+            ForceSparsityPatternUpdate();
+            m_lti_reuse = false;
+            m_lti_h = 0.0;
+        }
+        if (can_lock_sparsity && is_lti_scalar_pde && h > 0.0 && m_lti_h > 0.0 &&
+            std::abs(h - m_lti_h) <= 1e-12 * m_lti_h && m_core.HasValidFastFactor()) {
+            m_lti_reuse = true;
+        } else {
+            m_lti_reuse = false;
+            m_lti_h = (can_lock_sparsity && is_lti_scalar_pde) ? h : 0.0;
+        }
+    }
+    void ResetStepCache() {
+        m_nvar = -1;
+        m_ncon = -1;
+        m_lti_reuse = false;
+        m_lti_h = 0.0;
+        m_core.ResetState();
+        LockSparsityPattern(false);
+        ForceSparsityPatternUpdate();
+    }
     virtual bool Setup(ChSystemDescriptor& sysd, bool analyze) override {
-        m_nvar = (int)sysd.CountActiveVariables();
+        const int nv = (int)sysd.CountActiveVariables();
+        const int nc = (int)sysd.CountActiveConstraints();
+        if (m_lti_reuse && nv == m_nvar && nc == m_ncon && m_core.HasValidFastFactor())
+            return true;
+        if (nv != m_nvar || nc != m_ncon) {
+            ForceSparsityPatternUpdate();
+            analyze = true;
+            m_lti_reuse = false;
+        }
+        m_nvar = nv;
+        m_ncon = nc;
         return ChDirectSolverLS::Setup(sysd, analyze);
     }
 
   private:
     OmpDirectCore m_core;
     int m_nvar = -1;  // unknown when the matrix is set directly (SetupCurrent)
+    int m_ncon = -1;
+    bool m_lti_reuse = false;
+    double m_lti_h = 0.0;
 
     virtual bool FactorizeMatrix(bool analyze) override { return m_core.Factorize(m_mat, m_nvar, analyze); }
     virtual bool SolveSystem() override { return m_core.Solve(m_rhs, m_sol); }
@@ -875,15 +1061,175 @@ class OmpSolverSparseQR : public ChDirectSolverLS {
     }
 };
 
-// The SparseLU choice: Eigen's sparse LU of the unscaled matrix, as Chrono's ChSolverSparseLU. A matrix it
-// cannot factorize (singular: redundant constraints, or a body, shaft or node that nothing holds or gives
-// inertia) is solved by OmpDirectCore instead of failing at every step, and the run log says how often.
+#if defined(OMP_HAVE_PARDISOMKL) || defined(__APPLE__)
+// Hybrid SparseLU when Intel oneMKL Pardiso or Apple Accelerate is available:
+// - Large non-diagonal systems (n >= 1200 and nnz > 2*n): route through OmpDirectCore (supernodal
+//   LDL^T for symmetric systems, LU for unsymmetric systems, Pardiso where built) for 3-18x speedups
+//   on shells, solid FEA, and implicit peridynamics.
+// - Small (n < 1200) or nearly-diagonal (nnz <= 2*n, e.g. explicit peridynamics) systems: use direct
+//   Eigen::SparseLU directly without Ruiz equilibration / InverseNorm / thread-pool dispatch overhead,
+//   falling back to OmpDirectCore automatically on singular matrices.
+class OmpSolverSparseLU : public ChDirectSolverLS {
+  public:
+    explicit OmpSolverSparseLU(std::string* note = nullptr) : m_core(note) {}
+    virtual Type GetType() const override { return Type::SPARSE_LU; }
+    const OmpDirectCore* Core() const { return m_use_core ? &m_core : nullptr; }
+    void FlushNote() const {
+        if (m_core_used)
+            m_core.FlushReport();
+    }
+    bool HasValidFastFactor() const {
+        return m_use_core ? m_core.HasValidFastFactor() : (m_lu_analyzed && !m_empty);
+    }
+    bool HasValidFactor() const {
+        return m_empty || (m_use_core ? m_core.HasValidFactor() : m_lu_analyzed);
+    }
+    void SyncForStep(bool can_lock_sparsity, bool is_lti_scalar_pde, double h) {
+        if (can_lock_sparsity) {
+            LockSparsityPattern(true);
+        } else {
+            LockSparsityPattern(false);
+            ForceSparsityPatternUpdate();
+            m_lti_reuse = false;
+            m_lti_h = 0.0;
+        }
+        if (can_lock_sparsity && is_lti_scalar_pde && h > 0.0 && m_lti_h > 0.0 &&
+            std::abs(h - m_lti_h) <= 1e-12 * m_lti_h && HasValidFastFactor()) {
+            m_lti_reuse = true;
+        } else {
+            m_lti_reuse = false;
+            m_lti_h = (can_lock_sparsity && is_lti_scalar_pde) ? h : 0.0;
+        }
+    }
+    void ResetStepCache() {
+        m_nvar = -1;
+        m_ncon = -1;
+        m_lti_reuse = false;
+        m_lti_h = 0.0;
+        m_use_core = false;
+        m_lu_analyzed = false;
+        m_empty = false;
+        m_lu_pattern_n = -1;
+        m_lu_pattern_nnz = -1;
+        m_lu_outer.clear();
+        m_lu_inner.clear();
+        m_core.ResetState();
+        LockSparsityPattern(false);
+        ForceSparsityPatternUpdate();
+    }
+    virtual bool Setup(ChSystemDescriptor& sysd, bool analyze) override {
+        const int nv = (int)sysd.CountActiveVariables();
+        const int nc = (int)sysd.CountActiveConstraints();
+        if (m_lti_reuse && nv == m_nvar && nc == m_ncon && HasValidFastFactor())
+            return true;
+        if (nv != m_nvar || nc != m_ncon) {
+            ForceSparsityPatternUpdate();
+            analyze = true;
+            m_lti_reuse = false;
+        }
+        m_nvar = nv;
+        m_ncon = nc;
+        return ChDirectSolverLS::Setup(sysd, analyze);
+    }
+
+  private:
+    OmpDirectCore m_core;
+    Eigen::SparseMatrix<double, Eigen::ColMajor, int> m_csc;
+    Eigen::SparseLU<Eigen::SparseMatrix<double, Eigen::ColMajor, int>, Eigen::COLAMDOrdering<int>> m_lu;
+    std::vector<int> m_lu_outer, m_lu_inner;
+    int m_lu_pattern_n = -1, m_lu_pattern_nnz = -1;
+    int m_nvar = -1;
+    int m_ncon = -1;
+    bool m_lti_reuse = false;
+    bool m_use_core = false;
+    bool m_core_used = false;
+    bool m_lu_analyzed = false;
+    bool m_empty = false;
+    double m_lti_h = 0.0;
+
+    virtual bool FactorizeMatrix(bool analyze) override {
+        const int n = (int)m_mat.rows();
+        const int nnz = (int)m_mat.nonZeros();
+        m_empty = (n == 0);
+        if (m_empty) {
+            m_use_core = false;
+            return true;
+        }
+        const bool want_core = (n >= 1200 && nnz > 2 * n);
+        if (!want_core) {
+            for (int i = 0; i < m_mat.outerSize(); ++i) {
+                for (ChSparseMatrix::InnerIterator it(m_mat, i); it; ++it) {
+                    if (!std::isfinite(it.value())) {
+                        m_use_core = false;
+                        m_lu_analyzed = false;
+                        return false;
+                    }
+                }
+            }
+            m_csc = m_mat;
+            m_csc.makeCompressed();
+            const bool same_pat =
+                m_lu_analyzed && n == m_lu_pattern_n && (int)m_csc.nonZeros() == m_lu_pattern_nnz &&
+                m_lu_outer.size() == (size_t)(n + 1) &&
+                std::memcmp(m_lu_outer.data(), m_csc.outerIndexPtr(), (size_t)(n + 1) * sizeof(int)) == 0 &&
+                (m_lu_inner.empty() ||
+                 std::memcmp(m_lu_inner.data(), m_csc.innerIndexPtr(), m_lu_inner.size() * sizeof(int)) == 0);
+            if (analyze && !same_pat) {
+                m_lu.analyzePattern(m_csc);
+                m_lu_analyzed = true;
+                m_lu_pattern_n = n;
+                m_lu_pattern_nnz = (int)m_csc.nonZeros();
+                m_lu_outer.assign(m_csc.outerIndexPtr(), m_csc.outerIndexPtr() + n + 1);
+                m_lu_inner.assign(m_csc.innerIndexPtr(), m_csc.innerIndexPtr() + m_lu_pattern_nnz);
+            } else if (!m_lu_analyzed || !same_pat) {
+                m_lu.analyzePattern(m_csc);
+                m_lu_analyzed = true;
+                m_lu_pattern_n = n;
+                m_lu_pattern_nnz = (int)m_csc.nonZeros();
+                m_lu_outer.assign(m_csc.outerIndexPtr(), m_csc.outerIndexPtr() + n + 1);
+                m_lu_inner.assign(m_csc.innerIndexPtr(), m_csc.innerIndexPtr() + m_lu_pattern_nnz);
+            }
+            m_lu.factorize(m_csc);
+            if (m_lu.info() == Eigen::Success) {
+                m_use_core = false;
+                return true;
+            }
+        }
+        m_use_core = true;
+        m_core_used = true;
+        return m_core.Factorize(m_mat, m_nvar, analyze);
+    }
+    virtual bool SolveSystem() override {
+        if (m_empty)
+            return true;
+        if (!m_use_core) {
+            if (!m_lu_analyzed || m_lu.info() != Eigen::Success ||
+                m_lu.rows() != m_rhs.size() || m_lu.cols() != m_rhs.size() || !m_rhs.allFinite())
+                return false;
+            m_sol = m_lu.solve(m_rhs);
+            return m_lu.info() == Eigen::Success && m_sol.size() == m_rhs.size() && m_sol.allFinite();
+        }
+        return m_core.Solve(m_rhs, m_sol);
+    }
+    virtual void PrintErrorMessage() override {
+        if (m_use_core)
+            std::cerr << "SparseLU (OmpDirectCore) failed: " << m_core.QRError() << std::endl;
+        else
+            std::cerr << "SparseLU (Eigen) failed: " << m_lu.lastErrorMessage() << std::endl;
+    }
+};
+#else
+// Fallback SparseLU when neither Intel oneMKL Pardiso nor Apple Accelerate is compiled in:
+// Eigen's sparse LU of the unscaled matrix, falling back to OmpDirectCore on singular matrices.
 class OmpSolverSparseLU : public ChDirectSolverLS {
   public:
     explicit OmpSolverSparseLU(std::string* note = nullptr) : m_note(note) {}
     virtual Type GetType() const override { return Type::SPARSE_LU; }
     // the robust solver used for the systems SparseLU could not factorize (null before the first)
     const OmpDirectCore* Core() const { return m_use_core ? m_core.get() : nullptr; }
+    bool HasValidFactor() const {
+        return m_empty || (m_use_core ? (m_core && m_core->HasValidFactor()) : m_analyzed);
+    }
     void FlushNote() const {
         if (!m_note_dirty || !m_note || m_failed <= 0)
             return;
@@ -899,8 +1245,47 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
         *m_note = buf + d + ")";
         m_note_dirty = false;
     }
+    void SyncForStep(bool can_lock_sparsity, bool is_lti_scalar_pde, double h) {
+        if (can_lock_sparsity) {
+            LockSparsityPattern(true);
+        } else {
+            LockSparsityPattern(false);
+            ForceSparsityPatternUpdate();
+            m_lti_reuse = false;
+            m_lti_h = 0.0;
+        }
+        if (can_lock_sparsity && is_lti_scalar_pde && h > 0.0 && m_lti_h > 0.0 &&
+            std::abs(h - m_lti_h) <= 1e-12 * m_lti_h && m_analyzed && !m_use_core && !m_empty) {
+            m_lti_reuse = true;
+        } else {
+            m_lti_reuse = false;
+            m_lti_h = (can_lock_sparsity && is_lti_scalar_pde) ? h : 0.0;
+        }
+    }
+    void ResetStepCache() {
+        m_nvar = -1;
+        m_ncon = -1;
+        m_lti_reuse = false;
+        m_lti_h = 0.0;
+        m_analyzed = false;
+        m_use_core = false;
+        if (m_core)
+            m_core->ResetState();
+        LockSparsityPattern(false);
+        ForceSparsityPatternUpdate();
+    }
     virtual bool Setup(ChSystemDescriptor& sysd, bool analyze) override {
-        m_nvar = (int)sysd.CountActiveVariables();
+        const int nv = (int)sysd.CountActiveVariables();
+        const int nc = (int)sysd.CountActiveConstraints();
+        if (m_lti_reuse && nv == m_nvar && nc == m_ncon && m_analyzed && !m_use_core && !m_empty)
+            return true;
+        if (nv != m_nvar || nc != m_ncon) {
+            ForceSparsityPatternUpdate();
+            analyze = true;
+            m_lti_reuse = false;
+        }
+        m_nvar = nv;
+        m_ncon = nc;
         return ChDirectSolverLS::Setup(sysd, analyze);
     }
 
@@ -910,6 +1295,9 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
     std::string m_core_note;
     std::string* m_note;
     int m_nvar = -1;
+    int m_ncon = -1;
+    bool m_lti_reuse = false;
+    double m_lti_h = 0.0;
     bool m_analyzed = false, m_use_core = false, m_empty = false;
     mutable bool m_note_dirty = false;
     long m_n = 0, m_failed = 0;
@@ -952,6 +1340,19 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
     virtual void PrintErrorMessage() override {
         std::cerr << "SparseLU failed: " << (m_core ? m_core->QRError() : m_lu.lastErrorMessage()) << std::endl;
     }
+};
+#endif
+
+// ChSolverADMM backed by hybrid OmpSolverSparseLU (fast direct Eigen::SparseLU for small KKT
+// matrices n < 1200, OmpDirectCore Accelerate LDL^T / Pardiso for large KKT meshes n >= 1200).
+class OmpSolverADMM : public ChSolverADMM {
+  public:
+    explicit OmpSolverADMM(std::shared_ptr<OmpSolverSparseLU> inner)
+        : ChSolverADMM(inner), m_inner(std::move(inner)) {}
+    OmpSolverSparseLU* Inner() const { return m_inner.get(); }
+
+  private:
+    std::shared_ptr<OmpSolverSparseLU> m_inner;
 };
 
 // The VI solvers start every step from zero multipliers (Chrono's default). In velocity-level time
@@ -998,6 +1399,8 @@ class LimitDirectSolver : public ChSolver {
             for (int i = 0; i < n; i++)
                 stops[i]->SetActive(on[i] != 0);
             sysd.UpdateCountsAndOffsets();
+            if (on != m_factorized)
+                m_inner->ForceSparsityPatternUpdate();
             if (!m_inner->Setup(sysd, m_analyze || on != m_factorized))
                 break;
             m_analyze = false;
@@ -1320,6 +1723,111 @@ void CheckFreeMotionIfRefused(OmpSys* s) {
             CheckFreeMotion(s);  // throws: the step was not solved
 }
 
+// True when the system is a purely linear time-invariant scalar PDE (Tetra 4_P electrostatics or
+// conduction) under EulerImplicitLinearized with zero contacts, bodies, joints, shafts, or ChLoad items.
+// Dirichlet fixed-node sets (omp_node_fix / omp_node_scalar_bc / omp_node_potential_bc) and element
+// materials (omp_scalar_part_materials) are configured exclusively at assembly time (only RHS values/rates
+// vary via prestep/loads_fn), so M - h*dF/dv - h^2*dF/dx is constant while h and (nv, nc) are unchanged.
+static bool IsLtiScalarPde(OmpSys* s) {
+    if (!s || s->multicore || s->parts.empty())
+        return false;
+    if (!s->bodies.empty() || !s->mp.empty() || !s->shafts.empty() || !s->items.empty() ||
+        !s->vehicles.empty() || !s->clouds.empty() || !s->peris.empty())
+        return false;
+    if (s->loads && !s->loads->GetLoadList().empty())
+        return false;
+    if (s->sys.GetContactContainer() && s->sys.GetContactContainer()->GetNumContacts() > 0)
+        return false;
+    auto ts = s->sys.GetTimestepper();
+    if (!ts || ts->GetType() != ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED)
+        return false;
+    for (const auto& pt : s->parts) {
+        if (pt.code != OMP_ELEM_TETRA_4_P)
+            return false;
+    }
+    return true;
+}
+
+// True when the system currently has contacts or contains any collidable entity that could form
+// new contacts during DoStepDynamics(h) (before the next SyncSolverForStep runs).
+static bool HasActiveOrPotentialContacts(OmpSys* s) {
+    if (!s)
+        return true;
+    if (s->sys.GetContactContainer() && s->sys.GetContactContainer()->GetNumContacts() > 0)
+        return true;
+    if (!s->vehicles.empty() || !s->clouds.empty() || !s->peris.empty())
+        return true;
+    for (const auto& b : s->bodies) {
+        if (b && b->IsCollisionEnabled())
+            return true;
+    }
+    for (const auto& m : s->meshes) {
+        if (m && m->GetNumContactSurfaces() > 0)
+            return true;
+    }
+    for (const auto& it : s->sys.GetOtherPhysicsItems()) {
+        if (auto m = std::dynamic_pointer_cast<ChMesh>(it)) {
+            if (m->GetNumContactSurfaces() > 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+void SyncSolverForStep(OmpSys* s, double h) {
+    if (!s || s->multicore)
+        return;
+    // Lock ChDirectSolverLS sparsity pattern only when the system has zero active or potential
+    // contacts (e.g. non-contact FEA, shells, beams, scalar PDEs, pure linkages). Whenever contacts
+    // are active or possible (including ADMM), keep LockSparsityPattern(false) so dynamic contact
+    // pairs never trigger unreserved compressed insertions; OmpDirectCore::Factorize still reuses
+    // symbolic factorizations via byte-exact CSR memcmp whenever the assembled pattern is unchanged.
+    const bool can_lock = !HasActiveOrPotentialContacts(s);
+    const bool lti_pde = can_lock && IsLtiScalarPde(s);
+    ChSolver* solver = s->sys.GetSolver().get();
+    if (auto lim = dynamic_cast<LimitDirectSolver*>(solver))
+        solver = lim->Inner();
+    if (auto qr = dynamic_cast<OmpSolverSparseQR*>(solver)) {
+        qr->SyncForStep(can_lock, lti_pde, h);
+    } else if (auto lu = dynamic_cast<OmpSolverSparseLU*>(solver)) {
+        lu->SyncForStep(can_lock, lti_pde, h);
+    } else if (auto admm = dynamic_cast<OmpSolverADMM*>(solver)) {
+        if (auto inner = admm->Inner())
+            inner->SyncForStep(false, false, h);
+    }
+}
+
+void ResetSolverCache(OmpSys* s) {
+    if (!s || s->multicore)
+        return;
+    ChSolver* solver = s->sys.GetSolver().get();
+    if (auto lim = dynamic_cast<LimitDirectSolver*>(solver))
+        solver = lim->Inner();
+    if (auto qr = dynamic_cast<OmpSolverSparseQR*>(solver)) {
+        qr->ResetStepCache();
+    } else if (auto lu = dynamic_cast<OmpSolverSparseLU*>(solver)) {
+        lu->ResetStepCache();
+    } else if (auto admm = dynamic_cast<OmpSolverADMM*>(solver)) {
+        if (auto inner = admm->Inner())
+            inner->ResetStepCache();
+    }
+}
+
+bool HasReusableDirectFactor(OmpSys* s) {
+    if (!s || s->multicore)
+        return true;
+    ChSolver* solver = s->sys.GetSolver().get();
+    if (auto lim = dynamic_cast<LimitDirectSolver*>(solver))
+        solver = lim->Inner();
+    if (auto qr = dynamic_cast<OmpSolverSparseQR*>(solver))
+        return qr->HasValidFactor();
+    if (auto lu = dynamic_cast<OmpSolverSparseLU*>(solver))
+        return lu->HasValidFactor();
+    if (auto admm = dynamic_cast<OmpSolverADMM*>(solver))
+        return admm->Inner() && admm->Inner()->HasValidFactor();
+    return true;
+}
+
 }  // namespace omp
 
 void PrepareStepSolver(OmpSys* s) {
@@ -1408,6 +1916,17 @@ void omp_set_integrator(OmpSys* s, int type, int max_iters, double abs_tol) {
     } catch (...) {
         s->err = "unknown error in omp_set_integrator";
     }
+}
+
+void omp_set_newmark_params(OmpSys* s, double gamma, double beta) {
+    if (!s)
+        return;
+    omp_guarded(s, [&]() {
+        if (s->multicore)
+            return;
+        if (auto nw = std::dynamic_pointer_cast<ChTimestepperNewmark>(s->sys.GetTimestepper()))
+            nw->SetGammaBeta(gamma, beta);
+    });
 }
 
 void omp_set_contact(OmpSys* s, int stiff, int model) {
@@ -1510,13 +2029,16 @@ void omp_set_solver(OmpSys* s, int kind) {
         if (kind == OMP_SOLVER_PARDISO_MKL || kind == OMP_SOLVER_MUMPS)
             kind = OMP_SOLVER_SPARSE_LU;  // not built: sparse LU (reported by the model check)
         if (kind == OMP_SOLVER_ADMM) {
-            // ADMM: variational inequalities with stiffness / damping blocks (springs, FEA),
-            // inner linear systems: sparse LU. (Sparse QR made each ADMM step ~18x slower on FEA
-            // contact models: its factorization has far more fill-in.)
-            auto inner = chrono_types::make_shared<ChSolverSparseLU>();
+            // ADMM: variational inequalities with stiffness / damping blocks (springs, FEA).
+            // Route the inner KKT system [M, Cq'; Cq, -diag(sigma+rho)+E] through OmpDirectCore
+            // (Apple Accelerate supernodal LDL^T for symmetric indefinite / LU for unsymmetric, or
+            // Intel oneMKL Pardiso, with Eigen SparseLU fallback). Keep LockSparsityPattern(false)
+            // so contact-topology changes never hit stale sparsity; OmpDirectCore::Factorize reuses
+            // symbolic factorizations automatically via byte-exact CSR pattern memcmp.
+            auto inner = chrono_types::make_shared<OmpSolverSparseLU>(nullptr);
             inner->UseSparsityPatternLearner(true);
             inner->LockSparsityPattern(false);
-            auto solver = chrono_types::make_shared<ChSolverADMM>(inner);
+            auto solver = chrono_types::make_shared<OmpSolverADMM>(inner);
             solver->SetMaxIterations(200);
             solver->SetToleranceDual(1e-8);
             solver->SetTolerancePrimal(1e-8);
@@ -1547,6 +2069,14 @@ void omp_set_solver(OmpSys* s, int kind) {
         solver->UseSparsityPatternLearner(true);
         solver->LockSparsityPattern(false);
         s->sys.SetSolver(solver);
+    });
+}
+
+void omp_set_vi_iteration_cap(OmpSys* s, int cap) {
+    if (!s || cap <= 0)
+        return;
+    omp_guarded(s, [&]() {
+        s->vi_iteration_cap = s->vi_iteration_cap > 0 ? std::min(s->vi_iteration_cap, cap) : cap;
     });
 }
 
@@ -1623,6 +2153,7 @@ int omp_static(OmpSys* s, int nonlinear) {
         StiffenSprings(s);
     WrapLimitSolver(s);
     SetViIterations(s);
+    ResetSolverCache(s);
     bool ok;
     if (nonlinear && !s->limits.empty()) {
         // Chrono's nonlinear statics solves for multiplier increments, whose sign says nothing about
@@ -1655,7 +2186,7 @@ int omp_static(OmpSys* s, int nonlinear) {
         R0.setZero();
         s->sys.LoadResidual_F(R0, 1.0);
         const double f0_inf = R0.size() > 0 ? R0.lpNorm<Eigen::Infinity>() : 0.0;
-        auto static_converged = [&](const ChState& xs) -> bool {
+        auto static_converged_at = [&](const ChState& xs, double scale_factor) -> bool {
             if (!xs.allFinite())
                 return false;
             ChVectorDynamic<> R(s->sys.GetNumCoordsVelLevel());
@@ -1688,9 +2219,10 @@ int omp_static(OmpSys* s, int nonlinear) {
             const double r_inf = R_act.size() > 0 ? R_act.lpNorm<Eigen::Infinity>() : 0.0;
             const double c_inf = Qc_act.size() > 0 ? Qc_act.lpNorm<Eigen::Infinity>() : 0.0;
             const double l_inf = L.size() > 0 ? L.lpNorm<Eigen::Infinity>() : 0.0;
-            const double f_scale = std::max({1.0, f0_inf, l_inf});
+            const double f_scale = std::max({1.0, f0_inf * std::abs(scale_factor), l_inf});
             return std::isfinite(r_inf) && std::isfinite(c_inf) && r_inf <= 1e-2 * f_scale && c_inf <= 1e-2;
         };
+        auto static_converged = [&](const ChState& xs) -> bool { return static_converged_at(xs, 1.0); };
         ok = s->sys.DoStaticNonlinear(20);
         x.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
         v.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
@@ -1725,13 +2257,76 @@ int omp_static(OmpSys* s, int nonlinear) {
                 s->ApplyTimeLoads(s->sys.GetChTime());
             };
             try {
-                ChStaticNonLinearAnalysisIncremental inc;
-                inc.SetIncrementalSteps(8);
-                inc.SetMaxIterationsNewton(15);
-                inc.SetAdaptiveNewtonON(1, 1.5);
-                inc.SetCorrectionTolerance(1e-5, 1e-9);
-                inc.SetLoadIncrementCallback(chrono_types::make_shared<OmpIncrementalLoads>(s, g0, mp_grav));
-                ok = s->sys.DoStaticAnalysis(inc);
+                // Adaptive load-control continuation: halves the load increment dlam and rolls
+                // back to the last converged equilibrium state whenever Newton fails to converge,
+                // enabling large-rotation bending (e.g. 360 deg rolled shell strip) up to lambda = 1.
+                struct TargetScaleCallback : public ChStaticNonLinearAnalysisIncremental::LoadIncrementCallback {
+                    OmpIncrementalLoads* base;
+                    double target;
+                    TargetScaleCallback(OmpIncrementalLoads* b, double lam) : base(b), target(lam) {}
+                    void OnLoadScaling(const double, const int it, ChStaticNonLinearAnalysisIncremental* an) override {
+                        base->OnLoadScaling(target, it, an);
+                    }
+                };
+                OmpIncrementalLoads loader(s, g0, mp_grav);
+                ChState x_acc = x0, x_try;
+                ChStateDelta v_acc = v0, v_try;
+                ChVectorDynamic<> L_acc(s->sys.GetNumConstraints());
+                L_acc.setZero();
+                s->sys.StateGatherReactions(L_acc);
+                double lam = 0.0;
+                double dlam = 0.125;
+                const double dlam_min = 1e-4;
+                const double dlam_max = 0.25;
+                const int max_steps = 256;
+                int consecutive_ok = 0;
+                ok = false;
+                for (int step = 0; step < max_steps; ++step) {
+                    if (s->Cancelled())
+                        throw std::runtime_error("stopped");
+                    const double target = std::min(1.0, lam + dlam);
+                    ChStaticNonLinearAnalysisIncremental inc;
+                    inc.SetIncrementalSteps(1);
+                    inc.SetMaxIterationsNewton(20);
+                    inc.SetAdaptiveNewtonON(1, 1.5);
+                    inc.SetCorrectionTolerance(1e-5, 1e-9);
+                    inc.SetLoadIncrementCallback(chrono_types::make_shared<TargetScaleCallback>(&loader, target));
+                    bool step_ok = false;
+                    try {
+                        step_ok = s->sys.DoStaticAnalysis(inc);
+                    } catch (const std::exception&) {
+                        if (s->Cancelled())
+                            throw;
+                        step_ok = false;
+                    }
+                    x_try.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
+                    v_try.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+                    double t_try = t0;
+                    s->sys.StateGather(x_try, v_try, t_try);
+                    if (step_ok && static_converged_at(x_try, target)) {
+                        lam = target;
+                        x_acc = x_try;
+                        v_acc = v_try;
+                        s->sys.StateGatherReactions(L_acc);
+                        consecutive_ok++;
+                        if (lam >= 1.0 - 1e-12) {
+                            ok = true;
+                            break;
+                        }
+                        if (consecutive_ok >= 2) {
+                            dlam = std::min(dlam_max, dlam * 1.5);
+                            consecutive_ok = 0;
+                        }
+                    } else {
+                        // Roll back to last accepted state and halve the load increment
+                        s->sys.StateScatter(x_acc, v_acc, t0, UpdateFlags::UPDATE_ALL);
+                        s->sys.StateScatterReactions(L_acc);
+                        consecutive_ok = 0;
+                        dlam *= 0.5;
+                        if (dlam < dlam_min)
+                            break;
+                    }
+                }
             } catch (...) {
                 restore_loads();
                 throw;

@@ -57,7 +57,13 @@ MANIFEST_PATH="$DEST/manifest.json"
 curl -fsSL --retry 3 "$MANIFEST_URL" -o "$MANIFEST_PATH.tmp"
 mv "$MANIFEST_PATH.tmp" "$MANIFEST_PATH"
 
-python3 - "$MANIFEST_PATH" "$DEST" "$BASE_URL" "$JOBS" "${ASSETS[@]}" <<'PY'
+PY=""
+for c in python3 python; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then PY="$c"; break; fi
+done
+[ -n "$PY" ] || { echo "error: python >= 3.8 is required by fetch_fabkit.sh" >&2; exit 1; }
+
+"$PY" - "$MANIFEST_PATH" "$DEST" "$BASE_URL" "$JOBS" "${ASSETS[@]}" <<'PY'
 import concurrent.futures
 import hashlib
 import json

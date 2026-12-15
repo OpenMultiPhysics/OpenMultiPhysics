@@ -8,8 +8,8 @@
 # nothing has to be rebuilt) with its out_dir. The omp build script is the one that exports OMP_CHRONO_DATA.
 # Without cargo (or without a match) it falls back to the most recently written bridge CMakeCache.txt, with a warning.
 #
-# The default cargo command builds only the omp library: the build script runs for it as well, and no executable is
-# linked again.
+# The default cargo command builds only the omp library: the build script of omp-core runs for it with the same
+# feature set as `cargo build --profile $OMP_PROFILE -p omp --bin omp`, and no executable is linked again.
 #
 # Usage: scripts/bridge_dir.sh            (run after `cargo build --release -p omp --bin omp-cli`, same environment)
 #   OMP_PROFILE             cargo profile: release (default, local builds) or dist (packages, CI)

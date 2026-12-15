@@ -106,7 +106,7 @@ jobs:
             git rev-parse HEAD:chrono HEAD:solidcraft 2>/dev/null || true
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml \
-              omp cad lbm mpm vbd wbm omp-fmu pyomp web assets
+              omp-core omp-demos omp-render omp omp-shim cad lbm mpm vbd wbm omp-fmu pyomp web assets
           } | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
           PKG_HASH="$({
             echo "compile=${COMPILE_HASH}"
@@ -142,16 +142,8 @@ jobs:
           path: |
             target/dist/omp
             target/dist/omp.exe
-            target/dist/omp-cli
             target/dist/omp-cli.exe
-            target/dist/omp-mcp
-            target/dist/omp-mcp.exe
-            target/dist/omp-worker
-            target/dist/omp-worker.exe
-            target/dist/omp-server
-            target/dist/omp-server.exe
-            target/dist/omp-stream
-            target/dist/omp-stream.exe
+            target/dist/omp-shim.exe
             target/dist/omp-lbm
             target/dist/omp-lbm.exe
             target/dist/libomp_fmu.so
@@ -186,7 +178,7 @@ jobs:
         if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build lld libeigen3-dev patchelf pkg-config \
+          sudo apt-get install -y cmake ninja-build lld pigz libeigen3-dev patchelf pkg-config \
             libocct-foundation-dev libocct-modeling-data-dev libocct-modeling-algorithms-dev \
             libocct-data-exchange-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxi-dev libxrandr-dev libgl1-mesa-dev
@@ -402,20 +394,20 @@ jobs:
               done ;;
           esac
 
-      # ---- OpenMultiPhysics --------------------------------------------------------------------------
-      # Linux and Windows runners have 64 GB RAM / 16 vCPU, so all binaries can build and ThinLTO-link in parallel.
-      # macOS runners have 28 GB RAM / 12 vCPU, so build --lib first and link each binary sequentially with full
-      # 12-core ThinLTO parallelism to avoid swapping.
-      - name: Build omp (dist)
+      # ---- OpenMultiPhysics (multi-call shared binaries + unified feature build) ---------------------
+      # Multi-call packaging builds 1 binary on Linux/macOS (`omp`, symlinked as omp-cli/mcp/server/stream/worker)
+      # and 2 binaries + 1 tiny zero-dep shim on Windows (`omp.exe` GUI + `omp-cli.exe` console + `omp-shim.exe`).
+      # Building `omp` and `omp-fmu` in the same Cargo invocation unifies features so `solidcraft`/`omp-cad`/`omp`
+      # are compiled ONCE instead of twice (ThinLTO dead-code-strips unused GUI crates from `omp-fmu`).
+      - name: Build omp and omp-fmu (dist)
         if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo build --profile dist -p omp --lib --locked
-            for bin in omp omp-cli omp-mcp omp-stream omp-worker omp-server; do
-              cargo build --profile dist -p omp --bin "$bin" --locked
-            done
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cargo build --profile dist -p omp --bin omp --bin omp-cli -p omp-shim --bin omp-shim -p omp-fmu --lib --locked
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            cargo build --profile dist -p omp --bin omp -p omp-fmu --lib --locked
           else
-            cargo build --profile dist -p omp --bins --locked
+            cargo build --profile dist -p omp --bin omp -p omp-fmu --lib -p lbm --bin omp-lbm --locked
           fi
 
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
@@ -460,7 +452,7 @@ jobs:
           name: omp-web
           path: dist/omp-web
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
 
       # The bridge directory of THIS build: a restored build cache can hold older omp-<hash> build directories whose
       # CMakeCache.txt / libraries would give a wrong answer (scripts/bridge_dir.sh asks cargo which one is current).
@@ -493,11 +485,12 @@ jobs:
           fi
 
       # ---- omp-lbm CFD helper ------------------------------------------------------------------------
+      # Linux already built omp-lbm in the unified cargo invocation above.
       # Windows: cubecl-cuda -> cubecl-llvm links prebuilt /MD LLVM static libraries, which conflict with
       # the workspace's +crt-static (.cargo/config.toml). Build omp-lbm with the dynamic CRT (/MD); the
       # MSVC runtime DLLs are already bundled in lib/runtime and put on PATH by omp::platform::init().
       - name: Build omp-lbm (dist)
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
             RUSTFLAGS="-C target-feature=-crt-static" cargo build --profile dist -p lbm --bin omp-lbm --locked
@@ -537,13 +530,6 @@ jobs:
             "$BIN" --selftest
           fi
 
-      # ---- FMU runtime (FMI 2 / 3 Co-Simulation library inside exported FMUs) -------------------------------------
-      # Same environment as the omp build, so cargo reuses the omp library and the bridge. The package script bundles it
-      # into lib/fmu (OMP_REQUIRE_FMU). Windows: static C runtime like the executables, the bridge DLLs are delay-loaded.
-      - name: Build omp-fmu (dist)
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.compiled-cache.outputs.cache-hit != 'true'
-        run: cargo build --profile dist -p omp-fmu --locked
-
       # ---- pyomp: self-contained abi3 wheel (compile before Package so compile cache saves even if Package fails) ----
       - uses: actions/setup-python@v5
         with:
@@ -555,6 +541,7 @@ jobs:
           python -m pip install --upgrade pip maturin
           # Skip maturin's built-in auditwheel/delocate on all platforms: scripts/repair_pyomp_wheel.py bundles the
           # libraries from the assembled package and rewrites rpaths (maturin's macOS repair fails on @rpath/libgcc_s).
+          # omp-core, omp-demos, and omp-render have no GUI feature, so pyomp automatically reuses their compiled rlibs.
           COMPAT=(--auditwheel skip)
           [ "$RUNNER_OS" = "Linux" ] && COMPAT+=(--compatibility linux)
           maturin build --profile dist --locked -m pyomp/Cargo.toml --out target/wheels "${COMPAT[@]}"
@@ -578,16 +565,8 @@ jobs:
           path: |
             target/dist/omp
             target/dist/omp.exe
-            target/dist/omp-cli
             target/dist/omp-cli.exe
-            target/dist/omp-mcp
-            target/dist/omp-mcp.exe
-            target/dist/omp-worker
-            target/dist/omp-worker.exe
-            target/dist/omp-server
-            target/dist/omp-server.exe
-            target/dist/omp-stream
-            target/dist/omp-stream.exe
+            target/dist/omp-shim.exe
             target/dist/omp-lbm
             target/dist/omp-lbm.exe
             target/dist/libomp_fmu.so
@@ -725,7 +704,7 @@ jobs:
           name: render-smoke-${{ matrix.name }}
           path: render-smoke
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 3
 
       # install into a fresh virtual environment and run everything with no library search path: the libraries can only
       # come from the wheel
@@ -767,7 +746,7 @@ jobs:
           path: dist/wheels/*.whl
           if-no-files-found: error
           compression-level: 0
-          retention-days: 30
+          retention-days: 3
 
       - name: Upload package
         uses: actions/upload-artifact@v4
@@ -778,12 +757,57 @@ jobs:
             dist/*.zip
           if-no-files-found: error
           compression-level: 0
-          retention-days: 30
+          retention-days: 3
+
+  # Platform-independent FabKit SimReady OpenUSD assets (CC BY 4.0): packaged once as a separate
+  # OpenMultiPhysics-<version>-openusd-assets.zip release download instead of triplicating ~373 MB
+  # inside every platform archive.
+  openusd-assets:
+    name: OpenUSD assets (FabKit)
+    runs-on: warp-ubuntu-latest-x64-2x
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Cache FabKit OpenUSD assets
+        uses: WarpBuilds/cache@v2
+        with:
+          path: assets/fabkit
+          key: fabkit-v1-${{ hashFiles('scripts/fetch_fabkit.sh') }}
+      - name: Package OpenUSD assets
+        run: bash scripts/package_openusd_assets.sh
+      - name: Verify OpenUSD assets archive
+        run: |
+          ZIP="$(ls dist/OpenMultiPhysics-*-openusd-assets.zip | head -1)"
+          [ -s "$ZIP" ] || { echo "::error::missing openusd-assets zip"; exit 1; }
+          python3 -c '
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+              for req in ("assets/fabkit/manifest.json", "licenses/fabkit/LICENSE", "README-openusd-assets.txt"):
+                  assert req in names, f"missing {req}"
+              packs = [n for n in names if n.startswith("assets/fabkit/") and n.endswith(".zip")]
+              assert len(packs) >= 1, "no FabKit .zip packs inside archive"
+              print(f"Verified {sys.argv[1]}: {len(packs)} FabKit packs + manifest + CC BY 4.0 license")
+          ' "$ZIP"
+      - name: Upload OpenUSD assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMultiPhysics-openusd-assets
+          path: dist/OpenMultiPhysics-*-openusd-assets.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/tags/rolling'
-    needs: package
+    needs: [package, openusd-assets]
     runs-on: warp-ubuntu-latest-x64-2x
     permissions:
       contents: write

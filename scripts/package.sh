@@ -131,25 +131,42 @@ if [ -d "$CT_DIR/conda-meta" ]; then
 fi
 
 # ---- executables ---------------------------------------------------------------------------
-# the GUI: macOS inside the app bundle, elsewhere next to the console tools
+# Multi-call packaging: all CLI / service entry points share the `omp` binary instead of duplicating
+# the ~350 MB solver/CAD payload 6 times.
+#   * Linux / macOS: one binary (`omp`, on macOS inside OpenMultiPhysics.app/Contents/MacOS/omp) with
+#     symlinks for omp-cli, omp-mcp, omp-server, omp-stream, and omp-worker.
+#   * Windows: two binaries (`omp.exe` GUI subsystem + `omp-cli.exe` console multi-call subsystem) plus
+#     tiny zero-dependency `omp-shim.exe` launchers for omp-mcp, omp-server, omp-stream, and omp-worker.
 APP="$PKG/OpenMultiPhysics.app"
 if [ "$OS" = macos ]; then GUI="$APP/Contents/MacOS/omp"; else GUI="$PKG/omp$EXE"; fi
 mkdir -p "$(dirname "$GUI")"
-for b in omp omp-cli omp-mcp; do
-  [ -f "$TARGET/$b$EXE" ] || die "missing $TARGET/$b$EXE (cargo build --profile $PROFILE -p omp --bins)"
-done
+[ -f "$TARGET/omp$EXE" ] || die "missing $TARGET/omp$EXE (cargo build --profile $PROFILE -p omp --bin omp)"
 cp "$TARGET/omp$EXE" "$GUI"
-cp "$TARGET/omp-cli$EXE" "$TARGET/omp-mcp$EXE" "$PKG/"
-CLI_EXES=("$PKG/omp-cli$EXE" "$PKG/omp-mcp$EXE")
-# the service executables of the omp package: copied when cargo built them (they delay-load and get rpaths like omp-cli)
-for b in omp-worker omp-server omp-stream; do
-  if [ -f "$TARGET/$b$EXE" ]; then
-    cp "$TARGET/$b$EXE" "$PKG/"
-    CLI_EXES+=("$PKG/$b$EXE")
-    echo "== $b"
-  fi
-done
-ALL_EXES=("$GUI" "${CLI_EXES[@]}")
+chmod u+w,a+x "$GUI"
+
+CLI_EXES=()
+if [ "$OS" = windows ]; then
+  [ -f "$TARGET/omp-cli.exe" ] || die "missing $TARGET/omp-cli.exe (cargo build --profile $PROFILE -p omp --bin omp-cli)"
+  cp "$TARGET/omp-cli.exe" "$PKG/omp-cli.exe"
+  CLI_EXES+=("$PKG/omp-cli.exe")
+  for b in omp-mcp omp-server omp-stream omp-worker; do
+    if [ -f "$TARGET/omp-shim.exe" ]; then
+      cp "$TARGET/omp-shim.exe" "$PKG/$b.exe"
+      echo "== $b (shim -> omp-cli.exe)"
+    elif [ -f "$TARGET/$b.exe" ]; then
+      cp "$TARGET/$b.exe" "$PKG/$b.exe"
+      CLI_EXES+=("$PKG/$b.exe")
+      echo "== $b"
+    fi
+  done
+else
+  if [ "$OS" = macos ]; then LINK_TARGET="OpenMultiPhysics.app/Contents/MacOS/omp"; else LINK_TARGET="omp"; fi
+  for b in omp-cli omp-mcp omp-server omp-stream omp-worker; do
+    ln -sf "$LINK_TARGET" "$PKG/$b"
+    echo "== $b -> $LINK_TARGET"
+  done
+fi
+ALL_EXES=("$GUI" ${CLI_EXES[@]+"${CLI_EXES[@]}"})
 
 # ---- omp-lbm helper (CFD) ------------------------------------------------------------------
 LBM_BIN="${OMP_LBM_BIN:-$TARGET/omp-lbm$EXE}"
@@ -441,7 +458,7 @@ macos_check_deps() {
     rps="$rps $rp"
   done
   case "$f" in "$LIBDIR"/*)
-    for e in "${CLI_EXES[0]}" "$GUI"; do
+    for e in ${CLI_EXES[@]+"${CLI_EXES[0]}"} "$GUI"; do
       edir="$(dirname "$e")"
       out="$(otool -l "$e" | awk '/LC_RPATH/{r=1} r&&/path /{print $2; r=0}')" || true
       for rp in $out; do rps="$rps ${rp//@executable_path/$edir}"; done
@@ -532,7 +549,7 @@ PLIST
   iconutil -c icns -o "$APP/Contents/Resources/OpenMultiPhysics.icns" "$iconset" || die "iconutil failed"
   rm -rf "$iconset"
   # install_name_tool invalidated the signatures; Apple Silicon refuses unsigned code, so sign again (ad hoc)
-  for f in $(list_libs) "${CLI_EXES[@]}" ${LBM_EXES[@]+"${LBM_EXES[@]}"} "$GUI"; do
+  for f in $(list_libs) ${CLI_EXES[@]+"${CLI_EXES[@]}"} ${LBM_EXES[@]+"${LBM_EXES[@]}"} "$GUI"; do
     codesign --force --sign - "$f" >/dev/null 2>&1 || die "codesign failed for $f"
   done
   codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
@@ -755,6 +772,27 @@ case "${OMP_PACKAGE_OIDN:-}" in
     rm -rf "$OIDN_CFG"
     ;;
 esac
+# Optional FabKit SimReady OpenUSD (.zip) asset packs (CC BY 4.0, scripts/fetch_fabkit.sh).
+# Release builds ship these once as a separate platform-independent archive via
+# `scripts/package_openusd_assets.sh` (OpenMultiPhysics-<version>-openusd-assets.zip) so they are
+# not duplicated inside every platform package. Set OMP_BUNDLE_FABKIT=1 to embed them directly.
+case "${OMP_BUNDLE_FABKIT:-}" in
+  ""|0|false|FALSE|off|OFF|no|NO)
+    echo "== assets/fabkit: shipped separately via scripts/package_openusd_assets.sh (set OMP_BUNDLE_FABKIT=1 to embed)"
+    ;;
+  *)
+    FABKIT_DIR="${OMP_FABKIT_DIR:-$ROOT/assets/fabkit}"
+    if [ -f "$FABKIT_DIR/manifest.json" ] && ls "$FABKIT_DIR"/*.zip >/dev/null 2>&1; then
+      mkdir -p "$PKG/assets/fabkit"
+      cp "$FABKIT_DIR/manifest.json" "$PKG/assets/fabkit/"
+      cp "$FABKIT_DIR"/*.zip "$PKG/assets/fabkit/"
+      FK_COUNT="$(ls "$PKG/assets/fabkit"/*.zip 2>/dev/null | wc -l | tr -d ' ')"
+      echo "== assets/fabkit: $FK_COUNT OpenUSD archives from $FABKIT_DIR"
+    else
+      die "no FabKit OpenUSD assets in $FABKIT_DIR (run scripts/fetch_fabkit.sh), but OMP_BUNDLE_FABKIT is set"
+    fi
+    ;;
+esac
 # Cantera mechanism files (top-level *.yaml only), found by the app as <exe dir>/data/cantera
 CT_DATA=""
 for d in "$CT_DIR/share/cantera/data" "$CT_DIR/../share/cantera/data" "$ROOT/cantera/data"; do
@@ -867,6 +905,9 @@ Nothing needs to be installed. Keep the folders next to the programs:
   data/    Chrono vehicle data, Cantera mechanisms (data/cantera), icon
   models/  example models
 
+Optional OpenUSD SimReady assets: download OpenMultiPhysics-$VERSION-openusd-assets.zip from the
+release page and extract it directly into this folder (creates assets/fabkit/) or point OMP_FABKIT_DIR at it.
+
 Documentation: README.md, README-omp.md (user manual), README-wbm.md; in the application: ? > Documentation.
 
 Licenses: OpenMultiPhysics is under the MIT License (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE),
@@ -964,7 +1005,11 @@ if [ "$OS" = windows ]; then
   fi
   ARCHIVE="$NAME.zip"
 else
-  tar -czf "$NAME.tar.gz" "$NAME"
+  if command -v pigz >/dev/null 2>&1; then
+    tar -cf - "$NAME" | pigz -6 > "$NAME.tar.gz"
+  else
+    tar -czf "$NAME.tar.gz" "$NAME"
+  fi
   ARCHIVE="$NAME.tar.gz"
 fi
 echo "== done: $ROOT/dist/$ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"

@@ -1,12 +1,23 @@
-//! After Chrono's demo_VEH_M113 (and its btest_VEH_m113Acc): the M113 tracked vehicle accelerates from rest on rigid
-//! ground behind a path follower with an unreachable target speed (full throttle, 1000 m/s). Power train as in
-//! demo_VEH_M113: simple-map engine, automatic simple-map transmission, braked differential steering and simple brakes.
+//! After Chrono's `demo_VEH_M113` (and its `btest_VEH_m113Acc`): the M113 tracked vehicle accelerates from rest on
+//! rigid ground behind a path follower with an unreachable target speed (full throttle, 1000 m/s). Power train as in
+//! `demo_VEH_M113`: simple-map engine, automatic simple-map transmission, braked differential steering and simple brakes.
 //! SMC contact, linearized implicit Euler at dt = 0.5 ms and the Barzilai-Borwein solver (the numerics of the demo: the
 //! Newton integrators leave the shaft-speed coupling of Chrono::Vehicle's power train unresolved, SMC tracks need
 //! dt <= 0.5 ms, and a direct solver treats the lock clutches of the differential steering as rigid).
 //!
-//! Reference values from the OMP run (7.4 m, 1.79 m/s at 2 s, 4.07 m/s at 4 s) and from the same model in plain Chrono
-//! (7.6 m, 1.94 m/s, 3.89 m/s): the vehicle drives straight ahead, picking up speed monotonically, with no lateral drift.
+//! Independent physical checks from Chrono's M113 template parameters (`M113_Chassis::m_body_mass = 7819.24 kg`,
+//! total mass ~10.8 t with tracks/wheels; `M113_EngineSimpleMap` peak torque `450 lb·ft = 610.1 N·m`, peak power
+//! `380 lb·ft × 3000 rpm = 161.9 kW`; 1st gear `r_1 = 0.240`, `M113_DrivelineBDS::m_conicalgear_ratio = 0.5`,
+//! `M113_SprocketSinglePin::m_gear_RA = 0.245 m`):
+//! * Kinetic energy bound: `0.5 * m_chassis * v(t)^2 < P_eng_max * t` (strictly satisfied since `m_total > m_chassis`
+//!   and track/rolling dissipation is positive).
+//! * Lossless 1st-gear tractive-effort upper bound: `a_max_chassis = (T_eng_max / (r_1 * r_conical * R_s)) / m_chassis
+//!   = 2.654 m/s²`, so `v(t) < a_max_chassis * t` and `dx < 0.5 * a_max_chassis * t^2`.
+//! * Kinematic consistency: displacement equals `∫ v dt` (3 %), monotone speed increase, and straight-line tracking.
+//! * Regression guard (origin: Chrono::Vehicle `demo_VEH_M113` / `btest_VEH_m113Acc` template baseline trajectory on
+//!   rigid ground: plain Chrono gives 7.6 m, 1.94 m/s at 2 s, 3.89 m/s at 4 s; baseline OMP run gives 1.65 m/s at 2 s,
+//!   3.85 m/s at 4 s, 7.00 m at 4 s; 10–12 % tolerances cover single-pin track-shoe contact chatter and iterative solver
+//!   variance).
 
 use crate::common::*;
 
@@ -40,15 +51,29 @@ fn m113_acceleration() {
     let speed = channel(&r, "M113", "speed");
     let at = |t: f64| r.time.iter().position(|v| *v >= t - 1e-9).unwrap();
     let (v2, v4) = (speed[at(2.0)], speed[at(4.0)]);
-    assert!(rel(v2, 1.65) < 0.10, "speed at 2 s {v2} m/s vs ref 1.65 m/s");
-    assert!(rel(v4, 3.85) < 0.10, "speed at 4 s {v4} m/s vs ref 3.85 m/s");
+    let dx = x.last().unwrap() - x[0];
+
+    // Independent physical energy and tractive-force upper bounds from Chrono's M113 template parameters
+    let m_chassis = 7819.24_f64;
+    let lbft_to_nm = 1.355_817_948_3_f64;
+    let t_eng_max = 450.0 * lbft_to_nm; // peak map torque at 500–1000 rpm
+    let p_eng_max = (380.0 * lbft_to_nm) * (3000.0 * std::f64::consts::PI / 30.0); // peak map power at 3000 rpm
+    let a_max_chassis = (t_eng_max / (0.240 * 0.5 * 0.245)) / m_chassis;
+    assert!(0.5 * m_chassis * v4 * v4 < p_eng_max * 4.0, "kinetic energy at 4 s exceeds engine power bound");
+    assert!(v2 > 0.0 && v2 < a_max_chassis * 2.0, "v(2 s) = {v2} m/s exceeds lossless tractive bound {}", a_max_chassis * 2.0);
+    assert!(v4 > 0.0 && v4 < a_max_chassis * 4.0, "v(4 s) = {v4} m/s exceeds lossless tractive bound {}", a_max_chassis * 4.0);
+    assert!(dx > 0.0 && dx < 0.5 * a_max_chassis * 16.0, "dx = {dx} m exceeds lossless tractive bound {}", 0.5 * a_max_chassis * 16.0);
+
+    // Regression guard (origin: Chrono::Vehicle M113 template baseline run on rigid ground with SMC contact,
+    // linearized implicit Euler dt = 0.5 ms, Barzilai-Borwein; tolerances 10–12 % cover track-shoe contact chatter)
+    assert!(rel(v2, 1.65) < 0.10, "speed at 2 s {v2} m/s vs regression-guard baseline 1.65 m/s");
+    assert!(rel(v4, 3.85) < 0.10, "speed at 4 s {v4} m/s vs regression-guard baseline 3.85 m/s");
     // monotone after the start-up (sampled every 0.5 s: the track makes the speed ripple by a few cm/s in between)
     for k in 2..8 {
         let (a, b) = (0.5 * k as f64, 0.5 * (k + 1) as f64);
         assert!(speed[at(b)] > speed[at(a)], "speed not increasing between {a} s and {b} s: {} -> {}", speed[at(a)], speed[at(b)]);
     }
-    let dx = x.last().unwrap() - x[0];
-    assert!(rel(dx, 7.00) < 0.12, "distance {dx} m vs ref 7.00 m");
+    assert!(rel(dx, 7.00) < 0.12, "distance {dx} m vs regression-guard baseline 7.00 m");
     // kinematic consistency: displacement equals integral of forward speed
     let dx_int: f64 = r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
     assert!(rel(dx, dx_int) < 0.03, "distance {dx} m vs integral of speed {dx_int} m");

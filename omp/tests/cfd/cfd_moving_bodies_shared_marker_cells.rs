@@ -18,8 +18,7 @@ const T: Duration = Duration::from_secs(60);
 
 #[test]
 fn five_moving_bodies_sharing_a_marker_keep_their_cells() {
-    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let (nx, ny, r) = (480u32, 256u32, 8.0f64);

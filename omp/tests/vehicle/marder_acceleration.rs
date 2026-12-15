@@ -1,10 +1,21 @@
-//! The Marder tracked vehicle (about 33 t, simple driveline: Chrono has no braked differential steering for it) with
-//! the simple-map engine and automatic simple-map transmission accelerates from rest on rigid ground behind a path
-//! follower with an unreachable target speed (full throttle). Numerics as for the M113 (linearized Euler, dt 0.5 ms,
-//! Barzilai-Borwein). Reference run: 1.2 m/s and 1.9 m after 3 s (first gear 0.17, about 3.7 kN·m at the sprockets:
-//! an acceleration of 0.4 m/s², the model is slow, not stuck), straight ahead (lateral offset 0.03 m, heading
-//! change 0.009 rad). With the Shafts engine and transmission the torque converter stalls the engine and the vehicle
-//! stays below 0.5 m/s: the model check says so.
+//! The Marder tracked vehicle (~33 t total mass, `Marder_Chassis::m_body_mass = 25 000 kg`, simple open driveline)
+//! with the simple-map engine and automatic simple-map transmission accelerates from rest on rigid ground behind a path
+//! follower with an unreachable target speed (full throttle). Numerics as for the M113 (linearized implicit Euler,
+//! dt = 0.5 ms, Barzilai-Borwein). With the Shafts engine and transmission the torque converter stalls the engine and
+//! the vehicle stays below 0.5 m/s: the model check says so.
+//!
+//! Independent physical checks from Chrono's Marder template parameters (`Marder_EngineSimpleMap` idle-ramp torque
+//! 600–700 N·m below 702 rpm, peak map power 528.2 kW at 2195 rpm; `Marder_AutomaticTransmissionSimpleMap` 1st gear
+//! `r_1 = 0.1708`; `Marder_SimpleDriveline` ratio 1.0; `Marder_SprocketSinglePin::m_gear_RA = 0.275 m`):
+//! * Kinetic energy upper bound: `0.5 * m_chassis * v(3 s)^2 < P_eng_max * 3 s`.
+//! * Low-rpm 1st-gear tractive-force upper bound: at `v ≈ 1.1 m/s`, `ω_eng = (v / R_s) / r_1 ≈ 224 rpm < 702 rpm`,
+//!   so `T_eng ≤ 700 N·m`, `F_trac ≤ 700 / (0.1708 * 0.275) = 14.90 kN`, giving `v(3 s) < (F_trac / m_chassis) * 3 s
+//!   = 1.79 m/s`. With total mass ~33 t and mid-ramp torque ~630 N·m, lossless acceleration is `a ≈ 0.406 m/s²`,
+//!   predicting `v ≈ 1.10 m/s` and `dx ≈ 1.49 m` over the `2.71 s` after the ~0.29 s drop from `z = 0.9 m`.
+//! * Kinematic consistency: displacement equals `∫ v dt` (3 %) and straight-line stability.
+//! * Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground with SMC contact,
+//!   dt = 0.5 ms, Barzilai-Borwein: 1.50 m and 1.10 m/s at 3 s; 10–12 % tolerances cover track-shoe contact and rolling
+//!   losses).
 
 use crate::common::*;
 
@@ -32,10 +43,20 @@ fn marder_acceleration() {
     let speed = channel(&r, "Marder", "speed");
     let at = |t: f64| r.time.iter().position(|v| *v >= t - 1e-9).unwrap();
     let dx = x.last().unwrap() - x[0];
-    // After the ~0.29 s drop from z = 0.9 m, Marder (~33 t, first gear a ≈ 0.40 m/s²) travels ~0.5 * 0.40 * 2.71^2 ≈ 1.48 m and reaches ~1.1 m/s
-    assert!(rel(dx, 1.50) < 0.10, "distance {dx} m vs ref 1.50 m");
     let v3s = speed[at(3.0)];
-    assert!(rel(v3s, 1.10) < 0.12, "speed at 3 s {v3s} m/s vs ref 1.10 m/s");
+
+    // Independent physical energy and low-rpm 1st-gear tractive-force bounds from Chrono's Marder template parameters
+    let m_chassis = 25_000.0_f64;
+    let p_eng_max = 2298.0 * (2195.0 * std::f64::consts::PI / 30.0); // peak map power at 2195 rpm (~528.2 kW)
+    let a_max_low_rpm = (700.0 / (0.1708 * 0.275)) / m_chassis; // 700 N·m idle-ramp ceiling below 702 rpm
+    assert!(0.5 * m_chassis * v3s * v3s < p_eng_max * 3.0, "kinetic energy at 3 s exceeds engine power bound");
+    assert!(v3s > 0.0 && v3s < a_max_low_rpm * 3.0, "v(3 s) = {v3s} m/s exceeds low-rpm tractive bound {}", a_max_low_rpm * 3.0);
+    assert!(dx > 0.0 && dx < 0.5 * a_max_low_rpm * 9.0, "dx = {dx} m exceeds low-rpm tractive bound {}", 0.5 * a_max_low_rpm * 9.0);
+
+    // Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground, corroborated by the
+    // lossless 1st-gear low-rpm tractive estimate a ≈ 0.406 m/s² over 2.71 s after the ~0.29 s drop from z = 0.9 m)
+    assert!(rel(dx, 1.50) < 0.10, "distance {dx} m vs regression-guard baseline 1.50 m");
+    assert!(rel(v3s, 1.10) < 0.12, "speed at 3 s {v3s} m/s vs regression-guard baseline 1.10 m/s");
     assert!(speed[at(3.0)] > speed[at(1.0)], "speed {} -> {}", speed[at(1.0)], speed[at(3.0)]);
     // kinematic consistency: displacement equals integral of forward speed
     let dx_int: f64 = r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();

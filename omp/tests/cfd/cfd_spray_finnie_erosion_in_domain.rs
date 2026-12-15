@@ -12,8 +12,7 @@ use crate::common::*;
 
 #[test]
 fn finnie_erosion_in_domain() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let (rho_p, d, v0, alpha) = (7800.0, 5e-3, 10.0f64, 30.0f64.to_radians());

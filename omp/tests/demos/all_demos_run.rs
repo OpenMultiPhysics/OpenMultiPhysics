@@ -23,10 +23,14 @@ fn all_demos_run() {
             }
             let r = run(&p, i);
             match p.study.kind {
-                StudyKind::Modal => assert!(!r.modes.is_empty(), "{}", d.name),
-                StudyKind::Frequency => assert!(!r.spectra.is_empty(), "{}", d.name),
-                // chemistry property sweeps return x-y curves instead of a time history
-                _ => assert!(r.time.len() >= 2 || !r.curves.is_empty(), "{}", d.name),
+                StudyKind::Modal => assert!(!r.modes.is_empty() || !r.curves.is_empty(), "{}", d.name),
+                StudyKind::Frequency => assert!(!r.spectra.is_empty() || !r.curves.is_empty(), "{}", d.name),
+                StudyKind::Static => assert!(!r.time.is_empty() || !r.curves.is_empty() || !r.metrics.is_empty(), "{}", d.name),
+                // chemistry property sweeps and static/optimization studies return x-y curves or metrics instead of a time history
+                _ => assert!(r.time.len() >= 2 || !r.curves.is_empty() || !r.metrics.is_empty(), "{}", d.name),
+            }
+            for (comp, name, val, _) in &r.metrics {
+                assert!(val.is_finite(), "{}: metric {comp}:{name} not finite", d.name);
             }
             for cv in &r.curves {
                 assert!(cv.y.iter().all(|v| v.is_finite()), "{}: curve {}:{} not finite", d.name, cv.comp, cv.name);

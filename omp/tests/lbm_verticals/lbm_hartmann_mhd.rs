@@ -106,10 +106,7 @@ fn extract_profile(r: &CaseResult) -> (f64, Vec<(f64, f64)>) {
 
 #[test]
 fn hartmann_mhd_velocity_profile_and_pressure_drop_ha5_and_ha10() {
-    if omp::cfd::helper::locate_lbm().is_none()
-        || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true)
-    {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
 

@@ -14,8 +14,7 @@ const T: Duration = Duration::from_secs(60);
 
 #[test]
 fn moving_body_along_a_wall_leaves_the_wall_intact() {
-    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let (nx, ny, r, u) = (200u32, 128u32, 8.0f64, 0.1f64);

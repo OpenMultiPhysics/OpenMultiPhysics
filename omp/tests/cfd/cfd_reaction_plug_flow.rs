@@ -17,8 +17,7 @@ use crate::common::*;
 
 #[test]
 fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let mut b = B::new("Plug-flow reactor in the lattice", "");

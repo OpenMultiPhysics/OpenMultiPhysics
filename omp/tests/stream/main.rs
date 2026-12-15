@@ -4,6 +4,7 @@
 mod assimilation_hook;
 mod binary_frame_roundtrip;
 mod cdr_multiarray_layout;
+mod cli_arguments;
 mod json_frame_roundtrip;
 mod mqtt_publish_encode;
 mod plants;

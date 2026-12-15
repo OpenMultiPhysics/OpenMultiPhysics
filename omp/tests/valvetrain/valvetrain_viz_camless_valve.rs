@@ -44,7 +44,8 @@ fn camless_valve_frames_drive_the_actuator_drawing() {
     let sc = &r.frames[i].scalars;
     assert_eq!(sc.len(), 3);
     assert!((sc[V_VALVE_LIFT] - lift[i]).abs() < 1e-9, "frame value {} vs channel {}", sc[V_VALVE_LIFT], lift[i]);
-    assert!(rel(sc[V_VALVE_LIFT], 2.4167) < 5e-3, "settled lift {} mm", sc[V_VALVE_LIFT]);
+    let lift_eq_mm = ((120.0 - 5.0) * 1e5 * area - f0) / k * 1e3;
+    assert!(rel(sc[V_VALVE_LIFT], lift_eq_mm) < 5e-3, "settled lift {} mm vs force balance {lift_eq_mm:.4} mm", sc[V_VALVE_LIFT]);
     assert_eq!((sc[V_ANGLE], sc[V_CAM_LIFT]), (0.0, 0.0), "no cam: its values are 0");
 
     let rod = |vals: &[f64]| viz.draw(vals).tubes.iter().find(|t| t.0 == Tone::Arm).map(|t| t.2[2]).expect("actuator rod");

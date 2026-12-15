@@ -24,8 +24,7 @@ use crate::common::*;
 
 #[test]
 fn competing_fuels_share_the_oxygen_independent_of_their_order() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let mut b = B::new("Two fuels competing for O2 in the lattice", "");

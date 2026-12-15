@@ -75,8 +75,7 @@ fn model(follow: bool) -> Project {
 
 #[test]
 fn buoyancy_and_added_mass_in_still_water() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let v = std::f64::consts::PI * R * R;

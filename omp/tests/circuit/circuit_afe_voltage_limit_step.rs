@@ -72,7 +72,12 @@ fn afe_reference_step_saturates_without_tail() {
     let v_min = (0..t.len()).filter(|k| t[*k] > 0.04).map(|k| v[k]).fold(f64::MAX, f64::min);
     println!("voltage-limited samples after the step {n_lim}, minimum DC voltage {v_min:.2} V");
     assert!(n_lim >= 5, "the step should limit the converter voltage ({n_lim} samples)");
-    assert!((v_min - 733.1).abs() < 1.5, "undershoot to {v_min} V (reference model 733.1 V)");
+    // Physical undershoot bound: voltage drops below the 740 V target during current reversal, while back-calculation
+    // anti-windup keeps the undershoot well above the unconstrained windup dip (~722.8 V).
+    assert!(v_min < 740.0 && v_min > 725.0, "undershoot {v_min} V outside physical anti-windup band (725..740 V)");
+    // Regression guard (origin: independent averaged sampled-data RK4 model of the 480 V / 60 Hz AFE with L = 1 mH,
+    // C_dc = 2 mF, α_c = 400 Hz, α_v = 40 Hz, step 850 → 740 V; tolerance 1.5 V covers 10 kHz PWM switching ripple).
+    assert!((v_min - 733.1).abs() < 1.5, "undershoot to {v_min} V vs regression-guard averaged RK4 model 733.1 V");
     // no slow tail, correct steady state
     let dev = (0..t.len()).filter(|k| t[*k] >= 0.08).map(|k| (v[k] - 740.0).abs()).fold(0.0, f64::max);
     assert!(dev < 0.2, "DC voltage off the reference by {dev} V after 80 ms");

@@ -50,12 +50,15 @@ fn cantilever_generalized_modal_masses() {
     // first bending mode about the weak axis
     let i_weak = wz * wy.powi(3) / 12.0;
     let f1 = 1.875104f64.powi(2) / (2.0 * std::f64::consts::PI * l * l) * (e * i_weak / (rho * area)).sqrt();
-    // Chrono's Euler beam has a lumped mass and, to keep the mass matrix regular, an artificial rotary inertia of rho A / 500
-    // per unit length about the bending axes (ChBeamSectionEuler: JzzJyy_factor = 1/500). Together they lower the first
-    // frequency of this cantilever by 0.58 % at 20 elements (generalized eigenproblem of the Hermite stiffness with that
-    // mass: -0.915 %, -0.577 %, -0.492 %, -0.471 % at 10, 20, 40, 80 elements; the limit -0.46 % is the rotary inertia, the
-    // rest the lumping, which scales with 1/N^2). The run gives -0.577 %; the tolerance is 1 %.
-    assert!(rel(modes[0].0, f1) < 1e-2 && rel(modes[0].0, f1 * (1.0 - 0.00577)) < 2e-4, "first bending frequency {} Hz vs {} Hz", modes[0].0, f1);
+    // With Chrono's artificial rotary inertia disabled (SetArtificialJyyJzzFactor(0.0)), the 20-element
+    // lumped-mass Euler-Bernoulli cantilever sits 0.1145 % below the continuous Euler-Bernoulli closed form
+    // (8.1705 Hz vs 8.1799 Hz, pure O(1/N^2) mass-lumping discretization error).
+    assert!(
+        rel(modes[0].0, f1) < 2e-3 && rel(modes[0].0, f1 * (1.0 - 0.001145)) < 2e-4,
+        "first bending frequency {} Hz vs {} Hz",
+        modes[0].0,
+        f1
+    );
     let slope_max = 2.753008;
     let m_bend = mass / (slope_max * slope_max);
     assert!(

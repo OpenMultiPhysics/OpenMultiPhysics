@@ -2,20 +2,64 @@
 //! |v_unlimited|/v_max), 'current limited' and 'voltage limited' (max-hold 0/1 flags) and the FOC's 'realizable torque' /
 //! 'id field weakening', appended after the older channels (whose order must not move).
 //!
-//! * FOC in torque mode at a held 1500 rpm (generic 2.2 kW PMSM, 540 V averaged inverter, no field weakening),
-//!   30 N·m requested: within the 12 A limit (30.87 N·m) but the back-EMF leaves too little voltage, so the
-//!   current loops sit at the voltage limit for good. Then |v| = v_max = 0.95·V_dc/√3, i.e. the modulation index
-//!   |v|/(V_dc/√3) is exactly 0.95, 'voltage demand / limit' (|v_unlimited|/v_max) is far above 1 (4.22 in the reference
-//!   model of the sampled loop), the 'voltage limited' flag is 1, 'current limited' stays 0, and the realizable torque — that of the realizable
-//!   references i_ref + (v_lim − v)/k_p, equal to the measured currents in steady limitation — is the torque the
-//!   motor delivers (reference model 10.30 N·m; tolerance 1 % between the two channels, 3 % against the model
-//!   for the integration of the rotating dq voltage). The metrics give a voltage-limited share of ≈ 100 % and the
-//!   run log notes the limited drive.
+//! * FOC in torque mode at a held 1500 rpm (generic 2.2 kW IPM PMSM: p = 3, R_s = 3.6 Ω, L_d = 36 mH, L_q = 51 mH,
+//!   ψ_f = 0.545 Wb, 540 V averaged SVPWM inverter, k_u = 0.95, α_c = 2π·400 rad/s, i_max = 12 A, no field weakening),
+//!   30 N·m requested: within the 12 A MTPA limit (30.87 N·m) so 'current limited' stays 0, but the back-EMF
+//!   ω_e·ψ_f = 256.8 V leaves too little voltage headroom below v_max = 0.95·V_dc/√3 = 296.18 V, so the current loops
+//!   saturate at |v| = v_max for good (modulation index |v|/(V_dc/√3) = 0.95, 'voltage limited' = 1).
+//!   Closed-form steady voltage-limited equilibrium with anti-windup back-calculation (I_d = R_s·i_d, I_q = R_s·i_q) and
+//!   circular scaling (v_d, v_q) = λ·(v_{d,l}, v_{q,l}), λ = 1 + μ = |v_unlimited|/v_max ≥ 1:
+//!     v_{d,l} = R_s·i_d − ω_e·L_q·i_q,  v_{q,l} = R_s·i_q + ω_e·(L_d·i_d + ψ_f),  |(v_{d,l}, v_{q,l})| = v_max,
+//!     (k_pd + μ·R_s)·i_d − μ·ω_e·L_q·i_q = k_pd·i_d*,
+//!     μ·ω_e·L_d·i_d + (k_pq + μ·R_s)·i_q = k_pq·i_q* − μ·ω_e·ψ_f,
+//!   solved uniquely for μ > 0: λ = 4.2213, i_d = 0.3827 A, i_q = 4.2415 A, T_e = 1.5·p·(ψ_f·i_q + (L_d − L_q)·i_d·i_q)
+//!   = 10.2928 N·m. Tolerance: 1 % between 'realizable torque' and motor torque; 3 % against the continuous-time dq
+//!   equilibrium for ZOH rotating-frame voltage integration over T_s = 100 µs (ω_e·T_s = 0.047 rad).
 //! * Modulation index of the FOC at every output: |(v_d, v_q) command|·√3/V_dc (identity, 10⁻⁹).
 //! * V/Hz start-up example (600 V link, SVPWM): at 50 Hz the amplitude is 400·√(2/3) = 326.6 V, so the modulation
 //!   index and 'voltage demand / limit' (amplitude per linear range V_dc/√3) are both 326.6·√3/600 = 0.9428, flag 0.
 
 use crate::common::*;
+
+/// Closed-form steady voltage-limited equilibrium of the PMSM + FOC current loop under circular voltage
+/// scaling (v_d, v_q) = λ·(v_{d,l}, v_{q,l}) and realizable-reference anti-windup (I = R_s·i).
+/// Returns `(te_eq, lambda_eq)` for the requested torque `t_req` at mechanical speed `omega_m`.
+fn steady_voltage_limited_foc(pp: f64, rs: f64, ld: f64, lq: f64, psif: f64, omega_m: f64, vmax: f64, alpha_c_rad: f64, t_req: f64) -> (f64, f64) {
+    let we = pp * omega_m;
+    let (kpd, kpq) = (alpha_c_rad * ld, alpha_c_rad * lq);
+    let torque = |id: f64, iq: f64| 1.5 * pp * (psif * iq + (ld - lq) * id * iq);
+    // MTPA current references for t_req: id(iq) = (ψ_f − √(ψ_f² + 4(L_q − L_d)² i_q²)) / (2(L_q − L_d))
+    let dq = lq - ld;
+    let id_of = |iq: f64| (psif - (psif * psif + 4.0 * dq * dq * iq * iq).sqrt()) / (2.0 * dq);
+    let mut iq_r = t_req / (1.5 * pp * psif);
+    for _ in 0..30 {
+        let f = torque(id_of(iq_r), iq_r) - t_req;
+        let e = 1e-6;
+        let df = (torque(id_of(iq_r + e), iq_r + e) - torque(id_of(iq_r - e), iq_r - e)) / (2.0 * e);
+        iq_r -= f / df;
+    }
+    let id_r = id_of(iq_r);
+    // 2×2 linear equilibrium for (id, iq) as a function of μ = λ − 1 ≥ 0
+    let solve_mu = |mu: f64| {
+        let (a11, a12) = (kpd + mu * rs, -mu * we * lq);
+        let (a21, a22) = (mu * we * ld, kpq + mu * rs);
+        let (b1, b2) = (kpd * id_r, kpq * iq_r - mu * we * psif);
+        let det = a11 * a22 - a12 * a21;
+        let id = (a22 * b1 - a12 * b2) / det;
+        let iq = (-a21 * b1 + a11 * b2) / det;
+        let vd = rs * id - we * lq * iq;
+        let vq = rs * iq + we * (ld * id + psif);
+        (id, iq, vd.hypot(vq))
+    };
+    let (mut lo, mut hi) = (0.0, 20.0);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if solve_mu(mid).2 > vmax { lo = mid } else { hi = mid }
+    }
+    let mu = 0.5 * (lo + hi);
+    let (id, iq, _) = solve_mu(mu);
+    (torque(id, iq), 1.0 + mu)
+}
 
 #[test]
 fn drive_limit_channels() {
@@ -51,16 +95,18 @@ fn drive_limit_channels() {
     for k in 0..r.time.len() {
         assert!((mi[k] - vd[k].hypot(vq[k]) * 3f64.sqrt() / 540.0).abs() < 1e-9, "t = {}: modulation index {} vs |v| {}", r.time[k], mi[k], vd[k].hypot(vq[k]));
     }
-    // steady voltage limitation
+    // steady voltage limitation: independent closed-form dq voltage-balance equilibrium
+    let vmax = 0.95 * 540.0 / 3f64.sqrt();
+    let (te_eq, lambda_eq) = steady_voltage_limited_foc(3.0, 3.6, 0.036, 0.051, 0.545, w, vmax, 2.0 * std::f64::consts::PI * 400.0, 30.0);
     let (vl, vf, cl) = (last(&r, "FOC", "voltage demand / limit"), last(&r, "FOC", "voltage limited"), last(&r, "FOC", "current limited"));
     let (t_real, te, t_req) = (last(&r, "FOC", "realizable torque"), last(&r, "Motor", "electromagnetic torque"), last(&r, "FOC", "torque reference"));
-    println!("modulation index {}, voltage demand / limit {vl}, flag {vf}, current limited {cl}, realizable torque {t_real}, motor torque {te}, requested {t_req}", mi.last().unwrap());
+    println!("modulation index {}, voltage demand / limit {vl} (eq {lambda_eq:.4}), flag {vf}, current limited {cl}, realizable torque {t_real}, motor torque {te} (eq {te_eq:.4}), requested {t_req}", mi.last().unwrap());
     assert!((mi.last().unwrap() - 0.95).abs() < 1e-9, "modulation index at the voltage limit {}", mi.last().unwrap());
-    assert!(vl > 2.0 && vf == 1.0, "voltage demand / limit {vl}, voltage limited flag {vf}");
+    assert!(rel(vl, lambda_eq) < 0.05 && vf == 1.0, "voltage demand / limit {vl} vs analytic {lambda_eq}, voltage limited flag {vf}");
     assert!(cl == 0.0, "current limited {cl}");
     assert!(t_req == 30.0, "requested torque {t_req}");
     assert!(rel(t_real, te) < 0.01, "realizable torque {t_real} vs motor torque {te}");
-    assert!(rel(te, 10.30) < 0.03, "voltage-limited torque {te} vs reference model 10.30 N·m");
+    assert!(rel(te, te_eq) < 0.03, "voltage-limited torque {te} vs analytic dq equilibrium {te_eq} N·m");
     let share = r.metrics.iter().find(|m| m.0 == "FOC" && m.1 == "voltage-limited share of the run").map(|m| m.2).expect("metric");
     assert!(share > 99.0, "voltage-limited share {share} %");
     assert!(r.log.iter().any(|l| l.contains("FOC: voltage limited for")), "no run-log note on the limited drive");

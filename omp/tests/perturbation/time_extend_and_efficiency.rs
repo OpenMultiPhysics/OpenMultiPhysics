@@ -248,11 +248,18 @@ fn efficiency_opt_sic_edrive_and_converters_le_100() {
         "",
     )
     .expect("SiC_Inverter windowed conduction loss");
-    let p_sum = p_mech + p_cu + p_cond;
+    let p_sw = eval_measurement(
+        "(0.06 * at_time(\"SiC_Inverter.total switching loss (average)\", 0.06) - 0.03 * at_time(\"SiC_Inverter.total switching loss (average)\", 0.03)) / 0.03",
+        &r_sic,
+        &[],
+        "",
+    )
+    .expect("SiC_Inverter windowed switching loss");
+    let p_sum = p_mech + p_cu + p_cond + p_sw;
     assert!(
-        p_bus > 10_000.0 && p_sum > 10_000.0 && rel(p_bus, p_sum) < 0.05,
+        p_bus > 10_000.0 && p_sum > 10_000.0 && rel(p_bus, p_sum) < 0.01,
         "opt_sic_edrive nominal anti-aliased power balance mismatch: P_bus = {p_bus:.1} W vs \
-         P_mech ({p_mech:.1}) + P_cu ({p_cu:.1}) + P_cond ({p_cond:.1}) = {p_sum:.1} W (rel {:.4})",
+         P_mech ({p_mech:.1}) + P_cu ({p_cu:.1}) + P_cond ({p_cond:.1}) + P_sw ({p_sw:.1}) = {p_sum:.1} W (rel {:.4})",
         rel(p_bus, p_sum)
     );
 

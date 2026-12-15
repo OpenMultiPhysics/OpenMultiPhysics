@@ -116,7 +116,7 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
     let fat_opts = RatingOptions::default();
     let fat = gear_fatigue_life_from_duty(&ev_gear, &torque_hist, &speed_hist, dt, fat_opts)
         .expect("gear fatigue life");
-    assert!((fat.pinion_cycles - (n as f64) * (4500.0 / 60.0) * dt).abs() < 1e-9);
+    assert!((fat.pinion_cycles - ((n - 1) as f64) * (4500.0 / 60.0) * dt).abs() < 1e-9);
 
     // Closed-form Basquin + Haibach Miner sum check: sum_i (dn_i / N_i)
     let r_ref = rate_gear_pair(&ev_gear, 240.0, 4500.0, fat_opts).expect("ref EV gear rating");
@@ -132,12 +132,13 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
     let dn_step = (4500.0 / 60.0) * dt;
     let mut expected_dmg_f = 0.0;
     let mut expected_dmg_h = 0.0;
-    for &t_i in &torque_hist {
+    for (i, &t_i) in torque_hist.iter().enumerate() {
+        let w = if i == 0 || i == n - 1 { 0.5 } else { 1.0 };
         let sf = r_ref.bending_pinion.sigma_f_pa * (t_i / 240.0);
         let sh = r_ref.sigma_h_pa * (t_i / 240.0).sqrt();
-        expected_dmg_f += dn_step
+        expected_dmg_f += (dn_step * w)
             / basquin_haibach_n(sf, 2.0 * ev_gear.mat1.sigma_fp_pa, 1.0e3, ev_gear.mat1.sigma_fp_pa, 3.0e6);
-        expected_dmg_h += dn_step
+        expected_dmg_h += (dn_step * w)
             / basquin_haibach_n(sh, 1.6 * ev_gear.mat1.sigma_hp_pa, 1.0e5, ev_gear.mat1.sigma_hp_pa, 5.0e7);
     }
     assert!(

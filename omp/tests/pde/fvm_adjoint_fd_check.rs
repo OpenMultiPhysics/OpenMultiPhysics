@@ -75,7 +75,11 @@ fn fvm_adjoint_fd_check() {
     let j0 = pr.objective_value();
     println!("Newton {it} iterations, max |R| = {res:.2e}, J = {j0:.10}, colours {:?}", pr.colors());
     assert!(res < 1e-11, "primal not converged: {res}");
-    assert!((j0 - 0.6991194301483539).abs() < 1e-6 * j0, "J = {j0} differs from the prototype 0.69911943");
+    // Independent analytic continuum Poiseuille pressure drop: Δp = 12·μ·U·L/H² = 0.72 Pa (within 4 % on 10 cells across H)
+    let dp_poiseuille = 12.0 * 0.02 * 1.0 * l / (h * h);
+    assert!((j0 - dp_poiseuille).abs() / dp_poiseuille < 0.04, "J = {j0} Pa vs continuum Poiseuille {dp_poiseuille} Pa");
+    // Regression guard (origin: independent dense-Jacobian Python prototype of the 30×10 linear-upwind discretization)
+    assert!((j0 - 0.6991194301483539).abs() < 1e-6 * j0, "J = {j0} differs from regression-guard prototype 0.69911943");
     let jc = pr.jacobian_check();
     println!("Jacobian colouring check: {jc:.2e}");
     assert!(jc < 1e-10, "coloured Jacobian inconsistent: {jc}");
@@ -100,7 +104,9 @@ fn fvm_adjoint_fd_check() {
     let fd = (jp - jm) / (2.0 * hh);
     let rel = (d_dir - fd).abs() / fd.abs();
     println!("central FD dJ/da = {fd:.10} (h = {hh}), relative difference {rel:.2e}");
-    assert!((d_dir - 0.40340394629).abs() < 1e-5, "adjoint gradient differs from the prototype");
+    // Regression guard (origin: independent dense-Jacobian Python prototype of the 30×10 linear-upwind discretization;
+    // primary validation is the central finite-difference check immediately below)
+    assert!((d_dir - 0.40340394629).abs() < 1e-5, "adjoint gradient {d_dir} differs from regression-guard prototype");
     assert!(rel < 1e-4, "adjoint vs FD: {rel}");
     // surface sensitivity of the bottom wall exists and is finite
     let sb = pr.surface_sensitivity(&sens, mesh.patch("bottom").unwrap());

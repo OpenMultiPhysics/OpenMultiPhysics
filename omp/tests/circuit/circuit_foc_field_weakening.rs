@@ -111,7 +111,18 @@ fn foc_field_weakening_envelope_and_zero_error() {
     println!("final speed {fin} rpm, id reference {}, id field weakening {}, voltage limited {}", last(&r, "FOC", "id reference"), last(&r, "FOC", "id field weakening"), last(&r, "FOC", "voltage demand / limit"));
     assert!((fin - 4000.0).abs() < 0.05, "steady-state speed {fin} rpm vs 4000");
     assert!(last(&r, "FOC", "voltage demand / limit") < 0.951 && last(&r, "FOC", "voltage limited") == 0.0, "steady state voltage limited: demand / limit {}", last(&r, "FOC", "voltage demand / limit"));
-    assert!((last(&r, "FOC", "id reference") + 9.0).abs() < 0.05, "weakening d current {}", last(&r, "FOC", "id reference"));
+    // Analytic steady-state field-weakening current solving |v_ss(id, iq(T_drag, id), ω_e)| = v_fw at 4000 rpm
+    let wm_ss = 4000.0 * std::f64::consts::PI / 30.0;
+    let we_ss = PP * wm_ss;
+    let t_drag = 1e-3 * wm_ss;
+    let iq_ss = |id: f64| t_drag / (1.5 * PP * (PSIF + (LD - LQ) * id));
+    let (mut lo, mut hi) = (-12.0_f64, 0.0_f64);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if v_ss(mid, iq_ss(mid), we_ss) > v_fw { hi = mid } else { lo = mid }
+    }
+    let id_fw_eq = 0.5 * (lo + hi);
+    assert!((last(&r, "FOC", "id reference") - id_fw_eq).abs() < 0.05, "weakening d current {} vs steady voltage eq {id_fw_eq:.4} A", last(&r, "FOC", "id reference"));
     let peak = rpm.iter().cloned().fold(f64::MIN, f64::max);
     assert!(peak < 4010.0, "overshoot: peak {peak} rpm");
 }

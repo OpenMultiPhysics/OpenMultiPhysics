@@ -9,10 +9,7 @@ use crate::common::*;
 
 #[test]
 fn sphere_stokes_drag_d3q27() {
-    if omp::cfd::helper::locate_lbm().is_none()
-        || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true)
-    {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let (re, d, nu, rho) = (0.03, 0.01, 1.516e-5, 1.204);

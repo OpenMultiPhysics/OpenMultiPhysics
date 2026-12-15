@@ -92,3 +92,4 @@ mod solid_mortar_coulomb_friction_slip;
 mod solid_rve_fibre_composite_bounds;
 mod solid_short_fibre_mori_tanaka_orientation;
 mod solid_submodel_plate_hole;
+mod solid_thermal_interface_wiring;

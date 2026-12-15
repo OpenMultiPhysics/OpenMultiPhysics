@@ -100,10 +100,7 @@ fn thermal_channel(frozen_flow_after: f64) -> Project {
 
 #[test]
 fn frozen_flow_keeps_velocity_stationary_and_advances_thermal_field() {
-    if omp::cfd::helper::locate_lbm().is_none()
-        || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true)
-    {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
 

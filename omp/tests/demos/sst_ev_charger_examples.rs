@@ -161,10 +161,11 @@ fn el_sst_ev_dcfc_800v_case_runs_to_the_dab_phase_shift_and_the_dc_link_setpoint
     let ps = window_mean(&r, "DAB_Ctrl", "phase shift", 0.04, 0.05);
     assert!(ps > loss_free - 2.0 && ps < loss_free + 3.0, "DAB phase shift {ps} deg vs loss-free {loss_free} deg (description: within a few degrees)");
 
-    // output power ≈ vset · 50 A = 40.5 kW; the output voltage is regulated to within about a volt of 810 V, which
-    // moves the 0.2 Ω battery current by 5 A per volt, hence 10 %
+    // output power ≈ vset · I_cell = 810 V · 50 A = 40.5 kW; the output voltage is regulated to within about a volt of
+    // 810 V, which moves the 0.2 Ω battery current by 5 A per volt, hence 10 %
+    let pout_ref = 810.0 * 50.0;
     let pout = window_mean(&r, "Iout", "power (V·I to ground)", 0.04, 0.05);
-    assert!(rel(pout, 40.5e3) < 0.10, "output power {pout} W vs 40.5 kW");
+    assert!(rel(pout, pout_ref) < 0.10, "output power {pout} W vs vset·I = {pout_ref} W");
 
     // energy balance: the grid delivers more than the output takes; efficiency 97.5 % in the twin example
     let pgrid: f64 = ["GridA", "GridB", "GridC"].iter().map(|g| window_mean(&r, g, "power delivered", 0.04, 0.05)).sum();

@@ -13,8 +13,7 @@ use crate::common::*;
 
 #[test]
 fn light_cylinder_is_stable_with_strong_coupling() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let mut p = demo_id("cfd_viv_2d");

@@ -12,6 +12,7 @@ mod fluids_critical_point;
 mod fluids_flash_round_trips;
 mod fluids_incompressible_glycols;
 mod fluids_mixture_consistency;
+mod fluids_out_of_range_behaviour;
 mod fluids_r290_loop_energy_balance;
 mod fluids_r410a_pseudo_pure_saturation;
 mod fluids_r454b_loop_glide;

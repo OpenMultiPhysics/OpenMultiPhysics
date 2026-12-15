@@ -50,6 +50,9 @@ fn parallel_cases_match_serial_cases() {
         assert_eq!(a.time.len(), b.time.len(), "case {}", a.case);
         assert_eq!(a.channels.len(), b.channels.len(), "case {}", a.case);
         for (k, ch) in a.channels.iter().enumerate() {
+            if ch.comp == "Solver" && (ch.name.contains("wall time") || ch.name.contains("real-time factor")) {
+                continue;
+            }
             let range = a.data[k].iter().fold(0.0_f64, |m, v| m.max(v.abs())).max(1e-12);
             for (i, (x, y)) in a.data[k].iter().zip(&b.data[k]).enumerate() {
                 assert!((x - y).abs() <= 1e-9 * range, "case {} {}:{} sample {i}: {x:e} serial, {y:e} parallel", a.case, ch.comp, ch.name);

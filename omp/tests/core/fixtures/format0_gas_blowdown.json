@@ -1,0 +1,13 @@
+{"name":"Tank blowdown (format 0 file)",
+ "description":"Synthetic format-0 model: old attribute spelling t_wall and the old connection key port. Air tank 10 L, 10 bar, 300 K discharges through a 5 mm orifice (Cd 0.8) into 1 atm.",
+ "components":[
+  {"id":1,"kind":"gas_volume","name":"Tank","pos":[118,110],"params":{"v":{"Num":0.01},"p0":{"Num":1000000.0},"T0":{"Num":300.0},"t_wall":{"Num":350.0},"wall":{"Choice":"Adiabatic"}}},
+  {"id":2,"kind":"gas_orifice","name":"Orifice","pos":[290,110],"params":{"d":{"Num":0.005},"cd":{"Num":0.8}}},
+  {"id":3,"kind":"gas_ambient","name":"Atmosphere","pos":[462,110],"params":{"p":{"Func":{"Const":{"v":101325.0}}},"T":{"Func":{"Const":{"v":300.0}}}},
+   "interface_places":{"port":{"side":"Left","order":0.5}}},
+  {"id":4,"kind":"gas_setup","name":"GasSetup","pos":[110,224],"params":{"species_out":{"Text":""}}}],
+ "connections":[
+  {"a":{"comp":1,"port":"a"},"b":{"comp":2,"port":"a"}},
+  {"a":{"comp":2,"port":"b"},"b":{"comp":3,"port":"port"}}],
+ "study":{"kind":"Transient","t_end":10,"dt":0.005,"out_dt":0.05,"integrator":"EulerImplicitLinearized","max_iters":10,"tol":0,"gravity":[0,0,0],"n_modes":10,"damped_modal":false,"modal_preload":false,"static_nonlinear":true},
+ "next_id":5}

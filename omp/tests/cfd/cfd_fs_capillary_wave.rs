@@ -48,10 +48,7 @@ fn prosperetti_omega(omega_0: f64, nu: f64, k: f64) -> f64 {
 
 #[test]
 fn fs_capillary_wave() {
-    if omp::cfd::helper::locate_lbm().is_none()
-        || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true)
-    {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
 

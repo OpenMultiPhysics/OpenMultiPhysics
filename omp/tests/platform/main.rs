@@ -5,5 +5,15 @@
 mod common;
 
 mod attest_check_and_tamper;
+mod cli_binary;
+mod cli_binary_errors;
+mod cli_binary_run_show_errors;
+mod cli_run_save_failure;
+mod cli_support;
+mod cluster_slurm_script;
 mod pkg_publish_install_resolve;
+mod server_command_line;
+mod server_rest_loopback;
+mod worker_command_line;
+mod worker_queue_cancel;
 mod worker_round_trip;

@@ -16,3 +16,5 @@ mod soft_nitinol_stent_component;
 mod soft_pneumatic_actuator_component;
 mod th_point_kinetics_component;
 mod topopt_simp_2d_component;
+mod bc_import_fuel_cell_temperature;
+mod bc_import_ignored_kind_is_reported;

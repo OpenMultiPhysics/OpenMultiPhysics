@@ -104,3 +104,104 @@ fn th_point_kinetics_prompt_jump_feedback_and_thermosyphon() {
     assert!(dec_flows.iter().all(|&m| m > 0.5), "passive circulation must remain active");
     assert!(dec_pow.last().unwrap() < dec_pow.first().unwrap(), "Way-Wigner decay heat must decrease with time");
 }
+
+#[test]
+fn th_point_kinetics_fluid_interface_imports_coolant_properties_and_temp() {
+    use omp::demos::{B, ch, n, yes};
+
+    // Case A: cfd_domain with Water (20 °C) preset wired to th_point_kinetics.fluid
+    let mut b_water = B::new("pk with water fluid domain", "");
+    let pk_w = b_water.add(
+        TH_POINT_KINETICS,
+        "PkWater",
+        0.0,
+        0.0,
+        &[("rho_step_dollars", n(0.0)), ("duration", n(10.0)), ("dt", n(0.1))],
+    );
+    let dom_w = b_water.add(
+        "cfd_domain",
+        "WaterDom",
+        200.0,
+        0.0,
+        &[("fluid", ch("Water (20 °C)")), ("thermal", yes()), ("T0", n(293.15))],
+    );
+    b_water.con(pk_w, "fluid", dom_w, "objects");
+
+    let mut issues = Vec::new();
+    validate(&b_water.p, &mut issues);
+    assert!(issues.is_empty(), "water fluid-domain validation issues: {issues:?}");
+
+    let r_w = run_standalone(&b_water.p, 0).expect("PK water domain run");
+    let cfg_w = ThermosyphonConfig {
+        rho0_kg_m3: 998.2,
+        cp_j_kg_k: 4182.0,
+        beta_th_1_k: 2.07e-4,
+        t_sink_k: 293.15,
+        ..ThermosyphonConfig::default()
+    };
+    let m_w_exact = cfg_w.steady_state_flow_kg_s(1.0e6);
+    let m_w_got = metric(&r_w, "PkWater", "final natural circulation flow");
+    assert!(
+        (m_w_got - m_w_exact).abs() / m_w_exact < 1e-10,
+        "water preset flow {m_w_got} != analytical {m_w_exact}"
+    );
+    assert!((metric(&r_w, "PkWater", "coolant density") - 998.2).abs() < 1e-9);
+    assert!((metric(&r_w, "PkWater", "coolant thermal expansion") - 2.07e-4).abs() < 1e-12);
+    // Equilibrium cold-leg T_c0 = T_sink + P0/UA = 293.15 + 20 = 313.15 K, T_hot = T_c0 + P0/(m*cp)
+    let tc_w_exact = 293.15 + 1.0e6 / 5.0e4 + 0.5 * 1.0e6 / (m_w_exact * 4182.0);
+    let tc_w_got = metric(&r_w, "PkWater", "final coolant T");
+    assert!(
+        (tc_w_got - tc_w_exact).abs() < 1e-6,
+        "water coolant T {tc_w_got} != exact {tc_w_exact}"
+    );
+
+    // Case B: Custom high-expansion hot coolant (rho=740, cp=5200, beta=2.2e-3, T0=550 K)
+    let mut b_hot = B::new("pk with custom hot coolant domain", "");
+    let pk_h = b_hot.add(
+        TH_POINT_KINETICS,
+        "PkHot",
+        0.0,
+        0.0,
+        &[("rho_step_dollars", n(0.0)), ("duration", n(10.0)), ("dt", n(0.1))],
+    );
+    let dom_h = b_hot.add(
+        "cfd_domain",
+        "HotDom",
+        200.0,
+        0.0,
+        &[
+            ("fluid", ch("Custom")),
+            ("rho", n(740.0)),
+            ("cp", n(5200.0)),
+            ("beta", n(2.2e-3)),
+            ("thermal", yes()),
+            ("T0", n(550.0)),
+        ],
+    );
+    b_hot.con(pk_h, "fluid", dom_h, "objects");
+
+    let mut issues_h = Vec::new();
+    validate(&b_hot.p, &mut issues_h);
+    assert!(issues_h.is_empty(), "custom hot fluid-domain validation issues: {issues_h:?}");
+
+    let r_h = run_standalone(&b_hot.p, 0).expect("PK custom hot domain run");
+    let cfg_h = ThermosyphonConfig {
+        rho0_kg_m3: 740.0,
+        cp_j_kg_k: 5200.0,
+        beta_th_1_k: 2.2e-3,
+        t_sink_k: 550.0,
+        ..ThermosyphonConfig::default()
+    };
+    let m_h_exact = cfg_h.steady_state_flow_kg_s(1.0e6);
+    let m_h_got = metric(&r_h, "PkHot", "final natural circulation flow");
+    assert!(
+        (m_h_got - m_h_exact).abs() / m_h_exact < 1e-10,
+        "hot coolant flow {m_h_got} != analytical {m_h_exact}"
+    );
+    assert!(
+        m_h_got > 1.5 * m_w_got,
+        "higher thermal expansion coolant must drive stronger buoyancy flow ({m_h_got} vs {m_w_got} kg/s)"
+    );
+    let tc_h_got = metric(&r_h, "PkHot", "final coolant T");
+    assert!(tc_h_got > 570.0 && tc_h_got < 590.0, "hot coolant equilibrium T {tc_h_got} K");
+}

@@ -39,6 +39,7 @@ fn frequency_response_sdof() {
         assert!(dph.abs() < 0.2, "{f} Hz: phase {} vs {}", ph.data[i], x.arg().to_degrees());
         assert!(rel(acc.data[i], w * w * x.norm()) < 1e-3);
     }
-    // one operating deflection shape at the resonance (√(k/m)/2π ≈ 10.07 Hz)
-    assert!(!r.modes.is_empty() && (r.modes[0].freq - 10.07).abs() < 0.6, "{:?}", r.modes.iter().map(|m| m.freq).collect::<Vec<_>>());
+    // one operating deflection shape at the resonance f_n = √(k/m)/(2π) ≈ 10.07 Hz
+    let fn_exact = (k / m).sqrt() / (2.0 * std::f64::consts::PI);
+    assert!(!r.modes.is_empty() && (r.modes[0].freq - fn_exact).abs() < 0.6, "{:?} vs f_n = {fn_exact:.3} Hz", r.modes.iter().map(|m| m.freq).collect::<Vec<_>>());
 }

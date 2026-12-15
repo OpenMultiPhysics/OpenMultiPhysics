@@ -108,12 +108,17 @@ fn foc_locked_rotor_torque_steps() {
         assert!(e10 < 5e-4, "{t_ref} N·m: |iq/iq_ref − 1| = {e10} at 10 ms");
         assert!(worst < 0.01 * iqr, "{t_ref} N·m: deviation from the sampled-data model {worst} A");
         if t_ref > 30.9 {
-            // above the current limit: the reference lies on the 12 A circle at the MTPA point, the flag is set
-            assert!((idr.hypot(iqr) - 12.0).abs() < 1e-6, "reference amplitude {} A", idr.hypot(iqr));
-            assert!((idr + 3.3467).abs() < 1e-3 && (iqr - 11.5239).abs() < 1e-3, "MTPA point at 12 A: ({idr}, {iqr})");
+            // above the current limit: closed-form MTPA point on the i_max = 12 A circle
+            let (pp, ld, lq, psif, imax): (f64, f64, f64, f64, f64) = (3.0, 0.036, 0.051, 0.545, 12.0);
+            let dl = ld - lq;
+            let id_mtpa = 2.0 * dl * imax * imax / (psif + (psif * psif + 8.0 * dl * dl * imax * imax).sqrt());
+            let iq_mtpa = (imax * imax - id_mtpa * id_mtpa).sqrt();
+            let t_mtpa = 1.5 * pp * (psif * iq_mtpa + dl * id_mtpa * iq_mtpa);
+            assert!((idr.hypot(iqr) - imax).abs() < 1e-6, "reference amplitude {} A", idr.hypot(iqr));
+            assert!((idr - id_mtpa).abs() < 1e-3 && (iqr - iq_mtpa).abs() < 1e-3, "MTPA point at 12 A: ({idr}, {iqr}) vs ({id_mtpa:.4}, {iq_mtpa:.4})");
             assert!(cl == 1.0, "current limited flag {cl}");
-            assert!((last(&r, "FOC", "realizable torque") - 30.8656).abs() < 0.01, "realizable torque {}", last(&r, "FOC", "realizable torque"));
-            assert!((last(&r, "Motor", "electromagnetic torque") - 30.8656).abs() < 0.01, "torque {}", last(&r, "Motor", "electromagnetic torque"));
+            assert!((last(&r, "FOC", "realizable torque") - t_mtpa).abs() < 0.01, "realizable torque {} vs MTPA {t_mtpa:.4}", last(&r, "FOC", "realizable torque"));
+            assert!((last(&r, "Motor", "electromagnetic torque") - t_mtpa).abs() < 0.01, "torque {} vs MTPA {t_mtpa:.4}", last(&r, "Motor", "electromagnetic torque"));
         } else {
             assert!(cl == 0.0, "{t_ref} N·m is within the current limit, flag {cl}");
             assert!(rel(last(&r, "Motor", "electromagnetic torque"), t_ref) < 5e-4, "torque {} vs {t_ref}", last(&r, "Motor", "electromagnetic torque"));

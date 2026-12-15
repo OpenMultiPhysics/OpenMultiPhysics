@@ -4,6 +4,7 @@
 mod common;
 
 mod electrostatics_coax_capacitance;
+mod electrostatics_demo_capacitor_electrode_pin;
 mod electrostatics_floating_start;
 mod electrostatics_mw_port_rc;
 mod electrostatics_mw_port_step;

@@ -1,0 +1,14 @@
+{"name":"RC step (format 3 file)",
+ "description":"Synthetic format-3 model: a 5 V step into R = 1 kOhm and C = 1 uF (tau = 1 ms), written before the baseline version stamp existed.",
+ "components":[
+  {"id":1,"kind":"el_vsource","name":"V1","pos":[0,100],"params":{"wave":{"Choice":"Pulse"},"v1":{"Num":0.0},"v2":{"Num":5.0},"width":{"Num":1.0}}},
+  {"id":2,"kind":"el_resistor","name":"R1","pos":[100,100],"params":{"r":{"Num":1000.0}}},
+  {"id":3,"kind":"el_capacitor","name":"C1","pos":[200,100],"params":{"c":{"Num":1e-06}}},
+  {"id":4,"kind":"el_ground","name":"GND","pos":[100,200],"params":{}}],
+ "connections":[
+  {"a":{"comp":1,"interface":"p"},"b":{"comp":2,"interface":"p"}},
+  {"a":{"comp":2,"interface":"n"},"b":{"comp":3,"interface":"p"}},
+  {"a":{"comp":3,"interface":"n"},"b":{"comp":4,"interface":"p"}},
+  {"a":{"comp":1,"interface":"n"},"b":{"comp":4,"interface":"p"}}],
+ "study":{"kind":"Transient","t_end":0.005,"dt":1e-05,"out_dt":5e-05,"integrator":"EulerImplicitLinearized","max_iters":10,"tol":0,"gravity":[0,0,-9.81],"n_modes":10,"damped_modal":false,"modal_preload":false,"static_nonlinear":true},
+ "format":3,"next_id":5}

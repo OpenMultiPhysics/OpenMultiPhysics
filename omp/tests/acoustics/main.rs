@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod duct_area_transitions_expansion_chamber_tl;
 mod duct_examples_reproduce_analytic_transmission_loss;
 mod duct_model_validation_reports_errors;
 mod flexible_radiation_matches_rigid;
@@ -16,6 +17,7 @@ mod oscillating_sphere_radiation_scaling;
 mod pulsating_sphere_power;
 mod pulsating_sphere_power_equals_intensity_flux;
 mod pulsating_sphere_spl_spreading;
+mod radiation_transient_matches_frequency_study;
 mod rayleigh_baffled_piston_matches_closed_forms;
 mod rayleigh_flexible_surface_hook_matches_piston;
 mod rayleigh_fluid_loading_lamb_plate;
@@ -29,8 +31,12 @@ mod tmm_lossless_elements_are_reciprocal;
 mod tmm_mean_flow_junction_conserves_acoustic_energy;
 mod tmm_perforated_tube_limits_and_passivity;
 mod tmm_quarter_wave_and_helmholtz_tuning;
+mod vibroacoustic_plate_cavity_modes_match_dowell;
+mod wbm_blocks_split_duct_matches_plane_wave;
+mod wbm_duct_end_walls_match_plane_wave;
 mod wbm_examples_are_built_from_components;
 mod wbm_monopole_source_strength;
 mod wbm_output_interval_aliasing_warning;
 mod wbm_reciprocity_rigid_sphere;
 mod wbm_rotated_body_core_box;
+mod wbm_transparent_level_keeps_the_rigid_cylinder_solution;

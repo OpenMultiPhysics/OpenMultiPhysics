@@ -1,0 +1,7 @@
+{"name":"Free fall (format 2 file)",
+ "description":"Synthetic format-2 model: a body with the old shape and size attributes, before geometry assets existed. A sphere of radius 0.1 m is released from rest at z = 10 m and falls under gravity.",
+ "components":[
+  {"id":1,"kind":"body","name":"Ball","pos":[100,100],"params":{"shape":{"Choice":"Sphere"},"size":{"Vec3":[0.1,0.1,0.1]},"pos":{"Vec3":[0,0,10]},"vel":{"Vec3":[2,0,0]},"mass":{"Num":1.0}}}],
+ "connections":[],
+ "study":{"kind":"Transient","t_end":1,"dt":0.0001,"out_dt":0.01,"integrator":"EulerImplicitLinearized","max_iters":10,"tol":0,"gravity":[0,0,-9.81],"n_modes":4,"damped_modal":false,"modal_preload":false,"static_nonlinear":true},
+ "format":2,"next_id":2}

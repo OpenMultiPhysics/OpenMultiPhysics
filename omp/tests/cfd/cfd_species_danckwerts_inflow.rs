@@ -20,8 +20,7 @@ use crate::common::*;
 
 #[test]
 fn species_inflow_face_supplies_the_convected_flux_only() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let mut b = B::new("Axial-dispersion reactor in the lattice (Danckwerts inflow)", "");

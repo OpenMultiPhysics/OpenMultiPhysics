@@ -1,6 +1,14 @@
 //! Nonstandard perturbation and stress-test suite for OpenMultiPhysics.
 //!
 //! All tests in this module are marked `#[ignore]` so routine `cargo test` runs remain fast.
+//!
+//! The fast, deterministic checks of this suite that have a closed-form or conservation-law reference also run by
+//! default in their physics modules: HHT against Newmark on constrained mechanisms (`solver/robust_hht_newmark_*`),
+//! solver swap parity (`solver/robust_*_solver_swap_*`), multi-rate energy closure
+//! (`solver/robust_multirate_energy_closure`) and first- and second-law efficiency bounds
+//! (`core/efficiency_bounds_*`). The tests kept here are the registry-wide sweeps (time budget: roughly 30 to 60
+//! minutes per sweep in release mode, each eligible example runs once; narrow it with `OMP_PERTURB_FILTER`), the
+//! optimization runs and the long (5x) transients.
 //! Run the entire suite on demand with:
 //! ```text
 //! cargo test --release -p omp --test perturbation -- --ignored
@@ -285,6 +293,7 @@ mod run_setup_integrators;
 mod run_setup_multirate_adaptive;
 mod run_setup_solvers;
 mod sph_and_liquid_viz;
+mod staggered_coupling_perturbations;
 mod tendon_robotics_sensors_and_formats;
 mod thermal_and_refrig_extremes;
 mod time_extend_and_efficiency;

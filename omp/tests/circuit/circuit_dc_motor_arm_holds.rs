@@ -8,8 +8,9 @@ fn dc_motor_lifts_and_holds_an_arm() {
     let p = demo_id("el_dc_motor_arm");
     let r = run(&p, 0);
     let theta = last(&r, "ArmShaft", "angle");
-    // speed reference 100 rpm at the motor = 0.5236 rad/s at the arm for ≈ 0.6 s (ramps included)
-    assert!((theta - 0.314).abs() < 0.03, "arm angle {theta}");
+    // speed reference 100 rpm at the motor = (100·π/30)/20 = 0.5236 rad/s at the arm for ≈ 0.6 s (ramps included)
+    let theta_ref = (100.0 * std::f64::consts::PI / 30.0 / 20.0) * 0.6;
+    assert!((theta - theta_ref).abs() < 0.03, "arm angle {theta} vs integral {theta_ref:.4} rad");
     assert!(last(&r, "ArmShaft", "speed").abs() < 1e-3);
     let hold = last(&r, "Motor", "electromagnetic torque");
     let expected = 2.0 * 9.81 * 0.25 * theta.cos() / 20.0;

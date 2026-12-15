@@ -16,8 +16,7 @@ const T: Duration = Duration::from_secs(60);
 
 #[test]
 fn adiabatic_moving_body_keeps_the_heat_in_a_closed_box() {
-    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let (nx, ny, r, u) = (200u32, 128u32, 8.0f64, 0.1f64);

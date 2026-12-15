@@ -325,10 +325,7 @@ fn floating_body_vof_model(rho_w: f64, rho_body: f64, rad: f64, y0: f64) -> Proj
 
 #[test]
 fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
-    if omp::cfd::helper::locate_lbm().is_none()
-        || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true)
-    {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
 

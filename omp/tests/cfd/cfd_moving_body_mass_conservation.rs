@@ -15,7 +15,7 @@
 //! measured 0.002 and 0.7 %). Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
-use omp::cfd::helper::{self, Helper};
+use omp::cfd::helper::Helper;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(60);
@@ -66,8 +66,7 @@ fn balance(nx: u32, ny: u32, x0: f64, revox: u32, calls: u32) -> Balance {
 
 #[test]
 fn moving_body_keeps_mass_and_momentum_in_a_closed_box() {
-    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     // (label, nx, ny, start x, revox, STEP calls of 8 LBM steps)

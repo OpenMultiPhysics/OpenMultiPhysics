@@ -52,8 +52,7 @@ fn old_domain_record_loads_with_zero_sizes() {
 /// Needs the `omp-lbm` helper and a compute device; skipped without them like the other CFD runs.
 #[test]
 fn particle_set_viz_carries_the_physical_diameter_and_density() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let rho_p = 20_000.0;

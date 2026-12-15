@@ -18,8 +18,7 @@ const DT: f64 = 10.0;
 
 #[test]
 fn conduction_from_a_cylinder_in_a_square() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let mut b = B::new("Conduction shape factor", "");

@@ -12,8 +12,7 @@ use crate::common::*;
 
 #[test]
 fn droplet_d2_law_in_domain() {
-    if omp::cfd::helper::locate_lbm().is_none() || omp::cfd::helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let (rho_l, d0, t_d, rho_g, d_v, l_v, m_v, t_b, m_g, p): (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) = (997.0, 30e-6, 350.0, 1.204, 2.5e-5, 2.26e6, 0.018015, 373.15, 0.02896, 101_325.0);

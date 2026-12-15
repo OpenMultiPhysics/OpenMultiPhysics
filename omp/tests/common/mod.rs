@@ -700,3 +700,212 @@ pub fn set_attr(p: &mut Project, kind: &str, key: &str, v: Value) {
 pub fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
     r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {comp} / {name} missing"))
 }
+
+// ---- optional dependencies: skip visibly, or fail when a switch demands them ----
+
+/// True when an optional environment-variable value is `1`, `true`, `yes` or `on` (trimmed, any letter case).
+pub fn parse_env_flag(val: Option<&str>) -> bool {
+    val.map(|v| ["1", "true", "yes", "on"].iter().any(|t| v.trim().eq_ignore_ascii_case(t))).unwrap_or(false)
+}
+
+/// True when environment variable `name` is `1`, `true`, `yes` or `on` (any letter case).
+pub fn env_flag(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok().as_deref())
+}
+
+/// Records that the running test skipped itself: prints one line `OMP-SKIP <test>: <reason>` to stderr, and appends the
+/// same line to the file named by `OMP_SKIP_LOG` when that is set. Count the skips of a run with
+/// `cargo test ... -- --nocapture 2>&1 | grep -c '^OMP-SKIP'`, or `wc -l` on the log file (the log works without
+/// `--nocapture`, where the harness hides the output of passing tests).
+pub fn skip_note(reason: &str) {
+    let t = std::thread::current();
+    let line = format!("OMP-SKIP {}: {reason}", t.name().unwrap_or("?"));
+    eprintln!("{line}");
+    if let Ok(path) = std::env::var("OMP_SKIP_LOG") {
+        use std::io::Write;
+        // one write of the whole line (file in append mode), so parallel test threads cannot interleave lines
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+}
+
+/// Gate for a test that needs an optional piece. Returns `true` when `available`. Otherwise it fails the test when the
+/// environment variable `require_var` is set (see [`env_flag`]), and else records a visible skip ([`skip_note`]) and
+/// returns `false`, so the caller returns early.
+pub fn require_or_skip(require_var: &str, available: bool, what: &str) -> bool {
+    if available {
+        return true;
+    }
+    if env_flag(require_var) {
+        panic!("{what} is not available, but {require_var} is set");
+    }
+    skip_note(&format!("{what} is not available (set {require_var}=1 to fail instead of skip)"));
+    false
+}
+
+/// Gate for a test that needs Cantera (`OMP_REQUIRE_CANTERA=1` fails instead of skipping visibly via [`skip_note`]).
+pub fn require_cantera() -> bool {
+    require_or_skip("OMP_REQUIRE_CANTERA", omp::gas::cantera::available(), "Cantera")
+}
+
+/// Returns `true` (and records a visible [`skip_note`]) when `OMP_SKIP_SLOW` is set, so long-running tests can skip
+/// early without hiding the skip from `OMP_SKIP_LOG`.
+pub fn skip_if_slow(what: &str) -> bool {
+    if std::env::var("OMP_SKIP_SLOW").is_ok() {
+        skip_note(&format!("{what} skipped (OMP_SKIP_SLOW is set)"));
+        return true;
+    }
+    false
+}
+
+/// Decision of [`require_lbm`] given helper availability, device query result, and the environment switches
+/// `OMP_REQUIRE_LBM` and `OMP_REQUIRE_DEVICE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LbmGateDecision {
+    /// Helper and an acceptable compute device are available (software Vulkan/DX12 devices are accepted unless
+    /// `OMP_REQUIRE_DEVICE=gpu` is set).
+    Run,
+    /// Optional helper or device is missing and not required: skip visibly with `reason`.
+    Skip(String),
+    /// Required by `OMP_REQUIRE_LBM` or `OMP_REQUIRE_DEVICE`: fail the test with `message`.
+    Fail(String),
+}
+
+/// Pure policy evaluation for [`require_lbm`]:
+/// - When `OMP_REQUIRE_DEVICE` is unset, missing devices skip cleanly (`LbmGateDecision::Skip`).
+/// - When `OMP_REQUIRE_DEVICE=1` (or `true`/`yes`/`on`), any reported compute device — including software-only
+///   drivers such as Mesa lavapipe/llvmpipe, SwiftShader, or Windows WARP (`is_gpu == false`) — is accepted
+///   (`LbmGateDecision::Run`); only zero devices or a missing/broken helper fails.
+/// - Only `OMP_REQUIRE_DEVICE=gpu` rejects software-only devices (`have_gpu == false`).
+pub fn evaluate_lbm_gate(
+    have_helper: bool,
+    devices: Result<&[(i32, u64, bool, String)], &str>,
+    require_lbm_env: Option<&str>,
+    require_device_env: Option<&str>,
+) -> LbmGateDecision {
+    let want_lbm = parse_env_flag(require_lbm_env);
+    let want_gpu = require_device_env.map(|v| v.trim().eq_ignore_ascii_case("gpu")).unwrap_or(false);
+    let want_device = want_gpu || parse_env_flag(require_device_env);
+    if !have_helper {
+        if want_lbm || want_device {
+            return LbmGateDecision::Fail("the omp-lbm CFD helper was not found, but OMP_REQUIRE_LBM / OMP_REQUIRE_DEVICE is set".into());
+        }
+        return LbmGateDecision::Skip("no omp-lbm helper (set OMP_REQUIRE_LBM=1 to fail instead of skip)".into());
+    }
+    let devs = match devices {
+        Ok(d) => d,
+        Err(e) => {
+            // the helper exists but could not be started or queried: that is an error, not "no device"
+            if want_lbm || want_device {
+                return LbmGateDecision::Fail(format!("the omp-lbm helper failed to list compute devices: {e}"));
+            }
+            return LbmGateDecision::Skip(format!("omp-lbm failed to list compute devices: {e} (set OMP_REQUIRE_LBM=1 to fail instead of skip)"));
+        }
+    };
+    if devs.is_empty() {
+        if want_device {
+            return LbmGateDecision::Fail("omp-lbm reports no compute device, but OMP_REQUIRE_DEVICE is set".into());
+        }
+        return LbmGateDecision::Skip("no compute device for omp-lbm (set OMP_REQUIRE_DEVICE=1 to fail instead of skip)".into());
+    }
+    let have_gpu = devs.iter().any(|d| d.2);
+    if want_gpu && !have_gpu {
+        return LbmGateDecision::Fail(format!("omp-lbm reports only software compute devices ({devs:?}), but OMP_REQUIRE_DEVICE=gpu is set"));
+    }
+    LbmGateDecision::Run
+}
+
+/// Gate for the CFD tests: the `omp-lbm` helper must be found and report a compute device.
+///
+/// Returns `true` when both exist. Otherwise it records a visible skip ([`skip_note`]) and returns `false`, unless a
+/// switch turns the missing piece into a failure:
+/// - `OMP_REQUIRE_LBM=1`: a missing helper, or a helper that cannot list its devices, fails the test.
+/// - `OMP_REQUIRE_DEVICE=1`: a helper without any compute device (or no helper) fails the test; software-only
+///   compute devices (lavapipe/llvmpipe, SwiftShader, WARP) ARE accepted so headless CI runners pass.
+/// - `OMP_REQUIRE_DEVICE=gpu`: as above, and a software-only device (no real GPU) fails as well.
+pub fn require_lbm() -> bool {
+    let have_helper = omp::cfd::helper::locate_lbm().is_some();
+    let dev_res = if have_helper {
+        omp::cfd::helper::devices()
+    } else {
+        Ok(Vec::new())
+    };
+    let req_lbm = std::env::var("OMP_REQUIRE_LBM").ok();
+    let req_dev = std::env::var("OMP_REQUIRE_DEVICE").ok();
+    let decision = match &dev_res {
+        Ok(d) => evaluate_lbm_gate(have_helper, Ok(d.as_slice()), req_lbm.as_deref(), req_dev.as_deref()),
+        Err(e) => evaluate_lbm_gate(have_helper, Err(e.as_str()), req_lbm.as_deref(), req_dev.as_deref()),
+    };
+    match decision {
+        LbmGateDecision::Run => true,
+        LbmGateDecision::Skip(reason) => {
+            skip_note(&reason);
+            false
+        }
+        LbmGateDecision::Fail(msg) => panic!("{msg}"),
+    }
+}
+
+// ---- energy-efficiency bound ----
+
+/// First-law bound on every energy-efficiency quantity of a run: returns a message for the first channel sample or
+/// metric whose efficiency lies outside `[-1e-3, 1.001]` (a unit `"%"` is scaled by 0.01), or `None`. A channel or
+/// metric counts as an energy efficiency when its unit is `-`, `%` or empty and its name contains `efficiency` or
+/// `eff_pct`, except the ratios that can exceed one by definition (inefficiency, radiation, volumetric and stroke
+/// efficiency). The 1e-3 slack covers windowed time-series discretisation.
+pub fn energy_efficiency_violation(r: &CaseResult) -> Option<String> {
+    fn is_energy_efficiency(name: &str, unit: &str) -> bool {
+        let u = unit.trim();
+        if u != "-" && u != "%" && !u.is_empty() {
+            return false;
+        }
+        let n = name.to_lowercase();
+        if n.contains("inefficiency") || n.contains("radiation efficiency") || n.contains("volumetric efficiency") || n.contains("stroke efficiency") {
+            return false;
+        }
+        n.contains("efficiency") || n.contains("eff_pct")
+    }
+    let range = -1e-3..=1.001;
+    for (ch, series) in r.channels.iter().zip(&r.data) {
+        if !is_energy_efficiency(&ch.name, &ch.unit) {
+            continue;
+        }
+        let scale = if ch.unit.trim() == "%" { 0.01 } else { 1.0 };
+        for &v in series {
+            if v.is_finite() && !range.contains(&(v * scale)) {
+                return Some(format!("channel '{} | {}' [{}] = {v:.6} outside [-1e-3, 1.001] after scaling", ch.comp, ch.name, ch.unit));
+            }
+        }
+    }
+    for (comp, name, val, unit) in &r.metrics {
+        if !val.is_finite() || !is_energy_efficiency(name, unit) {
+            continue;
+        }
+        let scale = if unit.trim() == "%" { 0.01 } else { 1.0 };
+        if !range.contains(&(*val * scale)) {
+            return Some(format!("metric '{comp} | {name}' [{unit}] = {val:.6} outside [-1e-3, 1.001] after scaling"));
+        }
+    }
+    None
+}
+
+/// Panics when any time sample, channel sample, metric, curve, spectrum or mode value of a run is not finite.
+pub fn assert_run_finite(label: &str, r: &CaseResult) {
+    assert!(r.time.iter().all(|t| t.is_finite()), "{label}: non-finite time sample");
+    for (ch, series) in r.channels.iter().zip(&r.data) {
+        assert!(series.iter().all(|v| v.is_finite()), "{label}: non-finite value in channel '{} | {}'", ch.comp, ch.name);
+    }
+    for (comp, name, val, _) in &r.metrics {
+        assert!(val.is_finite(), "{label}: non-finite metric '{comp} | {name}' = {val}");
+    }
+    for cv in &r.curves {
+        assert!(cv.x.iter().chain(&cv.y).all(|v| v.is_finite()), "{label}: non-finite curve '{} | {}'", cv.comp, cv.name);
+    }
+    for sp in &r.spectra {
+        assert!(sp.freq.iter().chain(&sp.data).all(|v| v.is_finite()), "{label}: non-finite spectrum '{} | {}'", sp.comp, sp.name);
+    }
+    for (k, m) in r.modes.iter().enumerate() {
+        assert!(m.freq.is_finite() && m.damping.is_finite(), "{label}: non-finite mode {}: freq = {}, damping = {}", k + 1, m.freq, m.damping);
+    }
+}

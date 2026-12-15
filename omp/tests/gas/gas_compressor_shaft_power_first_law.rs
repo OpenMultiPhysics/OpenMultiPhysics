@@ -105,3 +105,106 @@ fn compressor_temperature_ratio_follows_reported_pressure_ratio_and_efficiency()
     let t2_ref = mix.t_from_h(mix.h(T_AMB) + dh_s / eta, T_AMB * 1.2);
     assert!(rel(t2, t2_ref) < 5e-3, "plenum temperature {t2} K vs T_1 + Δh_s(PR = {pr})/η, η = {eta}: {t2_ref} K (T_2/T_1 = {} vs {})", t2 / T_AMB, t2_ref / T_AMB);
 }
+
+#[test]
+fn compressor_flywheel_coastdown_power_matches_kinetic_energy_loss_without_dropouts() {
+    // Free flywheel braking a compressor pumping against 1.2 bar back-pressure: the step-averaged
+    // `power` channel must stay strictly positive (no RK2-instability dropouts) and integrate to
+    // the kinetic energy lost by the flywheel ΔE = ½ J (ω₀² − ω_end²) within 0.5 %.
+    let (jf, w0) = (1e-3, 5000.0);
+    let coastdown = |dt: f64| {
+        let mut b = B::new("compressor flywheel coast-down", "");
+        b.add("gas_setup", "GasSetup", 0.0, 0.0, &[]);
+        let inl = b.add("gas_ambient", "Intake", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+        let comp = b.add("gas_compressor", "Compressor", 200.0, 0.0, &[]);
+        let out = b.add("gas_ambient", "Discharge", 400.0, 0.0, &[("p", f(FnSpec::Const { v: 1.2e5 })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+        let fw = b.add("shaft", "Flywheel", 200.0, 150.0, &[("inertia", n(jf)), ("speed0", n(w0))]);
+        b.con(inl, "node", comp, "in");
+        b.con(comp, "out", out, "node");
+        b.con(comp, "shaft", fw, "shaft");
+        let s = &mut b.p.study;
+        s.kind = StudyKind::Transient;
+        s.gravity = [0.0; 3];
+        s.t_end = 0.2;
+        s.dt = dt;
+        s.out_dt = dt;
+        b.p
+    };
+    let r = run(&coastdown(1e-3), 0);
+    let w = channel(&r, "Flywheel", "speed");
+    let md = channel(&r, "Compressor", "mass flow");
+    let pw = channel(&r, "Compressor", "power");
+    let e_fw = 0.5 * jf * (w0 * w0 - w[w.len() - 1] * w[w.len() - 1]);
+    assert!(e_fw > 1000.0, "flywheel lost only {e_fw} J");
+    // Step-mean mass flow and power stay strictly positive from the first step on (no RK2 dropouts)
+    for k in 1..pw.len() {
+        assert!(md[k] > 0.0, "sample {k} (t = {:.4} s): compressor mass flow reversed ({} kg/s)", r.time[k], md[k]);
+        assert!(pw[k] > 1000.0, "sample {k} (t = {:.4} s): compressor power dropout ({} W)", r.time[k], pw[k]);
+    }
+    let e_pw: f64 = (1..pw.len()).map(|k| pw[k] * (r.time[k] - r.time[k - 1])).sum();
+    assert!(rel(e_pw, e_fw) < 5e-3, "integrated compressor power {e_pw:.1} J vs flywheel energy lost {e_fw:.1} J");
+
+    // Coarse 5 ms macro step: global Lipschitz step control must prevent overshoot across the
+    // Moore–Greitzer stationary points (s = ±1) so mass flow stays positive and ΔE matches dt = 1 ms.
+    let rc = run(&coastdown(5e-3), 0);
+    let wc = channel(&rc, "Flywheel", "speed");
+    let mdc = channel(&rc, "Compressor", "mass flow");
+    let pwc = channel(&rc, "Compressor", "power");
+    let e_fwc = 0.5 * jf * (w0 * w0 - wc[wc.len() - 1] * wc[wc.len() - 1]);
+    for k in 1..pwc.len() {
+        assert!(mdc[k] > 0.0, "coarse dt sample {k} (t = {:.4} s): mass flow reversed ({} kg/s)", rc.time[k], mdc[k]);
+        assert!(pwc[k] > 1000.0, "coarse dt sample {k} (t = {:.4} s): power dropout ({} W)", rc.time[k], pwc[k]);
+    }
+    let e_pwc: f64 = (1..pwc.len()).map(|k| pwc[k] * (rc.time[k] - rc.time[k - 1])).sum();
+    assert!(rel(e_pwc, e_fwc) < 5e-3, "coarse dt integrated power {e_pwc:.1} J vs flywheel energy lost {e_fwc:.1} J");
+    assert!(rel(e_fwc, e_fw) < 5e-3, "coarse dt flywheel energy lost {e_fwc:.1} J drifted from 1 ms value {e_fw:.1} J");
+}
+
+#[test]
+fn compressor_free_casing_power_closes_net_mechanical_energy_balance() {
+    // Free flywheel (J_f = 1e-3 kg·m²) driving a compressor whose casing is mounted on a light free
+    // rigid body (J_b = 5e-3 kg·m² about Z). Because the casing accelerates forward, total mechanical
+    // energy lost is ΔKE_f − ΔKE_b (casing absorbs ~1.7 % of ΔKE_f). Using relative speed ω_f − ω_b
+    // closes ∫P_comp dt = ΔKE_f − ΔKE_b = ∫(−ḣ_out − ḣ_in) dt to well under 0.3 %.
+    let (jf, jb, w0) = (1e-3, 5e-3, 5000.0);
+    let mut b = B::new("compressor on light free casing", "");
+    b.add("gas_setup", "GasSetup", 0.0, 0.0, &[]);
+    let inl = b.add("gas_ambient", "Intake", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+    let comp = b.add("gas_compressor", "Compressor", 200.0, 0.0, &[("housing_axis", v3(0.0, 0.0, 1.0))]);
+    let out = b.add("gas_ambient", "Discharge", 400.0, 0.0, &[("p", f(FnSpec::Const { v: 1.2e5 })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+    let fw = b.add("shaft", "Flywheel", 200.0, 150.0, &[("inertia", n(jf)), ("speed0", n(w0))]);
+    let fr = b.add("body", "Frame", 200.0, -150.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(jb, jb, jb))]);
+    b.set_geom(fr, box_asset("Frame", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
+    b.con(inl, "node", comp, "in");
+    b.con(comp, "out", out, "node");
+    b.con(comp, "shaft", fw, "shaft");
+    b.con(comp, "housing", fr, "frame");
+    let s = &mut b.p.study;
+    s.kind = StudyKind::Transient;
+    s.gravity = [0.0; 3];
+    s.t_end = 0.2;
+    s.dt = 1e-3;
+    s.out_dt = 1e-3;
+    let r = run(&b.p, 0);
+    let wf = channel(&r, "Flywheel", "speed");
+    let wb = channel(&r, "Frame", "angular velocity z");
+    let pw = channel(&r, "Compressor", "power");
+    let h_in = channel(&r, "Intake", "enthalpy flow into network");
+    let h_out = channel(&r, "Discharge", "enthalpy flow into network");
+    let wf_end = *wf.last().unwrap();
+    let wb_end = *wb.last().unwrap();
+    // Angular momentum conservation
+    let exchanged = jb * wb_end.abs();
+    assert!(exchanged > 0.5, "casing momentum exchange too small: {exchanged}");
+    let l_end = jf * (wf_end - w0) + jb * wb_end;
+    assert!(l_end.abs() < 2e-3 * exchanged, "angular momentum drift {l_end} vs exchanged {exchanged}");
+    // Net mechanical energy lost equals integrated compressor power and gas enthalpy gain
+    let e_fw = 0.5 * jf * (w0 * w0 - wf_end * wf_end);
+    let e_fr = 0.5 * jb * (wb_end * wb_end);
+    let e_net = e_fw - e_fr;
+    let e_pw: f64 = (1..pw.len()).map(|k| pw[k] * (r.time[k] - r.time[k - 1])).sum();
+    let e_gas: f64 = (1..pw.len()).map(|k| (-h_out[k] - h_in[k]) * (r.time[k] - r.time[k - 1])).sum();
+    assert!(e_fr > 20.0, "casing kinetic energy gain too small to discriminate ω_rel: {e_fr:.2} J");
+    assert!(rel(e_pw, e_net) < 3e-3, "integrated compressor power {e_pw:.2} J vs net mechanical ΔKE {e_net:.2} J (flywheel {e_fw:.2} J − casing {e_fr:.2} J)");
+    assert!(rel(e_gas, e_pw) < 1e-3, "gas enthalpy rise {e_gas:.2} J vs integrated compressor power {e_pw:.2} J");
+}

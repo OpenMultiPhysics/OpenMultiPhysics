@@ -103,6 +103,15 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("grid_sic_sst_bess_hum_fault", "exceeds the Nyquist limit"),
     ("sic_edrive_800v_nvh_life", "exceeds the Nyquist limit"),
     ("opt_sic_edrive_inverter_motor_pareto", "exceeds the Nyquist limit"),
+    // JSON vehicle payload demo runs with SparseQR (same direct-solver brake note as json_vehicle)
+    ("veh_chassis_payload", "direct solvers treat clutch / brake friction limits as rigid"),
+    // gas-machine housing reaction demo intentionally runs a closed motored cylinder (zero valve lift) and a Wankel rotor with ports open to ambient
+    ("housing_gas_machines", "an unconnected valve interface opens to the ambient"),
+    ("housing_gas_machines", "an unconnected port interface opens to the ambient"),
+    // FVM 2D channel wall-flux import demo wires a Heat Flow Source directly to fvm_flow_2d.thermal to supply the wall heat flux (no lumped thermal network)
+    ("th_fvm_channel_wall_thermal_import_cases", "a heated node has no thermal mass and no heat path"),
+    // uniaxial thermo-elastic bars (nu = 0, pure axial expansion / compression, zero bending): 2 x 2 Hexa 8 cross-section has no bending to lock
+    ("th_fe_thermoelastic_bars_network_heated", "shear (parasitic bending) locking"),
 ];
 
 #[test]

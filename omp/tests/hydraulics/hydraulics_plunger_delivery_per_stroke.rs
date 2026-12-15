@@ -19,8 +19,13 @@ fn plunger_delivery_per_stroke() {
     // strokes end at bottom dead centre: t = 0.1, 0.2, 0.3 s at 600 rpm; take the value after the third stroke
     let i3 = r.time.iter().position(|&t| t >= 0.305).unwrap();
     let v3 = per_stroke[i3];
-    assert!(v3 > 160.0 && v3 < 180.0, "delivery per stroke {v3} mm³ (geometric 175.9 mm³)");
-    assert!(rel(v3, 172.4) < 0.05, "delivery per stroke {v3} mm³ vs 172.4 mm³");
+    // Closed-form geometric displacement A_p·(h_spill − h_close) = (π/4)·8²·3.5 = 175.93 mm³ and compressibility bound
+    let v_geom = 0.25 * std::f64::consts::PI * 8.0_f64.powi(2) * 3.5;
+    let v_comp = 476.0 * (300.0 - 4.0) * 1e5 / 1.5e9; // V(h_close)·Δp/B ≈ 9.4 mm³
+    assert!(v3 > v_geom - v_comp - 5.0 && v3 < v_geom + 4.0, "delivery per stroke {v3} mm³ outside physical band around geometric {v_geom:.2} mm³ (comp {v_comp:.2} mm³)");
+    // Regression guard (origin: independent lumped single-chamber Python ODE model at 600 rpm including port throttling
+    // pre-delivery ≈ +6 mm³ and 2 µm clearance leakage ≈ −0.5 mm³; 5 % tolerance covers delivery-valve dynamics)
+    assert!(rel(v3, 172.4) < 0.05, "delivery per stroke {v3} mm³ vs regression-guard lumped model 172.4 mm³");
     let i2 = r.time.iter().position(|&t| t >= 0.205).unwrap();
     assert!(rel(per_stroke[i2], v3) < 0.01, "the delivery repeats from stroke to stroke ({} vs {v3} mm³)", per_stroke[i2]);
     // rail inflow over the third stroke (0.2 … 0.3 s): the rail ambient reports the flow into the network

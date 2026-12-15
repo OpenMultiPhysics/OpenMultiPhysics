@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn start(token: Option<&str>) -> (String, Arc<std::sync::atomic::AtomicBool>) {
-    let cfg = WorkerConfig { bind: "127.0.0.1:0".into(), token: token.map(str::to_string), jobs: 2, max_queue: 8, max_body_mb: 64 };
+    let cfg = WorkerConfig { bind: "127.0.0.1:0".into(), token: token.map(str::to_string), jobs: 2, max_queue: 8, max_body_mb: 64, max_job_secs: None };
     let w = Worker::new(cfg);
     let h: Arc<http::Handler> = Arc::new(move |r: &Request| w.handle(r));
     let (addr, stop) = http::spawn(ServerOptions::default(), h).expect("bind a loopback port");

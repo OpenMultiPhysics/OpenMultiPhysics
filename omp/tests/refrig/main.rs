@@ -40,6 +40,7 @@ mod refrig_fridge_cycle_points;
 mod refrig_ideal_cycle_cengel;
 mod refrig_ihx_dynamic_converges;
 mod refrig_ihx_effectiveness_balance;
+mod refrig_line_flow_reversal_symmetry;
 mod refrig_moist_coil_wet_model;
 mod refrig_oversized_crossflow_condenser;
 mod refrig_pid_room_balance;

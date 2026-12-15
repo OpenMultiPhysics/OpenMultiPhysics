@@ -238,8 +238,17 @@ fn eval_mode_kpi_only_matches_full_trajectories() {
 
     for (c, (dk, df)) in kpi.data.iter().zip(full.data.iter()).enumerate() {
         assert_eq!(dk.len(), df.len(), "channel {c} length differs");
+        let ch = &kpi.channels[c];
+        if ch.comp == "Solver" && (ch.name.contains("wall time") || ch.name.contains("real-time factor")) {
+            continue;
+        }
         for (i, (&vk, &vf)) in dk.iter().zip(df.iter()).enumerate() {
-            assert!((vk - vf).abs() < 1e-12, "channel {c} sample {i}: KpiOnly={vk} vs Full={vf}");
+            assert!(
+                (vk - vf).abs() < 1e-12,
+                "channel {c} ({} | {}) sample {i}: KpiOnly={vk} vs Full={vf}",
+                ch.comp,
+                ch.name
+            );
         }
     }
 }

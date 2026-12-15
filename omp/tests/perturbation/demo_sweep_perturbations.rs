@@ -5,6 +5,10 @@
 //! the registry, bounding per-demo work for parameter/solver sweeps while running `time x5` for
 //! the full 5x extended transient duration.
 //!
+//! Time budget: every sweep runs each eligible example once (about 600 models, a few seconds each), so expect 30 to 60
+//! minutes per sweep in release mode on a laptop; `OMP_PERTURB_FILTER` narrows it. The sweeps stay opt-in for that
+//! reason.
+//!
 //! Environment controls:
 //! - `OMP_PERTURB_FILTER=<substr>`: restrict the sweep to demo IDs containing `<substr>` (case-insensitive).
 //! - `OMP_RUN_CFD=1`: include GPU/LBM CFD demos (`cfd_*` / `cfd_domain`), skipped by default.
@@ -23,7 +27,28 @@ use crate::{
     validation_error_texts, zero_param_keys,
 };
 use omp::audit::{AuditStatus, audit_case};
-use omp::model::{ContactMethod, LinearSolver, SteppingMode};
+use omp::model::{ContactMethod, Integrator, LinearSolver, SteppingMode};
+
+/// Returns true when `p` uses an explicit CFL-limited mechanical/peridynamic time step whose
+/// critical step scales inversely with elastic wave speed `sqrt(E / rho)`.
+fn uses_explicit_cfl_step(p: &Project) -> bool {
+    matches!(
+        p.study.integrator,
+        Integrator::Leapfrog | Integrator::EulerExplicitII | Integrator::EulerSemiImplicit
+    ) || p.components.iter().any(|c| c.kind == "peri_solid")
+}
+
+/// Scales the time step down by `1 / sqrt(wave_speed_sq_factor)` for explicit CFL-limited models
+/// so a 10x stiffness or 0.1x inertia perturbation stays inside its mathematical Courant limit.
+fn scale_explicit_cfl_dt(p: &mut Project, wave_speed_sq_factor: f64) {
+    if p.study.kind == StudyKind::Transient && p.study.dt > 0.0 && uses_explicit_cfl_step(p) {
+        let inv = 1.0 / wave_speed_sq_factor.sqrt();
+        p.study.dt *= inv;
+        if p.study.substeps.mech_dt > 0.0 {
+            p.study.substeps.mech_dt *= inv;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Perturbation {
@@ -111,6 +136,7 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
                 return false;
             }
             scale_param_keys(p, KEYS, 10.0);
+            scale_explicit_cfl_dt(p, 10.0);
             true
         }
         Perturbation::InertiaX01 => {
@@ -123,6 +149,7 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
                 return false;
             }
             scale_param_keys(p, KEYS, 0.1);
+            scale_explicit_cfl_dt(p, 10.0);
             true
         }
         Perturbation::DampZero => {

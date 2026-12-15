@@ -25,7 +25,7 @@
 
 use crate::common::*;
 use omp::cfd::coupling::enclosed_impulse;
-use omp::cfd::helper::{self, Helper};
+use omp::cfd::helper::Helper;
 use std::f64::consts::PI;
 use std::time::Duration;
 
@@ -111,8 +111,7 @@ fn drift(dts: f64, kmax: usize, calls: usize, c0: [f64; 2], ax: usize) -> (f64, 
 
 #[test]
 fn enclosed_fluid_body_and_outer_fluid_keep_their_momentum() {
-    if helper::locate_lbm().is_none() || helper::devices().map(|d| d.is_empty()).unwrap_or(true) {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let mid = [48.0, 48.0];

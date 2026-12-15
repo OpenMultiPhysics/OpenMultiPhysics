@@ -39,12 +39,7 @@ fn probe_pair_hydrostatic_decision() {
 
 #[test]
 fn probe_pair_free_surface_counts_hydrostatics_once() {
-    if omp::cfd::helper::locate_lbm().is_none()
-        || omp::cfd::helper::devices()
-            .map(|d| d.is_empty())
-            .unwrap_or(true)
-    {
-        eprintln!("skipped: no omp-lbm helper or no compute device");
+    if !crate::common::require_lbm() {
         return;
     }
     let rho = 1000.0;

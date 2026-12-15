@@ -325,18 +325,37 @@ fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
         let in_place = sim.reset_in_place().unwrap();
         assert!(in_place, "{id}: expected fast in-place reset");
 
-        // Episode 2 must reproduce Episode 1 closely after reset_in_place.
+        // Episode 2 must reproduce Episode 1 closely after reset_in_place
+        // (excluding wall-clock solver telemetry channels).
+        let outs: Vec<(String, String)> = sim
+            .outputs()
+            .iter()
+            .map(|o| (o.comp.clone(), o.channel.clone()))
+            .collect();
         let mut max_diff = 0.0_f64;
+        let mut max_ch = String::new();
         for step_ref in &ep1 {
             sim.step().unwrap();
             let cur = sim.sample();
-            for (&a, &b) in step_ref.iter().zip(&cur) {
-                max_diff = max_diff.max((a - b).abs());
+            for (idx, (&a, &b)) in step_ref.iter().zip(&cur).enumerate() {
+                if let Some((comp, ch)) = outs.get(idx)
+                    && comp == "Solver"
+                    && (ch.contains("wall time") || ch.contains("real-time factor"))
+                {
+                    continue;
+                }
+                let d = (a - b).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    if let Some((comp, ch)) = outs.get(idx) {
+                        max_ch = format!("{comp} | {ch}");
+                    }
+                }
             }
         }
         assert!(
             max_diff < 1.0e-10,
-            "{id}: CoSim::reset_in_place drift {max_diff:.3e} >= 1e-10"
+            "{id}: CoSim::reset_in_place drift {max_diff:.3e} >= 1e-10 on '{max_ch}'"
         );
     }
 

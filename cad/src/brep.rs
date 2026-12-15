@@ -2334,6 +2334,14 @@ fn ear_clip_2d(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
                     continue;
                 }
                 let p = pts[idx as usize];
+                // Coincident bridge vertices (from splicing holes into the outer contour) share
+                // coordinates with a, b, or c and must not falsely reject valid ears.
+                if (p[0] - a[0]).abs() <= 1e-12 && (p[1] - a[1]).abs() <= 1e-12
+                    || (p[0] - b[0]).abs() <= 1e-12 && (p[1] - b[1]).abs() <= 1e-12
+                    || (p[0] - c[0]).abs() <= 1e-12 && (p[1] - c[1]).abs() <= 1e-12
+                {
+                    continue;
+                }
                 if point_in_tri_2d(p, a, b, c) {
                     any_inside = true;
                     break;

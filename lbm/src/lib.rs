@@ -18,5 +18,6 @@ pub mod host;
 pub mod kernels;
 pub mod lattice;
 pub mod protocol;
+pub mod shm;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

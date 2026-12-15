@@ -1020,7 +1020,8 @@ fn ibm_spread_at_native(
     }
 }
 
-/// Spreads marker forces into `f_field` via `Atomic<u32>` CAS (`!SHADER_FLOAT32_ATOMIC` path).
+/// Spreads marker forces into `f_field` via `Atomic<u32>` CAS (`!SHADER_FLOAT32_ATOMIC` path)
+/// and reduces per-workgroup force/torque totals in shared memory so only thread 0 updates `tot`.
 #[cube(launch_unchecked)]
 pub fn ibm_spread_cas_kernel(
     flags: &[u32],
@@ -1051,122 +1052,164 @@ pub fn ibm_spread_cas_kernel(
     halo_w: u32,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(IBM_WORKGROUP) + UNIT_POS;
-    if i_u32 >= nm {
-        terminate!();
+    let lid = UNIT_POS as usize;
+
+    let mut fsx = 0.0_f32;
+    let mut fsy = 0.0_f32;
+    let mut fsz = 0.0_f32;
+    let mut tqx = 0.0_f32;
+    let mut tqy = 0.0_f32;
+    let mut tqz = 0.0_f32;
+
+    if i_u32 < nm {
+        let i = i_u32 as usize;
+
+        let area = mk[i * 10usize + 6usize];
+        let mf_base = i * 6usize;
+        let f_old_x = mf[mf_base];
+        let f_old_y = mf[mf_base + 1usize];
+        let f_old_z = mf[mf_base + 2usize];
+        let p_old_x = mf[mf_base + 3usize];
+        let p_old_y = mf[mf_base + 4usize];
+        let p_old_z = mf[mf_base + 5usize];
+
+        if f_old_x != 0.0_f32 || f_old_y != 0.0_f32 || f_old_z != 0.0_f32 {
+            ibm_spread_at_cas(
+                f_field,
+                flags,
+                p_old_x,
+                p_old_y,
+                p_old_z,
+                -f_old_x * area,
+                -f_old_y * area,
+                -f_old_z * area,
+                nx,
+                ny,
+                nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
+            );
+        }
+
+        if remove != 0u32 {
+            mf[mf_base] = 0.0_f32;
+            mf[mf_base + 1usize] = 0.0_f32;
+            mf[mf_base + 2usize] = 0.0_f32;
+        } else {
+            let mfn_base = i * 8usize;
+            let fx = mfn[mfn_base];
+            let fy = mfn[mfn_base + 1usize];
+            let fz = mfn[mfn_base + 2usize];
+            let xx = mfn[mfn_base + 3usize];
+            let xy = mfn[mfn_base + 4usize];
+            let xz = mfn[mfn_base + 5usize];
+
+            ibm_spread_at_cas(
+                f_field,
+                flags,
+                xx,
+                xy,
+                xz,
+                fx * area,
+                fy * area,
+                fz * area,
+                nx,
+                ny,
+                nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
+            );
+
+            mf[mf_base] = fx;
+            mf[mf_base + 1usize] = fy;
+            mf[mf_base + 2usize] = fz;
+            mf[mf_base + 3usize] = xx;
+            mf[mf_base + 4usize] = xy;
+            mf[mf_base + 5usize] = xz;
+
+            if acc != 0u32 {
+                fsx = -fx * area;
+                fsy = -fy * area;
+                fsz = -fz * area;
+                let (fux, fuy, fuz) = ibm_rotate(-wx * k, -wy * k, -wz * k, fsx, fsy, fsz);
+
+                let ms_base = i * 5usize;
+                ms[ms_base] += fux;
+                ms[ms_base + 1usize] += fuy;
+                ms[ms_base + 2usize] += fuz;
+                ms[ms_base + 3usize] += mfn[mfn_base + 6usize];
+                ms[ms_base + 4usize] += mfn[mfn_base + 7usize];
+
+                let rx = xx - (c0x + vx * k);
+                let ry = xy - (c0y + vy * k);
+                let rz = xz - (c0z + vz * k);
+                tqx = ry * fsz - rz * fsy;
+                tqy = rz * fsx - rx * fsz;
+                tqz = rx * fsy - ry * fsx;
+            }
+        }
     }
-    let i = i_u32 as usize;
 
-    let area = mk[i * 10usize + 6usize];
-    let mf_base = i * 6usize;
-    let f_old_x = mf[mf_base];
-    let f_old_y = mf[mf_base + 1usize];
-    let f_old_z = mf[mf_base + 2usize];
-    let p_old_x = mf[mf_base + 3usize];
-    let p_old_y = mf[mf_base + 4usize];
-    let p_old_z = mf[mf_base + 5usize];
+    // Workgroup tree reduction over all 64 lanes with unconditional barriers (safe under WGSL/Metal
+    // uniformity analysis): only lane 0 issues up to 6 atomic CAS updates to global `tot[0..6]`.
+    comptime!(assert_eq!(IBM_WORKGROUP, 64));
+    let mut red = Shared::<[f32]>::new_slice(384usize);
+    let base = lid * 6usize;
+    red[base] = fsx;
+    red[base + 1usize] = fsy;
+    red[base + 2usize] = fsz;
+    red[base + 3usize] = tqx;
+    red[base + 4usize] = tqy;
+    red[base + 5usize] = tqz;
+    sync_cube();
 
-    if f_old_x != 0.0_f32 || f_old_y != 0.0_f32 || f_old_z != 0.0_f32 {
-        ibm_spread_at_cas(
-            f_field,
-            flags,
-            p_old_x,
-            p_old_y,
-            p_old_z,
-            -f_old_x * area,
-            -f_old_y * area,
-            -f_old_z * area,
-            nx,
-            ny,
-            nz,
-            split_mask,
-            closed_outer_mask,
-            halo_w,
-        );
+    let mut s = 32usize;
+    while s > 0usize {
+        if lid < s {
+            let ob = (lid + s) * 6usize;
+            red[base] += red[ob];
+            red[base + 1usize] += red[ob + 1usize];
+            red[base + 2usize] += red[ob + 2usize];
+            red[base + 3usize] += red[ob + 3usize];
+            red[base + 4usize] += red[ob + 4usize];
+            red[base + 5usize] += red[ob + 5usize];
+        }
+        sync_cube();
+        s /= 2usize;
     }
 
-    if remove != 0u32 {
-        mf[mf_base] = 0.0_f32;
-        mf[mf_base + 1usize] = 0.0_f32;
-        mf[mf_base + 2usize] = 0.0_f32;
-        terminate!();
-    }
-
-    let mfn_base = i * 8usize;
-    let fx = mfn[mfn_base];
-    let fy = mfn[mfn_base + 1usize];
-    let fz = mfn[mfn_base + 2usize];
-    let xx = mfn[mfn_base + 3usize];
-    let xy = mfn[mfn_base + 4usize];
-    let xz = mfn[mfn_base + 5usize];
-
-    ibm_spread_at_cas(
-        f_field,
-        flags,
-        xx,
-        xy,
-        xz,
-        fx * area,
-        fy * area,
-        fz * area,
-        nx,
-        ny,
-        nz,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-    );
-
-    mf[mf_base] = fx;
-    mf[mf_base + 1usize] = fy;
-    mf[mf_base + 2usize] = fz;
-    mf[mf_base + 3usize] = xx;
-    mf[mf_base + 4usize] = xy;
-    mf[mf_base + 5usize] = xz;
-
-    if acc == 0u32 {
-        terminate!();
-    }
-
-    let fsx = -fx * area;
-    let fsy = -fy * area;
-    let fsz = -fz * area;
-    let (fux, fuy, fuz) = ibm_rotate(-wx * k, -wy * k, -wz * k, fsx, fsy, fsz);
-
-    let ms_base = i * 5usize;
-    ms[ms_base] += fux;
-    ms[ms_base + 1usize] += fuy;
-    ms[ms_base + 2usize] += fuz;
-    ms[ms_base + 3usize] += mfn[mfn_base + 6usize];
-    ms[ms_base + 4usize] += mfn[mfn_base + 7usize];
-
-    let rx = xx - (c0x + vx * k);
-    let ry = xy - (c0y + vy * k);
-    let rz = xz - (c0z + vz * k);
-    let tqx = ry * fsz - rz * fsy;
-    let tqy = rz * fsx - rx * fsz;
-    let tqz = rx * fsy - ry * fsx;
-
-    if fsx != 0.0_f32 {
-        ibm_atomic_add_f32_cas(tot, 0usize, fsx);
-    }
-    if fsy != 0.0_f32 {
-        ibm_atomic_add_f32_cas(tot, 1usize, fsy);
-    }
-    if fsz != 0.0_f32 {
-        ibm_atomic_add_f32_cas(tot, 2usize, fsz);
-    }
-    if tqx != 0.0_f32 {
-        ibm_atomic_add_f32_cas(tot, 3usize, tqx);
-    }
-    if tqy != 0.0_f32 {
-        ibm_atomic_add_f32_cas(tot, 4usize, tqy);
-    }
-    if tqz != 0.0_f32 {
-        ibm_atomic_add_f32_cas(tot, 5usize, tqz);
+    if lid == 0usize && remove == 0u32 && acc != 0u32 {
+        let s0 = red[0usize];
+        let s1 = red[1usize];
+        let s2 = red[2usize];
+        let s3 = red[3usize];
+        let s4 = red[4usize];
+        let s5 = red[5usize];
+        if s0 != 0.0_f32 {
+            ibm_atomic_add_f32_cas(tot, 0usize, s0);
+        }
+        if s1 != 0.0_f32 {
+            ibm_atomic_add_f32_cas(tot, 1usize, s1);
+        }
+        if s2 != 0.0_f32 {
+            ibm_atomic_add_f32_cas(tot, 2usize, s2);
+        }
+        if s3 != 0.0_f32 {
+            ibm_atomic_add_f32_cas(tot, 3usize, s3);
+        }
+        if s4 != 0.0_f32 {
+            ibm_atomic_add_f32_cas(tot, 4usize, s4);
+        }
+        if s5 != 0.0_f32 {
+            ibm_atomic_add_f32_cas(tot, 5usize, s5);
+        }
     }
 }
 
-/// Spreads marker forces into `f_field` via native `Atomic<f32>::fetch_add`.
+/// Spreads marker forces into `f_field` via native `Atomic<f32>::fetch_add` and reduces
+/// per-workgroup force/torque totals in shared memory so only thread 0 updates `tot`.
 #[cube(launch_unchecked)]
 pub fn ibm_spread_native_kernel(
     flags: &[u32],
@@ -1197,118 +1240,157 @@ pub fn ibm_spread_native_kernel(
     halo_w: u32,
 ) {
     let i_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(IBM_WORKGROUP) + UNIT_POS;
-    if i_u32 >= nm {
-        terminate!();
+    let lid = UNIT_POS as usize;
+
+    let mut fsx = 0.0_f32;
+    let mut fsy = 0.0_f32;
+    let mut fsz = 0.0_f32;
+    let mut tqx = 0.0_f32;
+    let mut tqy = 0.0_f32;
+    let mut tqz = 0.0_f32;
+
+    if i_u32 < nm {
+        let i = i_u32 as usize;
+
+        let area = mk[i * 10usize + 6usize];
+        let mf_base = i * 6usize;
+        let f_old_x = mf[mf_base];
+        let f_old_y = mf[mf_base + 1usize];
+        let f_old_z = mf[mf_base + 2usize];
+        let p_old_x = mf[mf_base + 3usize];
+        let p_old_y = mf[mf_base + 4usize];
+        let p_old_z = mf[mf_base + 5usize];
+
+        if f_old_x != 0.0_f32 || f_old_y != 0.0_f32 || f_old_z != 0.0_f32 {
+            ibm_spread_at_native(
+                f_field,
+                flags,
+                p_old_x,
+                p_old_y,
+                p_old_z,
+                -f_old_x * area,
+                -f_old_y * area,
+                -f_old_z * area,
+                nx,
+                ny,
+                nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
+            );
+        }
+
+        if remove != 0u32 {
+            mf[mf_base] = 0.0_f32;
+            mf[mf_base + 1usize] = 0.0_f32;
+            mf[mf_base + 2usize] = 0.0_f32;
+        } else {
+            let mfn_base = i * 8usize;
+            let fx = mfn[mfn_base];
+            let fy = mfn[mfn_base + 1usize];
+            let fz = mfn[mfn_base + 2usize];
+            let xx = mfn[mfn_base + 3usize];
+            let xy = mfn[mfn_base + 4usize];
+            let xz = mfn[mfn_base + 5usize];
+
+            ibm_spread_at_native(
+                f_field,
+                flags,
+                xx,
+                xy,
+                xz,
+                fx * area,
+                fy * area,
+                fz * area,
+                nx,
+                ny,
+                nz,
+                split_mask,
+                closed_outer_mask,
+                halo_w,
+            );
+
+            mf[mf_base] = fx;
+            mf[mf_base + 1usize] = fy;
+            mf[mf_base + 2usize] = fz;
+            mf[mf_base + 3usize] = xx;
+            mf[mf_base + 4usize] = xy;
+            mf[mf_base + 5usize] = xz;
+
+            if acc != 0u32 {
+                fsx = -fx * area;
+                fsy = -fy * area;
+                fsz = -fz * area;
+                let (fux, fuy, fuz) = ibm_rotate(-wx * k, -wy * k, -wz * k, fsx, fsy, fsz);
+
+                let ms_base = i * 5usize;
+                ms[ms_base] += fux;
+                ms[ms_base + 1usize] += fuy;
+                ms[ms_base + 2usize] += fuz;
+                ms[ms_base + 3usize] += mfn[mfn_base + 6usize];
+                ms[ms_base + 4usize] += mfn[mfn_base + 7usize];
+
+                let rx = xx - (c0x + vx * k);
+                let ry = xy - (c0y + vy * k);
+                let rz = xz - (c0z + vz * k);
+                tqx = ry * fsz - rz * fsy;
+                tqy = rz * fsx - rx * fsz;
+                tqz = rx * fsy - ry * fsx;
+            }
+        }
     }
-    let i = i_u32 as usize;
 
-    let area = mk[i * 10usize + 6usize];
-    let mf_base = i * 6usize;
-    let f_old_x = mf[mf_base];
-    let f_old_y = mf[mf_base + 1usize];
-    let f_old_z = mf[mf_base + 2usize];
-    let p_old_x = mf[mf_base + 3usize];
-    let p_old_y = mf[mf_base + 4usize];
-    let p_old_z = mf[mf_base + 5usize];
+    comptime!(assert_eq!(IBM_WORKGROUP, 64));
+    let mut red = Shared::<[f32]>::new_slice(384usize);
+    let base = lid * 6usize;
+    red[base] = fsx;
+    red[base + 1usize] = fsy;
+    red[base + 2usize] = fsz;
+    red[base + 3usize] = tqx;
+    red[base + 4usize] = tqy;
+    red[base + 5usize] = tqz;
+    sync_cube();
 
-    if f_old_x != 0.0_f32 || f_old_y != 0.0_f32 || f_old_z != 0.0_f32 {
-        ibm_spread_at_native(
-            f_field,
-            flags,
-            p_old_x,
-            p_old_y,
-            p_old_z,
-            -f_old_x * area,
-            -f_old_y * area,
-            -f_old_z * area,
-            nx,
-            ny,
-            nz,
-            split_mask,
-            closed_outer_mask,
-            halo_w,
-        );
+    let mut s = 32usize;
+    while s > 0usize {
+        if lid < s {
+            let ob = (lid + s) * 6usize;
+            red[base] += red[ob];
+            red[base + 1usize] += red[ob + 1usize];
+            red[base + 2usize] += red[ob + 2usize];
+            red[base + 3usize] += red[ob + 3usize];
+            red[base + 4usize] += red[ob + 4usize];
+            red[base + 5usize] += red[ob + 5usize];
+        }
+        sync_cube();
+        s /= 2usize;
     }
 
-    if remove != 0u32 {
-        mf[mf_base] = 0.0_f32;
-        mf[mf_base + 1usize] = 0.0_f32;
-        mf[mf_base + 2usize] = 0.0_f32;
-        terminate!();
-    }
-
-    let mfn_base = i * 8usize;
-    let fx = mfn[mfn_base];
-    let fy = mfn[mfn_base + 1usize];
-    let fz = mfn[mfn_base + 2usize];
-    let xx = mfn[mfn_base + 3usize];
-    let xy = mfn[mfn_base + 4usize];
-    let xz = mfn[mfn_base + 5usize];
-
-    ibm_spread_at_native(
-        f_field,
-        flags,
-        xx,
-        xy,
-        xz,
-        fx * area,
-        fy * area,
-        fz * area,
-        nx,
-        ny,
-        nz,
-        split_mask,
-        closed_outer_mask,
-        halo_w,
-    );
-
-    mf[mf_base] = fx;
-    mf[mf_base + 1usize] = fy;
-    mf[mf_base + 2usize] = fz;
-    mf[mf_base + 3usize] = xx;
-    mf[mf_base + 4usize] = xy;
-    mf[mf_base + 5usize] = xz;
-
-    if acc == 0u32 {
-        terminate!();
-    }
-
-    let fsx = -fx * area;
-    let fsy = -fy * area;
-    let fsz = -fz * area;
-    let (fux, fuy, fuz) = ibm_rotate(-wx * k, -wy * k, -wz * k, fsx, fsy, fsz);
-
-    let ms_base = i * 5usize;
-    ms[ms_base] += fux;
-    ms[ms_base + 1usize] += fuy;
-    ms[ms_base + 2usize] += fuz;
-    ms[ms_base + 3usize] += mfn[mfn_base + 6usize];
-    ms[ms_base + 4usize] += mfn[mfn_base + 7usize];
-
-    let rx = xx - (c0x + vx * k);
-    let ry = xy - (c0y + vy * k);
-    let rz = xz - (c0z + vz * k);
-    let tqx = ry * fsz - rz * fsy;
-    let tqy = rz * fsx - rx * fsz;
-    let tqz = rx * fsy - ry * fsx;
-
-    if fsx != 0.0_f32 {
-        tot[0usize].fetch_add(fsx);
-    }
-    if fsy != 0.0_f32 {
-        tot[1usize].fetch_add(fsy);
-    }
-    if fsz != 0.0_f32 {
-        tot[2usize].fetch_add(fsz);
-    }
-    if tqx != 0.0_f32 {
-        tot[3usize].fetch_add(tqx);
-    }
-    if tqy != 0.0_f32 {
-        tot[4usize].fetch_add(tqy);
-    }
-    if tqz != 0.0_f32 {
-        tot[5usize].fetch_add(tqz);
+    if lid == 0usize && remove == 0u32 && acc != 0u32 {
+        let s0 = red[0usize];
+        let s1 = red[1usize];
+        let s2 = red[2usize];
+        let s3 = red[3usize];
+        let s4 = red[4usize];
+        let s5 = red[5usize];
+        if s0 != 0.0_f32 {
+            tot[0usize].fetch_add(s0);
+        }
+        if s1 != 0.0_f32 {
+            tot[1usize].fetch_add(s1);
+        }
+        if s2 != 0.0_f32 {
+            tot[2usize].fetch_add(s2);
+        }
+        if s3 != 0.0_f32 {
+            tot[3usize].fetch_add(s3);
+        }
+        if s4 != 0.0_f32 {
+            tot[4usize].fetch_add(s4);
+        }
+        if s5 != 0.0_f32 {
+            tot[5usize].fetch_add(s5);
+        }
     }
 }
 

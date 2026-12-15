@@ -1,11 +1,23 @@
 //! Protocol v3 line parser, binary payload framing, and `@@OMP` reply emitter (`lbm/PROTOCOL.md`).
 
+use std::borrow::Cow;
+use std::fmt;
 use std::io::{self, BufRead, ErrorKind, Write};
+use std::path::Path;
 
 use crate::gpu::devices::{DeviceInfo, enumerate_devices};
 use crate::gpu::runtime::available_runtimes;
 use crate::host::engine::{LbmEngine, parse_i64};
 use crate::host::objects::ObjectGeomKind;
+use crate::shm::ShmChannel;
+
+/// Optional command-loop configuration flags passed by `omp-lbm` CLI options.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProtocolOpts {
+    /// When `true`, `INIT` defaults to `FP16S` shifted-population storage unless the caller
+    /// explicitly specifies `fp=` (so `fp=FP32` still locks FP32).
+    pub default_fp16s: bool,
+}
 
 /// Runs the blocking Protocol v3 stdin/stdout command loop until `QUIT`, EOF, or error.
 ///
@@ -13,9 +25,14 @@ use crate::host::objects::ObjectGeomKind;
 /// Unrecoverable stdin binary payload framing errors emit `@@OMP ERR <message>` and
 /// return an `io::Error` so the binary exits with non-zero status.
 pub fn run_stdio_loop() -> io::Result<()> {
+    run_stdio_loop_with_opts(ProtocolOpts::default())
+}
+
+/// Runs the blocking Protocol v3 stdin/stdout command loop with explicit [`ProtocolOpts`].
+pub fn run_stdio_loop_with_opts(opts: ProtocolOpts) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_loop(stdin.lock(), io::BufWriter::new(stdout.lock()))
+    run_loop_with_opts(stdin.lock(), io::BufWriter::new(stdout.lock()), opts)
 }
 
 #[derive(Debug)]
@@ -30,10 +47,41 @@ impl From<io::Error> for FrameErr {
     }
 }
 
+struct LoopState {
+    engine: Option<LbmEngine>,
+    shm: Option<ShmChannel>,
+    /// Pending Host -> Helper Region A descriptor from a `SHM <offset> <bytes>` framing line.
+    pending_shm_in: Option<(usize, usize)>,
+    /// Reusable line scratch buffer for `OBJECT`/`FILL` `MESH`/`POLY` sub-headers.
+    header_buf: Vec<u8>,
+    opts: ProtocolOpts,
+}
+
+impl LoopState {
+    fn new(opts: ProtocolOpts) -> Self {
+        Self {
+            engine: None,
+            shm: None,
+            pending_shm_in: None,
+            header_buf: Vec::with_capacity(128),
+            opts,
+        }
+    }
+}
+
 /// Generic `BufRead` / `Write` command loop (testable without spawning a subprocess).
-pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
-    let mut engine: Option<LbmEngine> = None;
-    let mut raw = Vec::new();
+pub fn run_loop<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<()> {
+    run_loop_with_opts(reader, writer, ProtocolOpts::default())
+}
+
+/// Generic `BufRead` / `Write` command loop with explicit [`ProtocolOpts`].
+pub fn run_loop_with_opts<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    opts: ProtocolOpts,
+) -> io::Result<()> {
+    let mut state = LoopState::new(opts);
+    let mut raw = Vec::with_capacity(256);
 
     loop {
         raw.clear();
@@ -42,7 +90,10 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
             return Ok(());
         }
 
-        let line = String::from_utf8_lossy(&raw);
+        let line = match std::str::from_utf8(&raw) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(&raw),
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
         if trimmed.is_empty() {
             continue;
@@ -51,10 +102,36 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         let cmd = tokens[0];
 
-        let outcome = handle_command(cmd, &tokens, &mut reader, &mut writer, &mut engine);
+        if cmd == "SHM" {
+            match parse_shm_descriptor(&tokens, state.shm.as_ref()) {
+                Ok(desc) => {
+                    if state.pending_shm_in.is_some() {
+                        let msg = "SHM: duplicate descriptor before payload command".to_string();
+                        let _ = write_err(&mut writer, &msg);
+                        let _ = writer.flush();
+                        return Err(io::Error::new(ErrorKind::InvalidData, msg));
+                    }
+                    state.pending_shm_in = Some(desc);
+                    continue;
+                }
+                Err(msg) => {
+                    let _ = write_err(&mut writer, &msg);
+                    let _ = writer.flush();
+                    return Err(io::Error::new(ErrorKind::InvalidData, msg));
+                }
+            }
+        }
+
+        let outcome = handle_command(cmd, trimmed, &tokens, &mut reader, &mut writer, &mut state);
         match outcome {
             Ok(true) => return Ok(()),
             Ok(false) => {
+                if state.pending_shm_in.is_some() {
+                    let msg = format!("SHM: unused descriptor before command {cmd}");
+                    let _ = write_err(&mut writer, &msg);
+                    let _ = writer.flush();
+                    return Err(io::Error::new(ErrorKind::InvalidData, msg));
+                }
                 writer.flush()?;
             }
             Err(FrameErr::Framing(msg)) => {
@@ -67,16 +144,71 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
     }
 }
 
+fn parse_shm_descriptor(tokens: &[&str], shm: Option<&ShmChannel>) -> Result<(usize, usize), String> {
+    let ch = shm.ok_or_else(|| "SHM: shared-memory channel is not attached".to_string())?;
+    if tokens.len() != 3 {
+        return Err(format!(
+            "SHM: expected \"SHM <offset> <bytes>\", got {} tokens",
+            tokens.len()
+        ));
+    }
+    let offset = tokens[1]
+        .parse::<usize>()
+        .map_err(|_| format!("SHM: bad offset {}", tokens[1]))?;
+    let bytes = tokens[2]
+        .parse::<usize>()
+        .map_err(|_| format!("SHM: bad byte length {}", tokens[2]))?;
+    let end = offset
+        .checked_add(bytes)
+        .ok_or_else(|| "SHM: offset + bytes overflow".to_string())?;
+    if end > ch.half_bytes() {
+        return Err(format!(
+            "SHM: descriptor {offset}..{end} exceeds Region A capacity {}",
+            ch.half_bytes()
+        ));
+    }
+    Ok((offset, bytes))
+}
+
 /// Returns `Ok(true)` on `QUIT`, `Ok(false)` on normal command completion.
 fn handle_command<R: BufRead, W: Write>(
     cmd: &str,
+    trimmed_line: &str,
     tokens: &[&str],
     reader: &mut R,
     writer: &mut W,
-    engine: &mut Option<LbmEngine>,
+    state: &mut LoopState,
 ) -> Result<bool, FrameErr> {
+    let engine = &mut state.engine;
     match cmd {
         "QUIT" => return Ok(true),
+        "SHM_ATTACH" => {
+            if tokens.len() < 3 {
+                write_err(writer, "SHM_ATTACH expects <total_bytes> <path>")?;
+            } else {
+                let rest = trimmed_line
+                    .strip_prefix("SHM_ATTACH")
+                    .map(str::trim_start)
+                    .unwrap_or("");
+                let Some((size_tok, path_raw)) = rest.split_once(char::is_whitespace) else {
+                    write_err(writer, "SHM_ATTACH expects <total_bytes> <path>")?;
+                    return Ok(false);
+                };
+                let path_str = path_raw.trim();
+                match size_tok.parse::<usize>() {
+                    Err(_) => write_err(writer, &format!("SHM_ATTACH: bad size {size_tok}"))?,
+                    Ok(total_bytes) => match ShmChannel::open(Path::new(path_str), total_bytes) {
+                        Ok(ch) => {
+                            let half = ch.half_bytes();
+                            state.shm = Some(ch);
+                            writeln!(writer, "@@OMP SHM OK {half}")?;
+                            writeln!(writer, "@@OMP END")?;
+                        }
+                        Err(err) => write_err(writer, &format!("SHM_ATTACH: {err}"))?,
+                    },
+                }
+            }
+        }
         "HELLO" => {
             if tokens.len() != 1 {
                 write_err(
@@ -105,7 +237,18 @@ fn handle_command<R: BufRead, W: Write>(
             if engine.is_some() {
                 write_err(writer, "INIT: the lattice exists already")?;
             } else {
-                match LbmEngine::init(tokens) {
+                let init_res = if state.opts.default_fp16s
+                    && tokens.len() >= 11
+                    && !tokens[11..].iter().any(|kv| kv.starts_with("fp="))
+                {
+                    let mut owned: Vec<&str> = Vec::with_capacity(tokens.len() + 1);
+                    owned.extend_from_slice(tokens);
+                    owned.push("fp=FP16S");
+                    LbmEngine::init(&owned)
+                } else {
+                    LbmEngine::init(tokens)
+                };
+                match init_res {
                     Ok(eng) => {
                         let ok = eng.ok_info();
                         *engine = Some(eng);
@@ -177,7 +320,15 @@ fn handle_command<R: BufRead, W: Write>(
                     )));
                 }
             };
-            let geom = read_mesh_or_poly_payload("OBJECT", keyword, stride, reader)?;
+            let geom = read_mesh_or_poly_payload(
+                "OBJECT",
+                keyword,
+                stride,
+                reader,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+                &mut state.header_buf,
+            )?;
             if tokens.len() != 4 {
                 write_err(
                     writer,
@@ -257,7 +408,12 @@ fn handle_command<R: BufRead, W: Write>(
                     tokens[2]
                 )));
             }
-            let payload = read_f32_payload(reader, (n as usize) * 3)?;
+            let payload = read_f32_payload_or_shm(
+                reader,
+                (n as usize) * 3,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+            )?;
             match engine.as_mut() {
                 None => write_err(writer, "SOURCE needs INIT first")?,
                 Some(eng) => match eng.set_source(tokens, &payload) {
@@ -306,7 +462,12 @@ fn handle_command<R: BufRead, W: Write>(
             } else {
                 0
             };
-            let payload = read_f32_payload(reader, n_floats)?;
+            let payload = read_f32_payload_or_shm(
+                reader,
+                n_floats,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+            )?;
             match engine.as_mut() {
                 None => write_err(writer, "REACT needs INIT first")?,
                 Some(eng) => match eng.set_react(tokens, &payload) {
@@ -335,7 +496,12 @@ fn handle_command<R: BufRead, W: Write>(
             if !(0..=50_000_000).contains(&n) {
                 return Err(FrameErr::Framing(format!("IBM: bad count {}", tokens[2])));
             }
-            let payload = read_f32_payload(reader, (n as usize) * 10)?;
+            let payload = read_f32_payload_or_shm(
+                reader,
+                (n as usize) * 10,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+            )?;
             match engine.as_mut() {
                 None => write_err(writer, "IBM needs INIT first")?,
                 Some(eng) => match eng.set_ibm(tokens, payload) {
@@ -379,7 +545,12 @@ fn handle_command<R: BufRead, W: Write>(
                     tokens[1]
                 )));
             }
-            let payload = read_f32_payload(reader, (n as usize) * 3)?;
+            let payload = read_f32_payload_or_shm(
+                reader,
+                (n as usize) * 3,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+            )?;
             match engine.as_mut() {
                 None => write_err(writer, "PROBES needs INIT first")?,
                 Some(eng) => match eng.set_probes(&payload) {
@@ -406,7 +577,12 @@ fn handle_command<R: BufRead, W: Write>(
                     tokens[2]
                 )));
             }
-            let payload = read_f32_payload(reader, (n as usize) * 6)?;
+            let payload = read_f32_payload_or_shm(
+                reader,
+                (n as usize) * 6,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+            )?;
             match engine.as_mut() {
                 None => write_err(writer, "VFORCE needs INIT first")?,
                 Some(eng) => match parse_i64("VFORCE", tokens[1]) {
@@ -479,6 +655,9 @@ fn handle_command<R: BufRead, W: Write>(
             None => write_err(writer, "STEP needs INIT first")?,
             Some(eng) => match eng.step(tokens) {
                 Ok(out) => {
+                    if let Some(ch) = state.shm.as_mut() {
+                        ch.reset_tx_cursor();
+                    }
                     writeln!(
                         writer,
                         "@@OMP STEP {} {} {}",
@@ -567,21 +746,21 @@ fn handle_command<R: BufRead, W: Write>(
                         }
                         let bytes = ibm.mean.len() * std::mem::size_of::<f32>();
                         let n_mk = ibm.mean.len() / 5;
-                        writeln!(writer, "@@OMP IBMF {} {n_mk} {bytes}", ibm.id)?;
-                        if !ibm.mean.is_empty() {
-                            write_f32_le(writer, &ibm.mean)?;
-                        }
+                        write_step_f32_payload(
+                            writer,
+                            state.shm.as_mut(),
+                            &format!("@@OMP IBMF {} {n_mk} {bytes}", ibm.id),
+                            &ibm.mean,
+                        )?;
                     }
                     for part in &out.part {
                         let bytes = part.data.len() * std::mem::size_of::<f32>();
-                        writeln!(
+                        write_step_f32_payload(
                             writer,
-                            "@@OMP PART {} {} {bytes} {}",
-                            part.id, part.n_out, part.stride
+                            state.shm.as_mut(),
+                            &format!("@@OMP PART {} {} {bytes} {}", part.id, part.n_out, part.stride),
+                            &part.data,
                         )?;
-                        if bytes > 0 {
-                            write_f32_le(writer, &part.data)?;
-                        }
                     }
                     for (idx, p) in out.probes.iter().enumerate() {
                         write!(writer, "@@OMP P {idx}")?;
@@ -592,13 +771,21 @@ fn handle_command<R: BufRead, W: Write>(
                     }
                     if let Some((w, h, payload)) = out.field {
                         let bytes = payload.len() * std::mem::size_of::<f32>();
-                        writeln!(writer, "@@OMP FIELD {w} {h} {bytes}")?;
-                        write_f32_le(writer, &payload)?;
+                        write_step_f32_payload(
+                            writer,
+                            state.shm.as_mut(),
+                            &format!("@@OMP FIELD {w} {h} {bytes}"),
+                            &payload,
+                        )?;
                     }
                     if let Some((w, h, d, payload)) = out.volume {
                         let bytes = payload.len() * std::mem::size_of::<f32>();
-                        writeln!(writer, "@@OMP VOLUME {w} {h} {d} {bytes}")?;
-                        write_f32_le(writer, &payload)?;
+                        write_step_f32_payload(
+                            writer,
+                            state.shm.as_mut(),
+                            &format!("@@OMP VOLUME {w} {h} {d} {bytes}"),
+                            &payload,
+                        )?;
                     }
                     writeln!(writer, "@@OMP END")?;
                 }
@@ -628,9 +815,25 @@ fn handle_command<R: BufRead, W: Write>(
         },
         "FILL" => {
             let geom = if tokens.len() >= 2 && tokens[1] == "mesh" {
-                read_mesh_or_poly_payload("FILL", "MESH", 9, reader)?
+                read_mesh_or_poly_payload(
+                    "FILL",
+                    "MESH",
+                    9,
+                    reader,
+                    state.shm.as_ref(),
+                    &mut state.pending_shm_in,
+                    &mut state.header_buf,
+                )?
             } else if tokens.len() >= 2 && tokens[1] == "poly" {
-                read_mesh_or_poly_payload("FILL", "POLY", 2, reader)?
+                read_mesh_or_poly_payload(
+                    "FILL",
+                    "POLY",
+                    2,
+                    reader,
+                    state.shm.as_ref(),
+                    &mut state.pending_shm_in,
+                    &mut state.header_buf,
+                )?
             } else {
                 Vec::new()
             };
@@ -696,7 +899,12 @@ fn handle_command<R: BufRead, W: Write>(
             if !(0..=100_000_000).contains(&n) {
                 return Err(FrameErr::Framing(format!("PSEED: bad count {}", tokens[2])));
             }
-            let payload = read_f32_payload(reader, (n as usize) * 3)?;
+            let payload = read_f32_payload_or_shm(
+                reader,
+                (n as usize) * 3,
+                state.shm.as_ref(),
+                &mut state.pending_shm_in,
+            )?;
             match engine.as_mut() {
                 None => write_err(writer, "PSEED needs INIT first")?,
                 Some(eng) => match eng.set_pseed(tokens, payload) {
@@ -740,7 +948,12 @@ fn handle_command<R: BufRead, W: Write>(
                     .ok_or_else(|| {
                         FrameErr::Framing("DEP_FIELD: grid dimensions overflow".to_string())
                     })?;
-                Some(read_f32_payload(reader, n_cells * 3)?)
+                Some(read_f32_payload_or_shm(
+                    reader,
+                    n_cells * 3,
+                    state.shm.as_ref(),
+                    &mut state.pending_shm_in,
+                )?)
             } else {
                 None
             };
@@ -765,36 +978,91 @@ fn read_mesh_or_poly_payload<R: BufRead>(
     keyword: &str,
     stride: usize,
     reader: &mut R,
+    shm: Option<&ShmChannel>,
+    pending_shm_in: &mut Option<(usize, usize)>,
+    header_buf: &mut Vec<u8>,
 ) -> Result<Vec<f32>, FrameErr> {
-    let mut header_buf = Vec::new();
-    let n = reader.read_until(b'\n', &mut header_buf)?;
-    if n == 0 {
-        return Err(FrameErr::Framing(format!("{cmd}: missing {keyword} line")));
+    loop {
+        header_buf.clear();
+        let n = reader.read_until(b'\n', header_buf)?;
+        if n == 0 {
+            return Err(FrameErr::Framing(format!("{cmd}: missing {keyword} line")));
+        }
+        let header = match std::str::from_utf8(header_buf) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(header_buf),
+        };
+        let h: Vec<&str> = header
+            .trim_end_matches(['\r', '\n'])
+            .split_whitespace()
+            .collect();
+        if h.first().copied() == Some("SHM") {
+            let desc = parse_shm_descriptor(&h, shm).map_err(FrameErr::Framing)?;
+            if pending_shm_in.is_some() {
+                return Err(FrameErr::Framing(format!(
+                    "{cmd}: duplicate SHM descriptor before {keyword}"
+                )));
+            }
+            *pending_shm_in = Some(desc);
+            continue;
+        }
+        if h.len() != 2 || h[0] != keyword {
+            return Err(FrameErr::Framing(format!(
+                "{cmd}: expected \"{keyword} <count>\", got \"{}\"",
+                header.trim()
+            )));
+        }
+        let Ok(count) = h[1].parse::<i64>() else {
+            return Err(FrameErr::Framing(format!(
+                "{cmd}: bad {keyword} count {}",
+                h[1]
+            )));
+        };
+        if !(0..=50_000_000).contains(&count) {
+            return Err(FrameErr::Framing(format!(
+                "{cmd}: bad {keyword} count {}",
+                h[1]
+            )));
+        }
+        return read_f32_payload_or_shm(reader, (count as usize) * stride, shm, pending_shm_in);
     }
-    let header = String::from_utf8_lossy(&header_buf);
-    let h: Vec<&str> = header
-        .trim_end_matches(['\r', '\n'])
-        .split_whitespace()
-        .collect();
-    if h.len() != 2 || h[0] != keyword {
-        return Err(FrameErr::Framing(format!(
-            "{cmd}: expected \"{keyword} <count>\", got \"{}\"",
-            header.trim()
-        )));
+}
+
+fn read_f32_payload_or_shm<R: BufRead>(
+    reader: &mut R,
+    count: usize,
+    shm: Option<&ShmChannel>,
+    pending_shm_in: &mut Option<(usize, usize)>,
+) -> Result<Vec<f32>, FrameErr> {
+    if let Some((offset, bytes)) = pending_shm_in.take() {
+        let ch = shm.ok_or_else(|| {
+            FrameErr::Framing("SHM: shared-memory channel is not attached".to_string())
+        })?;
+        return ch
+            .read_rx_f32(offset, bytes, count)
+            .map_err(FrameErr::Framing);
     }
-    let Ok(count) = h[1].parse::<i64>() else {
-        return Err(FrameErr::Framing(format!(
-            "{cmd}: bad {keyword} count {}",
-            h[1]
-        )));
-    };
-    if !(0..=50_000_000).contains(&count) {
-        return Err(FrameErr::Framing(format!(
-            "{cmd}: bad {keyword} count {}",
-            h[1]
-        )));
+    read_f32_payload(reader, count)
+}
+
+fn write_step_f32_payload<W: Write>(
+    writer: &mut W,
+    shm: Option<&mut ShmChannel>,
+    header_line: &str,
+    data: &[f32],
+) -> io::Result<()> {
+    if let Some(ch) = shm
+        && let Some((offset, bytes)) = ch.write_tx_f32(data)
+    {
+        writeln!(writer, "@@OMP SHM {offset} {bytes}")?;
+        writeln!(writer, "{header_line}")?;
+        return Ok(());
     }
-    read_f32_payload(reader, (count as usize) * stride)
+    writeln!(writer, "{header_line}")?;
+    if !data.is_empty() {
+        write_f32_le(writer, data)?;
+    }
+    Ok(())
 }
 
 fn read_f32_payload<R: BufRead>(reader: &mut R, count: usize) -> Result<Vec<f32>, FrameErr> {
@@ -847,26 +1115,42 @@ fn write_f32_le<W: Write>(writer: &mut W, data: &[f32]) -> io::Result<()> {
     }
 }
 
-#[inline]
-fn fmt_f32(v: f32) -> String {
-    if v.is_nan() {
-        "nan".to_string()
-    } else if v == 0.0 {
-        "0".to_string()
-    } else {
-        format!("{v}")
+struct FmtF32(f32);
+
+impl fmt::Display for FmtF32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_nan() {
+            f.write_str("nan")
+        } else if self.0 == 0.0 {
+            f.write_str("0")
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
+struct FmtF64(f64);
+
+impl fmt::Display for FmtF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_nan() {
+            f.write_str("nan")
+        } else if self.0 == 0.0 {
+            f.write_str("0")
+        } else {
+            write!(f, "{}", self.0)
+        }
     }
 }
 
 #[inline]
-fn fmt_f64(v: f64) -> String {
-    if v.is_nan() {
-        "nan".to_string()
-    } else if v == 0.0 {
-        "0".to_string()
-    } else {
-        format!("{v}")
-    }
+fn fmt_f32(v: f32) -> FmtF32 {
+    FmtF32(v)
+}
+
+#[inline]
+fn fmt_f64(v: f64) -> FmtF64 {
+    FmtF64(v)
 }
 
 pub fn format_hello(version: &str, runtimes: &str) -> String {
@@ -874,7 +1158,7 @@ pub fn format_hello(version: &str, runtimes: &str) -> String {
         "@@OMP HELLO proto=3 engine=omp-lbm/{version} runtimes={runtimes} \
          lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
          volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
-         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1"
+         frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1 shm=1"
     )
 }
 
@@ -1064,5 +1348,85 @@ mod tests {
         assert!(lines[5].starts_with("@@OMP HELLO "));
         assert_eq!(lines[6], "@@OMP END");
         assert_eq!(lines.len(), 7);
+    }
+
+    #[test]
+    fn protocol_shm_attach_bulk_input_and_step_output_roundtrip() {
+        use crate::shm::{MIN_SHM_TOTAL_BYTES, ShmChannel};
+
+        let (mut host_shm, path) = ShmChannel::create(MIN_SHM_TOTAL_BYTES).expect("create shm");
+        let total = host_shm.total_bytes();
+        let half = host_shm.half_bytes();
+
+        // Populate Region A with 500 probe coordinates (1500 f32 = 6000 B >= 4 KB)
+        // and 200 triangles (1800 f32 = 7200 B) after it.
+        let probes: Vec<f32> = (0..1500).map(|i| i as f32 * 0.5).collect();
+        let bytes_probes = host_shm.write_rx_f32_for_test(0, &probes);
+        let mesh: Vec<f32> = (0..1800).map(|i| i as f32 * -0.25).collect();
+        let mesh_off = 6016usize; // 16-byte aligned past 6000
+        let bytes_mesh = host_shm.write_rx_f32_for_test(mesh_off, &mesh);
+
+        let script = format!(
+            "HELLO\n\
+             SHM_ATTACH {total} {}\n\
+             SHM 0 {bytes_probes}\n\
+             PROBES 500\n\
+             OBJECT 1 mesh 0\n\
+             SHM {mesh_off} {bytes_mesh}\n\
+             MESH 200\n\
+             QUIT\n",
+            path.display()
+        );
+        let mut out = Vec::new();
+        run_loop(Cursor::new(script.as_bytes()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("shm=1"));
+        assert_eq!(lines[1], "@@OMP END");
+        assert_eq!(lines[2], format!("@@OMP SHM OK {half}"));
+        assert_eq!(lines[3], "@@OMP END");
+        // Both PROBES and OBJECT consumed their SHM payloads cleanly before reporting needs INIT
+        assert_eq!(lines[4], "@@OMP ERR PROBES needs INIT first");
+        assert_eq!(lines[5], "@@OMP ERR OBJECT needs INIT first");
+        assert_eq!(lines.len(), 6);
+
+        // Verify Helper -> Host Region B emission via write_step_f32_payload:
+        // small payload stays inline on pipe, large payload emits @@OMP SHM <off> <len> header.
+        let mut helper_shm = ShmChannel::open(&path, total).expect("open shm");
+        let small = vec![1.25_f32; 8];
+        let mut wire_small = Vec::new();
+        write_step_f32_payload(
+            &mut wire_small,
+            Some(&mut helper_shm),
+            "@@OMP FIELD 2 2 32",
+            &small,
+        )
+        .unwrap();
+        assert!(wire_small.starts_with(b"@@OMP FIELD 2 2 32\n"));
+        assert_eq!(wire_small.len(), "@@OMP FIELD 2 2 32\n".len() + 32);
+
+        let big: Vec<f32> = (0..2048).map(|i| i as f32 * 0.125).collect();
+        let mut wire_big = Vec::new();
+        write_step_f32_payload(
+            &mut wire_big,
+            Some(&mut helper_shm),
+            "@@OMP FIELD 32 16 8192",
+            &big,
+        )
+        .unwrap();
+        let big_text = String::from_utf8(wire_big).unwrap();
+        let big_lines: Vec<&str> = big_text.lines().collect();
+        assert_eq!(big_lines, vec!["@@OMP SHM 0 8192", "@@OMP FIELD 32 16 8192"]);
+        assert_eq!(host_shm.read_tx_f32_for_test(0, 8192), big);
+    }
+
+    #[test]
+    fn protocol_shm_without_attach_returns_framing_error() {
+        let input = b"SHM 0 4096\nPROBES 341\n";
+        let mut out = Vec::new();
+        let err = run_loop(Cursor::new(&input[..]), &mut out).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("shared-memory channel is not attached"));
     }
 }

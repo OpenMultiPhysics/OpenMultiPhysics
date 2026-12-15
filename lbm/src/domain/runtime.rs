@@ -49,11 +49,11 @@ use crate::kernels::core::{
     mhd_mean_u_groups,
 };
 use crate::kernels::freesurf::{
-    fs_metrics_groups, launch_fs_collide_and_stream_opts_sub, launch_fs_collide_and_stream_sub,
-    launch_fs_convert_mark_sub, launch_fs_curvature_contact_sub, launch_fs_curvature_sub,
-    launch_fs_finalize_sub, launch_fs_mass_flux_wall_sub, launch_fs_mass_redist_sub,
-    launch_fs_metrics_sub, launch_fs_repair_demote_and_init_sub, launch_fs_repair_flags_sub,
-    launch_fs_wave_bc_sub, sum_fs_metrics_partials,
+    fs_metrics_groups, launch_fs_collide_and_stream_sub,
+    launch_fs_collide_stream_and_mark_opts_sub, launch_fs_curvature_contact_sub,
+    launch_fs_curvature_sub, launch_fs_finalize_sub, launch_fs_mass_flux_wall_sub,
+    launch_fs_mass_redist_sub, launch_fs_metrics_sub, launch_fs_repair_demote_and_init_sub,
+    launch_fs_repair_flags_sub, launch_fs_wave_bc_sub, sum_fs_metrics_partials,
 };
 use crate::kernels::omp_ibm::{
     IbmKinematicsCfg, launch_ibm_enclosed_sub, launch_ibm_force_sub, launch_ibm_spread_sub,
@@ -1099,6 +1099,10 @@ impl MultiDomainRuntime {
             }
             self.sync_all_clients(clients)?;
         }
+        let part_w = self.grid.halo_width.min(2);
+        self.swap_flags_halo(clients, part_w)?;
+        self.swap_rho_halo(clients, part_w)?;
+        self.swap_u_halo(clients, part_w)?;
         Ok(())
     }
 
@@ -1334,8 +1338,8 @@ impl MultiDomainRuntime {
                     sub.ibox,
                 );
             })?;
-            run_kernel("launch_fs_collide_and_stream_opts_sub", || {
-                launch_fs_collide_and_stream_opts_sub(
+            run_kernel("launch_fs_collide_stream_and_mark_opts_sub", || {
+                launch_fs_collide_stream_and_mark_opts_sub(
                     client,
                     sub_cfg,
                     t_cur,
@@ -1346,6 +1350,8 @@ impl MultiDomainRuntime {
                     &sub.u,
                     &sub.f_field,
                     &fs.kappa,
+                    &fs.mass,
+                    &fs.fs_mark,
                     rheo,
                     porous,
                     sub.ibox,
@@ -1355,22 +1361,6 @@ impl MultiDomainRuntime {
         self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, false, t_cur + 1)?;
         self.swap_rho_halo(clients, 1)?;
         self.swap_u_halo(clients, 1)?;
-
-        for sub in &self.subs {
-            let client = &clients[sub.spec.device_slot];
-            let fs = sub.fs.as_ref().expect("fs buffers");
-            run_kernel("launch_fs_convert_mark_sub", || {
-                launch_fs_convert_mark_sub(
-                    client,
-                    sub.ccfg,
-                    &sub.flags,
-                    &fs.mass,
-                    &sub.rho,
-                    &fs.fs_mark,
-                    sub.ibox,
-                );
-            })?;
-        }
         self.swap_fs_mark_halo(clients, 1)?;
 
         for sub in &self.subs {
@@ -5339,6 +5329,7 @@ impl MultiDomainRuntime {
         beta: f32,
         thermal: bool,
         fs: bool,
+        frozen: bool,
         has_moving_thermal: bool,
         t_now: u64,
         faces: &[FaceConfig; 6],
@@ -5347,7 +5338,8 @@ impl MultiDomainRuntime {
         if particles.is_empty() {
             return Ok(());
         }
-        if !fs {
+        let part_w = self.grid.halo_width.min(2);
+        if !fs && !frozen {
             self.post_step_update(
                 clients,
                 cfg,
@@ -5359,11 +5351,14 @@ impl MultiDomainRuntime {
                 false,
                 true,
             )?;
+            self.swap_flags_halo(clients, part_w)?;
+            self.swap_rho_halo(clients, part_w)?;
+            self.swap_u_halo(clients, part_w)?;
+        } else if fs {
+            self.swap_flags_halo(clients, part_w)?;
+            self.swap_rho_halo(clients, part_w)?;
+            self.swap_u_halo(clients, part_w)?;
         }
-        let part_w = self.grid.halo_width.min(2);
-        self.swap_flags_halo(clients, part_w)?;
-        self.swap_rho_halo(clients, part_w)?;
-        self.swap_u_halo(clients, part_w)?;
 
         let pmask = periodic_mask_for(faces);
         let split_mask = self.split_mask;

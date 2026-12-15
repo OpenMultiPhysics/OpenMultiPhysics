@@ -942,27 +942,29 @@ pub fn launch_sc_bflux(
     );
 }
 
-/// Updates `mcell` over interior box `ibox` and returns the interior maximum positivity rate
-/// `(2 * sum_out J_i + sum_axes D) / M`.
+/// Enqueues `sc_mass_kernel` over interior box `ibox`, updating `mcell` on device and accumulating
+/// the maximum positivity rate bits into caller-managed `cmax_handle` (reset to `0` first) without
+/// forcing a blocking CPU-GPU sync.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_sc_mass_sub(
+pub fn enqueue_sc_mass_sub(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
     fi: &Handle,
     flags: &Handle,
     mcell: &Handle,
+    cmax_handle: &Handle,
     d_max: f32,
     sid: &Handle,
     tab: &Handle,
     tab_len: usize,
     ns: u32,
     ibox: InteriorBox,
-) -> Result<f32, String> {
+) {
     let n_cells = cfg.cells();
     let n_sub = ibox.cells();
     if n_cells == 0 || n_sub == 0 {
-        return Ok(0.0);
+        return;
     }
     debug_assert!(
         ibox.hx + ibox.inx <= cfg.nx
@@ -975,7 +977,7 @@ pub fn launch_sc_mass_sub(
         && ibox.inx == cfg.nx
         && ibox.iny == cfg.ny
         && ibox.inz == cfg.nz);
-    let cmax_handle = HostStaging::upload_slice(client, &[0_u32]);
+    HostStaging::write_bytes(client, cmax_handle, bytemuck::cast_slice(&[0_u32]));
     let n_groups = (n_sub as u32)
         .div_ceil(SC_MASS_WORKGROUP)
         .clamp(1, SC_MASS_MAX_GROUPS);
@@ -1043,8 +1045,79 @@ pub fn launch_sc_mass_sub(
             );
         }
     }
+}
 
-    HostStaging::sync(client)?;
+/// Non-blocking full-grid version of [`enqueue_sc_mass_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_sc_mass(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    mcell: &Handle,
+    cmax_handle: &Handle,
+    d_max: f32,
+    sid: &Handle,
+    tab: &Handle,
+    tab_len: usize,
+    ns: u32,
+) {
+    enqueue_sc_mass_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        mcell,
+        cmax_handle,
+        d_max,
+        sid,
+        tab,
+        tab_len,
+        ns,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
+}
+
+/// Updates `mcell` over interior box `ibox` and returns the interior maximum positivity rate
+/// `(2 * sum_out J_i + sum_axes D) / M`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_sc_mass_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    mcell: &Handle,
+    d_max: f32,
+    sid: &Handle,
+    tab: &Handle,
+    tab_len: usize,
+    ns: u32,
+    ibox: InteriorBox,
+) -> Result<f32, String> {
+    let n_cells = cfg.cells();
+    let n_sub = ibox.cells();
+    if n_cells == 0 || n_sub == 0 {
+        return Ok(0.0);
+    }
+    let cmax_handle = HostStaging::upload_slice(client, &[0_u32]);
+    enqueue_sc_mass_sub(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        mcell,
+        &cmax_handle,
+        d_max,
+        sid,
+        tab,
+        tab_len,
+        ns,
+        ibox,
+    );
     let bits_vec = HostStaging::read_typed::<u32>(client, cmax_handle)?;
     let bits = bits_vec.first().copied().unwrap_or(0);
     Ok(f32::from_bits(bits))

@@ -3197,6 +3197,630 @@ pub fn launch_scatter_f32(
     }
 }
 
+const HEAT_SUM_WORKGROUP: u32 = 256;
+const HEAT_SUM_MAX_GROUPS: u32 = 256;
+
+/// Returns the number of workgroups (and output `f32` partials) used by [`enqueue_thermal_heat_sum`].
+#[inline]
+pub fn thermal_heat_sum_groups(n_cells: usize) -> u32 {
+    if n_cells == 0 {
+        0
+    } else {
+        (n_cells as u32)
+            .div_ceil(HEAT_SUM_WORKGROUP)
+            .clamp(1, HEAT_SUM_MAX_GROUPS)
+    }
+}
+
+/// GPU workgroup reduction of `HEAT = sum(T - 1.0)` over all non-`CELL_SOLID`, non-`CELL_EQUIL`
+/// cells, writing 1 `f32` partial per workgroup into `out_partials`.
+#[cube(launch_unchecked)]
+pub fn thermal_heat_sum_kernel(
+    flags: &[u32],
+    temp: &[f32],
+    out_partials: &mut [f32],
+) {
+    let n_cells = flags.len();
+    let total_threads = CUBE_COUNT * (comptime!(HEAT_SUM_WORKGROUP as usize));
+    let mut sum = 0.0_f32;
+    let mut tid = ABSOLUTE_POS;
+    while tid < n_cells {
+        let bo = flags[tid] & comptime!(MASK_BOUNDARY);
+        if bo != comptime!(CELL_SOLID) && bo != comptime!(CELL_EQUIL) {
+            sum += temp[tid] - 1.0_f32;
+        }
+        tid += total_threads;
+    }
+
+    comptime!(assert_eq!(HEAT_SUM_WORKGROUP, 256));
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+    let upos = UNIT_POS as usize;
+    shared[upos] = sum;
+    sync_cube();
+
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            shared[upos] += shared[upos + stride];
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+
+    if UNIT_POS == 0u32 {
+        let group_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+        out_partials[group_id] = shared[0usize];
+    }
+}
+
+/// Enqueues `thermal_heat_sum_kernel` into caller-managed `out_partials` (length >= `thermal_heat_sum_groups(n_cells)`).
+pub fn enqueue_thermal_heat_sum(
+    client: &Client,
+    n_cells: usize,
+    flags: &Handle,
+    temp: &Handle,
+    out_partials: &Handle,
+) -> u32 {
+    let n_groups = thermal_heat_sum_groups(n_cells);
+    if n_groups == 0 {
+        return 0;
+    }
+    unsafe {
+        thermal_heat_sum_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n_groups, 1, 1),
+            CubeDim::new_1d(HEAT_SUM_WORKGROUP),
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(temp.clone(), n_cells),
+            BufferArg::from_raw_parts(out_partials.clone(), n_groups as usize),
+        );
+    }
+    n_groups
+}
+
+const OUTPUT_FILTER_WORKGROUP: u32 = 128;
+
+/// GPU 2D `SLICE` (`FIELD`) box-filter kernel matching `build_field_payload_ext` plane order:
+/// `[u_a, u_b, u_n, rho, T, solid, Y_0..Y_{ns-1}, (phi)]`, each plane `w * h` row-major (`j * w + i`).
+/// Eliminates full-3D-grid GPU->CPU readbacks on visualization frames.
+#[cube(launch_unchecked)]
+pub fn slice_box_filter_kernel(
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    t_buf: &[f32],
+    sc_buf: &[f32],
+    phi_buf: &[f32],
+    out: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    axis_code: u32,
+    slice_k: u32,
+    w: u32,
+    h: u32,
+    has_t: u32,
+    has_sc: u32,
+    has_phi: u32,
+    sc_ns: u32,
+    sc_nt: u32,
+) {
+    let o_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(OUTPUT_FILTER_WORKGROUP)
+        + UNIT_POS;
+    let np_u32 = w * h;
+    if o_u32 >= np_u32 {
+        terminate!();
+    }
+    let o = o_u32 as usize;
+    let np = np_u32 as usize;
+    let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let k_u = slice_k as usize;
+
+    let j = o_u32 / w;
+    let i = o_u32 - j * w;
+    let pa = if axis_code == 2u32 {
+        nx
+    } else if axis_code == 1u32 {
+        nx
+    } else {
+        ny
+    };
+    let pb = if axis_code == 2u32 { ny } else { nz };
+
+    let a0 = (i * pa) / w;
+    let a1 = ((i + 1u32) * pa) / w;
+    let b0 = (j * pb) / h;
+    let b1 = ((j + 1u32) * pb) / h;
+
+    let ny_spec = if has_sc != 0u32 { sc_ns as usize } else { 0usize };
+    let mut f0 = 0.0_f32;
+    let mut f1 = 0.0_f32;
+    let mut f2 = 0.0_f32;
+    let mut f3 = 0.0_f32;
+    let mut f4 = 0.0_f32;
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut t_all = 0.0_f32;
+    let mut phi_sum = 0.0_f32;
+    let mut nf = 0u32;
+    let mut ns = 0u32;
+
+    let mut yf = Array::<f32>::new(16usize);
+    let mut ya = Array::<f32>::new(16usize);
+    if ny_spec > 0usize {
+        let mut q = 0usize;
+        while q < ny_spec {
+            yf[q] = 0.0_f32;
+            ya[q] = 0.0_f32;
+            q += 1usize;
+        }
+    }
+
+    let mut b = b0;
+    while b < b1 {
+        let b_u = b as usize;
+        let mut a = a0;
+        while a < a1 {
+            let a_u = a as usize;
+            let n = if axis_code == 2u32 {
+                (k_u * ny_u + b_u) * nx_u + a_u
+            } else if axis_code == 1u32 {
+                (b_u * ny_u + k_u) * nx_u + a_u
+            } else {
+                (b_u * ny_u + a_u) * nx_u + k_u
+            };
+
+            let ux = u[n];
+            let uy = u[n_cells + n];
+            let uz = u[2usize * n_cells + n];
+            let ua = if axis_code == 0u32 { uy } else { ux };
+            let ub = if axis_code == 2u32 { uy } else { uz };
+            let un = if axis_code == 2u32 {
+                uz
+            } else if axis_code == 1u32 {
+                uy
+            } else {
+                ux
+            };
+
+            let mut tn = 1.0_f32;
+            if has_t != 0u32 {
+                tn = t_buf[n];
+            } else if has_sc != 0u32 && sc_nt != 0u32 {
+                tn = 1.0_f32 + sc_buf[(sc_ns as usize) * n_cells + n];
+            }
+            t_all += tn;
+
+            let solid = (flags[n] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID);
+            if ny_spec > 0usize {
+                let mut q = 0usize;
+                while q < ny_spec {
+                    let yv = sc_buf[q * n_cells + n];
+                    ya[q] += yv;
+                    if !solid {
+                        yf[q] += yv;
+                    }
+                    q += 1usize;
+                }
+            }
+            if solid {
+                ns += 1u32;
+                s0 += ua;
+                s1 += ub;
+                s2 += un;
+            } else {
+                nf += 1u32;
+                f0 += ua;
+                f1 += ub;
+                f2 += un;
+                f3 += rho[n];
+                f4 += tn;
+                if has_phi != 0u32 {
+                    phi_sum += phi_buf[n];
+                }
+            }
+            a += 1u32;
+        }
+        b += 1u32;
+    }
+
+    let nc = nf + ns;
+    if nf > 0u32 {
+        let inv = 1.0_f32 / (nf as f32);
+        out[o] = f0 * inv;
+        out[np + o] = f1 * inv;
+        out[2usize * np + o] = f2 * inv;
+        out[3usize * np + o] = f3 * inv;
+        out[4usize * np + o] = f4 * inv;
+        if ny_spec > 0usize {
+            let mut q = 0usize;
+            while q < ny_spec {
+                out[(6usize + q) * np + o] = yf[q] * inv;
+                q += 1usize;
+            }
+        }
+        if has_phi != 0u32 {
+            out[(6usize + ny_spec) * np + o] = phi_sum * inv;
+        }
+    } else if ns > 0u32 {
+        let inv = 1.0_f32 / (ns as f32);
+        out[o] = s0 * inv;
+        out[np + o] = s1 * inv;
+        out[2usize * np + o] = s2 * inv;
+        out[3usize * np + o] = 1.0_f32;
+        out[4usize * np + o] = t_all * inv;
+        if ny_spec > 0usize {
+            let mut q = 0usize;
+            while q < ny_spec {
+                out[(6usize + q) * np + o] = ya[q] * inv;
+                q += 1usize;
+            }
+        }
+        if has_phi != 0u32 {
+            out[(6usize + ny_spec) * np + o] = 0.0_f32;
+        }
+    } else {
+        out[o] = 0.0_f32;
+        out[np + o] = 0.0_f32;
+        out[2usize * np + o] = 0.0_f32;
+        out[3usize * np + o] = 0.0_f32;
+        out[4usize * np + o] = 0.0_f32;
+        if ny_spec > 0usize {
+            let mut q = 0usize;
+            while q < ny_spec {
+                out[(6usize + q) * np + o] = 0.0_f32;
+                q += 1usize;
+            }
+        }
+        if has_phi != 0u32 {
+            out[(6usize + ny_spec) * np + o] = 0.0_f32;
+        }
+    }
+    out[5usize * np + o] = if nc > 0u32 {
+        (ns as f32) / (nc as f32)
+    } else {
+        0.0_f32
+    };
+}
+
+/// GPU 3D `VOLUME` box-filter kernel matching `build_volume_payload_ext` plane order:
+/// `[u_x, u_y, u_z, rho, T, solid, Y_0..Y_{ns-1}, (phi)]`, each volume `w * h * d` (`x` fastest).
+/// Eliminates full-3D-grid GPU->CPU readbacks on volume frames.
+#[cube(launch_unchecked)]
+pub fn volume_box_filter_kernel(
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    t_buf: &[f32],
+    sc_buf: &[f32],
+    phi_buf: &[f32],
+    out: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    has_t: u32,
+    has_sc: u32,
+    has_phi: u32,
+    sc_ns: u32,
+    sc_nt: u32,
+) {
+    let o_u32 = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * comptime!(OUTPUT_FILTER_WORKGROUP)
+        + UNIT_POS;
+    let np_u32 = w * h * d;
+    if o_u32 >= np_u32 {
+        terminate!();
+    }
+    let o = o_u32 as usize;
+    let np = np_u32 as usize;
+    let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+
+    let wh = w * h;
+    let k = o_u32 / wh;
+    let rem = o_u32 - k * wh;
+    let j = rem / w;
+    let i = rem - j * w;
+
+    let x0 = (i * nx) / w;
+    let x1 = ((i + 1u32) * nx) / w;
+    let y0 = (j * ny) / h;
+    let y1 = ((j + 1u32) * ny) / h;
+    let z0 = (k * nz) / d;
+    let z1 = ((k + 1u32) * nz) / d;
+
+    let ny_spec = if has_sc != 0u32 { sc_ns as usize } else { 0usize };
+    let mut f0 = 0.0_f32;
+    let mut f1 = 0.0_f32;
+    let mut f2 = 0.0_f32;
+    let mut f3 = 0.0_f32;
+    let mut f4 = 0.0_f32;
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut t_all = 0.0_f32;
+    let mut phi_sum = 0.0_f32;
+    let mut nf = 0u32;
+    let mut ns = 0u32;
+
+    let mut yf = Array::<f32>::new(16usize);
+    let mut ya = Array::<f32>::new(16usize);
+    if ny_spec > 0usize {
+        let mut q = 0usize;
+        while q < ny_spec {
+            yf[q] = 0.0_f32;
+            ya[q] = 0.0_f32;
+            q += 1usize;
+        }
+    }
+
+    let mut z = z0;
+    while z < z1 {
+        let z_off = (z as usize) * ny_u;
+        let mut y = y0;
+        while y < y1 {
+            let y_off = (z_off + (y as usize)) * nx_u;
+            let mut x = x0;
+            while x < x1 {
+                let n = y_off + (x as usize);
+                let mut tn = 1.0_f32;
+                if has_t != 0u32 {
+                    tn = t_buf[n];
+                } else if has_sc != 0u32 && sc_nt != 0u32 {
+                    tn = 1.0_f32 + sc_buf[(sc_ns as usize) * n_cells + n];
+                }
+                t_all += tn;
+
+                let solid = (flags[n] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID);
+                if ny_spec > 0usize {
+                    let mut q = 0usize;
+                    while q < ny_spec {
+                        let yv = sc_buf[q * n_cells + n];
+                        ya[q] += yv;
+                        if !solid {
+                            yf[q] += yv;
+                        }
+                        q += 1usize;
+                    }
+                }
+                if solid {
+                    ns += 1u32;
+                    s0 += u[n];
+                    s1 += u[n_cells + n];
+                    s2 += u[2usize * n_cells + n];
+                } else {
+                    nf += 1u32;
+                    f0 += u[n];
+                    f1 += u[n_cells + n];
+                    f2 += u[2usize * n_cells + n];
+                    f3 += rho[n];
+                    f4 += tn;
+                    if has_phi != 0u32 {
+                        phi_sum += phi_buf[n];
+                    }
+                }
+                x += 1u32;
+            }
+            y += 1u32;
+        }
+        z += 1u32;
+    }
+
+    let nc = nf + ns;
+    if nf > 0u32 {
+        let inv = 1.0_f32 / (nf as f32);
+        out[o] = f0 * inv;
+        out[np + o] = f1 * inv;
+        out[2usize * np + o] = f2 * inv;
+        out[3usize * np + o] = f3 * inv;
+        out[4usize * np + o] = f4 * inv;
+        if ny_spec > 0usize {
+            let mut q = 0usize;
+            while q < ny_spec {
+                out[(6usize + q) * np + o] = yf[q] * inv;
+                q += 1usize;
+            }
+        }
+        if has_phi != 0u32 {
+            out[(6usize + ny_spec) * np + o] = phi_sum * inv;
+        }
+    } else if ns > 0u32 {
+        let inv = 1.0_f32 / (ns as f32);
+        out[o] = s0 * inv;
+        out[np + o] = s1 * inv;
+        out[2usize * np + o] = s2 * inv;
+        out[3usize * np + o] = 1.0_f32;
+        out[4usize * np + o] = t_all * inv;
+        if ny_spec > 0usize {
+            let mut q = 0usize;
+            while q < ny_spec {
+                out[(6usize + q) * np + o] = ya[q] * inv;
+                q += 1usize;
+            }
+        }
+        if has_phi != 0u32 {
+            out[(6usize + ny_spec) * np + o] = 0.0_f32;
+        }
+    } else {
+        out[o] = 0.0_f32;
+        out[np + o] = 0.0_f32;
+        out[2usize * np + o] = 0.0_f32;
+        out[3usize * np + o] = 0.0_f32;
+        out[4usize * np + o] = 0.0_f32;
+        if ny_spec > 0usize {
+            let mut q = 0usize;
+            while q < ny_spec {
+                out[(6usize + q) * np + o] = 0.0_f32;
+                q += 1usize;
+            }
+        }
+        if has_phi != 0u32 {
+            out[(6usize + ny_spec) * np + o] = 0.0_f32;
+        }
+    }
+    out[5usize * np + o] = if nc > 0u32 {
+        (ns as f32) / (nc as f32)
+    } else {
+        0.0_f32
+    };
+}
+
+#[inline]
+fn linear_grid_dispatch_128(n_elems: u32) -> (CubeCount, CubeDim) {
+    let groups = n_elems.div_ceil(OUTPUT_FILTER_WORKGROUP).max(1);
+    let gx = groups.min(65535);
+    let gy = groups.div_ceil(gx);
+    (
+        CubeCount::Static(gx, gy, 1),
+        CubeDim::new_1d(OUTPUT_FILTER_WORKGROUP),
+    )
+}
+
+/// Launches `slice_box_filter_kernel` into `out` (`(6 + ny_spec + has_phi) * w * h` floats).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_slice_box_filter(
+    client: &Client,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    axis: char,
+    slice_k: u32,
+    w: u32,
+    h: u32,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    t_buf: Option<&Handle>,
+    sc_buf: Option<&Handle>,
+    phi_buf: Option<&Handle>,
+    sc_ns: u32,
+    sc_nt: u32,
+    out: &Handle,
+) {
+    let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let np = (w as usize) * (h as usize);
+    if n_cells == 0 || np == 0 {
+        return;
+    }
+    let axis_code: u32 = match axis {
+        'x' => 0,
+        'y' => 1,
+        _ => 2,
+    };
+    let has_t = u32::from(t_buf.is_some());
+    let has_sc = u32::from(sc_buf.is_some());
+    let has_phi = u32::from(phi_buf.is_some());
+    let ny_spec = if sc_buf.is_some() { sc_ns as usize } else { 0 };
+    let n_planes = 6 + ny_spec + (has_phi as usize);
+    let t_h = t_buf.unwrap_or(rho);
+    let sc_h = sc_buf.unwrap_or(rho);
+    let phi_h = phi_buf.unwrap_or(rho);
+    let sc_len = if sc_buf.is_some() {
+        ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells
+    } else {
+        n_cells
+    };
+    let (cube_count, cube_dim) = linear_grid_dispatch_128(np as u32);
+    unsafe {
+        slice_box_filter_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(rho.clone(), n_cells),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            BufferArg::from_raw_parts(t_h.clone(), n_cells),
+            BufferArg::from_raw_parts(sc_h.clone(), sc_len),
+            BufferArg::from_raw_parts(phi_h.clone(), n_cells),
+            BufferArg::from_raw_parts(out.clone(), n_planes * np),
+            nx,
+            ny,
+            nz,
+            axis_code,
+            slice_k,
+            w,
+            h,
+            has_t,
+            has_sc,
+            has_phi,
+            sc_ns,
+            sc_nt,
+        );
+    }
+}
+
+/// Launches `volume_box_filter_kernel` into `out` (`(6 + ny_spec + has_phi) * w * h * d` floats).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_volume_box_filter(
+    client: &Client,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    t_buf: Option<&Handle>,
+    sc_buf: Option<&Handle>,
+    phi_buf: Option<&Handle>,
+    sc_ns: u32,
+    sc_nt: u32,
+    out: &Handle,
+) {
+    let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let np = (w as usize) * (h as usize) * (d as usize);
+    if n_cells == 0 || np == 0 {
+        return;
+    }
+    let has_t = u32::from(t_buf.is_some());
+    let has_sc = u32::from(sc_buf.is_some());
+    let has_phi = u32::from(phi_buf.is_some());
+    let ny_spec = if sc_buf.is_some() { sc_ns as usize } else { 0 };
+    let n_planes = 6 + ny_spec + (has_phi as usize);
+    let t_h = t_buf.unwrap_or(rho);
+    let sc_h = sc_buf.unwrap_or(rho);
+    let phi_h = phi_buf.unwrap_or(rho);
+    let sc_len = if sc_buf.is_some() {
+        ((sc_ns + u32::from(sc_nt != 0)).max(1) as usize) * n_cells
+    } else {
+        n_cells
+    };
+    let (cube_count, cube_dim) = linear_grid_dispatch_128(np as u32);
+    unsafe {
+        volume_box_filter_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(rho.clone(), n_cells),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
+            BufferArg::from_raw_parts(t_h.clone(), n_cells),
+            BufferArg::from_raw_parts(sc_h.clone(), sc_len),
+            BufferArg::from_raw_parts(phi_h.clone(), n_cells),
+            BufferArg::from_raw_parts(out.clone(), n_planes * np),
+            nx,
+            ny,
+            nz,
+            w,
+            h,
+            d,
+            has_t,
+            has_sc,
+            has_phi,
+            sc_ns,
+            sc_nt,
+        );
+    }
+}
+
 #[inline]
 fn decode_fi_host(fi_bytes: &[u8], idx: usize, fp16s: bool) -> f64 {
     if fp16s {

@@ -17,7 +17,7 @@ use cubecl::server::Handle;
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::LbmObject;
 use crate::host::probes::VForceSet;
-use crate::kernels::core::launch_copy_device_bytes;
+use crate::kernels::core::{launch_copy_device_bytes, launch_copy_u32};
 use crate::lattice::LatticeKind;
 
 const SAVE_MAGIC: &[u8; 8] = b"OMPLBMSV";
@@ -63,9 +63,13 @@ pub fn save_refusal(
 pub struct SavedIbmSet {
     pub n: u32,
     pub mode: u32,
+    /// Whether this marker set had active GPU buffers at `SAVE` time (even when `applied_mf`
+    /// is kept GPU-resident inside [`GpuShadowSnapshot`]).
+    pub allocated: bool,
     pub markers: Vec<f32>,
     /// Applied marker forces and positions on the device (`6 * n` floats: `fx, fy, fz, px, py, pz`),
-    /// empty when the set was uploaded before `START` (unallocated).
+    /// empty when the set was uploaded before `START` (unallocated) or when device buffers are
+    /// snapshotted on GPU inside [`GpuShadowSnapshot`].
     pub applied_mf: Vec<f32>,
     pub mean: Vec<f32>,
     pub c0: [f32; 3],
@@ -191,6 +195,34 @@ impl SavedDeviceSnapshot {
     }
 }
 
+/// GPU-resident shadow buffers for one `IBM` marker set (`mk` and `mf`).
+///
+/// Reused in place across `SAVE` / `RESTORE` cycles via asynchronous device-to-device copies,
+/// avoiding blocking GPU->CPU `read_typed` stalls on `SAVE` and CPU->GPU staging uploads on
+/// `RESTORE`.
+#[derive(Clone, Debug)]
+pub struct GpuShadowIbm {
+    pub nm: u32,
+    pub mk_words: usize,
+    pub mf_words: usize,
+    pub mk: Handle,
+    pub mf: Handle,
+}
+
+impl GpuShadowIbm {
+    /// Whether this shadow allocation can be reused in place for `(nm, mk_words, mf_words)`.
+    #[inline]
+    pub fn matches_layout(&self, nm: u32, mk_words: usize, mf_words: usize) -> bool {
+        self.nm == nm && self.mk_words == mk_words && self.mf_words == mf_words
+    }
+
+    /// Copies shadow `mk` and `mf` back into the live device handles asynchronously.
+    pub fn restore_to(&self, client: &Client, mk: &Handle, mf: &Handle) {
+        launch_copy_u32(client, &self.mk, mk, self.mk_words);
+        launch_copy_u32(client, &self.mf, mf, self.mf_words);
+    }
+}
+
 /// GPU-resident shadow buffers for zero-copy strong-coupling `SAVE` / `RESTORE`.
 ///
 /// Allocates shadow device buffers once per domain geometry/configuration and reuses them across
@@ -216,6 +248,7 @@ pub struct GpuShadowSnapshot {
     pub f_field: Handle,
     pub gi: Option<Handle>,
     pub temp: Option<Handle>,
+    pub ibms: BTreeMap<i32, GpuShadowIbm>,
 }
 
 impl GpuShadowSnapshot {
@@ -322,6 +355,7 @@ impl GpuShadowSnapshot {
                 f_field: client.empty(f_field_bytes.max(4)),
                 gi: has_gi.then(|| client.empty(gi_bytes.max(4))),
                 temp: has_temp.then(|| client.empty(temp_bytes.max(4))),
+                ibms: BTreeMap::new(),
             });
         }
         let dst = slot.as_ref().expect("shadow snapshot allocated");
@@ -363,6 +397,61 @@ impl GpuShadowSnapshot {
         if let (Some(src_t), Some(dst_t)) = (self.temp.as_ref(), temp) {
             launch_copy_device_bytes(client, src_t, dst_t, self.temp_bytes, false);
         }
+        Ok(())
+    }
+
+    /// Drops any IBM shadow entries whose id is no longer active.
+    pub fn retain_ibm_ids<F: FnMut(&i32) -> bool>(&mut self, mut keep: F) {
+        self.ibms.retain(|id, _| keep(id));
+    }
+
+    /// Captures one live IBM set's device `mk` and `mf` buffers into GPU-resident shadow buffers
+    /// via asynchronous device-to-device copies, reusing existing allocations when the size matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_ibm_set(
+        &mut self,
+        client: &Client,
+        id: i32,
+        nm: u32,
+        mk_words: usize,
+        mf_words: usize,
+        mk: &Handle,
+        mf: &Handle,
+    ) {
+        let needs_alloc = match self.ibms.get(&id) {
+            Some(s) => !s.matches_layout(nm, mk_words, mf_words),
+            None => true,
+        };
+        if needs_alloc {
+            self.ibms.insert(
+                id,
+                GpuShadowIbm {
+                    nm,
+                    mk_words,
+                    mf_words,
+                    mk: client.empty((mk_words * 4).max(4)),
+                    mf: client.empty((mf_words * 4).max(4)),
+                },
+            );
+        }
+        let dst = self.ibms.get(&id).expect("IBM shadow allocated");
+        launch_copy_u32(client, mk, &dst.mk, dst.mk_words);
+        launch_copy_u32(client, mf, &dst.mf, dst.mf_words);
+    }
+
+    /// Restores one IBM set's `mk` and `mf` device buffers from GPU-resident shadow buffers via
+    /// asynchronous device-to-device copies.
+    pub fn restore_ibm_set(
+        &self,
+        client: &Client,
+        id: i32,
+        mk: &Handle,
+        mf: &Handle,
+    ) -> Result<(), String> {
+        let Some(shadow) = self.ibms.get(&id) else {
+            return Err(format!("RESTORE: missing GPU IBM shadow buffers for set {id}"));
+        };
+        shadow.restore_to(client, mk, mf);
         Ok(())
     }
 }
@@ -421,7 +510,7 @@ impl SavedState {
             .map(|(id, n, active)| (id, (n, active)))
             .collect();
         for (&id, saved_set) in &self.ibm {
-            let expected_active = !saved_set.applied_mf.is_empty();
+            let expected_active = saved_set.allocated || !saved_set.applied_mf.is_empty();
             match ibm_map.get(&id) {
                 Some(&(cur_n, cur_active))
                     if cur_n == saved_set.n && cur_active == expected_active => {}
@@ -601,11 +690,13 @@ impl SavedState {
             let markers = cur.f32_vec()?;
             let applied_mf = cur.f32_vec()?;
             let mean = cur.f32_vec()?;
+            let allocated = !applied_mf.is_empty();
             ibm.insert(
                 id,
                 SavedIbmSet {
                     n,
                     mode,
+                    allocated,
                     markers,
                     applied_mf,
                     mean,
@@ -840,6 +931,7 @@ mod tests {
             SavedIbmSet {
                 n: 2,
                 mode: 4,
+                allocated: true,
                 markers: vec![1.0; 20],
                 applied_mf: vec![0.0; 12],
                 mean: vec![0.0; 10],
@@ -959,6 +1051,34 @@ mod tests {
             )
             .unwrap_err();
         assert!(err_part.contains("particle set 2"));
+
+        // GPU-shadow mode: `applied_mf` stays empty on host while `allocated == true`.
+        let mut gpu_shadow_state = decoded.clone();
+        gpu_shadow_state.ibm.get_mut(&0).unwrap().applied_mf.clear();
+        assert!(gpu_shadow_state
+            .validate_restore_parity(
+                8,
+                8,
+                1,
+                LatticeKind::D2Q9,
+                false,
+                false,
+                [(0, 2, true)],
+                [(2, 5)],
+            )
+            .is_ok());
+        assert!(gpu_shadow_state
+            .validate_restore_parity(
+                8,
+                8,
+                1,
+                LatticeKind::D2Q9,
+                false,
+                false,
+                [(0, 2, false)],
+                [(2, 5)],
+            )
+            .is_err());
     }
 
     #[test]

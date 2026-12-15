@@ -1427,3 +1427,193 @@ pub fn launch_add_uniform_force(
         );
     }
 }
+
+const FORCE_REDUCE_WORKGROUP: u32 = 128;
+
+/// Reduces per-cell accumulated hydrodynamic forces `(fx, fy, fz)` for `n_objs` objects into
+/// `out[obj * 6 .. +6] = [sum_fx, sum_fy, sum_fz, sum_tx, sum_ty, sum_tz]` on the GPU
+/// (1 workgroup per object). When `zero_after != 0`, clears `fx`, `fy`, `fz` in place after
+/// reading so resting-object accumulators need no host zero upload.
+#[cube(launch_unchecked)]
+pub fn force_reduce_objects_kernel(
+    cells: &[u32],
+    fx: &mut [f32],
+    fy: &mut [f32],
+    fz: &mut [f32],
+    obj_ranges: &[u32],
+    obj_centers: &[f32],
+    out: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    periodic_mask: u32,
+    zero_after: u32,
+) {
+    let obj_idx = CUBE_POS_X as usize;
+    let lid = UNIT_POS as usize;
+    let start = obj_ranges[obj_idx * 2usize] as usize;
+    let len = obj_ranges[obj_idx * 2usize + 1usize] as usize;
+    let end = start + len;
+
+    let c_ref_x = obj_centers[obj_idx * 3usize];
+    let c_ref_y = obj_centers[obj_idx * 3usize + 1usize];
+    let c_ref_z = obj_centers[obj_idx * 3usize + 2usize];
+
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nxy_u = nx_u * ny_u;
+    let nx_f = nx as f32;
+    let ny_f = ny as f32;
+    let nz_f = nz as f32;
+    let half_x = 0.5_f32 * nx_f;
+    let half_y = 0.5_f32 * ny_f;
+    let half_z = 0.5_f32 * nz_f;
+
+    let mut sfx = 0.0_f32;
+    let mut sfy = 0.0_f32;
+    let mut sfz = 0.0_f32;
+    let mut stx = 0.0_f32;
+    let mut sty = 0.0_f32;
+    let mut stz = 0.0_f32;
+
+    let mut k = start + lid;
+    while k < end {
+        let cell = cells[k] as usize;
+        let cz = cell / nxy_u;
+        let rem = cell - cz * nxy_u;
+        let cy = rem / nx_u;
+        let cx = rem - cy * nx_u;
+
+        let mut rx = (cx as f32) + 0.5_f32 - c_ref_x;
+        let mut ry = (cy as f32) + 0.5_f32 - c_ref_y;
+        let z_pos = if nz == 1u32 {
+            0.5_f32
+        } else {
+            (cz as f32) + 0.5_f32
+        };
+        let mut rz = z_pos - c_ref_z;
+
+        if (periodic_mask & 1u32) != 0u32 {
+            while rx > half_x {
+                rx -= nx_f;
+            }
+            while rx < -half_x {
+                rx += nx_f;
+            }
+        }
+        if (periodic_mask & 2u32) != 0u32 {
+            while ry > half_y {
+                ry -= ny_f;
+            }
+            while ry < -half_y {
+                ry += ny_f;
+            }
+        }
+        if nz > 1u32 && (periodic_mask & 4u32) != 0u32 {
+            while rz > half_z {
+                rz -= nz_f;
+            }
+            while rz < -half_z {
+                rz += nz_f;
+            }
+        }
+
+        let fxk = fx[k];
+        let fyk = fy[k];
+        let fzk = fz[k];
+        if zero_after != 0u32 {
+            fx[k] = 0.0_f32;
+            fy[k] = 0.0_f32;
+            fz[k] = 0.0_f32;
+        }
+
+        sfx += fxk;
+        sfy += fyk;
+        sfz += fzk;
+        stx += ry * fzk - rz * fyk;
+        sty += rz * fxk - rx * fzk;
+        stz += rx * fyk - ry * fxk;
+
+        k += comptime!(FORCE_REDUCE_WORKGROUP as usize);
+    }
+
+    comptime!(assert_eq!(FORCE_REDUCE_WORKGROUP, 128));
+    let mut red = Shared::<[f32]>::new_slice(768usize);
+    let base = lid * 6usize;
+    red[base] = sfx;
+    red[base + 1usize] = sfy;
+    red[base + 2usize] = sfz;
+    red[base + 3usize] = stx;
+    red[base + 4usize] = sty;
+    red[base + 5usize] = stz;
+    sync_cube();
+
+    let mut s = 64usize;
+    while s > 0usize {
+        if lid < s {
+            let ob = (lid + s) * 6usize;
+            red[base] += red[ob];
+            red[base + 1usize] += red[ob + 1usize];
+            red[base + 2usize] += red[ob + 2usize];
+            red[base + 3usize] += red[ob + 3usize];
+            red[base + 4usize] += red[ob + 4usize];
+            red[base + 5usize] += red[ob + 5usize];
+        }
+        sync_cube();
+        s /= 2usize;
+    }
+
+    if lid == 0usize {
+        let out_b = obj_idx * 6usize;
+        out[out_b] = red[0usize];
+        out[out_b + 1usize] = red[1usize];
+        out[out_b + 2usize] = red[2usize];
+        out[out_b + 3usize] = red[3usize];
+        out[out_b + 4usize] = red[4usize];
+        out[out_b + 5usize] = red[5usize];
+    }
+}
+
+/// Dispatches `force_reduce_objects_kernel` for `n_objs` objects into `out` (`6 * n_objs` floats).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_force_reduce_objects(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    cells: &Handle,
+    fx: &Handle,
+    fy: &Handle,
+    fz: &Handle,
+    buf_cap: usize,
+    obj_ranges: &Handle,
+    obj_centers: &Handle,
+    n_objs: u32,
+    out: &Handle,
+    periodic_mask: u32,
+    zero_after: bool,
+) {
+    if n_objs == 0 || buf_cap == 0 {
+        return;
+    }
+    let no = n_objs as usize;
+    let cube_count = CubeCount::Static(n_objs, 1, 1);
+    let cube_dim = CubeDim::new_1d(FORCE_REDUCE_WORKGROUP);
+    unsafe {
+        force_reduce_objects_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(cells.clone(), buf_cap),
+            BufferArg::from_raw_parts(fx.clone(), buf_cap),
+            BufferArg::from_raw_parts(fy.clone(), buf_cap),
+            BufferArg::from_raw_parts(fz.clone(), buf_cap),
+            BufferArg::from_raw_parts(obj_ranges.clone(), 2 * no),
+            BufferArg::from_raw_parts(obj_centers.clone(), 3 * no),
+            BufferArg::from_raw_parts(out.clone(), 6 * no),
+            cfg.nx,
+            cfg.ny,
+            cfg.nz,
+            periodic_mask,
+            u32::from(zero_after),
+        );
+    }
+}

@@ -70,6 +70,12 @@ pub struct ScalarsState {
     pub sid_dirty: bool,
     pub pending_steps: u64,
     pub sub_max: u32,
+    /// Last device-measured positivity rate `cmax` for non-blocking `sc_mass` substep planning.
+    pub cached_cmax: Option<f32>,
+    /// Number of initial synchronous `cmax` reads remaining before switching to cached planning.
+    pub cmax_sync_warmup: u32,
+    /// Whether `sc.cmax_buf` holds a fresh enqueued `sc_mass` reduction to read at end of `STEP`.
+    pub cmax_enqueued: bool,
 }
 
 impl Default for ScalarsState {
@@ -88,6 +94,9 @@ impl Default for ScalarsState {
             sid_dirty: true,
             pending_steps: 0,
             sub_max: 0,
+            cached_cmax: None,
+            cmax_sync_warmup: 2,
+            cmax_enqueued: false,
         }
     }
 }

@@ -13,6 +13,7 @@ fn print_usage() {
          Without options, runs the Protocol v3 binary-safe stdin/stdout command loop.\n\
          \n\
          OPTIONS:\n\
+         \t--fp16s             Default INIT distribution storage to FP16S unless fp= is given\n\
          \t--selftest          Run GPU kernel self-tests on all enumerated devices\n\
          \t--require-device    With --selftest, fail if zero compute devices are found\n\
          \t--version           Print version information and exit\n\
@@ -25,9 +26,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut selftest = false;
     let mut require_device = false;
+    let mut default_fp16s = false;
 
     for arg in &args {
         match arg.as_str() {
+            "--fp16s" => default_fp16s = true,
             "--selftest" => selftest = true,
             "--require-device" => require_device = true,
             "--version" | "-V" => {
@@ -61,7 +64,8 @@ fn main() -> ExitCode {
         };
     }
 
-    match lbm::protocol::run_stdio_loop() {
+    let opts = lbm::protocol::ProtocolOpts { default_fp16s };
+    match lbm::protocol::run_stdio_loop_with_opts(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) if err.kind() == ErrorKind::InvalidData => ExitCode::from(2),

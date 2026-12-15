@@ -50,30 +50,31 @@ use crate::host::startup::{
 };
 use crate::host::thermal::{
     ThermalState, TwallCommand, apply_shell_to_host, budget_thermal_pool_adjusted,
-    clear_shell_on_host, compute_heat_and_trange, find_object_shell_cells, kahan_fold_pairs,
+    clear_shell_on_host, find_object_shell_cells, kahan_fold_pairs,
     reconcile_moving_heat_errors, shell_ramp_temperature,
 };
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, MhdCfg, POROUS_STRIDE, RheologyCfg, decode_max_speed_sq_bits,
     decode_temp_minmax_bits, enqueue_max_speed_sq, enqueue_mhd_mean_u_sub, enqueue_temp_minmax,
-    host_compute_pool_budget, launch_apply_boundary_equil, launch_collide_and_stream_mhd,
-    launch_copy_u32, launch_gather_f32, launch_gather_u32, launch_gather_u_vec3,
-    launch_macroscopic_update_mhd, launch_probe_sample, launch_scatter_f32, launch_scatter_u32,
-    launch_seed_equilibrium, launch_vforce_delta, mhd_mean_u_groups,
-    should_use_bbox_gather_scatter,
+    enqueue_thermal_heat_sum, host_compute_pool_budget, launch_apply_boundary_equil,
+    launch_collide_and_stream_mhd, launch_copy_u32, launch_gather_f32, launch_gather_u32,
+    launch_gather_u_vec3, launch_macroscopic_update_mhd, launch_probe_sample, launch_scatter_f32,
+    launch_scatter_u32, launch_seed_equilibrium, launch_slice_box_filter, launch_vforce_delta,
+    launch_volume_box_filter, mhd_mean_u_groups, should_use_bbox_gather_scatter,
+    thermal_heat_sum_groups,
 };
 use crate::kernels::freesurf::{
-    fs_metrics_groups, launch_fs_collide_and_stream_opts, launch_fs_convert_mark,
-    launch_fs_curvature_contact, launch_fs_finalize, launch_fs_mass_flux_wall,
-    launch_fs_mass_redist, launch_fs_metrics_sub, launch_fs_repair_demote_and_init,
-    launch_fs_repair_flags, launch_fs_wave_bc, sum_fs_metrics_partials,
+    fs_metrics_groups, launch_fs_collide_stream_and_mark_opts, launch_fs_curvature_contact,
+    launch_fs_finalize, launch_fs_mass_flux_wall, launch_fs_mass_redist, launch_fs_metrics_sub,
+    launch_fs_repair_demote_and_init, launch_fs_repair_flags, launch_fs_wave_bc,
+    sum_fs_metrics_partials,
 };
 use crate::kernels::omp_ibm::{
     IbmKinematicsCfg, launch_ibm_enclosed_ext, launch_ibm_force_ext, launch_ibm_spread,
 };
 use crate::kernels::omp_react::launch_ch_react;
 use crate::kernels::omp_scalars::{
-    ScalarsLaunchCfg, launch_sc_bflux, launch_sc_mass, launch_sc_set, launch_sc_step,
+    ScalarsLaunchCfg, enqueue_sc_mass, launch_sc_bflux, launch_sc_set, launch_sc_step,
 };
 use crate::kernels::omp_thermal::{
     launch_add_heat, launch_moving_heat, launch_pool_thermal, launch_shell_step, launch_trefill,
@@ -89,9 +90,9 @@ use crate::kernels::thermal::{
     launch_thermal_init_equil, launch_thermal_update_t,
 };
 use crate::kernels::voxel::{
-    launch_add_mass, launch_add_uniform_force, launch_force_cells_ext,
-    launch_pool_cells_ext, launch_refill, launch_set_u_cells, launch_classify_moving_cells,
-    launch_classify_moving_cells_sub, launch_wall_dv,
+    launch_add_mass, launch_add_uniform_force, launch_classify_moving_cells,
+    launch_classify_moving_cells_sub, launch_force_cells_ext, launch_force_reduce_objects,
+    launch_pool_cells_ext, launch_refill, launch_set_u_cells, launch_wall_dv,
 };
 use crate::lattice::LatticeKind;
 
@@ -238,6 +239,7 @@ struct ScalarsGpuBuffers {
     tab: Handle,
     tab_len: usize,
     mcell: Handle,
+    cmax_buf: Handle,
     bcells: Option<Handle>,
     bacc: Option<Handle>,
     sources: BTreeMap<i64, SourceGpuBuffers>,
@@ -257,6 +259,8 @@ struct IbmGpuBuffers {
     mf: Handle,
     ms: Handle,
     tot: Handle,
+    zero_ms: Handle,
+    zero_tot: Handle,
     enc_pts: Option<Handle>,
     enc_red: Option<Handle>,
     enc_groups: u32,
@@ -281,6 +285,11 @@ struct GpuBuffers {
     f_field: Handle,
     max_u_buf: Handle,
     trange_buf: Handle,
+    heat_buf: Option<Handle>,
+    field_out: Option<Handle>,
+    field_out_len: usize,
+    vol_out: Option<Handle>,
+    vol_out_len: usize,
     mhd_mean_buf: Handle,
     vf_cells: Option<Handle>,
     vf_df: Option<Handle>,
@@ -333,7 +342,9 @@ struct RestAccumulator {
     fx_handle: Handle,
     fy_handle: Handle,
     fz_handle: Handle,
-    flat_cells: Vec<u32>,
+    ranges_handle: Handle,
+    centers_handle: Handle,
+    out_handle: Handle,
     total_cells: u32,
     entries: Vec<(u16, usize, usize)>,
 }
@@ -343,8 +354,11 @@ struct MovAccumulator {
     fx_handle: Handle,
     fy_handle: Handle,
     fz_handle: Handle,
+    ranges_handle: Handle,
+    centers_handle: Handle,
+    out_handle: Handle,
     cap: usize,
-    flat_cells: Vec<u32>,
+    obj_cap: usize,
     total_cells: u32,
     entries: Vec<(u16, usize, usize, [f32; 3])>,
 }
@@ -374,6 +388,8 @@ pub struct LbmEngine {
     porous: BTreeMap<u16, PorousBox>,
     porous_order: Vec<u16>,
     porous_table: Vec<f32>,
+    porous_gen: u64,
+    saved_porous_gen: u64,
     t_eval: Option<u64>,
     step_calls: u64,
     last_max_u: f32,
@@ -755,6 +771,8 @@ impl LbmEngine {
             porous: BTreeMap::new(),
             porous_order: Vec::new(),
             porous_table: Vec::new(),
+            porous_gen: 0,
+            saved_porous_gen: 0,
             t_eval: None,
             step_calls: 0,
             last_max_u: 0.0,
@@ -2037,12 +2055,15 @@ impl LbmEngine {
                         let client = &self.client;
                         if let (Some(ig), Some(set)) = (gpu.ibms.get(&kid), self.ibm.sets.get(&kid))
                         {
+                            // Single-stream FIFO ordering guarantees this write lands after any
+                            // prior GPU work and before subsequent STEP/SAVE dispatches on both
+                            // wgpu (ScheduleTask::Write flushes pending compute before queue write)
+                            // and CUDA (cuMemcpyHtoDAsync on the same stream with drop_queue fence).
                             HostStaging::write_bytes(
                                 client,
                                 &ig.mk,
                                 bytemuck::cast_slice(&set.markers),
                             );
-                            HostStaging::sync(client)?;
                         }
                     }
                 }
@@ -2375,6 +2396,11 @@ impl LbmEngine {
         if enable && self.fs {
             return Err("FROZEN_FLOW: cannot freeze flow with free surface (fs=1)".to_string());
         }
+        if enable && self.particles.any_coupled() {
+            return Err(
+                "FROZEN_FLOW: cannot freeze flow with two-way coupled particles".to_string(),
+            );
+        }
         let was = self.frozen_flow;
         self.frozen_flow = enable;
         if enable && !was && self.started {
@@ -2508,6 +2534,7 @@ impl LbmEngine {
                 },
             );
         }
+        self.porous_gen = self.porous_gen.wrapping_add(1);
         self.rebuild_porous_table_and_flags(self.started)?;
         // inside the startup ramp the fan force of the zones follows the ramp
         if self.started && self.startup.pending() && self.t_flow < self.startup.ramp {
@@ -2725,40 +2752,14 @@ impl LbmEngine {
             ));
         }
 
-        let (total_bytes, buffers, saved_ibm, saved_particles) = if self.multi.is_some() {
+        let total_bytes = if self.multi.is_some() {
             let mut multi = self.multi.take().unwrap();
             let res = (|| {
                 multi.part_collect_all(&self.clients, &self.faces, &mut self.particles)?;
                 multi.capture_save(&self.clients)
             })();
             self.multi = Some(multi);
-            let total_bytes = res?;
-            let mut saved_ibm = BTreeMap::new();
-            for (&id, set) in &self.ibm.sets {
-                let applied_mf = if set.allocated && set.n > 0 {
-                    vec![0.0_f32; (set.n as usize) * IBM_MF_STRIDE]
-                } else {
-                    Vec::new()
-                };
-                saved_ibm.insert(
-                    id,
-                    SavedIbmSet {
-                        n: set.n,
-                        mode: set.mode,
-                        markers: set.markers.clone(),
-                        applied_mf,
-                        mean: set.mean.clone(),
-                        c0: set.c0,
-                        v: set.v,
-                        w: set.w,
-                        t0: set.t0,
-                        force: set.force,
-                        torque: set.torque,
-                    },
-                );
-            }
-            let saved_particles = self.particles.capture_saved_map();
-            (total_bytes, SavedDeviceSnapshot::empty(), saved_ibm, saved_particles)
+            res?
         } else {
             self.part_collect_all()?;
             let n_cells = self.n_cells();
@@ -2769,57 +2770,49 @@ impl LbmEngine {
             } else {
                 0
             };
-            let (total_bytes, saved_ibm) = {
-                let gpu = self.gpu.as_ref().ok_or("SAVE: missing GPU buffers")?;
-                let client = &self.client;
-                let bytes = run_kernel("GpuShadowSnapshot::capture_into", || {
-                    GpuShadowSnapshot::capture_into(
-                        &mut self.saved_gpu,
-                        client,
-                        n_cells,
-                        q,
-                        fp16s,
-                        thermal_q,
-                        &gpu.fi,
-                        &gpu.flags,
-                        &gpu.rho,
-                        &gpu.u,
-                        &gpu.f_field,
-                        gpu.gi.as_ref(),
-                        gpu.t_buf.as_ref(),
-                    )
-                })??;
+            let gpu = self.gpu.as_ref().ok_or("SAVE: missing GPU buffers")?;
+            let client = &self.client;
+            let bytes = run_kernel("GpuShadowSnapshot::capture_into", || {
+                GpuShadowSnapshot::capture_into(
+                    &mut self.saved_gpu,
+                    client,
+                    n_cells,
+                    q,
+                    fp16s,
+                    thermal_q,
+                    &gpu.fi,
+                    &gpu.flags,
+                    &gpu.rho,
+                    &gpu.u,
+                    &gpu.f_field,
+                    gpu.gi.as_ref(),
+                    gpu.t_buf.as_ref(),
+                )
+            })??;
 
-                let mut saved_ibm = BTreeMap::new();
-                for (&id, set) in &self.ibm.sets {
-                    let applied_mf = if let Some(ig) = gpu.ibms.get(&id) {
-                        HostStaging::read_typed(client, ig.mf.clone())?
-                    } else {
-                        Vec::new()
-                    };
-                    saved_ibm.insert(
-                        id,
-                        SavedIbmSet {
-                            n: set.n,
-                            mode: set.mode,
-                            markers: set.markers.clone(),
-                            applied_mf,
-                            mean: set.mean.clone(),
-                            c0: set.c0,
-                            v: set.v,
-                            w: set.w,
-                            t0: set.t0,
-                            force: set.force,
-                            torque: set.torque,
-                        },
-                    );
+            if let Some(shadow) = self.saved_gpu.as_mut() {
+                shadow.retain_ibm_ids(|id| gpu.ibms.contains_key(id));
+                for (&id, ig) in &gpu.ibms {
+                    let mk_words = (ig.nm as usize) * IBM_MK_STRIDE;
+                    let mf_words = (ig.nm as usize) * IBM_MF_STRIDE;
+                    run_kernel("GpuShadowIbm::capture_into", || {
+                        shadow.capture_ibm_set(
+                            client,
+                            id,
+                            ig.nm,
+                            mk_words,
+                            mf_words,
+                            &ig.mk,
+                            &ig.mf,
+                        );
+                    })?;
                 }
-                (bytes, saved_ibm)
-            };
-            let saved_particles = self.particles.capture_saved_map();
-            (total_bytes, SavedDeviceSnapshot::empty(), saved_ibm, saved_particles)
+            }
+            bytes
         };
+        let saved_particles = self.particles.capture_saved_map();
         self.refresh_host_flags_fs()?;
+        let is_multi = self.multi.is_some();
         if let Some(prev) = self.saved.as_mut() {
             prev.nx = self.cfg.nx;
             prev.ny = self.cfg.ny;
@@ -2831,14 +2824,82 @@ impl LbmEngine {
             prev.t_flow = self.t_flow;
             prev.frozen_flow = self.frozen_flow;
             prev.t_eval = self.t_eval.unwrap_or(u64::MAX);
-            prev.buffers = buffers;
+            prev.buffers = SavedDeviceSnapshot::empty();
             prev.host_flags.clone_from(&self.host_flags);
             prev.host_owner.clone_from(&self.host_owner);
-            prev.ibm = saved_ibm;
+            prev.ibm.retain(|id, _| self.ibm.sets.contains_key(id));
+            for (&id, set) in &self.ibm.sets {
+                let allocated = if is_multi {
+                    set.allocated && set.n > 0
+                } else {
+                    self.gpu
+                        .as_ref()
+                        .is_some_and(|g| g.ibms.contains_key(&id))
+                };
+                if let Some(dst) = prev.ibm.get_mut(&id) {
+                    dst.n = set.n;
+                    dst.mode = set.mode;
+                    dst.allocated = allocated;
+                    dst.markers.clone_from(&set.markers);
+                    dst.applied_mf.clear();
+                    dst.mean.clone_from(&set.mean);
+                    dst.c0 = set.c0;
+                    dst.v = set.v;
+                    dst.w = set.w;
+                    dst.t0 = set.t0;
+                    dst.force = set.force;
+                    dst.torque = set.torque;
+                } else {
+                    prev.ibm.insert(
+                        id,
+                        SavedIbmSet {
+                            n: set.n,
+                            mode: set.mode,
+                            allocated,
+                            markers: set.markers.clone(),
+                            applied_mf: Vec::new(),
+                            mean: set.mean.clone(),
+                            c0: set.c0,
+                            v: set.v,
+                            w: set.w,
+                            t0: set.t0,
+                            force: set.force,
+                            torque: set.torque,
+                        },
+                    );
+                }
+            }
             prev.particles = saved_particles;
             prev.vforces.clone_from(&self.vforces);
             prev.mhd_e_ind = self.mhd.e_ind;
         } else {
+            let mut saved_ibm = BTreeMap::new();
+            for (&id, set) in &self.ibm.sets {
+                let allocated = if is_multi {
+                    set.allocated && set.n > 0
+                } else {
+                    self.gpu
+                        .as_ref()
+                        .is_some_and(|g| g.ibms.contains_key(&id))
+                };
+                saved_ibm.insert(
+                    id,
+                    SavedIbmSet {
+                        n: set.n,
+                        mode: set.mode,
+                        allocated,
+                        markers: set.markers.clone(),
+                        applied_mf: Vec::new(),
+                        mean: set.mean.clone(),
+                        c0: set.c0,
+                        v: set.v,
+                        w: set.w,
+                        t0: set.t0,
+                        force: set.force,
+                        torque: set.torque,
+                    },
+                );
+            }
             let vforces = self.vforces.clone();
             self.saved = Some(SavedState {
                 nx: self.cfg.nx,
@@ -2851,7 +2912,7 @@ impl LbmEngine {
                 t_flow: self.t_flow,
                 frozen_flow: self.frozen_flow,
                 t_eval: self.t_eval.unwrap_or(u64::MAX),
-                buffers,
+                buffers: SavedDeviceSnapshot::empty(),
                 host_flags: self.host_flags.clone(),
                 host_owner: self.host_owner.clone(),
                 ibm: saved_ibm,
@@ -2860,6 +2921,7 @@ impl LbmEngine {
                 mhd_e_ind: self.mhd.e_ind,
             });
         }
+        self.saved_porous_gen = self.porous_gen;
         self.startup.acc_saved = self.startup.acc_applied;
         self.startup.s_saved = self.startup.s_applied;
         self.startup.done_saved = self.startup.done;
@@ -2969,16 +3031,14 @@ impl LbmEngine {
                     s.torque = sb.torque;
                     s.nsum = 0;
                     if let Some(ig) = gpu.ibms.get(&id) {
-                        HostStaging::write_bytes(client, &ig.mk, bytemuck::cast_slice(&s.markers));
-                        HostStaging::write_bytes(
-                            client,
-                            &ig.mf,
-                            bytemuck::cast_slice(&sb.applied_mf),
-                        );
-                        let z_ms = vec![0.0_f32; (s.n as usize) * IBM_MS_STRIDE];
-                        let z_tot = [0.0_f32; 6];
-                        HostStaging::write_bytes(client, &ig.ms, bytemuck::cast_slice(&z_ms));
-                        HostStaging::write_bytes(client, &ig.tot, bytemuck::cast_slice(&z_tot));
+                        run_kernel("GpuShadowIbm::restore_to", || {
+                            shadow.restore_ibm_set(client, id, &ig.mk, &ig.mf)
+                        })??;
+                        let ms_words = (ig.nm as usize) * IBM_MS_STRIDE;
+                        run_kernel("launch_copy_u32(ibm_zero)", || {
+                            launch_copy_u32(client, &ig.zero_ms, &ig.ms, ms_words);
+                            launch_copy_u32(client, &ig.zero_tot, &ig.tot, 6);
+                        })?;
                     }
                 }
             }
@@ -2994,11 +3054,14 @@ impl LbmEngine {
 
         self.host_flags.clone_from(&saved.host_flags);
         self.host_owner.clone_from(&saved.host_owner);
+        let had_vforces = !self.vforces.is_empty();
         self.vforces.clone_from(&saved.vforces);
-        let n_cells = self.n_cells();
-        self.host_f_field.fill(0.0);
-        for vf in self.vforces.values() {
-            vf.add_to(&mut self.host_f_field, n_cells);
+        if had_vforces || !self.vforces.is_empty() {
+            let n_cells = self.n_cells();
+            self.host_f_field.fill(0.0);
+            for vf in self.vforces.values() {
+                vf.add_to(&mut self.host_f_field, n_cells);
+            }
         }
         self.t = saved.t;
         self.t_flow = saved.t_flow;
@@ -3012,7 +3075,22 @@ impl LbmEngine {
         self.startup.done = self.startup.done_saved;
         self.rest_dirty = true;
         self.mov_dirty = true;
-        self.rebuild_porous_table_and_flags(true)?;
+        self.scalars.cached_cmax = None;
+        self.scalars.cmax_sync_warmup = 2;
+        self.scalars.cmax_enqueued = false;
+        if self.porous_gen != self.saved_porous_gen {
+            self.rebuild_porous_table_and_flags(true)?;
+        } else if !self.porous_table.is_empty()
+            && self.startup.ramp > 0
+            && !(self.startup.pending() && self.t_flow < self.startup.ramp)
+        {
+            if let Some(ref mut multi) = self.multi {
+                multi.sync_porous_table(&self.clients, &self.porous_table);
+            } else if let Some(ref mut gpu) = self.gpu {
+                gpu.porous_tab = Some(HostStaging::upload_slice(&self.client, &self.porous_table));
+                gpu.porous_len = self.porous_table.len();
+            }
+        }
         if self.startup.pending() && self.t_flow < self.startup.ramp {
             self.startup_fan_upload(self.startup.s_applied)?;
         }
@@ -3338,6 +3416,14 @@ impl LbmEngine {
                     f_field: f_h,
                     max_u_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
                     trange_buf: HostStaging::upload_slice(&self.client, &[0_u32; 2]),
+                    heat_buf: self.thermal.then(|| {
+                        let ng = thermal_heat_sum_groups(n_cells).max(1) as usize;
+                        HostStaging::upload_slice(&self.client, &vec![0.0_f32; ng])
+                    }),
+                    field_out: None,
+                    field_out_len: 0,
+                    vol_out: None,
+                    vol_out_len: 0,
                     mhd_mean_buf: HostStaging::upload_slice(
                         &self.client,
                         &vec![0.0_f32; 4 * (mhd_mean_u_groups(full_ibox) as usize)],
@@ -3610,7 +3696,7 @@ impl LbmEngine {
         let any_objects = any_moving || any_rest;
         let has_moving_thermal = any_moving || (!frozen && self.has_moving_thermal_boundary());
         let any_ibm = !frozen && self.ibm.any_allocated();
-        let any_particles = !frozen && !self.particles.is_empty();
+        let any_particles = !self.particles.is_empty();
         let any_src = !self.scalars.sources.is_empty() && (!frozen || self.thermal);
         let any_shell = self.thermal
             && self.objects.iter().any(|(&id, o)| {
@@ -3635,7 +3721,12 @@ impl LbmEngine {
         let thermal = self.thermal;
 
         let mut lbm_seconds = 0.0_f64;
+        let t_step_wall = Instant::now();
         let mut evaluated = false;
+        let mut deferred_rest_steps = 0_u64;
+        let mut deferred_rest_handle: Option<Handle> = None;
+        let mut deferred_mov_steps = 0_u64;
+        let mut deferred_mov_handle: Option<Handle> = None;
 
         if n_steps_u64 == 0 {
             if any_objects && self.t_eval != Some(self.t) {
@@ -3681,6 +3772,9 @@ impl LbmEngine {
                 if need_per_step {
                     for s in 0..k {
                         if frozen {
+                            if any_particles {
+                                self.part_step_all()?;
+                            }
                             if any_shell {
                                 self.shell_step_all(done + s, n_steps_u64)?;
                             }
@@ -3895,17 +3989,26 @@ impl LbmEngine {
                     }
                     if let Some(ref multi) = self.multi {
                         multi.sync_all_clients(&self.clients)?;
-                    } else {
-                        HostStaging::sync(&self.client)?;
+                        lbm_seconds += t0.elapsed().as_secs_f64();
                     }
-                    lbm_seconds += t0.elapsed().as_secs_f64();
                     done += k;
 
+                    let defer_to_end = self.multi.is_none() && done == n_steps_u64;
                     if any_rest && rest_steps > 0 {
-                        self.fold_rest_accumulator(rest_steps)?;
+                        if defer_to_end {
+                            deferred_rest_handle = self.enqueue_rest_reduce()?;
+                            deferred_rest_steps = rest_steps;
+                        } else {
+                            self.fold_rest_accumulator(rest_steps)?;
+                        }
                     }
                     if any_moving && mov_steps > 0 {
-                        self.fold_moving_accumulator(mov_steps)?;
+                        if defer_to_end {
+                            deferred_mov_handle = self.enqueue_moving_reduce()?;
+                            deferred_mov_steps = mov_steps;
+                        } else {
+                            self.fold_moving_accumulator(mov_steps)?;
+                        }
                     } else if any_moving {
                         self.evaluate_moving_objects_instant()?;
                     }
@@ -4036,8 +4139,7 @@ impl LbmEngine {
                         if left == 0 {
                             if let Some(ref multi) = self.multi {
                                 multi.sync_all_clients(&self.clients)?;
-                            } else {
-                                HostStaging::sync(&self.client)?;
+                                lbm_seconds += t0.elapsed().as_secs_f64();
                             }
                         }
                         if left > 0 {
@@ -4046,7 +4148,6 @@ impl LbmEngine {
                             self.scalars.pending_steps += c;
                         }
                     }
-                    lbm_seconds += t0.elapsed().as_secs_f64();
                     done += k;
                     if self.scalars.is_on() {
                         self.sc_steps_done(0, true)?;
@@ -4060,12 +4161,40 @@ impl LbmEngine {
                         .filter(|(_, o)| o.posed && o.moving())
                         .map(|(&id, _)| id)
                         .collect();
+                    let mut any_moved = false;
                     for id in moving_ids {
-                        let (c_new, q_new, v, w) = {
+                        let (c_new, q_new, v, w, skip_fs_revox) = {
                             let o = &self.objects[&id];
                             let (cn, qn) = o.pose_at(self.t);
-                            (cn, qn, o.v, o.w)
+                            let skip = self.fs
+                                && o.vox.as_ref().is_some_and(|vox| {
+                                    if vox.v != o.v || vox.w != o.w {
+                                        return false;
+                                    }
+                                    let dc = ((cn[0] - vox.c[0]).powi(2)
+                                        + (cn[1] - vox.c[1]).powi(2)
+                                        + (cn[2] - vox.c[2]).powi(2))
+                                    .sqrt();
+                                    let dot_q = (qn.w * vox.q.w
+                                        + qn.x * vox.q.x
+                                        + qn.y * vox.q.y
+                                        + qn.z * vox.q.z)
+                                        .abs()
+                                        .min(1.0);
+                                    let dtheta = 2.0 * dot_q.acos();
+                                    let reach = 0.5
+                                        * ((vox.pmax[0] - vox.pmin[0]).powi(2)
+                                            + (vox.pmax[1] - vox.pmin[1]).powi(2)
+                                            + (vox.pmax[2] - vox.pmin[2]).powi(2))
+                                        .sqrt();
+                                    (dc + dtheta * reach) < 0.15
+                                });
+                            (cn, qn, o.v, o.w, skip)
                         };
+                        if skip_fs_revox {
+                            continue;
+                        }
+                        any_moved = true;
                         self.move_object(id, c_new, q_new, v, w)?;
                         let obj = self.objects.get_mut(&id).expect("object exists");
                         for a in 0..3 {
@@ -4075,7 +4204,7 @@ impl LbmEngine {
                             obj.f_l[a] = 0.0;
                         }
                     }
-                    if !self.scalars.sources.is_empty() {
+                    if any_moved && !self.scalars.sources.is_empty() {
                         self.scalars.refresh_qwall_sources(
                             &self.faces,
                             cfg.nx,
@@ -4089,42 +4218,19 @@ impl LbmEngine {
             }
         }
 
-        if evaluated {
-            self.fold_all_shells_into_sq()?;
-            self.thermal_state.finish_step_call(n_steps_u64);
-            for obj in self.objects.values_mut() {
-                if !obj.posed {
-                    continue;
-                }
-                let nf = obj.n_f.max(1) as f64;
-                obj.last_f = [
-                    (obj.s_f[0] / nf) as f32,
-                    (obj.s_f[1] / nf) as f32,
-                    (obj.s_f[2] / nf) as f32,
-                ];
-                obj.last_tq = [
-                    (obj.s_t[0] / nf) as f32,
-                    (obj.s_t[1] / nf) as f32,
-                    (obj.s_t[2] / nf) as f32,
-                ];
-            }
-            self.t_eval = Some(self.t);
-        } else if frozen && any_shell {
-            self.fold_all_shells_into_sq()?;
-            self.thermal_state.finish_step_call(n_steps_u64);
-        }
-
-        let mlups = if n_steps_u64 > 0 && lbm_seconds > 0.0 {
-            (n_cells as f64) * (n_steps_u64 as f64) / (lbm_seconds * 1e6)
+        let read_umax = if frozen {
+            false
         } else {
-            0.0
+            field == 1 || self.step_calls < 4 || (self.step_calls % 8 == 0)
         };
-
-        let read_umax = field == 1 || n_cells <= (1 << 20) || (self.step_calls % 16 == 0);
-        let need_fields = read_umax || !self.probes.is_empty();
+        let need_fields = field == 1 || read_umax || !self.probes.is_empty();
         let want_heat = thermal && field == 1;
-        let want_trange = thermal && self.is_3d() && read_umax;
-        let need_t = want_heat || want_trange || (thermal && !self.probes.is_empty());
+        let want_trange = thermal && self.is_3d() && (read_umax || field == 1);
+        let need_t = want_heat || want_trange || (thermal && (field == 1 || !self.probes.is_empty()));
+
+        let mut single_gpu_field: Option<Vec<f32>> = None;
+        let mut single_gpu_volume: Option<Vec<f32>> = None;
+        let mut single_handled_end = false;
 
         let (
             host_flags,
@@ -4140,6 +4246,13 @@ impl LbmEngine {
             fs_metrics_single,
         ) =
             if self.multi.is_some() {
+                if evaluated {
+                    self.fold_all_shells_into_sq()?;
+                    self.thermal_state.finish_step_call(n_steps_u64);
+                } else if frozen && any_shell {
+                    self.fold_all_shells_into_sq()?;
+                    self.thermal_state.finish_step_call(n_steps_u64);
+                }
                 if !self.fs && ((need_fields && !frozen) || need_t || (thermal && need_fields)) {
                     let mut multi = self.multi.take().unwrap();
                     let res = multi.post_step_update_split(
@@ -4212,6 +4325,7 @@ impl LbmEngine {
                     None,
                 )
             } else {
+                single_handled_end = true;
                 if !self.fs && ((need_fields && !frozen) || need_t || (thermal && need_fields)) {
                     let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
                     let client = &self.client;
@@ -4264,7 +4378,7 @@ impl LbmEngine {
                     self.sync_t_frozen_if_needed()?;
                 }
 
-                let use_gpu_probes = field == 0 && !self.probes.is_empty();
+                let use_gpu_probes = !self.probes.is_empty();
                 let probe_stride =
                     5usize + if self.scalars.is_on() { self.scalars.ns as usize } else { 0 };
                 if use_gpu_probes {
@@ -4297,19 +4411,79 @@ impl LbmEngine {
                     self.probes_dirty = false;
                 }
 
-                let use_gpu_trange = thermal && self.is_3d() && read_umax && field == 0;
+                // Allocate/reuse GPU output buffers for GPU-side 2D slice & 3D volume box-filtering.
+                let slice_cfg_opt = if field == 1 { self.slice } else { None };
+                let vol_cfg_opt = if field == 1 { self.volume } else { None };
+                let out_n_planes = 6usize
+                    + if self.scalars.is_on() {
+                        self.scalars.ns as usize
+                    } else {
+                        0
+                    }
+                    + usize::from(self.fs);
+                if let Some(sl) = slice_cfg_opt {
+                    let need_len = out_n_planes * (sl.w as usize) * (sl.h as usize);
+                    let client = &self.client;
+                    let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
+                    if gpu.field_out.is_none() || gpu.field_out_len != need_len {
+                        gpu.field_out = Some(client.empty(need_len * std::mem::size_of::<f32>()));
+                        gpu.field_out_len = need_len;
+                    }
+                }
+                if let Some(vol) = vol_cfg_opt {
+                    let need_len =
+                        out_n_planes * (vol.w as usize) * (vol.h as usize) * (vol.d as usize);
+                    let client = &self.client;
+                    let gpu = self.gpu.as_mut().ok_or("STEP: missing GPU buffers")?;
+                    if gpu.vol_out.is_none() || gpu.vol_out_len != need_len {
+                        gpu.vol_out = Some(client.empty(need_len * std::mem::size_of::<f32>()));
+                        gpu.vol_out_len = need_len;
+                    }
+                }
+
+                // Enqueue closed-surface IBM enclosed-fluid measurements prior to the single sync.
+                let mut ibm_enc_enqueued: Vec<(i32, Handle, u32)> = Vec::new();
+                if any_ibm {
+                    let closed_ids: Vec<i32> = self
+                        .ibm
+                        .sets
+                        .iter()
+                        .filter(|(_, s)| s.allocated && s.is_closed())
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in closed_ids {
+                        if let Some((red_h, launched)) = self.ibm_enclosed_enqueue_one(id)? {
+                            ibm_enc_enqueued.push((id, red_h, launched));
+                        } else if let Some(s) = self.ibm.sets.get_mut(&id) {
+                            s.enclosed.vol = 0.0;
+                            s.enclosed.p1 = [0.0; 3];
+                            s.enclosed.l1 = [0.0; 3];
+                        }
+                    }
+                }
+
+                let use_gpu_trange = want_trange;
+                let collect_shells = evaluated || (frozen && any_shell);
+                let collect_chem = self.scalars.is_on() && self.react.nr > 0 && self.react.ran;
+                let collect_cmax = self.scalars.is_on() && self.scalars.cmax_enqueued;
+
                 let (
-                    host_flags,
-                    host_rho,
-                    host_u,
-                    host_t,
-                    host_sc,
-                    host_phi,
                     max_u_raw,
                     trange_raw,
+                    heat_val,
                     fs_metrics_single,
                     probe_raw_flat,
                     bacc_host,
+                    cmax_measured,
+                    chem_raw,
+                    rest_raw,
+                    mov_raw,
+                    shell_results,
+                    ibm_ms_tot_raw,
+                    ibm_enc_raw,
+                    part_raw,
+                    gpu_field_vec,
+                    gpu_vol_vec,
                 ) = {
                     let gpu = self.gpu.as_ref().ok_or("STEP: missing GPU buffers")?;
                     let client = &self.client;
@@ -4335,6 +4509,17 @@ impl LbmEngine {
                             enqueue_temp_minmax(client, cfg, &gpu.flags, th, &gpu.trange_buf);
                         })?;
                     }
+                    let heat_groups = if want_heat {
+                        if let (Some(th), Some(hb)) = (gpu.t_buf.as_ref(), gpu.heat_buf.as_ref()) {
+                            run_kernel("enqueue_thermal_heat_sum", || {
+                                enqueue_thermal_heat_sum(client, n_cells, &gpu.flags, th, hb)
+                            })?
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
                     let fs_metrics_launched = if self.fs {
                         if let Some(fs_g) = gpu.fs.as_ref() {
                             if fs_g.metrics_groups > 0 {
@@ -4359,14 +4544,19 @@ impl LbmEngine {
                     } else {
                         0
                     };
+                    let sc_h = if self.scalars.is_on() {
+                        gpu.sc.as_ref().map(|sc| &sc.buf[self.scalars.cur_buf])
+                    } else {
+                        None
+                    };
+                    let phi_h = if self.fs {
+                        gpu.fs.as_ref().map(|fs_g| &fs_g.phi)
+                    } else {
+                        None
+                    };
                     if use_gpu_probes {
                         let p_cells_h = gpu.probe_cells.as_ref().expect("probe_cells allocated");
                         let p_out_h = gpu.probe_out.as_ref().expect("probe_out allocated");
-                        let sc_h = if self.scalars.is_on() {
-                            gpu.sc.as_ref().map(|sc| &sc.buf[self.scalars.cur_buf])
-                        } else {
-                            None
-                        };
                         let np = self.probe_cells.len() as u32;
                         let sc_ns = self.scalars.ns;
                         let sc_nt = self.scalars.nt;
@@ -4386,55 +4576,72 @@ impl LbmEngine {
                             );
                         })?;
                     }
+                    if let Some(sl) = slice_cfg_opt {
+                        let f_out_h = gpu.field_out.as_ref().expect("field_out allocated");
+                        let sc_ns = self.scalars.ns;
+                        let sc_nt = self.scalars.nt;
+                        run_kernel("launch_slice_box_filter", || {
+                            launch_slice_box_filter(
+                                client,
+                                cfg.nx,
+                                cfg.ny,
+                                cfg.nz,
+                                sl.axis,
+                                sl.index,
+                                sl.w,
+                                sl.h,
+                                &gpu.flags,
+                                &gpu.rho,
+                                &gpu.u,
+                                gpu.t_buf.as_ref(),
+                                sc_h,
+                                phi_h,
+                                sc_ns,
+                                sc_nt,
+                                f_out_h,
+                            );
+                        })?;
+                    }
+                    if let Some(vol) = vol_cfg_opt {
+                        let v_out_h = gpu.vol_out.as_ref().expect("vol_out allocated");
+                        let sc_ns = self.scalars.ns;
+                        let sc_nt = self.scalars.nt;
+                        run_kernel("launch_volume_box_filter", || {
+                            launch_volume_box_filter(
+                                client,
+                                cfg.nx,
+                                cfg.ny,
+                                cfg.nz,
+                                vol.w,
+                                vol.h,
+                                vol.d,
+                                &gpu.flags,
+                                &gpu.rho,
+                                &gpu.u,
+                                gpu.t_buf.as_ref(),
+                                sc_h,
+                                phi_h,
+                                sc_ns,
+                                sc_nt,
+                                v_out_h,
+                            );
+                        })?;
+                    }
 
-                    let want_flags = field == 1;
-                    let want_rho_u = field == 1;
-                    let want_t_buf = thermal && field == 1;
-                    let want_sc_full = self.scalars.is_on() && field == 1;
-                    let want_phi = self.fs && field == 1;
                     let bacc_h = if self.scalars.is_on() {
                         gpu.sc.as_ref().and_then(|s| s.bacc.as_ref())
                     } else {
                         None
                     };
+                    let cmax_h = if collect_cmax {
+                        gpu.sc.as_ref().map(|s| &s.cmax_buf)
+                    } else {
+                        None
+                    };
+                    let ch_h = if collect_chem { gpu.ch.as_ref() } else { None };
 
-                    let mut handles = Vec::with_capacity(11);
-                    let flags_idx = want_flags.then(|| {
-                        handles.push(gpu.flags.clone());
-                        handles.len() - 1
-                    });
-                    let rho_idx = want_rho_u.then(|| {
-                        handles.push(gpu.rho.clone());
-                        handles.len() - 1
-                    });
-                    let u_idx = want_rho_u.then(|| {
-                        handles.push(gpu.u.clone());
-                        handles.len() - 1
-                    });
-                    let t_idx = if want_t_buf {
-                        gpu.t_buf.as_ref().map(|h| {
-                            handles.push(h.clone());
-                            handles.len() - 1
-                        })
-                    } else {
-                        None
-                    };
-                    let sc_full_idx = if want_sc_full {
-                        gpu.sc.as_ref().map(|sc| {
-                            handles.push(sc.buf[self.scalars.cur_buf].clone());
-                            handles.len() - 1
-                        })
-                    } else {
-                        None
-                    };
-                    let phi_idx = if want_phi {
-                        gpu.fs.as_ref().map(|fs_g| {
-                            handles.push(fs_g.phi.clone());
-                            handles.len() - 1
-                        })
-                    } else {
-                        None
-                    };
+                    // Pack EVERY end-of-STEP readback into ONE single `HostStaging::read_many_sync`.
+                    let mut handles = Vec::with_capacity(24);
                     let max_u_idx = read_umax.then(|| {
                         handles.push(gpu.max_u_buf.clone());
                         handles.len() - 1
@@ -4443,6 +4650,14 @@ impl LbmEngine {
                         handles.push(gpu.trange_buf.clone());
                         handles.len() - 1
                     });
+                    let heat_idx = if heat_groups > 0 {
+                        gpu.heat_buf.as_ref().map(|h| {
+                            handles.push(h.clone());
+                            handles.len() - 1
+                        })
+                    } else {
+                        None
+                    };
                     let fs_metrics_idx = if self.fs && fs_metrics_launched > 0 {
                         gpu.fs.as_ref().map(|fs_g| {
                             handles.push(fs_g.metrics_out.clone());
@@ -4463,20 +4678,120 @@ impl LbmEngine {
                         handles.push(h.clone());
                         handles.len() - 1
                     });
+                    let cmax_idx = cmax_h.map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    });
+                    let chem_idx = ch_h.map(|ch| {
+                        let i = handles.len();
+                        handles.push(ch.acc.clone());
+                        handles.push(ch.smax.clone());
+                        i
+                    });
+                    let rest_idx = deferred_rest_handle.as_ref().map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    });
+                    let mov_idx = deferred_mov_handle.as_ref().map(|h| {
+                        handles.push(h.clone());
+                        handles.len() - 1
+                    });
+                    let field_out_idx = slice_cfg_opt.and_then(|_| {
+                        gpu.field_out.as_ref().map(|h| {
+                            handles.push(h.clone());
+                            handles.len() - 1
+                        })
+                    });
+                    let vol_out_idx = vol_cfg_opt.and_then(|_| {
+                        gpu.vol_out.as_ref().map(|h| {
+                            handles.push(h.clone());
+                            handles.len() - 1
+                        })
+                    });
+
+                    let mut shell_items: Vec<(u16, Handle, u32, usize)> = Vec::new();
+                    if collect_shells && !gpu.shells.is_empty() {
+                        for (&id, sh) in &gpu.shells {
+                            if sh.n_cells > 0 {
+                                let idx = handles.len();
+                                handles.push(sh.acc.clone());
+                                shell_items.push((id, sh.acc.clone(), sh.n_cells, idx));
+                            }
+                        }
+                    }
+
+                    let mut ibm_active: Vec<(i32, Handle, Handle, Handle, Handle, usize, usize)> =
+                        Vec::new();
+                    if any_ibm {
+                        for (&id, s) in &self.ibm.sets {
+                            if s.allocated && s.nsum > 0 {
+                                let ig = &gpu.ibms[&id];
+                                let idx = handles.len();
+                                handles.push(ig.ms.clone());
+                                handles.push(ig.tot.clone());
+                                ibm_active.push((
+                                    id,
+                                    ig.ms.clone(),
+                                    ig.tot.clone(),
+                                    ig.zero_ms.clone(),
+                                    ig.zero_tot.clone(),
+                                    (ig.nm as usize) * IBM_MS_STRIDE,
+                                    idx,
+                                ));
+                            }
+                        }
+                    }
+
+                    let mut ibm_enc_items: Vec<(i32, u32, usize)> = Vec::new();
+                    for (id, red_h, launched) in ibm_enc_enqueued {
+                        let idx = handles.len();
+                        handles.push(red_h);
+                        ibm_enc_items.push((id, launched, idx));
+                    }
+
+                    let mut part_items: Vec<(u16, bool, usize, Option<usize>, usize)> = Vec::new();
+                    if any_particles {
+                        for (&id, set) in &self.particles.sets {
+                            if !set.allocated || set.n == 0 {
+                                continue;
+                            }
+                            let Some(pg) = gpu.particles.get(&id) else {
+                                continue;
+                            };
+                            let pv_idx = handles.len();
+                            handles.push(pg.pv.clone());
+                            let fj_idx = if set.mode.is_coupled() {
+                                let i = handles.len();
+                                handles.push(pg.old_fj.clone());
+                                Some(i)
+                            } else {
+                                None
+                            };
+                            let act_idx = handles.len();
+                            handles.push(pg.active.clone());
+                            part_items.push((id, set.mode.is_coupled(), pv_idx, fj_idx, act_idx));
+                        }
+                    }
 
                     if handles.is_empty() {
+                        HostStaging::sync(client)?;
                         (
                             None,
                             None,
                             None,
                             None,
                             None,
-                            None,
+                            Vec::new(),
                             None,
                             None,
                             None,
                             None,
                             Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                            None,
                         )
                     } else {
                         let bufs = HostStaging::read_many_sync(client, handles)?;
@@ -4487,13 +4802,89 @@ impl LbmEngine {
                             let zeros = vec![0.0_f32; bacc_vals.len()];
                             HostStaging::write_bytes(client, bacc, bytemuck::cast_slice(&zeros));
                         }
+                        let cmax_val = cmax_idx.map(|i| {
+                            let bits = u32::from_bytes(&bufs[i]).first().copied().unwrap_or(0);
+                            f32::from_bits(bits)
+                        });
+                        let chem_vals = if let (Some(ci), Some(ch)) = (chem_idx, ch_h) {
+                            let acc = f32::from_bytes(&bufs[ci]).to_vec();
+                            let smax_bits =
+                                u32::from_bytes(&bufs[ci + 1]).first().copied().unwrap_or(0) as i32;
+                            let zeros = vec![0.0_f32; CH_MAX_REACTIONS as usize];
+                            HostStaging::write_bytes(client, &ch.acc, bytemuck::cast_slice(&zeros));
+                            HostStaging::write_bytes(
+                                client,
+                                &ch.smax,
+                                bytemuck::cast_slice(&[0_u32; 1]),
+                            );
+                            Some((acc, smax_bits))
+                        } else {
+                            None
+                        };
+                        let heat_out = heat_idx.map(|i| {
+                            let partials = f32::from_bytes(&bufs[i]);
+                            let mut total = 0.0_f64;
+                            for &p in partials.iter().take(heat_groups as usize) {
+                                total += p as f64;
+                            }
+                            total
+                        });
+
+                        let mut sh_out = Vec::with_capacity(shell_items.len());
+                        if !shell_items.is_empty() {
+                            let max_f32 = shell_items
+                                .iter()
+                                .map(|&(_, _, nc, _)| (nc as usize) * 2)
+                                .max()
+                                .unwrap_or(0);
+                            let zeros = vec![0.0_f32; max_f32];
+                            for (id, acc_h, nc, idx) in shell_items {
+                                let dq = kahan_fold_pairs(f32::from_bytes(&bufs[idx]));
+                                let nf = (nc as usize) * 2;
+                                HostStaging::write_bytes(
+                                    client,
+                                    &acc_h,
+                                    bytemuck::cast_slice(&zeros[..nf]),
+                                );
+                                sh_out.push((id, dq));
+                            }
+                        }
+
+                        let mut ibm_out = Vec::with_capacity(ibm_active.len());
+                        if !ibm_active.is_empty() {
+                            for (id, ms_h, tot_h, zero_ms_h, zero_tot_h, ms_words, idx) in
+                                ibm_active
+                            {
+                                let dms = f32::from_bytes(&bufs[idx]).to_vec();
+                                let dtot = f32::from_bytes(&bufs[idx + 1]).to_vec();
+                                run_kernel("launch_copy_u32(ibm_zero)", || {
+                                    launch_copy_u32(client, &zero_ms_h, &ms_h, ms_words);
+                                    launch_copy_u32(client, &zero_tot_h, &tot_h, 6);
+                                })?;
+                                ibm_out.push((id, dms, dtot));
+                            }
+                        }
+
+                        let ibm_enc_out: Vec<(i32, (f64, [f64; 3], [f64; 3]))> = ibm_enc_items
+                            .into_iter()
+                            .map(|(id, launched, idx)| {
+                                (id, Self::decode_ibm_enclosed(cfg.nz, &bufs[idx], launched))
+                            })
+                            .collect();
+
+                        let part_out: Vec<(u16, Vec<f32>, Option<Vec<f32>>, Vec<u32>)> = part_items
+                            .into_iter()
+                            .map(|(id, _coupled, pv_i, fj_i, act_i)| {
+                                (
+                                    id,
+                                    f32::from_bytes(&bufs[pv_i]).to_vec(),
+                                    fj_i.map(|fi| f32::from_bytes(&bufs[fi]).to_vec()),
+                                    u32::from_bytes(&bufs[act_i]).to_vec(),
+                                )
+                            })
+                            .collect();
+
                         (
-                            flags_idx.map(|i| u32::from_bytes(&bufs[i]).to_vec()),
-                            rho_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                            u_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                            t_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                            sc_full_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
-                            phi_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
                             max_u_idx.map(|i| u32::from_bytes(&bufs[i]).first().copied().unwrap_or(0)),
                             trange_idx.map(|i| {
                                 let w = u32::from_bytes(&bufs[i]);
@@ -4502,6 +4893,7 @@ impl LbmEngine {
                                     w.get(1).copied().unwrap_or(0),
                                 ]
                             }),
+                            heat_out,
                             fs_metrics_idx.map(|i| {
                                 sum_fs_metrics_partials(
                                     f32::from_bytes(&bufs[i]),
@@ -4510,9 +4902,65 @@ impl LbmEngine {
                             }),
                             probe_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
                             bacc_vals,
+                            cmax_val,
+                            chem_vals,
+                            rest_idx.map(|i| bufs[i].clone()),
+                            mov_idx.map(|i| bufs[i].clone()),
+                            sh_out,
+                            ibm_out,
+                            ibm_enc_out,
+                            part_out,
+                            field_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
+                            vol_out_idx.map(|i| f32::from_bytes(&bufs[i]).to_vec()),
                         )
                     }
                 };
+                lbm_seconds = t_step_wall.elapsed().as_secs_f64();
+
+                if deferred_rest_steps > 0 {
+                    self.apply_rest_reduce_bytes(rest_raw.as_deref(), deferred_rest_steps);
+                }
+                if deferred_mov_steps > 0 {
+                    self.apply_moving_reduce_bytes(mov_raw.as_deref(), deferred_mov_steps);
+                }
+                for (id, dq) in shell_results {
+                    self.thermal_state.entry_mut(id).sq += dq;
+                }
+                if collect_shells {
+                    self.thermal_state.finish_step_call(n_steps_u64);
+                }
+                if let Some(c_meas) = cmax_measured {
+                    self.scalars.cached_cmax = Some(c_meas);
+                    self.scalars.cmax_enqueued = false;
+                }
+                if let Some((acc, smax_bits)) = chem_raw {
+                    self.react.collect_device_sums(&acc, smax_bits);
+                } else if collect_chem {
+                    self.react.ran = false;
+                }
+                for (id, dms, dtot) in ibm_ms_tot_raw {
+                    if let Some(set) = self.ibm.sets.get_mut(&id) {
+                        collect_set_averages(set, &dms, &dtot);
+                    }
+                }
+                for (id, (vol, p1, l1)) in ibm_enc_raw {
+                    if let Some(s) = self.ibm.sets.get_mut(&id) {
+                        s.enclosed.vol = vol;
+                        s.enclosed.p1 = p1;
+                        s.enclosed.l1 = l1;
+                    }
+                }
+                for (id, pv, old_fj, active) in part_raw {
+                    if let Some(set) = self.particles.sets.get_mut(&id) {
+                        set.pv = pv;
+                        if let Some(fj) = old_fj {
+                            set.old_fj = fj;
+                        }
+                        set.active = active;
+                    }
+                }
+                single_gpu_field = gpu_field_vec;
+                single_gpu_volume = gpu_vol_vec;
 
                 if let Some(bits) = max_u_raw {
                     let max_u2 = if n_cells == 0 {
@@ -4520,42 +4968,19 @@ impl LbmEngine {
                     } else {
                         decode_max_speed_sq_bits(bits)
                     };
-                    let mut max_u = if max_u2.is_finite() && max_u2 >= 0.0 {
+                    let max_u = if max_u2.is_finite() && max_u2 >= 0.0 {
                         max_u2.sqrt()
                     } else {
                         f32::NAN
                     };
-                    if let (Some(flags), Some(u_buf)) = (host_flags.as_ref(), host_u.as_ref()) {
-                        for i in 0..n_cells {
-                            if (flags[i] & MASK_BOUNDARY) == CELL_SOLID {
-                                continue;
-                            }
-                            let u2 = u_buf[i] * u_buf[i]
-                                + u_buf[n_cells + i] * u_buf[n_cells + i]
-                                + u_buf[2 * n_cells + i] * u_buf[2 * n_cells + i];
-                            if !u2.is_finite() {
-                                max_u = f32::NAN;
-                                break;
-                            }
-                        }
-                    }
                     self.last_max_u = max_u;
                 }
                 self.step_calls += 1;
 
                 let (heat, trange) = if thermal {
-                    if let (Some(flags), Some(t_host)) = (host_flags.as_ref(), host_t.as_ref()) {
-                        compute_heat_and_trange(
-                            flags,
-                            t_host,
-                            field == 1,
-                            self.is_3d() && read_umax,
-                        )
-                    } else if let Some([min_inv, max_k]) = trange_raw {
-                        (None, decode_temp_minmax_bits(min_inv, max_k))
-                    } else {
-                        (None, None)
-                    }
+                    let tr = trange_raw
+                        .and_then(|[min_inv, max_k]| decode_temp_minmax_bits(min_inv, max_k));
+                    (heat_val, tr)
                 } else {
                     (None, None)
                 };
@@ -4574,12 +4999,12 @@ impl LbmEngine {
                 });
 
                 (
-                    host_flags,
-                    host_rho,
-                    host_u,
-                    host_t,
-                    host_sc,
-                    host_phi,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                     heat,
                     trange,
                     scal_single,
@@ -4587,6 +5012,32 @@ impl LbmEngine {
                     fs_metrics_single,
                 )
             };
+
+        if evaluated {
+            for obj in self.objects.values_mut() {
+                if !obj.posed {
+                    continue;
+                }
+                let nf = obj.n_f.max(1) as f64;
+                obj.last_f = [
+                    (obj.s_f[0] / nf) as f32,
+                    (obj.s_f[1] / nf) as f32,
+                    (obj.s_f[2] / nf) as f32,
+                ];
+                obj.last_tq = [
+                    (obj.s_t[0] / nf) as f32,
+                    (obj.s_t[1] / nf) as f32,
+                    (obj.s_t[2] / nf) as f32,
+                ];
+            }
+            self.t_eval = Some(self.t);
+        }
+
+        let mlups = if n_steps_u64 > 0 && lbm_seconds > 0.0 {
+            (n_cells as f64) * (n_steps_u64 as f64) / (lbm_seconds * 1e6)
+        } else {
+            0.0
+        };
 
         let fs_report = if self.fs {
             let (liquid_volume, liquid_mass, interface_area) = if let Some(ref multi) = self.multi {
@@ -4605,7 +5056,9 @@ impl LbmEngine {
 
         let (scal, chem) = if self.scalars.is_on() {
             let chem_out = if self.react.nr > 0 {
-                self.ch_collect()?;
+                if !single_handled_end {
+                    self.ch_collect()?;
+                }
                 let mut burned = self.react.burned.clone();
                 burned.resize(self.react.nr as usize, 0.0);
                 Some((self.react.sub_max, burned))
@@ -4623,7 +5076,7 @@ impl LbmEngine {
             .map(|(&id, o)| (id, o.last_f, o.last_tq, self.thermal_state.last_q(id)))
             .collect();
 
-        if any_ibm {
+        if any_ibm && !single_handled_end {
             self.ibm_collect_all()?;
             self.ibm_enclosed_measure_end()?;
         }
@@ -4661,35 +5114,41 @@ impl LbmEngine {
             )
         };
 
-        if any_particles {
+        if any_particles && !single_handled_end {
             self.part_collect_all()?;
         }
         let part_reports = self.particles.build_step_reports();
 
         let (field_out, volume_out) = if field == 1 {
             let slice = self.slice.as_ref().expect("slice checked above");
-            let f_buf = host_flags.as_ref().expect("flags read for field");
-            let r_buf = host_rho.as_ref().expect("rho read for field");
-            let u_buf = host_u.as_ref().expect("u read for field");
-            let fp = build_field_payload_ext(
-                slice,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                f_buf,
-                r_buf,
-                u_buf,
-                host_t.as_deref(),
-                host_sc.as_deref(),
-                host_phi.as_deref(),
-                self.scalars.ns,
-                self.scalars.nt,
-            );
+            let fp = if let Some(gpu_fp) = single_gpu_field {
+                gpu_fp
+            } else {
+                let f_buf = host_flags.as_ref().expect("flags read for field");
+                let r_buf = host_rho.as_ref().expect("rho read for field");
+                let u_buf = host_u.as_ref().expect("u read for field");
+                build_field_payload_ext(
+                    slice,
+                    cfg.nx,
+                    cfg.ny,
+                    cfg.nz,
+                    f_buf,
+                    r_buf,
+                    u_buf,
+                    host_t.as_deref(),
+                    host_sc.as_deref(),
+                    host_phi.as_deref(),
+                    self.scalars.ns,
+                    self.scalars.nt,
+                )
+            };
             let vp = self.volume.as_ref().map(|vol| {
-                (
-                    vol.w,
-                    vol.h,
-                    vol.d,
+                let data = if let Some(gpu_vp) = single_gpu_volume {
+                    gpu_vp
+                } else {
+                    let f_buf = host_flags.as_ref().expect("flags read for field");
+                    let r_buf = host_rho.as_ref().expect("rho read for field");
+                    let u_buf = host_u.as_ref().expect("u read for field");
                     build_volume_payload_ext(
                         vol,
                         cfg.nx,
@@ -4703,8 +5162,9 @@ impl LbmEngine {
                         host_phi.as_deref(),
                         self.scalars.ns,
                         self.scalars.nt,
-                    ),
-                )
+                    )
+                };
+                (vol.w, vol.h, vol.d, data)
             });
             (Some((slice.w, slice.h, fp)), vp)
         } else {
@@ -5008,20 +5468,26 @@ impl LbmEngine {
         }
         let mut flat_cells = Vec::new();
         let mut entries = Vec::new();
+        let mut ranges_host: Vec<u32> = Vec::new();
+        let mut centers_host: Vec<f32> = Vec::new();
         for (&id, obj) in &self.objects {
             if obj.vox.is_some() && obj.vox_moving() {
                 let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
                 let start = flat_cells.len();
+                let len = obj.force_cells.len();
                 flat_cells.extend_from_slice(&obj.force_cells);
-                entries.push((id, start, obj.force_cells.len(), c_ref));
+                entries.push((id, start, len, c_ref));
+                ranges_host.push(start as u32);
+                ranges_host.push(len as u32);
+                centers_host.extend_from_slice(&c_ref);
             }
         }
 
         let total_cells = flat_cells.len() as u32;
-        let reuse = self
-            .mov_acc
-            .as_ref()
-            .is_some_and(|prev| prev.cap >= flat_cells.len() && prev.cap > 0);
+        let n_objs = entries.len();
+        let reuse = self.mov_acc.as_ref().is_some_and(|prev| {
+            prev.cap >= flat_cells.len() && prev.cap > 0 && prev.obj_cap >= n_objs && prev.obj_cap > 0
+        });
         if reuse {
             let prev = self.mov_acc.as_mut().unwrap();
             if total_cells > 0 {
@@ -5031,7 +5497,18 @@ impl LbmEngine {
                     bytemuck::cast_slice(&flat_cells),
                 );
             }
-            prev.flat_cells = flat_cells;
+            if n_objs > 0 {
+                HostStaging::write_bytes(
+                    &self.client,
+                    &prev.ranges_handle,
+                    bytemuck::cast_slice(&ranges_host),
+                );
+                HostStaging::write_bytes(
+                    &self.client,
+                    &prev.centers_handle,
+                    bytemuck::cast_slice(&centers_host),
+                );
+            }
             prev.total_cells = total_cells;
             prev.entries = entries;
         } else {
@@ -5039,19 +5516,85 @@ impl LbmEngine {
             let mut cells_pad = vec![0_u32; cap];
             cells_pad[..flat_cells.len()].copy_from_slice(&flat_cells);
             let zeros = vec![0.0_f32; cap];
+            let obj_cap = n_objs.next_power_of_two().max(4);
+            let mut ranges_pad = vec![0_u32; 2 * obj_cap];
+            ranges_pad[..ranges_host.len()].copy_from_slice(&ranges_host);
+            let mut centers_pad = vec![0.0_f32; 3 * obj_cap];
+            centers_pad[..centers_host.len()].copy_from_slice(&centers_host);
             self.mov_acc = Some(MovAccumulator {
                 cells_handle: HostStaging::upload_slice(&self.client, &cells_pad),
                 fx_handle: HostStaging::upload_slice(&self.client, &zeros),
                 fy_handle: HostStaging::upload_slice(&self.client, &zeros),
                 fz_handle: HostStaging::upload_slice(&self.client, &zeros),
+                ranges_handle: HostStaging::upload_slice(&self.client, &ranges_pad),
+                centers_handle: HostStaging::upload_slice(&self.client, &centers_pad),
+                out_handle: HostStaging::upload_slice(&self.client, &vec![0.0_f32; 6 * obj_cap]),
                 cap,
-                flat_cells,
+                obj_cap,
                 total_cells,
                 entries,
             });
         }
         self.mov_dirty = false;
         Ok(())
+    }
+
+    fn enqueue_moving_reduce(&self) -> Result<Option<Handle>, String> {
+        let Some(acc) = self.mov_acc.as_ref() else {
+            return Ok(None);
+        };
+        if acc.entries.is_empty() || acc.total_cells == 0 {
+            return Ok(None);
+        }
+        let cfg = self.cfg;
+        let pmask = periodic_mask_for(&self.faces);
+        let client = &self.client;
+        run_kernel("launch_force_reduce_objects(moving)", || {
+            launch_force_reduce_objects(
+                client,
+                cfg,
+                &acc.cells_handle,
+                &acc.fx_handle,
+                &acc.fy_handle,
+                &acc.fz_handle,
+                acc.cap,
+                &acc.ranges_handle,
+                &acc.centers_handle,
+                acc.entries.len() as u32,
+                &acc.out_handle,
+                pmask,
+                false,
+            );
+        })?;
+        Ok(Some(acc.out_handle.clone()))
+    }
+
+    fn apply_moving_reduce_bytes(&mut self, raw: Option<&[u8]>, mov_steps: u64) {
+        let Some(acc) = self.mov_acc.as_ref() else {
+            return;
+        };
+        if acc.entries.is_empty() {
+            return;
+        }
+        if acc.total_cells == 0 || raw.is_none() {
+            for &(id, _, _, _) in &acc.entries {
+                if let Some(obj) = self.objects.get_mut(&id) {
+                    obj.n_f += mov_steps;
+                }
+            }
+            return;
+        }
+        let reduced = f32::from_bytes(raw.unwrap());
+        for (idx, &(id, _, _, _)) in acc.entries.iter().enumerate() {
+            let b = idx * 6;
+            if let Some(obj_mut) = self.objects.get_mut(&id) {
+                for a in 0..3 {
+                    obj_mut.s_f[a] += reduced[b + a] as f64;
+                    obj_mut.s_t[a] += reduced[b + 3 + a] as f64;
+                }
+                obj_mut.n_f += mov_steps;
+            }
+        }
     }
 
     fn fold_moving_accumulator(&mut self, mov_steps: u64) -> Result<(), String> {
@@ -5063,53 +5606,12 @@ impl LbmEngine {
                 mov_steps,
             );
         }
-        let Some(acc) = self.mov_acc.as_ref() else {
-            return Ok(());
-        };
-        if acc.entries.is_empty() {
-            return Ok(());
-        }
-        if acc.total_cells == 0 {
-            for &(id, _, _, _) in &acc.entries {
-                if let Some(obj) = self.objects.get_mut(&id) {
-                    obj.n_f += mov_steps;
-                }
-            }
-            return Ok(());
-        }
-
-        let cells = &acc.flat_cells;
-        let raw_f = HostStaging::read_many_sync(
-            &self.client,
-            vec![
-                acc.fx_handle.clone(),
-                acc.fy_handle.clone(),
-                acc.fz_handle.clone(),
-            ],
-        )?;
-        let fx = f32::from_bytes(&raw_f[0]);
-        let fy = f32::from_bytes(&raw_f[1]);
-        let fz = f32::from_bytes(&raw_f[2]);
-
-        for &(id, start, len, c_ref) in &acc.entries {
-            let (sum_f, sum_t) = fold_force_cells_range(
-                &self.faces,
-                self.cfg.nx,
-                self.cfg.ny,
-                self.cfg.nz,
-                &cells[start..start + len],
-                &fx[start..start + len],
-                &fy[start..start + len],
-                &fz[start..start + len],
-                c_ref,
-            );
-            if let Some(obj_mut) = self.objects.get_mut(&id) {
-                for a in 0..3 {
-                    obj_mut.s_f[a] += sum_f[a];
-                    obj_mut.s_t[a] += sum_t[a];
-                }
-                obj_mut.n_f += mov_steps;
-            }
+        let out_h = self.enqueue_moving_reduce()?;
+        if let Some(h) = out_h {
+            let raw = HostStaging::read_sync(&self.client, h)?;
+            self.apply_moving_reduce_bytes(Some(&raw), mov_steps);
+        } else {
+            self.apply_moving_reduce_bytes(None, mov_steps);
         }
         Ok(())
     }
@@ -5122,22 +5624,32 @@ impl LbmEngine {
         }
         let mut flat_cells = Vec::new();
         let mut entries = Vec::new();
+        let mut ranges_host: Vec<u32> = Vec::new();
+        let mut centers_host: Vec<f32> = Vec::new();
         for (&id, obj) in &self.objects {
             if obj.posed && !obj.moving() && obj.vox.is_some() {
                 let start = flat_cells.len();
+                let len = obj.force_cells.len();
+                let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
                 flat_cells.extend_from_slice(&obj.force_cells);
-                entries.push((id, start, obj.force_cells.len()));
+                entries.push((id, start, len));
+                ranges_host.push(start as u32);
+                ranges_host.push(len as u32);
+                centers_host.extend_from_slice(&c_ref);
             }
         }
 
         let total_cells = flat_cells.len() as u32;
+        let n_objs = entries.len();
         if total_cells == 0 {
             self.rest_acc = Some(RestAccumulator {
                 cells_handle: HostStaging::upload_slice(&self.client, &[0_u32]),
                 fx_handle: HostStaging::upload_slice(&self.client, &[0.0_f32]),
                 fy_handle: HostStaging::upload_slice(&self.client, &[0.0_f32]),
                 fz_handle: HostStaging::upload_slice(&self.client, &[0.0_f32]),
-                flat_cells,
+                ranges_handle: HostStaging::upload_slice(&self.client, &[0_u32; 2]),
+                centers_handle: HostStaging::upload_slice(&self.client, &[0.0_f32; 3]),
+                out_handle: HostStaging::upload_slice(&self.client, &[0.0_f32; 6]),
                 total_cells: 0,
                 entries,
             });
@@ -5148,13 +5660,73 @@ impl LbmEngine {
                 fx_handle: HostStaging::upload_slice(&self.client, &zeros),
                 fy_handle: HostStaging::upload_slice(&self.client, &zeros),
                 fz_handle: HostStaging::upload_slice(&self.client, &zeros),
-                flat_cells,
+                ranges_handle: HostStaging::upload_slice(&self.client, &ranges_host),
+                centers_handle: HostStaging::upload_slice(&self.client, &centers_host),
+                out_handle: HostStaging::upload_slice(&self.client, &vec![0.0_f32; 6 * n_objs]),
                 total_cells,
                 entries,
             });
         }
         self.rest_dirty = false;
         Ok(())
+    }
+
+    fn enqueue_rest_reduce(&self) -> Result<Option<Handle>, String> {
+        let Some(acc) = self.rest_acc.as_ref() else {
+            return Ok(None);
+        };
+        if acc.entries.is_empty() || acc.total_cells == 0 {
+            return Ok(None);
+        }
+        let cfg = self.cfg;
+        let pmask = periodic_mask_for(&self.faces);
+        let client = &self.client;
+        run_kernel("launch_force_reduce_objects(rest)", || {
+            launch_force_reduce_objects(
+                client,
+                cfg,
+                &acc.cells_handle,
+                &acc.fx_handle,
+                &acc.fy_handle,
+                &acc.fz_handle,
+                acc.total_cells as usize,
+                &acc.ranges_handle,
+                &acc.centers_handle,
+                acc.entries.len() as u32,
+                &acc.out_handle,
+                pmask,
+                true,
+            );
+        })?;
+        Ok(Some(acc.out_handle.clone()))
+    }
+
+    fn apply_rest_reduce_bytes(&mut self, raw: Option<&[u8]>, rest_steps: u64) {
+        let Some(acc) = self.rest_acc.as_ref() else {
+            return;
+        };
+        if acc.entries.is_empty() {
+            return;
+        }
+        if acc.total_cells == 0 || raw.is_none() {
+            for &(id, _, _) in &acc.entries {
+                if let Some(obj) = self.objects.get_mut(&id) {
+                    obj.n_f += rest_steps;
+                }
+            }
+            return;
+        }
+        let reduced = f32::from_bytes(raw.unwrap());
+        for (idx, &(id, _, _)) in acc.entries.iter().enumerate() {
+            let b = idx * 6;
+            if let Some(obj_mut) = self.objects.get_mut(&id) {
+                for a in 0..3 {
+                    obj_mut.s_f[a] += reduced[b + a] as f64;
+                    obj_mut.s_t[a] += reduced[b + 3 + a] as f64;
+                }
+                obj_mut.n_f += rest_steps;
+            }
+        }
     }
 
     fn fold_rest_accumulator(&mut self, rest_steps: u64) -> Result<(), String> {
@@ -5166,75 +5738,13 @@ impl LbmEngine {
                 rest_steps,
             );
         }
-        let Some(acc) = self.rest_acc.as_ref() else {
-            return Ok(());
-        };
-        if acc.entries.is_empty() {
-            return Ok(());
+        let out_h = self.enqueue_rest_reduce()?;
+        if let Some(h) = out_h {
+            let raw = HostStaging::read_sync(&self.client, h)?;
+            self.apply_rest_reduce_bytes(Some(&raw), rest_steps);
+        } else {
+            self.apply_rest_reduce_bytes(None, rest_steps);
         }
-        if acc.total_cells == 0 {
-            for &(id, _, _) in &acc.entries {
-                if let Some(obj) = self.objects.get_mut(&id) {
-                    obj.n_f += rest_steps;
-                }
-            }
-            return Ok(());
-        }
-
-        let cells = &acc.flat_cells;
-        let raw_f = HostStaging::read_many_sync(
-            &self.client,
-            vec![
-                acc.fx_handle.clone(),
-                acc.fy_handle.clone(),
-                acc.fz_handle.clone(),
-            ],
-        )?;
-        let fx = f32::from_bytes(&raw_f[0]);
-        let fy = f32::from_bytes(&raw_f[1]);
-        let fz = f32::from_bytes(&raw_f[2]);
-
-        for &(id, start, len) in &acc.entries {
-            let Some(obj) = self.objects.get(&id) else {
-                continue;
-            };
-            let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
-            let mut sum_f = [0.0_f64; 3];
-            let mut sum_t = [0.0_f64; 3];
-            for k in start..(start + len) {
-                let (cx, cy, cz) = coords(cells[k], self.cfg.nx, self.cfg.ny);
-                let r = arm(
-                    &self.faces,
-                    self.cfg.nx,
-                    self.cfg.ny,
-                    self.cfg.nz,
-                    cx,
-                    cy,
-                    cz,
-                    c_ref,
-                );
-                let (fxk, fyk, fzk) = (fx[k] as f64, fy[k] as f64, fz[k] as f64);
-                sum_f[0] += fxk;
-                sum_f[1] += fyk;
-                sum_f[2] += fzk;
-                sum_t[0] += r[1] * fzk - r[2] * fyk;
-                sum_t[1] += r[2] * fxk - r[0] * fzk;
-                sum_t[2] += r[0] * fyk - r[1] * fxk;
-            }
-            if let Some(obj_mut) = self.objects.get_mut(&id) {
-                for a in 0..3 {
-                    obj_mut.s_f[a] += sum_f[a];
-                    obj_mut.s_t[a] += sum_t[a];
-                }
-                obj_mut.n_f += rest_steps;
-            }
-        }
-
-        let zeros = vec![0.0_f32; acc.total_cells as usize];
-        let zero_bytes: &[u8] = bytemuck::cast_slice(&zeros);
-        HostStaging::write_bytes(&self.client, &acc.fx_handle, zero_bytes);
-        HostStaging::write_bytes(&self.client, &acc.fy_handle, zero_bytes);
-        HostStaging::write_bytes(&self.client, &acc.fz_handle, zero_bytes);
         Ok(())
     }
 
@@ -7572,13 +8082,17 @@ impl LbmEngine {
             mf_init[i * IBM_MF_STRIDE + 4] = set.markers[i * IBM_MK_STRIDE + 1];
             mf_init[i * IBM_MF_STRIDE + 5] = set.markers[i * IBM_MK_STRIDE + 2];
         }
+        let z_ms = vec![0.0_f32; n * IBM_MS_STRIDE];
+        let z_tot = [0.0_f32; 6];
         let ig = IbmGpuBuffers {
             nm: set.n,
             mk: HostStaging::upload_slice(&self.client, &set.markers),
             mfn: HostStaging::upload_slice(&self.client, &vec![0.0_f32; n * 8]),
             mf: HostStaging::upload_slice(&self.client, &mf_init),
-            ms: HostStaging::upload_slice(&self.client, &vec![0.0_f32; n * IBM_MS_STRIDE]),
-            tot: HostStaging::upload_slice(&self.client, &[0.0_f32; 6]),
+            ms: HostStaging::upload_slice(&self.client, &z_ms),
+            tot: HostStaging::upload_slice(&self.client, &z_tot),
+            zero_ms: HostStaging::upload_slice(&self.client, &z_ms),
+            zero_tot: HostStaging::upload_slice(&self.client, &z_tot),
             enc_pts: None,
             enc_red: None,
             enc_groups: 0,
@@ -7735,33 +8249,39 @@ impl LbmEngine {
             return multi.ibm_collect_all(&self.clients, &mut self.ibm);
         }
         let gpu = self.gpu.as_ref().ok_or("ibm_collect: missing GPU buffers")?;
-        let mut active: Vec<(i32, Handle, Handle)> = Vec::new();
+        let mut active: Vec<(i32, Handle, Handle, Handle, Handle, usize)> = Vec::new();
         for (&id, s) in &self.ibm.sets {
             if s.allocated && s.nsum > 0 {
                 let ig = &gpu.ibms[&id];
-                active.push((id, ig.ms.clone(), ig.tot.clone()));
+                active.push((
+                    id,
+                    ig.ms.clone(),
+                    ig.tot.clone(),
+                    ig.zero_ms.clone(),
+                    ig.zero_tot.clone(),
+                    (ig.nm as usize) * IBM_MS_STRIDE,
+                ));
             }
         }
         if active.is_empty() {
             return Ok(());
         }
         let mut handles = Vec::with_capacity(active.len() * 2);
-        for (_, ms, tot) in &active {
+        for (_, ms, tot, _, _, _) in &active {
             handles.push(ms.clone());
             handles.push(tot.clone());
         }
         let client = &self.client;
         let raw = HostStaging::read_many_sync(client, handles)?;
-        let mut max_ms_f32 = 0usize;
-        for (idx, _) in active.iter().enumerate() {
-            max_ms_f32 = max_ms_f32.max(f32::from_bytes(&raw[idx * 2]).len());
-        }
-        let z_ms = vec![0.0_f32; max_ms_f32];
-        for (idx, (id, ms_h, tot_h)) in active.into_iter().enumerate() {
+        for (idx, (id, ms_h, tot_h, zero_ms_h, zero_tot_h, ms_words)) in
+            active.into_iter().enumerate()
+        {
             let dms = f32::from_bytes(&raw[idx * 2]);
             let dtot = f32::from_bytes(&raw[idx * 2 + 1]);
-            HostStaging::write_bytes(client, &ms_h, bytemuck::cast_slice(&z_ms[..dms.len()]));
-            HostStaging::write_bytes(client, &tot_h, bytemuck::cast_slice(&[0.0_f32; 6]));
+            run_kernel("launch_copy_u32(ibm_zero)", || {
+                launch_copy_u32(client, &zero_ms_h, &ms_h, ms_words);
+                launch_copy_u32(client, &zero_tot_h, &tot_h, 6);
+            })?;
             if let Some(set) = self.ibm.sets.get_mut(&id) {
                 collect_set_averages(set, dms, dtot);
             }
@@ -7769,25 +8289,12 @@ impl LbmEngine {
         Ok(())
     }
 
-    fn ibm_enclosed_measure_one(&mut self, id: i32) -> Result<(f64, [f64; 3], [f64; 3]), String> {
-        if let Some(ref mut multi) = self.multi {
-            let set = self.ibm.sets[&id].clone();
-            return multi.ibm_enclosed_measure_one(
-                &self.clients,
-                self.cfg,
-                self.alpha,
-                self.beta,
-                self.thermal,
-                self.t,
-                &self.faces,
-                &set,
-            );
-        }
+    fn ibm_enclosed_enqueue_one(&mut self, id: i32) -> Result<Option<(Handle, u32)>, String> {
         let Some((pts_host, ck, b0, bn)) = ({
             let set = &self.ibm.sets[&id];
             enclosed_points_and_box(set, &self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, self.t)
         }) else {
-            return Ok((0.0, [0.0; 3], [0.0; 3]));
+            return Ok(None);
         };
         let nm = self.ibm.sets[&id].n;
         let nb = (bn[0] as u64) * (bn[1] as u64) * (bn[2] as u64);
@@ -7841,7 +8348,11 @@ impl LbmEngine {
                 th_param,
             )
         })?;
-        let red: Vec<f32> = HostStaging::read_typed(client, red_h.clone())?;
+        Ok(Some((red_h.clone(), launched)))
+    }
+
+    fn decode_ibm_enclosed(nz: u32, raw: &[u8], launched: u32) -> (f64, [f64; 3], [f64; 3]) {
+        let red = f32::from_bytes(raw);
         let mut vol = 0.0_f64;
         let mut p = [0.0_f64; 3];
         let mut l = [0.0_f64; 3];
@@ -7852,12 +8363,33 @@ impl LbmEngine {
                 l[c] += red[7 * g + 4 + c] as f64;
             }
         }
-        if cfg.nz == 1 {
+        if nz == 1 {
             p[2] = 0.0;
             l[0] = 0.0;
             l[1] = 0.0;
         }
-        Ok((vol, p, l))
+        (vol, p, l)
+    }
+
+    fn ibm_enclosed_measure_one(&mut self, id: i32) -> Result<(f64, [f64; 3], [f64; 3]), String> {
+        if let Some(ref mut multi) = self.multi {
+            let set = self.ibm.sets[&id].clone();
+            return multi.ibm_enclosed_measure_one(
+                &self.clients,
+                self.cfg,
+                self.alpha,
+                self.beta,
+                self.thermal,
+                self.t,
+                &self.faces,
+                &set,
+            );
+        }
+        let Some((red_h, launched)) = self.ibm_enclosed_enqueue_one(id)? else {
+            return Ok((0.0, [0.0; 3], [0.0; 3]));
+        };
+        let raw = HostStaging::read_sync(&self.client, red_h)?;
+        Ok(Self::decode_ibm_enclosed(self.cfg.nz, &raw, launched))
     }
 
     fn ibm_enclosed_measure_start(&mut self) -> Result<(), String> {
@@ -7971,8 +8503,8 @@ impl LbmEngine {
                 &fs_g.mass,
             );
         })?;
-        run_kernel("launch_fs_collide_and_stream_opts", || {
-            launch_fs_collide_and_stream_opts(
+        run_kernel("launch_fs_collide_stream_and_mark_opts", || {
+            launch_fs_collide_stream_and_mark_opts(
                 client,
                 cfg,
                 t_cur,
@@ -7983,12 +8515,11 @@ impl LbmEngine {
                 &gpu.u,
                 &gpu.f_field,
                 &fs_g.kappa,
+                &fs_g.mass,
+                &fs_g.fs_mark,
                 self.rheo,
                 porous,
             );
-        })?;
-        run_kernel("launch_fs_convert_mark", || {
-            launch_fs_convert_mark(client, cfg, &gpu.flags, &fs_g.mass, &gpu.rho, &fs_g.fs_mark);
         })?;
         run_kernel("launch_fs_repair_flags", || {
             launch_fs_repair_flags(client, cfg, &gpu.flags, &fs_g.mass, &fs_g.phi, &fs_g.fs_mark);
@@ -8115,6 +8646,7 @@ impl LbmEngine {
                 self.beta,
                 self.thermal,
                 self.fs,
+                self.frozen_flow,
                 has_moving_thermal,
                 self.t,
                 &self.faces,
@@ -8126,7 +8658,7 @@ impl LbmEngine {
         let client = &self.client;
         let cfg = self.cfg;
         let t_now = self.t;
-        if !self.fs {
+        if !self.fs && !self.frozen_flow {
             if self.thermal {
                 if let (Some(gi), Some(th)) = (&gpu.gi, &gpu.t_buf) {
                     let t_fr = if has_moving_thermal {
@@ -8321,11 +8853,15 @@ impl LbmEngine {
             tab: HostStaging::upload_slice(&self.client, &map.tab),
             tab_len: map.tab.len(),
             mcell: HostStaging::upload_slice(&self.client, &vec![1.0_f32; n_cells]),
+            cmax_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
             bcells,
             bacc,
             sources: BTreeMap::new(),
         };
         self.scalars.cur_buf = 0;
+        self.scalars.cached_cmax = None;
+        self.scalars.cmax_sync_warmup = 2;
+        self.scalars.cmax_enqueued = false;
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.sc = Some(sc_gpu);
         }
@@ -8527,7 +9063,8 @@ impl LbmEngine {
                                 sid: dummy.clone(),
                                 tab: dummy.clone(),
                                 tab_len: 1,
-                                mcell: dummy,
+                                mcell: dummy.clone(),
+                                cmax_buf: dummy,
                                 bcells: None,
                                 bacc: None,
                                 sources: m_map,
@@ -8612,7 +9149,12 @@ impl LbmEngine {
                 &mut self.react,
             );
         }
+        let sid_changed = self.scalars.sid_dirty;
         self.sc_sync_sources_and_map()?;
+        if sid_changed {
+            self.scalars.cached_cmax = None;
+            self.scalars.cmax_sync_warmup = self.scalars.cmax_sync_warmup.max(1);
+        }
         let cfg = self.cfg;
         let t_now = self.t;
         let t_flow = self.t_flow;
@@ -8624,22 +9166,47 @@ impl LbmEngine {
         };
         let d_max = self.scalars.dy.max(self.scalars.dt);
 
+        let need_sync_cmax =
+            self.scalars.cached_cmax.is_none() || self.scalars.cmax_sync_warmup > 0;
         let cmax = {
             let gpu = self.gpu.as_ref().ok_or("sc_update: missing GPU buffers")?;
             let sc = gpu.sc.as_ref().ok_or("sc_update: missing scalar GPU buffers")?;
-            launch_sc_mass(
+            enqueue_sc_mass(
                 &self.client,
                 cfg,
                 t_flow,
                 &gpu.fi,
                 &gpu.flags,
                 &sc.mcell,
+                &sc.cmax_buf,
                 d_max,
                 &sc.sid,
                 &sc.tab,
                 sc.tab_len,
                 self.scalars.ns,
-            )?
+            );
+            if need_sync_cmax {
+                let bits_vec = HostStaging::read_typed::<u32>(&self.client, sc.cmax_buf.clone())?;
+                let measured = f32::from_bits(bits_vec.first().copied().unwrap_or(0));
+                self.scalars.cached_cmax = Some(measured);
+                self.scalars.cmax_sync_warmup = self.scalars.cmax_sync_warmup.saturating_sub(1);
+                self.scalars.cmax_enqueued = false;
+                measured
+            } else {
+                // Non-blocking path: reuse last step's measured `cmax` with a 1.25x safety margin
+                // floored by the diffusive + source-flux bound; the fresh `cmax_buf` is collected
+                // for free inside the single coalesced end-of-STEP `read_many_sync`.
+                self.scalars.cmax_enqueued = true;
+                let naxes = if cfg.nz > 1 { 6.0_f32 } else { 4.0_f32 };
+                let max_src_m = self
+                    .scalars
+                    .sources
+                    .values()
+                    .map(|s| (s.m / (s.cells.len().max(1) as f32)).abs())
+                    .fold(0.0_f32, f32::max);
+                let c_floor = naxes * d_max + 2.0_f32 * max_src_m + 0.25_f32;
+                (self.scalars.cached_cmax.unwrap_or(0.0) * 1.25_f32).max(c_floor)
+            }
         };
 
         if self.react.ran {

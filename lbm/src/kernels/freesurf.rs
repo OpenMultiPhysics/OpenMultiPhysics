@@ -24,7 +24,7 @@ use crate::flags::{
 };
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, RheologyCfg, box_dispatch, calc_feq_shifted,
+    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, LATTICE_D3Q19, RheologyCfg, box_dispatch, calc_feq_shifted,
     lattice_neighbor_indices, decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy,
     lattice_cz, lattice_q, lattice_w, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
 };
@@ -1794,6 +1794,8 @@ pub fn fs_mass_flux_kernel<F: Float>(
 
 /// Sub-step 3: Esoteric Pull free-surface stream-and-collide with Laplace gas-link
 /// reconstruction (Körner et al. 2005 Eq. 6), Guo forcing, halfway bounce-back, and optional LES.
+/// When `fuse_convert_mark` is `true`, also writes Sub-step 4's `fs_mark` conversion markers in
+/// the same pass reusing the already-loaded `flags` neighborhood and in-register `r_new`.
 #[cube(launch_unchecked)]
 pub fn fs_collide_and_stream_kernel<F: Float>(
     fi: &mut [F],
@@ -1803,6 +1805,8 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     f_field: &[f32],
     kappa: &[f32],
     porous_tab: &[f32],
+    mass: &[f32],
+    fs_mark: &mut [u32],
     fx_vol: f32,
     fy_vol: f32,
     fz_vol: f32,
@@ -1828,6 +1832,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     #[comptime] parity: bool,
     #[comptime] non_newtonian: bool,
     #[comptime] has_porous: bool,
+    #[comptime] fuse_convert_mark: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1844,6 +1849,9 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     let fc = flags[n];
     let bo = fc & comptime!(MASK_BOUNDARY);
     if bo == comptime!(CELL_SOLID) {
+        if comptime!(fuse_convert_mark) {
+            fs_mark[n] = comptime!(FS_MARK_NONE);
+        }
         terminate!();
     }
 
@@ -1870,15 +1878,23 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
             let slot = comptime!(esoteric_slot(i, next_parity));
             fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i, fp16s);
         }
+        if comptime!(fuse_convert_mark) {
+            fs_mark[n] = comptime!(FS_MARK_NONE);
+        }
         terminate!();
     }
 
     let phase = fc & comptime!(FS_MASK);
     if phase == comptime!(FS_GAS) {
+        if comptime!(fuse_convert_mark) {
+            fs_mark[n] = comptime!(FS_MARK_NONE);
+        }
         terminate!();
     }
 
     let is_iface = phase == comptime!(FS_INTERFACE);
+    let mut has_gas = false;
+    let mut has_fluid_or_iface = false;
     let upx = u[n];
     let upy = u[n_cells + n];
     let upz = u[2usize * n_cells + n];
@@ -1909,6 +1925,15 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
         if comptime!(i > 0) {
             let g = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
             let fg = flags[g];
+            if comptime!(fuse_convert_mark) {
+                if is_iface && fs_is_non_solid_active(fg) {
+                    if (fg & comptime!(FS_MASK)) == comptime!(FS_GAS) {
+                        has_gas = true;
+                    } else {
+                        has_fluid_or_iface = true;
+                    }
+                }
+            }
             if (fg & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                 let opp = comptime!(opposite(i));
                 let g_out_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(opp)));
@@ -2057,6 +2082,22 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     u[n] = ux;
     u[n_cells + n] = uy;
     u[2usize * n_cells + n] = uz;
+
+    if comptime!(fuse_convert_mark) {
+        if is_iface {
+            let m = mass[n];
+            let mark = if m > comptime!(1.0_f32 + FS_CONV_HYSTERESIS) * r_new || !has_gas {
+                u32::cast_from(comptime!(FS_MARK_TO_FLUID))
+            } else if m < comptime!(-FS_CONV_HYSTERESIS) * r_new || !has_fluid_or_iface {
+                u32::cast_from(comptime!(FS_MARK_TO_GAS))
+            } else {
+                u32::cast_from(comptime!(FS_MARK_NONE))
+            };
+            fs_mark[n] = mark;
+        } else {
+            fs_mark[n] = comptime!(FS_MARK_NONE);
+        }
+    }
 }
 
 /// Sub-step 4: Marks `FS_INTERFACE` cells for conversion (`fs_mark`: `1 = to_fluid`, `2 = to_gas`).
@@ -2455,6 +2496,247 @@ fn fs_redist_tier3_count(
         }
     }
     cnt_t3
+}
+
+#[cube]
+fn fs_redist_has_surv_tier1(
+    mx: u32,
+    my: u32,
+    mz: u32,
+    flags: &[u32],
+    fs_mark: &[u32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+) -> bool {
+    let j_m = lattice_neighbor_indices(mx, my, mz, nx, ny, nz, lattice);
+    let q = comptime!(lattice_q(lattice));
+    let mut found = false;
+    #[unroll]
+    for i in 1usize..q {
+        let nb = *Sequence::<usize>::index(&j_m, i);
+        if fs_is_surviving_interface(flags[nb], fs_mark[nb]) {
+            found = true;
+        }
+    }
+    found
+}
+
+/// Sub-step 7 (atomic-free gather path for full-grid single-GPU runs): Each recipient cell gathers
+/// its exact share of conversion excess/deficit mass across Tiers 1, 2, and 3 without atomics or
+/// CAS loops, writing `dm_redist[n]` directly while conserving total liquid mass identically to
+/// `fs_mass_redist_native_kernel` / `fs_mass_redist_cas_kernel`.
+#[cube(launch_unchecked)]
+pub fn fs_mass_redist_gather_kernel(
+    flags: &[u32],
+    phi: &[f32],
+    mass: &[f32],
+    rho: &[f32],
+    fs_mark: &[u32],
+    dm_redist: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] dim2: bool,
+) {
+    let x = ABSOLUTE_POS_X;
+    let y = ABSOLUTE_POS_Y;
+    let z = ABSOLUTE_POS_Z;
+    if x >= nx || y >= ny || z >= nz {
+        terminate!();
+    }
+    let n = fs_lin_idx(x, y, z, nx, ny);
+    let fc = flags[n];
+    let mk_n = fs_mark[n];
+    let is_surv = fs_is_surviving_interface(fc, mk_n);
+    let is_t3 = fs_is_tier3_fluid(fc, mk_n);
+    if !is_surv && !is_t3 {
+        dm_redist[n] = 0.0_f32;
+        terminate!();
+    }
+
+    let q = comptime!(lattice_q(lattice));
+    let xi = x as i32;
+    let yi = y as i32;
+    let zi = z as i32;
+    let mut dm = 0.0_f32;
+
+    if is_surv {
+        // Tier 1: gather from 1-ring lattice neighbors converting to fluid or gas.
+        #[unroll]
+        for i in 1usize..q {
+            let ox = comptime!(lattice_cx(lattice, i));
+            let oy = comptime!(lattice_cy(lattice, i));
+            let oz = comptime!(lattice_cz(lattice, i));
+            let (_, mx, my, mz) = fs_cell_coords(
+                xi + ox,
+                yi + oy,
+                zi + oz,
+                nx,
+                ny,
+                nz,
+                false,
+                false,
+                false,
+                dim2,
+            );
+            let m = fs_lin_idx(mx, my, mz, nx, ny);
+            let mk_m = fs_mark[m];
+            if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS) {
+                let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) {
+                    mass[m] - rho[m]
+                } else {
+                    mass[m]
+                };
+                if dex != 0.0_f32 {
+                    let sgn = if mk_m == comptime!(FS_MARK_TO_FLUID) {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    let j_m = lattice_neighbor_indices(mx, my, mz, nx, ny, nz, lattice);
+                    let (nx_f, ny_f, nz_f, sum_w, cnt_surv) = fs_redist_dir_and_sum(
+                        mx, my, mz, sgn, flags, phi, fs_mark, &j_m, nx, ny, nz, false, false,
+                        false, lattice, dim2,
+                    );
+                    if sum_w > 1.0e-7_f32 {
+                        let cx_f = comptime!(lattice_cx(lattice, i) as f32);
+                        let cy_f = comptime!(lattice_cy(lattice, i) as f32);
+                        let cz_f = comptime!(lattice_cz(lattice, i) as f32);
+                        let d = sgn * (-cx_f * nx_f - cy_f * ny_f - cz_f * nz_f);
+                        if d > 0.0_f32 {
+                            dm += d * (dex / sum_w);
+                        }
+                    } else if cnt_surv > 0u32 {
+                        dm += dex / (cnt_surv as f32);
+                    }
+                }
+            }
+        }
+
+        // Tier 2: gather from converting 5x5(x5) neighbors that have zero Tier-1 surviving neighbors.
+        let kz_max = comptime!(if dim2 { 1u32 } else { 5u32 });
+        let z_off = comptime!(if dim2 { 0i32 } else { 2i32 });
+        let mut kz = 0u32;
+        while kz < kz_max {
+            let oz = (kz as i32) - z_off;
+            let mut ky = 0u32;
+            while ky < 5u32 {
+                let oy = (ky as i32) - 2_i32;
+                let mut kx = 0u32;
+                while kx < 5u32 {
+                    let ox = (kx as i32) - 2_i32;
+                    let r2 = ox * ox + oy * oy + oz * oz;
+                    let is_1ring_link = if comptime!(dim2) {
+                        ox >= -1i32 && ox <= 1i32 && oy >= -1i32 && oy <= 1i32
+                    } else if comptime!(lattice == LATTICE_D3Q19) {
+                        ox >= -1i32
+                            && ox <= 1i32
+                            && oy >= -1i32
+                            && oy <= 1i32
+                            && oz >= -1i32
+                            && oz <= 1i32
+                            && r2 <= 2i32
+                    } else {
+                        ox >= -1i32
+                            && ox <= 1i32
+                            && oy >= -1i32
+                            && oy <= 1i32
+                            && oz >= -1i32
+                            && oz <= 1i32
+                    };
+                    if r2 > 0i32 && !is_1ring_link {
+                        let (_, mx, my, mz) = fs_cell_coords(
+                            xi + ox,
+                            yi + oy,
+                            zi + oz,
+                            nx,
+                            ny,
+                            nz,
+                            false,
+                            false,
+                            false,
+                            dim2,
+                        );
+                        let m = fs_lin_idx(mx, my, mz, nx, ny);
+                        let mk_m = fs_mark[m];
+                        if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS)
+                        {
+                            let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) {
+                                mass[m] - rho[m]
+                            } else {
+                                mass[m]
+                            };
+                            if dex != 0.0_f32
+                                && !fs_redist_has_surv_tier1(
+                                    mx, my, mz, flags, fs_mark, nx, ny, nz, lattice,
+                                )
+                            {
+                                let (sum_t2, cnt_t2) = fs_redist_tier2_sum(
+                                    mx, my, mz, flags, fs_mark, nx, ny, nz, false, false, false,
+                                    dim2,
+                                );
+                                if cnt_t2 > 0u32 && sum_t2 > 0.0_f32 {
+                                    dm += (dex / sum_t2) / (r2 as f32);
+                                }
+                            }
+                        }
+                    }
+                    kx += 1u32;
+                }
+                ky += 1u32;
+            }
+            kz += 1u32;
+        }
+    } else {
+        // Tier 3 (`FS_FLUID` or `FS_MARK_TO_FLUID`): gather from converting 1-ring neighbors whose
+        // Tier-1 and Tier-2 recipient sets are both empty.
+        #[unroll]
+        for i in 1usize..q {
+            let ox = comptime!(lattice_cx(lattice, i));
+            let oy = comptime!(lattice_cy(lattice, i));
+            let oz = comptime!(lattice_cz(lattice, i));
+            let (_, mx, my, mz) = fs_cell_coords(
+                xi + ox,
+                yi + oy,
+                zi + oz,
+                nx,
+                ny,
+                nz,
+                false,
+                false,
+                false,
+                dim2,
+            );
+            let m = fs_lin_idx(mx, my, mz, nx, ny);
+            let mk_m = fs_mark[m];
+            if mk_m == comptime!(FS_MARK_TO_FLUID) || mk_m == comptime!(FS_MARK_TO_GAS) {
+                let dex = if mk_m == comptime!(FS_MARK_TO_FLUID) {
+                    mass[m] - rho[m]
+                } else {
+                    mass[m]
+                };
+                if dex != 0.0_f32
+                    && !fs_redist_has_surv_tier1(mx, my, mz, flags, fs_mark, nx, ny, nz, lattice)
+                {
+                    let (_, cnt_t2) = fs_redist_tier2_sum(
+                        mx, my, mz, flags, fs_mark, nx, ny, nz, false, false, false, dim2,
+                    );
+                    if cnt_t2 == 0u32 {
+                        let j_m = lattice_neighbor_indices(mx, my, mz, nx, ny, nz, lattice);
+                        let cnt_t3 = fs_redist_tier3_count(flags, fs_mark, &j_m, lattice);
+                        if cnt_t3 > 0u32 {
+                            dm += dex / (cnt_t3 as f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dm_redist[n] = dm;
 }
 
 /// Sub-step 7 (native `Atomic<f32>` path): Scatters excess conversion mass across surviving
@@ -3413,7 +3695,7 @@ pub fn launch_fs_mass_flux(
 /// Sub-step 3: Dispatches one free-surface stream-and-collide step over `ibox` at step `t` with
 /// optional Carreau–Yasuda rheology and porous/fan blockage.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_fs_collide_and_stream_opts_sub(
+fn launch_fs_collide_and_stream_inner(
     client: &Client,
     cfg: CoreLaunchCfg,
     t: u64,
@@ -3426,6 +3708,7 @@ pub fn launch_fs_collide_and_stream_opts_sub(
     kappa: &Handle,
     rheo: RheologyCfg,
     porous: Option<(&Handle, usize)>,
+    mark_fusion: Option<(&Handle, &Handle)>,
     ibox: InteriorBox,
 ) {
     let n_cells = cfg.cells();
@@ -3439,6 +3722,13 @@ pub fn launch_fs_collide_and_stream_opts_sub(
     let (porous_handle, porous_len, has_porous) = match porous {
         Some((h, len)) if len > 0 => (h, len, true),
         _ => (kappa, 1usize, false),
+    };
+    let dummy_mark: Option<Handle> = mark_fusion
+        .is_none()
+        .then(|| client.empty(std::mem::size_of::<u32>()));
+    let (mass_handle, fs_mark_handle, fs_mark_len, fuse_convert_mark) = match mark_fusion {
+        Some((m, mk)) => (m, mk, n_cells, true),
+        None => (kappa, dummy_mark.as_ref().unwrap(), 1usize, false),
     };
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
@@ -3454,6 +3744,8 @@ pub fn launch_fs_collide_and_stream_opts_sub(
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(kappa.clone(), n_cells),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
+                BufferArg::from_raw_parts(mass_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(fs_mark_handle.clone(), fs_mark_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
@@ -3479,6 +3771,7 @@ pub fn launch_fs_collide_and_stream_opts_sub(
                 parity,
                 rheo.enabled,
                 has_porous,
+                fuse_convert_mark,
             );
         } else {
             fs_collide_and_stream_kernel::launch_unchecked::<f32>(
@@ -3492,6 +3785,8 @@ pub fn launch_fs_collide_and_stream_opts_sub(
                 BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(kappa.clone(), n_cells),
                 BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
+                BufferArg::from_raw_parts(mass_handle.clone(), n_cells),
+                BufferArg::from_raw_parts(fs_mark_handle.clone(), fs_mark_len),
                 cfg.f_vol[0],
                 cfg.f_vol[1],
                 cfg.f_vol[2],
@@ -3517,9 +3812,105 @@ pub fn launch_fs_collide_and_stream_opts_sub(
                 parity,
                 rheo.enabled,
                 has_porous,
+                fuse_convert_mark,
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_collide_and_stream_opts_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    kappa: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    ibox: InteriorBox,
+) {
+    launch_fs_collide_and_stream_inner(
+        client, cfg, t, sigma, fi, flags, rho, u, f_field, kappa, rheo, porous, None, ibox,
+    );
+}
+
+/// Fused Sub-steps 3 + 4 (`fs_collide_and_stream` + `fs_convert_mark`) over `ibox`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_collide_stream_and_mark_opts_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    kappa: &Handle,
+    mass: &Handle,
+    fs_mark: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+    ibox: InteriorBox,
+) {
+    launch_fs_collide_and_stream_inner(
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        kappa,
+        rheo,
+        porous,
+        Some((mass, fs_mark)),
+        ibox,
+    );
+}
+
+/// Full-grid version of [`launch_fs_collide_stream_and_mark_opts_sub`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fs_collide_stream_and_mark_opts(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    sigma: f32,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    f_field: &Handle,
+    kappa: &Handle,
+    mass: &Handle,
+    fs_mark: &Handle,
+    rheo: RheologyCfg,
+    porous: Option<(&Handle, usize)>,
+) {
+    launch_fs_collide_stream_and_mark_opts_sub(
+        client,
+        cfg,
+        t,
+        sigma,
+        fi,
+        flags,
+        rho,
+        u,
+        f_field,
+        kappa,
+        mass,
+        fs_mark,
+        rheo,
+        porous,
+        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+    );
 }
 
 /// Full-grid version of [`launch_fs_collide_and_stream_opts_sub`].
@@ -4007,8 +4398,10 @@ pub fn launch_fs_repair_demote_and_init(
     );
 }
 
-/// Sub-step 7: Scatters conversion excess/deficit mass across surviving `FS_INTERFACE` neighbors
-/// into `dm_redist` over `ibox` (`native_f32_atomic` selects `Atomic<f32>` vs `Atomic<u32>` CAS).
+/// Sub-step 7: Redistributes conversion excess/deficit mass across surviving `FS_INTERFACE`
+/// neighbors into `dm_redist` over `ibox`. Uses the zero-atomic gather kernel for full-grid
+/// single-GPU domains (`nx, ny >= 5`, and `nz >= 5` in 3D), falling back to atomic scatter for
+/// sub-domain halo runs or tiny grids.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_fs_mass_redist_sub(
     client: &Client,
@@ -4029,9 +4422,33 @@ pub fn launch_fs_mass_redist_sub(
     validate_ibox(cfg, ibox);
     let lattice = cfg.lattice_code();
     let dim2 = lattice == LATTICE_D2Q9;
+    let is_full_grid = ibox.hx == 0
+        && ibox.hy == 0
+        && ibox.hz == 0
+        && ibox.inx == cfg.nx
+        && ibox.iny == cfg.ny
+        && ibox.inz == cfg.nz;
+    let can_gather = !native_f32_atomic && is_full_grid && cfg.nx >= 5 && cfg.ny >= 5 && (dim2 || cfg.nz >= 5);
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        if native_f32_atomic {
+        if can_gather {
+            fs_mass_redist_gather_kernel::launch_unchecked(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(flags.clone(), n_cells),
+                BufferArg::from_raw_parts(phi.clone(), n_cells),
+                BufferArg::from_raw_parts(mass.clone(), n_cells),
+                BufferArg::from_raw_parts(rho.clone(), n_cells),
+                BufferArg::from_raw_parts(fs_mark.clone(), n_cells),
+                BufferArg::from_raw_parts(dm_redist.clone(), n_cells),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                dim2,
+            );
+        } else if native_f32_atomic {
             fs_mass_redist_native_kernel::launch_unchecked(
                 client,
                 cube_count,

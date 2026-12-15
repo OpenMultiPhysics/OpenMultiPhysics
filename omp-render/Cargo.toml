@@ -1,6 +1,6 @@
 [package]
 name = "omp-render"
-version = "0.6.2"
+version = "0.6.3"
 edition.workspace = true
 license.workspace = true
 description = "OpenMultiPhysics wgpu 3D path tracer, denoiser, HUD compositor, and GPU sparse linear algebra"

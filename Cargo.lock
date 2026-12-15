@@ -4791,7 +4791,7 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "lbm"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -5085,7 +5085,7 @@ dependencies = [
 
 [[package]]
 name = "mpm"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -5917,7 +5917,7 @@ dependencies = [
 
 [[package]]
 name = "omp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "ecolor",
@@ -5950,7 +5950,7 @@ dependencies = [
 
 [[package]]
 name = "omp-cad"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "flate2",
  "roxmltree",
@@ -5960,7 +5960,7 @@ dependencies = [
 
 [[package]]
 name = "omp-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -5994,7 +5994,7 @@ dependencies = [
 
 [[package]]
 name = "omp-demos"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ecolor",
  "emath",
@@ -6011,14 +6011,14 @@ dependencies = [
 
 [[package]]
 name = "omp-fmu"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "omp-core",
 ]
 
 [[package]]
 name = "omp-render"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "ecolor",
@@ -6044,7 +6044,7 @@ dependencies = [
 
 [[package]]
 name = "omp-shim"
-version = "0.6.2"
+version = "0.6.3"
 
 [[package]]
 name = "omp-web"
@@ -7000,7 +7000,7 @@ dependencies = [
 
 [[package]]
 name = "pyomp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "omp",
  "omp-core",
@@ -10363,7 +10363,7 @@ dependencies = [
 
 [[package]]
 name = "vbd"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "cubecl",

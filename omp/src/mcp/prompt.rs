@@ -288,7 +288,7 @@ and check the model (validate_model) before running a study. After a run, report
 Ask the user when a requirement is ambiguous (dimensions, loads, materials); otherwise pick sensible SI defaults and state them.\n\
 \n\
 Workflow: list_components / describe_component to find kinds, interfaces, couplings, result channels and attributes (or list_examples / load_example for a starting point); \
-add_component, set_params, (customize/bind geometry via create_geometry, add_geom_feature, define_geom_interface, mesh_geometry, bind_component_geometry when needed), connect; arrange_layout (check its quality report and fix any remaining overlaps or lines through boxes with move_component / set_connection_points); set_study; validate_model; run_study; get_results for detail. Supports, loads and other boundary conditions are \
+add_component, set_params, (customize/bind geometry via create_geometry, add_geometry_feature, define_geometry_interface, mesh_geometry, bind_component_geometry when needed), connect; arrange_layout (check its quality report and fix any remaining overlaps or lines through boxes with move_component / set_connection_points); set_study; validate_model; run_study; get_results for detail. Supports, loads and other boundary conditions are \
 components wired to the part they act on. Units are SI (a text such as \"20 mm\" is converted). \
 Functions of time: a number, \"sine(amp, freq_hz)\", {\"type\":\"step\",\"t0\":0,\"y0\":0,\"t1\":1,\"y1\":5}, {\"type\":\"pulse\",\"t_on\":0,\"t_off\":0.1,\"value\":1}, \
 {\"type\":\"ramp\",\"y0\":0,\"slope\":1} or a table [[t, y], …]. Case parameters (set_case_param) are referenced as \"[name]\".\n\

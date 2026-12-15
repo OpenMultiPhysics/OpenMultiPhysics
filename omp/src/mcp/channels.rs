@@ -78,6 +78,9 @@ fn skipped(kind: &str) -> Option<&'static str> {
     if kind == "topopt_solid_adv" {
         return Some("Static study (unstructured 2D continuum MMA structural/thermal/modal/AM-overhang topology optimization): channels and metrics for initial/final objective, volume/stress/eigenvalue constraints, convergence curves, and 2D physical density and physics fields");
     }
+    if kind == "topopt_solid_3d" {
+        return Some("Static study (3D continuum Hex8/Tet4/Tet10 SIMP/MMA structural, thermal, modal, buckling, and 3D AM-overhang topology optimization with SA-AMG-PCG and AP242 STEP / 3MF / VTU export): channels and metrics for initial/final compliance [J], volume fraction [-], peak von Mises stress [Pa], critical buckling load factor [-], convergence curves, and 3D density/stress fields");
+    }
     if kind == "topopt_wave" {
         return Some("Frequency / Static study (2D complex-Helmholtz UPML RF & acoustic inverse design): channels and metrics for initial/final |S21|^2, |S11|^2, acoustic transmission loss / attenuation [dB], convergence curves, and 2D permittivity/density field");
     }

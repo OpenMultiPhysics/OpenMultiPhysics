@@ -1987,6 +1987,24 @@ pub(super) fn cad_get_assembly(p: &Project, a: &Json) -> Result<String, String> 
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
+fn check_feature_params(kind: &str, po: &Map<String, Json>, allowed: &[&str]) -> Result<(), String> {
+    let mut unknown: Vec<&str> = po
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        let plural = if unknown.len() == 1 { "parameter" } else { "parameters" };
+        return Err(format!(
+            "{kind} feature: unknown {plural} {}; accepted params: {}",
+            unknown.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
+            allowed.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn parse_feature_kind_for_part(
     part: &CadPart,
     kind_str: &str,
@@ -2005,22 +2023,29 @@ fn parse_feature_kind_for_part(
         Err("missing params.sketch_id".into())
     };
     match norm(kind_str).as_str() {
-        "extrude" => Ok(CadFeatureKind::Extrude {
-            sketch_id: sketch_id_arg()?,
-            depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
-            symmetric: po.get("symmetric").and_then(params::bool_of).unwrap_or(false),
-            draft_deg: po.get("draft_deg").and_then(num_of).unwrap_or(0.0),
-            op,
-        }),
-        "revolve" => Ok(CadFeatureKind::Revolve {
-            sketch_id: sketch_id_arg()?,
-            axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
-            axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 1.0, 0.0])?,
-            angle_deg: parse_dim_opt(po, "angle_deg", 360.0, known_params)?,
-            segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
-            op,
-        }),
+        "extrude" => {
+            check_feature_params("Extrude", po, &["sketch_id", "profile_sketch_id", "depth", "symmetric", "draft_deg"])?;
+            Ok(CadFeatureKind::Extrude {
+                sketch_id: sketch_id_arg()?,
+                depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
+                symmetric: po.get("symmetric").and_then(params::bool_of).unwrap_or(false),
+                draft_deg: po.get("draft_deg").and_then(num_of).unwrap_or(0.0),
+                op,
+            })
+        }
+        "revolve" => {
+            check_feature_params("Revolve", po, &["sketch_id", "profile_sketch_id", "axis_origin", "axis_dir", "angle_deg", "segments"])?;
+            Ok(CadFeatureKind::Revolve {
+                sketch_id: sketch_id_arg()?,
+                axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
+                axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 1.0, 0.0])?,
+                angle_deg: parse_dim_opt(po, "angle_deg", 360.0, known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
+                op,
+            })
+        }
         "sweep" => {
+            check_feature_params("Sweep", po, &["sketch_id", "profile_sketch_id", "path_pts"])?;
             let pts_arr = po
                 .get("path_pts")
                 .and_then(|v| v.as_array())
@@ -2036,6 +2061,7 @@ fn parse_feature_kind_for_part(
             })
         }
         "loft" => {
+            check_feature_params("Loft", po, &["profiles"])?;
             let prof_arr = po
                 .get("profiles")
                 .and_then(|v| v.as_array())
@@ -2059,6 +2085,7 @@ fn parse_feature_kind_for_part(
             Ok(CadFeatureKind::Loft { profiles, op })
         }
         "box" | "primitivebox" => {
+            check_feature_params("Box", po, &["center", "size", "sx", "sy", "sz"])?;
             let size = match po.get("size").and_then(|v| v.as_array()) {
                 Some(arr) if arr.len() == 3 => [
                     parse_dim_value(&arr[0], known_params)?,
@@ -2078,63 +2105,94 @@ fn parse_feature_kind_for_part(
                 op,
             })
         }
-        "cylinder" | "primitivecylinder" => Ok(CadFeatureKind::PrimitiveCylinder {
-            center: parse_vec3_opt(po, "center", [0.0; 3])?,
-            axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
-            radius: parse_dim_opt(po, "radius", 0.05, known_params)?,
-            height: parse_dim_opt(po, "height", 0.1, known_params)?,
-            segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
-            op,
-        }),
-        "sphere" | "primitivesphere" => Ok(CadFeatureKind::PrimitiveSphere {
-            center: parse_vec3_opt(po, "center", [0.0; 3])?,
-            radius: parse_dim_opt(po, "radius", 0.05, known_params)?,
-            segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(24),
-            op,
-        }),
-        "cone" | "primitivecone" => Ok(CadFeatureKind::PrimitiveCone {
-            center: parse_vec3_opt(po, "center", [0.0; 3])?,
-            axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
-            radius_bottom: parse_dim_opt(po, "radius_bottom", 0.05, known_params)?,
-            radius_top: parse_dim_opt(po, "radius_top", 0.02, known_params)?,
-            height: parse_dim_opt(po, "height", 0.1, known_params)?,
-            segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
-            op,
-        }),
-        "shell" => Ok(CadFeatureKind::Shell {
-            thickness: parse_dim_opt(po, "thickness", 0.005, known_params)?,
-            open_faces: parse_entity_id_list(po, "open_faces", omp_cad::CadEntityKind::Face)?,
-        }),
-        "fillet" => Ok(CadFeatureKind::Fillet {
-            edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
-            radius: parse_dim_opt(po, "radius", 0.003, known_params)?,
-        }),
-        "chamfer" => Ok(CadFeatureKind::Chamfer {
-            edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
-            distance: parse_dim_opt(po, "distance", 0.003, known_params)?,
-        }),
-        "linearpattern" => Ok(CadFeatureKind::LinearPattern {
-            dir: parse_vec3_opt(po, "dir", [1.0, 0.0, 0.0])?,
-            count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(2),
-            spacing: parse_dim_opt(po, "spacing", 0.1, known_params)?,
-        }),
-        "circularpattern" => Ok(CadFeatureKind::CircularPattern {
-            axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
-            axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 0.0, 1.0])?,
-            count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(4),
-            total_angle_deg: po.get("total_angle_deg").and_then(num_of).unwrap_or(360.0),
-        }),
-        "mirror" => Ok(CadFeatureKind::Mirror {
-            plane_origin: parse_vec3_opt(po, "plane_origin", [0.0; 3])?,
-            plane_normal: parse_vec3_opt(po, "plane_normal", [1.0, 0.0, 0.0])?,
-        }),
-        "hole" => Ok(CadFeatureKind::Hole {
-            center: parse_vec3_opt(po, "center", [0.0; 3])?,
-            axis: parse_vec3_opt(po, "axis", [0.0, 0.0, -1.0])?,
-            diameter: parse_dim_opt(po, "diameter", 0.01, known_params)?,
-            depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
-        }),
+        "cylinder" | "primitivecylinder" => {
+            check_feature_params("Cylinder", po, &["center", "axis", "radius", "height", "segments"])?;
+            Ok(CadFeatureKind::PrimitiveCylinder {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
+                radius: parse_dim_opt(po, "radius", 0.05, known_params)?,
+                height: parse_dim_opt(po, "height", 0.1, known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
+                op,
+            })
+        }
+        "sphere" | "primitivesphere" => {
+            check_feature_params("Sphere", po, &["center", "radius", "segments"])?;
+            Ok(CadFeatureKind::PrimitiveSphere {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                radius: parse_dim_opt(po, "radius", 0.05, known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(24),
+                op,
+            })
+        }
+        "cone" | "primitivecone" => {
+            check_feature_params("Cone", po, &["center", "axis", "radius_bottom", "radius_top", "height", "segments"])?;
+            Ok(CadFeatureKind::PrimitiveCone {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, 1.0])?,
+                radius_bottom: parse_dim_opt(po, "radius_bottom", 0.05, known_params)?,
+                radius_top: parse_dim_opt(po, "radius_top", 0.02, known_params)?,
+                height: parse_dim_opt(po, "height", 0.1, known_params)?,
+                segments: po.get("segments").and_then(num_of).map(|x| x.max(12.0) as usize).unwrap_or(32),
+                op,
+            })
+        }
+        "shell" => {
+            check_feature_params("Shell", po, &["thickness", "open_faces"])?;
+            Ok(CadFeatureKind::Shell {
+                thickness: parse_dim_opt(po, "thickness", 0.005, known_params)?,
+                open_faces: parse_entity_id_list(po, "open_faces", omp_cad::CadEntityKind::Face)?,
+            })
+        }
+        "fillet" => {
+            check_feature_params("Fillet", po, &["edge_ids", "radius"])?;
+            Ok(CadFeatureKind::Fillet {
+                edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
+                radius: parse_dim_opt(po, "radius", 0.003, known_params)?,
+            })
+        }
+        "chamfer" => {
+            check_feature_params("Chamfer", po, &["edge_ids", "distance"])?;
+            Ok(CadFeatureKind::Chamfer {
+                edge_ids: parse_entity_id_list(po, "edge_ids", omp_cad::CadEntityKind::Edge)?,
+                distance: parse_dim_opt(po, "distance", 0.003, known_params)?,
+            })
+        }
+        "linearpattern" => {
+            check_feature_params("LinearPattern", po, &["dir", "count", "spacing"])?;
+            Ok(CadFeatureKind::LinearPattern {
+                dir: parse_vec3_opt(po, "dir", [1.0, 0.0, 0.0])?,
+                count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(2),
+                spacing: parse_dim_opt(po, "spacing", 0.1, known_params)?,
+            })
+        }
+        "circularpattern" => {
+            check_feature_params("CircularPattern", po, &["axis_origin", "axis_dir", "count", "total_angle_deg"])?;
+            Ok(CadFeatureKind::CircularPattern {
+                axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
+                axis_dir: parse_vec3_opt(po, "axis_dir", [0.0, 0.0, 1.0])?,
+                count: po.get("count").and_then(num_of).map(|x| x.max(1.0) as usize).unwrap_or(4),
+                total_angle_deg: po.get("total_angle_deg").and_then(num_of).unwrap_or(360.0),
+            })
+        }
+        "mirror" => {
+            check_feature_params("Mirror", po, &["plane_origin", "plane_normal"])?;
+            Ok(CadFeatureKind::Mirror {
+                plane_origin: parse_vec3_opt(po, "plane_origin", [0.0; 3])?,
+                plane_normal: parse_vec3_opt(po, "plane_normal", [1.0, 0.0, 0.0])?,
+            })
+        }
+        "hole" => {
+            check_feature_params("Hole", po, &["center", "axis", "diameter", "depth"])?;
+            Ok(CadFeatureKind::Hole {
+                center: parse_vec3_opt(po, "center", [0.0; 3])?,
+                axis: parse_vec3_opt(po, "axis", [0.0, 0.0, -1.0])?,
+                diameter: parse_dim_opt(po, "diameter", 0.01, known_params)?,
+                depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
+            })
+        }
         "boolean" => {
+            check_feature_params("Boolean", po, &["target_part", "bool_op", "op"])?;
             let bop_s = po.get("bool_op").or_else(|| po.get("op")).and_then(|v| v.as_str()).unwrap_or("subtract");
             let bop = match norm(bop_s).as_str() {
                 "union" | "add" => BoolOp::Union,
@@ -2224,9 +2282,12 @@ pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, Stri
         let mut kind_val = serde_json::to_value(&part.features[fidx].kind)
             .map_err(|e| format!("serialize feature kind: {e}"))?;
         if let Some(outer) = kind_val.as_object_mut()
-            && let Some((_, inner)) = outer.iter_mut().next()
+            && let Some((variant_name, inner)) = outer.iter_mut().next()
             && let Some(inner_obj) = inner.as_object_mut()
         {
+            let allowed: Vec<String> = inner_obj.keys().cloned().collect();
+            let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            check_feature_params(variant_name, po, &allowed_refs)?;
             for (k, v) in po {
                 if inner_obj.get(k).is_some_and(|existing| existing.is_object() && (existing.get("Value").is_some() || existing.get("Param").is_some() || existing.get("Expr").is_some())) {
                     let dv = parse_dim_value(v, &known_params)?;

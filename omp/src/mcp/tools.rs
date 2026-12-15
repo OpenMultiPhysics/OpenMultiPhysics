@@ -411,6 +411,7 @@ fn build_defs() -> Vec<ToolDef> {
                 "colormap": st("GLB / HTML3D: scalar field colormap ('default', 'turbo', 'viridis', 'diverging', 'phase', 'coolwarm', 'plasma')"),
                 "viewer_mode": st("HTML3D: 'interactive' (default: Three.js + lazy MuTracer ray tracing + offline fallback), 'raytraced' (auto-start MuTracer), or 'offline' (zero-CDN glTF WebGL2)"),
                 "initial_field": st("HTML3D: optional initial scalar field key to activate on load"),
+                "quantities": json!({"type": "array", "items": {"type": "string"}, "description": "HTML3D: optional allow-list of result quantities to embed (exact keys such as 'fe:stress', 'cfd:speed', 'mag3d:b_mag', 'mag2d:az', 'nozzle:mach', 'wbm:spl', 'modes', 'harmonics', domain wildcards such as 'cfd:*', or short names such as 'stress', 'speed'); omit for all quantities, or pass [] / ['none'] for geometry only"}),
                 "title": st("HTML3D: optional viewer page title (default: project name)")
             }), &["path"])),
         t("export_fmu", Files, "Write the open model as a Co-Simulation FMU (a .fmu file, FMI 2.0 or 3.0) that other tools can import: the live controls of the model (actuators, sources, heat sources, set-points, ...: the inputs of the real-time mode) become input variables, its result channels ('Component | channel', as in get_results) become outputs, and its case parameters become parameters (a drop-down case parameter becomes a String parameter). The FMU advances the model by the study step of the transient study per internal step; communication steps must be multiples of it. The model must have a Transient study. The FMU also needs the omp-fmu shared library (cargo build --release -p omp-fmu, or OMP_FMU_LIB): without it the file holds the description and resources only, and the result says so.",
@@ -1032,8 +1033,17 @@ pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
     let Some(a) = args.as_object() else { return Err(format!("arguments of {} must be an object", def.name)) };
     let props = def.schema["properties"].as_object().cloned().unwrap_or_default();
     for r in def.schema["required"].as_array().into_iter().flatten().filter_map(|r| r.as_str()) {
-        if a.get(r).is_none_or(|v| v.is_null()) {
-            return Err(format!("{}: missing required argument '{r}'", def.name));
+        let allows_null = props.get(r).is_some_and(|p| {
+            p.get("type").is_none()
+                || p.get("type").and_then(|t| t.as_str()) == Some("null")
+                || p.get("type").and_then(|t| t.as_array()).is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("null")))
+        });
+        match a.get(r) {
+            None => return Err(format!("{}: missing required argument '{r}'", def.name)),
+            Some(v) if v.is_null() && !allows_null => {
+                return Err(format!("{}: missing required argument '{r}'", def.name));
+            }
+            _ => {}
         }
     }
     for (k, v) in a {
@@ -2360,16 +2370,13 @@ fn explain_no_pair(p: &Project, ia: u32, ib: u32, pa: Option<&str>, pb: Option<&
     let (da, db) = (doms(&cand_a), doms(&cand_b));
     let names = |d: &[library::Domain]| d.iter().map(|x| x.name()).collect::<Vec<_>>().join(" / ");
     let mut bridges: Vec<&str> = vec![];
-    for x in &da {
-        for y in &db {
-            for k in library::library() {
-                if k.interfaces.iter().any(|q| q.domain == *x) && k.interfaces.iter().any(|q| q.domain == *y) && !bridges.contains(&k.kind) {
-                    bridges.push(k.kind);
-                }
-            }
+    for k in library::library() {
+        let bridges_pair = da.iter().any(|x| k.interfaces.iter().any(|q| q.domain == *x))
+            && db.iter().any(|y| k.interfaces.iter().any(|q| q.domain == *y));
+        if bridges_pair && !bridges.contains(&k.kind) {
+            bridges.push(k.kind);
         }
     }
-    bridges.truncate(8);
     format!(
         "cannot connect {na} and {nb}: their interfaces are in different domains ({na}: {}; {nb}: {}) and only interfaces of the same domain connect{}. Interfaces of {na}: {}; interfaces of {nb}: {}",
         names(&da),
@@ -3780,6 +3787,21 @@ fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
                     };
                 }
                 h_opts.initial_field = s_arg(a, "initial_field").map(str::to_string);
+                if let Some(qval) = arg(a, "quantities") {
+                    let arr = qval
+                        .as_array()
+                        .ok_or("quantities must be an array of strings")?;
+                    let mut specs = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .ok_or("each entry in quantities must be a string")?;
+                        specs.push(s.to_string());
+                    }
+                    let r = export::select_case(c.results, case)?;
+                    let resolved = crate::html3d::resolve_quantities(r, &specs)?;
+                    h_opts.include_quantities = Some(resolved);
+                }
                 let title = s_arg(a, "title").unwrap_or(&c.project.name);
                 export::export_html3d(&path, title, c.results, case, &h_opts)?
             }
@@ -3831,16 +3853,15 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
     let mut results: Vec<CaseResult> = vec![];
     let mut timed_out = false;
     loop {
+        if !timed_out && t0.elapsed().as_secs_f64() > timeout {
+            timed_out = true;
+            cancel.store(true, Ordering::Relaxed);
+        }
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(run::RunMsg::Done(r)) => results.push(*r),
             Ok(run::RunMsg::Finished) => break,
             Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !timed_out && t0.elapsed().as_secs_f64() > timeout {
-                    timed_out = true;
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
     }

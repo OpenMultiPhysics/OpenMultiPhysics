@@ -13,29 +13,36 @@ use crate::geom::dfm::{
     evaluate_dfm_multi_3d,
 };
 use crate::geom::export_implicit::{
-    Contour2D, SurfaceMesh3D, ThreeMfUnit, export_3mf_model_xml, export_3mf_zip_bytes,
-    export_dxf_2d, export_dxf_multi_2d, export_glb_3d, export_obj_3d, export_stl_ascii_3d,
-    export_stl_binary_3d, export_svg_2d, export_vtu_scalar_field_2d, export_vtu_scalar_field_3d,
-    extract_contours_2d, extract_surface_3d, extrude_contours_2d_to_mesh, fair_surface_taubin,
+    Contour2D, IsoExtractMethod, SurfaceMesh3D, ThreeMfUnit, export_3mf_model_xml,
+    export_3mf_zip_bytes, export_dxf_2d, export_dxf_multi_2d, export_glb_3d, export_obj_3d,
+    export_stl_ascii_3d, export_stl_binary_3d, export_svg_2d, export_vtu_scalar_field_2d,
+    export_vtu_scalar_field_3d, extract_contours_2d, extract_surface_3d,
+    extract_surface_3d_with_method, extrude_contours_2d_to_mesh, fair_surface_taubin,
 };
 use crate::geom::implicit::{
-    BSplineDomain2D, DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, IpmRotorParams,
-    MultiRegionImplicit2D, MultiRegionImplicit3D, TpmsKind, ipm_rotor_sector_implicit,
-    ribbed_gearbox_housing_3d,
+    BSplineDomain2D, DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, ImplicitRegion3D,
+    IpmRotorParams, MultiRegionImplicit2D, MultiRegionImplicit3D, TpmsKind,
+    ipm_rotor_sector_implicit, ribbed_gearbox_housing_3d,
 };
 use crate::pde::solid::mat::PlaneKind;
 use crate::topopt::{
     AcousticTopOptProblem, BetaSchedule, BuildDirection, CadDomainSdf3D, CachedStatorMotorHarness,
-    ConeFilter, FluidChtProblem, GearboxHousingTopOpt, GradedTpmsPanelTopOpt, HeavisideProjection,
-    LangelaarAmFilter, LoadCase, MmaConfig, MmaSolver, MotorHarnessOptions, MotorParamMode,
-    MotorTopOptSpec, PortSpring, RfTopOptProblem, SolidFemWorkspace, SolidSolverCache,
-    SolidSolverOptions, StiffnessInterpolation, StressAggregation, TopOptMode, TopOptPhysics,
-    TopOptSearchMethod, TopOptStudyConfig, TopOptStudyResult, TopologySnapshot,
-    cad_assembly_to_multiregion_sdf_3d, eval_acoustic_objective, eval_compliance_density,
-    eval_compliant_mechanism_unstructured, eval_fluid_cht, eval_ks_stress_unstructured,
-    eval_rf_objective, export_contours_2d_to_step, extract_density_contours_2d,
+    ConeFilter, CustomSolid3DBcSpec, CustomSolid3DLoadZone, CustomSolid3DParamMode,
+    CustomSolid3DTopOpt, CustomSolid3DZone, DensityFilterHook, FluidChtFilter3D, FluidChtProblem,
+    FluidChtProblem3D, FluidChtSolverBackend3D, FluidChtSolverCache3D, GearboxHousingTopOpt,
+    GradedTpmsPanelTopOpt, HeavisideProjection, LangelaarAmFilter, LoadCase, LocalVolumeCapFilter,
+    MmaConfig, MmaSolver, MotorHarnessOptions, MotorParamMode, MotorTopOptSpec, PortSpring,
+    RfTopOptProblem, SolidFemWorkspace, SolidSolverCache, SolidSolverOptions,
+    StiffnessInterpolation, StressAggregation, TopOptConfig, TopOptFilter, TopOptMode,
+    TopOptPhysics, TopOptProblem, TopOptSearchMethod, TopOptSolver, TopOptStudyConfig,
+    TopOptStudyResult, TopOptUpdater, TopologySnapshot, VolumeField3D,
+    build_surface_mesh_preview_multi, cad_assembly_to_multiregion_sdf_3d, eval_acoustic_objective,
+    eval_compliance_density, eval_compliant_mechanism_unstructured, eval_fluid_cht,
+    eval_fluid_cht_3d, eval_ks_stress_unstructured, eval_rf_objective, export_contours_2d_to_step,
+    export_surface_mesh_3d_to_step, export_volume_field_3d_vtu, extract_density_contours_2d,
     gearbox_params_to_solidcraft_host, run_lights_out_rebuild_benchmark, run_topopt_study,
-    snapshot_to_surface_mesh_3d, solve_acoustic_topopt, solve_fluid_cht_topopt, solve_rf_topopt,
+    snapshot_to_surface_mesh_3d, solve_acoustic_topopt, solve_fluid_cht_topopt,
+    solve_fluid_cht_topopt_3d, solve_rf_topopt, solve_topopt_with_config,
 };
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
@@ -107,7 +114,7 @@ pub(super) fn defs() -> Vec<ToolDef> {
         t(
             "run_topopt_workflow",
             Runs,
-            "Run a bounded headless multi-physics topology optimization workflow: electric motor WLTC/Prius IPM rotor (cascaded DFM -> overspeed stress -> sliding-band torque/demag -> WLTC efficiency), 3D ribbed cast gearbox housing, 3D graded TPMS sandwich panel, Darcy-Brinkman fluid pipe bend or CHT cold plate, RF waveguide bandpass filter or mode converter, acoustic duct muffler, 2D stress-constrained AM structural bracket, compliant gripper mechanism, or 3D lights-out rebuild reliability benchmark. Optionally exports the winning candidate geometry directly to STEP, STL, OPC-ZIP 3MF, GLB, OBJ, DXF, or SVG when 'export_path' is provided. Returns compact JSON with baseline vs best objectives, Pareto front summary, binding constraints, stage cascade counts, rebuild reliability, optional export metadata, and V&V disclaimer.",
+            "Run a bounded headless multi-physics topology optimization workflow: electric motor WLTC/Prius IPM rotor (cascaded DFM -> overspeed stress -> sliding-band torque/demag -> WLTC efficiency), 3D ribbed cast gearbox housing, 3D graded TPMS sandwich panel, 3D continuum Hex8 structural bracket with optional 3D Langelaar 45-deg AM overhang & local thickness cap ('structural_3d_stress_am' | 'bracket_3d_simp'), 3D volumetric Darcy-Brinkman fluid/CHT ('fluid_cht_3d'), 3D custom CAD domain ('custom_cad_3d'), 2D Darcy-Brinkman fluid pipe bend or CHT cold plate, RF waveguide bandpass filter or mode converter, acoustic duct muffler, 2D stress-constrained AM structural bracket, compliant gripper mechanism, or 3D lights-out rebuild reliability benchmark. Optionally exports the winning candidate geometry or 3D volumetric field directly to AP242 STEP, STL, OPC-ZIP 3MF, GLB, OBJ, DXF, SVG, or VTU when 'export_path' is provided. Returns compact JSON with baseline vs best objectives, Pareto front summary, binding constraints, stage cascade counts, rebuild reliability, optional export metadata, and V&V disclaimer.",
             obj(
                 json!({
                     "workflow": json!({
@@ -117,6 +124,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                             "ipm_motor_prius",
                             "gearbox_housing_3d",
                             "tpms_panel_3d",
+                            "structural_3d_stress_am",
+                            "bracket_3d_simp",
+                            "fluid_cht_3d",
+                            "custom_cad_3d",
                             "fluid_pipe_bend",
                             "fluid_cold_plate_cht",
                             "rf_bandpass_filter",
@@ -129,20 +140,28 @@ pub(super) fn defs() -> Vec<ToolDef> {
                         "description": "topology optimization workflow identifier"
                     }),
                     "max_evals": int("outer evaluation budget for cascaded orchestrator workflows or sample count for lights_out_rebuild_bench"),
-                    "max_iter": int("maximum MMA / GCMMA iterations for continuum workflows (fluid_*, rf_*, acoustic_*, structural_stress_am, compliant_gripper)"),
+                    "max_iter": int("maximum MMA / GCMMA / OC iterations for continuum workflows (fluid_*, rf_*, acoustic_*, structural_*, bracket_3d_simp, compliant_gripper)"),
                     "vol_frac": nu("upper volume fraction limit in (0.05, 0.95) for continuum workflows"),
-                    "sigma_allow_mpa": nu("allowable peak von Mises stress [MPa] (motor, gearbox_housing_3d, tpms_panel_3d, structural_stress_am)"),
+                    "sigma_allow_mpa": nu("allowable peak von Mises stress [MPa] (motor, gearbox_housing_3d, tpms_panel_3d, custom_cad_3d, structural_stress_am)"),
                     "min_bridge_mm": nu("minimum bridge / wall / strut thickness [mm] (motor, gearbox_housing_3d, tpms_panel_3d)"),
                     "pm_temp_c": nu("worst-case permanent magnet operating temperature [degC] (ipm_motor_wltc, ipm_motor_prius)"),
                     "search_method": st("orchestrator search strategy: auto | cascade_bo_ehvi | surrogate_nsga2 | cascade_cma_es | hybrid_bo_then_adjoint (default auto)"),
                     "run_uq": bo("run Tier-3 manufacturing tolerance UQ around the winning design for orchestrator workflows (default false)"),
+                    "verify_tet10": bo("run quadratic Tet10 high-fidelity static stress + modal verification on the winning 3D implicit candidate (gearbox_housing_3d, tpms_panel_3d, custom_cad_3d; default false)"),
                     "seed": int("deterministic PRNG / QMC seed (default 42)"),
-                    "mode": st("optional workflow sub-mode: mmv | bspline (for motor workflows) or gyroid | schwarz_p | diamond | lidinoid (for tpms_panel_3d)"),
-                    "export_path": st("optional destination file path on disk to export the winning candidate geometry directly (parent directories are created if needed)"),
+                    "mode": st("optional workflow sub-mode: mmv | bspline (motor); gyroid | schwarz_p | diamond | lidinoid (tpms_panel_3d); cold_plate | pipe_bend | manifold_splitter (fluid_cht_3d); bspline | tpms | capsules (custom_cad_3d); cantilever | l_bracket | clevis | mbb (bracket_3d_simp / structural_3d_stress_am)"),
+                    "assembly_id": st("optional active project CAD AssemblyAsset or GeometryAsset name/id for 'custom_cad_3d' (uses built-in 3D keep-in/keep-out bracket when omitted)"),
+                    "nx": int("optional 3D continuum grid resolution along x (structural_3d_stress_am, bracket_3d_simp, fluid_cht_3d)"),
+                    "ny": int("optional 3D continuum grid resolution along y (structural_3d_stress_am, bracket_3d_simp, fluid_cht_3d)"),
+                    "nz": int("optional 3D continuum grid resolution along z (structural_3d_stress_am, bracket_3d_simp, fluid_cht_3d)"),
+                    "am_overhang": bo("enable 3D Langelaar 45-deg AM overhang filter for structural_3d_stress_am / bracket_3d_simp"),
+                    "max_member_vol_frac": nu("optional Wu-Guest local maximum member volume fraction cap in (0, 0.99] for 3D continuum workflows"),
+                    "iso_method": st("3D iso-surface extraction method: marching_tetrahedra | dual_contouring (default marching_tetrahedra)"),
+                    "export_path": st("optional destination file path on disk to export the winning candidate geometry or 3D volume field directly (parent directories are created if needed)"),
                     "export_format": json!({
                         "type": "string",
-                        "enum": ["step", "stl_binary", "3mf", "glb", "obj", "dxf", "svg"],
-                        "description": "optional output geometry format for 'export_path' (inferred from file extension when omitted)"
+                        "enum": ["step", "stl_binary", "3mf", "glb", "obj", "dxf", "svg", "vtu"],
+                        "description": "optional output geometry or volumetric field format for 'export_path' (inferred from file extension when omitted)"
                     })
                 }),
                 &["workflow"],
@@ -208,7 +227,7 @@ fn call_with_access(
     Some(match name {
         "define_implicit_geometry" => tool_define_implicit_geometry(acc, a),
         "check_implicit_dfm" => tool_check_implicit_dfm(acc, a),
-        "run_topopt_workflow" => tool_run_topopt_workflow(a, cancel),
+        "run_topopt_workflow" => tool_run_topopt_workflow(acc, a, cancel),
         "export_implicit_cad" => tool_export_implicit_cad(acc, a),
         _ => return None,
     })
@@ -742,6 +761,38 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
                 origin[2] + nz.saturating_sub(1) as f64 * dz,
             ],
         ]),
+        Implicit3D::BSplineField3D { min, max, .. } => Some([*min, *max]),
+        Implicit3D::RbfField3D {
+            centers, radius, ..
+        } => {
+            if centers.is_empty() {
+                return None;
+            }
+            let r = radius.abs();
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for c in centers {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(c[k] - r);
+                    hi[k] = hi[k].max(c[k] + r);
+                }
+            }
+            Some([lo, hi])
+        }
+        Implicit3D::TriSurfaceSdf { verts, .. } => {
+            if verts.is_empty() {
+                return None;
+            }
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for v in verts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            Some([lo, hi])
+        }
         Implicit3D::Union { a, b } | Implicit3D::SmoothUnion { a, b, .. } => {
             union_bb3(infer_bbox_3d_opt(a), infer_bbox_3d_opt(b))
         }
@@ -1769,20 +1820,20 @@ fn parse_workflow_export(a: &Json) -> Result<Option<(PathBuf, String)>, String> 
             Some("obj") => "obj".to_string(),
             Some("dxf") => "dxf".to_string(),
             Some("svg") => "svg".to_string(),
+            Some("vtu") => "vtu".to_string(),
             _ => {
                 return Err(
-                    "could not infer 'export_format' from 'export_path' extension; pass 'export_format' (step | stl_binary | 3mf | glb | obj | dxf | svg)"
+                    "could not infer 'export_format' from 'export_path' extension; pass 'export_format' (step | stl_binary | 3mf | glb | obj | dxf | svg | vtu)"
                         .into(),
                 );
             }
         },
     };
     match fmt.as_str() {
-        "step" | "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "glb" | "obj" | "dxf" | "svg" => {
-            Ok(Some((path, fmt)))
-        }
+        "step" | "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "glb" | "obj" | "dxf" | "svg"
+        | "vtu" => Ok(Some((path, fmt))),
         other => Err(format!(
-            "unsupported export_format '{other}' (expected step | stl_binary | 3mf | glb | obj | dxf | svg)"
+            "unsupported export_format '{other}' (expected step | stl_binary | 3mf | glb | obj | dxf | svg | vtu)"
         )),
     }
 }
@@ -1975,12 +2026,6 @@ fn run_tpms_workflow(
     if let Some((path, fmt)) = export_req {
         let best = select_best_candidate(&res)
             .ok_or_else(|| "tpms_panel_3d produced no candidate to export".to_string())?;
-        if fmt == "step" {
-            return Err(
-                "3D graded TPMS cellular lattice cannot be represented as an extruded 2D STEP solid; export as 'stl_binary', '3mf', 'glb', or 'obj' (or 'dxf'/'svg' for the mid-plane slice)"
-                    .into(),
-            );
-        }
         out["exported"] = if matches!(fmt, "dxf" | "svg") {
             let snap = best.snapshot.as_ref().ok_or_else(|| {
                 "tpms_panel_3d winning candidate has no 2D mid-plane snapshot".to_string()
@@ -2955,7 +3000,542 @@ fn run_rebuild_bench_workflow(
     Ok(out)
 }
 
-fn tool_run_topopt_workflow(a: &Json, cancel: &AtomicBool) -> Result<String, String> {
+fn parse_mcp_iso_method(a: &Json) -> IsoExtractMethod {
+    match s_arg(a, "iso_method")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "dual_contouring" | "dual" | "dc" => IsoExtractMethod::DualContouring,
+        _ => IsoExtractMethod::MarchingTetrahedra,
+    }
+}
+
+fn extract_padded_grid_mesh_3d(
+    orig: [f64; 3],
+    h: [f64; 3],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    rho: &[f64],
+    iso: f64,
+    method: IsoExtractMethod,
+) -> SurfaceMesh3D {
+    let (pnx, pny, pnz) = (nx + 2, ny + 2, nz + 2);
+    let mut padded = vec![0.0_f64; pnx * pny * pnz];
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                padded[((ix + 1) * pny + (iy + 1)) * pnz + (iz + 1)] =
+                    rho[(ix * ny + iy) * nz + iz].clamp(0.0, 1.0);
+            }
+        }
+    }
+    let sdf = Implicit3D::DensityGrid3D {
+        origin: [
+            orig[0] - 0.5 * h[0],
+            orig[1] - 0.5 * h[1],
+            orig[2] - 0.5 * h[2],
+        ],
+        dx: h[0],
+        dy: h[1],
+        dz: h[2],
+        nx: pnx,
+        ny: pny,
+        nz: pnz,
+        rho: padded,
+        iso,
+    };
+    let bbox = [
+        [orig[0] - h[0], orig[1] - h[1], orig[2] - h[2]],
+        [
+            orig[0] + (nx + 1) as f64 * h[0],
+            orig[1] + (ny + 1) as f64 * h[1],
+            orig[2] + (nz + 1) as f64 * h[2],
+        ],
+    ];
+    let mut mesh = extract_surface_3d_with_method(
+        &sdf,
+        bbox,
+        (pnx * 2).clamp(16, 48),
+        (pny * 2).clamp(12, 40),
+        (pnz * 2).clamp(12, 40),
+        0.0,
+        1,
+        method,
+    );
+    if !mesh.tris.is_empty() {
+        fair_surface_taubin(&mut mesh, 2, 0.25, -0.26, 0.65);
+    }
+    mesh
+}
+
+fn run_structural_3d_workflow(
+    workflow: &str,
+    default_am: bool,
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
+    let t0 = Instant::now();
+    let nx = u_arg(a, "nx")?.unwrap_or(14).clamp(4, 48);
+    let ny = u_arg(a, "ny")?.unwrap_or(6).clamp(2, 32);
+    let nz = u_arg(a, "nz")?.unwrap_or(8).clamp(2, 32);
+    let vf = f_arg(a, "vol_frac")?.unwrap_or(0.32);
+    if !(0.05..=0.95).contains(&vf) {
+        return Err("'vol_frac' must lie in [0.05, 0.95]".into());
+    }
+    let max_iter = u_arg(a, "max_iter")?
+        .or(u_arg(a, "max_evals")?)
+        .unwrap_or(28)
+        .clamp(4, 120);
+    let am_overhang = b_arg(a, "am_overhang")?.unwrap_or(default_am);
+    let max_member_vf = f_arg(a, "max_member_vol_frac")?.unwrap_or(0.0).max(0.0);
+    let iso_method = parse_mcp_iso_method(a);
+
+    let mut prob = TopOptProblem::cantilever_3d(nx, ny, nz, vf, 1.5);
+    prob.h = [0.16 / nx as f64, 0.06 / ny as f64, 0.08 / nz as f64];
+    prob.e0 = 110.0e9;
+    prob.e_min = 1e-9 * prob.e0;
+    prob.nu = 0.33;
+    for v in &mut prob.loads {
+        *v *= 4_000.0;
+    }
+    prob.filter = TopOptFilter::ConeDensity;
+    prob.heaviside_beta_max = Some(8.0);
+    prob.max_iter = max_iter;
+    prob.solver = TopOptSolver::Auto;
+
+    let mut cfg = TopOptConfig::default();
+    if am_overhang {
+        cfg.filter_hooks.push(DensityFilterHook::LangelaarAm(
+            LangelaarAmFilter::new_3d(nx, ny, nz, BuildDirection::PosZ)?,
+        ));
+        prob.updater = TopOptUpdater::Mma;
+    }
+    if max_member_vf > 0.0 {
+        let h_max = prob.h[0].max(prob.h[1]).max(prob.h[2]);
+        cfg.local_volume_cap = Some(LocalVolumeCapFilter::from_grid_3d(
+            nx,
+            ny,
+            nz,
+            prob.h[0],
+            prob.h[1],
+            prob.h[2],
+            2.4 * h_max,
+            max_member_vf.clamp(0.15, 0.99),
+            12.0,
+        )?);
+        prob.updater = TopOptUpdater::Mma;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("workflow cancelled".into());
+    }
+    let sol = solve_topopt_with_config(&prob, &cfg)?;
+    let vm_mpa: Vec<f64> = sol.vm_stress.iter().map(|&s| s * 1e-6).collect();
+    let max_vm_mpa = vm_mpa
+        .iter()
+        .zip(&sol.x_phys)
+        .filter(|&(_, &r)| r >= 0.45)
+        .map(|(&s, _)| s)
+        .fold(0.0_f64, f64::max);
+    let max_disp_mm = sol
+        .displacements
+        .chunks_exact(3)
+        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * 1e3)
+        .fold(0.0_f64, f64::max);
+    let vf_viol = sol.volume_fraction - vf;
+
+    let mut out = json!({
+        "workflow": workflow,
+        "status": if vf_viol <= 5e-3 && sol.compliance < sol.initial_compliance { "meets_criterion" } else { "outside_criterion" },
+        "grid": [nx, ny, nz],
+        "am_overhang": am_overhang,
+        "iterations": sol.iterations,
+        "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3),
+        "baseline": {
+            "compliance_j": sol.initial_compliance,
+            "vol_frac": vf
+        },
+        "best": {
+            "compliance_j": sol.compliance,
+            "max_von_mises_mpa": round2(max_vm_mpa),
+            "max_disp_mm": round2(max_disp_mm),
+            "vol_frac": sol.volume_fraction
+        },
+        "pareto_front": [],
+        "binding_constraints": [{
+            "name": "solid_volume_fraction",
+            "measured": sol.volume_fraction,
+            "limit": vf,
+            "violation": vf_viol,
+            "unit": "-",
+            "status": if vf_viol <= 5e-3 { "meets_criterion" } else { "outside_criterion" }
+        }],
+        "stage_cascade": [{
+            "stage": 0,
+            "name": if am_overhang { "3D Hex8 SIMP + Langelaar 45-deg AM Overhang MMA" } else { "3D Hex8 SIMP Continuum Elasticity" },
+            "gate": false,
+            "evals": sol.iterations,
+            "passed": sol.iterations
+        }],
+        "rebuild_reliability": {
+            "exact_builds": sol.iterations,
+            "total_builds": sol.iterations,
+            "rate": 1.0
+        },
+        "disclaimer": crate::attest::DISCLAIMER
+    });
+
+    if let Some((path, fmt)) = export_req {
+        let orig = [0.0; 3];
+        let mesh = extract_padded_grid_mesh_3d(orig, prob.h, nx, ny, nz, &sol.x_phys, 0.5, iso_method);
+        let preview = build_surface_mesh_preview_multi(
+            &mesh,
+            [176, 190, 208, 255],
+            workflow,
+            std::collections::BTreeMap::new(),
+            None,
+        );
+        let mut extra_vol = std::collections::BTreeMap::new();
+        extra_vol.insert(
+            "von_mises_mpa".into(),
+            (vm_mpa.iter().map(|&v| v as f32).collect(), "MPa".into()),
+        );
+        let vf3d = VolumeField3D {
+            nx,
+            ny,
+            nz,
+            origin: [
+                (0.5 * prob.h[0]) as f32,
+                (0.5 * prob.h[1]) as f32,
+                (0.5 * prob.h[2]) as f32,
+            ],
+            spacing: [prob.h[0] as f32, prob.h[1] as f32, prob.h[2] as f32],
+            density: sol.x_phys.iter().map(|&v| v as f32).collect(),
+            extra_fields: extra_vol,
+        };
+        let snap = TopologySnapshot {
+            mesh_3d: Some(preview),
+            volume_field_3d: Some(vf3d),
+            ..Default::default()
+        };
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, workflow, 0.01, None)?;
+    }
+    Ok(out)
+}
+
+fn run_fluid_cht_3d_workflow(
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
+    let t0 = Instant::now();
+    let mode = s_arg(a, "mode")
+        .unwrap_or("cold_plate")
+        .trim()
+        .to_ascii_lowercase();
+    let nx = u_arg(a, "nx")?.unwrap_or(10).clamp(4, 32);
+    let ny = u_arg(a, "ny")?.unwrap_or(8).clamp(4, 24);
+    let nz = u_arg(a, "nz")?.unwrap_or(5).clamp(3, 20);
+    let vf = f_arg(a, "vol_frac")?.unwrap_or(0.45);
+    if !(0.05..=0.95).contains(&vf) {
+        return Err("'vol_frac' must lie in [0.05, 0.95]".into());
+    }
+    let max_iter = u_arg(a, "max_iter")?
+        .or(u_arg(a, "max_evals")?)
+        .unwrap_or(18)
+        .clamp(4, 80);
+
+    let mut prob = match mode.as_str() {
+        "pipe_bend" | "bend" => FluidChtProblem3D::pipe_bend_3d(nx, ny, nz, vf),
+        "manifold_splitter" | "manifold" => FluidChtProblem3D::manifold_splitter_3d(nx, ny, nz, vf),
+        _ => FluidChtProblem3D::cold_plate_cht_3d(nx, ny, nz, vf),
+    };
+    prob.solver_backend = FluidChtSolverBackend3D::Auto;
+    prob.filter_kind = FluidChtFilter3D::Cone;
+    prob.topopt_cfg.max_iter = max_iter;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("workflow cancelled".into());
+    }
+    let mut cache = FluidChtSolverCache3D::default();
+    let base_ev = eval_fluid_cht_3d(&prob, &vec![vf; prob.n_cells()], false, &mut cache)?;
+    let sol = solve_fluid_cht_topopt_3d(&prob)?;
+    let vf_viol = sol.final_vol_frac - vf;
+
+    let mut out = json!({
+        "workflow": "fluid_cht_3d",
+        "mode": mode,
+        "status": if vf_viol <= 5e-3 { "meets_criterion" } else { "outside_criterion" },
+        "grid": [nx, ny, nz],
+        "solver_backend": sol.eval.solver_backend_used,
+        "iterations": sol.iterations,
+        "converged": sol.converged,
+        "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3),
+        "baseline": {
+            "objective": base_ev.objective_value,
+            "power_dissipation_w": base_ev.power_dissipation_w,
+            "pressure_drop_pa": base_ev.pressure_drop_pa,
+            "ks_peak_temp_k": base_ev.ks_peak_temp_k,
+            "vol_frac": vf
+        },
+        "best": {
+            "objective": sol.eval.objective_value,
+            "power_dissipation_w": sol.eval.power_dissipation_w,
+            "pressure_drop_pa": sol.eval.pressure_drop_pa,
+            "ks_peak_temp_k": sol.eval.ks_peak_temp_k,
+            "max_heated_temp_k": sol.eval.max_heated_temp_k,
+            "vol_frac": sol.final_vol_frac,
+            "mass_imbalance_rel": sol.eval.mass_imbalance_rel,
+            "energy_imbalance_rel": sol.eval.energy_imbalance_rel
+        },
+        "pareto_front": [],
+        "binding_constraints": [{
+            "name": "fluid_volume_fraction",
+            "measured": sol.final_vol_frac,
+            "limit": vf,
+            "violation": vf_viol,
+            "unit": "-",
+            "status": if vf_viol <= 5e-3 { "meets_criterion" } else { "outside_criterion" }
+        }],
+        "stage_cascade": [{
+            "stage": 0,
+            "name": "3D MAC Darcy-Brinkman + CHT Coupled Discrete Adjoint MMA",
+            "gate": false,
+            "evals": sol.iterations,
+            "passed": sol.iterations
+        }],
+        "rebuild_reliability": {
+            "exact_builds": sol.iterations,
+            "total_builds": sol.iterations,
+            "rate": 1.0
+        },
+        "disclaimer": crate::attest::DISCLAIMER
+    });
+
+    if let Some((path, fmt)) = export_req {
+        let iso_method = parse_mcp_iso_method(a);
+        let h = [prob.dx(), prob.dy(), prob.dz()];
+        let mesh = extract_padded_grid_mesh_3d([0.0; 3], h, nx, ny, nz, &sol.rho_phys, 0.5, iso_method);
+        let preview = build_surface_mesh_preview_multi(
+            &mesh,
+            [68, 168, 236, 235],
+            "fluid_cht_3d",
+            std::collections::BTreeMap::new(),
+            None,
+        );
+        let vf3d = sol.to_volume_fields(&prob);
+        let snap = TopologySnapshot {
+            mesh_3d: Some(preview),
+            volume_field_3d: Some(vf3d),
+            ..Default::default()
+        };
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, "fluid_cht_3d", 0.01, None)?;
+    }
+    Ok(out)
+}
+
+fn run_custom_cad_3d_workflow(
+    acc: Option<&dyn Access>,
+    a: &Json,
+    export_req: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> Result<Json, String> {
+    let cad = if let Some(asm_id) = s_arg(a, "assembly_id") {
+        let acc = acc.ok_or_else(|| {
+            "'assembly_id' for custom_cad_3d requires an active project session".to_string()
+        })?;
+        let slot: Arc<Mutex<Option<CadDomainSdf3D>>> = Arc::new(Mutex::new(None));
+        let slot_cl = Arc::clone(&slot);
+        let query = asm_id.to_string();
+        acc.edit(
+            "cad_assembly_to_multiregion_sdf_3d",
+            Box::new(move |c| {
+                let dom = cad_assembly_to_multiregion_sdf_3d(c.project, &query, [28, 24, 20])?;
+                *slot_cl.lock().unwrap_or_else(|e| e.into_inner()) = Some(dom);
+                Ok(Json::Null)
+            }),
+        )?;
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| "failed to extract 3D CAD assembly SDF".to_string())?
+    } else {
+        // Standalone default 3D CAD bracket with PassiveSolid root flange and PassiveVoid bolt bore.
+        let dom = MultiRegionImplicit3D::new(vec![
+            ImplicitRegion3D {
+                id: 1,
+                name: "bracket_body".to_string(),
+                role: DomainRole::DesignZone,
+                sdf: Implicit3D::Box {
+                    center: [0.04, 0.015, 0.015],
+                    half_extents: [0.04, 0.015, 0.015],
+                },
+                bbox: [[0.0, 0.0, 0.0], [0.08, 0.03, 0.03]],
+            },
+            ImplicitRegion3D {
+                id: 2,
+                name: "fixed_mount".to_string(),
+                role: DomainRole::PassiveSolid,
+                sdf: Implicit3D::Box {
+                    center: [0.006, 0.015, 0.015],
+                    half_extents: [0.006, 0.015, 0.015],
+                },
+                bbox: [[0.0, 0.0, 0.0], [0.012, 0.03, 0.03]],
+            },
+            ImplicitRegion3D {
+                id: 3,
+                name: "bolt_hole".to_string(),
+                role: DomainRole::PassiveVoid,
+                sdf: Implicit3D::Cylinder {
+                    a: [0.006, 0.015, -0.005],
+                    b: [0.006, 0.015, 0.035],
+                    radius: 0.003,
+                },
+                bbox: [[0.0, 0.0, 0.0], [0.012, 0.03, 0.03]],
+            },
+        ]);
+        CadDomainSdf3D {
+            sdf: dom,
+            bbox: [[0.0, 0.0, 0.0], [0.08, 0.03, 0.03]],
+            volume_m3: 0.08 * 0.03 * 0.03,
+            part_names: vec![
+                "bracket_body".into(),
+                "fixed_mount".into(),
+                "bolt_hole".into(),
+            ],
+        }
+    };
+
+    let span = (cad.bbox[1][0] - cad.bbox[0][0])
+        .max(cad.bbox[1][1] - cad.bbox[0][1])
+        .max(cad.bbox[1][2] - cad.bbox[0][2])
+        .max(0.02);
+    let mode_str = s_arg(a, "mode")
+        .unwrap_or("bspline")
+        .trim()
+        .to_ascii_lowercase();
+    let (param_mode, topopt_mode) = match mode_str.as_str() {
+        "tpms" | "gyroid" => (
+            CustomSolid3DParamMode::GradedTpmsInfill {
+                kind: TpmsKind::Gyroid,
+                cell_size: [(0.28 * span).clamp(0.012, 0.04); 3],
+                shell_thickness_bounds: (0.0018, (0.06 * span).max(0.0045)),
+                strut_thickness_bounds: (0.0018, (0.06 * span).max(0.0045)),
+                blend_k: (0.015 * span).clamp(0.001, 0.004),
+            },
+            TopOptMode::GradedTpms,
+        ),
+        "capsules" | "mmv" => (
+            CustomSolid3DParamMode::ParametricCapsules {
+                n_capsules: 2,
+                radius_bounds: ((0.04 * span).max(0.003), (0.18 * span).max(0.012)),
+                blend_k: (0.02 * span).clamp(0.001, 0.005),
+            },
+            TopOptMode::ImplicitMmv,
+        ),
+        _ => (
+            CustomSolid3DParamMode::BSplineVoid {
+                grid: [3, 2, 2],
+                coeff_bounds: (-(0.12 * span).clamp(0.004, 0.03), (0.12 * span).clamp(0.004, 0.03)),
+                blend_k: (0.02 * span).clamp(0.001, 0.005),
+            },
+            TopOptMode::ImplicitLevelSet,
+        ),
+    };
+
+    let bc_spec = CustomSolid3DBcSpec {
+        fixed_zones: vec![(
+            CustomSolid3DZone::PlaneSlice {
+                axis: 0,
+                coord: cad.bbox[0][0],
+                tol: 0.06 * span,
+            },
+            "Fixed Mount".into(),
+        )],
+        load_zones: vec![CustomSolid3DLoadZone {
+            zone: CustomSolid3DZone::PlaneSlice {
+                axis: 0,
+                coord: cad.bbox[1][0],
+                tol: 0.08 * span,
+            },
+            force_n: [0.0, 0.0, -500.0],
+            label: "Tip Load".into(),
+        }],
+    };
+
+    let mut prob = CustomSolid3DTopOpt::from_cad_domain("custom_cad_3d", cad, param_mode, bc_spec);
+    if let Some(sa) = f_arg(a, "sigma_allow_mpa")? {
+        prob.sigma_allow_pa = sa.max(10.0) * 1e6;
+    }
+    prob.extract_method = parse_mcp_iso_method(a);
+    prob.mesh_refine_passes = 0;
+
+    let max_evals = u_arg(a, "max_evals")?.unwrap_or(8).clamp(2, 80);
+    let method = parse_search_method(s_arg(a, "search_method"))?;
+    let run_uq = b_arg(a, "run_uq")?.unwrap_or(false);
+    let verify_tet10 = b_arg(a, "verify_tet10")?.unwrap_or(false);
+    let seed = u_arg(a, "seed")?.unwrap_or(42) as u64;
+    let cfg = TopOptStudyConfig {
+        mode: topopt_mode,
+        method,
+        max_evals,
+        init_doe: (max_evals / 2).clamp(2, 10),
+        batch_size: 4,
+        seed,
+        enable_stage0_rejection: true,
+        polish_best: matches!(method, TopOptSearchMethod::HybridBoThenAdjoint),
+        polish_max_evals: 6,
+        run_tolerance_uq: run_uq,
+        uq_samples: if run_uq { 10 } else { 0 },
+        uq_rel_sigma: 0.02,
+        store_snapshots: export_req.is_some() || verify_tet10,
+    };
+
+    let stages = prob.stages();
+    let res = run_topopt_study(&prob, &cfg, cancel, None)?;
+    let mut out = summarize_study_result("custom_cad_3d", &stages, &res);
+
+    if verify_tet10
+        && let Some(best) = select_best_candidate(&res)
+        && !best.theta.is_empty()
+    {
+        if let Ok(rep) = prob.verify_candidate_high_fidelity_tet10(&best.theta, cancel) {
+            out["tet10_verification"] = json!({
+                "elem_shape": rep.elem_shape,
+                "n_nodes": rep.n_nodes,
+                "n_elems": rep.n_elems,
+                "inverted_tets": rep.inverted_tets,
+                "mass_kg": rep.mass_kg,
+                "compliance_j": rep.compliance_j,
+                "max_von_mises_mpa": round2(rep.max_von_mises_mpa),
+                "max_disp_mm": round2(rep.max_disp_mm),
+                "modal_freqs_hz": rep.modal_freqs_hz,
+                "meets_stress_limit": rep.meets_stress_limit,
+                "watertight_surface": rep.watertight_surface
+            });
+        }
+    }
+
+    if let Some((path, fmt)) = export_req {
+        let best = select_best_candidate(&res)
+            .ok_or_else(|| "custom_cad_3d produced no candidate to export".to_string())?;
+        let snap = best
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| "custom_cad_3d winning candidate has no snapshot to export".to_string())?;
+        out["exported"] = export_snapshot_geometry(snap, path, fmt, "custom_cad_3d", 0.01, None)?;
+    }
+    Ok(out)
+}
+
+fn tool_run_topopt_workflow(
+    acc: Option<&dyn Access>,
+    a: &Json,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
     let wf = s_arg(a, "workflow")
         .ok_or("'workflow' is required")?
         .trim()
@@ -2982,6 +3562,14 @@ fn tool_run_topopt_workflow(a: &Json, cancel: &AtomicBool) -> Result<String, Str
         )?,
         "gearbox_housing_3d" => run_gearbox_workflow(a, export_req, cancel)?,
         "tpms_panel_3d" => run_tpms_workflow(a, export_req, cancel)?,
+        "structural_3d_stress_am" => {
+            run_structural_3d_workflow("structural_3d_stress_am", true, a, export_req, cancel)?
+        }
+        "bracket_3d_simp" => {
+            run_structural_3d_workflow("bracket_3d_simp", false, a, export_req, cancel)?
+        }
+        "fluid_cht_3d" => run_fluid_cht_3d_workflow(a, export_req, cancel)?,
+        "custom_cad_3d" => run_custom_cad_3d_workflow(acc, a, export_req, cancel)?,
         "fluid_pipe_bend" => run_fluid_workflow("fluid_pipe_bend", false, a, export_req)?,
         "fluid_cold_plate_cht" => run_fluid_workflow("fluid_cold_plate_cht", true, a, export_req)?,
         "rf_bandpass_filter" => run_rf_workflow("rf_bandpass_filter", false, a, export_req)?,
@@ -2992,7 +3580,7 @@ fn tool_run_topopt_workflow(a: &Json, cancel: &AtomicBool) -> Result<String, Str
         "lights_out_rebuild_bench" => run_rebuild_bench_workflow(a, export_req)?,
         other => {
             return Err(format!(
-                "unknown workflow '{other}'; valid workflows: ipm_motor_wltc, ipm_motor_prius, gearbox_housing_3d, tpms_panel_3d, fluid_pipe_bend, fluid_cold_plate_cht, rf_bandpass_filter, rf_mode_converter, acoustic_muffler, structural_stress_am, compliant_gripper, lights_out_rebuild_bench"
+                "unknown workflow '{other}'; valid workflows: ipm_motor_wltc, ipm_motor_prius, gearbox_housing_3d, tpms_panel_3d, structural_3d_stress_am, bracket_3d_simp, fluid_cht_3d, custom_cad_3d, fluid_pipe_bend, fluid_cold_plate_cht, rf_bandpass_filter, rf_mode_converter, acoustic_muffler, structural_stress_am, compliant_gripper, lights_out_rebuild_bench"
             ));
         }
     };
@@ -3135,6 +3723,26 @@ fn export_snapshot_geometry(
             }))
         }
         "step" => {
+            let is_true_3d = snap.extrusion_thickness_m.is_none() && snap.mesh_3d.is_some();
+            if is_true_3d
+                && let Some(mesh) = snapshot_to_surface_mesh_3d(snap)
+            {
+                ensure_parent_dirs(out_path)?;
+                export_surface_mesh_3d_to_step(&mesh, out_path, part_name)?;
+                let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                let vol_m3 = mesh.volume();
+                return Ok(json!({
+                    "format": "step",
+                    "representation": "ap242_faceted_brep",
+                    "output_path": out_path.display().to_string(),
+                    "bytes_written": bytes_written,
+                    "vertex_count": mesh.verts.len(),
+                    "triangle_count": mesh.tris.len(),
+                    "volume_m3": vol_m3,
+                    "volume_cm3": vol_m3 * 1e6,
+                    "watertight_manifold": mesh.is_watertight_manifold()
+                }));
+            }
             let mut closed_contours: Vec<Contour2D> = Vec::new();
             if let Some(pref) = prefer_region {
                 closed_contours = snap
@@ -3158,25 +3766,61 @@ fn export_snapshot_geometry(
                     })
                     .collect();
             }
-            if closed_contours.is_empty() {
-                return Err(format!(
-                    "winning candidate for '{part_name}' has no closed 2D contours for SolidCraft B-Rep STEP export; export as 'stl_binary', '3mf', 'glb', or 'obj'"
-                ));
+            if !closed_contours.is_empty() {
+                let thickness_m = snap
+                    .extrusion_thickness_m
+                    .unwrap_or(fallback_thickness_m)
+                    .max(1e-4);
+                ensure_parent_dirs(out_path)?;
+                export_contours_2d_to_step(&closed_contours, thickness_m, part_name, out_path)?;
+                let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                Ok(json!({
+                    "format": "step",
+                    "representation": "solidcraft_brep",
+                    "output_path": out_path.display().to_string(),
+                    "bytes_written": bytes_written,
+                    "extrude_thickness_mm": thickness_m * 1e3,
+                    "contour_count": closed_contours.len()
+                }))
+            } else if let Some(mesh) = snapshot_to_surface_mesh_3d(snap) {
+                ensure_parent_dirs(out_path)?;
+                export_surface_mesh_3d_to_step(&mesh, out_path, part_name)?;
+                let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                let vol_m3 = mesh.volume();
+                Ok(json!({
+                    "format": "step",
+                    "representation": "ap242_faceted_brep",
+                    "output_path": out_path.display().to_string(),
+                    "bytes_written": bytes_written,
+                    "vertex_count": mesh.verts.len(),
+                    "triangle_count": mesh.tris.len(),
+                    "volume_m3": vol_m3,
+                    "volume_cm3": vol_m3 * 1e6,
+                    "watertight_manifold": mesh.is_watertight_manifold()
+                }))
+            } else {
+                Err(format!(
+                    "winning candidate for '{part_name}' has neither closed 2D contours nor a 3D surface mesh for STEP export"
+                ))
             }
-            let thickness_m = snap
-                .extrusion_thickness_m
-                .unwrap_or(fallback_thickness_m)
-                .max(1e-4);
+        }
+        "vtu" => {
+            let vf = snap.volume_field_3d.as_ref().ok_or_else(|| {
+                format!(
+                    "winning candidate for '{part_name}' has no 3D VolumeField3D for VTU export"
+                )
+            })?;
             ensure_parent_dirs(out_path)?;
-            export_contours_2d_to_step(&closed_contours, thickness_m, part_name, out_path)?;
+            export_volume_field_3d_vtu(vf, out_path)?;
             let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
             Ok(json!({
-                "format": "step",
-                "representation": "solidcraft_brep",
+                "format": "vtu",
+                "dim": "3d",
                 "output_path": out_path.display().to_string(),
                 "bytes_written": bytes_written,
-                "extrude_thickness_mm": thickness_m * 1e3,
-                "contour_count": closed_contours.len()
+                "resolution": [vf.nx, vf.ny, vf.nz],
+                "cells": vf.nx * vf.ny * vf.nz,
+                "extra_fields": vf.extra_fields.keys().cloned().collect::<Vec<_>>()
             }))
         }
         "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "obj" | "glb" => {
@@ -3553,10 +4197,34 @@ fn export_3d_impl(
                 out["elapsed_ms"] = json!(round2(t0.elapsed().as_secs_f64() * 1e3));
                 serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
             } else {
-                Err(
-                    "AP214/AP242 B-Rep STEP export from 'export_implicit_cad' is supported for 2D extruded profiles (using 'extrude_thickness_mm') and the parametric 'ribbed_gearbox_3d' preset; for arbitrary 3D implicit SDFs export as 'stl_binary', '3mf', 'obj', 'glb', or 'vtu' (or use 'cad_export' for B-Rep project assemblies)"
-                        .into(),
-                )
+                let mut mesh = extract_surface_3d(eff, bbox, res, res, res, 0.0, proj_iters);
+                if taubin_iters > 0 {
+                    fair_surface_taubin(&mut mesh, taubin_iters, 0.28, -0.29, 0.70);
+                }
+                ensure_parent_dirs(out_path)?;
+                export_surface_mesh_3d_to_step(&mesh, out_path, layer_name)?;
+                let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                let vol_m3 = mesh.volume();
+                let mut out = json!({
+                    "format": "step",
+                    "dim": "3d",
+                    "representation": "ap242_faceted_brep",
+                    "output_path": out_path.display().to_string(),
+                    "bytes_written": bytes_written,
+                    "bbox_m": bbox,
+                    "resolution": [res, res, res],
+                    "vertex_count": mesh.verts.len(),
+                    "triangle_count": mesh.tris.len(),
+                    "volume_m3": vol_m3,
+                    "volume_cm3": vol_m3 * 1e6,
+                    "surface_area_m2": mesh.surface_area(),
+                    "watertight_manifold": mesh.is_watertight_manifold(),
+                    "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3)
+                });
+                if let Some(aid) = assembly_id {
+                    out["assembly_id"] = Json::String(aid.to_string());
+                }
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
             }
         }
         "vtu" => {

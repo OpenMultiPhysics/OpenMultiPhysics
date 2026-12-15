@@ -20,11 +20,11 @@ pub struct Section {
     pub items: Vec<Item>,
 }
 
-/// Where `omp-mcp` is: next to the running executable when it is there, else the bare name.
+/// Where `omp-mcp` is: in the package roots (next to the executable or next to the macOS `.app` bundle), else the bare name.
 pub fn mcp_exe() -> String {
     let name = if cfg!(windows) { "omp-mcp.exe" } else { "omp-mcp" };
-    if let Ok(me) = std::env::current_exe() {
-        let p = me.with_file_name(name);
+    for root in crate::platform::roots() {
+        let p = root.join(name);
         if p.exists() {
             return p.display().to_string();
         }

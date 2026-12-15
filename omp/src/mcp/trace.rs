@@ -333,8 +333,6 @@ impl ModelSnapshot {
     pub fn from_project(project: &Project, path: Option<&Path>) -> Self {
         let rooted = subassembly::rooted(project);
         let p = rooted.as_ref();
-        let bytes = serde_json::to_vec(p).unwrap_or_default();
-        let sha256 = sha256_hex(&bytes);
         let study_kind = p.study.kind.key().to_string();
         let study_summary = format_study_summary(p);
 
@@ -366,6 +364,22 @@ impl ModelSnapshot {
         for cp in &p.cases.choice_params {
             case_params.insert(cp.name.clone(), cp.values.join(", "));
         }
+
+        // Fingerprint the canonical model structure without serializing raw mesh / CAD blobs
+        // (avoids multi-second UI freezes on large geometry models).
+        let conns: Vec<(u32, &str, u32, &str)> = p
+            .connections
+            .iter()
+            .map(|c| (c.a.comp, c.a.interface.as_str(), c.b.comp, c.b.interface.as_str()))
+            .collect();
+        let geoms: Vec<(u32, &str, usize, usize, usize, u32)> = p
+            .geometries
+            .iter()
+            .map(|g| (g.id, g.name.as_str(), g.features.len(), g.regions.len(), g.interfaces.len(), g.next_feature_id))
+            .collect();
+        let asms: Vec<&str> = p.assemblies.iter().map(|a| a.name.as_str()).collect();
+        let fp_bytes = serde_json::to_vec(&(&p.name, &study_kind, &study_summary, &components, &conns, &case_params, &geoms, &asms)).unwrap_or_default();
+        let sha256 = sha256_hex(&fp_bytes);
 
         ModelSnapshot {
             model_name: p.name.clone(),

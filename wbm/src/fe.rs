@@ -23,6 +23,9 @@ use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const CANCELLED: &str = "stopped by user";
 
 const J: C64 = C64 { re: 0.0, im: 1.0 };
 
@@ -597,15 +600,27 @@ fn face_axes(axis: usize) -> (usize, usize) {
 
 impl FeMesh {
     pub fn build(spec: &FeSpec, center: V3, radius: f64) -> Result<FeMesh, String> {
-        let solid = Solid::from_spec(spec)?;
+        if !spec.h.is_finite() || spec.h <= 0.0 {
+            return Err("FE element size h must be positive and finite".into());
+        }
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err("FE truncation radius must be positive and finite".into());
+        }
         let half = spec.core_half;
+        if half.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+            return Err("FE core half extents must be positive and finite".into());
+        }
+        let solid = Solid::from_spec(spec)?;
         let corner = V3::from_arr(half).norm();
         if corner >= radius * 0.999 {
             return Err(format!(
                 "the FE core box (corner distance {corner:.3} m) must lie inside the truncation sphere (R = {radius:.3} m)"
             ));
         }
-        let n: [usize; 3] = std::array::from_fn(|a| ((2.0 * half[a] / spec.h).round() as usize).max(2));
+        let n: [usize; 3] = std::array::from_fn(|a| {
+            let v = (2.0 * half[a] / spec.h).round();
+            if !v.is_finite() || v > 4096.0 { 4096 } else { (v as usize).max(2) }
+        });
         let cell: [f64; 3] = std::array::from_fn(|a| 2.0 * half[a] / n[a] as f64);
         let bb = solid.bbox();
         for a in 0..3 {
@@ -618,22 +633,48 @@ impl FeMesh {
         }
         let origin = center - V3::from_arr(half);
         let vox = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
-        let nvox = n[0] * n[1] * n[2];
-        let solid_flags: Vec<bool> = (0..nvox)
-            .into_par_iter()
-            .map(|id| {
-                let i = id % n[0];
-                let j = (id / n[0]) % n[1];
-                let k = id / (n[0] * n[1]);
-                let c = origin + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
-                solid.contains(c)
-            })
-            .collect();
+        let nvox = n[0]
+            .checked_mul(n[1])
+            .and_then(|v| v.checked_mul(n[2]))
+            .ok_or_else(|| "FE core voxel grid overflows addressable size (increase h)".to_string())?;
+        let ngrid = (n[0] + 1)
+            .checked_mul(n[1] + 1)
+            .and_then(|v| v.checked_mul(n[2] + 1))
+            .ok_or_else(|| "FE core node grid overflows addressable size (increase h)".to_string())?;
+        const MAX_FE_CORE_NODES: usize = 2_000_000;
+        if ngrid > MAX_FE_CORE_NODES {
+            return Err(format!(
+                "FE core grid ({}x{}x{}, {ngrid} grid nodes) exceeds safety limit ({MAX_FE_CORE_NODES}); increase FE element size h",
+                n[0], n[1], n[2]
+            ));
+        }
+        let solid_flags: Vec<bool> = if crate::sparse::active_parallel_solves() <= 1 && nvox >= 512 {
+            (0..nvox)
+                .into_par_iter()
+                .map(|id| {
+                    let i = id % n[0];
+                    let j = (id / n[0]) % n[1];
+                    let k = id / (n[0] * n[1]);
+                    let c = origin + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
+                    solid.contains(c)
+                })
+                .collect()
+        } else {
+            (0..nvox)
+                .map(|id| {
+                    let i = id % n[0];
+                    let j = (id / n[0]) % n[1];
+                    let k = id / (n[0] * n[1]);
+                    let c = origin + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
+                    solid.contains(c)
+                })
+                .collect()
+        };
         let n_solid = solid_flags.iter().filter(|s| **s).count();
 
         // node numbering
         let gid = |i: usize, j: usize, k: usize| i + (n[0] + 1) * (j + (n[1] + 1) * k);
-        let mut node_of_grid: Vec<usize> = vec![usize::MAX; (n[0] + 1) * (n[1] + 1) * (n[2] + 1)];
+        let mut node_of_grid: Vec<usize> = vec![usize::MAX; ngrid];
         let mut nodes: Vec<V3> = Vec::new();
         let mut get_node = |i: usize, j: usize, k: usize, nodes: &mut Vec<V3>| -> usize {
             let g = gid(i, j, k);
@@ -978,7 +1019,9 @@ fn element_km(nodes: &[V3], e: &[usize; 8]) -> ([[f64; 8]; 8], [[f64; 8]; 8]) {
             }
         }
         let det = hex_det(jm);
-        let inv = inv3(jm).unwrap();
+        let Some(inv) = inv3(jm) else {
+            continue;
+        };
         let mut gx = [[0.0f64; 3]; 8];
         for i in 0..8 {
             for a in 0..3 {
@@ -1033,32 +1076,124 @@ pub struct FeSystem {
     pub rhs: Vec<C64>,
 }
 
+/// Element stiffness and mass matrices for a uniform axis-aligned core brick of dimensions `cell`.
+fn core_brick_km(cell: [f64; 3]) -> ([[f64; 8]; 8], [[f64; 8]; 8]) {
+    let nodes = [
+        V3::new(0.0, 0.0, 0.0),
+        V3::new(cell[0], 0.0, 0.0),
+        V3::new(cell[0], cell[1], 0.0),
+        V3::new(0.0, cell[1], 0.0),
+        V3::new(0.0, 0.0, cell[2]),
+        V3::new(cell[0], 0.0, cell[2]),
+        V3::new(cell[0], cell[1], cell[2]),
+        V3::new(0.0, cell[1], cell[2]),
+    ];
+    element_km(&nodes, &[0, 1, 2, 3, 4, 5, 6, 7])
+}
+
 /// Assemble `K − k²M` plus obstacle boundary conditions (weak form, Bergen 2010, eq. 7.4/7.14–7.15).
 ///
 /// Sign conventions follow the WB part: `Velocity::vn` is the wall velocity into the fluid
 /// (`∂p/∂n = jρω v_n` with `n` the outward normal of the fluid), `Impedance::z = p / v_n`
 /// with `v_n` into the wall (`∂p/∂n = −jρω p/Z`).
 pub fn assemble(mesh: &FeMesh, patch_bc: &[Bc], patch_vel: &[Option<[C64; 3]>], k: C64, rho: f64, omega: f64, zc: C64) -> FeSystem {
+    assemble_cancellable(mesh, patch_bc, patch_vel, k, rho, omega, zc, None).expect("FE assembly without cancellation flag")
+}
+
+/// Cancellable variant of [`assemble`] that avoids storing intermediate element blocks and avoids
+/// nested Rayon parallelism when called inside a parallel frequency sweep.
+pub fn assemble_cancellable(
+    mesh: &FeMesh,
+    patch_bc: &[Bc],
+    patch_vel: &[Option<[C64; 3]>],
+    k: C64,
+    rho: f64,
+    omega: f64,
+    zc: C64,
+    cancel: Option<&AtomicBool>,
+) -> Result<FeSystem, String> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(CANCELLED.into());
+    }
     let k2 = k * k;
-    let blocks: Vec<([usize; 8], [[f64; 8]; 8], [[f64; 8]; 8])> = mesh
-        .elems
-        .par_iter()
-        .map(|e| {
-            let (kk, mm) = element_km(&mesh.nodes, e);
-            (*e, kk, mm)
-        })
-        .collect();
-    let mut triplets = Vec::with_capacity(blocks.len() * 64 + mesh.bfaces.len() * 16);
-    for (e, kk, mm) in &blocks {
+    let n_shell: usize = mesh.shell_elem.iter().map(|v| v.len()).sum();
+    let n_core = mesh.elems.len().saturating_sub(n_shell);
+    let elem_trips = mesh.elems.len() * 64;
+    let mut triplets = Vec::with_capacity(elem_trips + mesh.bfaces.len() * 16);
+
+    // Core voxels share identical axis-aligned brick geometry, so K and M are evaluated once.
+    if n_core > 0 {
+        let (kk_core, mm_core) = core_brick_km(mesh.cell);
+        let mut ke_core = [[C64::new(0.0, 0.0); 8]; 8];
         for i in 0..8 {
             for j in 0..8 {
-                triplets.push((e[i], e[j], C64::new(kk[i][j], 0.0) - k2 * mm[i][j]));
+                ke_core[i][j] = C64::new(kk_core[i][j], 0.0) - k2 * mm_core[i][j];
+            }
+        }
+        for (idx, e) in mesh.elems[..n_core].iter().enumerate() {
+            if idx & 511 == 0 && is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            for i in 0..8 {
+                for j in 0..8 {
+                    triplets.push((e[i], e[j], ke_core[i][j]));
+                }
             }
         }
     }
+
+    // Shell elements (and any remaining elements) write directly into triplets without an intermediate Vec.
+    let shell_elems = &mesh.elems[n_core..];
+    if !shell_elems.is_empty() {
+        let use_par = crate::sparse::active_parallel_solves() <= 1 && shell_elems.len() >= 128;
+        if use_par {
+            let shell_off = triplets.len();
+            triplets.resize(elem_trips, (0, 0, C64::new(0.0, 0.0)));
+            let aborted = AtomicBool::new(false);
+            shell_elems
+                .par_chunks(128)
+                .zip(triplets[shell_off..elem_trips].par_chunks_mut(128 * 64))
+                .for_each(|(es, out)| {
+                    if aborted.load(Ordering::Relaxed) || is_cancelled() {
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let mut w = 0;
+                    for e in es {
+                        let (kk, mm) = element_km(&mesh.nodes, e);
+                        for i in 0..8 {
+                            for j in 0..8 {
+                                out[w] = (e[i], e[j], C64::new(kk[i][j], 0.0) - k2 * mm[i][j]);
+                                w += 1;
+                            }
+                        }
+                    }
+                });
+            if aborted.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+        } else {
+            for (idx, e) in shell_elems.iter().enumerate() {
+                if idx & 255 == 0 && is_cancelled() {
+                    return Err(CANCELLED.into());
+                }
+                let (kk, mm) = element_km(&mesh.nodes, e);
+                for i in 0..8 {
+                    for j in 0..8 {
+                        triplets.push((e[i], e[j], C64::new(kk[i][j], 0.0) - k2 * mm[i][j]));
+                    }
+                }
+            }
+        }
+    }
+
     let mut rhs = vec![C64::new(0.0, 0.0); mesh.n_nodes()];
     let jro = J * rho * omega;
-    for bf in &mesh.bfaces {
+    for (bi, bf) in mesh.bfaces.iter().enumerate() {
+        if bi & 511 == 0 && is_cancelled() {
+            return Err(CANCELLED.into());
+        }
         let bc = patch_bc.get(bf.patch).cloned().unwrap_or(Bc::Rigid);
         match bc {
             Bc::Rigid | Bc::Interface => {}
@@ -1106,7 +1241,7 @@ pub fn assemble(mesh: &FeMesh, patch_bc: &[Bc], patch_vel: &[Option<[C64; 3]>], 
             }
         }
     }
-    FeSystem { triplets, rhs }
+    Ok(FeSystem { triplets, rhs })
 }
 
 /// Map patch names to velocity vectors (see `PatchBc::vel`).

@@ -35,7 +35,10 @@ use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+pub const CANCELLED: &str = crate::fe::CANCELLED;
 
 const J: C64 = C64 { re: 0.0, im: 1.0 };
 const ZERO: C64 = C64 { re: 0.0, im: 0.0 };
@@ -462,26 +465,14 @@ struct FeCoupling {
     f_fe: Vec<C64>,
 }
 
-fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par) -> FeCoupling {
+fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par, cancel: Option<&AtomicBool>) -> Result<FeCoupling, String> {
     let kmax = side_kmax(ctx, e);
     let order = (3 + (kmax * mesh.cell[0].max(mesh.cell[1]).max(mesh.cell[2]) * 1.5).ceil() as usize).min(10);
-    let mut pts: Vec<QPoint> = Vec::new();
-    let mut shp: Vec<([usize; 4], [f64; 4])> = Vec::new();
-    for f in &mesh.outer {
-        for (pos, n, w, nn) in crate::fe::quad_points(&mesh.nodes, &f.nodes, order) {
-            let n = if (pos - mesh.center).dot(n) < 0.0 { -n } else { n };
-            pts.push(QPoint { pos, normal: n, w });
-            shp.push((f.nodes, nn));
-        }
-    }
-    let w: Vec<f64> = pts.iter().map(|q| q.w).collect();
-    let side = make_side(ctx, e, &pts);
-    let one = C64::new(1.0, 0.0);
-    // interface node numbering (deterministic order via BTreeMap)
+    // Interface node numbering in deterministic outer-face order.
     let mut map: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut nodes = Vec::new();
-    for (q, _) in &shp {
-        for &n in q {
+    for f in &mesh.outer {
+        for &n in &f.nodes {
             map.entry(n).or_insert_with(|| {
                 nodes.push(n);
                 nodes.len() - 1
@@ -489,38 +480,73 @@ fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par) -> FeCou
         }
     }
     let ni = nodes.len();
-    // WB rows: pressure continuity weighted with ∂Φ/∂n (Bergen 2010, eq. 7.9, 7.17, 7.18)
-    let mut blocks = Vec::new();
-    for (c, ev) in &side.trial {
-        blocks.push((e, *c, wtx(&side.test().dn, &w, &ev.phi, one, par)));
-    }
-    let f: Vec<C64> = side.part.iter().map(|(p, _)| -*p).collect();
-    let loads = vec![(e, wtv(&side.test().dn, &w, &f))];
-    // The shape functions are local (4 nodes per point): accumulate the couplings directly.
-    let test_dn = &side.test().dn;
-    let ne = test_dn.ncols();
+    let members = ctx.prep.group_members(e);
+    let ne = ctx.sets[e].len();
+    let one = C64::new(1.0, 0.0);
+    let mut wb_blocks: Vec<Mat<C64>> = members.iter().map(|&c| Mat::<C64>::zeros(ne, ctx.sets[c].len())).collect();
+    let mut wb_load = vec![ZERO; ne];
     let mut c_wb_fe = Mat::<C64>::zeros(ne, ni);
-    let mut c_fe_wb: Vec<(usize, Mat<C64>)> = side.trial.iter().map(|(c, ev)| (*c, Mat::<C64>::zeros(ni, ev.dn.ncols()))).collect();
+    let mut c_fe_wb: Vec<(usize, Mat<C64>)> = members.iter().map(|&c| (c, Mat::<C64>::zeros(ni, ctx.sets[c].len()))).collect();
     let mut f_fe = vec![ZERO; ni];
-    for (q, (qn, nn)) in shp.iter().enumerate() {
-        for c in 0..4 {
-            let col = map[&qn[c]];
-            let wn = w[q] * nn[c];
-            if wn == 0.0 {
-                continue;
+    let mut nq = 0usize;
+
+    // Process outer coupling faces in small batches so wave-function evaluations stay cache-sized
+    // instead of materializing all quadrature points simultaneously.
+    for outer_chunk in mesh.outer.chunks(64) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(CANCELLED.into());
+        }
+        let mut pts: Vec<QPoint> = Vec::with_capacity(outer_chunk.len() * order * order);
+        let mut shp: Vec<([usize; 4], [f64; 4])> = Vec::with_capacity(outer_chunk.len() * order * order);
+        for f in outer_chunk {
+            for (pos, n, w, nn) in crate::fe::quad_points(&mesh.nodes, &f.nodes, order) {
+                let n = if (pos - mesh.center).dot(n) < 0.0 { -n } else { n };
+                pts.push(QPoint { pos, normal: n, w });
+                shp.push((f.nodes, nn));
             }
-            for r in 0..ne {
-                c_wb_fe[(r, col)] -= test_dn[(q, r)] * wn;
+        }
+        nq += pts.len();
+        let w: Vec<f64> = pts.iter().map(|q| q.w).collect();
+        let side = make_side(ctx, e, &pts);
+        let test_dn = &side.test().dn;
+        let mut w_dn = test_dn.clone();
+        for i in 0..w_dn.nrows() {
+            let wi = w[i];
+            for j in 0..w_dn.ncols() {
+                w_dn[(i, j)] *= wi;
             }
-            for ((_, blk), (_, ev)) in c_fe_wb.iter_mut().zip(&side.trial) {
-                for j in 0..ev.dn.ncols() {
-                    blk[(col, j)] -= ev.dn[(q, j)] * wn;
+        }
+        for (blk_out, (_, ev)) in wb_blocks.iter_mut().zip(&side.trial) {
+            matmul(blk_out, Accum::Add, w_dn.transpose(), &ev.phi, one, par);
+        }
+        for (i, (p, _)) in side.part.iter().enumerate() {
+            let wf = -*p * w[i];
+            for j in 0..ne {
+                wb_load[j] += test_dn[(i, j)] * wf;
+            }
+        }
+        for (q, (qn, nn)) in shp.iter().enumerate() {
+            for c in 0..4 {
+                let col = map[&qn[c]];
+                let wn = w[q] * nn[c];
+                if wn == 0.0 {
+                    continue;
                 }
+                for r in 0..ne {
+                    c_wb_fe[(r, col)] -= test_dn[(q, r)] * wn;
+                }
+                for ((_, blk), (_, ev)) in c_fe_wb.iter_mut().zip(&side.trial) {
+                    for j in 0..ev.dn.ncols() {
+                        blk[(col, j)] -= ev.dn[(q, j)] * wn;
+                    }
+                }
+                f_fe[col] += side.part[q].1 * wn;
             }
-            f_fe[col] += side.part[q].1 * wn;
         }
     }
-    FeCoupling { wb: FaceContrib { blocks, loads, nq: pts.len() }, nodes, c_wb_fe, c_fe_wb, f_fe }
+    let blocks = members.into_iter().zip(wb_blocks).map(|(c, blk)| (e, c, blk)).collect();
+    let loads = vec![(e, wb_load)];
+    Ok(FeCoupling { wb: FaceContrib { blocks, loads, nq }, nodes, c_wb_fe, c_fe_wb, f_fe })
 }
 
 /// Factored dense linear solver for the equilibrated WBM matrix `A_s = D_r A D_c`.
@@ -549,16 +575,24 @@ pub struct AdjointSolver {
 
 /// Assemble and solve the wave model at one frequency.
 pub fn solve(prep: Arc<Prepared>, s: &Settings) -> Result<Solution, String> {
-    solve_impl(prep, s, false).map(|(sol, _)| sol)
+    solve_impl(prep, s, false, None).map(|(sol, _)| sol)
+}
+
+/// Assemble and solve the wave model at one frequency, checking `cancel` between assembly and solve stages.
+pub fn solve_cancellable(prep: Arc<Prepared>, s: &Settings, cancel: &AtomicBool) -> Result<Solution, String> {
+    solve_impl(prep, s, false, Some(cancel)).map(|(sol, _)| sol)
 }
 
 /// Assemble and solve the wave model at one frequency, returning both [`Solution`] and
 /// an [`AdjointSolver`] holding the factored equilibrated LU decomposition.
 pub fn solve_with_adjoint(prep: Arc<Prepared>, s: &Settings) -> Result<(Solution, AdjointSolver), String> {
-    solve_impl(prep, s, true).map(|(sol, adj)| (sol, adj.expect("adjoint solver")))
+    solve_impl(prep, s, true, None).map(|(sol, adj)| (sol, adj.expect("adjoint solver")))
 }
 
-fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(Solution, Option<AdjointSolver>), String> {
+fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool, cancel: Option<&AtomicBool>) -> Result<(Solution, Option<AdjointSolver>), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(CANCELLED.into());
+    }
     let t0 = Instant::now();
     let fluid = &prep.model.fluid;
     let omega = 2.0 * PI * s.freq;
@@ -579,16 +613,19 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
     let ctx = Ctx { prep: &prep, sets: &sets, k, rho, omega, zc, z_int };
     // faces run in parallel already (below); the work inside one face stays sequential
     let inner_par = Par::Seq;
-    let contribs: Vec<FaceContrib> = if matches!(s.par, Par::Seq) {
+    let contribs: Vec<FaceContrib> = if matches!(s.par, Par::Seq) || crate::sparse::active_parallel_solves() > 1 {
         prep.faces.iter().map(|f| face_contribution(&ctx, f, s.quad_density, inner_par)).collect()
     } else {
         prep.faces.par_iter().map(|f| face_contribution(&ctx, f, s.quad_density, inner_par)).collect()
     };
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(CANCELLED.into());
+    }
     let mut a = Mat::<C64>::zeros(n, n);
     let mut b = Mat::<C64>::zeros(n, 1);
     let mut nq = 0;
     let coupling = match (&prep.fe, prep.fe_exterior) {
-        (Some(mesh), Some(e)) => Some(fe_coupling(&ctx, mesh, e, inner_par)),
+        (Some(mesh), Some(e)) => Some(fe_coupling(&ctx, mesh, e, inner_par, cancel)?),
         _ => None,
     };
     for fc in contribs.iter().chain(coupling.as_ref().map(|c| &c.wb)) {
@@ -616,13 +653,13 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
     if let (Some(mesh), Some(cp)) = (&prep.fe, &coupling) {
         let tm = Instant::now();
         let timing = std::env::var("WBM_TIMING").is_ok();
-        let sys = crate::fe::assemble(mesh, &prep.fe_bc, &prep.fe_vel, k, rho, omega, zc);
+        let sys = crate::fe::assemble_cancellable(mesh, &prep.fe_bc, &prep.fe_vel, k, rho, omega, zc, cancel)?;
         if timing {
             eprintln!("fe assemble {:.3}s (coupling done before: {:.3}s)", tm.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
         }
         let nfe = mesh.n_nodes();
         fe_ndof = nfe;
-        let mut rhs_fe = sys.rhs;
+        let crate::fe::FeSystem { triplets, rhs: mut rhs_fe } = sys;
         for (i, &node) in cp.nodes.iter().enumerate() {
             rhs_fe[node] += cp.f_fe[i];
         }
@@ -642,7 +679,7 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
                 }
             }
         }
-        // right-hand sides [C_FE-WB | f_FE]
+        // right-hand sides [C_FE-WB | f_FE], solved in-place so `r` becomes `x` without duplicating buffers
         let mut r = Mat::<C64>::zeros(nfe, n + 1);
         for (c, blk) in &cp.c_fe_wb {
             let c0 = offsets[*c];
@@ -655,7 +692,8 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
         for i in 0..nfe {
             r[(i, n)] = rhs_fe[i];
         }
-        let x = crate::sparse::solve(&prep.fe_cache, nfe, &sys.triplets, &r)?;
+        drop(rhs_fe);
+        crate::sparse::solve_in_place_cancel(&prep.fe_cache, nfe, triplets, &mut r, cancel)?;
         if timing {
             eprintln!("fe factorisation + {} rhs ({}) {:.3}s", n + 1, crate::sparse::Backend::current().name(), tm.elapsed().as_secs_f64());
         }
@@ -665,7 +703,7 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
         let mut xi_rows = Mat::<C64>::zeros(cp.nodes.len(), n + 1);
         for (i, &node) in cp.nodes.iter().enumerate() {
             for j in 0..=n {
-                xi_rows[(i, j)] = x[(node, j)];
+                xi_rows[(i, j)] = r[(node, j)];
             }
         }
         let corr = &cp.c_wb_fe * &xi_rows;
@@ -675,7 +713,11 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool) -> Result<(
             }
             b[(r0 + i, 0)] -= corr[(i, n)];
         }
-        fe_x = Some(x);
+        fe_x = Some(r);
+    }
+    drop(coupling);
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(CANCELLED.into());
     }
     let t_assembly = t0.elapsed().as_secs_f64();
 

@@ -17,6 +17,7 @@ use faer::Mat;
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Which sparse solver factorizes the FE matrices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +83,11 @@ impl Drop for ParallelSolves {
     }
 }
 
+/// Number of frequencies currently being solved concurrently across active sweeps.
+pub fn active_parallel_solves() -> usize {
+    PARALLEL_SOLVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One-time setup of the OpenMP runtime that oneMKL uses (Intel `libiomp5md`); call it at program start,
 /// before anything loads MKL (the runtime reads its environment once, when it initializes; the
 /// solvers also call it before their first MKL call).
@@ -104,7 +110,7 @@ pub fn init_runtime() {
 /// Symbolic analyses reused from one frequency to the next (one cache per prepared model).
 #[derive(Default)]
 pub struct SolverCache {
-    faer: Mutex<Option<(usize, usize, faer::sparse::linalg::solvers::SymbolicLu<usize>)>>,
+    faer: Mutex<Option<(usize, usize, u64, faer::sparse::linalg::solvers::SymbolicLu<usize>)>>,
     #[cfg(wbm_accelerate)]
     accel: Mutex<Vec<accel::Symbolic>>,
 }
@@ -122,9 +128,20 @@ struct Csc {
     vals: Vec<C64>,
 }
 
-fn csc(n: usize, trips: &[(usize, usize, C64)], lower_only: bool) -> Csc {
-    let mut t: Vec<(usize, usize, C64)> = trips.iter().filter(|(i, j, _)| !lower_only || i >= j).copied().collect();
-    t.par_sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+fn csc_from_vec(n: usize, mut t: Vec<(usize, usize, C64)>, lower_only: bool) -> Result<Csc, String> {
+    if lower_only {
+        t.retain(|(i, j, _)| i >= j);
+    }
+    for &(i, j, _) in &t {
+        if i >= n || j >= n {
+            return Err(format!("FE sparse matrix index ({i}, {j}) out of bounds for n = {n}"));
+        }
+    }
+    if active_parallel_solves() <= 1 && t.len() >= 16_384 {
+        t.par_sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+    } else {
+        t.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+    }
     let mut colptr = vec![0usize; n + 1];
     let mut rows = Vec::with_capacity(t.len());
     let mut vals: Vec<C64> = Vec::with_capacity(t.len());
@@ -142,68 +159,106 @@ fn csc(n: usize, trips: &[(usize, usize, C64)], lower_only: bool) -> Csc {
     for j in 0..n {
         colptr[j + 1] += colptr[j];
     }
-    Csc { colptr, rows, vals }
+    Ok(Csc { colptr, rows, vals })
+}
+
+fn pattern_hash(colptr: &[usize], rows: &[usize]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in colptr.iter().chain(rows.iter()) {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Solves A X = R (A: n × n complex symmetric from triplets, R: n × m).
 pub fn solve(cache: &SolverCache, n: usize, trips: &[(usize, usize, C64)], r: &Mat<C64>) -> Result<Mat<C64>, String> {
+    let mut rx = r.clone();
+    solve_in_place_cancel(cache, n, trips.to_vec(), &mut rx, None)?;
+    Ok(rx)
+}
+
+/// Solves A X = R in-place into `rx` (consuming `trips` before numeric factorization to minimize peak RAM)
+/// and checks `cancel` between factorization and column chunks.
+pub fn solve_in_place_cancel(
+    cache: &SolverCache,
+    n: usize,
+    trips: Vec<(usize, usize, C64)>,
+    rx: &mut Mat<C64>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if rx.nrows() != n {
+        return Err(format!("FE RHS row count {} != matrix dimension {n}", rx.nrows()));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::fe::CANCELLED.into());
+    }
     match Backend::current() {
         #[cfg(wbm_mkl)]
-        Backend::Pardiso => pardiso::solve(n, trips, r),
+        Backend::Pardiso => pardiso::solve_in_place(n, trips, rx, cancel),
         #[cfg(wbm_accelerate)]
-        Backend::Accelerate => accel::solve(cache, n, trips, r),
-        _ => solve_faer(cache, n, trips, r),
+        Backend::Accelerate => accel::solve_in_place(cache, n, trips, rx, cancel),
+        _ => solve_faer_in_place(cache, n, trips, rx, cancel),
     }
 }
 
-fn solve_faer(cache: &SolverCache, n: usize, trips: &[(usize, usize, C64)], r: &Mat<C64>) -> Result<Mat<C64>, String> {
+fn solve_faer_in_place(
+    cache: &SolverCache,
+    n: usize,
+    trips: Vec<(usize, usize, C64)>,
+    rx: &mut Mat<C64>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
-    let t: Vec<faer::sparse::Triplet<usize, usize, C64>> = trips.iter().map(|(i, j, v)| faer::sparse::Triplet::new(*i, *j, *v)).collect();
-    let a = faer::sparse::SparseColMat::<usize, C64>::try_new_from_triplets(n, n, &t).map_err(|e| format!("FE matrix: {e:?}"))?;
-    let nnz = a.compute_nnz();
-    // the symbolic LU depends only on the pattern: reuse it while the pattern is unchanged
+    // Build CSC directly and drop `trips` immediately before symbolic/numeric LU allocation.
+    let m_csc = csc_from_vec(n, trips, false)?;
+    let nnz = m_csc.vals.len();
+    let pat_hash = pattern_hash(&m_csc.colptr, &m_csc.rows);
+    let sym_mat = faer::sparse::SymbolicSparseColMat::new_checked(n, n, m_csc.colptr, None, m_csc.rows);
+    let a = faer::sparse::SparseColMat::<usize, C64>::new(sym_mat, m_csc.vals);
+
     let sym = {
         let mut g = cache.faer.lock().unwrap();
         match g.as_ref() {
-            Some((gn, gnnz, s)) if *gn == n && *gnnz == nnz => s.clone(),
+            Some((gn, gnnz, gh, s)) if *gn == n && *gnnz == nnz && *gh == pat_hash => s.clone(),
             _ => {
                 let s = SymbolicLu::try_new(a.symbolic()).map_err(|e| format!("FE symbolic factorisation: {e:?}"))?;
-                *g = Some((n, nnz, s.clone()));
+                *g = Some((n, nnz, pat_hash, s.clone()));
                 s
             }
         }
     };
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(crate::fe::CANCELLED.into());
+    }
     let timing = std::env::var("WBM_TIMING").is_ok();
     let t0 = std::time::Instant::now();
-    let lu = Lu::try_new_with_symbolic(sym, a.as_ref()).map_err(|e| format!("FE factorisation failed: {e:?}"))?;
+    let lu = match Lu::try_new_with_symbolic(sym, a.as_ref()) {
+        Ok(lu) => lu,
+        Err(_) => {
+            let s = SymbolicLu::try_new(a.symbolic()).map_err(|e| format!("FE symbolic factorisation: {e:?}"))?;
+            *cache.faer.lock().unwrap() = Some((n, nnz, pat_hash, s.clone()));
+            Lu::try_new_with_symbolic(s, a.as_ref()).map_err(|e| format!("FE factorisation failed: {e:?}"))?
+        }
+    };
+    drop(a);
     if timing {
         eprintln!("  faer numeric LU {:.3}s (n = {n}, nnz = {nnz})", t0.elapsed().as_secs_f64());
     }
-    // right-hand sides in parallel blocks
-    let m = r.ncols();
-    let threads = rayon::current_num_threads().max(1);
-    let bs = m.div_ceil(threads).max(1);
-    let blocks: Vec<(usize, Mat<C64>)> = (0..m.div_ceil(bs))
-        .into_par_iter()
-        .map(|b| {
-            let c0 = b * bs;
-            let w = bs.min(m - c0);
-            let rb = r.subcols(c0, w).to_owned();
-            (c0, faer::linalg::solvers::Solve::solve(&lu, &rb))
-        })
-        .collect();
-    if timing {
-        eprintln!("  faer solves {:.3}s ({m} rhs in {} blocks)", t0.elapsed().as_secs_f64(), m.div_ceil(bs));
-    }
-    let mut x = Mat::<C64>::zeros(n, m);
-    for (c0, xb) in blocks {
-        for j in 0..xb.ncols() {
-            for i in 0..n {
-                x[(i, c0 + j)] = xb[(i, j)];
-            }
+    // Solve in bounded column chunks in-place: avoids duplicating R/X and caps internal solve scratch memory.
+    let m = rx.ncols();
+    let col_chunk = 16usize;
+    for c0 in (0..m).step_by(col_chunk) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::fe::CANCELLED.into());
         }
+        let w = col_chunk.min(m - c0);
+        faer::linalg::solvers::Solve::solve_in_place(&lu, rx.subcols_mut(c0, w));
     }
-    Ok(x)
+    if timing {
+        eprintln!("  faer solves {:.3}s ({m} rhs in-place)", t0.elapsed().as_secs_f64());
+    }
+    Ok(())
 }
 
 #[cfg(wbm_accelerate)]
@@ -234,30 +289,44 @@ mod accel {
         }
     }
 
-    /// Lower triangle of [Ar Ai; Ai −Ar] in CSC (pattern and values).
-    fn real_system(n: usize, trips: &[(usize, usize, C64)]) -> (Vec<c_long>, Vec<c_int>, Vec<f64>) {
-        let mut t: Vec<(usize, usize, C64)> = Vec::with_capacity(trips.len() * 2);
-        for &(i, j, v) in trips {
+    /// Lower triangle of [Ar Ai; Ai −Ar] in CSC (pattern and values), consuming `trips` immediately.
+    fn real_system_csc(n: usize, trips: Vec<(usize, usize, C64)>) -> Result<(Vec<c_long>, Vec<c_int>, Vec<f64>), String> {
+        let mut t: Vec<(usize, usize, f64)> = Vec::with_capacity(trips.len() * 2);
+        for (i, j, v) in trips {
+            if i >= n || j >= n {
+                return Err(format!("FE sparse matrix index ({i}, {j}) out of bounds for n = {n}"));
+            }
             if i >= j {
-                // Ar (top left) and −Ar (bottom right) through a marker on the column
-                t.push((i, j, v));
-                t.push((i + n, j + n, -v));
+                // Ar (top left) and −Ar (bottom right)
+                t.push((i, j, v.re));
+                t.push((i + n, j + n, -v.re));
             }
             // Ai in the bottom-left block (all of it)
-            t.push((i + n, j, C64::new(0.0, v.im)));
+            t.push((i + n, j, v.im));
         }
-        let m = csc(2 * n, &t, true);
-        let colstarts: Vec<c_long> = m.colptr.iter().map(|x| *x as c_long).collect();
-        let rowind: Vec<c_int> = m.rows.iter().map(|x| *x as c_int).collect();
-        // top-left / bottom-right entries carry Re(±A), bottom-left entries Im(A)
-        let vals: Vec<f64> = (0..2 * n)
-            .flat_map(|j| {
-                let (a, b) = (m.colptr[j], m.colptr[j + 1]);
-                (a..b).map(move |k| (j, k))
-            })
-            .map(|(j, k)| if m.rows[k] >= n && j < n { m.vals[k].im } else { m.vals[k].re })
-            .collect();
-        (colstarts, rowind, vals)
+        if active_parallel_solves() <= 1 && t.len() >= 16_384 {
+            t.par_sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+        } else {
+            t.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+        }
+        let mut colstarts = vec![0 as c_long; 2 * n + 1];
+        let mut rowind = Vec::with_capacity(t.len());
+        let mut vals = Vec::with_capacity(t.len());
+        let mut last = (usize::MAX, usize::MAX);
+        for (i, j, v) in t {
+            if (j, i) == last {
+                *vals.last_mut().unwrap() += v;
+            } else {
+                rowind.push(i as c_int);
+                vals.push(v);
+                colstarts[j + 1] += 1;
+                last = (j, i);
+            }
+        }
+        for j in 0..(2 * n) {
+            colstarts[j + 1] += colstarts[j];
+        }
+        Ok((colstarts, rowind, vals))
     }
 
     /// One factorization + solve with a pooled symbolic factorization of the given kind.
@@ -282,60 +351,93 @@ mod accel {
         if st != 0 { Err(format!("Accelerate: FE factorisation failed ({st})")) } else { Ok(()) }
     }
 
-    pub fn solve(cache: &SolverCache, n: usize, trips: &[(usize, usize, C64)], r: &Mat<C64>) -> Result<Mat<C64>, String> {
-        let (mut colstarts, mut rowind, vals) = real_system(n, trips);
-        let m = r.ncols();
-        let mut rhs = vec![0.0f64; 2 * n * m];
-        for j in 0..m {
-            for i in 0..n {
-                let v = r[(i, j)];
-                rhs[j * 2 * n + i] = v.re;
-                rhs[j * 2 * n + n + i] = v.im;
+    /// max over columns of ‖A x − r‖ / ‖r‖ using the symmetric lower-triangle real matrix M = [Ar Ai; Ai −Ar].
+    fn relative_residual_real(n: usize, colstarts: &[c_long], rowind: &[c_int], vals: &[f64], b: &[f64], rx: &Mat<C64>) -> f64 {
+        let m = rx.ncols();
+        let col_res = |j: usize| -> f64 {
+            let y = &b[j * 2 * n..(j + 1) * 2 * n];
+            let mut my = vec![0.0f64; 2 * n];
+            for col in 0..(2 * n) {
+                let yj = y[col];
+                let start = colstarts[col] as usize;
+                let end = colstarts[col + 1] as usize;
+                let mut sum_col = 0.0f64;
+                for k in start..end {
+                    let row = rowind[k] as usize;
+                    let v = vals[k];
+                    if row == col {
+                        my[col] += v * yj;
+                    } else {
+                        my[row] += v * yj;
+                        sum_col += v * y[row];
+                    }
+                }
+                my[col] += sum_col;
             }
+            let (mut num, mut den) = (0.0, 0.0);
+            for i in 0..n {
+                let r = rx[(i, j)];
+                let dr = my[i] - r.re;
+                let di = my[n + i] - r.im;
+                num += dr * dr + di * di;
+                den += r.norm_sqr();
+            }
+            if den > 0.0 { (num / den).sqrt() } else { num.sqrt() }
+        };
+        if active_parallel_solves() <= 1 && m > 1 {
+            (0..m).into_par_iter().map(col_res).reduce(|| 0.0, f64::max)
+        } else {
+            (0..m).map(col_res).fold(0.0, f64::max)
         }
+    }
+
+    pub fn solve_in_place(
+        cache: &SolverCache,
+        n: usize,
+        trips: Vec<(usize, usize, C64)>,
+        rx: &mut Mat<C64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        let (mut colstarts, mut rowind, vals) = real_system_csc(n, trips)?;
+        let m = rx.ncols();
+        let mut b = vec![0.0f64; 2 * n * m];
         let t0 = std::time::Instant::now();
         let timing = std::env::var("WBM_TIMING").is_ok();
         // unpivoted LDLᵀ first (about twice as fast); the 2n system is indefinite, so the result
         // is checked on the complex system and redone with pivoting if it is not accurate
         for pivoted in [false, true] {
-            let mut b = rhs.clone();
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(crate::fe::CANCELLED.into());
+            }
+            for j in 0..m {
+                for i in 0..n {
+                    let v = rx[(i, j)];
+                    b[j * 2 * n + i] = v.re;
+                    b[j * 2 * n + n + i] = v.im;
+                }
+            }
             let mut v = vals.clone();
-            if attempt(cache, n, &mut colstarts, &mut rowind, &mut v, &mut b, m, pivoted).is_err() && !pivoted {
+            if let Err(e) = attempt(cache, n, &mut colstarts, &mut rowind, &mut v, &mut b, m, pivoted) {
+                if pivoted {
+                    return Err(e);
+                }
                 continue;
             }
-            // y = [xr; −xi]
-            let x = Mat::from_fn(n, m, |i, j| C64::new(b[j * 2 * n + i], -b[j * 2 * n + n + i]));
-            let res = relative_residual(n, trips, &x, r);
+            let res = relative_residual_real(n, &colstarts, &rowind, &vals, &b, rx);
             if timing {
                 eprintln!("  accelerate {} LDLᵀ {:.3}s (2n = {}, residual {res:.1e})", if pivoted { "pivoted" } else { "unpivoted" }, t0.elapsed().as_secs_f64(), 2 * n);
             }
             if res < 1e-8 || pivoted {
-                return Ok(x);
+                for j in 0..m {
+                    for i in 0..n {
+                        rx[(i, j)] = C64::new(b[j * 2 * n + i], -b[j * 2 * n + n + i]);
+                    }
+                }
+                return Ok(());
             }
         }
         Err("Accelerate: FE factorisation failed".into())
     }
-}
-
-/// max over columns of ‖A x − r‖ / ‖r‖ for A given by triplets.
-#[allow(dead_code)]
-fn relative_residual(n: usize, trips: &[(usize, usize, C64)], x: &Mat<C64>, r: &Mat<C64>) -> f64 {
-    let m = r.ncols();
-    (0..m)
-        .into_par_iter()
-        .map(|j| {
-            let mut ax = vec![C64::new(0.0, 0.0); n];
-            for &(i, k, v) in trips {
-                ax[i] += v * x[(k, j)];
-            }
-            let (mut num, mut den) = (0.0, 0.0);
-            for i in 0..n {
-                num += (ax[i] - r[(i, j)]).norm_sqr();
-                den += r[(i, j)].norm_sqr();
-            }
-            if den > 0.0 { (num / den).sqrt() } else { num.sqrt() }
-        })
-        .reduce(|| 0.0, f64::max)
 }
 
 #[cfg(wbm_mkl)]
@@ -375,9 +477,17 @@ mod pardiso {
     }
 
     /// Complex symmetric solve (mtype 6) of the upper triangle in CSR (= lower triangle in CSC).
-    pub fn solve(n: usize, trips: &[(usize, usize, C64)], r: &Mat<C64>) -> Result<Mat<C64>, String> {
+    pub fn solve_in_place(
+        n: usize,
+        trips: Vec<(usize, usize, C64)>,
+        rx: &mut Mat<C64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(crate::fe::CANCELLED.into());
+        }
         super::init_runtime();
-        let m = csc(n, trips, true);
+        let m = csc_from_vec(n, trips, true)?;
         // threads of this factorization: MKL's default shared among the concurrent solves of a frequency
         // sweep, and not more than the size of the matrix can use (small matrices lose to the thread
         // start-up and synchronization overhead)
@@ -388,11 +498,11 @@ mod pardiso {
         // CSC of the lower triangle read as CSR is the upper triangle; zero-based indices
         let ia: Vec<c_int> = m.colptr.iter().map(|x| *x as c_int).collect();
         let ja: Vec<c_int> = m.rows.iter().map(|x| *x as c_int).collect();
-        let nrhs = r.ncols();
+        let nrhs = rx.ncols();
         let mut b: Vec<C64> = Vec::with_capacity(n * nrhs);
         for j in 0..nrhs {
             for i in 0..n {
-                b.push(r[(i, j)]);
+                b.push(rx[(i, j)]);
             }
         }
         let mut x = vec![C64::new(0.0, 0.0); n * nrhs];
@@ -416,6 +526,11 @@ mod pardiso {
         if e != 0 {
             return Err(format!("Pardiso failed with error {e}"));
         }
-        Ok(Mat::from_fn(n, nrhs, |i, j| x[j * n + i]))
+        for j in 0..nrhs {
+            for i in 0..n {
+                rx[(i, j)] = x[j * n + i];
+            }
+        }
+        Ok(())
     }
 }

@@ -82,10 +82,7 @@ pub struct RoboticsOverlayState {
 
 impl Default for RoboticsOverlayState {
     fn default() -> Self {
-        Self {
-            show_tcp_trace: true,
-            show_hud: true,
-        }
+        Self { show_tcp_trace: true, show_hud: true }
     }
 }
 
@@ -106,17 +103,14 @@ type CompMap<'a> = BTreeMap<&'a str, HashMap<&'a str, usize>>;
 fn group_channels(r: &CaseResult) -> CompMap<'_> {
     let mut map: CompMap<'_> = BTreeMap::new();
     for (idx, ch) in r.channels.iter().enumerate() {
-        map.entry(ch.comp.as_str())
-            .or_default()
-            .insert(ch.name.as_str(), idx);
+        map.entry(ch.comp.as_str()).or_default().insert(ch.name.as_str(), idx);
     }
     map
 }
 
 #[inline]
 fn is_mpm_comp(chs: &HashMap<&str, usize>) -> bool {
-    chs.contains_key("particle_count")
-        || (chs.contains_key("total_mass") && chs.contains_key("rigid_fx"))
+    chs.contains_key("particle_count") || (chs.contains_key("total_mass") && chs.contains_key("rigid_fx"))
 }
 
 #[inline]
@@ -157,11 +151,7 @@ fn is_robotics_ctrl_comp(comp: &str, chs: &HashMap<&str, usize>) -> bool {
     }
     if chs.contains_key("out1") {
         let low = comp.to_ascii_lowercase();
-        if low.contains("policy")
-            || low.contains("onnx")
-            || low.contains("diff_ik")
-            || low.contains("diffik")
-        {
+        if low.contains("policy") || low.contains("onnx") || low.contains("diff_ik") || low.contains("diffik") {
             return true;
         }
     }
@@ -221,9 +211,7 @@ fn val_at(r: &CaseResult, ch_idx: Option<usize>, si: usize) -> Option<f64> {
 
 #[inline]
 fn series_nonzero(r: &CaseResult, k: usize) -> bool {
-    r.data
-        .get(k)
-        .is_some_and(|s| s.iter().any(|&v| v.is_finite() && v.abs() > 1e-12))
+    r.data.get(k).is_some_and(|s| s.iter().any(|&v| v.is_finite() && v.abs() > 1e-12))
 }
 
 /// Resolves `(ix, iy, iz)` channel indices for an actual 3D TCP trace (`tcp_x/y/z` or
@@ -245,9 +233,7 @@ fn find_tcp_channels(map: &CompMap<'_>) -> Option<(Option<usize>, Option<usize>,
             || low.starts_with("ee_")
             || low.ends_with("_ee")
             || low == "tool";
-        if looks_like_tcp
-            && let (Some(&ix), Some(&iy)) = (chs.get("position x"), chs.get("position y"))
-        {
+        if looks_like_tcp && let (Some(&ix), Some(&iy)) = (chs.get("position x"), chs.get("position y")) {
             return Some((Some(ix), Some(iy), chs.get("position z").copied()));
         }
     }
@@ -347,19 +333,9 @@ fn build_parsed_case(r: &CaseResult, key: CaseCacheKey) -> ParsedCaseCache {
     let has_ref_trace = n_ref_axes >= 2 || (n_ref_axes >= 1 && tcp_ch.is_some());
     let n_last = r.time.len().saturating_sub(1);
     let ref_base = tcp_ch
-        .map(|c| {
-            [
-                val_at(r, c.0, 0).unwrap_or(0.0),
-                val_at(r, c.1, 0).unwrap_or(0.0),
-                val_at(r, c.2, 0).unwrap_or(0.0),
-            ]
-        })
+        .map(|c| [val_at(r, c.0, 0).unwrap_or(0.0), val_at(r, c.1, 0).unwrap_or(0.0), val_at(r, c.2, 0).unwrap_or(0.0)])
         .unwrap_or([0.0; 3]);
-    let ref_pts = if has_ref_trace {
-        sample_polyline(r, ref_ch, ref_base, n_last)
-    } else {
-        Vec::new()
-    };
+    let ref_pts = if has_ref_trace { sample_polyline(r, ref_ch, ref_base, n_last) } else { Vec::new() };
     let full_tcp_pts = match tcp_ch {
         Some(c) => sample_polyline(r, c, [0.0; 3], n_last),
         None => Vec::new(),
@@ -368,16 +344,7 @@ fn build_parsed_case(r: &CaseResult, key: CaseCacheKey) -> ParsedCaseCache {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.into_iter().map(|(ck, idx)| (ck.to_string(), idx)).collect()))
         .collect();
-    ParsedCaseCache {
-        key,
-        comp_map,
-        tcp_ch,
-        ref_ch,
-        has_ref_trace,
-        ref_base,
-        ref_pts,
-        full_tcp_pts,
-    }
+    ParsedCaseCache { key, comp_map, tcp_ch, ref_ch, has_ref_trace, ref_base, ref_pts, full_tcp_pts }
 }
 
 /// Builds 3D TCP trajectory polylines, current-frame marker dots, and concise live telemetry HUD lines
@@ -388,13 +355,8 @@ pub fn anim_overlay(r: &CaseResult, frame: usize, state: &RoboticsOverlayState) 
     }
     let dark = VIEWPORT_DARK.load(Ordering::Relaxed);
     let ck = case_key(r);
-    let fk = FrameCacheKey {
-        case: ck.clone(),
-        frame,
-        show_tcp_trace: state.show_tcp_trace,
-        show_hud: state.show_hud,
-        dark,
-    };
+    let fk =
+        FrameCacheKey { case: ck.clone(), frame, show_tcp_trace: state.show_tcp_trace, show_hud: state.show_hud, dark };
 
     let cache_mutex = OVERLAY_CACHE.get_or_init(|| Mutex::new(AnimOverlayCache::default()));
     let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,11 +384,7 @@ pub fn anim_overlay(r: &CaseResult, frame: usize, state: &RoboticsOverlayState) 
     // 1. 3D TCP actual & reference trajectory traces
     if state.show_tcp_trace {
         let tcp_now = parsed.tcp_ch.map(|c| {
-            [
-                val_at(r, c.0, si).unwrap_or(0.0),
-                val_at(r, c.1, si).unwrap_or(0.0),
-                val_at(r, c.2, si).unwrap_or(0.0),
-            ]
+            [val_at(r, c.0, si).unwrap_or(0.0), val_at(r, c.1, si).unwrap_or(0.0), val_at(r, c.2, si).unwrap_or(0.0)]
         });
 
         // Reference / target path (drawn underneath actual TCP path)
@@ -537,10 +495,7 @@ pub fn anim_overlay(r: &CaseResult, frame: usize, state: &RoboticsOverlayState) 
                 continue;
             }
             let mut parts: Vec<String> = Vec::with_capacity(3);
-            match (
-                val_at(r, chs.get("tension_start").copied(), si),
-                val_at(r, chs.get("tension_end").copied(), si),
-            ) {
+            match (val_at(r, chs.get("tension_start").copied(), si), val_at(r, chs.get("tension_end").copied(), si)) {
                 (Some(t0), Some(t1)) => parts.push(format!("T={t0:.1}→{t1:.1} N")),
                 (Some(t0), None) => parts.push(format!("T={t0:.1} N")),
                 (None, Some(t1)) => parts.push(format!("T={t1:.1} N")),
@@ -630,8 +585,8 @@ pub fn anim_overlay(r: &CaseResult, frame: usize, state: &RoboticsOverlayState) 
                 continue;
             }
             let mut parts: Vec<String> = Vec::with_capacity(3);
-            let pos_e = val_at(r, chs.get("pos_err_norm").copied(), si)
-                .or_else(|| val_at(r, chs.get("pos_err").copied(), si));
+            let pos_e =
+                val_at(r, chs.get("pos_err_norm").copied(), si).or_else(|| val_at(r, chs.get("pos_err").copied(), si));
             if let Some(pe) = pos_e {
                 parts.push(format!("pos_err={}", fmt_pos_err(pe)));
             }
@@ -688,11 +643,13 @@ pub fn anim_controls(state: &mut RoboticsOverlayState, ui: &mut egui::Ui, r: &Ca
         .default_open(false)
         .show(ui, |ui| {
             if has_tcp_channels(r) {
-                ui.checkbox(&mut state.show_tcp_trace, "TCP trajectory trace")
-                    .on_hover_text("Draw 3D end-effector path and reference target trajectory with current-frame markers");
+                ui.checkbox(&mut state.show_tcp_trace, "TCP trajectory trace").on_hover_text(
+                    "Draw 3D end-effector path and reference target trajectory with current-frame markers",
+                );
             }
-            ui.checkbox(&mut state.show_hud, "live telemetry HUD")
-                .on_hover_text("Show concise MPM, VBD, tendon, hydroelastic, contact, and robotics read-outs in the 3D overlay");
+            ui.checkbox(&mut state.show_hud, "live telemetry HUD").on_hover_text(
+                "Show concise MPM, VBD, tendon, hydroelastic, contact, and robotics read-outs in the 3D overlay",
+            );
         });
 }
 
@@ -844,9 +801,7 @@ pub fn plot_preset_bar(ui: &mut egui::Ui, r: &CaseResult, selected: &mut BTreeSe
         for (label, idxs) in presets {
             let all_on = !idxs.is_empty()
                 && idxs.iter().all(|&k| {
-                    r.channels
-                        .get(k)
-                        .is_some_and(|ch| selected.contains(&(ch.comp.clone(), ch.name.clone())))
+                    r.channels.get(k).is_some_and(|ch| selected.contains(&(ch.comp.clone(), ch.name.clone())))
                 });
             let resp = ui
                 .selectable_label(all_on, format!("{label} ({})", idxs.len()))

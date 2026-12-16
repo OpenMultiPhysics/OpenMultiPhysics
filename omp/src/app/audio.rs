@@ -4,15 +4,13 @@
 //! impulse, noise, a sweep or a harmonic tone. Clips play through the system audio player and
 //! can be saved as WAV files.
 
-use eframe::egui::{self, RichText};
 use super::icons::{self, ui};
 use super::theme;
 use super::viewkit;
+use eframe::egui::{self, RichText};
 use egui_plot::LineStyle;
 use omp::audio::{self, Clip, Excitation, Settings, Source};
-use omp::psychoacoustics::{
-    self, AirProperties, FieldType, HrtfModel, ListenerPose, TonalityResult, Weighting,
-};
+use omp::psychoacoustics::{self, AirProperties, FieldType, HrtfModel, ListenerPose, TonalityResult, Weighting};
 use omp::run::CaseResult;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -70,7 +68,12 @@ impl CachedClip {
             }
             if count > 0 {
                 let df = rate / seg as f64;
-                spec_hz = acc.iter().enumerate().skip(1).map(|(k, a)| [k as f64 * df, 10.0 * (a / count as f64).max(1e-20).log10()]).collect();
+                spec_hz = acc
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .map(|(k, a)| [k as f64 * df, 10.0 * (a / count as f64).max(1e-20).log10()])
+                    .collect();
             }
         }
         CachedClip { key, clip, env_hi, env_lo, spec_hz }
@@ -199,7 +202,6 @@ impl Default for AudioView {
     }
 }
 
-
 impl Drop for AudioView {
     fn drop(&mut self) {
         self.stop();
@@ -221,9 +223,13 @@ fn tmp_binaural_path() -> std::path::PathBuf {
 
 fn source_fingerprint(r: &CaseResult, src: &Source) -> (usize, usize) {
     match src.kind {
-        audio::SourceKind::Track(i) => r.audio.get(i).map(|t| (t.data.as_ptr() as usize, t.data.len())).unwrap_or((0, 0)),
+        audio::SourceKind::Track(i) => {
+            r.audio.get(i).map(|t| (t.data.as_ptr() as usize, t.data.len())).unwrap_or((0, 0))
+        }
         audio::SourceKind::Channel(i) => r.data.get(i).map(|d| (d.as_ptr() as usize, d.len())).unwrap_or((0, 0)),
-        audio::SourceKind::Spectrum { amp, .. } => r.spectra.get(amp).map(|s| (s.data.as_ptr() as usize, s.data.len())).unwrap_or((0, 0)),
+        audio::SourceKind::Spectrum { amp, .. } => {
+            r.spectra.get(amp).map(|s| (s.data.as_ptr() as usize, s.data.len())).unwrap_or((0, 0))
+        }
     }
 }
 
@@ -384,9 +390,10 @@ impl AudioView {
         let fp = source_fingerprint(r, &src);
         let key: ClipKey = (c, src.label(), fp, self.set.clone());
         if let Some(cached) = &self.clip
-            && cached.key == key {
-                return Some(cached.clip.clone());
-            }
+            && cached.key == key
+        {
+            return Some(cached.clip.clone());
+        }
         match audio::render(r, &src, &self.set) {
             Ok(clip) => {
                 self.error = None;
@@ -438,7 +445,11 @@ impl AudioView {
         let srcs = audio::sources(r);
         if self.sel.as_ref().is_none_or(|(c, l)| *c != case || !srcs.iter().any(|s| &s.label() == l)) {
             // default: a microphone, else the first recorded signal, else the first source
-            let pick = srcs.iter().find(|s| s.name.contains("sound pressure") && !s.is_spectrum()).or_else(|| srcs.iter().find(|s| s.name.contains("SPL") || s.name.contains("sound"))).or(srcs.first());
+            let pick = srcs
+                .iter()
+                .find(|s| s.name.contains("sound pressure") && !s.is_spectrum())
+                .or_else(|| srcs.iter().find(|s| s.name.contains("SPL") || s.name.contains("sound")))
+                .or(srcs.first());
             if let Some(s) = pick {
                 let key = (case, s.label());
                 self.set = self.per_source.get(&key).cloned().unwrap_or_else(|| default_settings_for(s));
@@ -457,15 +468,29 @@ impl AudioView {
         let matched_total = if q.is_empty() {
             srcs.len()
         } else {
-            srcs.iter().filter(|s| s.label().to_ascii_lowercase().contains(&q) || s.detail().to_ascii_lowercase().contains(&q)).count()
+            srcs.iter()
+                .filter(|s| s.label().to_ascii_lowercase().contains(&q) || s.detail().to_ascii_lowercase().contains(&q))
+                .count()
         };
         let badge = (!q.is_empty()).then(|| format!("{matched_total}/{}", srcs.len()));
-        viewkit::search_box(ui, ui.make_persistent_id("audio_tree_search"), &mut self.tree_search, "Filter audio sources…", badge.as_deref());
+        viewkit::search_box(
+            ui,
+            ui.make_persistent_id("audio_tree_search"),
+            &mut self.tree_search,
+            "Filter audio sources…",
+            badge.as_deref(),
+        );
         ui.add_space(theme::SP_XS);
         let q = self.tree_search.trim().to_ascii_lowercase();
         let groups: [(&str, &str, fn(&Source) -> bool); 3] = [
-            ("Recorded Signals", "Recorded at every study step; microphones give the radiated sound, others are internal pressures", |s| matches!(s.kind, audio::SourceKind::Track(_))),
-            ("Output Channels", "Pressure channels at the output interval", |s| matches!(s.kind, audio::SourceKind::Channel(_))),
+            (
+                "Recorded Signals",
+                "Recorded at every study step; microphones give the radiated sound, others are internal pressures",
+                |s| matches!(s.kind, audio::SourceKind::Track(_)),
+            ),
+            ("Output Channels", "Pressure channels at the output interval", |s| {
+                matches!(s.kind, audio::SourceKind::Channel(_))
+            }),
             ("Frequency Responses", "Acoustic spectra rendered as filters", |s| s.is_spectrum()),
         ];
         egui::ScrollArea::vertical().id_salt("audio_tree").show(ui, |ui| {
@@ -473,21 +498,28 @@ impl AudioView {
             for (title, hint, f) in groups {
                 let items: Vec<&Source> = srcs
                     .iter()
-                    .filter(|s| f(s) && (q.is_empty() || s.label().to_ascii_lowercase().contains(&q) || s.detail().to_ascii_lowercase().contains(&q)))
+                    .filter(|s| {
+                        f(s) && (q.is_empty()
+                            || s.label().to_ascii_lowercase().contains(&q)
+                            || s.detail().to_ascii_lowercase().contains(&q))
+                    })
                     .collect();
                 if items.is_empty() {
                     continue;
                 }
                 any_shown = true;
-                egui::CollapsingHeader::new(RichText::new(format!("{title} ({})", items.len())).strong()).id_salt(("audio_grp", title)).default_open(true).show(ui, |ui| {
-                    ui.label(RichText::new(hint).small().weak());
-                    for s in items {
-                        let on = self.sel.as_ref().is_some_and(|(c, l)| *c == case && *l == s.label());
-                        if ui.selectable_label(on, s.label()).on_hover_text(s.detail()).clicked() {
-                            self.select_source(case, s);
+                egui::CollapsingHeader::new(RichText::new(format!("{title} ({})", items.len())).strong())
+                    .id_salt(("audio_grp", title))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(hint).small().weak());
+                        for s in items {
+                            let on = self.sel.as_ref().is_some_and(|(c, l)| *c == case && *l == s.label());
+                            if ui.selectable_label(on, s.label()).on_hover_text(s.detail()).clicked() {
+                                self.select_source(case, s);
+                            }
                         }
-                    }
-                });
+                    });
             }
             if !any_shown {
                 ui.label(RichText::new("No matching audio sources.").small().weak());

@@ -102,7 +102,14 @@ pub fn vec3_of(v: &Json) -> Option<[f64; 3]> {
             {
                 return Some([num_of(o.get("x")?)?, num_of(o.get("y")?)?, num_of(o.get("z")?)?]);
             }
-            let parts: Vec<f64> = s.split(|c: char| c == ',' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>()).collect::<Result<_, _>>().ok()?;
+            let parts: Vec<f64> = s
+                .split(|c: char| {
+                    c == ',' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c.is_whitespace()
+                })
+                .filter(|x| !x.is_empty())
+                .map(|x| x.parse::<f64>())
+                .collect::<Result<_, _>>()
+                .ok()?;
             (parts.len() == 3 && parts.iter().all(|x| x.is_finite())).then(|| [parts[0], parts[1], parts[2]])
         }
         _ => None,
@@ -184,7 +191,9 @@ fn fnum(o: &serde_json::Map<String, Json>, keys: &[&str], default: Option<f64>) 
                 check_param_syntax(&e).map_err(|m| format!("function field '{k}': {m}"))?;
                 return Ok(default.unwrap_or(0.0));
             }
-            return num_of(v).ok_or_else(|| format!("function field '{k}' must be a number or a \"[expression]\" of case parameters"));
+            return num_of(v).ok_or_else(|| {
+                format!("function field '{k}' must be a number or a \"[expression]\" of case parameters")
+            });
         }
     }
     default.ok_or_else(|| format!("function needs the field '{}'", keys[0]))
@@ -212,7 +221,12 @@ pub fn fn_expr_entries(attr: &str, v: &Json, f: &FnSpec) -> Vec<(String, String)
     let fields: &[(&str, &[&str])] = match f {
         FnSpec::Const { .. } => &[("v", &["v", "value"])],
         FnSpec::Ramp { .. } => &[("y0", &["y0", "offset"]), ("slope", &["slope"])],
-        FnSpec::Sine { .. } => &[("amp", &["amp", "amplitude"]), ("freq", &["freq", "frequency"]), ("phase", &["phase"]), ("offset", &["offset"])],
+        FnSpec::Sine { .. } => &[
+            ("amp", &["amp", "amplitude"]),
+            ("freq", &["freq", "frequency"]),
+            ("phase", &["phase"]),
+            ("offset", &["offset"]),
+        ],
         FnSpec::Step { .. } => &[("t0", &["t0"]), ("y0", &["y0"]), ("t1", &["t1"]), ("y1", &["y1"])],
         FnSpec::Pulse { .. } => &[("t_on", &["t_on", "on"]), ("t_off", &["t_off", "off"]), ("value", &["value", "v"])],
         _ => &[],
@@ -281,8 +295,15 @@ pub fn parse_func(v: &Json) -> Result<FnSpec, String> {
                 return parse_func(&parsed);
             }
             let (name, rest) = t.split_once('(').ok_or_else(|| format!("cannot read '{s}' as a function; use a number, an object like {{\"type\":\"sine\",\"amp\":1,\"freq\":2}} or text like \"sine(1, 2)\""))?;
-            let args: Vec<f64> = rest.trim_end_matches(')').split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>().map_err(|_| format!("'{x}' is not a number"))).collect::<Result<_, _>>()?;
-            let need = |n: usize| if args.len() >= n { Ok(()) } else { Err(format!("{name}(…) needs {n} arguments")) };
+            let args: Vec<f64> = rest
+                .trim_end_matches(')')
+                .split(',')
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .map(|x| x.parse::<f64>().map_err(|_| format!("'{x}' is not a number")))
+                .collect::<Result<_, _>>()?;
+            let need =
+                |n: usize| if args.len() >= n { Ok(()) } else { Err(format!("{name}(…) needs {n} arguments")) };
             let at = |i: usize, d: f64| args.get(i).copied().unwrap_or(d);
             Ok(match norm(name).as_str() {
                 "const" | "constant" => {
@@ -309,33 +330,79 @@ pub fn parse_func(v: &Json) -> Result<FnSpec, String> {
                     need(1)?;
                     FnSpec::Poly { c: args }
                 }
-                other => return Err(format!("unknown function '{other}' (const, ramp, sine, step, pulse, poly; tables as a list of [x, y] pairs)")),
+                other => {
+                    return Err(format!(
+                        "unknown function '{other}' (const, ramp, sine, step, pulse, poly; tables as a list of [x, y] pairs)"
+                    ));
+                }
             })
         }
         Json::Array(_) => Ok(FnSpec::Table { pts: points(v)? }),
         Json::Object(o) => {
-            let ty = o.get("type").or_else(|| o.get("kind")).and_then(|t| t.as_str()).ok_or("a function object needs a \"type\" (const, ramp, sine, step, pulse, table, poly, file)")?;
+            let ty = o
+                .get("type")
+                .or_else(|| o.get("kind"))
+                .and_then(|t| t.as_str())
+                .ok_or("a function object needs a \"type\" (const, ramp, sine, step, pulse, table, poly, file)")?;
             Ok(match norm(ty).as_str() {
                 "const" | "constant" => FnSpec::Const { v: fnum(o, &["v", "value"], None)? },
-                "ramp" => FnSpec::Ramp { y0: fnum(o, &["y0", "offset"], Some(0.0))?, slope: fnum(o, &["slope"], None)? },
-                "sine" | "sin" | "harmonic" => FnSpec::Sine { amp: fnum(o, &["amp", "amplitude"], None)?, freq: fnum(o, &["freq", "frequency"], None)?, phase: fnum(o, &["phase"], Some(0.0))?, offset: fnum(o, &["offset"], Some(0.0))? },
-                "step" | "smoothstep" => FnSpec::Step { t0: fnum(o, &["t0"], None)?, y0: fnum(o, &["y0"], Some(0.0))?, t1: fnum(o, &["t1"], None)?, y1: fnum(o, &["y1"], None)? },
-                "pulse" => FnSpec::Pulse { t_on: fnum(o, &["t_on", "on"], None)?, t_off: fnum(o, &["t_off", "off"], None)?, value: fnum(o, &["value", "v"], Some(1.0))? },
-                "table" | "points" | "pts" => FnSpec::Table { pts: points(o.get("pts").or_else(|| o.get("points")).ok_or("a table needs \"pts\": [[x, y], …]")?)? },
+                "ramp" => {
+                    FnSpec::Ramp { y0: fnum(o, &["y0", "offset"], Some(0.0))?, slope: fnum(o, &["slope"], None)? }
+                }
+                "sine" | "sin" | "harmonic" => FnSpec::Sine {
+                    amp: fnum(o, &["amp", "amplitude"], None)?,
+                    freq: fnum(o, &["freq", "frequency"], None)?,
+                    phase: fnum(o, &["phase"], Some(0.0))?,
+                    offset: fnum(o, &["offset"], Some(0.0))?,
+                },
+                "step" | "smoothstep" => FnSpec::Step {
+                    t0: fnum(o, &["t0"], None)?,
+                    y0: fnum(o, &["y0"], Some(0.0))?,
+                    t1: fnum(o, &["t1"], None)?,
+                    y1: fnum(o, &["y1"], None)?,
+                },
+                "pulse" => FnSpec::Pulse {
+                    t_on: fnum(o, &["t_on", "on"], None)?,
+                    t_off: fnum(o, &["t_off", "off"], None)?,
+                    value: fnum(o, &["value", "v"], Some(1.0))?,
+                },
+                "table" | "points" | "pts" => FnSpec::Table {
+                    pts: points(o.get("pts").or_else(|| o.get("points")).ok_or("a table needs \"pts\": [[x, y], …]")?)?,
+                },
                 "poly" | "polynomial" => {
-                    let c = o.get("c").or_else(|| o.get("coeffs")).and_then(|c| c.as_array()).ok_or("a polynomial needs \"c\": [c0, c1, …]")?;
-                    FnSpec::Poly { c: c.iter().map(|x| if param_ref(x).is_some() { Some(0.0) } else { num_of(x) }.ok_or("coefficient is not a number")).collect::<Result<_, _>>()? }
+                    let c = o
+                        .get("c")
+                        .or_else(|| o.get("coeffs"))
+                        .and_then(|c| c.as_array())
+                        .ok_or("a polynomial needs \"c\": [c0, c1, …]")?;
+                    FnSpec::Poly {
+                        c: c.iter()
+                            .map(|x| {
+                                if param_ref(x).is_some() { Some(0.0) } else { num_of(x) }
+                                    .ok_or("coefficient is not a number")
+                            })
+                            .collect::<Result<_, _>>()?,
+                    }
                 }
                 "file" | "csv" => {
                     let path = o.get("path").and_then(|p| p.as_str()).ok_or("a file function needs \"path\"")?;
-                    let mut f = FnSpec::File { path: path.into(), x_col: fnum(o, &["x_col"], Some(0.0))? as usize, y_col: fnum(o, &["y_col"], Some(1.0))? as usize, scale: fnum(o, &["scale"], Some(1.0))?, pts: vec![] };
+                    let mut f = FnSpec::File {
+                        path: path.into(),
+                        x_col: fnum(o, &["x_col"], Some(0.0))? as usize,
+                        y_col: fnum(o, &["y_col"], Some(1.0))? as usize,
+                        scale: fnum(o, &["scale"], Some(1.0))?,
+                        pts: vec![],
+                    };
                     f.reload()?;
                     f
                 }
                 other => return Err(format!("unknown function type '{other}'")),
             })
         }
-        _ => Err("a function is a number, text like \"sine(1, 2)\", a list of [x, y] pairs or an object with a \"type\"".into()),
+        _ => {
+            Err("a function is a number, text like \"sine(1, 2)\", a list of [x, y] pairs or an object with a \"type\""
+                .into())
+        }
     }
 }
 
@@ -372,7 +439,12 @@ pub fn parse_value(def: &ParamDef, v: &Json) -> Result<Value, String> {
                 }
                 return Err(bad("three expressions separated by ';' inside one \"[a; b; c]\""));
             }
-            vec3_of(v).map(Value::Vec3).ok_or_else(|| bad(&format!("a vector [x, y, z]{} or \"[a; b; c]\" with expressions of case parameters", if u.is_empty() { String::new() } else { format!(" in {u}") })))
+            vec3_of(v).map(Value::Vec3).ok_or_else(|| {
+                bad(&format!(
+                    "a vector [x, y, z]{} or \"[a; b; c]\" with expressions of case parameters",
+                    if u.is_empty() { String::new() } else { format!(" in {u}") }
+                ))
+            })
         }
         ParamKind::Bool => bool_of(v).map(Value::Bool).ok_or_else(|| bad("true or false")),
         ParamKind::Choice(_) | ParamKind::DynChoice(_) => {
@@ -423,8 +495,17 @@ pub fn show(v: &Value) -> String {
     match v {
         Value::Func(f) => match f {
             FnSpec::Const { v } => fmt_num(*v),
-            FnSpec::Sine { amp, freq, phase, offset } => format!("sine(amp={}, freq={} Hz, phase={} rad, offset={})", fmt_num(*amp), fmt_num(*freq), fmt_num(*phase), fmt_num(*offset)),
-            FnSpec::Table { pts } if pts.len() <= 8 => format!("table {}", pts.iter().map(|p| format!("({}, {})", fmt_num(p[0]), fmt_num(p[1]))).collect::<Vec<_>>().join(" ")),
+            FnSpec::Sine { amp, freq, phase, offset } => format!(
+                "sine(amp={}, freq={} Hz, phase={} rad, offset={})",
+                fmt_num(*amp),
+                fmt_num(*freq),
+                fmt_num(*phase),
+                fmt_num(*offset)
+            ),
+            FnSpec::Table { pts } if pts.len() <= 8 => format!(
+                "table {}",
+                pts.iter().map(|p| format!("({}, {})", fmt_num(p[0]), fmt_num(p[1]))).collect::<Vec<_>>().join(" ")
+            ),
             other => other.summary(),
         },
         Value::Text(t) if t.is_empty() => "\"\"".into(),

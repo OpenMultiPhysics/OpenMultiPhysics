@@ -15,11 +15,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let mode = exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("omp-cli")
-        .to_ascii_lowercase();
+    let mode = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("omp-cli").to_ascii_lowercase();
     let target_name = if cfg!(windows) { "omp-cli.exe" } else { "omp-cli" };
     let target: PathBuf = exe.with_file_name(target_name);
     let mut cmd = Command::new(&target);

@@ -1,8 +1,8 @@
 //! Case Setup window: Cases table, resizable table cell helpers, and Model Map Expressions overview.
 
 use super::expr_editor::{
-    expr_edit, num_edit_unit_w, open_expr_modal, show_attr_expr_modal, unit_edit, unit_edit_w,
-    verdict_color, worst_verdict, ExprCtx,
+    ExprCtx, expr_edit, num_edit_unit_w, open_expr_modal, show_attr_expr_modal, unit_edit, unit_edit_w, verdict_color,
+    worst_verdict,
 };
 use super::opt_mc_setup::{mc_setup_ui, opt_setup_ui};
 use eframe::egui::{self, Color32, RichText};
@@ -32,7 +32,6 @@ pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut Stri
     case_setup_with_actions(ui, project, new_param, false, false, None, None).0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn case_setup_with_actions(
     ui: &mut egui::Ui,
     project: &mut Project,
@@ -43,9 +42,7 @@ pub fn case_setup_with_actions(
     mc_progress: Option<(usize, usize, &str)>,
 ) -> (bool, CaseSetupAction) {
     let tab_id = egui::Id::unique("cases_subtab");
-    let mut subtab = ui
-        .data(|d| d.get_temp::<CasesSubTab>(tab_id))
-        .unwrap_or(CasesSubTab::Cases);
+    let mut subtab = ui.data(|d| d.get_temp::<CasesSubTab>(tab_id)).unwrap_or(CasesSubTab::Cases);
 
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut subtab, CasesSubTab::Cases, "Cases");
@@ -91,11 +88,8 @@ pub(super) fn table_row_h(ui: &egui::Ui, min_h: f32) -> f32 {
 pub(super) fn table_cell(ui: &mut egui::Ui, width: f32, row_h: f32, add: impl FnOnce(&mut egui::Ui)) {
     let eff_h = table_row_h(ui, row_h);
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, eff_h), egui::Sense::hover());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.set_clip_rect(rect.expand2(egui::vec2(0.0, 2.0)).intersect(ui.clip_rect()));
     add(&mut child);
 }
@@ -558,21 +552,18 @@ pub(super) fn expression_overview(ui: &mut egui::Ui, project: &mut Project, salt
                 ui.spacing_mut().item_spacing.y = 0.0;
 
                 // Header row
-                egui::Frame::new()
-                    .fill(header_bg)
-                    .inner_margin(egui::Margin::symmetric(4, 3))
-                    .show(ui, |ui| {
-                        ui.set_min_width(total_w);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            for (ci, title) in ["Attribute", "Expression", "Unit", "Evaluation"].iter().enumerate() {
-                                table_cell(ui, widths[ci], row_h, |ui| {
-                                    ui.label(RichText::new(*title).strong());
-                                });
-                                col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
-                            }
-                        });
+                egui::Frame::new().fill(header_bg).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+                    ui.set_min_width(total_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (ci, title) in ["Attribute", "Expression", "Unit", "Evaluation"].iter().enumerate() {
+                            table_cell(ui, widths[ci], row_h, |ui| {
+                                ui.label(RichText::new(*title).strong());
+                            });
+                            col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                        }
                     });
+                });
 
                 let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
                 ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
@@ -588,59 +579,57 @@ pub(super) fn expression_overview(ui: &mut egui::Ui, project: &mut Project, salt
                     };
                     let modal_key = format!("overview_{salt}_{}_{}_{:?}", site.comp, site.key, site.field);
 
-                    egui::Frame::new()
-                        .fill(fill)
-                        .inner_margin(egui::Margin::symmetric(4, 2))
-                        .show(ui, |ui| {
-                            ui.set_min_width(total_w);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                let w0 = widths[0];
-                                table_cell(ui, w0, row_h, |ui| {
-                                    ui.label(&what).on_hover_text(&what);
-                                });
-                                col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
-
-                                let w1 = widths[1];
-                                table_cell(ui, w1, row_h, |ui| {
-                                    ui.push_id(("case_expr_edit", site.comp, &site.key, &site.field), |ui| {
-                                        if expr_edit(ui, &mut text, &ex, &site.unit, (w1 - 36.0).max(60.0), "expression") {
-                                            row_edited = true;
-                                        }
-                                        if ui.small_button("…").on_hover_text("Open Expression Editor").clicked() {
-                                            open_expr_modal(ui.ctx(), modal_key.clone());
-                                        }
-                                    });
-                                });
-                                col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
-
-                                let checks = ex.cases.check_attr(&text, ex.case, &site.unit);
-                                let worst = worst_verdict(&checks);
-
-                                let w2 = widths[2];
-                                table_cell(ui, w2, row_h, |ui| {
-                                    ui.label(RichText::new(&site.unit).weak());
-                                });
-                                col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
-
-                                let msg = checks
-                                    .iter()
-                                    .filter(|c| c.severity() != Severity::None || c.verdict == Verdict::Ok)
-                                    .map(|c| c.message.clone())
-                                    .collect::<Vec<_>>()
-                                    .join("  |  ");
-                                let msg = if msg.is_empty() {
-                                    checks.iter().map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ")
-                                } else {
-                                    msg
-                                };
-                                let w3 = widths[3];
-                                table_cell(ui, w3, row_h, |ui| {
-                                    ui.label(RichText::new(&msg).small().color(verdict_color(dark, worst))).on_hover_text(&msg);
-                                });
-                                col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+                    egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                        ui.set_min_width(total_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let w0 = widths[0];
+                            table_cell(ui, w0, row_h, |ui| {
+                                ui.label(&what).on_hover_text(&what);
                             });
+                            col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+
+                            let w1 = widths[1];
+                            table_cell(ui, w1, row_h, |ui| {
+                                ui.push_id(("case_expr_edit", site.comp, &site.key, &site.field), |ui| {
+                                    if expr_edit(ui, &mut text, &ex, &site.unit, (w1 - 36.0).max(60.0), "expression") {
+                                        row_edited = true;
+                                    }
+                                    if ui.small_button("…").on_hover_text("Open Expression Editor").clicked() {
+                                        open_expr_modal(ui.ctx(), modal_key.clone());
+                                    }
+                                });
+                            });
+                            col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+
+                            let checks = ex.cases.check_attr(&text, ex.case, &site.unit);
+                            let worst = worst_verdict(&checks);
+
+                            let w2 = widths[2];
+                            table_cell(ui, w2, row_h, |ui| {
+                                ui.label(RichText::new(&site.unit).weak());
+                            });
+                            col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+
+                            let msg = checks
+                                .iter()
+                                .filter(|c| c.severity() != Severity::None || c.verdict == Verdict::Ok)
+                                .map(|c| c.message.clone())
+                                .collect::<Vec<_>>()
+                                .join("  |  ");
+                            let msg = if msg.is_empty() {
+                                checks.iter().map(|c| c.message.clone()).collect::<Vec<_>>().join("  |  ")
+                            } else {
+                                msg
+                            };
+                            let w3 = widths[3];
+                            table_cell(ui, w3, row_h, |ui| {
+                                ui.label(RichText::new(&msg).small().color(verdict_color(dark, worst)))
+                                    .on_hover_text(&msg);
+                            });
+                            col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
                         });
+                    });
 
                     let is_vec_expr = text.contains(';');
                     if show_attr_expr_modal(ui.ctx(), &modal_key, &what, &mut text, &ex, &site.unit, is_vec_expr) {

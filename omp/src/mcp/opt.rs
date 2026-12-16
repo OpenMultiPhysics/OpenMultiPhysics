@@ -1,19 +1,20 @@
 //! Agentic design-space tools: parametric optimization, DOE, surrogate modeling & screening,
 //! Monte Carlo UQ, high-fidelity verification, and case application.
 //!
-//! Quick tools (`define_optimization`, `define_monte_carlo`, `train_surrogate`,
-//! `screen_surrogate`, `get_design_space_summary`, `apply_design`) run inside `edit_tool`.
-//! Long-running physics tools (`run_doe`, `run_optimization`, `run_monte_carlo`,
-//! `promote_and_verify`) follow the `run_study` concurrency pattern in `tools.rs`: validate and
-//! snapshot inside a brief `acc.edit`, execute solvers outside `acc.edit`, then write results back.
+//! Quick tools (`define_optimization`, `define_monte_carlo`, `define_random_field`,
+//! `get_design_space_summary`, `apply_design`) run inside `acc.edit`.
+//! Long-running physics tools (`run_doe`, `run_optimization`, `run_monte_carlo`, `run_reliability`,
+//! `run_mop`, `train_surrogate`, `screen_surrogate`, `promote_and_verify`) follow the `run_study`
+//! concurrency pattern in `tools.rs`: validate and snapshot inside a brief `acc.edit`, execute
+//! solvers outside `acc.edit`, then write results back.
 
 use super::params::{bool_of, num_of};
-use super::tools::{Access, Ctx, Effect, ToolDef, arg, b_arg, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::model::Project;
 use crate::opt::copula::GaussianCopula;
 use crate::opt::engine::{
-    eval_case_kpis, rebuild_opt_summary, run_doe_with_setup, run_monte_carlo_with_setup,
-    run_optimization_with_setup, train_surrogates_from_result,
+    eval_case_kpis, rebuild_opt_summary, run_doe_with_setup, run_monte_carlo_with_setup, run_optimization_with_setup,
+    train_surrogates_from_result,
 };
 use crate::opt::kpi::check_measurement_expr;
 use crate::opt::mop::{MopSettings, run_mop_with_setup};
@@ -23,10 +24,9 @@ use crate::opt::random_field::{
 use crate::opt::reliability::run_reliability_with_setup;
 use crate::opt::samplers::DomainCodec;
 use crate::opt::schema::{
-    Candidate, CmpOp, Constraint, CorrelationSpec, DesignLogEntry, DesignVar, Distribution,
-    DoeSampler, EvalStatus, GradMode, McOutputSpec, McSampler, McSettings, McSetup,
-    MonteCarloResult, Objective, OptGoal, OptMethod, OptSettings, OptSetup, OptimizationResult,
-    ReliabilitySettings, SurrogateKind, UncertainVar, VarKind,
+    Candidate, CmpOp, Constraint, CorrelationSpec, DesignLogEntry, DesignVar, Distribution, DoeSampler, EvalStatus,
+    GradMode, McOutputSpec, McSampler, McSettings, McSetup, MonteCarloResult, Objective, OptGoal, OptMethod,
+    OptSettings, OptSetup, OptimizationResult, ReliabilitySettings, SurrogateKind, UncertainVar, VarKind,
 };
 use crate::opt::surrogate::screen_surrogate as opt_screen_surrogate;
 use crate::run::{CaseResult, EvalMode, EvalRequest, run_eval_batch, wall_clock};
@@ -45,17 +45,11 @@ const HARD_CAP_VERIFY_BATCH: usize = 25;
 const HARD_CAP_WALL_S: f64 = 300.0;
 const MAX_JSON_OUT: usize = 13_000;
 
-/// Tool definitions appended to [`super::tools::tool_defs`].
-pub(super) fn defs() -> Vec<ToolDef> {
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let t = |name, effect, description, schema| ToolDef {
-        name,
-        effect,
-        description,
-        schema,
-    };
     vec![
-        t(
+        ToolEntry::edit_ctx(
             "define_optimization",
             Edits,
             "Define or update parametric optimization / DOE setup on the model (design variables, objectives, constraints, and solver/DOE/surrogate settings). Validates expressions and bounds; optionally creates missing CaseParams. Call validate_model before running.",
@@ -70,8 +64,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            define_optimization,
         ),
-        t(
+        ToolEntry::edit_ctx(
             "define_monte_carlo",
             Edits,
             "Define or update Monte Carlo uncertainty quantification setup (uncertain input distributions, correlations, KPI outputs with optional LSL/USL, constraints, and sampler/surrogate settings). Validates expressions and correlation matrix.",
@@ -87,8 +82,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            define_monte_carlo,
         ),
-        t(
+        ToolEntry::direct(
             "run_doe",
             Runs,
             "Run Design of Experiments (MaximinLHS, Sobol, Halton, or CCD) on the active optimization setup in KpiOnly mode (capped at 500 samples, 300 s). Stores results in the Design Space view and returns compact JSON with top candidates.",
@@ -102,8 +98,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            run_doe,
+        )
+        .with_trace_run(),
+        ToolEntry::direct(
             "run_optimization",
             Runs,
             "Run parametric optimization (Auto, BayesianOpt, CMA-ES, NSGA-II, BOBYQA, NelderMead, L-BFGS-B, or MultiFidelity) on project.opt. Enforces budget/wall-time caps (max_evals <= 1000 default or 2000 explicit, max_wall_s <= 300 s). Returns compact JSON with best design and Pareto front.",
@@ -118,8 +116,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            run_optimization,
+        )
+        .with_trace_run(),
+        ToolEntry::direct(
             "run_monte_carlo",
             Runs,
             "Run Monte Carlo UQ (Plain, LHS, or Sobol with Gaussian copula and optional PCE/GP/RBF/PINN surrogate acceleration). Enforces caps (<= 2000 direct or <= 50000 surrogate samples, <= 500 train samples, <= 300 s). Returns Pf, reliability beta, KPI stats, and sensitivities.",
@@ -136,8 +136,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            run_monte_carlo,
+        )
+        .with_trace_run(),
+        ToolEntry::direct(
             "run_reliability",
             Runs,
             "Structural reliability of one limit state of the Monte Carlo setup (project.mc: uncertain vars, correlations, constraints; call define_monte_carlo first). The limit state is G = -(constraint margin), failure at G <= 0 (constraint 'expr <= limit' fails when expr > limit). Methods: form (iHL-RF design point), sorm (default; FORM + Breitung / Hohenbichler-Rackwitz / Tvedt), ispud (line sampling at the design point), importance_sampling, directional, subset, monte_carlo. Correlated and non-normal inputs use the Nataf transform. Every limit-state evaluation is a model run (<= 300 s; sampling methods <= 2000 samples). Returns beta, Pf, design point, importance factors, curvatures, confidence interval, run count.",
@@ -156,8 +158,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            run_reliability,
+        )
+        .with_trace_run(),
+        ToolEntry::direct(
             "run_mop",
             Runs,
             "Surrogate tournament on the Monte Carlo setup (project.mc outputs as responses, vars as inputs): Sobol samples are run through the model, then a tournament of linear / quadratic / cubic polynomial, MLS, kriging, GP, PCE and RBF surrogates is scored by cross-validated R² (CV R²); inputs are filtered by CV R² importance (after Most & Will, 2008). Returns per output the best model, its CV R² (keys cv_r2, cv_r2_importance, cv_r2_all_inputs), the selected inputs and importances, and the tournament table (<= 300 s, <= 2000 samples).",
@@ -168,8 +172,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            run_mop,
+        )
+        .with_trace_run(),
+        ToolEntry::edit_ctx(
             "define_random_field",
             ReadOnly,
             "Karhunen-Loeve expansion of a lognormal random field on a line [0, length] with `cells` equal cells (Nystroem midpoint). Returns eigenvalues, captured variance fraction and one model expression per cell, mean*exp(s*sum_k c_ik*xi_k - s^2/2), in the mode amplitudes xi1..xiM ~ N(0,1) (add them as case params and as uncertain vars N(0,1), set cell i's expression as the Young's modulus / property of segment i). Nothing in the model is changed.",
@@ -187,8 +193,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["length", "cells", "corr_length", "mean"],
             ),
+            define_random_field,
         ),
-        t(
+        ToolEntry::direct(
             "train_surrogate",
             Runs,
             "Train surrogate models (GpMatern52, Pce, Rbf, or MlpPinn) on verified candidates in the current optimization/DOE archive for all objectives and constraints. Computes LOO Q^2 and NRMSE diagnostics.",
@@ -202,8 +209,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            train_surrogate,
         ),
-        t(
+        ToolEntry::direct(
             "screen_surrogate",
             ReadOnly,
             "Evaluate up to 50000 QMC samples on the trained surrogates and polish with L-BFGS-B / NSGA-II to propose diverse top_k candidate designs. Read-only: every returned candidate is marked verified=false and MUST be verified via promote_and_verify before applying.",
@@ -215,8 +223,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            screen_surrogate,
         ),
-        t(
+        ToolEntry::edit_ctx(
             "get_design_space_summary",
             ReadOnly,
             "Query paginated/filtered optimization candidates, Pareto front, surrogate diagnostics, Monte Carlo summary, and the Engineering Design Log as compact JSON.",
@@ -231,8 +240,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            get_design_space_summary,
         ),
-        t(
+        ToolEntry::direct(
             "promote_and_verify",
             Runs,
             "Verify candidate designs against the true physics solver (via candidate_ids from opt_result and/or explicit parameter vectors in designs). Runs EvalMode::Full by default so 3D/CFD/time-series results open in the GUI, updates opt_result with verified=true, and logs the Verify stage.",
@@ -244,8 +254,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            promote_and_verify,
         ),
-        t(
+        ToolEntry::edit_ctx(
             "apply_design",
             Edits,
             "Apply a verified candidate (by candidate_id or params) into project.cases (converting DesignVar units to CaseParam units). Refuses unverified candidates (verified=false) unless allow_unverified=true is explicitly passed.",
@@ -260,20 +271,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            apply_design,
         ),
     ]
-}
-
-/// Dispatch quick tools called inside `edit_tool`. Returns `None` if `name` is not an opt tool.
-pub(super) fn call(c: &mut Ctx, name: &str, a: &Json) -> Option<Result<String, String>> {
-    Some(match name {
-        "define_optimization" => define_optimization(c, a),
-        "define_monte_carlo" => define_monte_carlo(c, a),
-        "get_design_space_summary" => get_design_space_summary(c, a),
-        "apply_design" => apply_design(c, a),
-        "define_random_field" => define_random_field(c, a),
-        _ => return None,
-    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -351,10 +351,7 @@ fn diag_json(d: &crate::opt::schema::SurrogateDiagnostics) -> Json {
 }
 
 fn norm_key(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -383,9 +380,7 @@ fn parse_doe_sampler(s: &str) -> Result<DoeSampler, String> {
         "sobol" => Ok(DoeSampler::Sobol),
         "halton" => Ok(DoeSampler::Halton),
         "ccd" => Ok(DoeSampler::Ccd),
-        _ => Err(format!(
-            "unknown doe_sampler '{s}'; expected maximin_lhs, sobol, halton, or ccd"
-        )),
+        _ => Err(format!("unknown doe_sampler '{s}'; expected maximin_lhs, sobol, halton, or ccd")),
     }
 }
 
@@ -395,9 +390,7 @@ fn parse_surrogate_kind(s: &str) -> Result<SurrogateKind, String> {
         "pce" => Ok(SurrogateKind::Pce),
         "rbf" => Ok(SurrogateKind::Rbf),
         "mlppinn" | "pinn" | "mlp" => Ok(SurrogateKind::MlpPinn),
-        _ => Err(format!(
-            "unknown surrogate_kind '{s}'; expected gp_matern52, pce, rbf, or mlp_pinn"
-        )),
+        _ => Err(format!("unknown surrogate_kind '{s}'; expected gp_matern52, pce, rbf, or mlp_pinn")),
     }
 }
 
@@ -437,19 +430,15 @@ fn req_str(o: &serde_json::Map<String, Json>, k: &str, ctx: &str) -> Result<Stri
 }
 
 fn req_num(o: &serde_json::Map<String, Json>, k: &str, ctx: &str) -> Result<f64, String> {
-    o.get(k)
-        .and_then(num_of)
-        .filter(|x| x.is_finite())
-        .ok_or_else(|| format!("{ctx}: '{k}' must be a finite number"))
+    o.get(k).and_then(num_of).filter(|x| x.is_finite()).ok_or_else(|| format!("{ctx}: '{k}' must be a finite number"))
 }
 
 fn opt_num(o: &serde_json::Map<String, Json>, k: &str) -> Result<Option<f64>, String> {
     match o.get(k).filter(|v| !v.is_null()) {
         None => Ok(None),
-        Some(v) => num_of(v)
-            .filter(|x| x.is_finite())
-            .map(Some)
-            .ok_or_else(|| format!("'{k}' must be a finite number")),
+        Some(v) => {
+            num_of(v).filter(|x| x.is_finite()).map(Some).ok_or_else(|| format!("'{k}' must be a finite number"))
+        }
     }
 }
 
@@ -463,11 +452,7 @@ fn parse_design_vars(v: &Json) -> Result<Vec<DesignVar>, String> {
         let unit = o.get("unit").and_then(|u| u.as_str()).unwrap_or("").trim().to_string();
         let initial = opt_num(o, "initial")?;
 
-        let kind_str = o
-            .get("kind")
-            .or_else(|| o.get("type"))
-            .and_then(|k| k.as_str())
-            .map(norm_key);
+        let kind_str = o.get("kind").or_else(|| o.get("type")).and_then(|k| k.as_str()).map(norm_key);
 
         let kind = match kind_str.as_deref() {
             Some("discrete") => {
@@ -476,7 +461,11 @@ fn parse_design_vars(v: &Json) -> Result<Vec<DesignVar>, String> {
                     .and_then(|x| x.as_array())
                     .ok_or_else(|| format!("{ctx}: discrete variable requires 'values' array"))?
                     .iter()
-                    .map(|x| num_of(x).filter(|n| n.is_finite()).ok_or_else(|| format!("{ctx}: discrete values must be finite numbers")))
+                    .map(|x| {
+                        num_of(x)
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| format!("{ctx}: discrete values must be finite numbers"))
+                    })
                     .collect::<Result<Vec<f64>, _>>()?;
                 VarKind::Discrete(vals)
             }
@@ -494,12 +483,18 @@ fn parse_design_vars(v: &Json) -> Result<Vec<DesignVar>, String> {
                 let log_scale = o.get("log_scale").and_then(bool_of).unwrap_or(false);
                 VarKind::Continuous { lo, hi, log_scale }
             }
-            Some(other) => return Err(format!("{ctx}: unknown kind '{other}'; expected continuous, integer, or discrete")),
+            Some(other) => {
+                return Err(format!("{ctx}: unknown kind '{other}'; expected continuous, integer, or discrete"));
+            }
             None => {
                 if let Some(vals) = o.get("values").and_then(|x| x.as_array()) {
                     let parsed = vals
                         .iter()
-                        .map(|x| num_of(x).filter(|n| n.is_finite()).ok_or_else(|| format!("{ctx}: discrete values must be finite numbers")))
+                        .map(|x| {
+                            num_of(x)
+                                .filter(|n| n.is_finite())
+                                .ok_or_else(|| format!("{ctx}: discrete values must be finite numbers"))
+                        })
                         .collect::<Result<Vec<f64>, _>>()?;
                     VarKind::Discrete(parsed)
                 } else {
@@ -531,7 +526,9 @@ fn parse_objectives(v: &Json) -> Result<Vec<Objective>, String> {
                 let t = req_num(o, "target", &ctx)?;
                 OptGoal::Target(t)
             }
-            Some(other) => return Err(format!("{ctx}: unknown goal '{other}'; expected minimize, maximize, or target")),
+            Some(other) => {
+                return Err(format!("{ctx}: unknown goal '{other}'; expected minimize, maximize, or target"));
+            }
         };
         let weight = opt_num(o, "weight")?.unwrap_or(1.0);
         if weight < 0.0 {
@@ -648,18 +645,18 @@ fn parse_distribution(v: &Json, ctx: &str) -> Result<Distribution, String> {
     let o = v.as_object().ok_or_else(|| format!("{ctx}.dist must be an object"))?;
     let (kind, body) = if let Some(t) = o.get("type").and_then(|x| x.as_str()) {
         (norm_key(t), o)
-    } else if o.len() == 1 {
-        let (k, inner) = o.iter().next().unwrap();
+    } else if o.len() == 1
+        && let Some((k, inner)) = o.iter().next()
+    {
         let inner_o = inner.as_object().ok_or_else(|| format!("{ctx}.dist.{k} must be an object"))?;
         (norm_key(k), inner_o)
     } else {
-        return Err(format!("{ctx}.dist requires 'type' (normal, truncated_normal, log_normal, uniform, triangular, weibull, beta, empirical)"));
+        return Err(format!(
+            "{ctx}.dist requires 'type' (normal, truncated_normal, log_normal, uniform, triangular, weibull, beta, empirical)"
+        ));
     };
     match kind.as_str() {
-        "normal" => Ok(Distribution::Normal {
-            mean: req_num(body, "mean", ctx)?,
-            std: req_num(body, "std", ctx)?,
-        }),
+        "normal" => Ok(Distribution::Normal { mean: req_num(body, "mean", ctx)?, std: req_num(body, "std", ctx)? }),
         "truncatednormal" => Ok(Distribution::TruncatedNormal {
             mean: req_num(body, "mean", ctx)?,
             std: req_num(body, "std", ctx)?,
@@ -670,19 +667,15 @@ fn parse_distribution(v: &Json, ctx: &str) -> Result<Distribution, String> {
             mu_ln: req_num(body, "mu_ln", ctx)?,
             sigma_ln: req_num(body, "sigma_ln", ctx)?,
         }),
-        "uniform" => Ok(Distribution::Uniform {
-            lo: req_num(body, "lo", ctx)?,
-            hi: req_num(body, "hi", ctx)?,
-        }),
+        "uniform" => Ok(Distribution::Uniform { lo: req_num(body, "lo", ctx)?, hi: req_num(body, "hi", ctx)? }),
         "triangular" => Ok(Distribution::Triangular {
             lo: req_num(body, "lo", ctx)?,
             mode: req_num(body, "mode", ctx)?,
             hi: req_num(body, "hi", ctx)?,
         }),
-        "weibull" => Ok(Distribution::Weibull {
-            shape: req_num(body, "shape", ctx)?,
-            scale: req_num(body, "scale", ctx)?,
-        }),
+        "weibull" => {
+            Ok(Distribution::Weibull { shape: req_num(body, "shape", ctx)?, scale: req_num(body, "scale", ctx)? })
+        }
         "beta" => Ok(Distribution::Beta {
             alpha: req_num(body, "alpha", ctx)?,
             beta: req_num(body, "beta", ctx)?,
@@ -695,13 +688,19 @@ fn parse_distribution(v: &Json, ctx: &str) -> Result<Distribution, String> {
                 .and_then(|x| x.as_array())
                 .ok_or_else(|| format!("{ctx}: empirical dist requires 'values' array"))?
                 .iter()
-                .map(|x| num_of(x).filter(|n| n.is_finite()).ok_or_else(|| format!("{ctx}: empirical values must be finite")))
+                .map(|x| {
+                    num_of(x).filter(|n| n.is_finite()).ok_or_else(|| format!("{ctx}: empirical values must be finite"))
+                })
                 .collect::<Result<Vec<f64>, _>>()?;
             let weights = match body.get("weights").and_then(|x| x.as_array()) {
                 None => Vec::new(),
                 Some(arr) => arr
                     .iter()
-                    .map(|x| num_of(x).filter(|n| n.is_finite()).ok_or_else(|| format!("{ctx}: empirical weights must be finite")))
+                    .map(|x| {
+                        num_of(x)
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| format!("{ctx}: empirical weights must be finite"))
+                    })
                     .collect::<Result<Vec<f64>, _>>()?,
             };
             Ok(Distribution::Empirical { values, weights })
@@ -736,7 +735,9 @@ fn parse_correlations(v: &Json) -> Result<CorrelationSpec, String> {
             }
             let a = pair[0].as_str().ok_or_else(|| format!("{ctx}[0] must be a string"))?.trim().to_string();
             let b = pair[1].as_str().ok_or_else(|| format!("{ctx}[1] must be a string"))?.trim().to_string();
-            let rho = num_of(&pair[2]).filter(|r| r.is_finite()).ok_or_else(|| format!("{ctx}[2] must be a finite number"))?;
+            let rho = num_of(&pair[2])
+                .filter(|r| r.is_finite())
+                .ok_or_else(|| format!("{ctx}[2] must be a finite number"))?;
             pairs.push((a, b, rho));
         } else if let Some(o) = item.as_object() {
             let a = req_str(o, "a", &ctx)?;
@@ -800,11 +801,8 @@ fn parse_mc_settings(v: &Json, mut cur: McSettings) -> Result<McSettings, String
         cur.seed = n as u64;
     }
     if let Some(arr) = o.get("tracked_channels").and_then(|x| x.as_array()) {
-        cur.tracked_channels = arr
-            .iter()
-            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-            .filter(|s| !s.is_empty())
-            .collect();
+        cur.tracked_channels =
+            arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
     }
     if let Some(w) = opt_num(o, "max_wall_s")? {
         if w <= 0.0 {
@@ -881,18 +879,14 @@ fn ensure_case_param(p: &mut Project, name: &str, val: f64, unit: &str) -> bool 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Quick Tools (run inside edit_tool)
+// Quick Tools (run inside acc.edit)
 // ---------------------------------------------------------------------------------------------
 
 fn define_optimization(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let replace = b_arg(a, "replace")?.unwrap_or(false);
     let create_missing = b_arg(a, "create_missing_params")?.unwrap_or(true);
 
-    let mut opt = if replace {
-        OptSetup::default()
-    } else {
-        c.project.opt.clone().unwrap_or_default()
-    };
+    let mut opt = if replace { OptSetup::default() } else { c.project.opt.clone().unwrap_or_default() };
 
     if let Some(v) = arg(a, "vars") {
         opt.vars = parse_design_vars(v)?;
@@ -944,10 +938,7 @@ fn define_optimization(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let val_errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(c.project)).collect();
     let mut val_warnings: Vec<String> = issues.iter().filter(|i| !i.error).map(|i| i.text(c.project)).collect();
     if !missing_params.is_empty() {
-        val_warnings.push(format!(
-            "missing CaseParams (create_missing_params=false): {}",
-            missing_params.join(", ")
-        ));
+        val_warnings.push(format!("missing CaseParams (create_missing_params=false): {}", missing_params.join(", ")));
     }
     if !unreferenced_vars.is_empty() {
         val_warnings.push(format!(
@@ -989,11 +980,7 @@ fn define_monte_carlo(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let replace = b_arg(a, "replace")?.unwrap_or(false);
     let create_missing = b_arg(a, "create_missing_params")?.unwrap_or(true);
 
-    let mut mc = if replace {
-        McSetup::default()
-    } else {
-        c.project.mc.clone().unwrap_or_default()
-    };
+    let mut mc = if replace { McSetup::default() } else { c.project.mc.clone().unwrap_or_default() };
 
     if let Some(v) = arg(a, "vars") {
         mc.vars = parse_uncertain_vars(v)?;
@@ -1041,10 +1028,7 @@ fn define_monte_carlo(c: &mut Ctx, a: &Json) -> Result<String, String> {
         val_warnings.push(cw);
     }
     if !missing_params.is_empty() {
-        val_warnings.push(format!(
-            "missing CaseParams (create_missing_params=false): {}",
-            missing_params.join(", ")
-        ));
+        val_warnings.push(format!("missing CaseParams (create_missing_params=false): {}", missing_params.join(", ")));
     }
 
     c.design_log.push(DesignLogEntry {
@@ -1094,11 +1078,8 @@ pub(super) fn train_surrogate(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicBo
     let snap = acc.edit(
         "train_surrogate snapshot",
         Box::new(move |c| {
-            let mut setup = c
-                .project
-                .opt
-                .clone()
-                .ok_or("no optimization setup (project.opt); call define_optimization first")?;
+            let mut setup =
+                c.project.opt.clone().ok_or("no optimization setup (project.opt); call define_optimization first")?;
             let opt_res = c
                 .opt_result
                 .as_ref()
@@ -1121,9 +1102,7 @@ pub(super) fn train_surrogate(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicBo
             }
 
             let mut verified_archive = opt_res.clone();
-            verified_archive
-                .candidates
-                .retain(|cand| cand.verified && matches!(cand.status, EvalStatus::Ok));
+            verified_archive.candidates.retain(|cand| cand.verified && matches!(cand.status, EvalStatus::Ok));
             if verified_archive.candidates.len() < 2 {
                 return Err(format!(
                     "need at least 2 verified successful candidates to train a surrogate (found {})",
@@ -1140,16 +1119,8 @@ pub(super) fn train_surrogate(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicBo
     let n_train_pts = verified_archive.candidates.len();
     let kind_str = format!("{:?}", setup.settings.surrogate.kind);
 
-    let min_q2 = diags
-        .iter()
-        .map(|d| d.q2_loo)
-        .filter(|q| q.is_finite())
-        .fold(f64::INFINITY, f64::min);
-    let q2_str = if min_q2.is_finite() {
-        format!("{min_q2:.3}")
-    } else {
-        "n/a".into()
-    };
+    let min_q2 = diags.iter().map(|d| d.q2_loo).filter(|q| q.is_finite()).fold(f64::INFINITY, f64::min);
+    let q2_str = if min_q2.is_finite() { format!("{min_q2:.3}") } else { "n/a".into() };
 
     let mut keys = Vec::with_capacity(obj_surrs.len() + con_surrs.len());
     for m in 0..obj_surrs.len() {
@@ -1208,15 +1179,16 @@ pub(super) fn screen_surrogate(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicB
     let top_k = u_arg(a, "top_k")?.unwrap_or(8).clamp(1, 50);
     let seed_arg = u_arg(a, "seed")?.map(|x| x as u64);
 
-    let (tx_snap, rx_snap) = std::sync::mpsc::channel::<(OptSetup, Vec<crate::opt::surrogate::SurrogateModel>, Vec<crate::opt::surrogate::SurrogateModel>)>();
+    let (tx_snap, rx_snap) = std::sync::mpsc::channel::<(
+        OptSetup,
+        Vec<crate::opt::surrogate::SurrogateModel>,
+        Vec<crate::opt::surrogate::SurrogateModel>,
+    )>();
     acc.edit(
         "screen_surrogate snapshot",
         Box::new(move |c| {
-            let setup = c
-                .project
-                .opt
-                .clone()
-                .ok_or("no optimization setup (project.opt); call define_optimization first")?;
+            let setup =
+                c.project.opt.clone().ok_or("no optimization setup (project.opt); call define_optimization first")?;
             if setup.objectives.is_empty() {
                 return Err("screen_surrogate requires at least one objective in project.opt".into());
             }
@@ -1245,9 +1217,8 @@ pub(super) fn screen_surrogate(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicB
             Ok(Json::Null)
         }),
     )?;
-    let (setup, obj_surrs, con_surrs) = rx_snap
-        .recv()
-        .map_err(|_| "screen_surrogate failed to snapshot surrogates".to_string())?;
+    let (setup, obj_surrs, con_surrs) =
+        rx_snap.recv().map_err(|_| "screen_surrogate failed to snapshot surrogates".to_string())?;
     let codec = DomainCodec::new(setup.vars.clone())?;
     let seed = seed_arg.unwrap_or(setup.settings.seed);
 
@@ -1303,11 +1274,8 @@ fn get_design_space_summary(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let include_log = b_arg(a, "include_log")?.unwrap_or(true);
 
     let opt_json = if let Some(opt) = c.opt_result.as_ref() {
-        let mut indices: Vec<usize> = if pareto_only {
-            opt.pareto_indices.clone()
-        } else {
-            (0..opt.candidates.len()).collect()
-        };
+        let mut indices: Vec<usize> =
+            if pareto_only { opt.pareto_indices.clone() } else { (0..opt.candidates.len()).collect() };
         if feasible_only {
             indices.retain(|&i| opt.candidates.get(i).is_some_and(|x| x.feasible));
         }
@@ -1345,11 +1313,7 @@ fn get_design_space_summary(c: &mut Ctx, a: &Json) -> Result<String, String> {
         Json::Null
     };
 
-    let mc_json = if include_mc && let Some(mc) = c.mc_result.as_ref() {
-        mc_summary_json(mc)
-    } else {
-        Json::Null
-    };
+    let mc_json = if include_mc && let Some(mc) = c.mc_result.as_ref() { mc_summary_json(mc) } else { Json::Null };
 
     let log_json: Vec<Json> = if include_log {
         c.design_log
@@ -1387,12 +1351,8 @@ fn get_design_space_summary(c: &mut Ctx, a: &Json) -> Result<String, String> {
     // Shrink nested candidate/stats/log arrays cleanly if large
     let mut cands_truncated = false;
     while serde_json::to_string(&root).map(|s| s.len()).unwrap_or(0) > MAX_JSON_OUT {
-        let cand_len = root
-            .get("opt")
-            .and_then(|v| v.get("candidates"))
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+        let cand_len =
+            root.get("opt").and_then(|v| v.get("candidates")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
         if cand_len > 0 {
             if let Some(arr) = root
                 .get_mut("opt")
@@ -1424,9 +1384,7 @@ fn get_design_space_summary(c: &mut Ctx, a: &Json) -> Result<String, String> {
         }
         break;
     }
-    if cands_truncated
-        && let Some(opt_obj) = root.get_mut("opt").and_then(|v| v.as_object_mut())
-    {
+    if cands_truncated && let Some(opt_obj) = root.get_mut("opt").and_then(|v| v.as_object_mut()) {
         opt_obj.insert("candidates_truncated".into(), Json::Bool(true));
     }
     json_bounded(root, &["design_log"])
@@ -1440,10 +1398,8 @@ fn apply_design(c: &mut Ctx, a: &Json) -> Result<String, String> {
     }
 
     let (cand_id_opt, params, cand_verified) = if let Some(cid) = u_arg(a, "candidate_id")? {
-        let opt_res = c
-            .opt_result
-            .as_ref()
-            .ok_or("no opt_result yet; run_doe, run_optimization, or promote_and_verify first")?;
+        let opt_res =
+            c.opt_result.as_ref().ok_or("no opt_result yet; run_doe, run_optimization, or promote_and_verify first")?;
         let cand = opt_res
             .candidates
             .iter()
@@ -1454,18 +1410,16 @@ fn apply_design(c: &mut Ctx, a: &Json) -> Result<String, String> {
         let arr = pv.as_array().ok_or("'params' must be an array of numbers")?;
         let parsed = arr
             .iter()
-            .map(|x| num_of(x).filter(|n| n.is_finite()).ok_or_else(|| "'params' entries must be finite numbers".to_string()))
+            .map(|x| {
+                num_of(x).filter(|n| n.is_finite()).ok_or_else(|| "'params' entries must be finite numbers".to_string())
+            })
             .collect::<Result<Vec<f64>, _>>()?;
         let matched = c.opt_result.as_ref().and_then(|res| {
             res.candidates.iter().find(|cand| {
                 cand.verified
                     && matches!(cand.status, EvalStatus::Ok)
                     && cand.params.len() == parsed.len()
-                    && cand
-                        .params
-                        .iter()
-                        .zip(parsed.iter())
-                        .all(|(x, y)| (x - y).abs() <= 1e-9 * x.abs().max(1.0))
+                    && cand.params.iter().zip(parsed.iter()).all(|(x, y)| (x - y).abs() <= 1e-9 * x.abs().max(1.0))
             })
         });
         (matched.map(|m| m.id), parsed, matched.is_some())
@@ -1482,10 +1436,7 @@ fn apply_design(c: &mut Ctx, a: &Json) -> Result<String, String> {
     }
 
     let (var_names, var_units): (Vec<String>, Vec<String>) = if let Some(opt) = c.project.opt.as_ref() {
-        (
-            opt.vars.iter().map(|v| v.param.clone()).collect(),
-            opt.vars.iter().map(|v| v.unit.clone()).collect(),
-        )
+        (opt.vars.iter().map(|v| v.param.clone()).collect(), opt.vars.iter().map(|v| v.unit.clone()).collect())
     } else if let Some(res) = c.opt_result.as_ref() {
         (res.var_names.clone(), res.var_units.clone())
     } else {
@@ -1515,12 +1466,12 @@ fn apply_design(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let ci = if mode == "add_case" {
         c.project.cases.add_case();
         let idx = c.project.cases.cases.len() - 1;
-        let base_name = s_arg(a, "case_name")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| match cand_id_opt {
-                Some(id) => format!("Opt #{id}"),
-                None => "Opt design".into(),
+        let base_name =
+            s_arg(a, "case_name").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                match cand_id_opt {
+                    Some(id) => format!("Opt #{id}"),
+                    None => "Opt design".into(),
+                }
             });
         let mut name = base_name.clone();
         let mut suffix = 2usize;
@@ -1533,10 +1484,7 @@ fn apply_design(c: &mut Ctx, a: &Json) -> Result<String, String> {
     } else {
         let idx = u_arg(a, "case")?.unwrap_or(0);
         if idx >= c.project.cases.cases.len() {
-            return Err(format!(
-                "no case {idx} (cases 0..{})",
-                c.project.cases.cases.len() - 1
-            ));
+            return Err(format!("no case {idx} (cases 0..{})", c.project.cases.cases.len() - 1));
         }
         idx
     };
@@ -1612,10 +1560,8 @@ pub(super) fn run_doe(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> R
         }
         setup.settings.doe_samples = n.min(HARD_CAP_DOE_SAMPLES);
     } else if setup.settings.doe_samples > HARD_CAP_DOE_SAMPLES {
-        clamped_note = Some(format!(
-            "doe_samples clamped from {} to {HARD_CAP_DOE_SAMPLES}",
-            setup.settings.doe_samples
-        ));
+        clamped_note =
+            Some(format!("doe_samples clamped from {} to {HARD_CAP_DOE_SAMPLES}", setup.settings.doe_samples));
         setup.settings.doe_samples = HARD_CAP_DOE_SAMPLES;
     }
     // Ensure max_evals doesn't silently cut doe_samples below requested DOE size
@@ -1778,11 +1724,7 @@ pub(super) fn run_monte_carlo(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
         setup.settings.max_wall_s = setup.settings.max_wall_s.min(HARD_CAP_WALL_S);
     }
 
-    let mc_cap = if setup.settings.use_surrogate {
-        HARD_CAP_MC_SURROGATE
-    } else {
-        HARD_CAP_MC_DIRECT
-    };
+    let mc_cap = if setup.settings.use_surrogate { HARD_CAP_MC_SURROGATE } else { HARD_CAP_MC_DIRECT };
     if let Some(n) = u_arg(a, "n_samples")? {
         if n == 0 {
             return Err("'n_samples' must be >= 1".into());
@@ -1920,7 +1862,8 @@ fn define_random_field(_c: &mut Ctx, a: &Json) -> Result<String, String> {
         .map_err(|_| "'kernel' must be exponential | squared_exponential | matern32 | matern52".to_string())?;
     let prefix = s_arg(a, "prefix").unwrap_or("xi");
     let dom = FieldDomain::line(length, cells)?;
-    let mut spec = RandomFieldSpec::new(kernel, corr_length, FieldMarginal::Translated(lognormal_from_mean_cov(mean, cov)));
+    let mut spec =
+        RandomFieldSpec::new(kernel, corr_length, FieldMarginal::Translated(lognormal_from_mean_cov(mean, cov)));
     spec.kl = KlSettings {
         max_modes: u_arg(a, "modes")?.unwrap_or(8).max(1),
         variance_fraction: f_arg(a, "variance_fraction")?.unwrap_or(0.95),
@@ -1973,7 +1916,11 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
                 row.as_array()
                     .ok_or_else(|| "each entry in 'designs' must be an array of numbers".to_string())?
                     .iter()
-                    .map(|x| num_of(x).filter(|n| n.is_finite()).ok_or_else(|| "design values must be finite numbers".to_string()))
+                    .map(|x| {
+                        num_of(x)
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| "design values must be finite numbers".to_string())
+                    })
                     .collect::<Result<Vec<f64>, _>>()
             })
             .collect::<Result<Vec<Vec<f64>>, _>>()?,
@@ -1994,30 +1941,23 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
         "promote_and_verify",
         Box::new(move |c| {
             let root = crate::subassembly::rooted(c.project).into_owned();
-            let setup = root
-                .opt
-                .as_ref()
-                .ok_or("no optimization setup (project.opt); call define_optimization first")?;
+            let setup =
+                root.opt.as_ref().ok_or("no optimization setup (project.opt); call define_optimization first")?;
             let dim = setup.vars.len();
             if dim == 0 {
                 return Err("optimization setup has no design variables".into());
             }
             let mut items: Vec<(Option<usize>, Vec<f64>)> = Vec::new();
             for &cid in &req_ids_c {
-                let opt_res = c
-                    .opt_result
-                    .as_ref()
-                    .ok_or("no opt_result yet; pass 'designs' or run DOE/optimization first")?;
+                let opt_res =
+                    c.opt_result.as_ref().ok_or("no opt_result yet; pass 'designs' or run DOE/optimization first")?;
                 let cand = opt_res
                     .candidates
                     .iter()
                     .find(|x| x.id == cid)
                     .ok_or_else(|| format!("candidate_id #{cid} not found in opt_result"))?;
                 if cand.params.len() != dim {
-                    return Err(format!(
-                        "candidate #{cid} has {} params, expected {dim}",
-                        cand.params.len()
-                    ));
+                    return Err(format!("candidate #{cid} has {} params, expected {dim}", cand.params.len()));
                 }
                 items.push((Some(cid), cand.params.clone()));
             }
@@ -2027,11 +1967,7 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
                 }
                 items.push((None, d.clone()));
             }
-            let next_id = c
-                .opt_result
-                .as_ref()
-                .and_then(|r| r.candidates.iter().map(|x| x.id + 1).max())
-                .unwrap_or(0);
+            let next_id = c.opt_result.as_ref().and_then(|r| r.candidates.iter().map(|x| x.id + 1).max()).unwrap_or(0);
             Ok(json!({
                 "project": root,
                 "items": items,
@@ -2041,14 +1977,12 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
     )?;
 
     let project: Project = serde_json::from_value(snap["project"].clone()).map_err(|e| e.to_string())?;
-    let items: Vec<(Option<usize>, Vec<f64>)> = serde_json::from_value(snap["items"].clone()).map_err(|e| e.to_string())?;
+    let items: Vec<(Option<usize>, Vec<f64>)> =
+        serde_json::from_value(snap["items"].clone()).map_err(|e| e.to_string())?;
     let mut next_id = snap["next_id"].as_u64().unwrap_or(0) as usize;
 
     validate_project_for_run(&project)?;
-    let setup = project
-        .opt
-        .clone()
-        .ok_or("no optimization setup (project.opt)")?;
+    let setup = project.opt.clone().ok_or("no optimization setup (project.opt)")?;
     let codec = DomainCodec::new(setup.vars.clone())?;
 
     let mode = if full_mode { EvalMode::Full } else { EvalMode::KpiOnly };
@@ -2064,11 +1998,7 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
             }
         };
         let overrides = build_design_overrides(&project, &codec, &phys);
-        reqs.push(EvalRequest {
-            id: cid,
-            overrides,
-            mode,
-        });
+        reqs.push(EvalRequest { id: cid, overrides, mode });
         assigned_ids.push((is_existing, cid, phys));
     }
 
@@ -2080,14 +2010,8 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
             continue;
         }
         let (_, cid, ref phys) = assigned_ids[k];
-        let cand = eval_case_kpis(
-            cid,
-            phys.clone(),
-            &reqs[k].overrides,
-            &out.result,
-            &setup.objectives,
-            &setup.constraints,
-        );
+        let cand =
+            eval_case_kpis(cid, phys.clone(), &reqs[k].overrides, &out.result, &setup.objectives, &setup.constraints);
         if full_mode {
             let mut cr = out.result;
             cr.case = full_results.len();
@@ -2097,16 +2021,12 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
         verified_cands.push((assigned_ids[k].0, cand));
     }
 
-    let is_rdo = setup.settings.rdo_sigma_weight > 0.0
-        && project.mc.as_ref().is_some_and(|mc| !mc.vars.is_empty());
+    let is_rdo = setup.settings.rdo_sigma_weight > 0.0 && project.mc.as_ref().is_some_and(|mc| !mc.vars.is_empty());
     let rdo_warning = is_rdo.then(|| {
         "RDO is active (rdo_sigma_weight > 0); nominal single-run verification was returned without overwriting RDO-scored archive objectives".to_string()
     });
 
-    let n_verified = verified_cands
-        .iter()
-        .filter(|(_, c)| c.verified && matches!(c.status, EvalStatus::Ok))
-        .count();
+    let n_verified = verified_cands.iter().filter(|(_, c)| c.verified && matches!(c.status, EvalStatus::Ok)).count();
     let n_failed = verified_cands.len().saturating_sub(n_verified);
     let resp_cands: Vec<Json> = verified_cands.iter().map(|(_, c)| candidate_json(c)).collect();
 
@@ -2128,9 +2048,7 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
             });
             if !is_rdo {
                 for (is_existing, cand) in verified_cands {
-                    if is_existing
-                        && let Some(slot) = res.candidates.iter_mut().find(|x| x.id == cand.id)
-                    {
+                    if is_existing && let Some(slot) = res.candidates.iter_mut().find(|x| x.id == cand.id) {
                         *slot = cand;
                     } else {
                         res.candidates.push(cand);
@@ -2150,12 +2068,8 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
                     n_verified + n_failed
                 ),
             };
-            let entry = DesignLogEntry {
-                timestamp: wall_clock(),
-                stage: "Verify".into(),
-                summary,
-                verified: n_verified > 0,
-            };
+            let entry =
+                DesignLogEntry { timestamp: wall_clock(), stage: "Verify".into(), summary, verified: n_verified > 0 };
             res.log.push(entry.clone());
             c.design_log.push(entry);
             *c.opt_result = Some(res);
@@ -2198,10 +2112,7 @@ fn snapshot_project_and_opt(acc: &dyn Access, label: &str) -> Result<(Project, O
         }),
     )?;
     let project: Project = serde_json::from_value(snap).map_err(|e| e.to_string())?;
-    let setup = project
-        .opt
-        .clone()
-        .ok_or("no optimization setup (project.opt); call define_optimization first")?;
+    let setup = project.opt.clone().ok_or("no optimization setup (project.opt); call define_optimization first")?;
     Ok((project, setup))
 }
 
@@ -2217,30 +2128,18 @@ fn snapshot_project_and_mc(acc: &dyn Access, label: &str) -> Result<(Project, Mc
         }),
     )?;
     let project: Project = serde_json::from_value(snap).map_err(|e| e.to_string())?;
-    let setup = project
-        .mc
-        .clone()
-        .ok_or("no Monte Carlo setup (project.mc); call define_monte_carlo first")?;
+    let setup = project.mc.clone().ok_or("no Monte Carlo setup (project.mc); call define_monte_carlo first")?;
     Ok((project, setup))
 }
 
 fn validate_project_for_run(project: &Project) -> Result<(), String> {
     let issues = crate::subassembly::validate(project);
-    let errors: Vec<String> = issues
-        .iter()
-        .filter(|i| i.error)
-        .map(|i| i.text(project))
-        .collect();
+    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(project)).collect();
     if !errors.is_empty() {
         return Err(format!(
             "cannot run: {} model error(s):\n{}",
             errors.len(),
-            errors
-                .iter()
-                .take(15)
-                .map(|e| format!("  {e}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            errors.iter().take(15).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
         ));
     }
     Ok(())
@@ -2248,13 +2147,8 @@ fn validate_project_for_run(project: &Project) -> Result<(), String> {
 
 fn convert_to_case_param_unit(project: &Project, param: &str, src_unit: &str, val: f64) -> (f64, String) {
     let from = src_unit.trim();
-    let dst = project
-        .cases
-        .params
-        .iter()
-        .find(|p| p.name == param)
-        .map(|p| p.unit.trim().to_string())
-        .unwrap_or_default();
+    let dst =
+        project.cases.params.iter().find(|p| p.name == param).map(|p| p.unit.trim().to_string()).unwrap_or_default();
     if from.is_empty() {
         return (val, dst);
     }
@@ -2304,11 +2198,7 @@ fn doe_summary_json(res: &OptimizationResult, top_k: usize, clamped_note: Option
                 sa.total_cmp(&sb)
             })
     });
-    let top: Vec<Json> = ranked
-        .into_iter()
-        .take(top_k)
-        .map(|i| candidate_json(&res.candidates[i]))
-        .collect();
+    let top: Vec<Json> = ranked.into_iter().take(top_k).map(|i| candidate_json(&res.candidates[i])).collect();
     let mut out = json!({
         "method": res.method_used,
         "var_names": res.var_names,
@@ -2333,19 +2223,11 @@ fn doe_summary_json(res: &OptimizationResult, top_k: usize, clamped_note: Option
 fn opt_summary_json(res: &OptimizationResult, top_k: usize) -> Json {
     let n_evaluated = res.candidates.len();
     let n_feasible = res.candidates.iter().filter(|c| c.feasible).count();
-    let pareto_front: Vec<Json> = res
-        .pareto_indices
-        .iter()
-        .take(top_k)
-        .filter_map(|&i| res.candidates.get(i).map(candidate_json))
-        .collect();
+    let pareto_front: Vec<Json> =
+        res.pareto_indices.iter().take(top_k).filter_map(|&i| res.candidates.get(i).map(candidate_json)).collect();
     let conv_len = res.convergence.len();
-    let conv_tail: Vec<Json> = res
-        .convergence
-        .iter()
-        .skip(conv_len.saturating_sub(10))
-        .map(|(id, val)| json!([id, val]))
-        .collect();
+    let conv_tail: Vec<Json> =
+        res.convergence.iter().skip(conv_len.saturating_sub(10)).map(|(id, val)| json!([id, val])).collect();
     json!({
         "method_used": res.method_used,
         "var_names": res.var_names,

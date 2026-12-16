@@ -7,28 +7,123 @@ use std::f32::consts::PI;
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
     // 0D power train
-    Icon("flywheel"), Icon("torsion_spring"), Icon("gear_spring"), Icon("gear"), Icon("gearbox"), Icon("clutch"), Icon("freewheel"), Icon("brake_disc"),
-    Icon("speed_motor"), Icon("angle_motor"), Icon("engine_piston"), Icon("planetary"), Icon("torque_converter"), Icon("hydraulic_cylinder"),
-    Icon("shaft_body"), Icon("shaft_body_trans"), Icon("shaft_ground"), Icon("torque_source"), Icon("applied_torque"),
+    Icon("flywheel"),
+    Icon("torsion_spring"),
+    Icon("gear_spring"),
+    Icon("gear"),
+    Icon("gearbox"),
+    Icon("clutch"),
+    Icon("freewheel"),
+    Icon("brake_disc"),
+    Icon("speed_motor"),
+    Icon("angle_motor"),
+    Icon("engine_piston"),
+    Icon("planetary"),
+    Icon("torque_converter"),
+    Icon("hydraulic_cylinder"),
+    Icon("shaft_body"),
+    Icon("shaft_body_trans"),
+    Icon("shaft_ground"),
+    Icon("torque_source"),
+    Icon("applied_torque"),
     // 1D / 2D parts
-    Icon("fe_line"), Icon("beam_sleeve"), Icon("slope_clamp"), Icon("beam_stress"), Icon("fe_shell"), Icon("pressure"),
+    Icon("fe_line"),
+    Icon("beam_sleeve"),
+    Icon("slope_clamp"),
+    Icon("beam_stress"),
+    Icon("fe_shell"),
+    Icon("pressure"),
     // 3D bodies
-    Icon("body"), Icon("particles"), Icon("granular"), Icon("fe_solid"), Icon("peri_solid"),
+    Icon("body"),
+    Icon("particles"),
+    Icon("granular"),
+    Icon("fe_solid"),
+    Icon("peri_solid"),
     // joints and connections
-    Icon("revolute"), Icon("spherical"), Icon("prismatic"), Icon("cylindrical"), Icon("universal"), Icon("fixed_joint"), Icon("planar"), Icon("parallel_axes"),
-    Icon("orthogonal_axes"), Icon("distance_z"), Icon("point_line"), Icon("point_plane"), Icon("oldham"), Icon("rev_prismatic"), Icon("align"), Icon("triad"),
-    Icon("rev_sph"), Icon("rev_trans"), Icon("rod"), Icon("spring_damper"), Icon("rotary_spring"), Icon("bushing"), Icon("gear_pair"), Icon("pulley"),
-    Icon("screw"), Icon("rack_pinion"), Icon("motor_m"), Icon("linear_motor"), Icon("joint_brake"), Icon("clearance"), Icon("linear_actuator"),
-    Icon("point_spline"), Icon("trajectory"), Icon("driveline_motor"), Icon("driveline_linear_motor"), Icon("node_tie"), Icon("node_rigid"),
+    Icon("revolute"),
+    Icon("spherical"),
+    Icon("prismatic"),
+    Icon("cylindrical"),
+    Icon("universal"),
+    Icon("fixed_joint"),
+    Icon("planar"),
+    Icon("parallel_axes"),
+    Icon("orthogonal_axes"),
+    Icon("distance_z"),
+    Icon("point_line"),
+    Icon("point_plane"),
+    Icon("oldham"),
+    Icon("rev_prismatic"),
+    Icon("align"),
+    Icon("triad"),
+    Icon("rev_sph"),
+    Icon("rev_trans"),
+    Icon("rod"),
+    Icon("spring_damper"),
+    Icon("rotary_spring"),
+    Icon("bushing"),
+    Icon("gear_pair"),
+    Icon("pulley"),
+    Icon("screw"),
+    Icon("rack_pinion"),
+    Icon("motor_m"),
+    Icon("linear_motor"),
+    Icon("joint_brake"),
+    Icon("clearance"),
+    Icon("linear_actuator"),
+    Icon("point_spline"),
+    Icon("trajectory"),
+    Icon("driveline_motor"),
+    Icon("driveline_linear_motor"),
+    Icon("node_tie"),
+    Icon("node_rigid"),
     // boundary conditions and loads
-    Icon("ground"), Icon("floor"), Icon("heightfield"), Icon("conveyor"), Icon("fixed_support"), Icon("prescribed_motion"), Icon("force"), Icon("thermometer_bc"),
-    Icon("heat_flux"), Icon("convection_wall"), Icon("radiation_sun"), Icon("flame"), Icon("voltage_bolt"), Icon("space_charge"), Icon("surface_charge"), Icon("dielectric_region"), Icon("feeder"), Icon("weight"), Icon("added_mass"),
+    Icon("ground"),
+    Icon("floor"),
+    Icon("heightfield"),
+    Icon("conveyor"),
+    Icon("fixed_support"),
+    Icon("prescribed_motion"),
+    Icon("force"),
+    Icon("thermometer_bc"),
+    Icon("heat_flux"),
+    Icon("convection_wall"),
+    Icon("radiation_sun"),
+    Icon("flame"),
+    Icon("voltage_bolt"),
+    Icon("space_charge"),
+    Icon("surface_charge"),
+    Icon("dielectric_region"),
+    Icon("feeder"),
+    Icon("weight"),
+    Icon("added_mass"),
     // analysis and acoustics
-    Icon("point_probe"), Icon("relative_probe"), Icon("energy_probe"), Icon("speaker_waves"), Icon("ac_domain"), Icon("ac_obstacle"), Icon("ac_wall"),
-    Icon("ac_source"), Icon("plane_wave"), Icon("microphone"), Icon("vibro_cavity"),
+    Icon("point_probe"),
+    Icon("relative_probe"),
+    Icon("energy_probe"),
+    Icon("speaker_waves"),
+    Icon("ac_domain"),
+    Icon("ac_obstacle"),
+    Icon("ac_wall"),
+    Icon("ac_source"),
+    Icon("plane_wave"),
+    Icon("microphone"),
+    Icon("vibro_cavity"),
     // vehicles
-    Icon("car"), Icon("vehicle_json"), Icon("car_custom"), Icon("tank"), Icon("terrain"), Icon("steering_wheel"), Icon("chassis"), Icon("axle"),
-    Icon("steering_rack"), Icon("driveline"), Icon("engine_block"), Icon("shifter"), Icon("tire"), Icon("stopwatch"),
+    Icon("car"),
+    Icon("vehicle_json"),
+    Icon("car_custom"),
+    Icon("tank"),
+    Icon("terrain"),
+    Icon("steering_wheel"),
+    Icon("chassis"),
+    Icon("axle"),
+    Icon("steering_rack"),
+    Icon("driveline"),
+    Icon("engine_block"),
+    Icon("shifter"),
+    Icon("tire"),
+    Icon("stopwatch"),
 ];
 
 /// Icon of each component kind of this module.
@@ -252,14 +347,31 @@ fn vwave(p: &mut Pen, x: f32, y0: f32, y1: f32, amp: f32, periods: f32) {
 /// Side view of a car scaled by `s` and moved to (ox, oy).
 fn car_shape(p: &mut Pen, s: f32, ox: f32, oy: f32) {
     let t = |x: f32, y: f32| -> P { [ox + x * s, oy + y * s] };
-    p.poly(&[t(4.4, 17.0), t(2.5, 17.0), t(2.5, 12.5), t(7.0, 11.0), t(10.0, 7.0), t(15.0, 7.0), t(18.0, 11.0), t(21.5, 12.5), t(21.5, 17.0), t(19.6, 17.0)]);
+    p.poly(&[
+        t(4.4, 17.0),
+        t(2.5, 17.0),
+        t(2.5, 12.5),
+        t(7.0, 11.0),
+        t(10.0, 7.0),
+        t(15.0, 7.0),
+        t(18.0, 11.0),
+        t(21.5, 12.5),
+        t(21.5, 17.0),
+        t(19.6, 17.0),
+    ]);
     p.line(t(9.6, 17.0), t(14.4, 17.0));
     p.circle(t(7.0, 17.0), 2.6 * s);
     p.circle(t(17.0, 17.0), 2.6 * s);
 }
 
 fn m_letter(p: &mut Pen, c: P, w: f32, h: f32) {
-    p.poly(&[[c[0] - w, c[1] + h], [c[0] - w, c[1] - h], [c[0], c[1] + 0.2 * h], [c[0] + w, c[1] - h], [c[0] + w, c[1] + h]]);
+    p.poly(&[
+        [c[0] - w, c[1] + h],
+        [c[0] - w, c[1] - h],
+        [c[0], c[1] + 0.2 * h],
+        [c[0] + w, c[1] - h],
+        [c[0] + w, c[1] + h],
+    ]);
 }
 
 /// Block riding on a rail (block bottom on the rail line).
@@ -321,7 +433,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.arc(c, 5.2, 120.0, 240.0);
             p.dot(c, 1.5);
         }
-
 
         "speed_motor" => {
             p.circle([12.0, 12.0], 9.0);
@@ -442,7 +553,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([12.0, 14.8], [12.0, 18.0]);
         }
 
-
         "particles" => {
             for (x, y) in [(7.0, 7.0), (16.5, 6.0), (12.5, 12.5), (5.5, 17.0), (18.5, 17.0)] {
                 p.circle([x, y], 2.4);
@@ -482,7 +592,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([12.0, 8.8], [12.0, 2.5]);
         }
 
-
         "spherical" => {
             p.line([2.0, 12.0], [5.5, 12.0]);
             p.circle([9.0, 12.0], 3.5);
@@ -510,7 +619,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([15.2, 10.8], [22.0, 8.5]);
             p.line([12.0, 5.0], [12.0, 19.0]);
         }
-
 
         "fixed_joint" => {
             p.rect(2.5, 7.0, 12.0, 17.0, 1.0);
@@ -702,8 +810,6 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             }
         }
 
-
-
         // ----- boundary conditions and loads -----
         "ground" => {
             p.line([12.0, 4.5], [12.0, 13.5]);
@@ -882,7 +988,17 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         // ----- vehicles -----
         "car" => car_shape(p, 1.0, 0.0, 0.0),
         "vehicle_json" => {
-            p.poly(&[[14.0, 3.0], [6.0, 3.0], [5.0, 4.0], [5.0, 20.0], [6.0, 21.0], [18.0, 21.0], [19.0, 20.0], [19.0, 8.0], [14.0, 3.0]]);
+            p.poly(&[
+                [14.0, 3.0],
+                [6.0, 3.0],
+                [5.0, 4.0],
+                [5.0, 20.0],
+                [6.0, 21.0],
+                [18.0, 21.0],
+                [19.0, 20.0],
+                [19.0, 8.0],
+                [14.0, 3.0],
+            ]);
             p.poly(&[[14.0, 3.0], [14.0, 8.0], [19.0, 8.0]]);
             // braces
             p.poly(&[[10.5, 11.0], [9.0, 11.5], [9.0, 14.0], [8.0, 15.0], [9.0, 16.0], [9.0, 18.5], [10.5, 19.0]]);
@@ -940,7 +1056,20 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
 
         "engine_block" => {
-            p.closed(&[[4.0, 10.0], [7.0, 10.0], [7.0, 6.5], [16.0, 6.5], [16.0, 10.0], [19.0, 10.0], [19.0, 12.0], [21.5, 12.0], [21.5, 17.0], [19.0, 17.0], [19.0, 19.0], [4.0, 19.0]]);
+            p.closed(&[
+                [4.0, 10.0],
+                [7.0, 10.0],
+                [7.0, 6.5],
+                [16.0, 6.5],
+                [16.0, 10.0],
+                [19.0, 10.0],
+                [19.0, 12.0],
+                [21.5, 12.0],
+                [21.5, 17.0],
+                [19.0, 17.0],
+                [19.0, 19.0],
+                [4.0, 19.0],
+            ]);
             p.line([10.0, 6.5], [10.0, 3.5]);
             p.line([13.0, 6.5], [13.0, 3.5]);
         }

@@ -17,15 +17,13 @@
 #![cfg(feature = "gui")]
 
 use super::theme as app_theme;
-use super::viewkit::{fmt2, fmt_time, theme};
+use super::viewkit::{fmt_time, fmt2, theme};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use omp::model::{Component, Project, Value};
 use omp::plc::{
-    IoBinding, IoDir, LadderCoil, LadderElement, LadderProgram, SfcProgram, parse_io_map_param,
-    parse_ladder, parse_sfc,
+    IoBinding, IoDir, LadderCoil, LadderElement, LadderProgram, SfcProgram, parse_io_map_param, parse_ladder, parse_sfc,
 };
 use omp::run::CaseResult;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,10 +38,8 @@ pub fn has_data(r: &CaseResult) -> bool {
     for ch in &r.channels {
         if ch.name == "safety_ok" {
             comps_with_safety.insert(ch.comp.as_str());
-        } else if matches!(
-            ch.name.as_str(),
-            "rung_mask" | "active_sfc_step" | "scan_overruns" | "scan_count"
-        ) || ch.name.starts_with("io:")
+        } else if matches!(ch.name.as_str(), "rung_mask" | "active_sfc_step" | "scan_overruns" | "scan_count")
+            || ch.name.starts_with("io:")
         {
             comps_with_plc_diag.insert(ch.comp.as_str());
         }
@@ -62,12 +58,7 @@ pub enum PlcSubTab {
 }
 
 impl PlcSubTab {
-    pub const ALL: [PlcSubTab; 4] = [
-        PlcSubTab::Overview,
-        PlcSubTab::Ladder,
-        PlcSubTab::Sfc,
-        PlcSubTab::IoTable,
-    ];
+    pub const ALL: [PlcSubTab; 4] = [PlcSubTab::Overview, PlcSubTab::Ladder, PlcSubTab::Sfc, PlcSubTab::IoTable];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -102,22 +93,16 @@ fn collect_plc_groups(r: &CaseResult) -> Vec<PlcChannelGroup> {
     for (idx, ch) in r.channels.iter().enumerate() {
         let is_plc_ch = matches!(
             ch.name.as_str(),
-            "safety_ok"
-                | "active_sfc_step"
-                | "rung_mask"
-                | "scan_count"
-                | "scan_overruns"
-                | "scan_time_ms"
+            "safety_ok" | "active_sfc_step" | "rung_mask" | "scan_count" | "scan_overruns" | "scan_time_ms"
         ) || ch.name.starts_with("io:")
             || ch.name.starts_with("tmr:")
             || ch.name.starts_with("cnt:");
         if !is_plc_ch {
             continue;
         }
-        let g = map.entry(ch.comp.clone()).or_insert_with(|| PlcChannelGroup {
-            comp: ch.comp.clone(),
-            ..PlcChannelGroup::default()
-        });
+        let g = map
+            .entry(ch.comp.clone())
+            .or_insert_with(|| PlcChannelGroup { comp: ch.comp.clone(), ..PlcChannelGroup::default() });
         match ch.name.as_str() {
             "safety_ok" => g.ch_safety_ok = Some(idx),
             "active_sfc_step" => g.ch_sfc_step = Some(idx),
@@ -172,11 +157,7 @@ fn channel_min_max(r: &CaseResult, ch_idx: usize) -> (f64, f64) {
             hi = hi.max(v);
         }
     }
-    if lo.is_finite() && hi.is_finite() {
-        (lo, hi)
-    } else {
-        (0.0, 0.0)
-    }
+    if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 0.0) }
 }
 
 fn nearest_sample_index(times: &[f64], t_target: f64) -> usize {
@@ -249,22 +230,14 @@ impl PlcView {
             let overruns = sample_at(r, g.ch_scan_overruns, k).unwrap_or(0.0).round() as u64;
             let selected = i == self.selected_plc;
             ui.horizontal(|ui| {
-                let dot_col = if safe_ok {
-                    Color32::from_rgb(38, 178, 92)
-                } else {
-                    Color32::from_rgb(220, 62, 62)
-                };
+                let dot_col = if safe_ok { Color32::from_rgb(38, 178, 92) } else { Color32::from_rgb(220, 62, 62) };
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.5, dot_col);
                 if ui.selectable_label(selected, &g.comp).clicked() {
                     self.selected_plc = i;
                 }
                 if overruns > 0 {
-                    ui.label(
-                        RichText::new(format!("OVR:{overruns}"))
-                            .small()
-                            .color(Color32::from_rgb(230, 150, 30)),
-                    );
+                    ui.label(RichText::new(format!("OVR:{overruns}")).small().color(Color32::from_rgb(230, 150, 30)));
                 }
             });
         }
@@ -296,13 +269,7 @@ impl PlcView {
     }
 
     /// Render the main live Ladder / SFC / I/O Monitor panel.
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        _case: usize,
-        r: &CaseResult,
-        project: Option<&Project>,
-    ) {
+    pub fn show(&mut self, ui: &mut egui::Ui, _case: usize, r: &CaseResult, project: Option<&Project>) {
         let groups = collect_plc_groups(r);
         if groups.is_empty() {
             ui.label(RichText::new("This case has no PLC (ctl_plc) result channels.").weak());
@@ -314,11 +281,8 @@ impl PlcView {
         let t_now = r.time.get(k).copied().unwrap_or(0.0);
 
         // Locate matching ctl_plc component in project (if provided) for Ladder/SFC diagrams & io_map metadata
-        let comp_opt: Option<&Component> = project.and_then(|p| {
-            p.components
-                .iter()
-                .find(|c| c.kind == "ctl_plc" && c.name == g.comp)
-        });
+        let comp_opt: Option<&Component> =
+            project.and_then(|p| p.components.iter().find(|c| c.kind == "ctl_plc" && c.name == g.comp));
         let io_bindings: BTreeMap<String, IoBinding> = comp_opt
             .and_then(|c| parse_io_map_param(c).ok())
             .unwrap_or_default()
@@ -349,22 +313,10 @@ impl PlcView {
             };
             status_pill(ui, s_txt, s_bg);
             if sfc_step >= 0 {
-                status_pill(
-                    ui,
-                    &format!("SFC Step {sfc_step}"),
-                    Color32::from_rgb(38, 122, 198),
-                );
+                status_pill(ui, &format!("SFC Step {sfc_step}"), Color32::from_rgb(38, 122, 198));
             }
-            status_pill(
-                ui,
-                &format!("Scans: {scan_count}"),
-                Color32::from_gray(72),
-            );
-            let ovr_bg = if overruns == 0 {
-                Color32::from_gray(72)
-            } else {
-                Color32::from_rgb(205, 118, 22)
-            };
+            status_pill(ui, &format!("Scans: {scan_count}"), Color32::from_gray(72));
+            let ovr_bg = if overruns == 0 { Color32::from_gray(72) } else { Color32::from_rgb(205, 118, 22) };
             status_pill(ui, &format!("Overruns: {overruns}"), ovr_bg);
             ui.label(RichText::new(format!("Exec: {:.3} ms", scan_ms)).small().weak());
         });
@@ -379,11 +331,7 @@ impl PlcView {
                         .show_value(false)
                         .clamping(egui::SliderClamping::Always),
                 );
-                ui.label(
-                    RichText::new(format!("sample {}/{}", self.cursor_idx + 1, r.time.len()))
-                        .small()
-                        .weak(),
-                );
+                ui.label(RichText::new(format!("sample {}/{}", self.cursor_idx + 1, r.time.len())).small().weak());
             });
         }
         ui.separator();
@@ -413,78 +361,53 @@ impl PlcView {
         let ladder_prog = comp_opt.and_then(try_parse_comp_ladder);
         let sfc_prog = comp_opt.and_then(try_parse_comp_sfc);
 
-        egui::ScrollArea::vertical().id_salt("plc_view_body").show(ui, |ui| {
-            match self.sub_tab {
-                PlcSubTab::Overview => {
-                    if let Some(ref lp) = ladder_prog {
-                        ui.label(RichText::new("Ladder Logic (Live Power Flow)").strong());
-                        draw_ladder_canvas(
-                            ui,
-                            lp,
-                            rung_mask,
-                            &live_tags,
-                            &live_timers,
-                            &live_counters,
-                        );
-                        ui.add_space(8.0);
-                    } else if rung_mask != 0 {
-                        draw_rung_mask_strip(ui, rung_mask);
-                        ui.add_space(8.0);
-                    }
-                    if let Some(ref sp) = sfc_prog {
-                        ui.label(RichText::new("Sequential Function Chart (Live Active Step)").strong());
-                        draw_sfc_canvas(ui, sp, sfc_step);
-                        ui.add_space(8.0);
-                    }
-                    if !g.timer_channels.is_empty() || !g.counter_channels.is_empty() {
-                        draw_timers_and_counters(ui, r, g, k);
-                        ui.add_space(8.0);
-                    }
-                    draw_io_table(ui, r, g, k, &io_bindings, &self.io_filter, self.dir_filter);
+        egui::ScrollArea::vertical().id_salt("plc_view_body").show(ui, |ui| match self.sub_tab {
+            PlcSubTab::Overview => {
+                if let Some(ref lp) = ladder_prog {
+                    ui.label(RichText::new("Ladder Logic (Live Power Flow)").strong());
+                    draw_ladder_canvas(ui, lp, rung_mask, &live_tags, &live_timers, &live_counters);
+                    ui.add_space(8.0);
+                } else if rung_mask != 0 {
+                    draw_rung_mask_strip(ui, rung_mask);
+                    ui.add_space(8.0);
                 }
-                PlcSubTab::Ladder => {
-                    if let Some(ref lp) = ladder_prog {
-                        draw_ladder_canvas(
-                            ui,
-                            lp,
-                            rung_mask,
-                            &live_tags,
-                            &live_timers,
-                            &live_counters,
-                        );
-                    } else {
-                        draw_rung_mask_strip(ui, rung_mask);
-                        ui.label(
-                            RichText::new(
-                                "Open a Ladder Logic (LD) ctl_plc program to render full rung contacts & coils.",
-                            )
+                if let Some(ref sp) = sfc_prog {
+                    ui.label(RichText::new("Sequential Function Chart (Live Active Step)").strong());
+                    draw_sfc_canvas(ui, sp, sfc_step);
+                    ui.add_space(8.0);
+                }
+                if !g.timer_channels.is_empty() || !g.counter_channels.is_empty() {
+                    draw_timers_and_counters(ui, r, g, k);
+                    ui.add_space(8.0);
+                }
+                draw_io_table(ui, r, g, k, &io_bindings, &self.io_filter, self.dir_filter);
+            }
+            PlcSubTab::Ladder => {
+                if let Some(ref lp) = ladder_prog {
+                    draw_ladder_canvas(ui, lp, rung_mask, &live_tags, &live_timers, &live_counters);
+                } else {
+                    draw_rung_mask_strip(ui, rung_mask);
+                    ui.label(
+                        RichText::new("Open a Ladder Logic (LD) ctl_plc program to render full rung contacts & coils.")
                             .weak(),
-                        );
-                    }
+                    );
                 }
-                PlcSubTab::Sfc => {
-                    if let Some(ref sp) = sfc_prog {
-                        draw_sfc_canvas(ui, sp, sfc_step);
-                    } else if sfc_step >= 0 {
-                        ui.label(
-                            RichText::new(format!("Active SFC Step ID: {sfc_step}"))
-                                .strong()
-                                .size(16.0),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("No Sequential Function Chart active on this PLC.")
-                                .weak(),
-                        );
-                    }
+            }
+            PlcSubTab::Sfc => {
+                if let Some(ref sp) = sfc_prog {
+                    draw_sfc_canvas(ui, sp, sfc_step);
+                } else if sfc_step >= 0 {
+                    ui.label(RichText::new(format!("Active SFC Step ID: {sfc_step}")).strong().size(16.0));
+                } else {
+                    ui.label(RichText::new("No Sequential Function Chart active on this PLC.").weak());
                 }
-                PlcSubTab::IoTable => {
-                    if !g.timer_channels.is_empty() || !g.counter_channels.is_empty() {
-                        draw_timers_and_counters(ui, r, g, k);
-                        ui.add_space(8.0);
-                    }
-                    draw_io_table(ui, r, g, k, &io_bindings, &self.io_filter, self.dir_filter);
+            }
+            PlcSubTab::IoTable => {
+                if !g.timer_channels.is_empty() || !g.counter_channels.is_empty() {
+                    draw_timers_and_counters(ui, r, g, k);
+                    ui.add_space(8.0);
                 }
+                draw_io_table(ui, r, g, k, &io_bindings, &self.io_filter, self.dir_filter);
             }
         });
     }
@@ -537,11 +460,7 @@ fn draw_rung_mask_strip(ui: &mut egui::Ui, rung_mask: u64) {
         let top_bit = (64 - rung_mask.leading_zeros()).max(8).min(32) as usize;
         for i in 0..top_bit {
             let on = (rung_mask & (1u64 << i)) != 0;
-            let bg = if on {
-                Color32::from_rgb(38, 178, 92)
-            } else {
-                Color32::from_gray(64)
-            };
+            let bg = if on { Color32::from_rgb(38, 178, 92) } else { Color32::from_gray(64) };
             status_pill(ui, &format!("R{i}"), bg);
         }
     });
@@ -569,12 +488,7 @@ fn draw_ladder_canvas(
     let p = ui.painter().with_clip_rect(rect);
 
     p.rect_filled(rect, CornerRadius::same(app_theme::R_MD), bg);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(app_theme::R_MD),
-        Stroke::new(1.0, outline),
-        StrokeKind::Inside,
-    );
+    p.rect_stroke(rect, CornerRadius::same(app_theme::R_MD), Stroke::new(1.0, outline), StrokeKind::Inside);
 
     let x_l1 = rect.left() + 24.0;
     let x_l2 = rect.right() - 24.0;
@@ -598,11 +512,7 @@ fn draw_ladder_canvas(
         let wire_w = if rung_on { 2.6 } else { 1.5 };
 
         // Rung label
-        let lbl = if rung.label.is_empty() {
-            format!("Rung {idx}")
-        } else {
-            format!("R{idx}: {}", rung.label)
-        };
+        let lbl = if rung.label.is_empty() { format!("Rung {idx}") } else { format!("R{idx}: {}", rung.label) };
         p.text(
             Pos2::new(x_l1 + 8.0, y_mid - 24.0),
             Align2::LEFT_CENTER,
@@ -642,17 +552,11 @@ fn draw_ladder_canvas(
                     let v = live_tags.get(tag).copied().unwrap_or(0.0) < 0.5;
                     (format!("[N {tag}]"), v)
                 }
-                LadderElement::Compare { lhs, op, rhs } => {
-                    (format!("{lhs} {} {}", op.symbol(), fmt2(*rhs)), rung_on)
-                }
+                LadderElement::Compare { lhs, op, rhs } => (format!("{lhs} {} {}", op.symbol(), fmt2(*rhs)), rung_on),
                 LadderElement::Branch { paths } => {
                     let names: Vec<String> = paths
                         .iter()
-                        .map(|path| {
-                            path.first()
-                                .map(short_elem_label)
-                                .unwrap_or_else(|| "branch".into())
-                        })
+                        .map(|path| path.first().map(short_elem_label).unwrap_or_else(|| "branch".into()))
                         .collect();
                     (format!("({})", names.join(" | ")), rung_on)
                 }
@@ -681,13 +585,7 @@ fn draw_ladder_canvas(
                 Stroke::new(if is_true { 1.8 } else { 1.0 }, stroke_col),
                 StrokeKind::Inside,
             );
-            p.text(
-                box_rect.center(),
-                Align2::CENTER_CENTER,
-                sym_text,
-                font_sym.clone(),
-                txt_col,
-            );
+            p.text(box_rect.center(), Align2::CENTER_CENTER, sym_text, font_sym.clone(), txt_col);
         }
 
         // Right-rail coils
@@ -702,11 +600,7 @@ fn draw_ladder_canvas(
                 LadderCoil::Move { tag, .. } => (format!("MOV->{tag}"), tag.as_str()),
             };
             let out_on = live_tags.get(tag_name).copied().map_or(rung_on, |v| v >= 0.5);
-            let fill = if out_on {
-                Color32::from_rgb(34, 160, 86)
-            } else {
-                app_theme::card_fill(dark, false)
-            };
+            let fill = if out_on { Color32::from_rgb(34, 160, 86) } else { app_theme::card_fill(dark, false) };
             let ink = if out_on { app_theme::on_solid(fill) } else { txt_col };
             p.rect_filled(c_rect, CornerRadius::same(12), fill);
             p.rect_stroke(
@@ -745,12 +639,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
     let p = ui.painter().with_clip_rect(rect);
 
     p.rect_filled(rect, CornerRadius::same(app_theme::R_MD), bg);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(app_theme::R_MD),
-        Stroke::new(1.0, outline),
-        StrokeKind::Inside,
-    );
+    p.rect_stroke(rect, CornerRadius::same(app_theme::R_MD), Stroke::new(1.0, outline), StrokeKind::Inside);
 
     let mut step_centers: BTreeMap<i64, Pos2> = BTreeMap::new();
     let step_x = rect.left() + 110.0;
@@ -762,11 +651,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
 
         let is_active = step.id == active_step_id;
         let box_rect = Rect::from_center_size(center, Vec2::new(148.0, 36.0));
-        let fill = if is_active {
-            active_col
-        } else {
-            app_theme::card_fill(dark, false)
-        };
+        let fill = if is_active { active_col } else { app_theme::card_fill(dark, false) };
         let ink = if is_active { app_theme::on_solid(fill) } else { txt_col };
         p.rect_filled(box_rect, CornerRadius::same(4), fill);
         p.rect_stroke(
@@ -777,12 +662,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
         );
         // IEC 61131-3 double-border convention for initial step
         if step.initial {
-            p.rect_stroke(
-                box_rect.shrink(3.5),
-                CornerRadius::same(2),
-                Stroke::new(1.0, ink),
-                StrokeKind::Inside,
-            );
+            p.rect_stroke(box_rect.shrink(3.5), CornerRadius::same(2), Stroke::new(1.0, ink), StrokeKind::Inside);
         }
         p.text(
             box_rect.center(),
@@ -795,10 +675,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
         // Action qualifier block to the right of the step
         if !step.actions.is_empty() {
             let act_x0 = box_rect.right() + 18.0;
-            p.line_segment(
-                [Pos2::new(box_rect.right(), cy), Pos2::new(act_x0, cy)],
-                Stroke::new(1.2, outline),
-            );
+            p.line_segment([Pos2::new(box_rect.right(), cy), Pos2::new(act_x0, cy)], Stroke::new(1.2, outline));
             let act_summary: Vec<String> = step
                 .actions
                 .iter()
@@ -840,8 +717,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
 
     // Draw vertical transitions between adjacent/non-adjacent steps with guard cross-bars
     for tr in &prog.transitions {
-        if let (Some(&a), Some(&b)) = (step_centers.get(&tr.from_step), step_centers.get(&tr.to_step))
-        {
+        if let (Some(&a), Some(&b)) = (step_centers.get(&tr.from_step), step_centers.get(&tr.to_step)) {
             let col = if tr.from_step == active_step_id { active_col } else { outline };
             let y1 = a.y + 18.0;
             let y2 = b.y - 18.0;
@@ -849,17 +725,8 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
                 let ym = 0.5 * (y1 + y2);
                 p.line_segment([Pos2::new(a.x, y1), Pos2::new(b.x, y2)], Stroke::new(1.5, col));
                 // IEC 61131-3 horizontal transition bar
-                p.line_segment(
-                    [Pos2::new(a.x - 10.0, ym), Pos2::new(a.x + 10.0, ym)],
-                    Stroke::new(2.5, col),
-                );
-                p.text(
-                    Pos2::new(a.x + 14.0, ym),
-                    Align2::LEFT_CENTER,
-                    &tr.guard_st,
-                    FontId::monospace(10.5),
-                    txt_col,
-                );
+                p.line_segment([Pos2::new(a.x - 10.0, ym), Pos2::new(a.x + 10.0, ym)], Stroke::new(2.5, col));
+                p.text(Pos2::new(a.x + 14.0, ym), Align2::LEFT_CENTER, &tr.guard_st, FontId::monospace(10.5), txt_col);
             } else {
                 // Loopback transition drawn along the left margin
                 let x_loop = rect.left() + 18.0;
@@ -871,12 +738,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
     }
 }
 
-fn draw_timers_and_counters(
-    ui: &mut egui::Ui,
-    r: &CaseResult,
-    g: &PlcChannelGroup,
-    k: usize,
-) {
+fn draw_timers_and_counters(ui: &mut egui::Ui, r: &CaseResult, g: &PlcChannelGroup, k: usize) {
     ui.label(RichText::new("Timers & Counters").strong());
     ui.horizontal_wrapped(|ui| {
         for (tn, ch_idx) in &g.timer_channels {
@@ -886,11 +748,7 @@ fn draw_timers_and_counters(
             ui.group(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(format!("TMR {tn}")).small().strong());
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(140.0)
-                            .text(format!("ET = {:.3} s", et)),
-                    );
+                    ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(format!("ET = {:.3} s", et)));
                 });
             });
         }
@@ -918,67 +776,58 @@ fn draw_io_table(
     ui.label(RichText::new("Live I/O Image Table (DI / DO / AI / AO)").strong());
     let filt = filter.trim().to_ascii_lowercase();
 
-    egui::Grid::new("plc_io_table")
-        .striped(true)
-        .min_col_width(60.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new("Dir").strong());
-            ui.label(RichText::new("Tag").strong());
-            ui.label(RichText::new("Value").strong());
-            ui.label(RichText::new("Unit").strong());
-            ui.label(RichText::new("Min .. Max").strong());
-            ui.label(RichText::new("Plant Binding").strong());
-            ui.end_row();
+    egui::Grid::new("plc_io_table").striped(true).min_col_width(60.0).show(ui, |ui| {
+        ui.label(RichText::new("Dir").strong());
+        ui.label(RichText::new("Tag").strong());
+        ui.label(RichText::new("Value").strong());
+        ui.label(RichText::new("Unit").strong());
+        ui.label(RichText::new("Min .. Max").strong());
+        ui.label(RichText::new("Plant Binding").strong());
+        ui.end_row();
 
-            for (tag, ch_idx, unit) in &g.io_channels {
-                let b_opt = bindings.get(tag);
-                let dir = b_opt.map(|b| b.dir);
-                if let Some(df) = dir_filter {
-                    if dir != Some(df) {
-                        continue;
-                    }
-                }
-                if !filt.is_empty() && !tag.to_ascii_lowercase().contains(&filt) {
+        for (tag, ch_idx, unit) in &g.io_channels {
+            let b_opt = bindings.get(tag);
+            let dir = b_opt.map(|b| b.dir);
+            if let Some(df) = dir_filter {
+                if dir != Some(df) {
                     continue;
                 }
-                let val = sample_at(r, Some(*ch_idx), k).unwrap_or(0.0);
-                let (lo, hi) = channel_min_max(r, *ch_idx);
-
-                let (dir_lbl, dir_col) = match dir {
-                    Some(IoDir::Di) => ("DI", Color32::from_rgb(45, 130, 210)),
-                    Some(IoDir::Do) => ("DO", Color32::from_rgb(38, 165, 92)),
-                    Some(IoDir::Ai) => ("AI", Color32::from_rgb(138, 92, 206)),
-                    Some(IoDir::Ao) => ("AO", Color32::from_rgb(212, 128, 36)),
-                    None => ("IO", Color32::from_gray(90)),
-                };
-                status_pill(ui, dir_lbl, dir_col);
-                ui.label(RichText::new(tag).monospace());
-
-                let is_bool = b_opt.is_some_and(|b| b.dir.is_digital());
-                if is_bool {
-                    let on = val >= 0.5;
-                    let col = if on {
-                        Color32::from_rgb(38, 186, 98)
-                    } else {
-                        Color32::from_gray(115)
-                    };
-                    ui.horizontal(|ui| {
-                        let (r_led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(r_led.center(), 4.5, col);
-                        ui.label(RichText::new(if on { "TRUE" } else { "FALSE" }).monospace());
-                    });
-                } else {
-                    ui.label(RichText::new(fmt2(val)).monospace());
-                }
-
-                ui.label(unit);
-                ui.label(RichText::new(format!("{} .. {}", fmt2(lo), fmt2(hi))).small().weak());
-
-                let plant_spec = b_opt
-                    .and_then(|b| b.omp_spec())
-                    .unwrap_or_else(|| "(standalone)".into());
-                ui.label(RichText::new(plant_spec).small().weak());
-                ui.end_row();
             }
-        });
+            if !filt.is_empty() && !tag.to_ascii_lowercase().contains(&filt) {
+                continue;
+            }
+            let val = sample_at(r, Some(*ch_idx), k).unwrap_or(0.0);
+            let (lo, hi) = channel_min_max(r, *ch_idx);
+
+            let (dir_lbl, dir_col) = match dir {
+                Some(IoDir::Di) => ("DI", Color32::from_rgb(45, 130, 210)),
+                Some(IoDir::Do) => ("DO", Color32::from_rgb(38, 165, 92)),
+                Some(IoDir::Ai) => ("AI", Color32::from_rgb(138, 92, 206)),
+                Some(IoDir::Ao) => ("AO", Color32::from_rgb(212, 128, 36)),
+                None => ("IO", Color32::from_gray(90)),
+            };
+            status_pill(ui, dir_lbl, dir_col);
+            ui.label(RichText::new(tag).monospace());
+
+            let is_bool = b_opt.is_some_and(|b| b.dir.is_digital());
+            if is_bool {
+                let on = val >= 0.5;
+                let col = if on { Color32::from_rgb(38, 186, 98) } else { Color32::from_gray(115) };
+                ui.horizontal(|ui| {
+                    let (r_led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(r_led.center(), 4.5, col);
+                    ui.label(RichText::new(if on { "TRUE" } else { "FALSE" }).monospace());
+                });
+            } else {
+                ui.label(RichText::new(fmt2(val)).monospace());
+            }
+
+            ui.label(unit);
+            ui.label(RichText::new(format!("{} .. {}", fmt2(lo), fmt2(hi))).small().weak());
+
+            let plant_spec = b_opt.and_then(|b| b.omp_spec()).unwrap_or_else(|| "(standalone)".into());
+            ui.label(RichText::new(plant_spec).small().weak());
+            ui.end_row();
+        }
+    });
 }

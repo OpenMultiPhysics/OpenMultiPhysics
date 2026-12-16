@@ -17,10 +17,10 @@
 
 use super::icons::{self, ui as ui_icons};
 use super::theme;
+use super::viewkit::fmt2;
 use super::viewkit::{self, Hover, Severity, UnitSel};
 use eframe::egui::{self, Color32, FontId, Id, Pos2, RichText, Stroke, Vec2};
 use egui_plot::{Line, LineStyle, PlotPoint, PlotPoints, Points};
-use super::viewkit::fmt2;
 use omp::model::StudyKind;
 use omp::run::CaseResult;
 use std::cmp::Ordering;
@@ -33,7 +33,10 @@ const COARSE: usize = 90;
 
 /// Cylinders (with the frames of a transient run) the engine view can show.
 pub fn has_data(r: &CaseResult) -> bool {
-    r.kind == StudyKind::Transient && r.flow.as_ref().is_some_and(|l| !l.cyls.is_empty()) && r.flow_frames.len() >= 3 && r.flow_frames[0].cyls.len() == r.flow.as_ref().map_or(0, |l| l.cyls.len())
+    r.kind == StudyKind::Transient
+        && r.flow.as_ref().is_some_and(|l| !l.cyls.is_empty())
+        && r.flow_frames.len() >= 3
+        && r.flow_frames[0].cyls.len() == r.flow.as_ref().map_or(0, |l| l.cyls.len())
 }
 
 /// Frame times of the run (playback).
@@ -54,7 +57,8 @@ enum Pl {
     PerCycle,
 }
 
-const PLOTS: [Pl; 9] = [Pl::Pv, Pl::Pressure, Pl::Temperature, Pl::Heat, Pl::Burn, Pl::Valves, Pl::Torque, Pl::Speed, Pl::PerCycle];
+const PLOTS: [Pl; 9] =
+    [Pl::Pv, Pl::Pressure, Pl::Temperature, Pl::Heat, Pl::Burn, Pl::Valves, Pl::Torque, Pl::Speed, Pl::PerCycle];
 
 impl Pl {
     fn name(self) -> &'static str {
@@ -183,7 +187,16 @@ impl Default for EngineView {
         for (i, p) in PLOTS.iter().enumerate() {
             plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
         }
-        EngineView { sel: vec![], cycle: CycleSel::Last, number: 1, plots, loglog: false, others: false, marks: true, cache: None }
+        EngineView {
+            sel: vec![],
+            cycle: CycleSel::Last,
+            number: 1,
+            plots,
+            loglog: false,
+            others: false,
+            marks: true,
+            cache: None,
+        }
     }
 }
 
@@ -210,10 +223,12 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
             (None, None) => return Ordering::Equal,
             (None, _) => return Ordering::Less,
             (_, None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => match take_num(&mut a).cmp(&take_num(&mut b)) {
-                Ordering::Equal => {}
-                o => return o,
-            },
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                match take_num(&mut a).cmp(&take_num(&mut b)) {
+                    Ordering::Equal => {}
+                    o => return o,
+                }
+            }
             (Some(x), Some(y)) => match x.to_lowercase().cmp(y.to_lowercase()) {
                 Ordering::Equal => {
                     a.next();
@@ -233,8 +248,18 @@ fn decimate(pts: Vec<[f64; 2]>, max: usize) -> Vec<[f64; 2]> {
     let bucket = pts.len().div_ceil(max / 2).max(2);
     let mut out = Vec::with_capacity(max + 2);
     for ch in pts.chunks(bucket) {
-        let lo = ch.iter().enumerate().min_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(Ordering::Equal)).map(|x| x.0).unwrap_or(0);
-        let hi = ch.iter().enumerate().max_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(Ordering::Equal)).map(|x| x.0).unwrap_or(0);
+        let lo = ch
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(Ordering::Equal))
+            .map(|x| x.0)
+            .unwrap_or(0);
+        let hi = ch
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(Ordering::Equal))
+            .map(|x| x.0)
+            .unwrap_or(0);
         let (a, b) = (lo.min(hi), lo.max(hi));
         out.push(ch[a]);
         if b != a {
@@ -321,7 +346,8 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
             vals.into_iter().map(|v| v * scale).collect()
         } else {
             let th_deg: Vec<f64> = (0..n).map(|i| (st(i)[0] as f64).to_degrees()).collect();
-            let th_span = th_deg.iter().copied().fold(f64::NEG_INFINITY, f64::max) - th_deg.iter().copied().fold(f64::INFINITY, f64::min);
+            let th_span = th_deg.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - th_deg.iter().copied().fold(f64::INFINITY, f64::min);
             let mut unwrapped = vec![0.0; n];
             if th_span.is_finite() && th_span > 1e-3 {
                 unwrapped[0] = th_deg[0];
@@ -343,7 +369,8 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
                 })
                 .collect()
         };
-        let hr: Vec<f32> = (0..n).map(|i| if omega[i].abs() > 1.0 { (q[i] / omega[i].abs()) as f32 } else { 0.0 }).collect();
+        let hr: Vec<f32> =
+            (0..n).map(|i| if omega[i].abs() > 1.0 { (q[i] / omega[i].abs()) as f32 } else { 0.0 }).collect();
         if pos == 0 {
             rpm = (0..n).map(|i| [t[i], omega[i] / 6.0]).collect();
         }
@@ -351,9 +378,12 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         let wall_ch = chan_at_times(r, &g.comp, "wall heat loss (step mean)", &t).map(|x| x.0);
         let has_fric = fric_ch.is_some();
         let has_wall = wall_ch.is_some();
-        let has_spark = fr.iter().any(|f| f.sparks.get(ci).is_some_and(|s| s[3] > 0.5)) || r.channels.iter().any(|c| c.comp == g.comp && c.name == "spark advance");
-        let knock_metric_onset = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "knock onset (integral = 1)").map(|m| m.2);
-        let knock_metric = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "knock integral (last combustion)").map(|m| m.2);
+        let has_spark = fr.iter().any(|f| f.sparks.get(ci).is_some_and(|s| s[3] > 0.5))
+            || r.channels.iter().any(|c| c.comp == g.comp && c.name == "spark advance");
+        let knock_metric_onset =
+            r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "knock onset (integral = 1)").map(|m| m.2);
+        let knock_metric =
+            r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "knock integral (last combustion)").map(|m| m.2);
         // cycles: cut where the cycle angle wraps
         let mut starts = vec![0usize];
         for i in 1..n {
@@ -394,7 +424,8 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
                             0.5 * (p0 + p1) * (t[i + 1] - t[i])
                         })
                         .sum();
-                    let t_mean: f64 = (s..c).map(|i| 0.5 * (tf[i].abs() + tf[i + 1].abs()) * (t[i + 1] - t[i])).sum::<f64>() / time;
+                    let t_mean: f64 =
+                        (s..c).map(|i| 0.5 * (tf[i].abs() + tf[i + 1].abs()) * (t[i + 1] - t[i])).sum::<f64>() / time;
                     let imep = work / vd.max(1e-12) * 1e-5;
                     let fmep = w_fric / vd.max(1e-12) * 1e-5;
                     (fmep, imep - fmep, t_mean, (work - w_fric) / time)
@@ -407,7 +438,10 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
                     f64::NAN
                 };
                 let (spark_adv, knock, knock_onset) = if has_spark {
-                    let adv = (s..e).filter_map(|i| fr[i].sparks.get(ci).filter(|sp| sp[3] > 0.5).map(|sp| sp[0] as f64)).next().unwrap_or(f64::NAN);
+                    let adv = (s..e)
+                        .filter_map(|i| fr[i].sparks.get(ci).filter(|sp| sp[3] > 0.5).map(|sp| sp[0] as f64))
+                        .next()
+                        .unwrap_or(f64::NAN);
                     let ks: Vec<f32> = (s..e).map(|i| fr[i].sparks.get(ci).map(|sp| sp[2]).unwrap_or(0.0)).collect();
                     let kmax = ks.iter().copied().fold(0.0f32, f32::max) as f64;
                     let onset = crossing(&ks, &cyc[s..e], 0, ks.len(), 1.0);
@@ -451,9 +485,12 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         }
         // indicated torque channel
         let ch = r.channels.iter().position(|c| c.comp == g.comp && c.name == "indicated torque");
-        let torque: Vec<[f64; 2]> = ch.map(|c| r.time.iter().zip(&r.data[c]).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect()).unwrap_or_default();
+        let torque: Vec<[f64; 2]> = ch
+            .map(|c| r.time.iter().zip(&r.data[c]).filter(|(_, v)| v.is_finite()).map(|(t, v)| [*t, *v]).collect())
+            .unwrap_or_default();
         let eta_fuel = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "indicated efficiency").map(|m| m.2);
-        let fuel_supplied = r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "fuel energy supplied per cycle").map(|m| m.2);
+        let fuel_supplied =
+            r.metrics.iter().find(|m| m.0 == g.comp && m.1 == "fuel energy supplied per cycle").map(|m| m.2);
         cyls.push(CylData {
             name: g.comp.clone(),
             v: vm.iter().map(|v| (v * 1e3) as f32).collect(),
@@ -475,9 +512,27 @@ fn build(key: (usize, usize, usize), r: &CaseResult) -> Option<Cache> {
         });
     }
     // torque of all cylinders together (every channel is sampled at the result times)
-    let chans: Vec<usize> = order.iter().filter_map(|ci| r.channels.iter().position(|c| c.comp == l.cyls[*ci].comp && c.name == "indicated torque")).collect();
+    let chans: Vec<usize> = order
+        .iter()
+        .filter_map(|ci| r.channels.iter().position(|c| c.comp == l.cyls[*ci].comp && c.name == "indicated torque"))
+        .collect();
     let torque_sum = if chans.len() > 1 {
-        decimate(r.time.iter().enumerate().map(|(i, t)| [*t, chans.iter().map(|c| r.data[*c].get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0)).sum::<f64>()]).collect(), MAX_TIME_PTS)
+        decimate(
+            r.time
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    [
+                        *t,
+                        chans
+                            .iter()
+                            .map(|c| r.data[*c].get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0))
+                            .sum::<f64>(),
+                    ]
+                })
+                .collect(),
+            MAX_TIME_PTS,
+        )
     } else {
         vec![]
     };
@@ -530,7 +585,8 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     if let Some(g) = s.group {
         plot = plot.link_axis(g, [true, false]);
     }
-    let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
+    let spacer =
+        |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
     if lx {
         plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).x_axis_formatter(|m, _| log_label(m.value));
     }
@@ -540,7 +596,8 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     let tx = |v: f64| if lx { v.log10() } else { v };
     let ty = |v: f64| if ly { v.log10() } else { v };
     let map = |p: &[f64; 2]| [tx(xs.v(p[0])), ty(ys.v(p[1]))];
-    let ok = |p: &&[f64; 2]| p[0].is_finite() && p[1].is_finite() && (!lx || xs.v(p[0]) > 0.0) && (!ly || ys.v(p[1]) > 0.0);
+    let ok =
+        |p: &&[f64; 2]| p[0].is_finite() && p[1].is_finite() && (!lx || xs.v(p[0]) > 0.0) && (!ly || ys.v(p[1]) > 0.0);
     let resp = viewkit::with_legend(ui, plot).show(ui, |pu| {
         let mut hv = Hover::begin_scaled(pu, s.group, [!lx, !ly]);
         for ln in &s.lines {
@@ -576,11 +633,17 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
             }
             let px = tr.position_from_point_x(x_disp);
             if px >= frame.left() + 2.0 && px <= frame.right() - 2.0 {
-                painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, ref_col));
+                painter.line_segment(
+                    [Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())],
+                    Stroke::new(1.0, ref_col),
+                );
                 if px - last_lbl_x >= 34.0 {
                     let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(theme::FONT_MIN), lbl_col);
                     let gx = (px + 2.0).min(frame.right() - g.size().x - 2.0).max(frame.left() + 2.0);
-                    let pill = egui::Rect::from_min_size(Pos2::new(gx - 2.0, frame.top() + 2.0), g.size() + Vec2::new(4.0, 2.0));
+                    let pill = egui::Rect::from_min_size(
+                        Pos2::new(gx - 2.0, frame.top() + 2.0),
+                        g.size() + Vec2::new(4.0, 2.0),
+                    );
                     painter.rect_filled(pill, 2.0, theme::scrim_fill(dark));
                     painter.galley(Pos2::new(gx, frame.top() + 3.0), g, lbl_col);
                     last_lbl_x = px;
@@ -589,7 +652,9 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
         }
     }
     if !s.loop_tip {
-        resp.inner.paint_with(ui, &tr, s.x.0, &xs.shown, &move |x| if lx { 10f64.powf(x) } else { x }, &move |y| if ly { 10f64.powf(y) } else { y });
+        resp.inner.paint_with(ui, &tr, s.x.0, &xs.shown, &move |x| if lx { 10f64.powf(x) } else { x }, &move |y| {
+            if ly { 10f64.powf(y) } else { y }
+        });
     }
     if let Some(x) = s.now_x {
         viewkit::now_line(ui, &tr, tx(xs.v(x)), theme::cursor_now(dark));
@@ -608,8 +673,10 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
             if let Some(lbl) = tag {
                 let g = painter.layout_no_wrap((*lbl).to_string(), FontId::proportional(theme::FONT_MIN), text_col);
                 let lx_pos = (c.x + 6.0).min(frame.right() - g.size().x - 3.0).max(frame.left() + 3.0);
-                let ly_pos = (c.y - g.size().y * 0.5).clamp(frame.top() + 2.0, (frame.bottom() - g.size().y - 2.0).max(frame.top() + 2.0));
-                let pill = egui::Rect::from_min_size(Pos2::new(lx_pos - 2.0, ly_pos - 1.0), g.size() + Vec2::new(4.0, 2.0));
+                let ly_pos = (c.y - g.size().y * 0.5)
+                    .clamp(frame.top() + 2.0, (frame.bottom() - g.size().y - 2.0).max(frame.top() + 2.0));
+                let pill =
+                    egui::Rect::from_min_size(Pos2::new(lx_pos - 2.0, ly_pos - 1.0), g.size() + Vec2::new(4.0, 2.0));
                 painter.rect_filled(pill, 2.0, theme::scrim_fill(dark));
                 painter.galley(Pos2::new(lx_pos, ly_pos), g, text_col);
             }
@@ -633,7 +700,22 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
             let c = tr.position_from_point(&PlotPoint::new(tx(xs.v(p[0])), ty(ys.v(p[1]))));
             painter.circle_filled(c, 4.5, ln.color);
             painter.circle_stroke(c, 4.5, Stroke::new(1.2, ring_col));
-            viewkit::tip(&painter, frame, ptr, &format!("{}\n{} = {} {}\n{} = {} {}", ln.name, s.x.0, fmt2(xs.v(p[0])), xs.shown, s.y.0, fmt2(ys.v(p[1])), ys.shown), dark);
+            viewkit::tip(
+                &painter,
+                frame,
+                ptr,
+                &format!(
+                    "{}\n{} = {} {}\n{} = {} {}",
+                    ln.name,
+                    s.x.0,
+                    fmt2(xs.v(p[0])),
+                    xs.shown,
+                    s.y.0,
+                    fmt2(ys.v(p[1])),
+                    ys.shown
+                ),
+                dark,
+            );
         }
     }
     viewkit::axis_chips(ui, &resp.response, &tr, Some((s.x.0, s.x.1)), Some((s.y.0, s.y.1)));
@@ -669,15 +751,21 @@ impl EngineView {
 
     fn plot_is_near_zero(c: &Cache, p: Pl) -> bool {
         match p {
-            Pl::Pv | Pl::Pressure => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.p.iter().map(|&v| v as f64))),
+            Pl::Pv | Pl::Pressure => {
+                viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.p.iter().map(|&v| v as f64)))
+            }
             Pl::Temperature => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.t.iter().map(|&v| v as f64))),
             Pl::Heat => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.hr.iter().map(|&v| v as f64))),
             Pl::Burn => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.xb.iter().map(|&v| v as f64))),
-            Pl::Valves => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.li.iter().chain(&d.le).map(|&v| v as f64))),
+            Pl::Valves => {
+                viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.li.iter().chain(&d.le).map(|&v| v as f64)))
+            }
             Pl::Torque => viewkit::is_near_zero_iter(c.cyls.iter().flat_map(|d| d.torque.iter().map(|pt| pt[1]))),
             Pl::Speed => viewkit::is_near_zero_iter(c.rpm.iter().map(|pt| pt[1])),
             Pl::PerCycle => viewkit::is_near_zero_iter(
-                c.cyls.iter().flat_map(|d| d.cycles.iter().filter_map(|y| y.st.as_ref()).flat_map(|s| [s.imep, s.pmax])),
+                c.cyls
+                    .iter()
+                    .flat_map(|d| d.cycles.iter().filter_map(|y| y.st.as_ref()).flat_map(|s| [s.imep, s.pmax])),
             ),
         }
     }
@@ -715,7 +803,8 @@ impl EngineView {
             .on_hover_text("Automatically switches to the cycle containing the current playback frame");
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.cycle, CycleSel::Number, "cycle no.");
-            let max = self.cache.as_ref().map_or(10_000, |c| c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1)).max(1);
+            let max =
+                self.cache.as_ref().map_or(10_000, |c| c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1)).max(1);
             if super::numfield::bounded_drag(ui, &mut self.number, 1.0, max as f64, |dv| dv).changed() {
                 self.cycle = CycleSel::Number;
             }
@@ -723,7 +812,8 @@ impl EngineView {
         ui.checkbox(&mut self.others, "other cycles faded behind")
             .on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
         ui.separator();
-        let zero_flags: [bool; 9] = std::array::from_fn(|i| self.cache.as_ref().is_some_and(|c| Self::plot_is_near_zero(c, PLOTS[i])));
+        let zero_flags: [bool; 9] =
+            std::array::from_fn(|i| self.cache.as_ref().is_some_and(|c| Self::plot_is_near_zero(c, PLOTS[i])));
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Plots").strong());
             if ui.small_button("primary").clicked() {
@@ -744,7 +834,11 @@ impl EngineView {
         if !z_indices.is_empty() {
             let z_total = z_indices.len();
             let z_nsel = z_indices.iter().filter(|&&i| self.plots[i]).count();
-            let hdr = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{z_total})") } else { format!("Zero value  ({z_total})") };
+            let hdr = if z_nsel > 0 {
+                format!("Zero value  ({z_nsel}/{z_total})")
+            } else {
+                format!("Zero value  ({z_total})")
+            };
             ui.add_space(4.0);
             let resp = egui::CollapsingHeader::new(RichText::new(hdr).strong().weak())
                 .id_salt("engine_zero_value")
@@ -760,8 +854,9 @@ impl EngineView {
         ui.label(RichText::new("Display").strong());
         ui.checkbox(&mut self.loglog, "log–log p–V diagram")
             .on_hover_text("Logarithmic volume and pressure axes: the compression and expansion strokes become straight lines of slope −n (polytropic exponent)");
-        ui.checkbox(&mut self.marks, "markers at playback frame & CA10/50/90")
-            .on_hover_text("Shows live playback-frame dots on crank-angle & p–V plots, plus CA10/CA50/CA90 combustion milestones");
+        ui.checkbox(&mut self.marks, "markers at playback frame & CA10/50/90").on_hover_text(
+            "Shows live playback-frame dots on crank-angle & p–V plots, plus CA10/CA50/CA90 combustion milestones",
+        );
     }
 
     /// Index of the cycle of cylinder `c` to show.
@@ -850,11 +945,21 @@ impl EngineView {
             ui.add_space(8.0);
             let on: Vec<Pl> = PLOTS.iter().zip(self.plots).filter(|(_, on)| *on).map(|(p, _)| *p).collect();
             if on.is_empty() {
-                viewkit::empty_state(ui, ui_icons::CHART, "No plots selected", "Tick one or more plots in the sidebar on the left.");
+                viewkit::empty_state(
+                    ui,
+                    ui_icons::CHART,
+                    "No plots selected",
+                    "Tick one or more plots in the sidebar on the left.",
+                );
                 return;
             }
             if sel.is_empty() {
-                viewkit::empty_state(ui, ui_icons::CHART, "No cylinders selected", "Tick one or more cylinders in the sidebar or click a cylinder name in the table above.");
+                viewkit::empty_state(
+                    ui,
+                    ui_icons::CHART,
+                    "No cylinders selected",
+                    "Tick one or more cylinders in the sidebar or click a cylinder name in the table above.",
+                );
                 return;
             }
             let gap = ui.spacing().item_spacing.x;
@@ -1125,22 +1230,51 @@ impl EngineView {
             now_x: None,
             loop_tip: false,
         };
-        let faded = |col: Color32| Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if dark { 55 } else { 70 });
+        let faded =
+            |col: Color32| Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if dark { 55 } else { 70 });
         // curve `f(i) -> [x, y]` of the shown cycle of cylinder `i`, and the faded other complete cycles
-        let cycle_lines = |s: &mut PlotSpec, f: &dyn Fn(&CylData, usize) -> [f64; 2], suffix: &str, color: &dyn Fn(usize) -> Color32, dashed: bool, track: bool, closed: bool| {
+        let cycle_lines = |s: &mut PlotSpec,
+                           f: &dyn Fn(&CylData, usize) -> [f64; 2],
+                           suffix: &str,
+                           color: &dyn Fn(usize) -> Color32,
+                           dashed: bool,
+                           track: bool,
+                           closed: bool| {
             for &i in sel {
                 let cd = &c.cyls[i];
                 let Some(j) = cycles[i] else { continue };
                 if self.others {
                     // at most ~40 faded cycles
                     let step = (cd.cycles.len() / 40).max(1);
-                    for y in cd.cycles.iter().enumerate().filter(|(jj, y)| *jj != j && y.st.is_some() && jj % step == 0).map(|(_, y)| y) {
-                        s.lines.push(PLine { name: String::new(), color: faded(color(i)), width: 1.0, dashed: false, pts: (y.s..if closed { (y.e + 1).min(cd.cyc.len()) } else { y.e }).map(|q| f(cd, q)).collect(), track: false });
+                    for y in cd
+                        .cycles
+                        .iter()
+                        .enumerate()
+                        .filter(|(jj, y)| *jj != j && y.st.is_some() && jj % step == 0)
+                        .map(|(_, y)| y)
+                    {
+                        s.lines.push(PLine {
+                            name: String::new(),
+                            color: faded(color(i)),
+                            width: 1.0,
+                            dashed: false,
+                            pts: (y.s..if closed { (y.e + 1).min(cd.cyc.len()) } else { y.e })
+                                .map(|q| f(cd, q))
+                                .collect(),
+                            track: false,
+                        });
                     }
                 }
                 let y = &cd.cycles[j];
                 let end = if closed { (y.e + 1).min(cd.cyc.len()) } else { y.e };
-                s.lines.push(PLine { name: format!("{}{}", cd.name, suffix), color: color(i), width: 2.0, dashed, pts: (y.s..end).map(|q| f(cd, q)).collect(), track });
+                s.lines.push(PLine {
+                    name: format!("{}{}", cd.name, suffix),
+                    color: color(i),
+                    width: 2.0,
+                    dashed,
+                    pts: (y.s..end).map(|q| f(cd, q)).collect(),
+                    track,
+                });
             }
         };
         let own = |i: usize| viewkit::pal_for(i, dark);
@@ -1208,9 +1342,33 @@ impl EngineView {
                 s.vrefs = Self::crank_refs(c, sel, cycles);
                 let (cin, cex) = (viewkit::pal_for(0, dark), viewkit::pal_for(1, dark));
                 // one cylinder: the colors of the flow view (intake blue, exhaust orange); several: the cylinder colors, exhaust dashed
-                let col = |i: usize, ex: bool| if many { viewkit::pal_for(i, dark) } else if ex { cex } else { cin };
-                cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.li[q] as f64], " intake", &|i| col(i, false), false, true, false);
-                cycle_lines(&mut s, &|d, q| [d.cyc[q] as f64, d.le[q] as f64], " exhaust", &|i| col(i, true), many, true, false);
+                let col = |i: usize, ex: bool| {
+                    if many {
+                        viewkit::pal_for(i, dark)
+                    } else if ex {
+                        cex
+                    } else {
+                        cin
+                    }
+                };
+                cycle_lines(
+                    &mut s,
+                    &|d, q| [d.cyc[q] as f64, d.li[q] as f64],
+                    " intake",
+                    &|i| col(i, false),
+                    false,
+                    true,
+                    false,
+                );
+                cycle_lines(
+                    &mut s,
+                    &|d, q| [d.cyc[q] as f64, d.le[q] as f64],
+                    " exhaust",
+                    &|i| col(i, true),
+                    many,
+                    true,
+                    false,
+                );
                 if self.marks {
                     for &i in sel {
                         let d = &c.cyls[i];
@@ -1228,12 +1386,26 @@ impl EngineView {
                 for &i in sel {
                     let cd = &c.cyls[i];
                     if !cd.torque.is_empty() {
-                        s.lines.push(PLine { name: cd.name.clone(), color: viewkit::pal_for(i, dark), width: 1.6, dashed: false, pts: cd.torque.clone(), track: true });
+                        s.lines.push(PLine {
+                            name: cd.name.clone(),
+                            color: viewkit::pal_for(i, dark),
+                            width: 1.6,
+                            dashed: false,
+                            pts: cd.torque.clone(),
+                            track: true,
+                        });
                     }
                 }
                 if !c.torque_sum.is_empty() {
                     let sum_col = if dark { Color32::from_gray(205) } else { Color32::from_gray(64) };
-                    s.lines.push(PLine { name: "all cylinders".into(), color: sum_col, width: 1.8, dashed: true, pts: c.torque_sum.clone(), track: true });
+                    s.lines.push(PLine {
+                        name: "all cylinders".into(),
+                        color: sum_col,
+                        width: 1.8,
+                        dashed: true,
+                        pts: c.torque_sum.clone(),
+                        track: true,
+                    });
                 }
             }
             Pl::Speed => {
@@ -1242,7 +1414,14 @@ impl EngineView {
                 s.y = ("engine speed", "rpm");
                 s.group = Some(time_axis);
                 s.now_x = Some(c.t[k]);
-                s.lines.push(PLine { name: "engine speed".into(), color: viewkit::pal_for(0, dark), width: 1.8, dashed: false, pts: c.rpm.clone(), track: true });
+                s.lines.push(PLine {
+                    name: "engine speed".into(),
+                    color: viewkit::pal_for(0, dark),
+                    width: 1.8,
+                    dashed: false,
+                    pts: c.rpm.clone(),
+                    track: true,
+                });
             }
             Pl::PerCycle => {
                 s.salt = "engine_cycles";
@@ -1251,9 +1430,24 @@ impl EngineView {
                 s.group = None;
                 for &i in sel {
                     let cd = &c.cyls[i];
-                    let done: Vec<(usize, &Stats)> = cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
-                    s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal_for(i, dark), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
-                    s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal_for(i, dark), width: 1.6, dashed: true, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
+                    let done: Vec<(usize, &Stats)> =
+                        cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
+                    s.lines.push(PLine {
+                        name: format!("{} IMEP", cd.name),
+                        color: viewkit::pal_for(i, dark),
+                        width: 2.0,
+                        dashed: false,
+                        pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(),
+                        track: true,
+                    });
+                    s.lines.push(PLine {
+                        name: format!("{} peak pressure", cd.name),
+                        color: viewkit::pal_for(i, dark),
+                        width: 1.6,
+                        dashed: true,
+                        pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(),
+                        track: true,
+                    });
                 }
                 // the shown cycle of the first cylinder
                 if self.marks {
@@ -1264,7 +1458,15 @@ impl EngineView {
         s
     }
 
-    fn spec_per_cycle(&self, c: &Cache, sel: &[usize], cycles: &[Option<usize>], imep: bool, group: Id, dark: bool) -> PlotSpec {
+    fn spec_per_cycle(
+        &self,
+        c: &Cache,
+        sel: &[usize],
+        cycles: &[Option<usize>],
+        imep: bool,
+        group: Id,
+        dark: bool,
+    ) -> PlotSpec {
         let mut s = PlotSpec {
             salt: if imep { "engine_cycles_imep" } else { "engine_cycles_pmax" },
             x: ("cycle", ""),
@@ -1279,14 +1481,40 @@ impl EngineView {
         };
         for &i in sel {
             let cd = &c.cyls[i];
-            let done: Vec<(usize, &Stats)> = cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
+            let done: Vec<(usize, &Stats)> =
+                cd.cycles.iter().enumerate().filter_map(|(j, y)| y.st.as_ref().map(|st| (j + 1, st))).collect();
             if imep {
-                s.lines.push(PLine { name: format!("{} IMEP", cd.name), color: viewkit::pal_for(i, dark), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(), track: true });
+                s.lines.push(PLine {
+                    name: format!("{} IMEP", cd.name),
+                    color: viewkit::pal_for(i, dark),
+                    width: 2.0,
+                    dashed: false,
+                    pts: done.iter().map(|(j, st)| [*j as f64, st.imep]).collect(),
+                    track: true,
+                });
                 if cd.has_fric {
-                    s.lines.push(PLine { name: format!("{} BMEP", cd.name), color: viewkit::pal_for(i, dark), width: 1.6, dashed: true, pts: done.iter().filter(|(_, st)| st.bmep.is_finite()).map(|(j, st)| [*j as f64, st.bmep]).collect(), track: true });
+                    s.lines.push(PLine {
+                        name: format!("{} BMEP", cd.name),
+                        color: viewkit::pal_for(i, dark),
+                        width: 1.6,
+                        dashed: true,
+                        pts: done
+                            .iter()
+                            .filter(|(_, st)| st.bmep.is_finite())
+                            .map(|(j, st)| [*j as f64, st.bmep])
+                            .collect(),
+                        track: true,
+                    });
                 }
             } else {
-                s.lines.push(PLine { name: format!("{} peak pressure", cd.name), color: viewkit::pal_for(i, dark), width: 2.0, dashed: false, pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(), track: true });
+                s.lines.push(PLine {
+                    name: format!("{} peak pressure", cd.name),
+                    color: viewkit::pal_for(i, dark),
+                    width: 2.0,
+                    dashed: false,
+                    pts: done.iter().map(|(j, st)| [*j as f64, st.pmax]).collect(),
+                    track: true,
+                });
             }
         }
         s

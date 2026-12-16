@@ -108,7 +108,9 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.entry(key).or_insert_with(St::new);
-        detach::native_window(ctx, "cal_window", "Calibration", [760.0, 640.0], &mut open, |ui| changed |= body(ui, st, project));
+        detach::native_window(ctx, "cal_window", "Calibration", [760.0, 640.0], &mut open, |ui| {
+            changed |= body(ui, st, project)
+        });
     });
     if !open {
         set_open(ctx, false);
@@ -143,7 +145,9 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
     ui.label(RichText::new("1. Measurement").strong());
     ui.horizontal_wrapped(|ui| {
         if ui.button("Open measurement file…").on_hover_text("TDMS, MDF4, HDF5 or CSV").clicked()
-            && let Some(p) = rfd::FileDialog::new().add_filter("Measurement", &["tdms", "mf4", "mdf", "h5", "hdf5", "csv"]).pick_file()
+            && let Some(p) = rfd::FileDialog::new()
+                .add_filter("Measurement", &["tdms", "mf4", "mdf", "h5", "hdf5", "csv"])
+                .pick_file()
         {
             match omp::daq::read_daq_file(&p) {
                 Ok(d) => {
@@ -154,7 +158,11 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                 Err(e) => st.error = Some(e),
             }
         }
-        if ui.button(format!("Use model tables ({MEASURED_TABLE_PREFIX}*)")).on_hover_text("Measurement stored as lookup tables in the model (see the Tables window)").clicked() {
+        if ui
+            .button(format!("Use model tables ({MEASURED_TABLE_PREFIX}*)"))
+            .on_hover_text("Measurement stored as lookup tables in the model (see the Tables window)")
+            .clicked()
+        {
             match calibrate::daq_from_tables(project, MEASURED_TABLE_PREFIX) {
                 Ok(d) => {
                     st.data_label = "model tables".into();
@@ -170,8 +178,22 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
             ui.label(RichText::new(format!("{}: {} channel(s)", st.data_label, d.channels().len())).small());
             egui::CollapsingHeader::new(RichText::new("Channels").small()).default_open(false).show(ui, |ui| {
                 for (g, c) in d.channels() {
-                    let (mn, mx) = c.values.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-                    ui.label(RichText::new(format!("{}/{} [{}]  n={}  {mn:.4e} .. {mx:.4e}", g.name, c.name, c.unit, c.len())).small().monospace());
+                    let (mn, mx) = c
+                        .values
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
+                    ui.label(
+                        RichText::new(format!(
+                            "{}/{} [{}]  n={}  {mn:.4e} .. {mx:.4e}",
+                            g.name,
+                            c.name,
+                            c.unit,
+                            c.len()
+                        ))
+                        .small()
+                        .monospace(),
+                    );
                 }
             });
         }
@@ -189,7 +211,11 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
             numfield::bounded_drag(ui, &mut st.span, 1.01, 1000.0, |dv| dv.speed(0.1));
         });
         if project.cases.params.is_empty() {
-            viewkit::status_banner(ui, viewkit::Severity::Warn, "The model has no case parameters: bind attributes to [name] first.");
+            viewkit::status_banner(
+                ui,
+                viewkit::Severity::Warn,
+                "The model has no case parameters: bind attributes to [name] first.",
+            );
         }
     } else {
         manual_setup(ui, st, project);
@@ -197,7 +223,14 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
     ui.horizontal_wrapped(|ui| {
         ui.label("Method");
         egui::ComboBox::from_id_salt("cal_method").selected_text(cal_method_label(st.method)).show_ui(ui, |ui| {
-            for m in [CalMethod::Auto, CalMethod::LbfgsB, CalMethod::NelderMead, CalMethod::BayesOpt, CalMethod::Adjoint, CalMethod::LevenbergMarquardt] {
+            for m in [
+                CalMethod::Auto,
+                CalMethod::LbfgsB,
+                CalMethod::NelderMead,
+                CalMethod::BayesOpt,
+                CalMethod::Adjoint,
+                CalMethod::LevenbergMarquardt,
+            ] {
                 ui.selectable_value(&mut st.method, m, cal_method_label(m));
             }
         });
@@ -288,7 +321,11 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
         st.setup.params.push(CalParam::new(&n, 0.1, 10.0));
     }
     ui.label(RichText::new("Channels (measured -> model 'Component.channel')").small().strong());
-    let mut names = st.data.as_ref().map(|d| d.channels().iter().map(|(_, c)| c.name.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    let mut names = st
+        .data
+        .as_ref()
+        .map(|d| d.channels().iter().map(|(_, c)| c.name.clone()).collect::<Vec<_>>())
+        .unwrap_or_default();
     names.sort_unstable();
     // Candidate model channels: discovered from prior runs, calibration result, Monte Carlo tracked channels, and component prefixes
     let mut model_choices: BTreeSet<String> = BTreeSet::new();

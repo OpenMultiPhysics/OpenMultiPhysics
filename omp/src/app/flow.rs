@@ -15,12 +15,14 @@
 //! static or linearization state of a frequency study) or the profile along the selected pipe and its x–t
 //! diagram.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::LineStyle;
 use super::icons::{self, ui as ui_icons, views};
 use super::theme;
-use super::viewkit::{self, fmt2, mix, rot, ColorScaleCfg, Hover, QSel, Qty, StatRow, Trace, UnitSel};
-use omp::gas::viz::{FlowFrame, FlowLayout, OutlineGeo, PipeGeo, CELL_STRIDE};
+use super::viewkit::{self, ColorScaleCfg, Hover, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
+};
+use egui_plot::LineStyle;
+use omp::gas::viz::{CELL_STRIDE, FlowFrame, FlowLayout, OutlineGeo, PipeGeo};
 use omp::library::Domain;
 use omp::run::CaseResult;
 use wbm::render::Colormap;
@@ -317,7 +319,9 @@ impl FlowView {
                                 return 0.0;
                             }
                             let prev = &r.flow_frames[k - 1];
-                            let u = |f: &FlowFrame| f.pipes.get(pi).and_then(|v| v.get(c * CELL_STRIDE + 2)).copied().unwrap_or(0.0);
+                            let u = |f: &FlowFrame| {
+                                f.pipes.get(pi).and_then(|v| v.get(c * CELL_STRIDE + 2)).copied().unwrap_or(0.0)
+                            };
                             let dt = (fr.t - prev.t) as f32;
                             xi[k - 1][pi][c] + 0.5 * (u(fr) + u(prev)) * dt
                         })
@@ -326,22 +330,40 @@ impl FlowView {
                 .collect();
             xi.push(cur);
         }
-        self.cache = Some(Cache { key, mean_pipe, mean_vol, xi, ranges: Default::default(), cyl_ranges: Default::default(), umax, flow_max, cyl_q, vol_hrr, mic_max });
+        self.cache = Some(Cache {
+            key,
+            mean_pipe,
+            mean_vol,
+            xi,
+            ranges: Default::default(),
+            cyl_ranges: Default::default(),
+            umax,
+            flow_max,
+            cyl_q,
+            vol_hrr,
+            mic_max,
+        });
         self.xt = None;
         if self.pipe.is_none_or(|p| p >= l.pipes.len()) {
             // the pipe with the most wave activity: frame-to-frame pressure changes at mid length
             // (not the slow load changes of the run)
             let var = |pi: usize| -> f32 {
                 let c = l.pipes[pi].n / 2;
-                let v: Vec<f32> = r.flow_frames.iter().filter_map(|f| f.pipes.get(pi).and_then(|x| x.get(c * CELL_STRIDE)).copied()).collect();
+                let v: Vec<f32> = r
+                    .flow_frames
+                    .iter()
+                    .filter_map(|f| f.pipes.get(pi).and_then(|x| x.get(c * CELL_STRIDE)).copied())
+                    .collect();
                 v.windows(2).map(|w| (w[1] - w[0]) * (w[1] - w[0])).sum::<f32>()
             };
-            self.pipe = (0..l.pipes.len()).max_by(|a, b| var(*a).partial_cmp(&var(*b)).unwrap_or(std::cmp::Ordering::Equal));
+            self.pipe =
+                (0..l.pipes.len()).max_by(|a, b| var(*a).partial_cmp(&var(*b)).unwrap_or(std::cmp::Ordering::Equal));
         }
         if let FField::Species(k) = self.field
-            && k >= l.species.len() {
-                self.field = FField::Pressure;
-            }
+            && k >= l.species.len()
+        {
+            self.field = FField::Pressure;
+        }
     }
 
     /// Color range of a field: over the whole run or the frame `fr`.
@@ -363,11 +385,13 @@ impl FlowView {
                 // engine cylinders (tens of bar, combustion temperatures) would swamp the pipes:
                 // they show clamped colors and print their values
                 for (vi, vg) in l.vols.iter().enumerate() {
-                    if vg.show && !vg.fixed
-                        && let Some(v) = vol_val(f, x, vi, &c.mean_vol).filter(|v| v.is_finite()) {
-                            lo = lo.min(v);
-                            hi = hi.max(v);
-                        }
+                    if vg.show
+                        && !vg.fixed
+                        && let Some(v) = vol_val(f, x, vi, &c.mean_vol).filter(|v| v.is_finite())
+                    {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
                 }
             }
             finish_range(lo, hi, f.signed())
@@ -441,7 +465,14 @@ impl FlowView {
                 "Drag to pan, scroll / pinch to zoom, double-click to fit.\nClick a pipe, vessel, cylinder or flow element to inspect & plot quantities; hover for values.\nClick the colorbar to configure colormap, Auto/Global/Manual range or log scale.\nIn the x–t diagram, click or drag vertically to seek time.",
             );
         });
-        let mut fields = vec![FField::Pressure, FField::Acoustic, FField::Temperature, FField::Velocity, FField::Mach, FField::Density];
+        let mut fields = vec![
+            FField::Pressure,
+            FField::Acoustic,
+            FField::Temperature,
+            FField::Velocity,
+            FField::Mach,
+            FField::Density,
+        ];
         fields.extend((0..l.species.len()).map(FField::Species));
         for f in fields {
             let us = UnitSel::get(ui.ctx(), if f.unit() == "-" { "" } else { f.unit() });
@@ -473,7 +504,11 @@ impl FlowView {
                 }
             });
         });
-        if ui.checkbox(&mut self.global_range, "range over the whole run").on_hover_text("Stable colors over the animation; off: the range of the shown frame").changed() {
+        if ui
+            .checkbox(&mut self.global_range, "range over the whole run")
+            .on_hover_text("Stable colors over the animation; off: the range of the shown frame")
+            .changed()
+        {
             self.scale.global_range = self.global_range;
             self.scale.manual = false;
         }
@@ -487,16 +522,24 @@ impl FlowView {
                 ui.selectable_value(&mut self.to_scale, false, "schematic").on_hover_text("Every pipe as a tube along its wiring on the map (diameters in proportion, lengths not)");
             });
             let shaped = self.pipe.filter(|i| l.pipes.get(*i).is_some_and(|g| g.outline.is_some()));
-            if shaped.is_some() && ui.button("Detail view of the selected component").on_hover_text("The selected component alone at full size (also: double-click it on the map)").clicked() {
+            if shaped.is_some()
+                && ui
+                    .button("Detail view of the selected component")
+                    .on_hover_text("The selected component alone at full size (also: double-click it on the map)")
+                    .clicked()
+            {
                 self.detail = true;
                 self.to_scale = true;
             }
         }
-        ui.add(egui::Slider::new(&mut self.width, 0.2..=5.0).logarithmic(true).text("tube width ×")).on_hover_text("Drawn diameter scale (diameters stay proportional to each other)");
-        ui.checkbox(&mut self.markers, "flow markers").on_hover_text("Chevrons moving with the local gas velocity (direction and speed of the flow)");
+        ui.add(egui::Slider::new(&mut self.width, 0.2..=5.0).logarithmic(true).text("tube width ×"))
+            .on_hover_text("Drawn diameter scale (diameters stay proportional to each other)");
+        ui.checkbox(&mut self.markers, "flow markers")
+            .on_hover_text("Chevrons moving with the local gas velocity (direction and speed of the flow)");
         ui.checkbox(&mut self.labels, "labels");
         ui.checkbox(&mut self.wires, "control wires").on_hover_text("ECU wires to throttles, injectors and spark plugs, and its sensor taps (always shown; otherwise only while hovering the ECU)");
-        ui.checkbox(&mut self.values, "values").on_hover_text("State values next to volumes, cylinders and flow elements");
+        ui.checkbox(&mut self.values, "values")
+            .on_hover_text("State values next to volumes, cylinders and flow elements");
         ui.checkbox(&mut self.panel, "result panel (checked quantities, profile, x–t)");
         ui.separator();
         ui.label(RichText::new("Components").strong());
@@ -518,7 +561,8 @@ impl FlowView {
             }
         }
         for (i, v) in l.vols.iter().enumerate().filter(|(_, v)| v.show && v.kind != "junction") {
-            let label = if v.kind == "gas_ambient" { format!("{} (ambient)", v.comp) } else { format!("{} (volume)", v.comp) };
+            let label =
+                if v.kind == "gas_ambient" { format!("{} (ambient)", v.comp) } else { format!("{} (volume)", v.comp) };
             if self.qs.node(ui, np + i, &label, sel == Some(np + i), &|| qtys(r, l, np + i)) {
                 self.comp = Some((true, i));
                 self.pipe = None;
@@ -526,21 +570,35 @@ impl FlowView {
             }
         }
         for cy in &l.cyls {
-            if self.qs.node(ui, np + cy.vol, &format!("{} (cylinder)", cy.comp), sel == Some(np + cy.vol), &|| qtys(r, l, np + cy.vol)) {
+            if self.qs.node(ui, np + cy.vol, &format!("{} (cylinder)", cy.comp), sel == Some(np + cy.vol), &|| {
+                qtys(r, l, np + cy.vol)
+            }) {
                 self.comp = Some((true, cy.vol));
                 self.pipe = None;
                 self.extra_comp = None;
             }
         }
         for ro in &l.rotors {
-            if self.qs.node(ui, np + ro.vols[0], &format!("{} (rotary rotor)", ro.comp), sel == Some(np + ro.vols[0]), &|| qtys(r, l, np + ro.vols[0])) {
+            if self.qs.node(
+                ui,
+                np + ro.vols[0],
+                &format!("{} (rotary rotor)", ro.comp),
+                sel == Some(np + ro.vols[0]),
+                &|| qtys(r, l, np + ro.vols[0]),
+            ) {
                 self.comp = Some((true, ro.vols[0]));
                 self.pipe = None;
                 self.extra_comp = None;
             }
         }
         for (i, f) in l.flows.iter().enumerate().filter(|(_, f)| f.show) {
-            if self.qs.node(ui, np + nv + i, &format!("{} — {}", f.comp, f.kind.trim_start_matches("gas_")), sel == Some(np + nv + i), &|| qtys(r, l, np + nv + i)) {
+            if self.qs.node(
+                ui,
+                np + nv + i,
+                &format!("{} — {}", f.comp, f.kind.trim_start_matches("gas_")),
+                sel == Some(np + nv + i),
+                &|| qtys(r, l, np + nv + i),
+            ) {
                 self.comp = Some((false, i));
                 self.pipe = None;
                 self.extra_comp = None;
@@ -570,11 +628,21 @@ impl FlowView {
     /// The network at frame `k` of `r` (case `case`).
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(l) = &r.flow else {
-            viewkit::empty_state(ui, ui_icons::PHYS_FLUIDS, "No gas network", "This case does not contain a 1D gas-dynamics network.");
+            viewkit::empty_state(
+                ui,
+                ui_icons::PHYS_FLUIDS,
+                "No gas network",
+                "This case does not contain a 1D gas-dynamics network.",
+            );
             return;
         };
         if r.flow_frames.is_empty() {
-            viewkit::empty_state(ui, ui_icons::PHYS_FLUIDS, "No flow states stored", "Run the simulation to record gas-network flow frames.");
+            viewkit::empty_state(
+                ui,
+                ui_icons::PHYS_FLUIDS,
+                "No flow states stored",
+                "Run the simulation to record gas-network flow frames.",
+            );
             return;
         }
         self.ensure_cache(case, r);
@@ -609,7 +677,11 @@ impl FlowView {
             let b = u_field.v(auto_hi as f64) as f32;
             if a <= b { (a, b) } else { (b, a) }
         };
-        let (lo_d, hi_d) = if self.scale.manual && self.scale.min.is_finite() && self.scale.max.is_finite() && self.scale.min < self.scale.max {
+        let (lo_d, hi_d) = if self.scale.manual
+            && self.scale.min.is_finite()
+            && self.scale.max.is_finite()
+            && self.scale.min < self.scale.max
+        {
             (self.scale.min as f32, self.scale.max as f32)
         } else {
             (disp_auto_lo, disp_auto_hi)
@@ -650,7 +722,13 @@ impl FlowView {
         let cmc = move |v_native: f32| -> Color32 { cmc_disp((u_fa * v_native as f64 + u_fb) as f32) };
 
         let shaped_sel = self.pipe.filter(|i| l.pipes.get(*i).is_some_and(|g| g.outline.is_some()));
-        let panel_h = if self.panel && (self.pipe.is_some() || self.comp.is_some() || self.extra_comp.is_some() || !self.qs.is_empty()) { (ui.available_height() * 0.34).clamp(160.0, 300.0) } else { 0.0 };
+        let panel_h = if self.panel
+            && (self.pipe.is_some() || self.comp.is_some() || self.extra_comp.is_some() || !self.qs.is_empty())
+        {
+            (ui.available_height() * 0.34).clamp(160.0, 300.0)
+        } else {
+            0.0
+        };
         if self.detail {
             match shaped_sel {
                 Some(pi) => {
@@ -666,7 +744,8 @@ impl FlowView {
         let dark = ui.visuals().dark_mode;
         let (bg, tc, wall) = viewkit::theme(dark);
         let sel_col = theme::iface_active(dark);
-        let sel_halo = Color32::from_rgba_unmultiplied(sel_col.r(), sel_col.g(), sel_col.b(), if dark { 90 } else { 115 });
+        let sel_halo =
+            Color32::from_rgba_unmultiplied(sel_col.r(), sel_col.g(), sel_col.b(), if dark { 90 } else { 115 });
         let sel_stroke_col = Color32::from_rgba_unmultiplied(sel_col.r(), sel_col.g(), sel_col.b(), 220);
         painter.rect_filled(rect, 0.0, bg);
         // camera (shared viewkit::Cam, synced with external `pub fitted`)
@@ -698,7 +777,10 @@ impl FlowView {
 
         // ------------------------------------------------------------ connector lines
         for ln in &l.links {
-            painter.line_segment([to(ln[0]), to(ln[1])], Stroke::new((1.6 * zoom.sqrt()).max(1.0), wall.gamma_multiply(0.7)));
+            painter.line_segment(
+                [to(ln[0]), to(ln[1])],
+                Stroke::new((1.6 * zoom.sqrt()).max(1.0), wall.gamma_multiply(0.7)),
+            );
         }
         // ECU read-outs (boxes are laid out first: hovering one reveals its control wires)
         let ecu_font = FontId::monospace((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
@@ -715,10 +797,15 @@ impl FlowView {
                     format!("MAP {} {}", fmt2(u_bar.v(g(3))), u_bar.shown),
                     format!("spark {}° BTDC", fmt2(g(4))),
                     format!("fuel {} mg / {} ms", fmt2(g(5)), fmt2(g(6))),
-                    if g(7).is_finite() && g(7) > 0.0 { format!("λ {}  trim {} %", fmt2(g(7)), fmt2(g(8))) } else { "λ –".into() },
+                    if g(7).is_finite() && g(7) > 0.0 {
+                        format!("λ {}  trim {} %", fmt2(g(7)), fmt2(g(8)))
+                    } else {
+                        "λ –".into()
+                    },
                 ];
                 let lh = ecu_font.size * 1.25;
-                let w = lines.iter().map(|t| t.chars().count()).max().unwrap_or(10) as f32 * ecu_font.size * 0.62 + 14.0;
+                let w =
+                    lines.iter().map(|t| t.chars().count()).max().unwrap_or(10) as f32 * ecu_font.size * 0.62 + 14.0;
                 (Rect::from_center_size(to(eg.pos), Vec2::new(w, lh * (lines.len() as f32 + 1.0) + 8.0)), lines, g(9))
             })
             .collect();
@@ -750,40 +837,43 @@ impl FlowView {
             // components with a geometry outline: to scale inside their box on the map
             if self.to_scale
                 && !p.periodic
-                && let Some(o) = p.outline.as_ref() {
-                    let tgt = Rect::from_center_size(to([o.frame[0], o.frame[1]]), Vec2::new(o.frame[2], o.frame[3]) * zoom).shrink(4.0 * zoom);
-                    let cx = ScaleCtx {
-                        field: self.field,
-                        fr,
-                        mean: &cache.mean_pipe,
-                        r,
-                        k,
-                        l,
-                        cm: &cm,
-                        wall,
-                        tc,
-                        dark,
-                        selected: self.pipe == Some(pi) && self.panel,
-                        u_field: &u_field,
-                        u_p: &u_p,
-                        u_t: &u_t,
-                        u_vel: &u_vel,
-                    };
-                    let ends = [to(p.path[0]), to(p.path[p.path.len() - 1])];
-                    if let Some(t) = draw_scaled(&painter, &cx, pi, p, o, tgt, false, pointer, Some(ends)) {
-                        tips.push((0.0, t));
-                        if resp.clicked() {
-                            clicked_pipe = Some(pi);
-                        }
-                        if resp.double_clicked() {
-                            open_detail = Some(pi);
-                        }
+                && let Some(o) = p.outline.as_ref()
+            {
+                let tgt =
+                    Rect::from_center_size(to([o.frame[0], o.frame[1]]), Vec2::new(o.frame[2], o.frame[3]) * zoom)
+                        .shrink(4.0 * zoom);
+                let cx = ScaleCtx {
+                    field: self.field,
+                    fr,
+                    mean: &cache.mean_pipe,
+                    r,
+                    k,
+                    l,
+                    cm: &cm,
+                    wall,
+                    tc,
+                    dark,
+                    selected: self.pipe == Some(pi) && self.panel,
+                    u_field: &u_field,
+                    u_p: &u_p,
+                    u_t: &u_t,
+                    u_vel: &u_vel,
+                };
+                let ends = [to(p.path[0]), to(p.path[p.path.len() - 1])];
+                if let Some(t) = draw_scaled(&painter, &cx, pi, p, o, tgt, false, pointer, Some(ends)) {
+                    tips.push((0.0, t));
+                    if resp.clicked() {
+                        clicked_pipe = Some(pi);
                     }
-                    if self.labels {
-                        labels.push((Pos2::new(tgt.center().x, tgt.bottom() + 9.0 * zoom.sqrt()), p.comp.clone()));
+                    if resp.double_clicked() {
+                        open_detail = Some(pi);
                     }
-                    continue;
                 }
+                if self.labels {
+                    labels.push((Pos2::new(tgt.center().x, tgt.bottom() + 9.0 * zoom.sqrt()), p.comp.clone()));
+                }
+                continue;
+            }
             let path = PathS::new(p.path.iter().map(|q| to(*q)).collect());
             let sel = self.pipe == Some(pi) && self.panel;
             // stations: the cell faces and the path vertices
@@ -793,9 +883,21 @@ impl FlowView {
             st.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
             let val_at = |s: f32| -> f32 {
                 let x = s * p.n as f32 - 0.5;
-                let (c0, w) = if p.periodic { (x.floor(), x - x.floor()) } else { (x.floor().clamp(0.0, (p.n - 1) as f32), (x - x.floor().clamp(0.0, (p.n - 1) as f32)).clamp(0.0, 1.0)) };
-                let ci = |c: f32| -> usize { if p.periodic { (c as isize).rem_euclid(p.n as isize) as usize } else { (c as usize).min(p.n - 1) } };
-                let (a, b) = (cell_val(self.field, fr, pi, ci(c0), &cache.mean_pipe), cell_val(self.field, fr, pi, ci(c0 + 1.0), &cache.mean_pipe));
+                let (c0, w) = if p.periodic {
+                    (x.floor(), x - x.floor())
+                } else {
+                    (
+                        x.floor().clamp(0.0, (p.n - 1) as f32),
+                        (x - x.floor().clamp(0.0, (p.n - 1) as f32)).clamp(0.0, 1.0),
+                    )
+                };
+                let ci = |c: f32| -> usize {
+                    if p.periodic { (c as isize).rem_euclid(p.n as isize) as usize } else { (c as usize).min(p.n - 1) }
+                };
+                let (a, b) = (
+                    cell_val(self.field, fr, pi, ci(c0), &cache.mean_pipe),
+                    cell_val(self.field, fr, pi, ci(c0 + 1.0), &cache.mean_pipe),
+                );
                 a + (b - a) * w
             };
             let d_at = |s: f32| -> f32 {
@@ -899,7 +1001,10 @@ impl FlowView {
                     let pipe_col = mix(cm(val_at(s)), Color32::WHITE, 0.14);
                     let ink = theme::contrast_ink(pipe_col);
                     let col = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), (90.0 + 165.0 * a) as u8);
-                    painter.add(Shape::line(vec![c - dir * sz * 0.5 + n * sz * 0.7, c + dir * sz * 0.5, c - dir * sz * 0.5 - n * sz * 0.7], Stroke::new((sz * 0.35).clamp(1.0, 2.2), col)));
+                    painter.add(Shape::line(
+                        vec![c - dir * sz * 0.5 + n * sz * 0.7, c + dir * sz * 0.5, c - dir * sz * 0.5 - n * sz * 0.7],
+                        Stroke::new((sz * 0.35).clamp(1.0, 2.2), col),
+                    ));
                 }
             }
             if self.labels {
@@ -916,7 +1021,9 @@ impl FlowView {
             if p.periodic {
                 // tracked wave: peak pressure position
                 if let Some(v) = fr.pipes.get(pi) {
-                    let (imax, _) = (0..p.n).fold((0, f32::NEG_INFINITY), |a, c| if v[c * CELL_STRIDE] > a.1 { (c, v[c * CELL_STRIDE]) } else { a });
+                    let (imax, _) = (0..p.n).fold((0, f32::NEG_INFINITY), |a, c| {
+                        if v[c * CELL_STRIDE] > a.1 { (c, v[c * CELL_STRIDE]) } else { a }
+                    });
                     let (c, t) = path.at((imax as f32 + 0.5) / p.n as f32);
                     let w = half_w(p.d[0]) + 5.0;
                     painter.line_segment([c + rot(t) * w, c - rot(t) * w], Stroke::new(2.2, sel_col));
@@ -944,34 +1051,82 @@ impl FlowView {
                 }
                 "gas_ambient" => {
                     let r = 15.0 * zoom;
-                    painter.circle_filled(c, r, Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), 48));
+                    painter.circle_filled(
+                        c,
+                        r,
+                        Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), 48),
+                    );
                     for i in 0..3 {
-                        painter.circle_stroke(c, r * (0.55 + 0.25 * i as f32), Stroke::new(1.1, Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), 160 - 40 * i)));
+                        painter.circle_stroke(
+                            c,
+                            r * (0.55 + 0.25 * i as f32),
+                            Stroke::new(
+                                1.1,
+                                Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), 160 - 40 * i),
+                            ),
+                        );
                     }
-                    icons::paint(&painter, Rect::from_center_size(c, Vec2::splat(18.0 * zoom.sqrt())), views::WAVE, amb_col);
+                    icons::paint(
+                        &painter,
+                        Rect::from_center_size(c, Vec2::splat(18.0 * zoom.sqrt())),
+                        views::WAVE,
+                        amb_col,
+                    );
                     (Rect::from_center_size(c, Vec2::splat(2.0 * r)), r)
                 }
                 _ => {
-                    let s = if v.tag == "cavity" { 10.0 + 22.0 * (v.v / vmax).cbrt() as f32 } else { 22.0 + 30.0 * (v.v / vmax).cbrt() as f32 };
-                    let sz = if v.kind == "gas_combustor" { Vec2::new(1.7 * s, s) } else if v.tag == "cavity" { Vec2::splat(s) } else { Vec2::new(1.15 * s, s) } * zoom;
+                    let s = if v.tag == "cavity" {
+                        10.0 + 22.0 * (v.v / vmax).cbrt() as f32
+                    } else {
+                        22.0 + 30.0 * (v.v / vmax).cbrt() as f32
+                    };
+                    let sz = if v.kind == "gas_combustor" {
+                        Vec2::new(1.7 * s, s)
+                    } else if v.tag == "cavity" {
+                        Vec2::splat(s)
+                    } else {
+                        Vec2::new(1.15 * s, s)
+                    } * zoom;
                     let r = Rect::from_center_size(c, sz);
                     let cr = if v.tag == "cavity" { (0.5 * sz.y) as u8 } else { (0.22 * sz.y).min(255.0) as u8 };
                     painter.rect_filled(r, CornerRadius::same(cr), fill);
                     // highlight band: a vessel look
-                    painter.rect_filled(Rect::from_min_max(r.min + Vec2::new(sz.x * 0.12, sz.y * 0.12), Pos2::new(r.max.x - sz.x * 0.12, r.min.y + sz.y * 0.28)), CornerRadius::same(cr / 2), Color32::from_white_alpha(28));
-                    painter.rect_stroke(r, CornerRadius::same(cr), Stroke::new((2.2 * zoom.sqrt()).max(1.4), wall), StrokeKind::Outside);
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            r.min + Vec2::new(sz.x * 0.12, sz.y * 0.12),
+                            Pos2::new(r.max.x - sz.x * 0.12, r.min.y + sz.y * 0.28),
+                        ),
+                        CornerRadius::same(cr / 2),
+                        Color32::from_white_alpha(28),
+                    );
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(cr),
+                        Stroke::new((2.2 * zoom.sqrt()).max(1.4), wall),
+                        StrokeKind::Outside,
+                    );
                     // combustion: a flame by the heat release rate
                     let hm = cache.vol_hrr.get(vi).copied().unwrap_or(0.0);
                     if hm > 0.0 && st[4] > 0.0 {
                         let a = (st[4] / hm).clamp(0.0, 1.0);
-                        flame(&painter, r.center_bottom() - Vec2::new(0.0, sz.y * 0.12), sz.y * 0.7 * (0.4 + 0.6 * a), a);
+                        flame(
+                            &painter,
+                            r.center_bottom() - Vec2::new(0.0, sz.y * 0.12),
+                            sz.y * 0.7 * (0.4 + 0.6 * a),
+                            a,
+                        );
                     }
                     (r, 0.5 * sz.y)
                 }
             };
             let _ = rad;
             if self.comp == Some((true, vi)) {
-                painter.rect_stroke(rect_v.expand(5.0 * zoom.sqrt()), CornerRadius::same(6), Stroke::new(3.0, sel_stroke_col), StrokeKind::Outside);
+                painter.rect_stroke(
+                    rect_v.expand(5.0 * zoom.sqrt()),
+                    CornerRadius::same(6),
+                    Stroke::new(3.0, sel_stroke_col),
+                    StrokeKind::Outside,
+                );
             }
             if pointer.is_some_and(|p| rect_v.expand(2.0).contains(p)) {
                 if resp.clicked() && v.kind != "junction" {
@@ -1005,7 +1160,13 @@ impl FlowView {
                     painter.text(
                         rect_v.center(),
                         Align2::CENTER_CENTER,
-                        format!("{} {}\n{} {}", fmt2(u_bar.v((st[0] as f64) * 1e-5)), u_bar.shown, fmt2(u_t.v(st[1] as f64)), u_t.shown),
+                        format!(
+                            "{} {}\n{} {}",
+                            fmt2(u_bar.v((st[0] as f64) * 1e-5)),
+                            u_bar.shown,
+                            fmt2(u_t.v(st[1] as f64)),
+                            u_t.shown
+                        ),
                         small.clone(),
                         contrast(fill),
                     );
@@ -1037,16 +1198,31 @@ impl FlowView {
             match f.kind.as_str() {
                 "gas_orifice" | "gas_valve" => {
                     // housing
-                    painter.add(Shape::closed_line(vec![q(-1.0, 1.0), q(1.0, 1.0), q(1.0, -1.0), q(-1.0, -1.0)], Stroke::new(1.2, wall)));
+                    painter.add(Shape::closed_line(
+                        vec![q(-1.0, 1.0), q(1.0, 1.0), q(1.0, -1.0), q(-1.0, -1.0)],
+                        Stroke::new(1.2, wall),
+                    ));
                     if f.kind == "gas_orifice" {
                         let g = 0.12 + 0.75 * open;
                         for sgn in [1.0, -1.0] {
-                            painter.add(Shape::convex_polygon(vec![q(-0.12, sgn), q(0.12, sgn), q(0.12, sgn * g), q(-0.12, sgn * g)], body, Stroke::new(1.0, wall)));
+                            painter.add(Shape::convex_polygon(
+                                vec![q(-0.12, sgn), q(0.12, sgn), q(0.12, sgn * g), q(-0.12, sgn * g)],
+                                body,
+                                Stroke::new(1.0, wall),
+                            ));
                         }
                     } else {
                         let col = mix(body, theme::success(dark), open);
-                        painter.add(Shape::convex_polygon(vec![q(-0.9, 0.9), q(0.0, 0.0), q(-0.9, -0.9)], col, Stroke::new(1.0, wall)));
-                        painter.add(Shape::convex_polygon(vec![q(0.9, 0.9), q(0.9, -0.9), q(0.0, 0.0)], col, Stroke::new(1.0, wall)));
+                        painter.add(Shape::convex_polygon(
+                            vec![q(-0.9, 0.9), q(0.0, 0.0), q(-0.9, -0.9)],
+                            col,
+                            Stroke::new(1.0, wall),
+                        ));
+                        painter.add(Shape::convex_polygon(
+                            vec![q(0.9, 0.9), q(0.9, -0.9), q(0.0, 0.0)],
+                            col,
+                            Stroke::new(1.0, wall),
+                        ));
                         // stem: lifted by the opening
                         painter.line_segment([q(0.0, 0.0), q(0.0, 1.2 + 0.8 * open)], Stroke::new(2.0, wall));
                     }
@@ -1074,7 +1250,8 @@ impl FlowView {
                         let len = lg * (0.4 + 2.2 * a);
                         let e = c + dir * lg * 0.5;
                         let mut m = Mesh::default();
-                        let hot = Color32::from_rgba_unmultiplied(heat_c.r(), heat_c.g(), heat_c.b(), (200.0 * a) as u8 + 30);
+                        let hot =
+                            Color32::from_rgba_unmultiplied(heat_c.r(), heat_c.g(), heat_c.b(), (200.0 * a) as u8 + 30);
                         let cold = Color32::from_rgba_unmultiplied(heat_c.r(), heat_c.g(), heat_c.b(), 0);
                         m.colored_vertex(e + n * we * hg * 0.5, hot);
                         m.colored_vertex(e - n * we * hg * 0.5, hot);
@@ -1084,7 +1261,13 @@ impl FlowView {
                         m.add_triangle(1, 3, 2);
                         painter.add(Shape::mesh(m));
                         if self.values {
-                            painter.text(e + dir * (len + 6.0), Align2::LEFT_CENTER, format!("{} {}", fmt2(u_force.v(st[2] as f64)), u_force.shown), small.clone(), tc);
+                            painter.text(
+                                e + dir * (len + 6.0),
+                                Align2::LEFT_CENTER,
+                                format!("{} {}", fmt2(u_force.v(st[2] as f64)), u_force.shown),
+                                small.clone(),
+                                tc,
+                            );
                         }
                     }
                 }
@@ -1103,11 +1286,20 @@ impl FlowView {
                         painter.line_segment([c, tip], Stroke::new(1.8, blade_c));
                     }
                     if self.values {
-                        painter.text(c + n * (hg * 0.5 + 8.0), Align2::CENTER_CENTER, format!("π = {}", fmt2(st[2] as f64)), small.clone(), tc);
+                        painter.text(
+                            c + n * (hg * 0.5 + 8.0),
+                            Align2::CENTER_CENTER,
+                            format!("π = {}", fmt2(st[2] as f64)),
+                            small.clone(),
+                            tc,
+                        );
                     }
                 }
                 "gas_throttle" => {
-                    painter.add(Shape::closed_line(vec![q(-1.0, 1.0), q(1.0, 1.0), q(1.0, -1.0), q(-1.0, -1.0)], Stroke::new(1.4, wall)));
+                    painter.add(Shape::closed_line(
+                        vec![q(-1.0, 1.0), q(1.0, 1.0), q(1.0, -1.0), q(-1.0, -1.0)],
+                        Stroke::new(1.4, wall),
+                    ));
                     // butterfly plate: perpendicular to the flow when closed, parallel wide open
                     let th = st[2].to_radians();
                     let pv = n * th.cos() + dir * th.sin();
@@ -1115,14 +1307,33 @@ impl FlowView {
                     painter.line_segment([c - pv * half, c + pv * half], Stroke::new((3.0 * zoom.sqrt()).max(2.0), tc));
                     painter.circle_filled(c, 2.5 * zoom.sqrt(), wall);
                     if self.values {
-                        painter.text(c + n * (hg * 0.5 + 8.0), Align2::CENTER_CENTER, format!("{} %", fmt2((open * 100.0) as f64)), small.clone(), tc);
+                        painter.text(
+                            c + n * (hg * 0.5 + 8.0),
+                            Align2::CENTER_CENTER,
+                            format!("{} %", fmt2((open * 100.0) as f64)),
+                            small.clone(),
+                            tc,
+                        );
                     }
                 }
                 "gas_fuel_injector" => {
                     let tip = c + dir * lg * 0.25;
-                    painter.add(Shape::convex_polygon(vec![c - dir * lg * 0.35 + n * hg * 0.22, c - dir * lg * 0.05 + n * hg * 0.22, tip, c - dir * lg * 0.05 - n * hg * 0.22, c - dir * lg * 0.35 - n * hg * 0.22], body, Stroke::new(1.2, wall)));
+                    painter.add(Shape::convex_polygon(
+                        vec![
+                            c - dir * lg * 0.35 + n * hg * 0.22,
+                            c - dir * lg * 0.05 + n * hg * 0.22,
+                            tip,
+                            c - dir * lg * 0.05 - n * hg * 0.22,
+                            c - dir * lg * 0.35 - n * hg * 0.22,
+                        ],
+                        body,
+                        Stroke::new(1.2, wall),
+                    ));
                     // solenoid band
-                    painter.line_segment([c - dir * lg * 0.2 + n * hg * 0.22, c - dir * lg * 0.2 - n * hg * 0.22], Stroke::new(2.5, theme::warn(dark)));
+                    painter.line_segment(
+                        [c - dir * lg * 0.2 + n * hg * 0.22, c - dir * lg * 0.2 - n * hg * 0.22],
+                        Stroke::new(2.5, theme::warn(dark)),
+                    );
                     if st[1] > 0.5 {
                         // the spray ends at the pipe centerline / cylinder wall the injector aims at
                         let reach = ((to(f.a) - tip).length() * 1.05).clamp(lg * 0.4, lg * 1.5);
@@ -1130,27 +1341,59 @@ impl FlowView {
                         for i in 0..14 {
                             let s = (i as f32 * 0.29 + fr.t as f32 * 1777.0).fract();
                             let off = ((i as f32 * 2.3).sin()) * s * hg * 0.45;
-                            painter.circle_filled(tip + dir * s * reach + n * off, 1.6 * zoom.sqrt(), Color32::from_rgba_unmultiplied(sp_c.r(), sp_c.g(), sp_c.b(), (240.0 * (1.0 - s)) as u8));
+                            painter.circle_filled(
+                                tip + dir * s * reach + n * off,
+                                1.6 * zoom.sqrt(),
+                                Color32::from_rgba_unmultiplied(
+                                    sp_c.r(),
+                                    sp_c.g(),
+                                    sp_c.b(),
+                                    (240.0 * (1.0 - s)) as u8,
+                                ),
+                            );
                         }
                     }
                     if self.values {
-                        painter.text(c + n * (hg * 0.5 + 8.0), Align2::CENTER_CENTER, format!("{} mg", fmt2(st[2] as f64)), small.clone(), tc);
+                        painter.text(
+                            c + n * (hg * 0.5 + 8.0),
+                            Align2::CENTER_CENTER,
+                            format!("{} mg", fmt2(st[2] as f64)),
+                            small.clone(),
+                            tc,
+                        );
                     }
                 }
                 "gas_injector" => {
                     let tip = c + dir * lg * 0.25;
-                    painter.add(Shape::convex_polygon(vec![c - dir * lg * 0.3 + n * hg * 0.25, tip, c - dir * lg * 0.3 - n * hg * 0.25], body, Stroke::new(1.2, wall)));
+                    painter.add(Shape::convex_polygon(
+                        vec![c - dir * lg * 0.3 + n * hg * 0.25, tip, c - dir * lg * 0.3 - n * hg * 0.25],
+                        body,
+                        Stroke::new(1.2, wall),
+                    ));
                     if st[0].abs() > 0.0 {
                         let a = if mmax > 0.0 { (st[0].abs() / mmax).clamp(0.2, 1.0) } else { 1.0 };
                         for i in 0..9 {
                             let s = (i as f32 * 0.37 + fr.t as f32 * 977.0).fract();
                             let off = ((i as f32 * 1.7).sin()) * s * hg * 0.35;
-                            painter.circle_filled(tip + dir * s * lg * 0.6 + n * off, 1.5 * zoom.sqrt(), Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), (220.0 * a * (1.0 - s)) as u8));
+                            painter.circle_filled(
+                                tip + dir * s * lg * 0.6 + n * off,
+                                1.5 * zoom.sqrt(),
+                                Color32::from_rgba_unmultiplied(
+                                    amb_col.r(),
+                                    amb_col.g(),
+                                    amb_col.b(),
+                                    (220.0 * a * (1.0 - s)) as u8,
+                                ),
+                            );
                         }
                     }
                 }
                 "gas_source" => {
-                    painter.add(Shape::convex_polygon(vec![q(-0.6, 0.35), q(-0.2, 0.35), q(0.3, 0.9), q(0.3, -0.9), q(-0.2, -0.35), q(-0.6, -0.35)], body, Stroke::new(1.2, wall)));
+                    painter.add(Shape::convex_polygon(
+                        vec![q(-0.6, 0.35), q(-0.2, 0.35), q(0.3, 0.9), q(0.3, -0.9), q(-0.2, -0.35), q(-0.6, -0.35)],
+                        body,
+                        Stroke::new(1.2, wall),
+                    ));
                     let a = if amax > 0.0 { (st[2].abs() / amax).clamp(0.0, 1.0) } else { 0.0 };
                     for i in 1..=3 {
                         let rr = hg * (0.4 + 0.3 * i as f32);
@@ -1160,7 +1403,18 @@ impl FlowView {
                                 c + dir * (lg * 0.15) + (dir * ang.cos() + n * ang.sin()) * rr
                             })
                             .collect();
-                        painter.add(Shape::line(pts, Stroke::new(1.3, Color32::from_rgba_unmultiplied(ac_c.r(), ac_c.g(), ac_c.b(), (60.0 + 190.0 * a) as u8 / i as u8))));
+                        painter.add(Shape::line(
+                            pts,
+                            Stroke::new(
+                                1.3,
+                                Color32::from_rgba_unmultiplied(
+                                    ac_c.r(),
+                                    ac_c.g(),
+                                    ac_c.b(),
+                                    (60.0 + 190.0 * a) as u8 / i as u8,
+                                ),
+                            ),
+                        ));
                     }
                 }
                 _ => {
@@ -1168,24 +1422,42 @@ impl FlowView {
                 }
             }
             // mass flow arrow
-            if matches!(f.kind.as_str(), "gas_orifice" | "gas_valve" | "gas_nozzle" | "gas_compressor" | "gas_turbine" | "gas_throttle") && mmax > 0.0 && st[0].abs() > 1e-3 * mmax {
+            if matches!(
+                f.kind.as_str(),
+                "gas_orifice" | "gas_valve" | "gas_nozzle" | "gas_compressor" | "gas_turbine" | "gas_throttle"
+            ) && mmax > 0.0
+                && st[0].abs() > 1e-3 * mmax
+            {
                 let a = (st[0].abs() / mmax).clamp(0.0, 1.0);
                 let d = if st[0] >= 0.0 { dir } else { -dir };
                 let base = c - n * (hg * 0.5 + 7.0 * zoom.sqrt());
                 let len = lg * (0.3 + 0.5 * a);
-                let col = Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), (110.0 + 145.0 * a) as u8);
+                let col =
+                    Color32::from_rgba_unmultiplied(amb_col.r(), amb_col.g(), amb_col.b(), (110.0 + 145.0 * a) as u8);
                 let tip = base + d * len * 0.5;
                 painter.line_segment([base - d * len * 0.5, tip], Stroke::new(1.0 + 2.5 * a, col));
-                painter.add(Shape::convex_polygon(vec![tip + d * 5.0, tip + rot(d) * 3.5, tip - rot(d) * 3.5], col, Stroke::NONE));
+                painter.add(Shape::convex_polygon(
+                    vec![tip + d * 5.0, tip + rot(d) * 3.5, tip - rot(d) * 3.5],
+                    col,
+                    Stroke::NONE,
+                ));
             }
             if self.comp == Some((false, fi)) {
-                painter.rect_stroke(Rect::from_center_size(c, Vec2::new(lg * 1.25, hg * 1.5)), CornerRadius::same(5), Stroke::new(3.0, sel_stroke_col), StrokeKind::Outside);
+                painter.rect_stroke(
+                    Rect::from_center_size(c, Vec2::new(lg * 1.25, hg * 1.5)),
+                    CornerRadius::same(5),
+                    Stroke::new(3.0, sel_stroke_col),
+                    StrokeKind::Outside,
+                );
             }
             if hover_d(c) < 0.6 * lg {
                 if resp.clicked() {
                     clicked_comp = Some((false, fi));
                 }
-                let has_open = matches!(f.kind.as_str(), "gas_orifice" | "gas_valve" | "gas_throttle" | "gas_injector" | "gas_fuel_injector");
+                let has_open = matches!(
+                    f.kind.as_str(),
+                    "gas_orifice" | "gas_valve" | "gas_throttle" | "gas_injector" | "gas_fuel_injector"
+                );
                 let open_str = if has_open { format!("\nopening {}", fmt2(st[1] as f64)) } else { String::new() };
                 tips.push((
                     hover_d(c) * 0.5,
@@ -1238,7 +1510,11 @@ impl FlowView {
             let qm = cache.cyl_q.get(ci).copied().unwrap_or(0.0);
             if qm > 0.0 && st[5] > 0.0 {
                 let a = (st[5] / qm).clamp(0.0, 1.0);
-                painter.rect_filled(gas, 0.0, Color32::from_rgba_unmultiplied(heat_c.r(), heat_c.g(), heat_c.b(), (150.0 * a) as u8));
+                painter.rect_filled(
+                    gas,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(heat_c.r(), heat_c.g(), heat_c.b(), (150.0 * a) as u8),
+                );
                 flame(&painter, Pos2::new(c.x, y_h + 0.7 * (y_p - y_h)), (y_p - y_h) * 0.8 * (0.3 + 0.7 * a), a);
             }
             // piston, rings and pin
@@ -1246,7 +1522,10 @@ impl FlowView {
             painter.rect_filled(pr, CornerRadius::same(2), Color32::from_gray(if dark { 140 } else { 175 }));
             for i in 1..=3 {
                 let yy = y_p + ph * 0.09 * i as f32;
-                painter.line_segment([Pos2::new(pr.left(), yy), Pos2::new(pr.right(), yy)], Stroke::new(0.8, Color32::from_gray(90)));
+                painter.line_segment(
+                    [Pos2::new(pr.left(), yy), Pos2::new(pr.right(), yy)],
+                    Stroke::new(0.8, Color32::from_gray(90)),
+                );
             }
             let pin = Pos2::new(c.x, y_p + 0.55 * ph);
             // crank: center from the TDC geometry
@@ -1259,7 +1538,10 @@ impl FlowView {
             // counterweight opposite the pin
             let cw = cc - Vec2::new(th.sin(), -th.cos()) * r_c * 0.8;
             painter.circle_filled(cw, r_c * 0.5, Color32::from_gray(if dark { 110 } else { 150 }));
-            painter.line_segment([pin, cp], Stroke::new((0.16 * w).max(2.0), Color32::from_gray(if dark { 170 } else { 120 })));
+            painter.line_segment(
+                [pin, cp],
+                Stroke::new((0.16 * w).max(2.0), Color32::from_gray(if dark { 170 } else { 120 })),
+            );
             painter.circle_filled(pin, 0.06 * w, wall);
             painter.circle_filled(cp, 0.07 * w, wall);
             painter.circle_filled(cc, 0.05 * w, wall);
@@ -1269,7 +1551,11 @@ impl FlowView {
                 let tip = Pos2::new(c.x, y_h + 2.0);
                 if spk[1] < 25.0 {
                     let a = 1.0 - spk[1] / 25.0;
-                    painter.circle_filled(tip + Vec2::new(0.0, 3.0), (4.0 + 6.0 * a) * zoom.sqrt(), Color32::from_rgba_unmultiplied(spark_c.r(), spark_c.g(), spark_c.b(), (230.0 * a) as u8));
+                    painter.circle_filled(
+                        tip + Vec2::new(0.0, 3.0),
+                        (4.0 + 6.0 * a) * zoom.sqrt(),
+                        Color32::from_rgba_unmultiplied(spark_c.r(), spark_c.g(), spark_c.b(), (230.0 * a) as u8),
+                    );
                     painter.circle_filled(tip + Vec2::new(0.0, 3.0), 2.0 * zoom.sqrt(), theme::contrast_ink(spark_c));
                 }
             }
@@ -1277,7 +1563,11 @@ impl FlowView {
             let ls = Stroke::new((2.4 * zoom.sqrt()).max(1.5), wall);
             painter.line_segment([Pos2::new(xl, y_h), Pos2::new(xl, liner_bot)], ls);
             painter.line_segment([Pos2::new(xr, y_h), Pos2::new(xr, liner_bot)], ls);
-            painter.rect_filled(Rect::from_min_max(Pos2::new(xl - 4.0 * zoom, y_h - 10.0 * zoom), Pos2::new(xr + 4.0 * zoom, y_h)), 0.0, Color32::from_gray(if dark { 85 } else { 185 }));
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(xl - 4.0 * zoom, y_h - 10.0 * zoom), Pos2::new(xr + 4.0 * zoom, y_h)),
+                0.0,
+                Color32::from_gray(if dark { 85 } else { 185 }),
+            );
             // valves and ports
             for (vi, sgn) in [(0usize, -1.0f32), (1, 1.0)] {
                 let vx = c.x + sgn * 0.25 * w;
@@ -1288,15 +1578,38 @@ impl FlowView {
                 let pp = to(cy.interfaces[vi]);
                 let mouth = Pos2::new(vx, y_h - 6.0 * zoom);
                 let open = (st[2 + vi] / (cy.valve_lift[vi] as f32).max(1e-9)).clamp(0.0, 1.0);
-                painter.line_segment([pp, mouth], Stroke::new((0.6 * vw).max(2.0), mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.55 * open)));
+                painter.line_segment(
+                    [pp, mouth],
+                    Stroke::new(
+                        (0.6 * vw).max(2.0),
+                        mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.55 * open),
+                    ),
+                );
                 painter.line_segment([pp, mouth], Stroke::new(1.0, wall.gamma_multiply(0.6)));
                 // stem and head
-                painter.line_segment([Pos2::new(vx, y_h - 14.0 * zoom + lift), Pos2::new(vx, y_h + lift)], Stroke::new(1.6, col));
-                painter.add(Shape::convex_polygon(vec![Pos2::new(vx - 0.5 * vw, y_h + lift + 1.5), Pos2::new(vx - 0.15 * vw, y_h + lift - 2.0), Pos2::new(vx + 0.15 * vw, y_h + lift - 2.0), Pos2::new(vx + 0.5 * vw, y_h + lift + 1.5)], col, Stroke::new(0.8, wall)));
+                painter.line_segment(
+                    [Pos2::new(vx, y_h - 14.0 * zoom + lift), Pos2::new(vx, y_h + lift)],
+                    Stroke::new(1.6, col),
+                );
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(vx - 0.5 * vw, y_h + lift + 1.5),
+                        Pos2::new(vx - 0.15 * vw, y_h + lift - 2.0),
+                        Pos2::new(vx + 0.15 * vw, y_h + lift - 2.0),
+                        Pos2::new(vx + 0.5 * vw, y_h + lift + 1.5),
+                    ],
+                    col,
+                    Stroke::new(0.8, wall),
+                ));
             }
             let body = Rect::from_min_max(Pos2::new(xl, y_h - 10.0 * zoom), Pos2::new(xr, liner_bot));
             if self.comp == Some((true, cy.vol)) {
-                painter.rect_stroke(body.expand(5.0 * zoom.sqrt()), CornerRadius::same(6), Stroke::new(3.0, sel_stroke_col), StrokeKind::Outside);
+                painter.rect_stroke(
+                    body.expand(5.0 * zoom.sqrt()),
+                    CornerRadius::same(6),
+                    Stroke::new(3.0, sel_stroke_col),
+                    StrokeKind::Outside,
+                );
             }
             if pointer.is_some_and(|p| body.contains(p)) {
                 if resp.clicked() {
@@ -1328,7 +1641,15 @@ impl FlowView {
                 painter.text(
                     Pos2::new(xr + 6.0 * zoom, y_h + 4.0),
                     Align2::LEFT_TOP,
-                    format!("{}°\n{} {}\n{} {}\n{}", fmt2(st[6] as f64), fmt2(u_bar.v((vs[0] as f64) * 1e-5)), u_bar.shown, fmt2(u_t.v(vs[1] as f64)), u_t.shown, stroke_name(st[6], cy.period)),
+                    format!(
+                        "{}°\n{} {}\n{} {}\n{}",
+                        fmt2(st[6] as f64),
+                        fmt2(u_bar.v((vs[0] as f64) * 1e-5)),
+                        u_bar.shown,
+                        fmt2(u_t.v(vs[1] as f64)),
+                        u_t.shown,
+                        stroke_name(st[6], cy.period)
+                    ),
                     small.clone(),
                     tc,
                 );
@@ -1360,13 +1681,28 @@ impl FlowView {
                     Pos2::new(c.x + wy as f32 * scale, c.y - wz as f32 * scale)
                 })
                 .collect();
-            let chamber_fill = vol_val(self.field, fr, ro.vols[0], &cache.mean_vol).map(&cmc).unwrap_or(Color32::from_gray(145));
+            let chamber_fill =
+                vol_val(self.field, fr, ro.vols[0], &cache.mean_vol).map(&cmc).unwrap_or(Color32::from_gray(145));
             painter.add(Shape::convex_polygon(epi, chamber_fill, Stroke::new((2.2 * zoom.sqrt()).max(1.4), wall)));
-            painter.add(Shape::convex_polygon(tri, Color32::from_gray(if dark { 125 } else { 185 }), Stroke::new(1.2, wall)));
-            painter.circle_filled(Pos2::new(c.x + cy as f32 * scale, c.y - cz as f32 * scale), (ro.e as f32 * scale).max(2.5), wall);
+            painter.add(Shape::convex_polygon(
+                tri,
+                Color32::from_gray(if dark { 125 } else { 185 }),
+                Stroke::new(1.2, wall),
+            ));
+            painter.circle_filled(
+                Pos2::new(c.x + cy as f32 * scale, c.y - cz as f32 * scale),
+                (ro.e as f32 * scale).max(2.5),
+                wall,
+            );
             for (pi_port, col, frac) in [(ro.interfaces[0], vin_c, st[7]), (ro.interfaces[1], vex_c, st[8])] {
                 let pp = to(pi_port);
-                painter.line_segment([pp, c], Stroke::new((5.0 * zoom).max(2.0), mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.65 * frac.clamp(0.0, 1.0))));
+                painter.line_segment(
+                    [pp, c],
+                    Stroke::new(
+                        (5.0 * zoom).max(2.0),
+                        mix(Color32::from_gray(if dark { 60 } else { 210 }), col, 0.65 * frac.clamp(0.0, 1.0)),
+                    ),
+                );
             }
             if self.values {
                 painter.text(
@@ -1386,23 +1722,55 @@ impl FlowView {
         for pg in &l.plugs {
             let c = to(pg.pos);
             let spk = pg.cyl.and_then(|ci| fr.sparks.get(ci)).copied().unwrap_or([0.0; 4]);
-            painter.rect_filled(Rect::from_center_size(c - Vec2::new(0.0, 5.0 * zoom), Vec2::new(7.0, 14.0) * zoom), CornerRadius::same(2), if dark { Color32::from_gray(225) } else { Color32::from_gray(242) });
-            painter.rect_stroke(Rect::from_center_size(c - Vec2::new(0.0, 5.0 * zoom), Vec2::new(7.0, 14.0) * zoom), CornerRadius::same(2), Stroke::new(0.8, wall), StrokeKind::Inside);
-            painter.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 4.0 * zoom), Vec2::new(9.0, 5.0) * zoom), CornerRadius::same(1), Color32::from_gray(140));
-            painter.line_segment([c + Vec2::new(0.0, 6.5 * zoom), c + Vec2::new(0.0, 10.0 * zoom)], Stroke::new(1.5, wall));
+            painter.rect_filled(
+                Rect::from_center_size(c - Vec2::new(0.0, 5.0 * zoom), Vec2::new(7.0, 14.0) * zoom),
+                CornerRadius::same(2),
+                if dark { Color32::from_gray(225) } else { Color32::from_gray(242) },
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(c - Vec2::new(0.0, 5.0 * zoom), Vec2::new(7.0, 14.0) * zoom),
+                CornerRadius::same(2),
+                Stroke::new(0.8, wall),
+                StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(c + Vec2::new(0.0, 4.0 * zoom), Vec2::new(9.0, 5.0) * zoom),
+                CornerRadius::same(1),
+                Color32::from_gray(140),
+            );
+            painter.line_segment(
+                [c + Vec2::new(0.0, 6.5 * zoom), c + Vec2::new(0.0, 10.0 * zoom)],
+                Stroke::new(1.5, wall),
+            );
             if spk[3] > 0.5 && spk[1] < 25.0 {
                 let a = 1.0 - spk[1] / 25.0;
-                painter.circle_filled(c + Vec2::new(0.0, 11.0 * zoom), 6.0 * zoom * a + 2.0, Color32::from_rgba_unmultiplied(spark_c.r(), spark_c.g(), spark_c.b(), (230.0 * a) as u8));
+                painter.circle_filled(
+                    c + Vec2::new(0.0, 11.0 * zoom),
+                    6.0 * zoom * a + 2.0,
+                    Color32::from_rgba_unmultiplied(spark_c.r(), spark_c.g(), spark_c.b(), (230.0 * a) as u8),
+                );
             }
             if self.values && spk[3] > 0.5 {
-                let (off, al) = if pg.cyl.is_some() { (Vec2::new(-9.0 * zoom, 0.0), Align2::RIGHT_CENTER) } else { (Vec2::new(9.0 * zoom, 0.0), Align2::LEFT_CENTER) };
+                let (off, al) = if pg.cyl.is_some() {
+                    (Vec2::new(-9.0 * zoom, 0.0), Align2::RIGHT_CENTER)
+                } else {
+                    (Vec2::new(9.0 * zoom, 0.0), Align2::LEFT_CENTER)
+                };
                 painter.text(c + off, al, format!("{}°", fmt2(spk[0] as f64)), small.clone(), tc);
             }
             if self.labels && pg.cyl.is_none() {
                 labels.push((c - Vec2::new(0.0, 18.0 * zoom), pg.comp.clone()));
             }
             if hover_d(c) < 12.0 * zoom {
-                tips.push((0.0, format!("{}\nspark advance {}° BTDC\nknock integral {}", pg.comp, fmt2(spk[0] as f64), fmt2(spk[2] as f64))));
+                tips.push((
+                    0.0,
+                    format!(
+                        "{}\nspark advance {}° BTDC\nknock integral {}",
+                        pg.comp,
+                        fmt2(spk[0] as f64),
+                        fmt2(spk[2] as f64)
+                    ),
+                ));
             }
         }
         let ecu_hdr_col = theme::subassembly(dark);
@@ -1410,13 +1778,36 @@ impl FlowView {
             let (fnt, lh) = (ecu_font.clone(), ecu_font.size * 1.25);
             let is_sel = self.extra_comp == Some((false, ei));
             painter.rect_filled(*r, CornerRadius::same(5), theme::card_fill(dark, false));
-            painter.rect_stroke(*r, CornerRadius::same(5), Stroke::new(if is_sel { 2.5 } else { 1.5 }, if is_sel { sel_col } else { ecu_hdr_col }), StrokeKind::Outside);
-            painter.text(r.left_top() + Vec2::new(7.0, 4.0), Align2::LEFT_TOP, format!("ECU {}", eg.comp), fnt.clone(), ecu_hdr_col);
+            painter.rect_stroke(
+                *r,
+                CornerRadius::same(5),
+                Stroke::new(if is_sel { 2.5 } else { 1.5 }, if is_sel { sel_col } else { ecu_hdr_col }),
+                StrokeKind::Outside,
+            );
+            painter.text(
+                r.left_top() + Vec2::new(7.0, 4.0),
+                Align2::LEFT_TOP,
+                format!("ECU {}", eg.comp),
+                fnt.clone(),
+                ecu_hdr_col,
+            );
             for (i, t) in lines.iter().enumerate() {
-                painter.text(r.left_top() + Vec2::new(7.0, 4.0 + lh * (i as f32 + 1.0)), Align2::LEFT_TOP, t, fnt.clone(), tc);
+                painter.text(
+                    r.left_top() + Vec2::new(7.0, 4.0 + lh * (i as f32 + 1.0)),
+                    Align2::LEFT_TOP,
+                    t,
+                    fnt.clone(),
+                    tc,
+                );
             }
             if *cut > 0.5 {
-                painter.text(r.right_top() + Vec2::new(-6.0, 4.0), Align2::RIGHT_TOP, "FUEL CUT", fnt.clone(), theme::error(dark));
+                painter.text(
+                    r.right_top() + Vec2::new(-6.0, 4.0),
+                    Align2::RIGHT_TOP,
+                    "FUEL CUT",
+                    fnt.clone(),
+                    theme::error(dark),
+                );
             }
             if pointer.is_some_and(|p| r.contains(p)) && resp.clicked() {
                 clicked_extra = Some((false, ei));
@@ -1436,7 +1827,19 @@ impl FlowView {
             let pm = cache.mic_max.get(mi).copied().unwrap_or(0.0);
             let a = if pm > 0.0 { (p.abs() / pm).clamp(0.0, 1.0) } else { 0.0 };
             for i in 1..=3 {
-                painter.circle_stroke(c, (6.0 + 5.0 * i as f32 * (0.5 + a)) * zoom, Stroke::new(1.1, Color32::from_rgba_unmultiplied(mic_ring_c.r(), mic_ring_c.g(), mic_ring_c.b(), ((75.0 + 170.0 * a) / i as f32) as u8)));
+                painter.circle_stroke(
+                    c,
+                    (6.0 + 5.0 * i as f32 * (0.5 + a)) * zoom,
+                    Stroke::new(
+                        1.1,
+                        Color32::from_rgba_unmultiplied(
+                            mic_ring_c.r(),
+                            mic_ring_c.g(),
+                            mic_ring_c.b(),
+                            ((75.0 + 170.0 * a) / i as f32) as u8,
+                        ),
+                    ),
+                );
             }
             painter.circle_filled(c - Vec2::new(0.0, 3.0 * zoom), 5.0 * zoom, tc);
             painter.line_segment([c, c + Vec2::new(0.0, 9.0 * zoom)], Stroke::new(2.0, tc));
@@ -1445,7 +1848,13 @@ impl FlowView {
             }
             if self.values {
                 let spl = 20.0 * ((p.abs() as f64).max(1e-9) / 2e-5).log10();
-                painter.text(c + Vec2::new(12.0 * zoom, 0.0), Align2::LEFT_CENTER, format!("{} {}\n{} dB", fmt2(u_p.v(p as f64)), u_p.shown, fmt2(spl)), small.clone(), tc);
+                painter.text(
+                    c + Vec2::new(12.0 * zoom, 0.0),
+                    Align2::LEFT_CENTER,
+                    format!("{} {}\n{} dB", fmt2(u_p.v(p as f64)), u_p.shown, fmt2(spl)),
+                    small.clone(),
+                    tc,
+                );
             }
             if self.labels {
                 labels.push((c - Vec2::new(0.0, 16.0 * zoom), m.comp.clone()));
@@ -1454,7 +1863,17 @@ impl FlowView {
                 if resp.clicked() {
                     clicked_extra = Some((true, mi));
                 }
-                tips.push((0.0, format!("{} (r = {} {})\nsound pressure {} {}", m.comp, fmt2(u_len.v(m.r)), u_len.shown, fmt2(u_p.v(p as f64)), u_p.shown)));
+                tips.push((
+                    0.0,
+                    format!(
+                        "{} (r = {} {})\nsound pressure {} {}",
+                        m.comp,
+                        fmt2(u_len.v(m.r)),
+                        u_len.shown,
+                        fmt2(u_p.v(p as f64)),
+                        u_p.shown
+                    ),
+                ));
             }
         }
 
@@ -1484,9 +1903,15 @@ impl FlowView {
             format!("{} · t = {}", r.case_name, viewkit::fmt_time(fr.t))
         };
         let g_title = painter.layout(title_txt, FontId::proportional(13.0), tc, max_title_w);
-        let title_pill = Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), g_title.size() + Vec2::new(12.0, 8.0));
+        let title_pill =
+            Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), g_title.size() + Vec2::new(12.0, 8.0));
         painter.rect_filled(title_pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-        painter.rect_stroke(title_pill, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            title_pill,
+            CornerRadius::same(theme::R_MD),
+            Stroke::new(1.0, theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         painter.galley(title_pill.min + Vec2::new(6.0, 4.0), g_title, tc);
 
         let leg_title = if u_field.shown.is_empty() {
@@ -1527,7 +1952,9 @@ impl FlowView {
             legend_h(&painter, rect, &cyl_lbl, clo_d, chi_d, tc, dark, &cmc_disp);
         }
         // tooltip of the nearest item (clamped inside viewport via viewkit::tip)
-        if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
+        if let (Some(p), Some((_, t))) =
+            (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)))
+        {
             viewkit::tip(&painter, rect, p, t, dark);
         }
         if let Some(ec) = clicked_extra {
@@ -1566,8 +1993,16 @@ impl FlowView {
 
     /// One to-scale component alone at full size: equal scaling in x and r, labelled stations, a length
     /// scale bar and the hover read-out (x, r, A/A_t and the shown quantity).
-    #[allow(clippy::too_many_arguments)]
-    fn detail_view(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize, pi: usize, panel_h: f32, range: (f32, f32)) {
+    fn detail_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: usize,
+        r: &CaseResult,
+        k: usize,
+        pi: usize,
+        panel_h: f32,
+        range: (f32, f32),
+    ) {
         let Some(l) = r.flow.as_ref() else { return };
         let (p, fr) = (&l.pipes[pi], &r.flow_frames[k]);
         let Some(o) = p.outline.as_ref() else { return };
@@ -1582,7 +2017,11 @@ impl FlowView {
             let b = u_field.v(auto_hi as f64) as f32;
             if a <= b { (a, b) } else { (b, a) }
         };
-        let (lo_d, hi_d) = if self.scale.manual && self.scale.min.is_finite() && self.scale.max.is_finite() && self.scale.min < self.scale.max {
+        let (lo_d, hi_d) = if self.scale.manual
+            && self.scale.min.is_finite()
+            && self.scale.max.is_finite()
+            && self.scale.min < self.scale.max
+        {
             (self.scale.min as f32, self.scale.max as f32)
         } else {
             (disp_lo, disp_hi)
@@ -1651,9 +2090,15 @@ impl FlowView {
         let len = o.wall.last().map(|q| q[0]).unwrap_or(0.0);
         let r_in = o.wall.first().map(|q| q[1]).unwrap_or(0.0);
         let r_ex = o.wall.last().map(|q| q[1]).unwrap_or(0.0);
-        let r_t = o.throat.map(|x| wall_r(o, x)).unwrap_or_else(|| o.wall.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min));
+        let r_t =
+            o.throat.map(|x| wall_r(o, x)).unwrap_or_else(|| o.wall.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min));
         let max_hdr_w = (rect.width() - 140.0).max(120.0);
-        let g_title = painter.layout(format!("{} · t = {}", r.case_name, viewkit::fmt_time(fr.t)), FontId::proportional(13.0), tc, max_hdr_w);
+        let g_title = painter.layout(
+            format!("{} · t = {}", r.case_name, viewkit::fmt_time(fr.t)),
+            FontId::proportional(13.0),
+            tc,
+            max_hdr_w,
+        );
         let dim_str = format!(
             "length {} · inlet r {} · {} r {} · exit r {}   r_exit / r_throat = {}   A_exit / A_throat = {}",
             viewkit::fmt_length(len as f64),
@@ -1669,7 +2114,12 @@ impl FlowView {
         let pill_h = g_title.size().y + 3.0 + g_dim.size().y + 10.0;
         let hdr_pill = Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), Vec2::new(pill_w, pill_h));
         painter.rect_filled(hdr_pill, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-        painter.rect_stroke(hdr_pill, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            hdr_pill,
+            CornerRadius::same(theme::R_MD),
+            Stroke::new(1.0, theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0), g_title.clone(), tc);
         painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0 + g_title.size().y + 3.0), g_dim, tc.gamma_multiply(0.88));
 
@@ -1775,8 +2225,10 @@ impl FlowView {
         let frames = &r.flow_frames;
         let pipe = self.pipe.filter(|p| *p < l.pipes.len());
         let ncomp = l.pipes.len() + l.vols.len() + l.flows.len() + l.ecus.len() + l.mics.len();
-        let items: Vec<(usize, String)> = self.qs.items_for(self.sel_index(l)).into_iter().filter(|(c, _)| *c < ncomp).collect();
-        let has_xt = frames.len() >= 2 && r.kind == omp::model::StudyKind::Transient && frames.last().unwrap().t > frames[0].t;
+        let items: Vec<(usize, String)> =
+            self.qs.items_for(self.sel_index(l)).into_iter().filter(|(c, _)| *c < ncomp).collect();
+        let has_xt =
+            frames.len() >= 2 && r.kind == omp::model::StudyKind::Transient && frames.last().unwrap().t > frames[0].t;
         if pipe.is_some() {
             let tab_lbl = if has_xt { "Profile and x–t diagram" } else { "Profile" };
             ui.horizontal_wrapped(|ui| {
@@ -1822,7 +2274,11 @@ impl FlowView {
                 .map(|(n, (ci, key))| {
                     let (lb, q) = info(*ci, key);
                     let s = series(r, l, frames, *ci, key);
-                    let vals: Vec<f64> = if cols.len() == 1 { s.last().map(|p| vec![p[1]]).unwrap_or_default() } else { [s.first(), s.last()].into_iter().flatten().map(|p| p[1]).collect() };
+                    let vals: Vec<f64> = if cols.len() == 1 {
+                        s.last().map(|p| vec![p[1]]).unwrap_or_default()
+                    } else {
+                        [s.first(), s.last()].into_iter().flatten().map(|p| p[1]).collect()
+                    };
                     StatRow { label: lb, unit: q.unit, vals, color: viewkit::pal_for(n, dark) }
                 })
                 .collect();
@@ -1833,18 +2289,33 @@ impl FlowView {
                 .enumerate()
                 .map(|(n, (ci, key))| {
                     let (lb, q) = info(*ci, key);
-                    Trace { label: lb, unit: q.unit, pts: series(r, l, frames, *ci, key), color: viewkit::pal_for(n, dark) }
+                    Trace {
+                        label: lb,
+                        unit: q.unit,
+                        pts: series(r, l, frames, *ci, key),
+                        color: viewkit::pal_for(n, dark),
+                    }
                 })
                 .collect();
             viewkit::trace_plots(ui, "flow_trace", &traces, ("time", "s"), frames.get(k).map(|f| f.t), h - 30.0);
         }
     }
 
-    fn profile(&mut self, ui: &mut egui::Ui, l: &FlowLayout, p: &PipeGeo, pi: usize, frames: &[FlowFrame], k: usize, h: f32) {
+    fn profile(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: &FlowLayout,
+        p: &PipeGeo,
+        pi: usize,
+        frames: &[FlowFrame],
+        k: usize,
+        h: f32,
+    ) {
         let dark = ui.visuals().dark_mode;
         let cache = self.cache.as_ref().unwrap();
         let x = |c: usize| p.len * (c as f64 + 0.5) / p.n as f64;
-        let cur: Vec<[f64; 2]> = (0..p.n).map(|c| [x(c), cell_val(self.field, &frames[k], pi, c, &cache.mean_pipe) as f64]).collect();
+        let cur: Vec<[f64; 2]> =
+            (0..p.n).map(|c| [x(c), cell_val(self.field, &frames[k], pi, c, &cache.mean_pipe) as f64]).collect();
         let (mut lo, mut hi) = (vec![f64::INFINITY; p.n], vec![f64::NEG_INFINITY; p.n]);
         for fr in frames {
             for c in 0..p.n {
@@ -1855,23 +2326,69 @@ impl FlowView {
         }
         let name = self.field.name(l);
         let unit = self.field.unit();
-        let (xs, ys) = (viewkit::UnitSel::get(ui.ctx(), "m"), viewkit::UnitSel::get(ui.ctx(), if unit == "-" { "" } else { unit }));
+        let (xs, ys) = (
+            viewkit::UnitSel::get(ui.ctx(), "m"),
+            viewkit::UnitSel::get(ui.ctx(), if unit == "-" { "" } else { unit }),
+        );
         let env_col = if dark { Color32::from_gray(145) } else { Color32::from_gray(105) };
-        let resp = viewkit::with_legend(ui, viewkit::plot(("flow_profile", pi, &xs.shown, &ys.shown)).height(h)).show(ui, |pu| {
-            let mut hv = Hover::begin(pu, None);
-            if frames.len() > 1 {
-                hv.line(pu, "minimum over the run", env_col, 1.2, LineStyle::dashed_dense(), &ys.shown, ys.xy(&xs, (0..p.n).map(|c| (x(c), lo[c]))));
-                hv.line(pu, "maximum over the run", env_col, 1.2, LineStyle::dashed_dense(), &ys.shown, ys.xy(&xs, (0..p.n).map(|c| (x(c), hi[c]))));
-            }
-            hv.line(pu, format!("t = {}", viewkit::fmt_time(frames[k].t)), viewkit::pal_for(0, dark), 2.2, LineStyle::Solid, &ys.shown, ys.xy(&xs, cur.into_iter().map(|p| (p[0], p[1]))));
-            hv
-        });
+        let resp = viewkit::with_legend(ui, viewkit::plot(("flow_profile", pi, &xs.shown, &ys.shown)).height(h)).show(
+            ui,
+            |pu| {
+                let mut hv = Hover::begin(pu, None);
+                if frames.len() > 1 {
+                    hv.line(
+                        pu,
+                        "minimum over the run",
+                        env_col,
+                        1.2,
+                        LineStyle::dashed_dense(),
+                        &ys.shown,
+                        ys.xy(&xs, (0..p.n).map(|c| (x(c), lo[c]))),
+                    );
+                    hv.line(
+                        pu,
+                        "maximum over the run",
+                        env_col,
+                        1.2,
+                        LineStyle::dashed_dense(),
+                        &ys.shown,
+                        ys.xy(&xs, (0..p.n).map(|c| (x(c), hi[c]))),
+                    );
+                }
+                hv.line(
+                    pu,
+                    format!("t = {}", viewkit::fmt_time(frames[k].t)),
+                    viewkit::pal_for(0, dark),
+                    2.2,
+                    LineStyle::Solid,
+                    &ys.shown,
+                    ys.xy(&xs, cur.into_iter().map(|p| (p[0], p[1]))),
+                );
+                hv
+            },
+        );
         resp.inner.paint(ui, &resp.transform, "x", &xs.shown);
-        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((format!("x along {}", p.comp).as_str(), "m")), Some((name.as_str(), if unit == "-" { "" } else { unit })));
+        viewkit::axis_chips(
+            ui,
+            &resp.response,
+            &resp.transform,
+            Some((format!("x along {}", p.comp).as_str(), "m")),
+            Some((name.as_str(), if unit == "-" { "" } else { unit })),
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn xt_diagram(&mut self, ui: &mut egui::Ui, case: usize, l: &FlowLayout, p: &PipeGeo, pi: usize, frames: &[FlowFrame], k: usize, h: f32, range: (f32, f32)) {
+    fn xt_diagram(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: usize,
+        l: &FlowLayout,
+        p: &PipeGeo,
+        pi: usize,
+        frames: &[FlowFrame],
+        k: usize,
+        h: f32,
+        range: (f32, f32),
+    ) {
         let cmap = self.cmap();
         let field = self.field;
         let rows = frames.len().clamp(1, 900);
@@ -1879,7 +2396,9 @@ impl FlowView {
         if self.xt.as_ref().map(|x| x.0) != Some(key) {
             let cache = self.cache.as_ref().unwrap();
             // over the whole run (the per-frame range would flicker)
-            let (lo, hi) = if self.global_range { range } else {
+            let (lo, hi) = if self.global_range {
+                range
+            } else {
                 let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
                 for fr in frames {
                     for c in 0..p.n {
@@ -1888,10 +2407,19 @@ impl FlowView {
                         b = b.max(v);
                     }
                 }
-                if field.signed() { let m = a.abs().max(b.abs()); (-m, m) } else { (a, b) }
+                if field.signed() {
+                    let m = a.abs().max(b.abs());
+                    (-m, m)
+                } else {
+                    (a, b)
+                }
             };
             let cols = p.n.clamp(1, 2048);
-            let mut img = egui::ColorImage { size: [cols, rows], pixels: vec![Color32::BLACK; cols * rows], source_size: Vec2::new(cols as f32, rows as f32) };
+            let mut img = egui::ColorImage {
+                size: [cols, rows],
+                pixels: vec![Color32::BLACK; cols * rows],
+                source_size: Vec2::new(cols as f32, rows as f32),
+            };
             for row in 0..rows {
                 let fi = if rows == frames.len() { row } else { row * (frames.len() - 1) / (rows - 1).max(1) };
                 let fr = &frames[fi];
@@ -1924,21 +2452,40 @@ impl FlowView {
             .max(painter.layout_no_wrap(t1_lbl.clone(), lf.clone(), tc).size().x)
             .max(42.0)
             + 12.0;
-        let plot = Rect::from_min_max(resp.rect.min + Vec2::new(left_margin, 20.0), resp.rect.max - Vec2::new(8.0, 24.0));
+        let plot =
+            Rect::from_min_max(resp.rect.min + Vec2::new(left_margin, 20.0), resp.rect.max - Vec2::new(8.0, 24.0));
         if plot.width() > 4.0 && plot.height() > 4.0 {
             if let Some((_, tex)) = &self.xt {
                 painter.image(tex.id(), plot, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             painter.rect_stroke(plot, 0.0, Stroke::new(1.0, tc.gamma_multiply(0.5)), StrokeKind::Outside);
-            painter.text(resp.rect.min + Vec2::new(left_margin, 2.0), Align2::LEFT_TOP, format!("x–t of {} ({}) · click to seek", p.comp, field.name(l)), FontId::proportional(11.5), tc);
+            painter.text(
+                resp.rect.min + Vec2::new(left_margin, 2.0),
+                Align2::LEFT_TOP,
+                format!("x–t of {} ({}) · click to seek", p.comp, field.name(l)),
+                FontId::proportional(11.5),
+                tc,
+            );
             painter.text(plot.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, "x = 0", lf.clone(), tc);
-            painter.text(plot.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("x = {} {}", fmt2(u_len.v(p.len)), u_len.shown), lf.clone(), tc);
+            painter.text(
+                plot.right_bottom() + Vec2::new(0.0, 4.0),
+                Align2::RIGHT_TOP,
+                format!("x = {} {}", fmt2(u_len.v(p.len)), u_len.shown),
+                lf.clone(),
+                tc,
+            );
             painter.text(plot.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, t0_lbl, lf.clone(), tc);
             painter.text(plot.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, t1_lbl, lf, tc);
             if t1 > t0 {
                 let y = plot.bottom() - ((frames[k].t - t0) / (t1 - t0)) as f32 * plot.height();
-                painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(2.5, Color32::from_black_alpha(150)));
-                painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.4, theme::cursor_now(dark)));
+                painter.line_segment(
+                    [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                    Stroke::new(2.5, Color32::from_black_alpha(150)),
+                );
+                painter.line_segment(
+                    [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                    Stroke::new(1.4, theme::cursor_now(dark)),
+                );
                 // Click or drag vertically inside x-t plot to seek playback time
                 if (resp.clicked() || resp.dragged())
                     && let Some(q) = resp.interact_pointer_pos()
@@ -1946,7 +2493,8 @@ impl FlowView {
                 {
                     let t = t0 + ((plot.bottom() - q.y) as f64 / plot.height() as f64).clamp(0.0, 1.0) * (t1 - t0);
                     let fi = frames.partition_point(|f| f.t < t).min(frames.len() - 1);
-                    let fi = if fi > 0 && (t - frames[fi - 1].t).abs() < (frames[fi].t - t).abs() { fi - 1 } else { fi };
+                    let fi =
+                        if fi > 0 && (t - frames[fi - 1].t).abs() < (frames[fi].t - t).abs() { fi - 1 } else { fi };
                     self.seek_k = Some(fi);
                     ui.ctx().request_repaint();
                 }
@@ -1960,7 +2508,11 @@ impl FlowView {
                 let c = ((x as f64 / p.len.max(1e-30)) * p.n as f64).floor().clamp(0.0, p.n as f64 - 1.0) as usize;
                 let fi = frames.partition_point(|f| f.t < t).min(frames.len() - 1);
                 let fi = if fi > 0 && (t - frames[fi - 1].t).abs() < (frames[fi].t - t).abs() { fi - 1 } else { fi };
-                let v = self.cache.as_ref().map(|ch| cell_val(field, &frames[fi], pi, c, &ch.mean_pipe)).unwrap_or(f32::NAN);
+                let v = self
+                    .cache
+                    .as_ref()
+                    .map(|ch| cell_val(field, &frames[fi], pi, c, &ch.mean_pipe))
+                    .unwrap_or(f32::NAN);
                 let guide_c = if dark { Color32::from_white_alpha(155) } else { Color32::from_black_alpha(155) };
                 let guide = Stroke::new(1.0, guide_c);
                 painter.line_segment([Pos2::new(q.x, plot.top()), Pos2::new(q.x, plot.bottom())], guide);
@@ -1970,7 +2522,14 @@ impl FlowView {
                     &painter,
                     resp.rect,
                     q,
-                    &format!("x = {} {}\nt = {}\n{} = {}{u_lbl}\n(click/drag to seek)", fmt2(u_len.v(x as f64)), u_len.shown, viewkit::fmt_time(t), field.name(l), fmt2(u_field.v(v as f64))),
+                    &format!(
+                        "x = {} {}\nt = {}\n{} = {}{u_lbl}\n(click/drag to seek)",
+                        fmt2(u_len.v(x as f64)),
+                        u_len.shown,
+                        viewkit::fmt_time(t),
+                        field.name(l),
+                        fmt2(u_field.v(v as f64))
+                    ),
                     dark,
                 );
             }
@@ -1986,8 +2545,17 @@ fn contrast(bg: Color32) -> Color32 {
 /// A flame of height `h` standing on `base`, opacity `a`.
 fn flame(painter: &egui::Painter, base: Pos2, h: f32, a: f32) {
     let w = 0.45 * h;
-    for (s, col) in [(1.0, Color32::from_rgba_unmultiplied(255, 120, 30, (180.0 * a) as u8)), (0.6, Color32::from_rgba_unmultiplied(255, 220, 90, (220.0 * a) as u8))] {
-        let pts = vec![base + Vec2::new(-w * s * 0.5, 0.0), base + Vec2::new(-w * s * 0.45, -h * s * 0.45), base + Vec2::new(0.0, -h * s), base + Vec2::new(w * s * 0.45, -h * s * 0.45), base + Vec2::new(w * s * 0.5, 0.0)];
+    for (s, col) in [
+        (1.0, Color32::from_rgba_unmultiplied(255, 120, 30, (180.0 * a) as u8)),
+        (0.6, Color32::from_rgba_unmultiplied(255, 220, 90, (220.0 * a) as u8)),
+    ] {
+        let pts = vec![
+            base + Vec2::new(-w * s * 0.5, 0.0),
+            base + Vec2::new(-w * s * 0.45, -h * s * 0.45),
+            base + Vec2::new(0.0, -h * s),
+            base + Vec2::new(w * s * 0.45, -h * s * 0.45),
+            base + Vec2::new(w * s * 0.5, 0.0),
+        ];
         painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
     }
 }
@@ -2011,8 +2579,16 @@ fn stroke_name(cyc: f32, period: f64) -> &'static str {
 
 /// Horizontal color bar in the bottom right corner (scale of the cylinder gas) with a tight
 /// backdrop around the gradient strip and separate compact pills for the title and min/max labels.
-#[allow(clippy::too_many_arguments)]
-fn legend_h(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, dark: bool, cm: &dyn Fn(f32) -> Color32) {
+fn legend_h(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    lo: f32,
+    hi: f32,
+    tc: Color32,
+    dark: bool,
+    cm: &dyn Fn(f32) -> Color32,
+) {
     let font = FontId::proportional(theme::FONT_MIN);
     let g_lbl = painter.layout_no_wrap(label.to_string(), font.clone(), tc);
     let g_lo = painter.layout_no_wrap(fmt2(lo as f64), font.clone(), tc);
@@ -2047,7 +2623,11 @@ fn legend_h(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, 
     let n = 40;
     for i in 0..n {
         let (x0, x1) = (bar.left() + bar_w * i as f32 / n as f32, bar.left() + bar_w * (i + 1) as f32 / n as f32);
-        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1 + 0.5, bar.bottom())), 0.0, cm(lo + (i as f32 + 0.5) / n as f32 * (hi - lo)));
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1 + 0.5, bar.bottom())),
+            0.0,
+            cm(lo + (i as f32 + 0.5) / n as f32 * (hi - lo)),
+        );
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
 
@@ -2063,9 +2643,11 @@ fn legend_h(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, 
         Pos2::new(title_box.left() + title_px, title_box.top()),
         Pos2::new((title_box.right() - title_px).max(title_box.left() + title_px), title_box.bottom()),
     );
-    painter
-        .with_clip_rect(title_clip)
-        .galley(Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g_lbl.size().y), g_lbl, tc);
+    painter.with_clip_rect(title_clip).galley(
+        Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g_lbl.size().y),
+        g_lbl,
+        tc,
+    );
 
     // Separate compact min/max tick pills below the bar box
     let lo_pill = Rect::from_min_size(Pos2::new(bar_box.left(), ticks_top), Vec2::new(lo_w, ticks_h));
@@ -2110,7 +2692,15 @@ fn push_channels(r: &CaseResult, comp: &str, tag: &str, skip: &[&str], q: &mut V
             continue;
         }
         let mut item = Qty::new(format!("@ch:{}", c.name), name.to_string(), c.unit.clone());
-        if matches!(name, "thrust" | "mass flow into network" | "outflow temperature" | "engine speed (rpm)" | "manifold pressure" | "sound pressure") {
+        if matches!(
+            name,
+            "thrust"
+                | "mass flow into network"
+                | "outflow temperature"
+                | "engine speed (rpm)"
+                | "manifold pressure"
+                | "sound pressure"
+        ) {
             item.primary = true;
         }
         q.push(item);
@@ -2126,7 +2716,12 @@ fn qtys(r: &CaseResult, l: &FlowLayout, ci: usize) -> Vec<Qty> {
         for (j, pos) in ["inlet", "middle", "outlet"].iter().enumerate() {
             q.push(Qty::new(format!("p:{j}"), format!("pressure ({pos})"), "Pa"));
         }
-        for (key, name, unit) in [("u", "velocity", "m/s"), ("T", "temperature", "K"), ("rho", "density", "kg/m³"), ("M", "Mach number", "-")] {
+        for (key, name, unit) in [
+            ("u", "velocity", "m/s"),
+            ("T", "temperature", "K"),
+            ("rho", "density", "kg/m³"),
+            ("M", "Mach number", "-"),
+        ] {
             for (j, pos) in ["inlet", "middle", "outlet"].iter().enumerate() {
                 q.push(Qty::new(format!("{key}:{j}"), format!("{name} ({pos})"), unit));
             }
@@ -2136,7 +2731,13 @@ fn qtys(r: &CaseResult, l: &FlowLayout, ci: usize) -> Vec<Qty> {
                 q.push(Qty::new(format!("x:{k}:{j}"), format!("X {s} ({pos})"), "-"));
             }
         }
-        push_channels(r, &p.comp, "", &["pressure a", "pressure mid", "pressure b", "temperature a", "temperature b", "velocity a", "velocity b"], &mut q);
+        push_channels(
+            r,
+            &p.comp,
+            "",
+            &["pressure a", "pressure mid", "pressure b", "temperature a", "temperature b", "velocity a", "velocity b"],
+            &mut q,
+        );
         for x in q.iter_mut().filter(|x| x.key == "p:1" || x.key == "u:1") {
             x.primary = true;
         }
@@ -2168,8 +2769,25 @@ fn qtys(r: &CaseResult, l: &FlowLayout, ci: usize) -> Vec<Qty> {
                 q.push(Qty::new("qc", "combustion heat release rate", "W"));
                 q.push(Qty::new("cyc", "crank angle (cycle)", "deg"));
             }
-            push_channels(r, &v.comp, &v.tag, &["pressure", "pressure (bar)", "temperature", "equivalence ratio", "heat release rate", "volume", "burned fraction", "crank angle (cycle)"], &mut q);
-            q.retain(|item| !(item.key.starts_with("@ch:X ") && l.species.iter().any(|s| item.name == format!("X {s}"))));
+            push_channels(
+                r,
+                &v.comp,
+                &v.tag,
+                &[
+                    "pressure",
+                    "pressure (bar)",
+                    "temperature",
+                    "equivalence ratio",
+                    "heat release rate",
+                    "volume",
+                    "burned fraction",
+                    "crank angle (cycle)",
+                ],
+                &mut q,
+            );
+            q.retain(|item| {
+                !(item.key.starts_with("@ch:X ") && l.species.iter().any(|s| item.name == format!("X {s}")))
+            });
         }
     } else if ci < np + nv + nf {
         let f = &l.flows[ci - np - nv];
@@ -2192,12 +2810,28 @@ fn qtys(r: &CaseResult, l: &FlowLayout, ci: usize) -> Vec<Qty> {
         if matches!(f.kind.as_str(), "gas_compressor" | "gas_turbine") && f.shaft.is_some() {
             q.push(Qty::new("rpm", "spool speed", "rpm").primary());
         }
-        push_channels(r, &f.comp, "", &["mass flow", "thrust", "pressure ratio", "plate angle", "fuel per cycle"], &mut q);
+        push_channels(
+            r,
+            &f.comp,
+            "",
+            &["mass flow", "thrust", "pressure ratio", "plate angle", "fuel per cycle"],
+            &mut q,
+        );
     } else if ci < np + nv + nf + l.ecus.len() {
         let e = &l.ecus[ci - np - nv - nf];
         push_channels(r, &e.comp, "", &[], &mut q);
         if q.is_empty() {
-            for (idx, (nm, u)) in [(0, ("engine speed (rpm)", "rpm")), (1, ("pedal", "%")), (2, ("throttle command", "%")), (3, ("manifold pressure", "bar")), (4, ("spark advance", "deg BTDC")), (5, ("fuel per cycle", "mg")), (6, ("injector pulse width", "ms")), (7, ("lambda (exhaust)", "-")), (8, ("fuel trim", "%"))] {
+            for (idx, (nm, u)) in [
+                (0, ("engine speed (rpm)", "rpm")),
+                (1, ("pedal", "%")),
+                (2, ("throttle command", "%")),
+                (3, ("manifold pressure", "bar")),
+                (4, ("spark advance", "deg BTDC")),
+                (5, ("fuel per cycle", "mg")),
+                (6, ("injector pulse width", "ms")),
+                (7, ("lambda (exhaust)", "-")),
+                (8, ("fuel trim", "%")),
+            ] {
                 let item = Qty::new(format!("ecu:{idx}"), nm, u);
                 q.push(if idx == 0 || idx == 3 { item.primary() } else { item });
             }
@@ -2225,7 +2859,9 @@ fn series(r: &CaseResult, l: &FlowLayout, frames: &[FlowFrame], ci: usize, key: 
         return vec![];
     }
     let (np, nv, nf) = (l.pipes.len(), l.vols.len(), l.flows.len());
-    let pts = |f: &dyn Fn(&FlowFrame) -> Option<f32>| -> Vec<[f64; 2]> { frames.iter().filter_map(|fr| f(fr).filter(|v| v.is_finite()).map(|v| [fr.t, v as f64])).collect() };
+    let pts = |f: &dyn Fn(&FlowFrame) -> Option<f32>| -> Vec<[f64; 2]> {
+        frames.iter().filter_map(|fr| f(fr).filter(|v| v.is_finite()).map(|v| [fr.t, v as f64])).collect()
+    };
     if ci < np {
         let p = &l.pipes[ci];
         let mut parts = key.split(':');
@@ -2270,7 +2906,8 @@ fn series(r: &CaseResult, l: &FlowLayout, frames: &[FlowFrame], ci: usize, key: 
             let k: usize = k_str.parse().unwrap_or(0);
             return pts(&|fr| fr.vol_x.get(i)?.get(k).copied());
         }
-        if let Some(k) = cyl_of(l, i).filter(|_| matches!(key, "V" | "x" | "lift_in" | "lift_ex" | "xb" | "qc" | "cyc")) {
+        if let Some(k) = cyl_of(l, i).filter(|_| matches!(key, "V" | "x" | "lift_in" | "lift_ex" | "xb" | "qc" | "cyc"))
+        {
             let cy = &l.cyls[k];
             let (area, clear) = (cy.bore * cy.bore * std::f64::consts::FRAC_PI_4, cy.clearance);
             return pts(&|fr| {
@@ -2383,8 +3020,17 @@ fn area_ratio(o: &OutlineGeo, r: f32, r0: f32) -> f32 {
 /// outline at their true x, the wall on top and the axis. `detail` adds labels, the length scale bar and
 /// the hover marker; `ends` are the map positions of the inlet / outlet connections (drawn as lines to the
 /// ends of the axis). Returns the tooltip text while the pointer is over the component.
-#[allow(clippy::too_many_arguments)]
-fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o: &OutlineGeo, tgt: Rect, detail: bool, pointer: Option<Pos2>, ends: Option<[Pos2; 2]>) -> Option<String> {
+fn draw_scaled(
+    painter: &egui::Painter,
+    cx: &ScaleCtx,
+    pi: usize,
+    p: &PipeGeo,
+    o: &OutlineGeo,
+    tgt: Rect,
+    detail: bool,
+    pointer: Option<Pos2>,
+    ends: Option<[Pos2; 2]>,
+) -> Option<String> {
     if o.wall.len() < 2 || p.n == 0 || tgt.width() < 4.0 || tgt.height() < 4.0 {
         return None;
     }
@@ -2397,8 +3043,13 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
     let px = |x: f32| x_left + x * s;
     let top = |x: f32, r: f32| Pos2::new(px(x), cy - r * s);
     let bot = |x: f32, r: f32| Pos2::new(px(x), cy + r * s);
-    let faces: Vec<f32> = if o.stations.len() == p.n + 1 { o.stations.clone() } else { (0..=p.n).map(|j| len * j as f32 / p.n as f32).collect() };
-    let r_ref = o.throat.map(|x| wall_r(o, x)).unwrap_or_else(|| o.wall.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min));
+    let faces: Vec<f32> = if o.stations.len() == p.n + 1 {
+        o.stations.clone()
+    } else {
+        (0..=p.n).map(|j| len * j as f32 / p.n as f32).collect()
+    };
+    let r_ref =
+        o.throat.map(|x| wall_r(o, x)).unwrap_or_else(|| o.wall.iter().map(|q| q[1]).fold(f32::INFINITY, f32::min));
 
     if let Some([a, b]) = ends {
         let st = Stroke::new(1.4, cx.wall.gamma_multiply(0.8));
@@ -2410,7 +3061,8 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
     let lower: Vec<Pos2> = o.wall.iter().map(|q| bot(q[0], q[1])).collect();
     if cx.selected {
         let sc = theme::iface_active(cx.dark);
-        let glow = Stroke::new(7.0, Color32::from_rgba_unmultiplied(sc.r(), sc.g(), sc.b(), if cx.dark { 90 } else { 115 }));
+        let glow =
+            Stroke::new(7.0, Color32::from_rgba_unmultiplied(sc.r(), sc.g(), sc.b(), if cx.dark { 90 } else { 115 }));
         painter.add(Shape::line(upper.clone(), glow));
         painter.add(Shape::line(lower.clone(), glow));
     }
@@ -2442,7 +3094,12 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
     painter.add(Shape::mesh(mesh));
     // axis
     let weak = cx.tc.gamma_multiply(0.55);
-    for sh in Shape::dashed_line(&[Pos2::new(px(0.0) - 6.0, cy), Pos2::new(px(len) + 6.0, cy)], Stroke::new(1.0, weak), 7.0, 4.0) {
+    for sh in Shape::dashed_line(
+        &[Pos2::new(px(0.0) - 6.0, cy), Pos2::new(px(len) + 6.0, cy)],
+        Stroke::new(1.0, weak),
+        7.0,
+        4.0,
+    ) {
         painter.add(sh);
     }
     // stations at their true x (with bounding-box de-overlap for detail labels)
@@ -2454,7 +3111,10 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
         painter.line_segment([top_pt, bot(x, r + 0.06 * rmax)], Stroke::new(w, col));
         if detail {
             let g = painter.layout_no_wrap(label.to_string(), font.clone(), col);
-            let mut pill = Rect::from_center_size(Pos2::new(top_pt.x, top_pt.y - 4.0 - g.size().y * 0.5), g.size() + Vec2::new(6.0, 2.0));
+            let mut pill = Rect::from_center_size(
+                Pos2::new(top_pt.x, top_pt.y - 4.0 - g.size().y * 0.5),
+                g.size() + Vec2::new(6.0, 2.0),
+            );
             for _ in 0..8 {
                 if let Some(hit) = placed_marks.iter().find(|pr| pr.intersects(pill)) {
                     let up = (pill.bottom() - hit.top() + 3.0).max(pill.height() + 3.0);
@@ -2464,7 +3124,10 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
                 }
             }
             if (pill.bottom() - top_pt.y).abs() > 8.0 {
-                painter.line_segment([top_pt, Pos2::new(pill.center().x, pill.bottom())], Stroke::new(0.9, col.gamma_multiply(0.7)));
+                painter.line_segment(
+                    [top_pt, Pos2::new(pill.center().x, pill.bottom())],
+                    Stroke::new(0.9, col.gamma_multiply(0.7)),
+                );
             }
             painter.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(cx.dark));
             painter.galley(pill.min + Vec2::new(3.0, 1.0), g, col);
@@ -2478,21 +3141,32 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
         if let Some(v) = channel_at(cx.r, &dm.comp, &dm.channel, cx.k).filter(|v| *v > 0.0) {
             let x = (dm.offset + v as f32).min(len);
             let ar = area_ratio(o, wall_r(o, x), r_ref);
-            mark(x, &format!("{}  x = {}, A/A_t = {}", dm.label, viewkit::fmt_length(x as f64), fmt2(ar as f64)), theme::error(cx.dark), 2.5);
+            mark(
+                x,
+                &format!("{}  x = {}, A/A_t = {}", dm.label, viewkit::fmt_length(x as f64), fmt2(ar as f64)),
+                theme::error(cx.dark),
+                2.5,
+            );
         }
     }
     // flow separation: the first supersonic cell downstream of the throat whose pressure is below 0.4 of the back pressure
     if let (Some((c, n)), Some(v)) = (&o.back_pressure, cx.fr.pipes.get(pi))
-        && let Some(pb) = channel_at(cx.r, c, n, cx.k).filter(|pb| *pb > 0.0) {
-            let c0 = o.throat.map(|x| faces.partition_point(|f| *f <= x).saturating_sub(1)).unwrap_or(0);
-            let hit = (c0..p.n).find(|&c| {
-                let b = c * CELL_STRIDE;
-                b + CELL_STRIDE <= v.len() && v[b + 2].abs() / v[b + 4].max(1e-6) > 1.0 && (v[b] as f64) < 0.4 * pb
-            });
-            if let Some(c) = hit {
-                mark(faces[c], &format!("flow separation  x = {}", viewkit::fmt_length(faces[c] as f64)), theme::warn(cx.dark), 2.5);
-            }
+        && let Some(pb) = channel_at(cx.r, c, n, cx.k).filter(|pb| *pb > 0.0)
+    {
+        let c0 = o.throat.map(|x| faces.partition_point(|f| *f <= x).saturating_sub(1)).unwrap_or(0);
+        let hit = (c0..p.n).find(|&c| {
+            let b = c * CELL_STRIDE;
+            b + CELL_STRIDE <= v.len() && v[b + 2].abs() / v[b + 4].max(1e-6) > 1.0 && (v[b] as f64) < 0.4 * pb
+        });
+        if let Some(c) = hit {
+            mark(
+                faces[c],
+                &format!("flow separation  x = {}", viewkit::fmt_length(faces[c] as f64)),
+                theme::warn(cx.dark),
+                2.5,
+            );
         }
+    }
     // wall on top
     let ws = Stroke::new(if detail { 2.2 } else { 1.5 }, cx.wall);
     painter.add(Shape::line(upper, ws));
@@ -2500,12 +3174,19 @@ fn draw_scaled(painter: &egui::Painter, cx: &ScaleCtx, pi: usize, p: &PipeGeo, o
     // length scale bar
     if detail {
         let l_bar = viewkit::nice_length((0.25 * tgt.width() / s) as f64);
-        let (a, b) = (Pos2::new(tgt.left(), tgt.bottom() + 20.0), Pos2::new(tgt.left() + l_bar as f32 * s, tgt.bottom() + 20.0));
+        let (a, b) =
+            (Pos2::new(tgt.left(), tgt.bottom() + 20.0), Pos2::new(tgt.left() + l_bar as f32 * s, tgt.bottom() + 20.0));
         let st = Stroke::new(2.0, cx.tc);
         painter.line_segment([a, b], st);
         painter.line_segment([a - Vec2::new(0.0, 4.0), a + Vec2::new(0.0, 4.0)], st);
         painter.line_segment([b - Vec2::new(0.0, 4.0), b + Vec2::new(0.0, 4.0)], st);
-        painter.text(Pos2::new(0.5 * (a.x + b.x), a.y - 5.0), Align2::CENTER_BOTTOM, viewkit::fmt_length(l_bar), font.clone(), cx.tc);
+        painter.text(
+            Pos2::new(0.5 * (a.x + b.x), a.y - 5.0),
+            Align2::CENTER_BOTTOM,
+            viewkit::fmt_length(l_bar),
+            font.clone(),
+            cx.tc,
+        );
         painter.text(Pos2::new(b.x + 10.0, a.y), Align2::LEFT_CENTER, "equal scale in x and r", font, weak);
     }
     // hover: station, radius, area ratio and the quantity in the cell

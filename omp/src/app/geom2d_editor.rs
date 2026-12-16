@@ -18,30 +18,16 @@ pub(super) struct Canvas2DState {
 
 impl Default for Canvas2DState {
     fn default() -> Self {
-        Self {
-            vc: [0.0, 0.0],
-            scale: 100.0,
-            fitted: false,
-            snap_on: true,
-            snap: 0.01,
-            add_points: false,
-            drag: None,
-        }
+        Self { vc: [0.0, 0.0], scale: 100.0, fitted: false, snap_on: true, snap: 0.01, add_points: false, drag: None }
     }
 }
 
 pub(super) fn w2s(rect: Rect, vc: P, s: f64, p: P) -> Pos2 {
-    pos2(
-        rect.center().x + ((p[0] - vc[0]) * s) as f32,
-        rect.center().y - ((p[1] - vc[1]) * s) as f32,
-    )
+    pos2(rect.center().x + ((p[0] - vc[0]) * s) as f32, rect.center().y - ((p[1] - vc[1]) * s) as f32)
 }
 
 pub(super) fn s2w(rect: Rect, vc: P, s: f64, q: Pos2) -> P {
-    [
-        vc[0] + (q.x - rect.center().x) as f64 / s,
-        vc[1] - (q.y - rect.center().y) as f64 / s,
-    ]
+    [vc[0] + (q.x - rect.center().x) as f64 / s, vc[1] - (q.y - rect.center().y) as f64 / s]
 }
 
 pub(super) fn nice_step(min: f64) -> f64 {
@@ -55,11 +41,7 @@ pub(super) fn nice_step(min: f64) -> f64 {
 }
 
 pub(super) fn snap_pt(p: P, on: bool, step: f64) -> P {
-    if on && step > 0.0 {
-        [(p[0] / step).round() * step, (p[1] / step).round() * step]
-    } else {
-        p
-    }
+    if on && step > 0.0 { [(p[0] / step).round() * step, (p[1] / step).round() * step] } else { p }
 }
 
 pub(super) fn fit_bounds(st: &mut Canvas2DState, lo: P, hi: P, rect: Rect) {
@@ -70,27 +52,15 @@ pub(super) fn fit_bounds(st: &mut Canvas2DState, lo: P, hi: P, rect: Rect) {
         return;
     }
     st.vc = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
-    st.scale = ((rect.width() as f64 * 0.8) / w)
-        .min((rect.height() as f64 * 0.8) / h)
-        .clamp(1e-6, 1e9);
+    st.scale = ((rect.width() as f64 * 0.8) / w).min((rect.height() as f64 * 0.8) / h).clamp(1e-6, 1e9);
 }
 
-pub(super) fn draw_grid_axes(
-    painter: &egui::Painter,
-    rect: Rect,
-    vc: P,
-    sc: f64,
-    vis: &egui::Visuals,
-) {
+pub(super) fn draw_grid_axes(painter: &egui::Painter, rect: Rect, vc: P, sc: f64, vis: &egui::Visuals) {
     let dark = vis.dark_mode;
     let step = nice_step(40.0 / sc);
     let major_col = theme::vp_grid_major(dark);
     // Slightly stronger minor grid contrast in dark mode so fine cells stay legible on dark canvas
-    let minor_col = if dark {
-        Color32::from_gray(44)
-    } else {
-        theme::vp_grid_minor(false)
-    };
+    let minor_col = if dark { Color32::from_gray(44) } else { theme::vp_grid_minor(false) };
     let scrim = theme::scrim_fill(dark);
     let tick_col = vis.weak_text_color();
     let tick_font = FontId::proportional(theme::FONT_MIN);
@@ -110,10 +80,7 @@ pub(super) fn draw_grid_axes(
         painter.galley(tl + pad, galley, tick_col);
     };
 
-    let (w0, w1) = (
-        s2w(rect, vc, sc, rect.left_bottom()),
-        s2w(rect, vc, sc, rect.right_top()),
-    );
+    let (w0, w1) = (s2w(rect, vc, sc, rect.left_bottom()), s2w(rect, vc, sc, rect.right_top()));
     let mut x = (w0[0] / step).floor() * step;
     while x <= w1[0] {
         let a = w2s(rect, vc, sc, [x, 0.0]).x;
@@ -123,10 +90,7 @@ pub(super) fn draw_grid_axes(
             Stroke::new(if major { 1.0 } else { 0.75 }, if major { major_col } else { minor_col }),
         );
         if major && a >= rect.left() + 36.0 && a <= rect.right() - 28.0 {
-            let lbl = format!("{x:.6}")
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string();
+            let lbl = format!("{x:.6}").trim_end_matches('0').trim_end_matches('.').to_string();
             paint_tick(pos2(a + 2.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, lbl);
         }
         x += step;
@@ -140,10 +104,7 @@ pub(super) fn draw_grid_axes(
             Stroke::new(if major { 1.0 } else { 0.75 }, if major { major_col } else { minor_col }),
         );
         if major && b >= rect.top() + 22.0 && b <= rect.bottom() - 24.0 {
-            let lbl = format!("{y:.6}")
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string();
+            let lbl = format!("{y:.6}").trim_end_matches('0').trim_end_matches('.').to_string();
             paint_tick(pos2(rect.left() + 2.0, b - 1.0), Align2::LEFT_BOTTOM, lbl);
         }
         y += step;
@@ -170,7 +131,12 @@ pub(super) fn draw_grid_axes(
         let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(theme::FONT_MIN), col);
         let r = Rect::from_center_size(center, g.size() + Vec2::new(8.0, 4.0));
         painter.rect_filled(r, CornerRadius::same(theme::R_SM), scrim);
-        painter.rect_stroke(r, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(theme::R_SM),
+            Stroke::new(1.0, theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         painter.galley(r.min + Vec2::new(4.0, 2.0), g, col);
     };
     paint_axis_tag(pos2(rect.right() - 14.0, x_axis_y), "X", x_col);

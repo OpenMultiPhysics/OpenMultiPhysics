@@ -37,7 +37,16 @@ pub(super) enum CompType {
 
 impl CompType {
     /// Order of the groups in the tree.
-    pub(super) const ALL: [CompType; 8] = [CompType::Body, CompType::Device, CompType::Connection, CompType::Source, CompType::Boundary, CompType::Control, CompType::Sensor, CompType::Analysis];
+    pub(super) const ALL: [CompType; 8] = [
+        CompType::Body,
+        CompType::Device,
+        CompType::Connection,
+        CompType::Source,
+        CompType::Boundary,
+        CompType::Control,
+        CompType::Sensor,
+        CompType::Analysis,
+    ];
     pub(super) fn name(self) -> &'static str {
         match self {
             CompType::Body => "Bodies",
@@ -195,7 +204,7 @@ pub(super) fn analysis_workflow(d: &CompDef) -> AnalysisWorkflow {
     {
         return AnalysisWorkflow::Acoustics;
     }
-    if omp::electrochem::comps::is_echem(k) || k.starts_with("chem_") {
+    if omp::electrochem::comps::is_echem(k) || d.is_family("chem") {
         return AnalysisWorkflow::Chemistry;
     }
     if omp::cfd::is_cfd(k)
@@ -220,7 +229,7 @@ pub(super) fn analysis_workflow(d: &CompDef) -> AnalysisWorkflow {
     }
     if omp::mag::is_magnetic(k)
         || k == omp::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
-        || k.starts_with("el_")
+        || d.is_family("circuit")
         || matches!(k, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region")
     {
         return AnalysisWorkflow::Electromagnetics;
@@ -262,7 +271,13 @@ pub(super) fn comp_type(d: &CompDef) -> CompType {
     if omp::control::is_control(k) {
         return CompType::Control;
     }
-    if k.contains("probe") || k.ends_with("_mic") || k.contains("sensor") || k.contains("meter") || k.contains("scope") || k.ends_with("_metrics") {
+    if k.contains("probe")
+        || k.ends_with("_mic")
+        || k.contains("sensor")
+        || k.contains("meter")
+        || k.contains("scope")
+        || k.ends_with("_metrics")
+    {
         return CompType::Sensor;
     }
     match d.cat {
@@ -272,7 +287,13 @@ pub(super) fn comp_type(d: &CompDef) -> CompType {
         Cat::Rigid | Cat::Flexible => return CompType::Body,
         _ => {}
     }
-    if k.ends_with("_bc") || k.contains("ambient") || k.contains("inlet") || k.contains("outlet") || k.ends_with("ground") || k.contains("support") {
+    if k.ends_with("_bc")
+        || k.contains("ambient")
+        || k.contains("inlet")
+        || k.contains("outlet")
+        || k.ends_with("ground")
+        || k.contains("support")
+    {
         CompType::Boundary
     } else if k.contains("source") || k.contains("supply") {
         CompType::Source
@@ -312,7 +333,16 @@ pub(super) fn index() -> &'static [Entry] {
                     ty: comp_type(d),
                     workflow: wf,
                     module,
-                    hay: format!("{} {} {} {} {} {}", d.name, d.kind, d.physics_ref(), d.description, wf.name(), mod_name).to_lowercase(),
+                    hay: format!(
+                        "{} {} {} {} {} {}",
+                        d.name,
+                        d.kind,
+                        d.physics_ref(),
+                        d.description,
+                        wf.name(),
+                        mod_name
+                    )
+                    .to_lowercase(),
                 }
             })
             .collect();
@@ -343,9 +373,15 @@ impl TreeMode {
 
     fn tooltip(self) -> &'static str {
         match self {
-            TreeMode::Physics => "Organize the tree by physics domain, then component role; filter chips select dimension.",
-            TreeMode::Dimension => "Organize the tree by model dimension (0D–3D), then component role; filter chips select physics.",
-            TreeMode::Workflow => "Organize the tree by analysis workflow type (Topology Optimization, Structural & FEA, Multibody, CFD, Thermal, ...); filter chips select dimension and physics.",
+            TreeMode::Physics => {
+                "Organize the tree by physics domain, then component role; filter chips select dimension."
+            }
+            TreeMode::Dimension => {
+                "Organize the tree by model dimension (0D–3D), then component role; filter chips select physics."
+            }
+            TreeMode::Workflow => {
+                "Organize the tree by analysis workflow type (Topology Optimization, Structural & FEA, Multibody, CFD, Thermal, ...); filter chips select dimension and physics."
+            }
         }
     }
 }
@@ -361,7 +397,13 @@ struct LibState {
 impl OmpApp {
     /// Collapsible "CMOS Standard Cells" palette in the Component Library sidebar (shown when
     /// Electrical or All physics is selected).
-    fn stdcells_library_section(ui: &mut egui::Ui, doc: &mut Doc, filter: &str, phys: &BTreeSet<Physics>, auto_expand: bool) {
+    fn stdcells_library_section(
+        ui: &mut egui::Ui,
+        doc: &mut Doc,
+        filter: &str,
+        phys: &BTreeSet<Physics>,
+        auto_expand: bool,
+    ) {
         if !phys.is_empty() && !phys.contains(&Physics::Electric) {
             return;
         }
@@ -372,7 +414,13 @@ impl OmpApp {
                 let (label, summary) = Self::stdcell_meta(name);
                 (name, label, summary)
             })
-            .filter(|(name, label, summary)| filter.is_empty() || name.contains(filter) || label.to_lowercase().contains(filter) || summary.to_lowercase().contains(filter) || "cmos standard cells stdcell".contains(filter))
+            .filter(|(name, label, summary)| {
+                filter.is_empty()
+                    || name.contains(filter)
+                    || label.to_lowercase().contains(filter)
+                    || summary.to_lowercase().contains(filter)
+                    || "cmos standard cells stdcell".contains(filter)
+            })
             .collect();
         if entries.is_empty() {
             return;
@@ -413,33 +461,35 @@ impl OmpApp {
             return;
         }
         let accent = theme::accent(dark);
-        egui::CollapsingHeader::new(RichText::new(format!("Analysis Modules ({})", mod_items.len())).strong().color(accent))
-            .id_salt("lib_analysis_modules")
-            .default_open(true)
-            .open(auto_expand.then_some(true))
-            .show(ui, |ui| {
-                for module in AnalysisModule::ALL {
-                    let sub: Vec<&Entry> = mod_items.iter().filter(|e| e.module == Some(module)).copied().collect();
-                    if sub.is_empty() {
-                        continue;
-                    }
-                    let title = if module == AnalysisModule::TopologyOpt {
-                        RichText::new(format!("{} ({})", module.name(), sub.len())).strong().color(accent)
-                    } else {
-                        RichText::new(format!("{} ({})", module.name(), sub.len())).strong()
-                    };
-                    egui::CollapsingHeader::new(title)
-                        .id_salt(format!("lib_mod_{module:?}"))
-                        .default_open(auto_expand)
-                        .open(auto_expand.then_some(true))
-                        .show(ui, |ui| {
-                            let branch = format!("mod_{module:?}");
-                            for e in sub {
-                                Self::library_item(ui, doc, &branch, e.def);
-                            }
-                        });
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Analysis Modules ({})", mod_items.len())).strong().color(accent),
+        )
+        .id_salt("lib_analysis_modules")
+        .default_open(true)
+        .open(auto_expand.then_some(true))
+        .show(ui, |ui| {
+            for module in AnalysisModule::ALL {
+                let sub: Vec<&Entry> = mod_items.iter().filter(|e| e.module == Some(module)).copied().collect();
+                if sub.is_empty() {
+                    continue;
                 }
-            });
+                let title = if module == AnalysisModule::TopologyOpt {
+                    RichText::new(format!("{} ({})", module.name(), sub.len())).strong().color(accent)
+                } else {
+                    RichText::new(format!("{} ({})", module.name(), sub.len())).strong()
+                };
+                egui::CollapsingHeader::new(title)
+                    .id_salt(format!("lib_mod_{module:?}"))
+                    .default_open(auto_expand)
+                    .open(auto_expand.then_some(true))
+                    .show(ui, |ui| {
+                        let branch = format!("mod_{module:?}");
+                        for e in sub {
+                            Self::library_item(ui, doc, &branch, e.def);
+                        }
+                    });
+            }
+        });
     }
 
     /// One draggable / clickable library entry.
@@ -449,11 +499,14 @@ impl OmpApp {
     fn library_item(ui: &mut egui::Ui, doc: &mut Doc, branch: &str, d: &'static CompDef) {
         let sel = doc.canvas.placing == Some(d.kind);
         let dnd_id = ui.make_persistent_id(("lib_dnd", branch, d.kind));
-        let dnd = ui.dnd_drag_source(dnd_id, d.kind, |ui| {
-            ui.selectable_label(sel, (icons::atom(icons::kind(d.kind)), d.name))
-        });
+        let dnd = ui
+            .dnd_drag_source(dnd_id, d.kind, |ui| ui.selectable_label(sel, (icons::atom(icons::kind(d.kind)), d.name)));
         let clicked = dnd.inner.clicked();
-        dnd.response.on_hover_text(format!("{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.", d.description, d.physics_ref()));
+        dnd.response.on_hover_text(format!(
+            "{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.",
+            d.description,
+            d.physics_ref()
+        ));
         if clicked {
             doc.canvas.placing = if sel { None } else { Some(d.kind) };
             doc.view = View::Map;
@@ -511,7 +564,14 @@ impl OmpApp {
                 let on = *dims & bit != 0;
                 let n = idx.iter().filter(|e| e.def.in_dim(dim)).count();
                 let col = theme::dim_color(dim, dark);
-                if ui.selectable_label(on, RichText::new(dim.short()).color(col).strong()).on_hover_text(format!("{}: {n} components; click to toggle (several dimensions can be combined)", dim.name())).clicked() {
+                if ui
+                    .selectable_label(on, RichText::new(dim.short()).color(col).strong())
+                    .on_hover_text(format!(
+                        "{}: {n} components; click to toggle (several dimensions can be combined)",
+                        dim.name()
+                    ))
+                    .clicked()
+                {
                     *dims ^= bit;
                 }
             }
@@ -522,13 +582,24 @@ impl OmpApp {
     fn physics_filter_chips(ui: &mut egui::Ui, idx: &[Entry], lib_physics: &mut BTreeSet<Physics>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ui.selectable_label(lib_physics.is_empty(), "All").on_hover_text("Show components of every physics type").clicked() {
+            if ui
+                .selectable_label(lib_physics.is_empty(), "All")
+                .on_hover_text("Show components of every physics type")
+                .clicked()
+            {
                 lib_physics.clear();
             }
             for ph in Physics::ALL {
                 let on = lib_physics.contains(&ph);
                 let n = idx.iter().filter(|e| e.phys.contains(&ph)).count();
-                if ui.selectable_label(on, (icons::atom(icons::physics(ph)), ph.short())).on_hover_text(format!("{}: {n} components; click to toggle (several types can be combined)", ph.name())).clicked() {
+                if ui
+                    .selectable_label(on, (icons::atom(icons::physics(ph)), ph.short()))
+                    .on_hover_text(format!(
+                        "{}: {n} components; click to toggle (several types can be combined)",
+                        ph.name()
+                    ))
+                    .clicked()
+                {
                     if on {
                         lib_physics.remove(&ph);
                     } else {
@@ -539,7 +610,13 @@ impl OmpApp {
         });
     }
 
-    pub(super) fn library_panel(ui: &mut egui::Ui, doc: &mut Doc, lib_filter: &mut String, lib_physics: &mut BTreeSet<Physics>, lib_open: &mut bool) {
+    pub(super) fn library_panel(
+        ui: &mut egui::Ui,
+        doc: &mut Doc,
+        lib_filter: &mut String,
+        lib_physics: &mut BTreeSet<Physics>,
+        lib_open: &mut bool,
+    ) {
         let dark = ui.visuals().dark_mode;
         let state_id = egui::Id::unique("comp_library_state");
         let mut st: LibState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
@@ -547,7 +624,11 @@ impl OmpApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Component Library").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false)).on_hover_text("Collapse Component Library").clicked() {
+                if ui
+                    .add(egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false))
+                    .on_hover_text("Collapse Component Library")
+                    .clicked()
+                {
                     *lib_open = false;
                 }
             });
@@ -558,7 +639,13 @@ impl OmpApp {
             let n = idx.iter().filter(|e| e.hay.contains(&f_pre)).count();
             format!("{n}")
         });
-        viewkit::search_box(ui, egui::Id::unique("comp_lib_search"), lib_filter, "Search components…", match_label.as_deref());
+        viewkit::search_box(
+            ui,
+            egui::Id::unique("comp_lib_search"),
+            lib_filter,
+            "Search components…",
+            match_label.as_deref(),
+        );
         // 3-way tree organization selector: Physics | Dimension | Workflow
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -618,11 +705,13 @@ impl OmpApp {
                         }
                         if wf == AnalysisWorkflow::Vehicle {
                             let vcol = theme::domain_color(Domain::Vehicle, dark);
-                            egui::CollapsingHeader::new(RichText::new(format!("{} ({})", wf.name(), of_wf.len())).strong().color(vcol))
-                                .id_salt("wf_Vehicle")
-                                .default_open(auto_expand)
-                                .open(auto_expand.then_some(true))
-                                .show(ui, |ui| Self::vehicle_subgroups(ui, doc, "wf_veh", &of_wf, auto_expand));
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("{} ({})", wf.name(), of_wf.len())).strong().color(vcol),
+                            )
+                            .id_salt("wf_Vehicle")
+                            .default_open(auto_expand)
+                            .open(auto_expand.then_some(true))
+                            .show(ui, |ui| Self::vehicle_subgroups(ui, doc, "wf_veh", &of_wf, auto_expand));
                         } else {
                             let title = if wf == AnalysisWorkflow::TopologyOpt {
                                 RichText::new(format!("{} ({})", wf.name(), of_wf.len())).strong().color(accent)
@@ -669,11 +758,13 @@ impl OmpApp {
                             if of_ph.is_empty() {
                                 continue;
                             }
-                            egui::CollapsingHeader::new(RichText::new(format!("{} ({})", ph.name(), of_ph.len())).strong())
-                                .id_salt(format!("phys_{ph:?}"))
-                                .default_open(ph == Physics::Mechanics || auto_expand)
-                                .open(auto_expand.then_some(true))
-                                .show(ui, |ui| Self::library_types(ui, doc, &format!("{ph:?}"), &of_ph, auto_expand));
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("{} ({})", ph.name(), of_ph.len())).strong(),
+                            )
+                            .id_salt(format!("phys_{ph:?}"))
+                            .default_open(ph == Physics::Mechanics || auto_expand)
+                            .open(auto_expand.then_some(true))
+                            .show(ui, |ui| Self::library_types(ui, doc, &format!("{ph:?}"), &of_ph, auto_expand));
                         }
                     }
                     // vehicle analysis: its own group (vehicles, subsystem templates, terrain / drivers, analyses)
@@ -686,7 +777,11 @@ impl OmpApp {
                             vopen = true;
                             ui.data_mut(|d| d.insert_temp(vid, true));
                         }
-                        let head = (icons::atom_colored(if vopen { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, vcol), icons::atom_colored(ic::VEHICLE, 16.0, vcol), RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong());
+                        let head = (
+                            icons::atom_colored(if vopen { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 12.0, vcol),
+                            icons::atom_colored(ic::VEHICLE, 16.0, vcol),
+                            RichText::new("Vehicle · Chrono::Vehicle").color(vcol).strong(),
+                        );
                         if ui.add(egui::Button::new(head).frame_when_inactive(false)).clicked() {
                             vopen = !vopen;
                             ui.data_mut(|d| d.insert_temp(vid, vopen));
@@ -723,7 +818,19 @@ mod tests {
     #[test]
     fn group_names_and_order() {
         let names: Vec<&str> = CompType::ALL.iter().map(|t| t.name()).collect();
-        assert_eq!(names, ["Bodies", "Elements & devices", "Connections", "Sources", "Boundary conditions & loads", "Controllers", "Probes & sensors", "Analysis & setup"]);
+        assert_eq!(
+            names,
+            [
+                "Bodies",
+                "Elements & devices",
+                "Connections",
+                "Sources",
+                "Boundary conditions & loads",
+                "Controllers",
+                "Probes & sensors",
+                "Analysis & setup"
+            ]
+        );
     }
 
     #[test]
@@ -778,7 +885,11 @@ mod tests {
         for d in library::library() {
             if omp::control::is_control(d.kind) {
                 assert_eq!(comp_type(d), CompType::Control, "{}", d.kind);
-            } else if d.kind.contains("probe") || d.kind.contains("sensor") || d.kind.contains("meter") || d.kind.contains("scope") {
+            } else if d.kind.contains("probe")
+                || d.kind.contains("sensor")
+                || d.kind.contains("meter")
+                || d.kind.contains("scope")
+            {
                 assert_eq!(comp_type(d), CompType::Sensor, "{}", d.kind);
             }
         }
@@ -792,11 +903,20 @@ mod tests {
         for e in idx {
             assert!(seen.insert(e.def.kind), "kind {} indexed twice", e.def.kind);
             assert!(CompType::ALL.contains(&e.ty), "{}: type {:?} is not shown in the tree", e.def.kind, e.ty);
-            assert!(AnalysisWorkflow::ALL.contains(&e.workflow), "{}: workflow {:?} is not shown in the tree", e.def.kind, e.workflow);
+            assert!(
+                AnalysisWorkflow::ALL.contains(&e.workflow),
+                "{}: workflow {:?} is not shown in the tree",
+                e.def.kind,
+                e.workflow
+            );
             assert_eq!(e.ty, comp_type(e.def));
             assert_eq!(e.workflow, analysis_workflow(e.def));
             assert_eq!(e.module, analysis_module(e.def));
-            assert!(e.hay.contains(e.def.kind) && e.hay == e.hay.to_lowercase(), "{}: the search text holds the lower-case kind", e.def.kind);
+            assert!(
+                e.hay.contains(e.def.kind) && e.hay == e.hay.to_lowercase(),
+                "{}: the search text holds the lower-case kind",
+                e.def.kind
+            );
         }
         // every group of the tree has members
         for t in CompType::ALL {
@@ -812,7 +932,14 @@ mod tests {
 
     #[test]
     fn dedicated_analysis_modules_and_workflows_cover_key_domains() {
-        for k in ["topopt_simp_2d", "topopt_solid_adv", "topopt_fluid_cht", "topopt_implicit_housing", "topopt_ipm_motor", "topopt_wave"] {
+        for k in [
+            "topopt_simp_2d",
+            "topopt_solid_adv",
+            "topopt_fluid_cht",
+            "topopt_implicit_housing",
+            "topopt_ipm_motor",
+            "topopt_wave",
+        ] {
             assert_eq!(module(k), Some(AnalysisModule::TopologyOpt), "{k}");
             assert_eq!(wf(k), AnalysisWorkflow::TopologyOpt, "{k}");
         }

@@ -207,19 +207,10 @@ impl ScorecardReport {
 // -------------------------------------------------------------------------------------------------
 
 fn channel_slice<'a>(r: &'a CaseResult, comp: &str, name: &str) -> Result<&'a [f64], String> {
-    let idx = r
-        .channels
-        .iter()
-        .position(|c| c.comp == comp && c.name == name)
-        .ok_or_else(|| {
-            let avail: Vec<String> = r
-                .channels
-                .iter()
-                .filter(|c| c.comp == comp)
-                .map(|c| c.name.clone())
-                .collect();
-            format!("channel '{comp} | {name}' not found (available on '{comp}': {avail:?})")
-        })?;
+    let idx = r.channels.iter().position(|c| c.comp == comp && c.name == name).ok_or_else(|| {
+        let avail: Vec<String> = r.channels.iter().filter(|c| c.comp == comp).map(|c| c.name.clone()).collect();
+        format!("channel '{comp} | {name}' not found (available on '{comp}': {avail:?})")
+    })?;
     r.data
         .get(idx)
         .map(Vec::as_slice)
@@ -291,12 +282,8 @@ fn build_demo(id: &str) -> Result<Project, String> {
 
 /// 1. CSG bracket static equilibrium reaction vector (-500, 0, +2000) N and |R| = sqrt(500^2 + 2000^2) N.
 fn eval_csg_bracket(p: &Project, r: &CaseResult) -> Result<(f64, f64), String> {
-    let support_name = p
-        .components
-        .iter()
-        .find(|c| c.kind == "fixed_support")
-        .map(|c| c.name.as_str())
-        .unwrap_or("Support1");
+    let support_name =
+        p.components.iter().find(|c| c.kind == "fixed_support").map(|c| c.name.as_str()).unwrap_or("Support1");
     let measured = channel_last(r, support_name, "reaction |F|")?;
     let reference = 500.0_f64.hypot(2000.0);
     let fx = channel_last(r, support_name, "reaction Fx")?;
@@ -377,13 +364,8 @@ fn eval_spring_mass_period() -> Result<(f64, f64), String> {
             return Err(format!("spring_mass_cases case {ci} failed: {e}"));
         }
         let z = channel_slice(&res, "Mass", "position z")?;
-        let pts: Vec<(f64, f64)> = res
-            .time
-            .iter()
-            .copied()
-            .zip(z.iter().copied())
-            .filter(|(t, v)| *t > 0.6 && v.is_finite())
-            .collect();
+        let pts: Vec<(f64, f64)> =
+            res.time.iter().copied().zip(z.iter().copied()).filter(|(t, v)| *t > 0.6 && v.is_finite()).collect();
         if pts.len() < 10 {
             return Err(format!("case {ci}: insufficient free-oscillation samples for t > 0.6 s"));
         }
@@ -604,16 +586,11 @@ fn eval_asme_sec_viii() -> Result<(f64, f64), String> {
     let ref_pb = 200.0e6_f64;
     let ref_peak = 50.0e6_f64 * (2.0 / 3.0);
     if (res.membrane.von_mises - ref_pm).abs() / ref_pm > 1e-8 {
-        return Err(format!(
-            "ASME membrane stress Pm = {:.6e} Pa vs exact {ref_pm:.6e} Pa",
-            res.membrane.von_mises
-        ));
+        return Err(format!("ASME membrane stress Pm = {:.6e} Pa vs exact {ref_pm:.6e} Pa", res.membrane.von_mises));
     }
     for (side, peak) in [("start", res.peak_start.von_mises), ("end", res.peak_end.von_mises)] {
         if (peak - ref_peak).abs() / ref_peak > 1e-8 {
-            return Err(format!(
-                "ASME peak stress F ({side}) = {peak:.6e} Pa vs exact {ref_peak:.6e} Pa"
-            ));
+            return Err(format!("ASME peak stress F ({side}) = {peak:.6e} Pa vs exact {ref_peak:.6e} Pa"));
         }
     }
     Ok((res.bending.von_mises, ref_pb))
@@ -625,9 +602,7 @@ fn eval_iso532_1_loudness() -> Result<(f64, f64), String> {
     let n = 48_000usize;
     let p_rms = 20e-6 * 10.0_f64.powf(60.0 / 20.0);
     let amp = p_rms * 2.0_f64.sqrt();
-    let samples: Vec<f64> = (0..n)
-        .map(|i| amp * (2.0 * PI * 1000.0 * (i as f64) / fs).sin())
-        .collect();
+    let samples: Vec<f64> = (0..n).map(|i| amp * (2.0 * PI * 1000.0 * (i as f64) / fs).sin()).collect();
     let out = crate::psychoacoustics::zwicker_loudness(&samples, fs, crate::psychoacoustics::FieldType::Free);
     Ok((out.loudness_sone, 4.0))
 }
@@ -661,12 +636,7 @@ fn eval_cantera_g6_kinetics() -> Result<(f64, f64), String> {
         return Err(format!("ROP net != fwd - rev (max rel err {max_net_err:.3e})"));
     }
     let sens = gas.sensitivity(crate::chem::ReactorMode::ConstantPressure, 1200.0, 101_325.0, &y, 3e-5, Some(ih2))?;
-    let top_eq = sens
-        .top_temp_sensitivities(1)
-        .into_iter()
-        .next()
-        .map(|r| r.equation)
-        .unwrap_or_default();
+    let top_eq = sens.top_temp_sensitivities(1).into_iter().next().map(|r| r.equation).unwrap_or_default();
     if !top_eq.contains("O2") && !top_eq.contains("H2O") {
         return Err(format!("unexpected top H2/O2 sensitivity reaction: {top_eq}"));
     }
@@ -725,9 +695,7 @@ fn eval_cantera_g6_kinetics() -> Result<(f64, f64), String> {
         max_sp_res = max_sp_res.max(res_k);
     }
     if max_sp_res >= 1e-4 {
-        return Err(format!(
-            "steady PSR species balance max residual {max_sp_res:.3e} >= 1e-4"
-        ));
+        return Err(format!("steady PSR species balance max residual {max_sp_res:.3e} >= 1e-4"));
     }
 
     // Independent thermodynamic anchors (no self-referenced Cantera magic numbers):
@@ -817,12 +785,7 @@ fn eval_nafems_r0031_clt() -> Result<(f64, f64), String> {
     if (abd.d[2][2] - d66_exact).abs() / d66_exact > 1e-8 {
         return Err(format!("CLT D66 = {:.8e} vs exact {d66_exact:.8e} N*m", abd.d[2][2]));
     }
-    let b_max = abd
-        .b
-        .iter()
-        .flat_map(|row| row.iter())
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
+    let b_max = abd.b.iter().flat_map(|row| row.iter()).map(|v| v.abs()).fold(0.0_f64, f64::max);
     if b_max > 1e-12 {
         return Err(format!("symmetric [0/90/0] layup has non-zero coupling max|B| = {b_max:.3e} N"));
     }
@@ -932,10 +895,7 @@ fn eval_cad_e9_al6061_inertia() -> Result<(f64, f64), String> {
             return Err(format!("Al 6061-T6 box {label} = {got:.8e} vs exact {exact:.8e}"));
         }
     }
-    let off_diag = b.inertia_unit_m5[3..6]
-        .iter()
-        .map(|v| (v * rho).abs())
-        .fold(0.0_f64, f64::max);
+    let off_diag = b.inertia_unit_m5[3..6].iter().map(|v| (v * rho).abs()).fold(0.0_f64, f64::max);
     if off_diag > 1e-10 * ref_izz {
         return Err(format!("axis-aligned box has non-zero product of inertia {off_diag:.3e} kg*m^2"));
     }
@@ -1222,11 +1182,7 @@ pub fn select_benchmarks(domains: &[String]) -> Vec<&'static BenchmarkSpec> {
     if domains.is_empty() {
         return BENCHMARKS.iter().collect();
     }
-    let needles: Vec<String> = domains
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let needles: Vec<String> = domains.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
     if needles.is_empty() {
         return BENCHMARKS.iter().collect();
     }
@@ -1236,9 +1192,7 @@ pub fn select_benchmarks(domains: &[String]) -> Vec<&'static BenchmarkSpec> {
             let d = b.domain.to_lowercase();
             let id = b.id.to_lowercase();
             let demo = b.demo_id.to_lowercase();
-            needles
-                .iter()
-                .any(|n| d.contains(n) || id.contains(n) || demo.contains(n))
+            needles.iter().any(|n| d.contains(n) || id.contains(n) || demo.contains(n))
         })
         .collect()
 }
@@ -1257,24 +1211,14 @@ fn run_with_timeout(project: &Project, case: usize, timeout_s: f64) -> (CaseResu
     let watchdog = std::thread::spawn(move || {
         let (mu, cv) = &*state_w;
         let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
-        let (done, _) = cv
-            .wait_timeout_while(guard, dur, |finished| !*finished)
-            .unwrap_or_else(|e| e.into_inner());
+        let (done, _) = cv.wait_timeout_while(guard, dur, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
         if !*done {
             timed_out_w.store(true, Ordering::Relaxed);
             cancel_w.store(true, Ordering::Relaxed);
         }
     });
 
-    let res = crate::run::run_case_with_mode(
-        project,
-        case,
-        EvalMode::KpiOnly,
-        &cancel,
-        &mut |_| {},
-        &mut |_| {},
-        None,
-    );
+    let res = crate::run::run_case_with_mode(project, case, EvalMode::KpiOnly, &cancel, &mut |_| {}, &mut |_| {}, None);
 
     {
         let (mu, cv) = &*state;
@@ -1369,11 +1313,7 @@ fn run_one(spec: &BenchmarkSpec, timeout_s: f64, cantera_ok: bool) -> BenchmarkO
                 );
             }
             let rel_err_pct = (measured - reference).abs() / reference.abs() * 100.0;
-            let status = if rel_err_pct <= spec.tol_pct {
-                BenchStatus::Pass
-            } else {
-                BenchStatus::Fail
-            };
+            let status = if rel_err_pct <= spec.tol_pct { BenchStatus::Pass } else { BenchStatus::Fail };
             base(status, Some(measured), Some(reference), Some(rel_err_pct), wall, None)
         }
         Err(msg) => base(BenchStatus::Error, None, None, None, wall, Some(msg)),
@@ -1382,10 +1322,7 @@ fn run_one(spec: &BenchmarkSpec, timeout_s: f64, cantera_ok: bool) -> BenchmarkO
 
 /// Runs the selected V&V benchmarks sequentially (each bounded by `opts.timeout_s`), invoking
 /// `on_done` after each benchmark completes.
-pub fn run_scorecard(
-    opts: &ScorecardOptions,
-    mut on_done: impl FnMut(&BenchmarkOutcome),
-) -> ScorecardReport {
+pub fn run_scorecard(opts: &ScorecardOptions, mut on_done: impl FnMut(&BenchmarkOutcome)) -> ScorecardReport {
     let cantera_ok = crate::gas::cantera::available();
     let selected = select_benchmarks(&opts.domains);
     let t_total = Instant::now();
@@ -1427,22 +1364,14 @@ fn md_escape(s: &str) -> String {
 }
 
 fn fmt_tol_pct(tol_pct: f64) -> String {
-    if tol_pct < 0.01 {
-        format!("{tol_pct:.1e}%")
-    } else {
-        format!("{tol_pct:.2}%")
-    }
+    if tol_pct < 0.01 { format!("{tol_pct:.1e}%") } else { format!("{tol_pct:.2}%") }
 }
 
 /// Renders the list of benchmark specifications as a terminal table.
 pub fn format_list_text(specs: &[&BenchmarkSpec]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "OpenMultiPhysics V&V Scorecard Benchmarks ({} total):\n", specs.len());
-    let _ = writeln!(
-        out,
-        "{:<24} {:<16} {:<22} {:>8}  {}",
-        "ID", "Domain", "Demo", "Tol%", "Analytic / Reference"
-    );
+    let _ = writeln!(out, "{:<24} {:<16} {:<22} {:>8}  {}", "ID", "Domain", "Demo", "Tol%", "Analytic / Reference");
     let _ = writeln!(out, "{}", "-".repeat(106));
     for s in specs {
         let ct = if s.needs_cantera { " [Cantera]" } else { "" };
@@ -1505,10 +1434,7 @@ pub fn format_text(report: &ScorecardReport) -> String {
     for o in &report.outcomes {
         let m = o.measured.map(fmt_num).unwrap_or_else(|| "-".into());
         let r = o.reference.map(fmt_num).unwrap_or_else(|| "-".into());
-        let e = o
-            .rel_error_pct
-            .map(|x| format!("{x:.4}%"))
-            .unwrap_or_else(|| "-".into());
+        let e = o.rel_error_pct.map(|x| format!("{x:.4}%")).unwrap_or_else(|| "-".into());
         let _ = writeln!(
             out,
             "{:<7} {:<16} {:<22} {:>12} {:>12} {:<5} {:>8} {:>8} {:>5.2}s",
@@ -1554,10 +1480,7 @@ pub fn format_markdown(report: &ScorecardReport) -> String {
     for o in &report.outcomes {
         let m = o.measured.map(fmt_num).unwrap_or_else(|| "-".into());
         let r = o.reference.map(fmt_num).unwrap_or_else(|| "-".into());
-        let e = o
-            .rel_error_pct
-            .map(|x| format!("{x:.4}%"))
-            .unwrap_or_else(|| "-".into());
+        let e = o.rel_error_pct.map(|x| format!("{x:.4}%")).unwrap_or_else(|| "-".into());
         let _ = writeln!(
             out,
             "| **{}** | {} | {} (`{}`) | {} | {} | {} | {} | {} | {:.2} |",
@@ -1573,11 +1496,7 @@ pub fn format_markdown(report: &ScorecardReport) -> String {
             o.wall_time_s
         );
     }
-    let notes: Vec<&BenchmarkOutcome> = report
-        .outcomes
-        .iter()
-        .filter(|o| o.detail.is_some())
-        .collect();
+    let notes: Vec<&BenchmarkOutcome> = report.outcomes.iter().filter(|o| o.detail.is_some()).collect();
     if !notes.is_empty() {
         let _ = writeln!(out, "\n### Notes\n");
         for o in notes {

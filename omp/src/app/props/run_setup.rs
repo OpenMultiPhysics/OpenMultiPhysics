@@ -3,8 +3,8 @@
 
 use super::super::{numfield, theme, worker_status};
 use super::expr_editor::{
-    abs_tol_tag, display_affine, num_edit, num_edit_aff, num_edit_range, num_with_unit,
-    shown_unit, unit_selector, vec3_with_unit,
+    abs_tol_tag, display_affine, num_edit, num_edit_aff, num_edit_range, num_with_unit, shown_unit, unit_selector,
+    vec3_with_unit,
 };
 use super::label_info;
 use eframe::egui::{self, RichText};
@@ -124,7 +124,10 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
         "this model runs on ChSystemMulticore (parallel collision detection and solver)".to_string()
     } else {
         match omp::assemble::multicore_compatible(project) {
-            Ok(n) => format!("standard ChSystem ({n} colliding bodies; Auto uses Chrono::Multicore from {})", omp::assemble::MULTICORE_AUTO_BODIES),
+            Ok(n) => format!(
+                "standard ChSystem ({n} colliding bodies; Auto uses Chrono::Multicore from {})",
+                omp::assemble::MULTICORE_AUTO_BODIES
+            ),
             Err(e) => format!("standard ChSystem: {e}"),
         }
     };
@@ -156,7 +159,7 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
     let has_mech = project.components.iter().any(|c| {
         let k = c.kind.as_str();
         !omp::circuit::is_circuit(k)
-            && !k.starts_with("mag_")
+            && !library::is_kind_family(k, "mag")
             && !omp::thermal_net::is_thermal(k)
             && !omp::gas::is_gas(k)
             && !omp::cfd::is_cfd(k)
@@ -178,13 +181,23 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
     ui.label(RichText::new("Analysis type, solver and physics settings shared by all cases. Only the settings of the physics placed on the model map are shown.").weak());
     ui.add_space(6.0);
     if scope.empty {
-        ui.label(RichText::new("The model map is empty: place components to see the settings that apply to them.").weak());
+        ui.label(
+            RichText::new("The model map is empty: place components to see the settings that apply to them.").weak(),
+        );
         return changed;
     }
-    let families: Vec<&str> = [(scope.mech, "mechanics"), (scope.circuit, "electrical circuit"), (scope.magnetic, "magnetics"), (scope.thermal, "heat network"), (scope.gas, "gas dynamics"), (scope.wbm, "acoustics"), (scope.chem, "chemistry")]
-        .into_iter()
-        .filter_map(|(on, n)| on.then_some(n))
-        .collect();
+    let families: Vec<&str> = [
+        (scope.mech, "mechanics"),
+        (scope.circuit, "electrical circuit"),
+        (scope.magnetic, "magnetics"),
+        (scope.thermal, "heat network"),
+        (scope.gas, "gas dynamics"),
+        (scope.wbm, "acoustics"),
+        (scope.chem, "chemistry"),
+    ]
+    .into_iter()
+    .filter_map(|(on, n)| on.then_some(n))
+    .collect();
     egui::ScrollArea::vertical().id_salt("runsetup_scroll").show(ui, |ui| {
         ui.label(RichText::new(format!("Model physics: {}", families.join(", "))).small().weak());
         ui.add_space(4.0);
@@ -386,7 +399,7 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
                                     .width(86.0)
                                     .show_ui(ui, |ui| {
                                         for (name, kind, _) in &sweep_comps {
-                                            if kind.starts_with("el_") && ui.selectable_label(ds.primary_comp == *name, name).clicked() {
+                                            if library::is_kind_family(kind, "circuit") && ui.selectable_label(ds.primary_comp == *name, name).clicked() {
                                                 ds.primary_comp = name.clone();
                                                 changed = true;
                                             }
@@ -438,7 +451,7 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
                                         .width(86.0)
                                         .show_ui(ui, |ui| {
                                             for (name, kind, _) in &sweep_comps {
-                                                if kind.starts_with("el_") && ui.selectable_label(ds.secondary_comp == *name, name).clicked() {
+                                                if library::is_kind_family(kind, "circuit") && ui.selectable_label(ds.secondary_comp == *name, name).clicked() {
                                                     ds.secondary_comp = name.clone();
                                                     changed = true;
                                                 }

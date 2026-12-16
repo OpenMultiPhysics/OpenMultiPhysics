@@ -2,21 +2,20 @@
 
 use super::params;
 use super::tools::{
-    Access, arg, b_arg, f_arg, find_arg, interfaces_str, name_of, norm, resolve_comp_name, s_arg,
-    u_arg,
+    Access, Effect, ToolEntry, arg, b_arg, bo, comp_ref, f_arg, find_arg, geom_ref, int, interfaces_str, name_of, norm,
+    nu, obj, resolve_comp_name, s_arg, st, u_arg,
 };
 use crate::fe::{DEFAULT_CREASE_ANGLE, ElemShape, Mesh, Plane, elem_info};
 use crate::geom::eval::{case_env, eval_asset_cached, eval_preview};
 use crate::geom::mesh::{
-    ResolvedInterface, compute_mesh_quality, mesh_asset_ready_with_assets,
-    mesh_asset_with_assets, mesh_topology_hash, record_node_override, resolve_interfaces,
-    resolve_mesh_params,
+    ResolvedInterface, compute_mesh_quality, mesh_asset_ready_with_assets, mesh_asset_with_assets, mesh_topology_hash,
+    record_node_override, resolve_interfaces, resolve_mesh_params,
 };
 use crate::geom::sync::{allowed_geom_dims, prune_dangling_geom_connections};
 use crate::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef,
-    GeomOp, GeomSelector, GeometryAsset, ImportSource, MeshPreset, MeshQuality, MeshSpec,
-    NodeOverride, ParamNum, ParamV2, ParamV3, PreviewMesh, RegionTag, v2_num, v3_num,
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector,
+    GeometryAsset, ImportSource, MeshPreset, MeshQuality, MeshSpec, NodeOverride, ParamNum, ParamV2, ParamV3,
+    PreviewMesh, RegionTag, v2_num, v3_num,
 };
 use crate::geom2d::Seg;
 use crate::library::{self, Domain};
@@ -25,6 +24,221 @@ use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
+    use Effect::*;
+    vec![
+        ToolEntry::read_project(
+            "list_geometries",
+            ReadOnly,
+            "List every shared GeometryAsset in the model (id, name, dimension, feature summary, regions, interfaces, meshing settings, and which components bind each asset). Use get_geometry for all features, selector details, and node IDs.",
+            obj(json!({}), &[]),
+            list_geometries_tool,
+        ),
+        ToolEntry::read_project(
+            "get_geometry",
+            ReadOnly,
+            "Inspect a GeometryAsset in full: every feature (#id, op, name, enabled, region, parameters), regions, interfaces (selectors and node overrides), MeshSpec, bound components, optional B-rep face/edge topology summary (include_topology=true), and optional mesh node IDs and [x, y, z] m coordinates (with optional near/radius spatial filter for add_nodes/remove_nodes).",
+            obj(
+                json!({
+                    "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                    "include_nodes": bo("include mesh node IDs and [x, y, z] m coordinates (default false; automatically true when 'near' is given)"),
+                    "include_topology": bo("include evaluated PreviewMesh B-rep face/edge topology summary (default false)"),
+                    "near": json!({"type": "array", "items": {"type": "number"}, "description": "optional [x, y, z] m point to filter/sort mesh nodes by distance"}),
+                    "radius": nu("optional radius [m] around 'near' to filter nodes"),
+                    "max_nodes": int("maximum mesh nodes to return when include_nodes or near is given (default 50, max 200)"),
+                    "case": int("case index for evaluating parametric preview/mesh (default 0)")
+                }),
+                &["asset"],
+            ),
+            get_geometry,
+        ),
+        ToolEntry::read_project(
+            "inspect_geometry_topology",
+            ReadOnly,
+            "Inspect topological faces and edges of a GeometryAsset PreviewMesh: groups triangles by face_ids and feature segments by edge_ids, classifies surfaces (planar / cylindrical / curved), computes area [m²], length [m], centroid [m], outward normal, cylinder axis/radius, and bbox, and supports spatial filter queries (top_face, bottom_face, largest_planar_face, coplanar_with, cylindrical_faces, edges_along_axis, nearest_face, nearest_edge, normal_aligned_with).",
+            obj(
+                json!({
+                    "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                    "kind": json!({
+                        "type": "string",
+                        "enum": ["all", "top_face", "bottom_face", "largest_planar_face", "coplanar_with", "cylindrical_faces", "edges_along_axis", "nearest_face", "nearest_edge", "normal_aligned_with"],
+                        "description": "spatial filter kind (default 'all')"
+                    }),
+                    "axis": json!({"type": "array", "items": {"type": "number"}, "description": "direction axis [ax, ay, az] for top_face, bottom_face, cylindrical_faces, or edges_along_axis (default [0, 0, 1])"}),
+                    "normal": json!({"type": "array", "items": {"type": "number"}, "description": "target unit normal [nx, ny, nz] for coplanar_with or normal_aligned_with"}),
+                    "point": json!({"type": "array", "items": {"type": "number"}, "description": "3D reference point [x, y, z] [m] for coplanar_with, nearest_face, or nearest_edge"}),
+                    "face_id": int("existing face_id to match against in coplanar_with (alternative to point + normal)"),
+                    "tol": nu("distance tolerance [m] for top_face, bottom_face, and coplanar_with (default 1e-4)"),
+                    "angle_tol_deg": nu("angular alignment tolerance [deg] for coplanar_with, cylindrical_faces, edges_along_axis, and normal_aligned_with (default 5.0)"),
+                    "allow_opposite": bo("match anti-parallel normals in coplanar_with (default true) or normal_aligned_with (default false)"),
+                    "min_radius_m": nu("cylindrical_faces: optional minimum radius filter [m]"),
+                    "max_radius_m": nu("cylindrical_faces: optional maximum radius filter [m]"),
+                    "limit": int("maximum faces/edges to return (default 64 for all, 1 for largest_planar_face, 5 for nearest_*, max 256)"),
+                    "case": int("case index for evaluating parametric geometry (default 0)")
+                }),
+                &["asset"],
+            ),
+            inspect_geometry_topology,
+        ),
+        ToolEntry::edit_project(
+            "create_geometry",
+            Edits,
+            "Create a 1D, 2D, or 3D GeometryAsset (empty or from a parametric preset primitive, or with embedded_b64 import bytes) and return its asset_id. For file-path imports from disk, use import_geometry.",
+            obj(
+                json!({
+                    "name": st("unique asset name (default: generated)"),
+                    "dim": st("1D | 2D | 3D (default: inferred from preset, else 3D)"),
+                    "preset": st("optional initial shape: 3D (Box, Sphere, Cylinder, Cone, Torus, Ellipsoid), 2D (Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca), 1D (Line, Arc, Polyline, Helix, Spline)"),
+                    "params": json!({"type": "object", "description": "optional preset fields (numbers, unit strings like '20 mm', or '[param]' expressions). 3D: Box {center [m], size [m], rot_deg [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}. 2D: Rect {center [m], size [m], angle_deg [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides, angle_deg [deg]}, AirfoilNaca {code, chord [m], origin [m], angle_deg [deg], n_pts}. 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed}, Helix {center [m], axis, radius [m], pitch [m], turns}, Spline {ctrl [[x,y,z] m], closed, samples}"}),
+                    "plane_origin": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane origin [x, y, z] m (default [0, 0, 0])"}),
+                    "plane_rot": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane Euler angles [rx, ry, rz] deg (default [0, 0, 0])"})
+                }),
+                &[],
+            ),
+            create_geometry,
+        ),
+        ToolEntry::edit_project(
+            "import_geometry",
+            Files,
+            "Import a CAD, mesh, or points file from disk into a new GeometryAsset (or append an import feature to an existing asset when 'asset' is given). Supports STEP/IGES/BREP/STL/OBJ (SurfaceImport / ShellMeshImport), volume meshes and FE decks .msh (Gmsh), .inp (Abaqus / CalculiX), .bdf / .nas (Nastran), .dat (Abaqus / generic deck), .node / .ele (TetGen) and .vtk / .vtu (VolumeImport), and .csv (PointsCsv).",
+            obj(
+                json!({
+                    "path": st("file path on disk to import (alias: import_path)"),
+                    "asset": geom_ref("optional existing geometry asset id or name to append the import feature to (omit to create a new asset)"),
+                    "apply_deck": bo("Nastran / Abaqus deck: also create the fixed supports and forces of the deck and set the material of the FE part named in 'part'"),
+                    "part": st("FE part (name or id) the deck is applied to; it is bound to the imported geometry if it has none"),
+                    "name": st("unique asset name (when creating a new asset) or feature name (when appending to 'asset')"),
+                    "dim": st("1D | 2D | 3D (for new asset; default inferred from file extension or import_kind)"),
+                    "import_kind": st("optional import kind override: surface | volume | shell | points"),
+                    "op": st("boolean op when appending to an existing asset: Union | Subtract | Intersect | Partition (default Union)"),
+                    "region": st("optional multi-region tag name when appending to an existing asset"),
+                    "scale": nu("import scale factor (default 1)"),
+                    "offset": json!({"type": "array", "items": {"type": "number"}, "description": "import offset [x, y, z] m (default [0, 0, 0])"}),
+                    "crease": nu("import crease angle [deg] (default 30)"),
+                    "embed": bo("embed the imported bytes as base64 in the model so it is portable without the external file (default false)"),
+                    "plane_origin": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane origin [x, y, z] m for a new 2D asset (default [0, 0, 0])"}),
+                    "plane_rot": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane Euler angles [rx, ry, rz] deg for a new 2D asset (default [0, 0, 0])"})
+                }),
+                &["path"],
+            ),
+            import_geometry,
+        ),
+        ToolEntry::edit_project(
+            "delete_geometry",
+            Edits,
+            "Delete a GeometryAsset, unbinding any components using it, disabling/clearing Profile references in other assets, and pruning dangling connections.",
+            obj(json!({"asset": geom_ref("geometry asset id or name (list_geometries)")}), &["asset"]),
+            delete_geometry,
+        ),
+        ToolEntry::edit_project(
+            "rename_geometry",
+            Edits,
+            "Rename a GeometryAsset (names are unique across project geometries).",
+            obj(
+                json!({"asset": geom_ref("geometry asset id or name (list_geometries)"), "name": st("new unique geometry asset name")}),
+                &["asset", "name"],
+            ),
+            rename_geometry,
+        ),
+        ToolEntry::edit_project(
+            "duplicate_geometry",
+            Edits,
+            "Deep-clone an existing GeometryAsset with a new unique name and return its asset_id.",
+            obj(
+                json!({"asset": geom_ref("geometry asset id or name to clone"), "name": st("optional new name (default: '<source name> Copy' made unique)")}),
+                &["asset"],
+            ),
+            duplicate_geometry,
+        ),
+        ToolEntry::edit_project(
+            "add_geometry_feature",
+            Edits,
+            "Append, update, or remove a GeomFeature on a GeometryAsset (numeric fields support literal values, unit strings like '20 mm', or '[param]' expressions; for file-path imports from disk, use import_geometry) and evaluate preview bounds and mass properties.",
+            obj(
+                json!({
+                    "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                    "action": st("append | update | remove (default append)"),
+                    "feature_id": int("feature id (required for update / remove; optional for append)"),
+                    "name": st("feature name"),
+                    "enabled": bo("whether feature is enabled (default true)"),
+                    "op": st("Union | Subtract | Intersect | Partition | Modify (default Union for shapes, Modify for Transform/Fillet/Chamfer, Partition for CompoundPartition)"),
+                    "region": st("optional multi-region tag name"),
+                    "shape": json!({"type": "object", "description": "shape/modifier object with 'type' (strictly rejects unknown fields). 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed?}, Helix {center [m], axis, radius [m], pitch [m], turns?}, Spline {ctrl [[x,y,z] m], closed?, samples?}, PointsCsv {embedded_b64, path?, sha256?, scale?, offset? [m], crease? [deg]}. 2D: Rect {center [m], size [m], angle_deg? [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg? [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides?, angle_deg? [deg]}, AirfoilNaca {code?, chord [m], origin [m], angle_deg? [deg], n_pts?}, Sketch {start [m], segs [{type: Line{to}|Arc{mid,to}|Quad{c,to}|Cubic{c1,c2,to}|Spline{through}}], closed?}, ShellMeshImport {embedded_b64, ...}. 3D: Box {center [m], size [m], rot_deg? [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}, Extrude2D {profile ({asset_id, profile?} or {features:[...]}), origin? [m], rot_deg? [deg], dir [m]}, Revolve2D {profile, origin? [m], rot_deg? [deg], axis_origin? [m], axis_dir?, angle_deg? [deg]}, SurfaceImport {embedded_b64, ...}, VolumeImport {embedded_b64, ...}. Modifiers: Transform {translate? [m], rot_deg? [deg], scale?}, Fillet {edge_ids, radius [m]}, Chamfer {edge_ids, dist [m]}, CompoundPartition {targets}"})
+                }),
+                &["asset"],
+            ),
+            add_geometry_feature,
+        ),
+        ToolEntry::edit_project(
+            "define_geometry_interface",
+            Edits,
+            "Add, update, or remove a named Face/Line/Point/Volume interface on a GeometryAsset via GeomSelector rules and optional NodeOverride node IDs or spatial points, then synchronize component interfaces.",
+            obj(
+                json!({
+                    "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                    "name": st("interface name (creates or updates by name)"),
+                    "remove": bo("remove this named interface (default false)"),
+                    "entity_kind": st("Face | Line | Point | Volume (default: Face for 3D, Line for 2D, Point for 1D)"),
+                    "selectors": json!({"type": "array", "items": {"type": "object"}, "description": "list of selector objects with 'type' (strictly rejects unknown fields): Plane {point [m], normal, tol? [m]}, Box {min [m], max [m]}, Sphere {center [m], radius [m]}, Nearest {point [m]}, CadFace {feature?, face}, CadEdge {feature?, edge}, CadVertex {feature?, vertex}, Tangent {seed [m], angle_deg? [deg]}, TangentEdge {seed [m], angle_deg? [deg], crease? [deg]}, Region {name}, All {}"}),
+                    "selector": json!({"type": "object", "description": "single selector object (same schema as 'selectors' items)"}),
+                    "surface_only": bo("restrict selection to boundary surface (default true, false for Volume)"),
+                    "frame_axis": json!({"type": "array", "items": {"type": "number"}, "description": "optional [x, y, z] frame axis direction"}),
+                    "domain": st("optional default domain: Mech | Heat | Fluid | Acoustic | Electric | Gas | Shaft | Vehicle | Signal | Refrigerant | Valvetrain | Liquid | Duct"),
+                    "add_nodes": json!({"type": "array", "items": {"type": "integer"}, "description": "optional mesh node IDs to force-include via NodeOverride (inspect IDs with get_geometry)"}),
+                    "remove_nodes": json!({"type": "array", "items": {"type": "integer"}, "description": "optional mesh node IDs to exclude via NodeOverride"}),
+                    "add_points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "optional [[x, y, z], ...] m points snapped to nearest boundary node and added via NodeOverride"}),
+                    "remove_points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "optional [[x, y, z], ...] m points snapped to nearest boundary node and excluded via NodeOverride"})
+                }),
+                &["asset", "name"],
+            ),
+            define_geometry_interface,
+        ),
+        ToolEntry::direct(
+            "mesh_geometry",
+            Edits,
+            "Configure MeshSpec (enabled, shape, preset, size, min_size, growth) on a GeometryAsset and run meshing on a bounded worker thread; defaults shape from bound FE components and rejects mismatched explicit shape; returns node/element counts, MeshQuality metrics, and resolved interface node counts.",
+            obj(
+                json!({
+                    "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                    "enabled": bo("enable meshing (default true)"),
+                    "shape": st("element shape: 1D (Seg2, Seg3), 2D (Tri3, Tri6, Quad4, Quad8), 3D (Tet4, Tet10, Hex8, Hex20); defaults from bound FE component if omitted"),
+                    "preset": st("auto-sizing density preset: very_coarse | coarse | medium | fine | very_fine | custom"),
+                    "size": nu("target element size [m] (sets preset to custom; cannot be combined with a non-custom 'preset')"),
+                    "min_size": nu("minimum element size [m]"),
+                    "growth": nu("mesh size growth rate (>= 1.0)"),
+                    "auto_refine": bo("automatic curvature/feature refinement and adaptive retry"),
+                    "crease_angle": nu("surface crease angle [deg]"),
+                    "ext": json!({"type": "object", "description": "extended mesh options (replaces the stored ones; {} clears them). Keys, all optional: sizing {h_max [m], h_min [m], growth, curvature_angle_deg (one element per this normal angle), crease_deg, proximity_cells (elements across a gap), singular_corners (grade towards re-entrant corners/edges as r^(1-mu/2)), singular_h_tip [m], max_passes} - Tri3/Tet4 meshes, refined by longest-edge bisection; inflation {first_height [m], total_thickness [m], growth, layers, collision_fraction, wall [selectors on the boundary; empty = whole boundary]} - Tri3/Quad4/Tet4/Hex8; vtopo {min_size, groups [[selectors]]}; periodic [{name, src [selectors], dst [selectors], transform {type: Translation, d} or {type: Rotation, point, axis, angle_deg}, tol}]; sweep {profile_asset, path {type: Line, dir} | {type: Revolve, point, axis, angle_deg} | {type: Polyline, pts}, layers, grading}. Selectors: {type: Plane, point, normal, tol}, {type: Box, min, max}, {type: Sphere, center, r}, {type: All}, ..."}),
+                    "case": int("case index for evaluating parametric dimensions (default 0)"),
+                    "timeout_s": nu("stop meshing after this many seconds (default 60)")
+                }),
+                &["asset"],
+            ),
+            mesh_geometry,
+        ),
+        ToolEntry::edit_project(
+            "bind_component_geometry",
+            Edits,
+            "Bind a component to a compatible GeometryAsset (validating component kind/dimension, optional region, and optional 2D open profile), synchronize geometry interfaces, prune dangling connections, and return updated interfaces.",
+            obj(
+                json!({
+                    "component": comp_ref("component id or name"),
+                    "asset": geom_ref("geometry asset id or name (list_geometries)"),
+                    "region": st("optional multi-region tag name on the asset"),
+                    "profile": st("optional 2D open profile name on the asset (e.g. 'wall')")
+                }),
+                &["component", "asset"],
+            ),
+            bind_component_geometry,
+        ),
+    ]
+}
+
+fn list_geometries_tool(p: &Project, _a: &Json) -> Result<String, String> {
+    Ok(list_geometries(p))
+}
 
 pub(super) fn dim_label(d: GeomDim) -> &'static str {
     match d {
@@ -46,15 +260,19 @@ fn parse_dim(s: &str) -> Result<GeomDim, String> {
 fn infer_dim_from_preset(preset: &str) -> Option<GeomDim> {
     match norm(preset).as_str() {
         "line" | "arc" | "polyline" | "helix" | "spline" | "pointscsv" | "pointsfile" => Some(GeomDim::D1),
-        "rect" | "rectangle" | "circle" | "ellipse" | "polygon" | "regularpolygon" | "regpoly"
-        | "airfoil" | "airfoilnaca" | "naca" | "sketch" | "shellmeshimport" | "shellmesh" => Some(GeomDim::D2),
-        "box" | "sphere" | "cylinder" | "cone" | "torus" | "ellipsoid" | "extrude" | "extrude2d"
-        | "revolve" | "revolve2d" | "surfaceimport" | "surfacemesh" | "volumeimport" | "volumemesh" => Some(GeomDim::D3),
+        "rect" | "rectangle" | "circle" | "ellipse" | "polygon" | "regularpolygon" | "regpoly" | "airfoil"
+        | "airfoilnaca" | "naca" | "sketch" | "shellmeshimport" | "shellmesh" => Some(GeomDim::D2),
+        "box" | "sphere" | "cylinder" | "cone" | "torus" | "ellipsoid" | "extrude" | "extrude2d" | "revolve"
+        | "revolve2d" | "surfaceimport" | "surfacemesh" | "volumeimport" | "volumemesh" => Some(GeomDim::D3),
         _ => None,
     }
 }
 
-fn infer_import_kind(path: &str, dim_hint: Option<GeomDim>, kind_override: Option<&str>) -> Result<(GeomDim, &'static str), String> {
+fn infer_import_kind(
+    path: &str,
+    dim_hint: Option<GeomDim>,
+    kind_override: Option<&str>,
+) -> Result<(GeomDim, &'static str), String> {
     if let Some(k) = kind_override {
         return match norm(k).as_str() {
             "surface" | "surfaceimport" | "cad" => Ok((GeomDim::D3, "SurfaceImport")),
@@ -156,12 +374,17 @@ fn parse_param_num(v: &Json, unit: &str, field: &str) -> Result<ParamNum, String
             return Ok(ParamNum::Expr(t.to_string()));
         }
     }
-    Err(format!("'{field}' must be a number{} or a \"[param]\" expression", if unit.is_empty() { String::new() } else { format!(" [{unit}]") }))
+    Err(format!(
+        "'{field}' must be a number{} or a \"[param]\" expression",
+        if unit.is_empty() { String::new() } else { format!(" [{unit}]") }
+    ))
 }
 
 fn parse_param_v2(v: &Json, unit: &str, field: &str) -> Result<ParamV2, String> {
     match v {
-        Json::Array(a) if a.len() == 2 => Ok([parse_param_num(&a[0], unit, field)?, parse_param_num(&a[1], unit, field)?]),
+        Json::Array(a) if a.len() == 2 => {
+            Ok([parse_param_num(&a[0], unit, field)?, parse_param_num(&a[1], unit, field)?])
+        }
         Json::Object(o) => {
             let x = o.get("x").or_else(|| o.get("u")).ok_or_else(|| format!("'{field}' object needs 'x' and 'y'"))?;
             let y = o.get("y").or_else(|| o.get("v")).ok_or_else(|| format!("'{field}' object needs 'x' and 'y'"))?;
@@ -174,9 +397,17 @@ fn parse_param_v2(v: &Json, unit: &str, field: &str) -> Result<ParamV2, String> 
                 if parts.len() != 2 {
                     return Err(format!("'{field}' needs 2 components separated by ';'"));
                 }
-                return Ok([parse_param_num(&Json::String(parts[0].into()), unit, field)?, parse_param_num(&Json::String(parts[1].into()), unit, field)?]);
+                return Ok([
+                    parse_param_num(&Json::String(parts[0].into()), unit, field)?,
+                    parse_param_num(&Json::String(parts[1].into()), unit, field)?,
+                ]);
             }
-            let nums: Vec<f64> = s.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("'{field}' must be [x, y]"))?;
+            let nums: Vec<f64> = s
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|x| !x.is_empty())
+                .map(|x| x.parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("'{field}' must be [x, y]"))?;
             if nums.len() == 2 && nums.iter().all(|x| x.is_finite()) {
                 Ok(v2_num([nums[0], nums[1]]))
             } else {
@@ -189,7 +420,11 @@ fn parse_param_v2(v: &Json, unit: &str, field: &str) -> Result<ParamV2, String> 
 
 fn parse_param_v3(v: &Json, unit: &str, field: &str) -> Result<ParamV3, String> {
     match v {
-        Json::Array(a) if a.len() == 3 => Ok([parse_param_num(&a[0], unit, field)?, parse_param_num(&a[1], unit, field)?, parse_param_num(&a[2], unit, field)?]),
+        Json::Array(a) if a.len() == 3 => Ok([
+            parse_param_num(&a[0], unit, field)?,
+            parse_param_num(&a[1], unit, field)?,
+            parse_param_num(&a[2], unit, field)?,
+        ]),
         Json::Object(o) => {
             let x = o.get("x").ok_or_else(|| format!("'{field}' object needs 'x', 'y', 'z'"))?;
             let y = o.get("y").ok_or_else(|| format!("'{field}' object needs 'x', 'y', 'z'"))?;
@@ -203,7 +438,11 @@ fn parse_param_v3(v: &Json, unit: &str, field: &str) -> Result<ParamV3, String> 
                 if parts.len() != 3 {
                     return Err(format!("'{field}' needs 3 expressions separated by ';'"));
                 }
-                return Ok([parse_param_num(&Json::String(parts[0].into()), unit, field)?, parse_param_num(&Json::String(parts[1].into()), unit, field)?, parse_param_num(&Json::String(parts[2].into()), unit, field)?]);
+                return Ok([
+                    parse_param_num(&Json::String(parts[0].into()), unit, field)?,
+                    parse_param_num(&Json::String(parts[1].into()), unit, field)?,
+                    parse_param_num(&Json::String(parts[2].into()), unit, field)?,
+                ]);
             }
             params::vec3_of(v).map(v3_num).ok_or_else(|| format!("'{field}' must be [x, y, z]"))
         }
@@ -304,7 +543,9 @@ fn parse_seg(v: &Json) -> Result<Seg, String> {
             }
             "spline" => {
                 reject_unknown_keys(o, &["type", "kind", "through", "pts"], "Sketch.Spline")?;
-                let arr = req_field(o, &["through", "pts"], "Spline")?.as_array().ok_or("Spline 'through' must be an array of [x, y]")?;
+                let arr = req_field(o, &["through", "pts"], "Spline")?
+                    .as_array()
+                    .ok_or("Spline 'through' must be an array of [x, y]")?;
                 let through = arr.iter().map(|p| f64_v2(p, "through")).collect::<Result<Vec<_>, _>>()?;
                 Ok(Seg::Spline { through })
             }
@@ -327,18 +568,35 @@ fn parse_import_source(o: &Map<String, Json>, op: &str) -> Result<ImportSource, 
         reject_unknown_keys(o, &["type", "kind", "path", "embedded_b64", "sha256", "scale", "offset", "crease"], op)?;
         o
     };
-    let path = src_obj.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let embedded_b64 = src_obj.get("embedded_b64").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let path =
+        src_obj.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let embedded_b64 = src_obj
+        .get("embedded_b64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if embedded_b64.is_none() {
         if path.is_some() {
-            return Err(format!("{op}: path-based file imports cannot run inside Effect::Edits tools; use import_geometry (or pass 'embedded_b64' bytes)"));
+            return Err(format!(
+                "{op}: path-based file imports cannot run inside Effect::Edits tools; use import_geometry (or pass 'embedded_b64' bytes)"
+            ));
         }
         return Err(format!("{op}: missing 'embedded_b64' (or use import_geometry to import a file path from disk)"));
     }
-    let sha256 = src_obj.get("sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let scale = src_obj.get("scale").map(|v| params::num_of(v).ok_or("import 'scale' must be a number")).transpose()?.unwrap_or(1.0);
+    let sha256 =
+        src_obj.get("sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let scale = src_obj
+        .get("scale")
+        .map(|v| params::num_of(v).ok_or("import 'scale' must be a number"))
+        .transpose()?
+        .unwrap_or(1.0);
     let offset = src_obj.get("offset").map(|v| f64_v3(v, "offset")).transpose()?.unwrap_or([0.0; 3]);
-    let crease = src_obj.get("crease").map(|v| params::num_in(v, "deg").ok_or("import 'crease' must be a number [deg]")).transpose()?.unwrap_or(DEFAULT_CREASE_ANGLE);
+    let crease = src_obj
+        .get("crease")
+        .map(|v| params::num_in(v, "deg").ok_or("import 'crease' must be a number [deg]"))
+        .transpose()?
+        .unwrap_or(DEFAULT_CREASE_ANGLE);
     let src = ImportSource { path: path.unwrap_or_default(), embedded_b64, sha256, scale, offset, crease };
     let _ = src.embedded_bytes_with_hash()?;
     Ok(src)
@@ -365,11 +623,16 @@ fn parse_extrude_target(p: Option<&Project>, v: &Json, op_name: &str) -> Result<
         let aid = find_geometry(proj, &Json::String(name.to_string()))?;
         return Ok(ExtrudeTarget::Profile { asset_id: aid, profile: None });
     }
-    let o = v.as_object().ok_or_else(|| format!("{op_name} 'profile' must be {{asset_id, profile?}} or {{features: [...]}}"))?;
+    let o = v
+        .as_object()
+        .ok_or_else(|| format!("{op_name} 'profile' must be {{asset_id, profile?}} or {{features: [...]}}"))?;
     let kind = o.get("kind").or_else(|| o.get("type")).and_then(|x| x.as_str()).map(norm);
     if kind.as_deref() == Some("profile") || o.contains_key("asset_id") || o.contains_key("asset") {
         reject_unknown_keys(o, &["kind", "type", "asset_id", "asset", "profile"], &format!("{op_name}.Profile"))?;
-        let asset_val = o.get("asset").or_else(|| o.get("asset_id")).ok_or_else(|| format!("{op_name} Profile target needs 'asset_id' (or 'asset')"))?;
+        let asset_val = o
+            .get("asset")
+            .or_else(|| o.get("asset_id"))
+            .ok_or_else(|| format!("{op_name} Profile target needs 'asset_id' (or 'asset')"))?;
         let aid = if let Some(proj) = p {
             find_geometry(proj, asset_val)?
         } else {
@@ -378,17 +641,21 @@ fn parse_extrude_target(p: Option<&Project>, v: &Json, op_name: &str) -> Result<
                 .map(|x| x as u32)
                 .ok_or_else(|| format!("{op_name} Profile target needs integer 'asset_id'"))?
         };
-        let profile = o.get("profile").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let profile =
+            o.get("profile").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         return Ok(ExtrudeTarget::Profile { asset_id: aid, profile });
     }
     reject_unknown_keys(o, &["kind", "type", "features"], &format!("{op_name}.Inline"))?;
-    let arr = o.get("features").and_then(|x| x.as_array()).ok_or_else(|| format!("{op_name} Inline target needs 'features' array"))?;
+    let arr = o
+        .get("features")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| format!("{op_name} Inline target needs 'features' array"))?;
     let mut features = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let fo = item.as_object().ok_or("each inline 2D feature must be an object")?;
-        let shape_val = if fo.contains_key("shape") {
+        let shape_val = if let Some(v) = fo.get("shape") {
             reject_unknown_keys(fo, &["shape", "op", "name", "enabled", "id"], &format!("{op_name}.Inline.feature"))?;
-            fo.get("shape").unwrap()
+            v
         } else {
             item
         };
@@ -409,15 +676,28 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
     let ty = o.get("type").or_else(|| o.get("kind")).and_then(|x| x.as_str()).ok_or("shape object needs 'type'")?;
     let n = norm(ty);
     let u32_vec = |key: &str| -> Result<Vec<u32>, String> {
-        let arr = o.get(key).and_then(|x| x.as_array()).ok_or_else(|| format!("{ty}: '{key}' must be an array of integers"))?;
-        arr.iter().map(|x| params::num_of(x).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32).ok_or_else(|| format!("{ty}: '{key}' entries must be non-negative integers"))).collect()
+        let arr = o
+            .get(key)
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| format!("{ty}: '{key}' must be an array of integers"))?;
+        arr.iter()
+            .map(|x| {
+                params::num_of(x)
+                    .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+                    .map(|n| n as u32)
+                    .ok_or_else(|| format!("{ty}: '{key}' entries must be non-negative integers"))
+            })
+            .collect()
     };
     let (shape, def_op) = match n.as_str() {
         // ---- 1D
         "line" => {
             reject_unknown_keys(o, &["type", "kind", "a", "b"], "Line")?;
             (
-                GeomOp::Line { a: opt_v3(o, &["a"], "m", [0.0, 0.0, 0.0])?, b: opt_v3(o, &["b"], "m", [1.0, 0.0, 0.0])? },
+                GeomOp::Line {
+                    a: opt_v3(o, &["a"], "m", [0.0, 0.0, 0.0])?,
+                    b: opt_v3(o, &["b"], "m", [1.0, 0.0, 0.0])?,
+                },
                 BoolOpOrMod::Union,
             )
         }
@@ -435,7 +715,8 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
         }
         "polyline" => {
             reject_unknown_keys(o, &["type", "kind", "pts", "points", "closed"], "Polyline")?;
-            let arr = req_field(o, &["pts", "points"], "Polyline")?.as_array().ok_or("Polyline 'pts' must be an array")?;
+            let arr =
+                req_field(o, &["pts", "points"], "Polyline")?.as_array().ok_or("Polyline 'pts' must be an array")?;
             let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
             let pts = arr
                 .iter()
@@ -465,13 +746,17 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
         }
         "spline" => {
             reject_unknown_keys(o, &["type", "kind", "ctrl", "pts", "points", "closed", "samples"], "Spline")?;
-            let arr = req_field(o, &["ctrl", "pts", "points"], "Spline")?.as_array().ok_or("Spline 'ctrl' must be an array of [x, y, z]")?;
+            let arr = req_field(o, &["ctrl", "pts", "points"], "Spline")?
+                .as_array()
+                .ok_or("Spline 'ctrl' must be an array of [x, y, z]")?;
             let ctrl = arr.iter().map(|p| parse_param_v3(p, "m", "ctrl")).collect::<Result<Vec<_>, _>>()?;
             let closed = o.get("closed").and_then(params::bool_of).unwrap_or(false);
             let samples = o.get("samples").and_then(params::num_of).map(|x| x.max(8.0) as usize).unwrap_or(48);
             (GeomOp::Spline { ctrl, closed, samples }, BoolOpOrMod::Union)
         }
-        "pointscsv" | "pointsfile" => (GeomOp::PointsCsv { src: parse_import_source(o, "PointsCsv")? }, BoolOpOrMod::Union),
+        "pointscsv" | "pointsfile" => {
+            (GeomOp::PointsCsv { src: parse_import_source(o, "PointsCsv")? }, BoolOpOrMod::Union)
+        }
 
         // ---- 2D
         "rect" | "rectangle" => {
@@ -508,12 +793,18 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
         }
         "polygon" => {
             reject_unknown_keys(o, &["type", "kind", "pts", "points"], "Polygon")?;
-            let arr = req_field(o, &["pts", "points"], "Polygon")?.as_array().ok_or("Polygon 'pts' must be an array of [x, y]")?;
+            let arr = req_field(o, &["pts", "points"], "Polygon")?
+                .as_array()
+                .ok_or("Polygon 'pts' must be an array of [x, y]")?;
             let pts = arr.iter().map(|p| parse_param_v2(p, "m", "pts")).collect::<Result<Vec<_>, _>>()?;
             (GeomOp::Polygon { pts }, BoolOpOrMod::Union)
         }
         "regularpolygon" | "regpoly" => {
-            reject_unknown_keys(o, &["type", "kind", "center", "radius", "r", "sides", "angle_deg", "angle"], "RegularPolygon")?;
+            reject_unknown_keys(
+                o,
+                &["type", "kind", "center", "radius", "r", "sides", "angle_deg", "angle"],
+                "RegularPolygon",
+            )?;
             (
                 GeomOp::RegularPolygon {
                     center: opt_v2(o, &["center"], "m", [0.0, 0.0])?,
@@ -525,7 +816,11 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
             )
         }
         "airfoilnaca" | "airfoil" | "naca" => {
-            reject_unknown_keys(o, &["type", "kind", "code", "chord", "origin", "angle_deg", "angle", "n_pts"], "AirfoilNaca")?;
+            reject_unknown_keys(
+                o,
+                &["type", "kind", "code", "chord", "origin", "angle_deg", "angle", "n_pts"],
+                "AirfoilNaca",
+            )?;
             let code = o.get("code").and_then(|x| x.as_str()).unwrap_or("0012").trim().to_string();
             let n_pts = o.get("n_pts").and_then(params::num_of).map(|x| x.max(16.0) as usize).unwrap_or(80);
             (
@@ -542,12 +837,15 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
         "sketch" => {
             reject_unknown_keys(o, &["type", "kind", "start", "segs", "segments", "closed"], "Sketch")?;
             let start = req_v2(o, &["start"], "m", "Sketch")?;
-            let arr = req_field(o, &["segs", "segments"], "Sketch")?.as_array().ok_or("Sketch 'segs' must be an array")?;
+            let arr =
+                req_field(o, &["segs", "segments"], "Sketch")?.as_array().ok_or("Sketch 'segs' must be an array")?;
             let segs = arr.iter().map(parse_seg).collect::<Result<Vec<_>, _>>()?;
             let closed = o.get("closed").and_then(params::bool_of).unwrap_or(true);
             (GeomOp::Sketch { start, segs, closed }, BoolOpOrMod::Union)
         }
-        "shellmeshimport" | "shellmesh" => (GeomOp::ShellMeshImport { src: parse_import_source(o, "ShellMeshImport")? }, BoolOpOrMod::Union),
+        "shellmeshimport" | "shellmesh" => {
+            (GeomOp::ShellMeshImport { src: parse_import_source(o, "ShellMeshImport")? }, BoolOpOrMod::Union)
+        }
 
         // ---- 3D
         "box" => {
@@ -629,7 +927,22 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
             )
         }
         "revolve2d" | "revolve" => {
-            reject_unknown_keys(o, &["type", "kind", "profile", "origin", "rot_deg", "rot", "axis_origin", "axis_dir", "angle_deg", "angle"], "Revolve2D")?;
+            reject_unknown_keys(
+                o,
+                &[
+                    "type",
+                    "kind",
+                    "profile",
+                    "origin",
+                    "rot_deg",
+                    "rot",
+                    "axis_origin",
+                    "axis_dir",
+                    "angle_deg",
+                    "angle",
+                ],
+                "Revolve2D",
+            )?;
             (
                 GeomOp::Revolve2D {
                     profile: Box::new(parse_extrude_target(p, req_field(o, &["profile"], "Revolve2D")?, "Revolve2D")?),
@@ -642,8 +955,12 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
                 BoolOpOrMod::Union,
             )
         }
-        "surfaceimport" | "surfacemesh" => (GeomOp::SurfaceImport { src: parse_import_source(o, "SurfaceImport")? }, BoolOpOrMod::Union),
-        "volumeimport" | "volumemesh" => (GeomOp::VolumeImport { src: parse_import_source(o, "VolumeImport")? }, BoolOpOrMod::Union),
+        "surfaceimport" | "surfacemesh" => {
+            (GeomOp::SurfaceImport { src: parse_import_source(o, "SurfaceImport")? }, BoolOpOrMod::Union)
+        }
+        "volumeimport" | "volumemesh" => {
+            (GeomOp::VolumeImport { src: parse_import_source(o, "VolumeImport")? }, BoolOpOrMod::Union)
+        }
         "import" => {
             let src = parse_import_source(o, "Import")?;
             match dim {
@@ -675,20 +992,14 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
         "fillet" => {
             reject_unknown_keys(o, &["type", "kind", "edge_ids", "radius", "r"], "Fillet")?;
             (
-                GeomOp::Fillet {
-                    edge_ids: u32_vec("edge_ids")?,
-                    radius: req_num(o, &["radius", "r"], "m", "Fillet")?,
-                },
+                GeomOp::Fillet { edge_ids: u32_vec("edge_ids")?, radius: req_num(o, &["radius", "r"], "m", "Fillet")? },
                 BoolOpOrMod::Modify,
             )
         }
         "chamfer" => {
             reject_unknown_keys(o, &["type", "kind", "edge_ids", "dist", "d"], "Chamfer")?;
             (
-                GeomOp::Chamfer {
-                    edge_ids: u32_vec("edge_ids")?,
-                    dist: req_num(o, &["dist", "d"], "m", "Chamfer")?,
-                },
+                GeomOp::Chamfer { edge_ids: u32_vec("edge_ids")?, dist: req_num(o, &["dist", "d"], "m", "Chamfer")? },
                 BoolOpOrMod::Modify,
             )
         }
@@ -699,8 +1010,12 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
         _ => {
             let valid = match dim {
                 GeomDim::D1 => "Line, Arc, Polyline, Helix, Spline, PointsCsv, Transform",
-                GeomDim::D2 => "Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca, Sketch, Polyline, ShellMeshImport, Transform",
-                GeomDim::D3 => "Box, Sphere, Cylinder, Cone, Torus, Ellipsoid, Extrude2D, Revolve2D, SurfaceImport, VolumeImport, PointsCsv, Transform, Fillet, Chamfer, CompoundPartition",
+                GeomDim::D2 => {
+                    "Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca, Sketch, Polyline, ShellMeshImport, Transform"
+                }
+                GeomDim::D3 => {
+                    "Box, Sphere, Cylinder, Cone, Torus, Ellipsoid, Extrude2D, Revolve2D, SurfaceImport, VolumeImport, PointsCsv, Transform, Fillet, Chamfer, CompoundPartition"
+                }
             };
             return Err(format!("unknown shape type '{ty}' for {} geometry; valid types: {valid}", dim_label(dim)));
         }
@@ -731,7 +1046,13 @@ fn fmt_f3(v: [f64; 3]) -> String {
 }
 
 fn fmt_import_src(src: &ImportSource) -> String {
-    let mut s = format!("path={:?}, scale={}, offset={}, crease={}", src.path, fmt_num(src.scale), fmt_f3(src.offset), fmt_num(src.crease));
+    let mut s = format!(
+        "path={:?}, scale={}, offset={}, crease={}",
+        src.path,
+        fmt_num(src.scale),
+        fmt_f3(src.offset),
+        fmt_num(src.crease)
+    );
     if src.embedded_b64.is_some() {
         s += ", embedded=true";
     }
@@ -751,30 +1072,98 @@ fn fmt_extrude_target(t: &ExtrudeTarget) -> String {
 fn fmt_geom_op(op: &GeomOp) -> String {
     match op {
         GeomOp::Line { a, b } => format!("Line {{a={}, b={}}}", fmt_pv3(a), fmt_pv3(b)),
-        GeomOp::Arc { center, start, axis, angle_deg } => format!("Arc {{center={}, start={}, axis={}, angle_deg={}}}", fmt_pv3(center), fmt_pv3(start), fmt_pv3(axis), fmt_pnum(angle_deg)),
+        GeomOp::Arc { center, start, axis, angle_deg } => format!(
+            "Arc {{center={}, start={}, axis={}, angle_deg={}}}",
+            fmt_pv3(center),
+            fmt_pv3(start),
+            fmt_pv3(axis),
+            fmt_pnum(angle_deg)
+        ),
         GeomOp::Polyline { pts, closed } => format!("Polyline {{{} pts, closed={closed}}}", pts.len()),
-        GeomOp::Helix { center, axis, radius, pitch, turns } => format!("Helix {{center={}, axis={}, radius={}, pitch={}, turns={}}}", fmt_pv3(center), fmt_pv3(axis), fmt_pnum(radius), fmt_pnum(pitch), fmt_pnum(turns)),
-        GeomOp::Spline { ctrl, closed, samples } => format!("Spline {{{} ctrl, closed={closed}, samples={samples}}}", ctrl.len()),
+        GeomOp::Helix { center, axis, radius, pitch, turns } => format!(
+            "Helix {{center={}, axis={}, radius={}, pitch={}, turns={}}}",
+            fmt_pv3(center),
+            fmt_pv3(axis),
+            fmt_pnum(radius),
+            fmt_pnum(pitch),
+            fmt_pnum(turns)
+        ),
+        GeomOp::Spline { ctrl, closed, samples } => {
+            format!("Spline {{{} ctrl, closed={closed}, samples={samples}}}", ctrl.len())
+        }
         GeomOp::PointsCsv { src } => format!("PointsCsv {{{}}}", fmt_import_src(src)),
-        GeomOp::Rect { center, size, angle_deg } => format!("Rect {{center={}, size={}, angle_deg={}}}", fmt_pv2(center), fmt_pv2(size), fmt_pnum(angle_deg)),
-        GeomOp::Circle { center, radius } => format!("Circle {{center={}, radius={}}}", fmt_pv2(center), fmt_pnum(radius)),
-        GeomOp::Ellipse { center, semi, angle_deg } => format!("Ellipse {{center={}, semi={}, angle_deg={}}}", fmt_pv2(center), fmt_pv2(semi), fmt_pnum(angle_deg)),
+        GeomOp::Rect { center, size, angle_deg } => {
+            format!("Rect {{center={}, size={}, angle_deg={}}}", fmt_pv2(center), fmt_pv2(size), fmt_pnum(angle_deg))
+        }
+        GeomOp::Circle { center, radius } => {
+            format!("Circle {{center={}, radius={}}}", fmt_pv2(center), fmt_pnum(radius))
+        }
+        GeomOp::Ellipse { center, semi, angle_deg } => {
+            format!("Ellipse {{center={}, semi={}, angle_deg={}}}", fmt_pv2(center), fmt_pv2(semi), fmt_pnum(angle_deg))
+        }
         GeomOp::Polygon { pts } => format!("Polygon {{{} pts}}", pts.len()),
-        GeomOp::RegularPolygon { center, radius, sides, angle_deg } => format!("RegularPolygon {{center={}, radius={}, sides={sides}, angle_deg={}}}", fmt_pv2(center), fmt_pnum(radius), fmt_pnum(angle_deg)),
-        GeomOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => format!("AirfoilNaca {{code='{code}', chord={}, origin={}, angle_deg={}, n_pts={n_pts}}}", fmt_pnum(chord), fmt_pv2(origin), fmt_pnum(angle_deg)),
-        GeomOp::Sketch { start, segs, closed } => format!("Sketch {{start={}, {} segs, closed={closed}}}", fmt_pv2(start), segs.len()),
+        GeomOp::RegularPolygon { center, radius, sides, angle_deg } => format!(
+            "RegularPolygon {{center={}, radius={}, sides={sides}, angle_deg={}}}",
+            fmt_pv2(center),
+            fmt_pnum(radius),
+            fmt_pnum(angle_deg)
+        ),
+        GeomOp::AirfoilNaca { code, chord, origin, angle_deg, n_pts } => format!(
+            "AirfoilNaca {{code='{code}', chord={}, origin={}, angle_deg={}, n_pts={n_pts}}}",
+            fmt_pnum(chord),
+            fmt_pv2(origin),
+            fmt_pnum(angle_deg)
+        ),
+        GeomOp::Sketch { start, segs, closed } => {
+            format!("Sketch {{start={}, {} segs, closed={closed}}}", fmt_pv2(start), segs.len())
+        }
         GeomOp::ShellMeshImport { src } => format!("ShellMeshImport {{{}}}", fmt_import_src(src)),
-        GeomOp::Box { center, size, rot_deg } => format!("Box {{center={}, size={}, rot_deg={}}}", fmt_pv3(center), fmt_pv3(size), fmt_pv3(rot_deg)),
-        GeomOp::Sphere { center, radius } => format!("Sphere {{center={}, radius={}}}", fmt_pv3(center), fmt_pnum(radius)),
-        GeomOp::Cylinder { a, b, radius } => format!("Cylinder {{a={}, b={}, radius={}}}", fmt_pv3(a), fmt_pv3(b), fmt_pnum(radius)),
-        GeomOp::Cone { a, b, ra, rb } => format!("Cone {{a={}, b={}, ra={}, rb={}}}", fmt_pv3(a), fmt_pv3(b), fmt_pnum(ra), fmt_pnum(rb)),
-        GeomOp::Torus { center, axis, major, minor } => format!("Torus {{center={}, axis={}, major={}, minor={}}}", fmt_pv3(center), fmt_pv3(axis), fmt_pnum(major), fmt_pnum(minor)),
-        GeomOp::Ellipsoid { center, semi } => format!("Ellipsoid {{center={}, semi={}}}", fmt_pv3(center), fmt_pv3(semi)),
-        GeomOp::Extrude2D { profile, origin, rot_deg, dir } => format!("Extrude2D {{profile={}, origin={}, rot_deg={}, dir={}}}", fmt_extrude_target(profile), fmt_pv3(origin), fmt_pv3(rot_deg), fmt_pv3(dir)),
-        GeomOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => format!("Revolve2D {{profile={}, origin={}, rot_deg={}, axis_origin={}, axis_dir={}, angle_deg={}}}", fmt_extrude_target(profile), fmt_pv3(origin), fmt_pv3(rot_deg), fmt_pv3(axis_origin), fmt_pv3(axis_dir), fmt_pnum(angle_deg)),
+        GeomOp::Box { center, size, rot_deg } => {
+            format!("Box {{center={}, size={}, rot_deg={}}}", fmt_pv3(center), fmt_pv3(size), fmt_pv3(rot_deg))
+        }
+        GeomOp::Sphere { center, radius } => {
+            format!("Sphere {{center={}, radius={}}}", fmt_pv3(center), fmt_pnum(radius))
+        }
+        GeomOp::Cylinder { a, b, radius } => {
+            format!("Cylinder {{a={}, b={}, radius={}}}", fmt_pv3(a), fmt_pv3(b), fmt_pnum(radius))
+        }
+        GeomOp::Cone { a, b, ra, rb } => {
+            format!("Cone {{a={}, b={}, ra={}, rb={}}}", fmt_pv3(a), fmt_pv3(b), fmt_pnum(ra), fmt_pnum(rb))
+        }
+        GeomOp::Torus { center, axis, major, minor } => format!(
+            "Torus {{center={}, axis={}, major={}, minor={}}}",
+            fmt_pv3(center),
+            fmt_pv3(axis),
+            fmt_pnum(major),
+            fmt_pnum(minor)
+        ),
+        GeomOp::Ellipsoid { center, semi } => {
+            format!("Ellipsoid {{center={}, semi={}}}", fmt_pv3(center), fmt_pv3(semi))
+        }
+        GeomOp::Extrude2D { profile, origin, rot_deg, dir } => format!(
+            "Extrude2D {{profile={}, origin={}, rot_deg={}, dir={}}}",
+            fmt_extrude_target(profile),
+            fmt_pv3(origin),
+            fmt_pv3(rot_deg),
+            fmt_pv3(dir)
+        ),
+        GeomOp::Revolve2D { profile, origin, rot_deg, axis_origin, axis_dir, angle_deg } => format!(
+            "Revolve2D {{profile={}, origin={}, rot_deg={}, axis_origin={}, axis_dir={}, angle_deg={}}}",
+            fmt_extrude_target(profile),
+            fmt_pv3(origin),
+            fmt_pv3(rot_deg),
+            fmt_pv3(axis_origin),
+            fmt_pv3(axis_dir),
+            fmt_pnum(angle_deg)
+        ),
         GeomOp::SurfaceImport { src } => format!("SurfaceImport {{{}}}", fmt_import_src(src)),
         GeomOp::VolumeImport { src } => format!("VolumeImport {{{}}}", fmt_import_src(src)),
-        GeomOp::Transform { translate, rot_deg, scale } => format!("Transform {{translate={}, rot_deg={}, scale={}}}", fmt_pv3(translate), fmt_pv3(rot_deg), fmt_pnum(scale)),
+        GeomOp::Transform { translate, rot_deg, scale } => format!(
+            "Transform {{translate={}, rot_deg={}, scale={}}}",
+            fmt_pv3(translate),
+            fmt_pv3(rot_deg),
+            fmt_pnum(scale)
+        ),
         GeomOp::Fillet { edge_ids, radius } => format!("Fillet {{edge_ids={edge_ids:?}, radius={}}}", fmt_pnum(radius)),
         GeomOp::Chamfer { edge_ids, dist } => format!("Chamfer {{edge_ids={edge_ids:?}, dist={}}}", fmt_pnum(dist)),
         GeomOp::CompoundPartition { targets } => format!("CompoundPartition {{targets={targets:?}}}"),
@@ -787,11 +1176,22 @@ fn fmt_selector(sel: &GeomSelector) -> String {
         GeomSelector::CadFace { feature, face } => format!("CadFace {{feature={feature}, face={face}}}"),
         GeomSelector::CadEdge { feature, edge } => format!("CadEdge {{feature={feature}, edge={edge}}}"),
         GeomSelector::CadVertex { feature, vertex } => format!("CadVertex {{feature={feature}, vertex={vertex}}}"),
-        GeomSelector::Tangent { seed, angle_deg } => format!("Tangent {{seed={}, angle_deg={}}}", fmt_f3(*seed), fmt_num(*angle_deg)),
-        GeomSelector::TangentEdge { seed, angle_deg, crease } => format!("TangentEdge {{seed={}, angle_deg={}, crease={}}}", fmt_f3(*seed), fmt_num(*angle_deg), fmt_num(*crease)),
-        GeomSelector::Plane { point, normal, tol } => format!("Plane {{point={}, normal={}, tol={}}}", fmt_f3(*point), fmt_f3(*normal), fmt_num(*tol)),
+        GeomSelector::Tangent { seed, angle_deg } => {
+            format!("Tangent {{seed={}, angle_deg={}}}", fmt_f3(*seed), fmt_num(*angle_deg))
+        }
+        GeomSelector::TangentEdge { seed, angle_deg, crease } => format!(
+            "TangentEdge {{seed={}, angle_deg={}, crease={}}}",
+            fmt_f3(*seed),
+            fmt_num(*angle_deg),
+            fmt_num(*crease)
+        ),
+        GeomSelector::Plane { point, normal, tol } => {
+            format!("Plane {{point={}, normal={}, tol={}}}", fmt_f3(*point), fmt_f3(*normal), fmt_num(*tol))
+        }
         GeomSelector::Box { min, max } => format!("Box {{min={}, max={}}}", fmt_f3(*min), fmt_f3(*max)),
-        GeomSelector::Sphere { center, radius } => format!("Sphere {{center={}, radius={}}}", fmt_f3(*center), fmt_num(*radius)),
+        GeomSelector::Sphere { center, radius } => {
+            format!("Sphere {{center={}, radius={}}}", fmt_f3(*center), fmt_num(*radius))
+        }
         GeomSelector::Paint { pts, radius } => format!("Paint {{{} pts, radius={}}}", pts.len(), fmt_num(*radius)),
         GeomSelector::Nearest { point } => format!("Nearest {{point={}}}", fmt_f3(*point)),
         GeomSelector::Region { name } => format!("Region {{name='{name}'}}"),
@@ -819,7 +1219,15 @@ fn preview_text(asset: &GeometryAsset, p: &Project) -> String {
         Ok(prev) => {
             let mut parts = vec![];
             if let Some((lo, hi)) = preview_bounds(&prev) {
-                parts.push(format!("bounds=[{}..{}, {}..{}, {}..{}] m", fmt_num(lo[0]), fmt_num(hi[0]), fmt_num(lo[1]), fmt_num(hi[1]), fmt_num(lo[2]), fmt_num(hi[2])));
+                parts.push(format!(
+                    "bounds=[{}..{}, {}..{}, {}..{}] m",
+                    fmt_num(lo[0]),
+                    fmt_num(hi[0]),
+                    fmt_num(lo[1]),
+                    fmt_num(hi[1]),
+                    fmt_num(lo[2]),
+                    fmt_num(hi[2])
+                ));
             }
             if prev.props.volume > 0.0 {
                 parts.push(format!("volume={} m³", fmt_num(prev.props.volume)));
@@ -835,11 +1243,7 @@ fn preview_text(asset: &GeometryAsset, p: &Project) -> String {
                 let names: Vec<&str> = prev.open_profiles.keys().map(String::as_str).collect();
                 parts.push(format!("profiles=[{}]", names.join(", ")));
             }
-            if parts.is_empty() {
-                "preview: empty".into()
-            } else {
-                format!("preview: {}", parts.join(", "))
-            }
+            if parts.is_empty() { "preview: empty".into() } else { format!("preview: {}", parts.join(", ")) }
         }
         Err(e) => format!("preview warning: {e}"),
     }
@@ -870,7 +1274,9 @@ fn parse_domain(s: &str) -> Result<Domain, String> {
         "valvetrain" => Ok(Domain::Valvetrain),
         "liquid" | "hydraulic" | "hyd" | "coolant" => Ok(Domain::Liquid),
         "duct" | "ductacoustic" | "ductacoustics" => Ok(Domain::Duct),
-        _ => Err(format!("unknown domain '{s}'; use Mech, Heat, Fluid, Acoustic, Electric, Gas, Shaft, Vehicle, Signal, Refrigerant, Valvetrain, Liquid, or Duct")),
+        _ => Err(format!(
+            "unknown domain '{s}'; use Mech, Heat, Fluid, Acoustic, Electric, Gas, Shaft, Vehicle, Signal, Refrigerant, Valvetrain, Liquid, or Duct"
+        )),
     }
 }
 
@@ -879,7 +1285,10 @@ fn parse_selector(v: &Json) -> Result<GeomSelector, String> {
     let ty = o.get("type").or_else(|| o.get("kind")).and_then(|x| x.as_str()).ok_or("selector needs 'type'")?;
     let u32_f = |k: &str, def: Option<u32>| -> Result<u32, String> {
         match o.get(k) {
-            Some(val) => params::num_of(val).filter(|x| *x >= 0.0 && x.fract() == 0.0).map(|x| x as u32).ok_or_else(|| format!("{ty}: '{k}' must be a non-negative integer")),
+            Some(val) => params::num_of(val)
+                .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+                .map(|x| x as u32)
+                .ok_or_else(|| format!("{ty}: '{k}' must be a non-negative integer")),
             None => def.ok_or_else(|| format!("{ty}: missing '{k}'")),
         }
     };
@@ -889,7 +1298,11 @@ fn parse_selector(v: &Json) -> Result<GeomSelector, String> {
             Ok(GeomSelector::Plane {
                 point: f64_v3(req_field(o, &["point"], "Plane")?, "point")?,
                 normal: f64_v3(req_field(o, &["normal"], "Plane")?, "normal")?,
-                tol: o.get("tol").map(|x| params::num_in(x, "m").ok_or("Plane 'tol' must be a number [m]")).transpose()?.unwrap_or(1e-4),
+                tol: o
+                    .get("tol")
+                    .map(|x| params::num_in(x, "m").ok_or("Plane 'tol' must be a number [m]"))
+                    .transpose()?
+                    .unwrap_or(1e-4),
             })
         }
         "box" => {
@@ -903,49 +1316,53 @@ fn parse_selector(v: &Json) -> Result<GeomSelector, String> {
             reject_unknown_keys(o, &["type", "kind", "center", "radius", "r"], "Sphere")?;
             Ok(GeomSelector::Sphere {
                 center: f64_v3(req_field(o, &["center"], "Sphere")?, "center")?,
-                radius: params::num_in(req_field(o, &["radius", "r"], "Sphere")?, "m").ok_or("Sphere 'radius' must be a number [m]")?,
+                radius: params::num_in(req_field(o, &["radius", "r"], "Sphere")?, "m")
+                    .ok_or("Sphere 'radius' must be a number [m]")?,
             })
         }
         "nearest" => {
             reject_unknown_keys(o, &["type", "kind", "point"], "Nearest")?;
-            Ok(GeomSelector::Nearest {
-                point: f64_v3(req_field(o, &["point"], "Nearest")?, "point")?,
-            })
+            Ok(GeomSelector::Nearest { point: f64_v3(req_field(o, &["point"], "Nearest")?, "point")? })
         }
         "cadface" => {
             reject_unknown_keys(o, &["type", "kind", "feature", "face"], "CadFace")?;
-            Ok(GeomSelector::CadFace {
-                feature: u32_f("feature", Some(0))?,
-                face: u32_f("face", None)?,
-            })
+            Ok(GeomSelector::CadFace { feature: u32_f("feature", Some(0))?, face: u32_f("face", None)? })
         }
         "cadedge" => {
             reject_unknown_keys(o, &["type", "kind", "feature", "edge"], "CadEdge")?;
-            Ok(GeomSelector::CadEdge {
-                feature: u32_f("feature", Some(0))?,
-                edge: u32_f("edge", None)?,
-            })
+            Ok(GeomSelector::CadEdge { feature: u32_f("feature", Some(0))?, edge: u32_f("edge", None)? })
         }
         "cadvertex" => {
             reject_unknown_keys(o, &["type", "kind", "feature", "vertex"], "CadVertex")?;
-            Ok(GeomSelector::CadVertex {
-                feature: u32_f("feature", Some(0))?,
-                vertex: u32_f("vertex", None)?,
-            })
+            Ok(GeomSelector::CadVertex { feature: u32_f("feature", Some(0))?, vertex: u32_f("vertex", None)? })
         }
         "tangent" => {
             reject_unknown_keys(o, &["type", "kind", "seed", "angle_deg", "angle"], "Tangent")?;
             Ok(GeomSelector::Tangent {
                 seed: f64_v3(req_field(o, &["seed"], "Tangent")?, "seed")?,
-                angle_deg: o.get("angle_deg").or_else(|| o.get("angle")).map(|x| params::num_in(x, "deg").ok_or("Tangent 'angle_deg' must be a number [deg]")).transpose()?.unwrap_or(30.0),
+                angle_deg: o
+                    .get("angle_deg")
+                    .or_else(|| o.get("angle"))
+                    .map(|x| params::num_in(x, "deg").ok_or("Tangent 'angle_deg' must be a number [deg]"))
+                    .transpose()?
+                    .unwrap_or(30.0),
             })
         }
         "tangentedge" => {
             reject_unknown_keys(o, &["type", "kind", "seed", "angle_deg", "angle", "crease"], "TangentEdge")?;
             Ok(GeomSelector::TangentEdge {
                 seed: f64_v3(req_field(o, &["seed"], "TangentEdge")?, "seed")?,
-                angle_deg: o.get("angle_deg").or_else(|| o.get("angle")).map(|x| params::num_in(x, "deg").ok_or("TangentEdge 'angle_deg' must be a number [deg]")).transpose()?.unwrap_or(30.0),
-                crease: o.get("crease").map(|x| params::num_in(x, "deg").ok_or("TangentEdge 'crease' must be a number [deg]")).transpose()?.unwrap_or(DEFAULT_CREASE_ANGLE),
+                angle_deg: o
+                    .get("angle_deg")
+                    .or_else(|| o.get("angle"))
+                    .map(|x| params::num_in(x, "deg").ok_or("TangentEdge 'angle_deg' must be a number [deg]"))
+                    .transpose()?
+                    .unwrap_or(30.0),
+                crease: o
+                    .get("crease")
+                    .map(|x| params::num_in(x, "deg").ok_or("TangentEdge 'crease' must be a number [deg]"))
+                    .transpose()?
+                    .unwrap_or(DEFAULT_CREASE_ANGLE),
             })
         }
         "region" => {
@@ -958,7 +1375,9 @@ fn parse_selector(v: &Json) -> Result<GeomSelector, String> {
             reject_unknown_keys(o, &["type", "kind"], "All")?;
             Ok(GeomSelector::All)
         }
-        _ => Err(format!("unknown selector type '{ty}'; use Plane, Box, Sphere, Nearest, CadFace, CadEdge, CadVertex, Tangent, TangentEdge, Region, or All")),
+        _ => Err(format!(
+            "unknown selector type '{ty}'; use Plane, Box, Sphere, Nearest, CadFace, CadEdge, CadVertex, Tangent, TangentEdge, Region, or All"
+        )),
     }
 }
 
@@ -974,7 +1393,11 @@ fn parse_elem_shape(s: &str, dim: GeomDim) -> Result<ElemShape, String> {
         "tet10" => ElemShape::Tet10,
         "hex8" => ElemShape::Hex8,
         "hex20" => ElemShape::Hex20,
-        _ => return Err(format!("unknown element shape '{s}'; use Seg2/Seg3 (1D), Tri3/Tri6/Quad4/Quad8 (2D), or Tet4/Tet10/Hex8/Hex20 (3D)")),
+        _ => {
+            return Err(format!(
+                "unknown element shape '{s}'; use Seg2/Seg3 (1D), Tri3/Tri6/Quad4/Quad8 (2D), or Tet4/Tet10/Hex8/Hex20 (3D)"
+            ));
+        }
     };
     let want = match dim {
         GeomDim::D1 => 1,
@@ -987,7 +1410,11 @@ fn parse_elem_shape(s: &str, dim: GeomDim) -> Result<ElemShape, String> {
             GeomDim::D2 => "Tri3, Tri6, Quad4, Quad8",
             GeomDim::D3 => "Tet4, Tet10, Hex8, Hex20",
         };
-        return Err(format!("element shape '{s}' is {}D, incompatible with {} GeometryAsset (valid: {valid})", shape.dim(), dim_label(dim)));
+        return Err(format!(
+            "element shape '{s}' is {}D, incompatible with {} GeometryAsset (valid: {valid})",
+            shape.dim(),
+            dim_label(dim)
+        ));
     }
     Ok(shape)
 }
@@ -1040,11 +1467,7 @@ fn format_capped_bound(bound: &[String], empty_label: &str) -> String {
     }
     let shown: Vec<&str> = bound.iter().take(6).map(String::as_str).collect();
     let more = bound.len().saturating_sub(6);
-    if more > 0 {
-        format!("{}, … +{more}", shown.join(", "))
-    } else {
-        shown.join(", ")
-    }
+    if more > 0 { format!("{}, … +{more}", shown.join(", ")) } else { shown.join(", ") }
 }
 
 pub(super) fn list_geometries(p: &Project) -> String {
@@ -1056,7 +1479,11 @@ pub(super) fn list_geometries(p: &Project) -> String {
         let feats = if a.features.is_empty() {
             "0 features".into()
         } else if a.features.len() <= 6 {
-            let list: Vec<String> = a.features.iter().map(|f| format!("#{} {}({})", f.id, f.op.name(), if f.name.is_empty() { "feat" } else { &f.name })).collect();
+            let list: Vec<String> = a
+                .features
+                .iter()
+                .map(|f| format!("#{} {}({})", f.id, f.op.name(), if f.name.is_empty() { "feat" } else { &f.name }))
+                .collect();
             format!("{} feature(s) [{}]", a.features.len(), list.join(", "))
         } else {
             format!("{} feature(s) (use get_geometry for all {} features)", a.features.len(), a.features.len())
@@ -1065,10 +1492,21 @@ pub(super) fn list_geometries(p: &Project) -> String {
         let ifaces = if a.interfaces.is_empty() {
             "none".into()
         } else {
-            a.interfaces.iter().map(|i| format!("{} ({:?}, {} sel)", i.name, i.entity_kind, i.selectors.len())).collect::<Vec<_>>().join(", ")
+            a.interfaces
+                .iter()
+                .map(|i| format!("{} ({:?}, {} sel)", i.name, i.entity_kind, i.selectors.len()))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let mesh = match &a.mesh_spec {
-            Some(ms) => format!("{}, {:?}, size={} m, min={} m, growth={}", if ms.enabled { "enabled" } else { "disabled" }, ms.shape, fmt_num(ms.size), fmt_num(ms.min_size), fmt_num(ms.growth)),
+            Some(ms) => format!(
+                "{}, {:?}, size={} m, min={} m, growth={}",
+                if ms.enabled { "enabled" } else { "disabled" },
+                ms.shape,
+                fmt_num(ms.size),
+                fmt_num(ms.min_size),
+                fmt_num(ms.growth)
+            ),
             None => "none".into(),
         };
         let bound = bound_labels(p, a.id);
@@ -1105,7 +1543,8 @@ pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
     let include_topology = b_arg(a, "include_topology")?.unwrap_or(false);
     let max_nodes = u_arg(a, "max_nodes")?.unwrap_or(50).clamp(1, 200);
 
-    let mut s = format!("#{} '{}' ({}, {} feature(s))\n", asset.id, asset.name, dim_label(asset.dim), asset.features.len());
+    let mut s =
+        format!("#{} '{}' ({}, {} feature(s))\n", asset.id, asset.name, dim_label(asset.dim), asset.features.len());
     if asset.dim == GeomDim::D2 && (asset.plane.origin != [0.0; 3] || asset.plane.rot != [0.0; 3]) {
         s += &format!("plane: origin={} m, rot={} deg\n", fmt_f3(asset.plane.origin), fmt_f3(asset.plane.rot));
     }
@@ -1126,7 +1565,12 @@ pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
         .effective_regions()
         .into_iter()
         .map(|(i, n)| {
-            let note = asset.regions.iter().find(|r| r.name.trim() == n && !r.note.trim().is_empty()).map(|r| format!(" ({})", r.note.trim())).unwrap_or_default();
+            let note = asset
+                .regions
+                .iter()
+                .find(|r| r.name.trim() == n && !r.note.trim().is_empty())
+                .map(|r| format!(" ({})", r.note.trim()))
+                .unwrap_or_default();
             format!("{i}:{n}{note}")
         })
         .collect();
@@ -1150,7 +1594,11 @@ pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
                 let cap_ids = |ids: &[u32]| -> String {
                     let shown: Vec<String> = ids.iter().take(20).map(u32::to_string).collect();
                     let more = ids.len().saturating_sub(20);
-                    if more > 0 { format!("[{}, … +{more}]", shown.join(", ")) } else { format!("[{}]", shown.join(", ")) }
+                    if more > 0 {
+                        format!("[{}, … +{more}]", shown.join(", "))
+                    } else {
+                        format!("[{}]", shown.join(", "))
+                    }
                 };
                 s += &format!(
                     "    node_overrides: +{} nodes {} / -{} nodes {} (+{} pts, -{} pts)\n",
@@ -1188,17 +1636,17 @@ pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
     if !usage.profile_assets.is_empty() {
         let profs: Vec<String> = usage.profile_assets.iter().take(6).map(|(id, nm)| format!("#{id} '{nm}'")).collect();
         let more = usage.profile_assets.len().saturating_sub(6);
-        s += &format!("referenced as profile by: {}{}\n", profs.join(", "), if more > 0 { format!(", … +{more}") } else { String::new() });
+        s += &format!(
+            "referenced as profile by: {}{}\n",
+            profs.join(", "),
+            if more > 0 { format!(", … +{more}") } else { String::new() }
+        );
     }
 
     if include_nodes {
         let env = case_env(&p.cases, case_idx);
         let mesh_opt = mesh_asset_ready_with_assets(asset, &env, Some(&p.geometries)).or_else(|| {
-            if spec.enabled {
-                mesh_asset_with_assets(asset, &env, Some(&p.geometries), None).ok()
-            } else {
-                None
-            }
+            if spec.enabled { mesh_asset_with_assets(asset, &env, Some(&p.geometries), None).ok() } else { None }
         });
         match mesh_opt {
             None => {
@@ -1245,7 +1693,12 @@ pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
                         (false, true) => " (boundary)".into(),
                         (false, false) => String::new(),
                     };
-                    s += &format!("  node #{i}: [{}, {}, {}] m{suffix}\n", fmt_num(pos[0]), fmt_num(pos[1]), fmt_num(pos[2]));
+                    s += &format!(
+                        "  node #{i}: [{}, {}, {}] m{suffix}\n",
+                        fmt_num(pos[0]),
+                        fmt_num(pos[1]),
+                        fmt_num(pos[2])
+                    );
                 }
             }
         }
@@ -1277,7 +1730,10 @@ pub(super) fn get_geometry(p: &Project, a: &Json) -> Result<String, String> {
                     );
                 }
                 if faces.len() > 24 {
-                    s += &format!("  … +{} more face(s) (use inspect_geometry_topology for full/filtered query)\n", faces.len() - 24);
+                    s += &format!(
+                        "  … +{} more face(s) (use inspect_geometry_topology for full/filtered query)\n",
+                        faces.len() - 24
+                    );
                 }
                 for e in edges.iter().take(16) {
                     s += &format!(
@@ -1305,7 +1761,8 @@ pub(super) fn create_geometry(p: &mut Project, a: &Json) -> Result<String, Strin
     if arg(a, "import_path").is_some() || arg(a, "import_kind").is_some() {
         return Err("create_geometry does not read files from disk; use import_geometry instead".into());
     }
-    let preset = s_arg(a, "preset").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("empty"));
+    let preset =
+        s_arg(a, "preset").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("empty"));
     let explicit_dim = s_arg(a, "dim").map(parse_dim).transpose()?;
 
     let dim = match (&preset, explicit_dim) {
@@ -1331,13 +1788,8 @@ pub(super) fn create_geometry(p: &mut Project, a: &Json) -> Result<String, Strin
         None => [0.0; 3],
     };
     let name = s_arg(a, "name").map(str::trim).unwrap_or("").to_string();
-    let mut asset = GeometryAsset {
-        id: 0,
-        name,
-        dim,
-        plane: Plane { origin: plane_origin, rot: plane_rot },
-        ..Default::default()
-    };
+    let mut asset =
+        GeometryAsset { id: 0, name, dim, plane: Plane { origin: plane_origin, rot: plane_rot }, ..Default::default() };
     if let Some(pr) = &preset {
         let mut obj = match arg(a, "params") {
             Some(v) => v.as_object().ok_or("'params' must be an object")?.clone(),
@@ -1351,16 +1803,21 @@ pub(super) fn create_geometry(p: &mut Project, a: &Json) -> Result<String, Strin
 
     let id = p.add_geometry(asset);
     let stored = p.geometry(id).ok_or("geometry not created")?;
-    let extra = if stored.features.is_empty() {
-        "empty".into()
-    } else {
-        preview_text(stored, p)
-    };
-    Ok(format!("created geometry asset_id={id} '{}' ({}, {} feature(s)); {extra}", stored.name, dim_label(stored.dim), stored.features.len()))
+    let extra = if stored.features.is_empty() { "empty".into() } else { preview_text(stored, p) };
+    Ok(format!(
+        "created geometry asset_id={id} '{}' ({}, {} feature(s)); {extra}",
+        stored.name,
+        dim_label(stored.dim),
+        stored.features.len()
+    ))
 }
 
 pub(super) fn import_geometry(p: &mut Project, a: &Json) -> Result<String, String> {
-    let path = s_arg(a, "path").or_else(|| s_arg(a, "import_path")).map(str::trim).filter(|s| !s.is_empty()).ok_or("missing required 'path'")?;
+    let path = s_arg(a, "path")
+        .or_else(|| s_arg(a, "import_path"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("missing required 'path'")?;
     let pth = std::path::Path::new(path);
     if !pth.is_file() {
         return Err(format!("import_geometry: file '{}' does not exist", pth.display()));
@@ -1429,7 +1886,11 @@ pub(super) fn import_geometry(p: &mut Project, a: &Json) -> Result<String, Strin
     let (inferred, ty) = infer_import_kind(path, explicit_dim, import_kind)?;
     let dim = match explicit_dim {
         Some(d) if import_kind.is_none() && d != inferred => {
-            return Err(format!("import '{path}' inferred as {}, incompatible with dim {}", dim_label(inferred), dim_label(d)));
+            return Err(format!(
+                "import '{path}' inferred as {}, incompatible with dim {}",
+                dim_label(inferred),
+                dim_label(d)
+            ));
         }
         Some(d) => d,
         None => inferred,
@@ -1446,27 +1907,25 @@ pub(super) fn import_geometry(p: &mut Project, a: &Json) -> Result<String, Strin
         Some(v) => f64_v3(v, "plane_rot")?,
         None => [0.0; 3],
     };
-    let name = s_arg(a, "name")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            pth.file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Imported Geometry")
-                .to_string()
-        });
-    let mut asset = GeometryAsset {
-        id: 0,
-        name,
-        dim,
-        plane: Plane { origin: plane_origin, rot: plane_rot },
-        ..Default::default()
-    };
+    let name = s_arg(a, "name").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| {
+        pth.file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Imported Geometry")
+            .to_string()
+    });
+    let mut asset =
+        GeometryAsset { id: 0, name, dim, plane: Plane { origin: plane_origin, rot: plane_rot }, ..Default::default() };
     let fid = asset.alloc_feature_id();
-    asset.features.push(GeomFeature { id: fid, name: ty.into(), enabled: true, op: BoolOpOrMod::Union, region: None, shape });
+    asset.features.push(GeomFeature {
+        id: fid,
+        name: ty.into(),
+        enabled: true,
+        op: BoolOpOrMod::Union,
+        region: None,
+        shape,
+    });
     eval_preview(&asset, &case_env(&p.cases, 0), Some(&p.geometries))?;
     let id = p.add_geometry(asset);
     let deck = apply_deck_arg(p, a, path, id)?;
@@ -1487,7 +1946,8 @@ fn apply_deck_arg(p: &mut Project, a: &Json, path: &str, asset_id: u32) -> Resul
         return Ok(String::new());
     }
     let name = resolve_comp_name(p, arg(a, "part").ok_or("apply_deck needs 'part'")?)?;
-    let part = p.components.iter().find(|c| c.name == name).map(|c| c.id).ok_or_else(|| format!("no component '{name}'"))?;
+    let part =
+        p.components.iter().find(|c| c.name == name).map(|c| c.id).ok_or_else(|| format!("no component '{name}'"))?;
     if p.comp(part).and_then(|c| c.geom.as_ref()).map(|g| g.asset_id) != Some(asset_id) {
         p.bind_geometry(part, asset_id, None, None);
     }
@@ -1561,14 +2021,21 @@ pub(super) fn add_geometry_feature(p: &mut Project, a: &Json) -> Result<String, 
             asset.features.retain(|f| f.id != fid);
             if asset.features.len() == before {
                 let ids: Vec<String> = asset.features.iter().map(|f| format!("#{}", f.id)).collect();
-                return Err(format!("geometry #{asset_id} has no feature #{fid}; features: {}", if ids.is_empty() { "(none)".into() } else { ids.join(", ") }));
+                return Err(format!(
+                    "geometry #{asset_id} has no feature #{fid}; features: {}",
+                    if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
+                ));
             }
             format!("removed feature #{fid} from geometry #{asset_id} '{}'", asset.name)
         }
         "update" => {
             let fid = u_arg(a, "feature_id")?.ok_or("'feature_id' is required for action='update'")? as u32;
             let dim = asset.dim;
-            let idx = asset.features.iter().position(|f| f.id == fid).ok_or_else(|| format!("geometry #{asset_id} has no feature #{fid}"))?;
+            let idx = asset
+                .features
+                .iter()
+                .position(|f| f.id == fid)
+                .ok_or_else(|| format!("geometry #{asset_id} has no feature #{fid}"))?;
             let mut f = asset.features[idx].clone();
             if let Some(sv) = arg(a, "shape") {
                 let (shape, _) = parse_geom_op(Some(p), dim, sv)?;
@@ -1636,12 +2103,8 @@ pub(super) fn add_geometry_feature(p: &mut Project, a: &Json) -> Result<String, 
 }
 
 fn nearest_boundary_node(mesh: &Mesh, pt: [f64; 3]) -> Option<u32> {
-    let mut candidates: Vec<u32> = mesh
-        .boundary
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &is_b)| is_b.then_some(i as u32))
-        .collect();
+    let mut candidates: Vec<u32> =
+        mesh.boundary.iter().enumerate().filter_map(|(i, &is_b)| is_b.then_some(i as u32)).collect();
     if candidates.is_empty() {
         let mut seen = BTreeSet::new();
         for f in mesh.region_boundary_facets() {
@@ -1687,7 +2150,9 @@ pub(super) fn define_geometry_interface(p: &mut Project, a: &Json) -> Result<Str
         }
         let pruned = prune_dangling_geom_connections(p);
         let pruned_note = if pruned > 0 { format!("; removed {pruned} dangling connection(s)") } else { String::new() };
-        return Ok(format!("removed interface '{name}' from geometry #{asset_id} and synchronized model connections{pruned_note}"));
+        return Ok(format!(
+            "removed interface '{name}' from geometry #{asset_id} and synchronized model connections{pruned_note}"
+        ));
     }
 
     let existing = asset.interfaces.iter().position(|i| i.name == name);
@@ -1729,7 +2194,8 @@ pub(super) fn define_geometry_interface(p: &mut Project, a: &Json) -> Result<Str
         Some(s) => Some(parse_domain(s)?),
         None => existing.and_then(|i| asset.interfaces[i].default_domain),
     };
-    let iface = GeomInterfaceDef { name: name.clone(), entity_kind, selectors, surface_only, frame_axis, default_domain };
+    let iface =
+        GeomInterfaceDef { name: name.clone(), entity_kind, selectors, surface_only, frame_axis, default_domain };
     let sel_count = iface.selectors.len();
     if let Some(idx) = existing {
         asset.interfaces[idx] = iface;
@@ -1742,7 +2208,15 @@ pub(super) fn define_geometry_interface(p: &mut Project, a: &Json) -> Result<Str
             None => Ok(None),
             Some(v) => {
                 let arr = v.as_array().ok_or_else(|| format!("'{key}' must be an array of node integers"))?;
-                let ids = arr.iter().map(|x| params::num_of(x).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32).ok_or_else(|| format!("'{key}' entries must be non-negative integers"))).collect::<Result<Vec<_>, _>>()?;
+                let ids = arr
+                    .iter()
+                    .map(|x| {
+                        params::num_of(x)
+                            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+                            .map(|n| n as u32)
+                            .ok_or_else(|| format!("'{key}' entries must be non-negative integers"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(Some(ids))
             }
         }
@@ -1764,8 +2238,10 @@ pub(super) fn define_geometry_interface(p: &mut Project, a: &Json) -> Result<Str
     let mut ov_note = String::new();
     if add_ids.is_some() || rem_ids.is_some() || add_pts.is_some() || rem_pts.is_some() {
         let prev_ov = asset.node_overrides.iter().find(|o| o.interface_name == name).cloned();
-        let mut add_nodes = add_ids.unwrap_or_else(|| prev_ov.as_ref().map(|o| o.add_nodes.clone()).unwrap_or_default());
-        let mut remove_nodes = rem_ids.unwrap_or_else(|| prev_ov.as_ref().map(|o| o.remove_nodes.clone()).unwrap_or_default());
+        let mut add_nodes =
+            add_ids.unwrap_or_else(|| prev_ov.as_ref().map(|o| o.add_nodes.clone()).unwrap_or_default());
+        let mut remove_nodes =
+            rem_ids.unwrap_or_else(|| prev_ov.as_ref().map(|o| o.remove_nodes.clone()).unwrap_or_default());
         let env = case_env(&p.cases, 0);
         let mesh_opt = mesh_asset_ready_with_assets(&asset, &env, Some(&p.geometries)).or_else(|| {
             if asset.effective_mesh_spec().enabled {
@@ -1938,7 +2414,11 @@ fn prepare_mesh_geometry(p: &mut Project, a: &Json) -> Result<MeshPrep, String> 
         spec.shape = *first_sh;
         if fe_shapes.iter().any(|(_, _, _, s)| s != first_sh) {
             let desc: Vec<String> = fe_shapes.iter().map(|(id, nm, _, s)| format!("#{id} '{nm}'={s:?}")).collect();
-            shape_note = format!("; warning: bound FE components use differing element shapes ({}), using {:?}", desc.join(", "), first_sh);
+            shape_note = format!(
+                "; warning: bound FE components use differing element shapes ({}), using {:?}",
+                desc.join(", "),
+                first_sh
+            );
         }
     }
 
@@ -2007,7 +2487,11 @@ fn prepare_mesh_geometry(p: &mut Project, a: &Json) -> Result<MeshPrep, String> 
         *slot = asset;
     }
     if !spec.enabled {
-        return Ok(MeshPrep::Disabled(format!("geometry #{asset_id}: meshing disabled ({:?}, size={} m){shape_note}", spec.shape, fmt_num(spec.size))));
+        return Ok(MeshPrep::Disabled(format!(
+            "geometry #{asset_id}: meshing disabled ({:?}, size={} m){shape_note}",
+            spec.shape,
+            fmt_num(spec.size)
+        )));
     }
     let stored = p.geometry(asset_id).ok_or("geometry missing")?.clone();
     let all_assets = p.geometries.clone();
@@ -2052,7 +2536,13 @@ fn format_mesh_output(
         s += "\n  ";
         s += &l;
     }
-    for w in mesh.warnings.iter().filter(|w| w.starts_with("sizing:") || w.starts_with("inflation:") || w.starts_with("periodic") || w.starts_with("virtual topology") || w.starts_with("mesh options:")) {
+    for w in mesh.warnings.iter().filter(|w| {
+        w.starts_with("sizing:")
+            || w.starts_with("inflation:")
+            || w.starts_with("periodic")
+            || w.starts_with("virtual topology")
+            || w.starts_with("mesh options:")
+    }) {
         s += &format!("\n  {w}");
     }
     if !resolved.is_empty() {
@@ -2075,12 +2565,15 @@ pub(super) fn mesh_geometry(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>
     let prep_slot = Arc::new(Mutex::new(None));
     let prep_out = prep_slot.clone();
     let a_clone = a.clone();
-    acc.edit("mesh_geometry", Box::new(move |c| {
-        let prep = prepare_mesh_geometry(c.project, &a_clone)?;
-        c.touched = true;
-        *prep_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(prep);
-        Ok(Json::Null)
-    }))?;
+    acc.edit(
+        "mesh_geometry",
+        Box::new(move |c| {
+            let prep = prepare_mesh_geometry(c.project, &a_clone)?;
+            c.touched = true;
+            *prep_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(prep);
+            Ok(Json::Null)
+        }),
+    )?;
     let prep = prep_slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("mesh_geometry: missing prep state")?;
     let MeshPrep::Ready { asset_id, asset_name, stored, spec, env, all_assets, shape_note } = prep else {
         return match prep {
@@ -2111,7 +2604,10 @@ pub(super) fn mesh_geometry(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>
         match rx.recv_timeout(std::time::Duration::from_millis(50)) {
             Ok(res) => {
                 if timed_out && res.as_ref().is_err_and(|e| e == crate::fe::CANCELLED) {
-                    return Err(format!("meshing geometry #{asset_id} '{asset_name}' timed out after {} s", fmt_num(timeout)));
+                    return Err(format!(
+                        "meshing geometry #{asset_id} '{asset_name}' timed out after {} s",
+                        fmt_num(timeout)
+                    ));
                 }
                 return res;
             }
@@ -2123,10 +2619,15 @@ pub(super) fn mesh_geometry(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>
                     job_cancel.store(true, Ordering::Relaxed);
                 }
                 if timed_out && t0.elapsed().as_secs_f64() > timeout + 0.5 {
-                    return Err(format!("meshing geometry #{asset_id} '{asset_name}' timed out after {} s", fmt_num(timeout)));
+                    return Err(format!(
+                        "meshing geometry #{asset_id} '{asset_name}' timed out after {} s",
+                        fmt_num(timeout)
+                    ));
                 }
             }
-            Err(_) => return Err(format!("meshing geometry #{asset_id} '{asset_name}' worker terminated unexpectedly")),
+            Err(_) => {
+                return Err(format!("meshing geometry #{asset_id} '{asset_name}' worker terminated unexpectedly"));
+            }
         }
     }
 }
@@ -2176,10 +2677,7 @@ pub(super) fn bind_component_geometry(p: &mut Project, a: &Json) -> Result<Strin
         let has_feat_or_iface = asset.features.iter().any(|f| {
             f.enabled
                 && f.name == *prof
-                && matches!(
-                    &f.shape,
-                    GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }
-                )
+                && matches!(&f.shape, GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. })
         }) || asset.interfaces.iter().any(|i| i.name == *prof);
         let preview_profiles = eval_preview(&asset, &case_env(&p.cases, 0), Some(&p.geometries))
             .map(|pm| pm.open_profiles)
@@ -2189,10 +2687,7 @@ pub(super) fn bind_component_geometry(p: &mut Project, a: &Json) -> Result<Strin
             for f in &asset.features {
                 if f.enabled
                     && !f.name.trim().is_empty()
-                    && matches!(
-                        &f.shape,
-                        GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. }
-                    )
+                    && matches!(&f.shape, GeomOp::Sketch { closed: false, .. } | GeomOp::Polyline { closed: false, .. })
                 {
                     valid.insert(f.name.clone());
                 }
@@ -2200,7 +2695,8 @@ pub(super) fn bind_component_geometry(p: &mut Project, a: &Json) -> Result<Strin
             for i in &asset.interfaces {
                 valid.insert(i.name.clone());
             }
-            let valid_str = if valid.is_empty() { "(none)".into() } else { valid.into_iter().collect::<Vec<_>>().join(", ") };
+            let valid_str =
+                if valid.is_empty() { "(none)".into() } else { valid.into_iter().collect::<Vec<_>>().join(", ") };
             return Err(format!(
                 "geometry #{} '{}' has no open profile '{prof}'; valid profiles: {valid_str}",
                 asset.id, asset.name
@@ -2270,11 +2766,7 @@ fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -2309,11 +2801,8 @@ fn sym_eig3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         let aqq = a[q][q];
         let apq = a[p][q];
         let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
+        let t =
+            if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = t * c;
         a[p][p] = app - t * apq;
@@ -2343,10 +2832,7 @@ fn sym_eig3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         (a[2][2], [v[0][2], v[1][2], v[2][2]]),
     ];
     pairs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-    (
-        [pairs[0].0, pairs[1].0, pairs[2].0],
-        [v3_norm(pairs[0].1), v3_norm(pairs[1].1), v3_norm(pairs[2].1)],
-    )
+    ([pairs[0].0, pairs[1].0, pairs[2].0], [v3_norm(pairs[0].1), v3_norm(pairs[1].1), v3_norm(pairs[2].1)])
 }
 
 fn ortho_pair(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
@@ -2468,20 +2954,14 @@ fn point_to_triangle_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) ->
     let denom = 1.0 / (va + vb + vc).max(1e-30);
     let v = vb * denom;
     let w = vc * denom;
-    let q = [
-        a[0] + ab[0] * v + ac[0] * w,
-        a[1] + ab[1] * v + ac[1] * w,
-        a[2] + ab[2] * v + ac[2] * w,
-    ];
+    let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
     v3_len(v3_sub(p, q))
 }
 
 /// Groups a [`PreviewMesh`]'s triangles by `face_ids` and feature segments by `edge_ids`,
 /// computing surface classification (`planar` / `cylindrical` / `curved`), area/length,
 /// centroids, outward normals, cylinder axes/radii, and bounding boxes.
-pub(super) fn extract_preview_topology(
-    prev: &PreviewMesh,
-) -> (Vec<FaceTopologySummary>, Vec<EdgeTopologySummary>) {
+pub(super) fn extract_preview_topology(prev: &PreviewMesh) -> (Vec<FaceTopologySummary>, Vec<EdgeTopologySummary>) {
     let mut face_tris: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (ti, _) in prev.tris.iter().enumerate() {
         let fid = prev.face_ids.get(ti).copied().unwrap_or(0);
@@ -2501,11 +2981,9 @@ pub(super) fn extract_preview_topology(
 
         for &ti in &tri_indices {
             let [ia, ib, ic] = prev.tris[ti];
-            let (Some(&va), Some(&vb), Some(&vc)) = (
-                prev.verts.get(ia as usize),
-                prev.verts.get(ib as usize),
-                prev.verts.get(ic as usize),
-            ) else {
+            let (Some(&va), Some(&vb), Some(&vc)) =
+                (prev.verts.get(ia as usize), prev.verts.get(ib as usize), prev.verts.get(ic as usize))
+            else {
                 continue;
             };
             unique_vids.insert(ia);
@@ -2524,11 +3002,7 @@ pub(super) fn extract_preview_topology(
                 continue;
             }
             let n = [cr[0] / twice_area, cr[1] / twice_area, cr[2] / twice_area];
-            let tc = [
-                (va[0] + vb[0] + vc[0]) / 3.0,
-                (va[1] + vb[1] + vc[1]) / 3.0,
-                (va[2] + vb[2] + vc[2]) / 3.0,
-            ];
+            let tc = [(va[0] + vb[0] + vc[0]) / 3.0, (va[1] + vb[1] + vc[1]) / 3.0, (va[2] + vb[2] + vc[2]) / 3.0];
             area_sum += a;
             for k in 0..3 {
                 cent_num[k] += a * tc[k];
@@ -2557,18 +3031,14 @@ pub(super) fn extract_preview_topology(
         };
 
         let diag = v3_len(v3_sub(hi, lo));
-        let face_verts: Vec<[f64; 3]> = unique_vids
-            .iter()
-            .filter_map(|&vi| prev.verts.get(vi as usize).copied())
-            .collect();
+        let face_verts: Vec<[f64; 3]> =
+            unique_vids.iter().filter_map(|&vi| prev.verts.get(vi as usize).copied()).collect();
 
         // Classify planar vs cylindrical vs curved.
         let is_planar = !tri_normals.is_empty()
             && norm_mag > 0.5 * area_sum
             && tri_normals.iter().all(|&n| v3_dot(n, mean_normal) >= 0.9990)
-            && face_verts
-                .iter()
-                .all(|&v| v3_dot(v3_sub(v, centroid), mean_normal).abs() <= 1e-3 * diag + 1e-6);
+            && face_verts.iter().all(|&v| v3_dot(v3_sub(v, centroid), mean_normal).abs() <= 1e-3 * diag + 1e-6);
 
         let mut axis = None;
         let mut radius_m = None;
@@ -2581,9 +3051,7 @@ pub(super) fn extract_preview_topology(
             let normals_perp_to_axis = tr > 1e-18
                 && (evals[0].max(0.0) / tr) < 5e-3
                 && tri_normals.iter().all(|&n| v3_dot(n, cand_axis).abs() < 0.05);
-            if normals_perp_to_axis
-                && let Some(r) = fit_cylinder_radius(&face_verts, cand_axis)
-            {
+            if normals_perp_to_axis && let Some(r) = fit_cylinder_radius(&face_verts, cand_axis) {
                 axis = Some(cand_axis);
                 radius_m = Some(r);
                 "cylindrical"
@@ -2663,11 +3131,7 @@ pub(super) fn extract_preview_topology(
             start
         };
         let chord = v3_sub(end, start);
-        let direction = if v3_len(chord) > 1e-12 {
-            v3_norm(chord)
-        } else {
-            first_dir.unwrap_or([1.0, 0.0, 0.0])
-        };
+        let direction = if v3_len(chord) > 1e-12 { v3_norm(chord) } else { first_dir.unwrap_or([1.0, 0.0, 0.0]) };
         edges.push(EdgeTopologySummary {
             edge_id: eid,
             seg_count: segs.len(),
@@ -2780,21 +3244,11 @@ pub(super) fn inspect_geometry_topology(p: &Project, a: &Json) -> Result<String,
             let ax = axis_opt.unwrap_or([0.0, 0.0, 1.0]);
             let sign = if is_top { 1.0 } else { -1.0 };
             let dir = [ax[0] * sign, ax[1] * sign, ax[2] * sign];
-            let aligned: Vec<&FaceTopologySummary> =
-                faces.iter().filter(|f| v3_dot(f.normal, dir) > 0.5).collect();
-            let pool: Vec<&FaceTopologySummary> = if !aligned.is_empty() {
-                aligned
-            } else {
-                faces.iter().collect()
-            };
-            let max_proj = pool
-                .iter()
-                .map(|f| v3_dot(f.centroid, dir))
-                .fold(f64::NEG_INFINITY, f64::max);
-            let mut hits: Vec<&FaceTopologySummary> = pool
-                .into_iter()
-                .filter(|f| (max_proj - v3_dot(f.centroid, dir)) <= tol)
-                .collect();
+            let aligned: Vec<&FaceTopologySummary> = faces.iter().filter(|f| v3_dot(f.normal, dir) > 0.5).collect();
+            let pool: Vec<&FaceTopologySummary> = if !aligned.is_empty() { aligned } else { faces.iter().collect() };
+            let max_proj = pool.iter().map(|f| v3_dot(f.centroid, dir)).fold(f64::NEG_INFINITY, f64::max);
+            let mut hits: Vec<&FaceTopologySummary> =
+                pool.into_iter().filter(|f| (max_proj - v3_dot(f.centroid, dir)) <= tol).collect();
             hits.sort_by(|x, y| y.area_m2.partial_cmp(&x.area_m2).unwrap_or(std::cmp::Ordering::Equal));
             let faces_j: Vec<Json> = hits.into_iter().take(limit).map(|f| face_to_json(f, None)).collect();
             let out = json!({
@@ -2808,8 +3262,7 @@ pub(super) fn inspect_geometry_topology(p: &Project, a: &Json) -> Result<String,
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         }
         "largestplanarface" | "largestplanar" => {
-            let mut planar: Vec<&FaceTopologySummary> =
-                faces.iter().filter(|f| f.surface_kind == "planar").collect();
+            let mut planar: Vec<&FaceTopologySummary> = faces.iter().filter(|f| f.surface_kind == "planar").collect();
             planar.sort_by(|x, y| y.area_m2.partial_cmp(&x.area_m2).unwrap_or(std::cmp::Ordering::Equal));
             let max_n = u_arg(a, "limit")?.unwrap_or(1).clamp(1, 256);
             let faces_j: Vec<Json> = planar.into_iter().take(max_n).map(|f| face_to_json(f, None)).collect();
@@ -2921,11 +3374,9 @@ pub(super) fn inspect_geometry_topology(p: &Project, a: &Json) -> Result<String,
             let pt = point_opt.ok_or("nearest_face requires 'point' [x, y, z] m")?;
             let mut face_dists: BTreeMap<u32, f64> = BTreeMap::new();
             for (ti, &[ia, ib, ic]) in prev.tris.iter().enumerate() {
-                let (Some(&va), Some(&vb), Some(&vc)) = (
-                    prev.verts.get(ia as usize),
-                    prev.verts.get(ib as usize),
-                    prev.verts.get(ic as usize),
-                ) else {
+                let (Some(&va), Some(&vb), Some(&vc)) =
+                    (prev.verts.get(ia as usize), prev.verts.get(ib as usize), prev.verts.get(ic as usize))
+                else {
                     continue;
                 };
                 let fid = prev.face_ids.get(ti).copied().unwrap_or(0);
@@ -2990,7 +3441,8 @@ pub(super) fn inspect_geometry_topology(p: &Project, a: &Json) -> Result<String,
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         }
         "normalalignedwith" | "normalaligned" | "alignedwith" => {
-            let nrm = normal_opt.or(axis_opt).ok_or("normal_aligned_with requires 'normal' (or 'axis') [nx, ny, nz]")?;
+            let nrm =
+                normal_opt.or(axis_opt).ok_or("normal_aligned_with requires 'normal' (or 'axis') [nx, ny, nz]")?;
             let allow_opp = b_arg(a, "allow_opposite")?.unwrap_or(false);
             let mut hits: Vec<&FaceTopologySummary> = faces
                 .iter()
@@ -3052,11 +3504,9 @@ mod topology_tests {
         assert_eq!(faces[0]["surface_kind"], "planar");
         assert!((faces[0]["centroid"][2].as_f64().unwrap() - 0.1).abs() < 1e-4);
 
-        let res_near = inspect_geometry_topology(
-            &p,
-            &json!({"asset": aid, "kind": "nearest_face", "point": [0.0, 0.0, 0.0]}),
-        )
-        .unwrap();
+        let res_near =
+            inspect_geometry_topology(&p, &json!({"asset": aid, "kind": "nearest_face", "point": [0.0, 0.0, 0.0]}))
+                .unwrap();
         let vn: Json = serde_json::from_str(&res_near).unwrap();
         assert!(vn["faces"][0]["distance_m"].as_f64().unwrap() < 1e-5);
     }

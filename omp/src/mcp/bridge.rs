@@ -49,7 +49,8 @@ impl Access for UiAccess {
         let (reply, rx) = channel();
         self.tx.send(UiJob { label: label.to_string(), f, reply }).map_err(|_| "the app is closing".to_string())?;
         (self.wake)();
-        rx.recv_timeout(Duration::from_secs(60)).map_err(|_| "the app did not answer within 60 s (is the window busy or minimized?)".to_string())?
+        rx.recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "the app did not answer within 60 s (is the window busy or minimized?)".to_string())?
     }
 }
 
@@ -80,7 +81,8 @@ impl Bridge {
         let token = config::new_token();
         let dir = config::control_dir();
         config::write_private(&dir.join("token"), &token).map_err(|e| format!("{}: {e}", dir.display()))?;
-        config::write_private(&dir.join("current.port"), &format!("{port}\n{}\n", std::process::id())).map_err(|e| e.to_string())?;
+        config::write_private(&dir.join("current.port"), &format!("{port}\n{}\n", std::process::id()))
+            .map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let external_trace: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let st = stop.clone();
@@ -94,7 +96,9 @@ impl Bridge {
                     }
                     let Ok(conn) = conn else { continue };
                     let (access, token, ext) = (access.clone(), token.clone(), ext.clone());
-                    let _ = std::thread::Builder::new().stack_size(8 << 20).spawn(move || handle(conn, access, &token, ext));
+                    let _ = std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn(move || handle(conn, access, &token, ext));
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -112,9 +116,12 @@ impl Bridge {
                 }
             });
         }
-        let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
+        let _ =
+            TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
         let f = config::control_dir().join("current.port");
-        if std::fs::read_to_string(&f).ok().and_then(|t| t.lines().next().and_then(|l| l.trim().parse::<u16>().ok())) == Some(self.port) {
+        if std::fs::read_to_string(&f).ok().and_then(|t| t.lines().next().and_then(|l| l.trim().parse::<u16>().ok()))
+            == Some(self.port)
+        {
             let _ = std::fs::remove_file(f);
         }
     }
@@ -147,7 +154,9 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_
             return;
         }
     }
-    let Ok(req) = serde_json::from_str::<Json>(&line) else { return reply(&mut stream, json!({"ok": false, "error": "bad request"})) };
+    let Ok(req) = serde_json::from_str::<Json>(&line) else {
+        return reply(&mut stream, json!({"ok": false, "error": "bad request"}));
+    };
     if !same(req["token"].as_str().unwrap_or(""), token) {
         return reply(&mut stream, json!({"ok": false, "error": "bad token"}));
     }
@@ -165,7 +174,8 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_
         } else if should_start_external_trace(&tool) {
             let snap = trace::capture_snapshot(access.as_ref());
             let mut g = external_trace.lock().unwrap_or_else(|e| e.into_inner());
-            let tid = g.get_or_insert_with(|| trace::ensure_external_trace("External MCP client", snap.as_ref())).clone();
+            let tid =
+                g.get_or_insert_with(|| trace::ensure_external_trace("External MCP client", snap.as_ref())).clone();
             Some(tid)
         } else {
             None
@@ -197,7 +207,9 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_
                 let mut b = [0u8; 1];
                 match stream.peek(&mut b) {
                     Ok(0) => cancel.store(true, Ordering::Relaxed),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => cancel.store(true, Ordering::Relaxed),
                     Ok(_) => {}
                 }
@@ -206,10 +218,13 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_
         }
     };
     let _ = stream.set_nonblocking(false);
-    reply(&mut stream, match r {
-        Ok(t) => json!({"ok": true, "text": t}),
-        Err(e) => json!({"ok": false, "error": e}),
-    });
+    reply(
+        &mut stream,
+        match r {
+            Ok(t) => json!({"ok": true, "text": t}),
+            Err(e) => json!({"ok": false, "error": e}),
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -223,11 +238,19 @@ pub enum CallError {
 }
 
 /// Sends one tool call to the app at `127.0.0.1:port`.
-pub fn call_remote(port: u16, token: &str, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, CallError> {
+pub fn call_remote(
+    port: u16,
+    token: &str,
+    name: &str,
+    args: &Json,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, CallError> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|e| CallError::NotRunning(format!("no OpenMultiPhysics app listens on 127.0.0.1:{port} ({e})")))?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| CallError::NotRunning(format!("no OpenMultiPhysics app listens on 127.0.0.1:{port} ({e})")))?;
     let _ = s.set_nodelay(true);
-    writeln!(s, "{}", json!({"token": token, "tool": name, "args": args})).map_err(|e| CallError::NotRunning(e.to_string()))?;
+    writeln!(s, "{}", json!({"token": token, "tool": name, "args": args}))
+        .map_err(|e| CallError::NotRunning(e.to_string()))?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
     let mut buf: Vec<u8> = vec![];
     let mut chunk = [0u8; 8192];
@@ -244,7 +267,11 @@ pub fn call_remote(port: u16, token: &str, name: &str, args: &Json, cancel: &Arc
                     break;
                 }
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(CallError::Failed(format!("lost the connection to the app: {e}"))),
         }
     }
@@ -254,7 +281,9 @@ pub fn call_remote(port: u16, token: &str, name: &str, args: &Json, cancel: &Arc
     }
     let e = v["error"].as_str().unwrap_or("unknown error").to_string();
     if e == "bad token" {
-        return Err(CallError::NotRunning("the app at that port does not accept this token (stale discovery files?)".into()));
+        return Err(CallError::NotRunning(
+            "the app at that port does not accept this token (stale discovery files?)".into(),
+        ));
     }
     Err(CallError::Failed(e))
 }
@@ -292,15 +321,27 @@ pub struct Auto {
 
 impl Auto {
     pub fn new(headless: bool, explicit: Option<(u16, Option<String>)>) -> Auto {
-        Auto { local: super::server::AccessBackend(tools::Local::new()), headless, explicit, mode: AtomicU8::new(0), lock: Mutex::new(()) }
+        Auto {
+            local: super::server::AccessBackend(tools::Local::new()),
+            headless,
+            explicit,
+            mode: AtomicU8::new(0),
+            lock: Mutex::new(()),
+        }
     }
 
     fn target(&self) -> Option<(u16, String)> {
         if let Some((port, tok)) = &self.explicit {
-            let tok = tok.clone().or_else(|| std::env::var("OMP_MCP_TOKEN").ok()).or_else(|| config::read_discovery().map(|d| d.1))?;
+            let tok = tok
+                .clone()
+                .or_else(|| std::env::var("OMP_MCP_TOKEN").ok())
+                .or_else(|| config::read_discovery().map(|d| d.1))?;
             return Some((*port, tok));
         }
-        if let (Some(p), Some(t)) = (std::env::var("OMP_MCP_PORT").ok().and_then(|p| p.parse::<u16>().ok()), std::env::var("OMP_MCP_TOKEN").ok().or_else(|| config::read_discovery().map(|d| d.1))) {
+        if let (Some(p), Some(t)) = (
+            std::env::var("OMP_MCP_PORT").ok().and_then(|p| p.parse::<u16>().ok()),
+            std::env::var("OMP_MCP_TOKEN").ok().or_else(|| config::read_discovery().map(|d| d.1)),
+        ) {
             return Some((p, t));
         }
         config::read_discovery()
@@ -309,9 +350,15 @@ impl Auto {
     fn switched(&self, to: u8) -> Option<&'static str> {
         let prev = self.mode.swap(to, Ordering::Relaxed);
         match (prev, to) {
-            (1, 2) => Some("[note: the OpenMultiPhysics app is no longer reachable; now working on a separate in-memory model]\n"),
-            (2, 1) => Some("[note: now connected to the running OpenMultiPhysics app; its open model is what the tools see]\n"),
-            (0, 2) if !self.headless => Some("[note: no OpenMultiPhysics app is running (or its MCP endpoint is off): working on an in-memory model. Start the app and enable the endpoint in its Assistant window to edit the open model live]\n"),
+            (1, 2) => Some(
+                "[note: the OpenMultiPhysics app is no longer reachable; now working on a separate in-memory model]\n",
+            ),
+            (2, 1) => Some(
+                "[note: now connected to the running OpenMultiPhysics app; its open model is what the tools see]\n",
+            ),
+            (0, 2) if !self.headless => Some(
+                "[note: no OpenMultiPhysics app is running (or its MCP endpoint is off): working on an in-memory model. Start the app and enable the endpoint in its Assistant window to edit the open model live]\n",
+            ),
             _ => None,
         }
     }

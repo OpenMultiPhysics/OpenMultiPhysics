@@ -344,11 +344,7 @@ pub fn iface_palette(index: usize, dark: bool) -> Color32 {
         Color32::from_rgb(155, 45, 165),
         Color32::from_rgb(15, 138, 148),
     ];
-    if dark {
-        DARK_PALETTE[index % DARK_PALETTE.len()]
-    } else {
-        LIGHT_PALETTE[index % LIGHT_PALETTE.len()]
-    }
+    if dark { DARK_PALETTE[index % DARK_PALETTE.len()] } else { LIGHT_PALETTE[index % LIGHT_PALETTE.len()] }
 }
 
 /// Selector gizmo colors (Plane, Box, Sphere).
@@ -707,7 +703,11 @@ mod tests {
                 assert_aa_text(&format!("dim_color({d:?}, dark={dark})"), dim_color(d, dark), hardest_bg);
             }
             for i in 0..8 {
-                assert_aa_text(&format!("series_text({i}, dark={dark})"), series_text(i, dark), if dark { card } else { panel });
+                assert_aa_text(
+                    &format!("series_text({i}, dark={dark})"),
+                    series_text(i, dark),
+                    if dark { card } else { panel },
+                );
             }
         }
     }

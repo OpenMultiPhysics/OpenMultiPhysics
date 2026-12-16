@@ -227,17 +227,36 @@ pub fn to_svg(ops: &[Op], x: f32, y: f32, size: f32, color: &str) -> String {
             Op::Path { pts, closed, w } => {
                 let d: Vec<String> = pts.iter().map(f).collect();
                 let tag = if *closed { "polygon" } else { "polyline" };
-                s += &format!(r#"<{tag} points="{}" fill="none" stroke="{color}" stroke-width="{:.2}" stroke-linecap="round" stroke-linejoin="round"/>"#, d.join(" "), w * k);
+                s += &format!(
+                    r#"<{tag} points="{}" fill="none" stroke="{color}" stroke-width="{:.2}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                    d.join(" "),
+                    w * k
+                );
             }
             Op::Circle { c, r, w } => {
-                s += &format!(r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="none" stroke="{color}" stroke-width="{:.2}"/>"#, x + c[0] * k, y + c[1] * k, r * k, w * k);
+                s += &format!(
+                    r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="none" stroke="{color}" stroke-width="{:.2}"/>"#,
+                    x + c[0] * k,
+                    y + c[1] * k,
+                    r * k,
+                    w * k
+                );
             }
             Op::Fill { pts } => {
                 let d: Vec<String> = pts.iter().map(f).collect();
-                s += &format!(r#"<polygon points="{}" fill="{color}" stroke="{color}" stroke-width="{:.2}" stroke-linejoin="round"/>"#, d.join(" "), 0.5 * k);
+                s += &format!(
+                    r#"<polygon points="{}" fill="{color}" stroke="{color}" stroke-width="{:.2}" stroke-linejoin="round"/>"#,
+                    d.join(" "),
+                    0.5 * k
+                );
             }
             Op::Dot { c, r } => {
-                s += &format!(r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="{color}"/>"#, x + c[0] * k, y + c[1] * k, r * k);
+                s += &format!(
+                    r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="{color}"/>"#,
+                    x + c[0] * k,
+                    y + c[1] * k,
+                    r * k
+                );
             }
         }
     }

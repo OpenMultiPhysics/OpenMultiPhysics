@@ -63,7 +63,10 @@ fn pick_channels(r: &CaseResult, idx: &[usize], max: usize) -> Vec<usize> {
     }
     let derived = |i: usize| {
         let n = r.channels[i].name.as_str();
-        n.contains("quaternion") || n.contains("acceleration") || n.starts_with("contact ") || n.contains("potential energy")
+        n.contains("quaternion")
+            || n.contains("acceleration")
+            || n.starts_with("contact ")
+            || n.contains("potential energy")
     };
     let mut comps: Vec<(&str, Vec<usize>)> = vec![];
     for &i in idx {
@@ -101,7 +104,8 @@ fn pick_channels(r: &CaseResult, idx: &[usize], max: usize) -> Vec<usize> {
 /// error and log tail.
 pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     let mut s = String::new();
-    let last = r.time.len().saturating_sub(1);
+    let n_samples = r.sample_count();
+    let last = n_samples.saturating_sub(1);
     s += &format!(
         "case [{}] '{}' ({}): {} in {:.2} s wall; {} samples{}\n",
         r.case,
@@ -109,29 +113,56 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
         r.kind.key(),
         if r.error.is_some() { "FAILED" } else { "ok" },
         r.wall_time,
-        r.time.len(),
-        if r.time.is_empty() { String::new() } else { format!(", t = {} … {} s", g(r.time[0]), g(r.time[last])) }
+        n_samples,
+        if n_samples == 0 {
+            String::new()
+        } else {
+            format!(", t = {} … {} s", g(r.time_at(0).unwrap_or(0.0)), g(r.time_at(last).unwrap_or(0.0)))
+        }
     );
     if let Some(e) = &r.error {
         s += &format!("  error: {}\n", clip(e, 700));
     }
     let q = o.query.to_lowercase();
-    let all: Vec<usize> = (0..r.channels.len()).filter(|i| r.data.get(*i).is_some_and(|d| !d.is_empty())).filter(|i| q.is_empty() || r.channels[*i].comp.to_lowercase().contains(&q) || r.channels[*i].name.to_lowercase().contains(&q)).collect();
+    let all: Vec<usize> = (0..r.channels.len())
+        .filter(|i| r.channel_len(*i) > 0)
+        .filter(|i| {
+            q.is_empty()
+                || r.channels[*i].comp.to_lowercase().contains(&q)
+                || r.channels[*i].name.to_lowercase().contains(&q)
+        })
+        .collect();
     // channels that never change (unused coordinates, rest states) are counted, not listed, unless asked for
     let varies = |i: usize| {
-        let d = &r.data[i];
-        let (mn, mx) = d.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-        mx - mn > 1e-9 * mx.abs().max(mn.abs()).max(0.1)
+        let Some(cs) = r.channel_summary(i) else { return false };
+        if cs.finite_count == 0 {
+            return false;
+        }
+        cs.max - cs.min > 1e-9 * cs.max.abs().max(cs.min.abs()).max(0.1)
     };
     let idx: Vec<usize> = if q.is_empty() { all.iter().copied().filter(|i| varies(*i)).collect() } else { all.clone() };
     if !idx.is_empty() || !all.is_empty() {
-        s += &format!("  channels ({} of {}{}): comp | name [unit]: final, min, max\n", idx.len().min(o.max_channels), idx.len(), if idx.len() < all.len() { format!(", {} constant ones not listed", all.len() - idx.len()) } else { String::new() });
+        s += &format!(
+            "  channels ({} of {}{}): comp | name [unit]: final, min, max\n",
+            idx.len().min(o.max_channels),
+            idx.len(),
+            if idx.len() < all.len() {
+                format!(", {} constant ones not listed", all.len() - idx.len())
+            } else {
+                String::new()
+            }
+        );
     }
     for i in pick_channels(r, &idx, o.max_channels).iter() {
-        let (ch, d) = (&r.channels[*i], &r.data[*i]);
-        let mn = d.iter().cloned().fold(f64::INFINITY, f64::min);
-        let mx = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        s += &format!("    {} | {} [{}]: {}, {}, {}\n", ch.comp, ch.name, ch.unit, g(d[d.len() - 1]), g(mn), g(mx));
+        let ch = &r.channels[*i];
+        let n_ch = r.channel_len(*i);
+        let (fin_v, mn, mx) = match r.channel_summary(*i) {
+            Some(cs) if cs.finite_count > 0 => {
+                (r.channel_at(*i, n_ch.saturating_sub(1)).unwrap_or(cs.final_val), cs.min, cs.max)
+            }
+            _ => (r.channel_at(*i, n_ch.saturating_sub(1)).unwrap_or(f64::NAN), f64::INFINITY, f64::NEG_INFINITY),
+        };
+        s += &format!("    {} | {} [{}]: {}, {}, {}\n", ch.comp, ch.name, ch.unit, g(fin_v), g(mn), g(mx));
     }
     if idx.len() > o.max_channels {
         s += &format!("    … {} more channels (get_results with a query narrows them)\n", idx.len() - o.max_channels);
@@ -155,22 +186,68 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     if !r.spectra.is_empty() {
         s += &format!("  spectra ({}): comp | name [unit]: points, range, peaks (freq: value)\n", r.spectra.len());
     }
-    for sp in r.spectra.iter().filter(|sp| q.is_empty() || sp.comp.to_lowercase().contains(&q) || sp.name.to_lowercase().contains(&q)).take(16) {
+    for sp in r
+        .spectra
+        .iter()
+        .filter(|sp| q.is_empty() || sp.comp.to_lowercase().contains(&q) || sp.name.to_lowercase().contains(&q))
+        .take(16)
+    {
         let pk = peaks(&sp.freq, &sp.data, 3);
         let (f0, f1) = (sp.freq.first().copied().unwrap_or(0.0), sp.freq.last().copied().unwrap_or(0.0));
-        s += &format!("    {} | {} [{}]: {} pts {}–{} Hz; peaks {}\n", sp.comp, sp.name, sp.unit, sp.freq.len(), g(f0), g(f1), pk.iter().map(|(f, v)| format!("{} Hz: {}", g(*f), g(*v))).collect::<Vec<_>>().join(", "));
+        s += &format!(
+            "    {} | {} [{}]: {} pts {}–{} Hz; peaks {}\n",
+            sp.comp,
+            sp.name,
+            sp.unit,
+            sp.freq.len(),
+            g(f0),
+            g(f1),
+            pk.iter().map(|(f, v)| format!("{} Hz: {}", g(*f), g(*v))).collect::<Vec<_>>().join(", ")
+        );
     }
     if r.spectra.len() > 16 {
         s += &format!("    … {} more spectra\n", r.spectra.len() - 16);
     }
     if !r.curves.is_empty() {
-        s += &format!("  curves ({}): comp | name [unit] over x [unit]: points, x range, y range, y at the ends\n", r.curves.len());
+        s += &format!(
+            "  curves ({}): comp | name [unit] over x [unit]: points, x range, y range, y at the ends\n",
+            r.curves.len()
+        );
     }
-    for c in r.curves.iter().filter(|c| q.is_empty() || c.comp.to_lowercase().contains(&q) || c.name.to_lowercase().contains(&q)).take(24) {
-        let fin = |v: &[f64]| v.iter().copied().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| (a.0.min(x), a.1.max(x)));
-        let (x0, x1, y0, y1) = (c.x.first().copied().unwrap_or(0.0), c.x.last().copied().unwrap_or(0.0), c.y.first().copied().unwrap_or(0.0), c.y.last().copied().unwrap_or(0.0));
+    for c in r
+        .curves
+        .iter()
+        .filter(|c| q.is_empty() || c.comp.to_lowercase().contains(&q) || c.name.to_lowercase().contains(&q))
+        .take(24)
+    {
+        let fin = |v: &[f64]| {
+            v.iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| (a.0.min(x), a.1.max(x)))
+        };
+        let (x0, x1, y0, y1) = (
+            c.x.first().copied().unwrap_or(0.0),
+            c.x.last().copied().unwrap_or(0.0),
+            c.y.first().copied().unwrap_or(0.0),
+            c.y.last().copied().unwrap_or(0.0),
+        );
         let (lo, hi) = fin(&c.y);
-        s += &format!("    {} | {} [{}] over {} [{}]: {} pts, x {}…{}, y {}…{} (first {}, last {})\n", c.comp, c.name, c.unit, c.x_name, c.x_unit, c.x.len(), g(x0), g(x1), g(lo), g(hi), g(y0), g(y1));
+        s += &format!(
+            "    {} | {} [{}] over {} [{}]: {} pts, x {}…{}, y {}…{} (first {}, last {})\n",
+            c.comp,
+            c.name,
+            c.unit,
+            c.x_name,
+            c.x_unit,
+            c.x.len(),
+            g(x0),
+            g(x1),
+            g(lo),
+            g(hi),
+            g(y0),
+            g(y1)
+        );
     }
     if r.curves.len() > 24 {
         s += &format!("    … {} more curves\n", r.curves.len() - 24);
@@ -195,7 +272,8 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
         let (what, lines): (&str, Vec<&String>) = if r.error.is_some() {
             ("log tail", r.log.iter().rev().take(o.log_tail).rev().collect())
         } else {
-            let w: Vec<&String> = r.log.iter().filter(|l| l.split_once("] ").map(|x| x.1).unwrap_or(l).starts_with("warning")).collect();
+            let w: Vec<&String> =
+                r.log.iter().filter(|l| l.split_once("] ").map(|x| x.1).unwrap_or(l).starts_with("warning")).collect();
             ("warnings", w.into_iter().take(o.log_tail).collect())
         };
         if !lines.is_empty() {
@@ -214,15 +292,15 @@ pub fn summarize(rs: &[CaseResult], o: &Opts) -> String {
 
 /// `n` samples of a channel, evenly spread: "t=…: v".
 pub fn series(r: &CaseResult, ch: usize, n: usize) -> String {
-    let d = &r.data[ch];
-    if d.is_empty() || r.time.is_empty() {
+    let n_ch = r.channel_len(ch);
+    if n_ch == 0 || r.sample_count() == 0 {
         return "(no samples)".into();
     }
-    let n = n.clamp(2, 60).min(d.len());
+    let n = n.clamp(2, 60).min(n_ch);
     (0..n)
         .map(|k| {
-            let i = if n > 1 { k * (d.len() - 1) / (n - 1) } else { 0 };
-            format!("{}: {}", g(r.time.get(i).copied().unwrap_or(0.0)), g(d[i]))
+            let i = if n > 1 { k * (n_ch - 1) / (n - 1) } else { 0 };
+            format!("{}: {}", g(r.time_at(i).unwrap_or(0.0)), g(r.channel_at(ch, i).unwrap_or(f64::NAN)))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -278,8 +356,7 @@ pub fn geometries_section(p: &crate::model::Project) -> String {
         return String::new();
     }
     let folded = folded_default_assets(p);
-    let shown: Vec<&crate::geom::GeometryAsset> =
-        p.geometries.iter().filter(|a| !folded.contains(&a.id)).collect();
+    let shown: Vec<&crate::geom::GeometryAsset> = p.geometries.iter().filter(|a| !folded.contains(&a.id)).collect();
     if shown.is_empty() {
         return format!(
             "geometries ({} untouched default asset(s) folded inline onto component lines; list_geometries shows all)\n",
@@ -310,12 +387,18 @@ pub fn geometries_section(p: &crate::model::Project) -> String {
         let if_str = if a.interfaces.is_empty() {
             String::new()
         } else {
-            let names: Vec<String> = a.interfaces.iter().take(8).map(|i| format!("{} ({:?})", i.name, i.entity_kind)).collect();
+            let names: Vec<String> =
+                a.interfaces.iter().take(8).map(|i| format!("{} ({:?})", i.name, i.entity_kind)).collect();
             let more = a.interfaces.len().saturating_sub(8);
             format!(", interfaces: {}{}", names.join(", "), if more > 0 { format!(" +{more}") } else { String::new() })
         };
         let mesh_str = match &a.mesh_spec {
-            Some(ms) if ms.enabled => format!(", mesh: {:?} size {} m{}", ms.shape, fmt_num(ms.size), if ms.ext.is_default() { "" } else { " + mesh options" }),
+            Some(ms) if ms.enabled => format!(
+                ", mesh: {:?} size {} m{}",
+                ms.shape,
+                fmt_num(ms.size),
+                if ms.ext.is_default() { "" } else { " + mesh options" }
+            ),
             Some(_) => ", mesh: disabled".into(),
             None => String::new(),
         };
@@ -352,7 +435,17 @@ pub fn geometries_section(p: &crate::model::Project) -> String {
                 format!("bound by {}", capped.join(", "))
             }
         };
-        s += &format!("  #{} '{}' ({}, {} feature(s){}{}{}; {})\n", a.id, a.name, dim, a.features.len(), reg_str, if_str, mesh_str, bound_str);
+        s += &format!(
+            "  #{} '{}' ({}, {} feature(s){}{}{}; {})\n",
+            a.id,
+            a.name,
+            dim,
+            a.features.len(),
+            reg_str,
+            if_str,
+            mesh_str,
+            bound_str
+        );
     }
     if shown.len() > 60 {
         s += &format!("  … {} more\n", shown.len() - 60);

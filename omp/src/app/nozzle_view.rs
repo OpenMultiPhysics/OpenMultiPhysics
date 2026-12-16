@@ -12,8 +12,10 @@
 
 use super::icons::{self, ui as ui_icons};
 use super::theme;
-use super::viewkit::{self, fmt2, Cam, ColorScaleCfg, Hover, UnitSel};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use super::viewkit::{self, Cam, ColorScaleCfg, Hover, UnitSel, fmt2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
 use egui_plot::LineStyle;
 use omp::gas::nozzle_fv::FieldViz;
 use omp::run::{CaseResult, Curve, CurveDomain, Snapshot};
@@ -39,7 +41,15 @@ fn has_curves(r: &CaseResult) -> bool {
 }
 
 fn usable(f: &FieldViz) -> bool {
-    !f.frames.is_empty() && !f.fields.is_empty() && f.x.len() >= 2 && f.r_wall.len() == f.x.len() && f.eta.len() == f.nj + f.nj_ext + 1 && f.ni + f.ni_ext + 1 == f.x.len() && f.nth.len() >= f.nj && f.nj > 0 && f.ni > 0
+    !f.frames.is_empty()
+        && !f.fields.is_empty()
+        && f.x.len() >= 2
+        && f.r_wall.len() == f.x.len()
+        && f.eta.len() == f.nj + f.nj_ext + 1
+        && f.ni + f.ni_ext + 1 == f.x.len()
+        && f.nth.len() >= f.nj
+        && f.nj > 0
+        && f.ni > 0
 }
 
 /// Times of the shared slider: nozzle field frame times (matches `field_every` cadence), else result
@@ -124,12 +134,16 @@ fn eval_field(f: &FieldViz, lay: &Layout, fi: usize, nf: NField) -> Option<Vec<f
             let ux = get("axial velocity")?;
             let uy = get("velocity y");
             let uz = get("velocity z");
-            Some((0..lay.nc).map(|c| {
-                let a = ux.get(c);
-                let b = uy.map_or(0.0, |q| q.get(c));
-                let d = uz.map_or(0.0, |q| q.get(c));
-                (a * a + b * b + d * d).sqrt()
-            }).collect())
+            Some(
+                (0..lay.nc)
+                    .map(|c| {
+                        let a = ux.get(c);
+                        let b = uy.map_or(0.0, |q| q.get(c));
+                        let d = uz.map_or(0.0, |q| q.get(c));
+                        (a * a + b * b + d * d).sqrt()
+                    })
+                    .collect(),
+            )
         }
         NField::Ur | NField::Utheta => {
             let uy = get("velocity y")?;
@@ -156,7 +170,9 @@ fn eval_field(f: &FieldViz, lay: &Layout, fi: usize, nf: NField) -> Option<Vec<f
             let rho = get("density")?;
             let mut out = vec![0.0f32; lay.nc];
             let xc = |i: usize| 0.5 * (f.x[i] + f.x[i + 1]) as f64;
-            let rc = |i: usize, j: usize| 0.5 * (f.eta[j] + f.eta[j + 1]) as f64 * 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64;
+            let rc = |i: usize, j: usize| {
+                0.5 * (f.eta[j] + f.eta[j + 1]) as f64 * 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64
+            };
             for i in 0..f.ni + f.ni_ext {
                 let nr = Layout::rings(f, i);
                 for j in 0..nr {
@@ -199,24 +215,29 @@ fn eval_field(f: &FieldViz, lay: &Layout, fi: usize, nf: NField) -> Option<Vec<f
             if (nf == NField::P0 && p.is_none()) || (nf == NField::T0 && t.is_none()) {
                 return None;
             }
-            Some((0..lay.nc).map(|c| {
-                let m = (mach.get(c) as f64).max(0.0);
-                let pv = p.map_or(0.0, |q| q.get(c) as f64);
-                let tv = t.map_or(0.0, |q| q.get(c) as f64);
-                let gamma = if let (Some(rq), Some(uxq)) = (rho, ux) && m > 1e-3 && pv > 0.0 {
-                    let u2 = (uxq.get(c) as f64).powi(2) + uy.map_or(0.0, |q| q.get(c) as f64).powi(2) + uz.map_or(0.0, |q| q.get(c) as f64).powi(2);
-                    let a2 = u2 / (m * m);
-                    (rq.get(c) as f64 * a2 / pv).clamp(1.05, 1.67)
-                } else {
-                    1.4
-                };
-                let tau = 1.0 + 0.5 * (gamma - 1.0) * m * m;
-                if nf == NField::T0 {
-                    (tv * tau) as f32
-                } else {
-                    (pv * tau.powf(gamma / (gamma - 1.0))) as f32
-                }
-            }).collect())
+            Some(
+                (0..lay.nc)
+                    .map(|c| {
+                        let m = (mach.get(c) as f64).max(0.0);
+                        let pv = p.map_or(0.0, |q| q.get(c) as f64);
+                        let tv = t.map_or(0.0, |q| q.get(c) as f64);
+                        let gamma = if let (Some(rq), Some(uxq)) = (rho, ux)
+                            && m > 1e-3
+                            && pv > 0.0
+                        {
+                            let u2 = (uxq.get(c) as f64).powi(2)
+                                + uy.map_or(0.0, |q| q.get(c) as f64).powi(2)
+                                + uz.map_or(0.0, |q| q.get(c) as f64).powi(2);
+                            let a2 = u2 / (m * m);
+                            (rq.get(c) as f64 * a2 / pv).clamp(1.05, 1.67)
+                        } else {
+                            1.4
+                        };
+                        let tau = 1.0 + 0.5 * (gamma - 1.0) * m * m;
+                        if nf == NField::T0 { (tv * tau) as f32 } else { (pv * tau.powf(gamma / (gamma - 1.0))) as f32 }
+                    })
+                    .collect(),
+            )
         }
     }
 }
@@ -231,7 +252,12 @@ fn range_from_vals(vals: &[f32], signed: bool, full: bool) -> (f32, f32) {
             let at = |p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
             let (lo, hi) = (at(0.005), at(0.995));
             if hi - lo >= 1e-12 * lo.abs().max(hi.abs()).max(1e-30) {
-                return if signed { let m = lo.abs().max(hi.abs()); (-m, m) } else { (lo, hi) };
+                return if signed {
+                    let m = lo.abs().max(hi.abs());
+                    (-m, m)
+                } else {
+                    (lo, hi)
+                };
             }
         }
     }
@@ -448,7 +474,13 @@ impl NozzleView {
 
     /// Defaults for a result shown for the first time: Mach number.
     fn ensure_init(&mut self, case: usize, r: &CaseResult) {
-        let key = (case, r.nozzle_fields.as_ptr() as usize, r.nozzle_fields.len(), r.curves.as_ptr() as usize, r.curves.len());
+        let key = (
+            case,
+            r.nozzle_fields.as_ptr() as usize,
+            r.nozzle_fields.len(),
+            r.curves.as_ptr() as usize,
+            r.curves.len(),
+        );
         if self.init == Some(key) {
             return;
         }
@@ -472,7 +504,9 @@ impl NozzleView {
         let lay = Layout::new(f);
         let signed = nf.signed(f);
         let rg = match frame {
-            Some(fi) => eval_field(f, &lay, fi, nf).map(|v| range_from_vals(&v, signed, self.full)).unwrap_or((0.0, 1.0)),
+            Some(fi) => {
+                eval_field(f, &lay, fi, nf).map(|v| range_from_vals(&v, signed, self.full)).unwrap_or((0.0, 1.0))
+            }
             None => {
                 let nframes = f.frames.len();
                 let step = (nframes / 24).max(1);
@@ -483,7 +517,8 @@ impl NozzleView {
                         sample.extend(v.into_iter().step_by(s).filter(|x| x.is_finite()));
                     }
                 }
-                if nframes > 1 && !(nframes - 1).is_multiple_of(step)
+                if nframes > 1
+                    && !(nframes - 1).is_multiple_of(step)
                     && let Some(v) = eval_field(f, &lay, nframes - 1, nf)
                 {
                     let s = (v.len() / 20_000).max(1);
@@ -548,7 +583,11 @@ impl NozzleView {
                     }
                 });
         }
-        let derived: Vec<NField> = [NField::Speed, NField::Ur, NField::Utheta, NField::Schlieren, NField::P0, NField::T0].into_iter().filter(|d| d.available(f)).collect();
+        let derived: Vec<NField> =
+            [NField::Speed, NField::Ur, NField::Utheta, NField::Schlieren, NField::P0, NField::T0]
+                .into_iter()
+                .filter(|d| d.available(f))
+                .collect();
         if !derived.is_empty() {
             ui.label(RichText::new("Derived").small().weak());
             for d in derived {
@@ -569,7 +608,18 @@ impl NozzleView {
             ui.label(RichText::new("Nozzle").strong());
             for i in ids {
                 let f = &r.nozzle_fields[i];
-                if ui.radio(self.domain == i, &f.comp).on_hover_text(format!("{} grid {} × {} cells{}, {} frames", if f.dim3 { "3D" } else { "axisymmetric" }, f.ni, f.nj, if f.ni_ext > 0 { " + external region" } else { "" }, f.frames.len())).clicked() {
+                if ui
+                    .radio(self.domain == i, &f.comp)
+                    .on_hover_text(format!(
+                        "{} grid {} × {} cells{}, {} frames",
+                        if f.dim3 { "3D" } else { "axisymmetric" },
+                        f.ni,
+                        f.nj,
+                        if f.ni_ext > 0 { " + external region" } else { "" },
+                        f.frames.len()
+                    ))
+                    .clicked()
+                {
                     self.domain = i;
                     self.cam.fitted = false;
                 }
@@ -585,7 +635,13 @@ impl NozzleView {
         let Some(f) = self.dom(r).cloned() else {
             if has_curves(r) {
                 ui.label(RichText::new("Quasi-1D Nozzle").strong());
-                ui.label(RichText::new("Showing 1D axial profiles and performance metrics from the steady / quasi-1D nozzle solution.").small().weak());
+                ui.label(
+                    RichText::new(
+                        "Showing 1D axial profiles and performance metrics from the steady / quasi-1D nozzle solution.",
+                    )
+                    .small()
+                    .weak(),
+                );
             }
             return;
         };
@@ -616,7 +672,11 @@ impl NozzleView {
                 }
             });
         });
-        if ui.checkbox(&mut self.log_color, "logarithmic color scale").on_hover_text("Logarithmic color mapping for positive fields (pressure, density, schlieren)").changed() {
+        if ui
+            .checkbox(&mut self.log_color, "logarithmic color scale")
+            .on_hover_text("Logarithmic color mapping for positive fields (pressure, density, schlieren)")
+            .changed()
+        {
             self.scale.log_scale = self.log_color;
         }
         if ui.checkbox(&mut self.fixed, "one color scale for the whole run").changed() {
@@ -624,10 +684,15 @@ impl NozzleView {
             self.scale.manual = false;
         }
         ui.checkbox(&mut self.full, "full min–max color range").on_hover_text("Off: 0.5 … 99.5 % of the cell values (a few floor-limited cells do not set the scale; values beyond are clamped)");
-        if ui.checkbox(&mut self.equal, "equal scale of x and y").on_hover_text("Off: the plane fills the area (a long nozzle is stretched across)").changed() {
+        if ui
+            .checkbox(&mut self.equal, "equal scale of x and y")
+            .on_hover_text("Off: the plane fills the area (a long nozzle is stretched across)")
+            .changed()
+        {
             self.cam.fitted = false;
         }
-        ui.checkbox(&mut self.show_sonic, "sonic line (M = 1) & shock marker").on_hover_text("Overlay the Mach = 1 contour and detected normal-shock station on the 2D meridional view");
+        ui.checkbox(&mut self.show_sonic, "sonic line (M = 1) & shock marker")
+            .on_hover_text("Overlay the Mach = 1 contour and detected normal-shock station on the 2D meridional view");
         if f.dim3 {
             ui.separator();
             ui.label(RichText::new("Slice").strong());
@@ -635,13 +700,15 @@ impl NozzleView {
                 if ui.selectable_value(&mut self.slice_mode, SliceMode::Meridional, "Meridional (x–r)").changed() {
                     self.cam.fitted = false;
                 }
-                if ui.selectable_value(&mut self.slice_mode, SliceMode::CrossSection, "Cross-section (r–θ)").changed() {
+                if ui.selectable_value(&mut self.slice_mode, SliceMode::CrossSection, "Cross-section (r–θ)").changed()
+                {
                     self.cam.fitted = false;
                 }
             });
             match self.slice_mode {
                 SliceMode::Meridional => {
-                    ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth")).on_hover_text("Azimuth angle θ of the upper half (lower half is θ + 180°)");
+                    ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth"))
+                        .on_hover_text("Azimuth angle θ of the upper half (lower half is θ + 180°)");
                 }
                 SliceMode::CrossSection => {
                     let x0 = f.x[0] as f64;
@@ -657,7 +724,8 @@ impl NozzleView {
         ui.separator();
         ui.checkbox(&mut self.show_profiles, "1D axial profiles & KPIs");
         if self.show_profiles {
-            ui.checkbox(&mut self.wall_profile, "include wall profile in 1D plots").on_hover_text("Overlay wall-ring (r = r_wall) values alongside centerline values in live 1D profiles");
+            ui.checkbox(&mut self.wall_profile, "include wall profile in 1D plots")
+                .on_hover_text("Overlay wall-ring (r = r_wall) values alongside centerline values in live 1D profiles");
         }
     }
 
@@ -704,11 +772,14 @@ impl NozzleView {
                         if f.dim3 {
                             ui.add(egui::Slider::new(&mut self.az_deg, 0.0..=360.0).suffix("°").text("azimuth"));
                         }
-                        egui::ComboBox::from_id_salt("noz3_field").selected_text(self.field.name(&f)).width(150.0).show_ui(ui, |ui| {
-                            for nf in Self::all_fields(&f) {
-                                ui.selectable_value(&mut self.field, nf, nf.name(&f));
-                            }
-                        });
+                        egui::ComboBox::from_id_salt("noz3_field")
+                            .selected_text(self.field.name(&f))
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for nf in Self::all_fields(&f) {
+                                    ui.selectable_value(&mut self.field, nf, nf.name(&f));
+                                }
+                            });
                     }
                 }
             });
@@ -727,7 +798,12 @@ impl NozzleView {
         let fi = frame_at(&f, t);
         let fr = &f.frames[fi];
         let Some(vals) = eval_field(&f, &lay, fi, field) else {
-            viewkit::empty_state(ui, ui_icons::WARNING, "Nozzle field grid mismatch", "The stored frames for this nozzle do not match its grid dimensions.");
+            viewkit::empty_state(
+                ui,
+                ui_icons::WARNING,
+                "Nozzle field grid mismatch",
+                "The stored frames for this nozzle do not match its grid dimensions.",
+            );
             return;
         };
         let u_field = UnitSel::get(ui.ctx(), &field.unit(&f));
@@ -745,7 +821,11 @@ impl NozzleView {
             let b = u_field.v(auto_hi as f64) as f32;
             if a <= b { (a, b) } else { (b, a) }
         };
-        let (lo_d, hi_d) = if self.scale.manual && self.scale.min.is_finite() && self.scale.max.is_finite() && self.scale.min < self.scale.max {
+        let (lo_d, hi_d) = if self.scale.manual
+            && self.scale.min.is_finite()
+            && self.scale.max.is_finite()
+            && self.scale.min < self.scale.max
+        {
             (self.scale.min as f32, self.scale.max as f32)
         } else {
             (disp_auto_lo, disp_auto_hi)
@@ -780,23 +860,33 @@ impl NozzleView {
                 self.cam.fitted = false;
             }
             let x_station_m = f.x[0] as f64 + self.slice_x * (*f.x.last().unwrap() as f64 - f.x[0] as f64);
-            ui.label(RichText::new(format!(
-                "{} — {} [{}], t = {}, throat r = {} {}{}",
-                f.comp,
-                field.name(&f),
-                u_field.shown,
-                viewkit::fmt_time(fr.t),
-                fmt2(u_len.v(f.r_throat as f64)),
-                u_len.shown,
-                if f.dim3 {
-                    match self.slice_mode {
-                        SliceMode::Meridional => format!("  (3D: θ = {}° / {}°)", fmt2(self.az_deg), fmt2((self.az_deg + 180.0).rem_euclid(360.0))),
-                        SliceMode::CrossSection => format!("  (3D: cross-section at x = {} {})", fmt2(u_len.v(x_station_m)), u_len.shown),
+            ui.label(
+                RichText::new(format!(
+                    "{} — {} [{}], t = {}, throat r = {} {}{}",
+                    f.comp,
+                    field.name(&f),
+                    u_field.shown,
+                    viewkit::fmt_time(fr.t),
+                    fmt2(u_len.v(f.r_throat as f64)),
+                    u_len.shown,
+                    if f.dim3 {
+                        match self.slice_mode {
+                            SliceMode::Meridional => format!(
+                                "  (3D: θ = {}° / {}°)",
+                                fmt2(self.az_deg),
+                                fmt2((self.az_deg + 180.0).rem_euclid(360.0))
+                            ),
+                            SliceMode::CrossSection => {
+                                format!("  (3D: cross-section at x = {} {})", fmt2(u_len.v(x_station_m)), u_len.shown)
+                            }
+                        }
+                    } else {
+                        "  (axisymmetric)".into()
                     }
-                } else {
-                    "  (axisymmetric)".into()
-                }
-            )).small().weak());
+                ))
+                .small()
+                .weak(),
+            );
         });
 
         let has_prof = self.show_profiles;
@@ -814,11 +904,13 @@ impl NozzleView {
             let x0 = f.x[0] as f64;
             let x1 = *f.x.last().unwrap() as f64;
             let x_target = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
-            let i = (0..f.ni + f.ni_ext).min_by(|a, b| {
-                let ca = 0.5 * (f.x[*a] + f.x[*a + 1]) as f64;
-                let cb = 0.5 * (f.x[*b] + f.x[*b + 1]) as f64;
-                (ca - x_target).abs().partial_cmp(&(cb - x_target).abs()).unwrap_or(std::cmp::Ordering::Equal)
-            }).unwrap_or(0);
+            let i = (0..f.ni + f.ni_ext)
+                .min_by(|a, b| {
+                    let ca = 0.5 * (f.x[*a] + f.x[*a + 1]) as f64;
+                    let cb = 0.5 * (f.x[*b] + f.x[*b + 1]) as f64;
+                    (ca - x_target).abs().partial_cmp(&(cb - x_target).abs()).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or(0);
             let nr = Layout::rings(&f, i);
             let rw = 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64;
             let r_max = (f.eta[nr] as f64 * rw).max(1e-9);
@@ -828,7 +920,12 @@ impl NozzleView {
             let plane = Rect::from_min_size(rect.min + self.cam.pan, Vec2::splat(cw * self.cam.zoom));
             let center = plane.center();
             let rad_px = 0.5 * plane.width();
-            let to_pt = |r: f64, th: f64| Pos2::new(center.x + (r / r_max * th.cos()) as f32 * rad_px, center.y - (r / r_max * th.sin()) as f32 * rad_px);
+            let to_pt = |r: f64, th: f64| {
+                Pos2::new(
+                    center.x + (r / r_max * th.cos()) as f32 * rad_px,
+                    center.y - (r / r_max * th.sin()) as f32 * rad_px,
+                )
+            };
             let mut mesh = egui::Mesh::default();
             for j in 0..nr {
                 let (ra, rb) = (f.eta[j] as f64 * rw, f.eta[j + 1] as f64 * rw);
@@ -900,7 +997,8 @@ impl NozzleView {
             let cp = painter.with_clip_rect(rect);
             let plane = Rect::from_min_size(rect.min + self.cam.pan, Vec2::new(cw, ch) * self.cam.zoom);
             let (sx, sy) = (plane.width() as f64 / wx, plane.height() as f64 / wy);
-            let to_screen = |x: f64, y: f64| Pos2::new(plane.left() + ((x - x0) * sx) as f32, plane.center().y - (y * sy) as f32);
+            let to_screen =
+                |x: f64, y: f64| Pos2::new(plane.left() + ((x - x0) * sx) as f32, plane.center().y - (y * sy) as f32);
 
             let mut mesh = egui::Mesh::default();
             for i in 0..f.ni + f.ni_ext {
@@ -952,7 +1050,8 @@ impl NozzleView {
                             let rc0 = 0.5 * (f.r_wall[i] + f.r_wall[i + 1]) as f64 * em;
                             let rc1 = 0.5 * (f.r_wall[i + 1] + f.r_wall[i + 2]) as f64 * em;
                             // Detect shock on centerline (supersonic -> subsonic jump downstream of throat)
-                            if upper && j == 0 && shock_x.is_none() && xc0 > f.x_throat as f64 && m0 > 1.15 && m1 < 0.95 {
+                            if upper && j == 0 && shock_x.is_none() && xc0 > f.x_throat as f64 && m0 > 1.15 && m1 < 0.95
+                            {
                                 let frac = ((1.0 - m0) / (m1 - m0)).clamp(0.0, 1.0);
                                 shock_x = Some(xc0 + frac * (xc1 - xc0));
                             }
@@ -969,8 +1068,14 @@ impl NozzleView {
                                     cp.line_segment([pp, pt], Stroke::new(1.6, sonic_col));
                                 } else {
                                     // Draw a tiny transverse tick across the ring
-                                    let p_lo = to_screen(xs_p, sgn * (f.eta[j] as f64) * (rc0 + frac * (rc1 - rc0)) / em.max(1e-6));
-                                    let p_hi = to_screen(xs_p, sgn * (f.eta[j + 1] as f64) * (rc0 + frac * (rc1 - rc0)) / em.max(1e-6));
+                                    let p_lo = to_screen(
+                                        xs_p,
+                                        sgn * (f.eta[j] as f64) * (rc0 + frac * (rc1 - rc0)) / em.max(1e-6),
+                                    );
+                                    let p_hi = to_screen(
+                                        xs_p,
+                                        sgn * (f.eta[j + 1] as f64) * (rc0 + frac * (rc1 - rc0)) / em.max(1e-6),
+                                    );
                                     cp.line_segment([p_lo, p_hi], Stroke::new(3.2, sonic_halo));
                                     cp.line_segment([p_lo, p_hi], Stroke::new(1.6, sonic_col));
                                 }
@@ -987,7 +1092,12 @@ impl NozzleView {
                     let pos = Pos2::new(sp.x - g.size().x * 0.5, sp.y - g.size().y - 8.0);
                     let pill = Rect::from_min_size(pos - Vec2::new(4.0, 2.0), g.size() + Vec2::new(8.0, 4.0));
                     cp.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                    cp.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+                    cp.rect_stroke(
+                        pill,
+                        CornerRadius::same(theme::R_SM),
+                        Stroke::new(1.0, theme::popover_stroke(dark)),
+                        StrokeKind::Inside,
+                    );
                     cp.galley(pos, g, tc);
                 }
                 // Check stored shock position metric/channel fallback
@@ -995,7 +1105,9 @@ impl NozzleView {
                 let shock_x = shock_x.or_else(|| {
                     r.metrics
                         .iter()
-                        .find(|m| (m.0 == f.comp || m.0 == base_comp) && m.1.contains("shock position") && m.2.is_finite())
+                        .find(|m| {
+                            (m.0 == f.comp || m.0 == base_comp) && m.1.contains("shock position") && m.2.is_finite()
+                        })
                         .map(|m| f.x_throat as f64 + m.2)
                 });
                 if let Some(sx_m) = shock_x
@@ -1003,7 +1115,8 @@ impl NozzleView {
                     && sx_m <= x1
                 {
                     let rw_s = {
-                        let i = f.x.partition_point(|x| (*x as f64) <= sx_m).saturating_sub(1).min(f.ni.saturating_sub(1));
+                        let i =
+                            f.x.partition_point(|x| (*x as f64) <= sx_m).saturating_sub(1).min(f.ni.saturating_sub(1));
                         let frac = ((sx_m - f.x[i] as f64) / (f.x[i + 1] - f.x[i]).max(1e-12) as f64).clamp(0.0, 1.0);
                         f.r_wall[i] as f64 + frac * (f.r_wall[i + 1] - f.r_wall[i]) as f64
                     };
@@ -1011,11 +1124,20 @@ impl NozzleView {
                     let p_top = to_screen(sx_m, rw_s);
                     let p_bot = to_screen(sx_m, -rw_s);
                     cp.line_segment([p_top, p_bot], Stroke::new(2.0, sc));
-                    let g = cp.layout_no_wrap(format!("shock ({} {})", fmt2(u_len.v(sx_m)), u_len.shown), FontId::proportional(theme::FONT_MIN), sc);
+                    let g = cp.layout_no_wrap(
+                        format!("shock ({} {})", fmt2(u_len.v(sx_m)), u_len.shown),
+                        FontId::proportional(theme::FONT_MIN),
+                        sc,
+                    );
                     let pos = Pos2::new(p_bot.x + 4.0, p_bot.y + 4.0);
                     let pill = Rect::from_min_size(pos - Vec2::new(4.0, 2.0), g.size() + Vec2::new(8.0, 4.0));
                     cp.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                    cp.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, sc.gamma_multiply(0.6)), StrokeKind::Inside);
+                    cp.rect_stroke(
+                        pill,
+                        CornerRadius::same(theme::R_SM),
+                        Stroke::new(1.0, sc.gamma_multiply(0.6)),
+                        StrokeKind::Inside,
+                    );
                     cp.galley(pos, g, sc);
                 }
             }
@@ -1032,12 +1154,35 @@ impl NozzleView {
                 let lpos = to_screen(xe, top) + Vec2::new(6.0, 4.0);
                 let pill = Rect::from_min_size(lpos - Vec2::new(4.0, 2.0), g.size() + Vec2::new(8.0, 4.0));
                 cp.rect_filled(pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                cp.rect_stroke(pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+                cp.rect_stroke(
+                    pill,
+                    CornerRadius::same(theme::R_SM),
+                    Stroke::new(1.0, theme::popover_stroke(dark)),
+                    StrokeKind::Inside,
+                );
                 cp.galley(lpos, g, base_c);
             }
-            cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} {}", fmt2(u_len.v(x0)), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
-            cp.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} {}", fmt2(u_len.v(x1)), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
-            cp.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("r = {} {}", fmt2(u_len.v(hh)), u_len.shown), FontId::proportional(theme::FONT_MIN), tc);
+            cp.text(
+                plane.left_bottom() + Vec2::new(0.0, 4.0),
+                Align2::LEFT_TOP,
+                format!("x = {} {}", fmt2(u_len.v(x0)), u_len.shown),
+                FontId::proportional(theme::FONT_MIN),
+                tc,
+            );
+            cp.text(
+                plane.right_bottom() + Vec2::new(0.0, 4.0),
+                Align2::RIGHT_TOP,
+                format!("{} {}", fmt2(u_len.v(x1)), u_len.shown),
+                FontId::proportional(theme::FONT_MIN),
+                tc,
+            );
+            cp.text(
+                plane.left_top() + Vec2::new(-4.0, 0.0),
+                Align2::RIGHT_TOP,
+                format!("r = {} {}", fmt2(u_len.v(hh)), u_len.shown),
+                FontId::proportional(theme::FONT_MIN),
+                tc,
+            );
 
             if let Some(p) = resp.hover_pos().filter(|p| rect.contains(*p) && plane.contains(*p)) {
                 let xw = x0 + ((p.x - plane.left()) as f64) / sx;
@@ -1080,11 +1225,7 @@ impl NozzleView {
         } else {
             format!("{} [{}]", field.name(&f), u_field.shown)
         };
-        let (leg_lo, leg_hi) = if log_scale {
-            (10f32.powf(c_lo), 10f32.powf(c_hi))
-        } else {
-            (lo_d, hi_d)
-        };
+        let (leg_lo, leg_hi) = if log_scale { (10f32.powf(c_lo), 10f32.powf(c_hi)) } else { (lo_d, hi_d) };
         if viewkit::legend_interactive(
             ui,
             &painter,
@@ -1109,11 +1250,20 @@ impl NozzleView {
 
     /// Quasi-1D nozzle view: KPI summary strip + 1D axial profile plots.
     fn show_quasi_1d(&mut self, ui: &mut egui::Ui, r: &CaseResult, t: f64) {
-        let comp = r.curves.iter().find(|c| c.domain == CurveDomain::Nozzle).map(|c| c.comp.clone()).unwrap_or_default();
+        let comp =
+            r.curves.iter().find(|c| c.domain == CurveDomain::Nozzle).map(|c| c.comp.clone()).unwrap_or_default();
         self.profiles_and_kpis(ui, r, None, &comp, t, ui.available_height());
     }
 
-    fn profiles_and_kpis(&mut self, ui: &mut egui::Ui, r: &CaseResult, fv: Option<(&FieldViz, usize, &Layout)>, comp: &str, t: f64, h: f32) {
+    fn profiles_and_kpis(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: &CaseResult,
+        fv: Option<(&FieldViz, usize, &Layout)>,
+        comp: &str,
+        t: f64,
+        h: f32,
+    ) {
         let dark = ui.visuals().dark_mode;
         let base_comp = comp.split(" (").next().unwrap_or(comp);
         let chan_val = |name: &str| -> Option<(f64, String)> {
@@ -1138,112 +1288,196 @@ impl NozzleView {
         };
         let kpis = [
             ("Thrust", chan_val("thrust").or_else(|| metric_val(&["thrust (final", "thrust"]))),
-            ("Isp", chan_val("specific impulse").or_else(|| metric_val(&["specific impulse", "Isp (back pressure)", "Isp (vacuum)"]))),
+            (
+                "Isp",
+                chan_val("specific impulse")
+                    .or_else(|| metric_val(&["specific impulse", "Isp (back pressure)", "Isp (vacuum)"])),
+            ),
             ("c*", chan_val("characteristic velocity c*").or_else(|| metric_val(&["characteristic velocity", "c*"]))),
-            ("C_F", chan_val("thrust coefficient").or_else(|| metric_val(&["thrust coefficient", "C_F (back pressure)", "C_F (vacuum)"]))),
+            (
+                "C_F",
+                chan_val("thrust coefficient")
+                    .or_else(|| metric_val(&["thrust coefficient", "C_F (back pressure)", "C_F (vacuum)"])),
+            ),
             ("Shock x", chan_val("shock position (from throat)").or_else(|| metric_val(&["shock position"]))),
         ];
-        egui::ScrollArea::vertical().id_salt("nozzle_prof_scroll").max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-            if kpis.iter().any(|(_, v)| v.is_some()) {
-                ui.horizontal_wrapped(|ui| {
-                    for (label, val) in &kpis {
-                        if let Some((v, u)) = val {
-                            let sel = UnitSel::get(ui.ctx(), u);
-                            let txt = if sel.shown.is_empty() || sel.shown == "-" { fmt2(sel.v(*v)) } else { format!("{} {}", fmt2(sel.v(*v)), sel.shown) };
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(*label).small().weak());
-                                    ui.label(RichText::new(txt).strong());
+        egui::ScrollArea::vertical().id_salt("nozzle_prof_scroll").max_height(h).auto_shrink([false, false]).show(
+            ui,
+            |ui| {
+                if kpis.iter().any(|(_, v)| v.is_some()) {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, val) in &kpis {
+                            if let Some((v, u)) = val {
+                                let sel = UnitSel::get(ui.ctx(), u);
+                                let txt = if sel.shown.is_empty() || sel.shown == "-" {
+                                    fmt2(sel.v(*v))
+                                } else {
+                                    format!("{} {}", fmt2(sel.v(*v)), sel.shown)
+                                };
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(*label).small().weak());
+                                        ui.label(RichText::new(txt).strong());
+                                    });
                                 });
-                            });
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            let mut curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Nozzle).collect();
-            // fallback live axial centerline (and optional wall) profiles from FieldViz if no CurveDomain::Nozzle curves were stored
-            let mut live_curves: Vec<Curve> = vec![];
-            if curves.is_empty()
-                && let Some((f, fi, lay)) = fv
-            {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.wall_profile, "Wall profile").on_hover_text("Overlay wall-ring values (r = r_wall) on the 1D axial plots");
-                });
-                let xs: Vec<f64> = (0..f.ni + f.ni_ext).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
-                let xs_wall: Vec<f64> = (0..f.ni).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
-                for (key, nm, unit, log_y) in [("mach", "axis Mach number", "-", false), ("pressure", "axis pressure", "Pa", true), ("temperature", "axis temperature", "K", false)] {
-                    if let Some(idx) = field_named(f, key)
-                        && let Some(q) = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)
-                    {
-                        let y: Vec<f64> = (0..f.ni + f.ni_ext).map(|i| q.get(lay.cell_az(f, i, 0, self.az_deg, true)) as f64).collect();
-                        live_curves.push(Curve { comp: f.comp.clone(), name: nm.into(), x_name: "x from nozzle inlet".into(), x_unit: "m".into(), unit: unit.into(), x: xs.clone(), y, log_x: false, log_y, domain: CurveDomain::Nozzle });
-                        if self.wall_profile && f.nj > 1 {
-                            let yw: Vec<f64> = (0..f.ni).map(|i| q.get(lay.cell_az(f, i, f.nj - 1, self.az_deg, true)) as f64).collect();
-                            live_curves.push(Curve { comp: f.comp.clone(), name: nm.replace("axis ", "wall "), x_name: "x from nozzle inlet".into(), x_unit: "m".into(), unit: unit.into(), x: xs_wall.clone(), y: yw, log_x: false, log_y, domain: CurveDomain::Nozzle });
-                        }
-                    }
-                }
-            }
-            let src: Vec<&Curve> = if curves.is_empty() { live_curves.iter().collect() } else { curves.drain(..).collect() };
-            if src.is_empty() {
-                return;
-            }
-            // group by (y unit, log_y)
-            let mut groups: Vec<(String, bool)> = vec![];
-            for c in &src {
-                let g = (c.unit.clone(), c.log_y);
-                if !groups.contains(&g) {
-                    groups.push(g);
-                }
-            }
-            let avail = (ui.available_width() - 8.0).max(200.0);
-            let cols = ((avail / 300.0).floor() as usize).clamp(1, groups.len().min(3));
-            let gap = ui.spacing().item_spacing.x;
-            let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
-            let ph = if fv.is_some() { 160.0 } else { 240.0 };
-            let link = egui::Id::unique(("noz_axial_link", comp));
-            for row in groups.chunks(cols) {
-                ui.horizontal_top(|ui| {
-                    for (unit, log_y) in row {
-                        let members: Vec<&Curve> = src.iter().copied().filter(|c| &c.unit == unit && c.log_y == *log_y).collect();
-                        let ynat = if unit == "-" { "" } else { unit.as_str() };
-                        let (xs, ys) = (UnitSel::get(ui.ctx(), "m"), UnitSel::get(ui.ctx(), ynat));
-                        let ly = *log_y;
-                        let mut plot = viewkit::with_legend(ui, viewkit::plot(("noz_prof", unit, ly, &xs.shown, &ys.shown)).width(w).height(ph).link_axis(link, [true, false]));
-                        if ly {
-                            let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
-                            plot = plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| viewkit::log_tick(m.value));
-                        }
-                        let resp = plot.show(ui, |pu| {
-                            let mut hv = Hover::begin_scaled(pu, Some(link), [true, !ly]);
-                            for (ci, c) in members.iter().enumerate() {
-                                let pts: Vec<[f64; 2]> = c
-                                    .x
-                                    .iter()
-                                    .zip(&c.y)
-                                    .filter_map(|(x, y)| {
-                                        if !x.is_finite() || !y.is_finite() {
-                                            return None;
-                                        }
-                                        let yv = ys.v(*y);
-                                        if ly && !(yv > 0.0) {
-                                            return None;
-                                        }
-                                        Some([xs.v(*x), if ly { yv.log10() } else { yv }])
-                                    })
-                                    .collect();
-                                hv.line(pu, format!("{} ({})", c.name, c.comp), viewkit::pal_for(ci, dark), 1.8, LineStyle::Solid, &ys.shown, pts);
                             }
-                            hv
-                        });
-                        resp.inner.paint_with(ui, &resp.transform, "x", &xs.shown, &|x| x, &move |y| if ly { 10f64.powf(y) } else { y });
-                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("x from inlet", "m")), Some((if unit == "-" { "Mach / ratio" } else if ly { "log scale" } else { "" }, ynat)));
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                let mut curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Nozzle).collect();
+                // fallback live axial centerline (and optional wall) profiles from FieldViz if no CurveDomain::Nozzle curves were stored
+                let mut live_curves: Vec<Curve> = vec![];
+                if curves.is_empty()
+                    && let Some((f, fi, lay)) = fv
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.wall_profile, "Wall profile")
+                            .on_hover_text("Overlay wall-ring values (r = r_wall) on the 1D axial plots");
+                    });
+                    let xs: Vec<f64> =
+                        (0..f.ni + f.ni_ext).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
+                    let xs_wall: Vec<f64> =
+                        (0..f.ni).map(|i| 0.5 * (f.x[i] + f.x[i + 1]) as f64 - f.x[0] as f64).collect();
+                    for (key, nm, unit, log_y) in [
+                        ("mach", "axis Mach number", "-", false),
+                        ("pressure", "axis pressure", "Pa", true),
+                        ("temperature", "axis temperature", "K", false),
+                    ] {
+                        if let Some(idx) = field_named(f, key)
+                            && let Some(q) = f.frames[fi].v.get(idx).filter(|q| q.len() == lay.nc)
+                        {
+                            let y: Vec<f64> = (0..f.ni + f.ni_ext)
+                                .map(|i| q.get(lay.cell_az(f, i, 0, self.az_deg, true)) as f64)
+                                .collect();
+                            live_curves.push(Curve {
+                                comp: f.comp.clone(),
+                                name: nm.into(),
+                                x_name: "x from nozzle inlet".into(),
+                                x_unit: "m".into(),
+                                unit: unit.into(),
+                                x: xs.clone(),
+                                y,
+                                log_x: false,
+                                log_y,
+                                domain: CurveDomain::Nozzle,
+                            });
+                            if self.wall_profile && f.nj > 1 {
+                                let yw: Vec<f64> = (0..f.ni)
+                                    .map(|i| q.get(lay.cell_az(f, i, f.nj - 1, self.az_deg, true)) as f64)
+                                    .collect();
+                                live_curves.push(Curve {
+                                    comp: f.comp.clone(),
+                                    name: nm.replace("axis ", "wall "),
+                                    x_name: "x from nozzle inlet".into(),
+                                    x_unit: "m".into(),
+                                    unit: unit.into(),
+                                    x: xs_wall.clone(),
+                                    y: yw,
+                                    log_x: false,
+                                    log_y,
+                                    domain: CurveDomain::Nozzle,
+                                });
+                            }
+                        }
                     }
-                });
-                ui.add_space(4.0);
-            }
-        });
+                }
+                let src: Vec<&Curve> =
+                    if curves.is_empty() { live_curves.iter().collect() } else { curves.drain(..).collect() };
+                if src.is_empty() {
+                    return;
+                }
+                // group by (y unit, log_y)
+                let mut groups: Vec<(String, bool)> = vec![];
+                for c in &src {
+                    let g = (c.unit.clone(), c.log_y);
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                }
+                let avail = (ui.available_width() - 8.0).max(200.0);
+                let cols = ((avail / 300.0).floor() as usize).clamp(1, groups.len().min(3));
+                let gap = ui.spacing().item_spacing.x;
+                let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+                let ph = if fv.is_some() { 160.0 } else { 240.0 };
+                let link = egui::Id::unique(("noz_axial_link", comp));
+                for row in groups.chunks(cols) {
+                    ui.horizontal_top(|ui| {
+                        for (unit, log_y) in row {
+                            let members: Vec<&Curve> =
+                                src.iter().copied().filter(|c| &c.unit == unit && c.log_y == *log_y).collect();
+                            let ynat = if unit == "-" { "" } else { unit.as_str() };
+                            let (xs, ys) = (UnitSel::get(ui.ctx(), "m"), UnitSel::get(ui.ctx(), ynat));
+                            let ly = *log_y;
+                            let mut plot = viewkit::with_legend(
+                                ui,
+                                viewkit::plot(("noz_prof", unit, ly, &xs.shown, &ys.shown))
+                                    .width(w)
+                                    .height(ph)
+                                    .link_axis(link, [true, false]),
+                            );
+                            if ly {
+                                let spacer = |i: egui_plot::GridInput| {
+                                    if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] }
+                                };
+                                plot = plot
+                                    .y_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
+                                    .y_axis_formatter(|m, _| viewkit::log_tick(m.value));
+                            }
+                            let resp = plot.show(ui, |pu| {
+                                let mut hv = Hover::begin_scaled(pu, Some(link), [true, !ly]);
+                                for (ci, c) in members.iter().enumerate() {
+                                    let pts: Vec<[f64; 2]> =
+                                        c.x.iter()
+                                            .zip(&c.y)
+                                            .filter_map(|(x, y)| {
+                                                if !x.is_finite() || !y.is_finite() {
+                                                    return None;
+                                                }
+                                                let yv = ys.v(*y);
+                                                if ly && !(yv > 0.0) {
+                                                    return None;
+                                                }
+                                                Some([xs.v(*x), if ly { yv.log10() } else { yv }])
+                                            })
+                                            .collect();
+                                    hv.line(
+                                        pu,
+                                        format!("{} ({})", c.name, c.comp),
+                                        viewkit::pal_for(ci, dark),
+                                        1.8,
+                                        LineStyle::Solid,
+                                        &ys.shown,
+                                        pts,
+                                    );
+                                }
+                                hv
+                            });
+                            resp.inner.paint_with(ui, &resp.transform, "x", &xs.shown, &|x| x, &move |y| {
+                                if ly { 10f64.powf(y) } else { y }
+                            });
+                            viewkit::axis_chips(
+                                ui,
+                                &resp.response,
+                                &resp.transform,
+                                Some(("x from inlet", "m")),
+                                Some((
+                                    if unit == "-" {
+                                        "Mach / ratio"
+                                    } else if ly {
+                                        "log scale"
+                                    } else {
+                                        ""
+                                    },
+                                    ynat,
+                                )),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            },
+        );
     }
 
     /// The nozzle for the 3D Animation at the time of `snap`: translucent wall (colored by the wall pressure), the
@@ -1259,7 +1493,8 @@ impl NozzleView {
         let lay = Layout::new(&f);
         let fi = frame_at(&f, snap.t);
         let field = if self.field.available(&f) { self.field } else { NField::Stored(0) };
-        let (plane_ext, full, fixed, log_color, cmap_opt) = (self.plane_ext, self.full, self.fixed, self.log_color, self.cmap);
+        let (plane_ext, full, fixed, log_color, cmap_opt) =
+            (self.plane_ext, self.full, self.fixed, self.log_color, self.cmap);
         let key = Key3 {
             case,
             domain,
@@ -1299,7 +1534,8 @@ impl NozzleView {
                     };
                     let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
                     for i in 0..(if plane_ext { f.ni + f.ni_ext } else { f.ni }) {
-                        let (xa, xb, ra, rb) = (f.x[i] as f64, f.x[i + 1] as f64, f.r_wall[i] as f64, f.r_wall[i + 1] as f64);
+                        let (xa, xb, ra, rb) =
+                            (f.x[i] as f64, f.x[i + 1] as f64, f.r_wall[i] as f64, f.r_wall[i + 1] as f64);
                         for j in 0..Layout::rings(&f, i) {
                             let (ea, eb) = (f.eta[j] as f64, f.eta[j + 1] as f64);
                             for upper in [true, false] {
@@ -1307,7 +1543,11 @@ impl NozzleView {
                                 let mv = if use_log { raw.max(1e-30).log10() } else { raw };
                                 let col = eval_col(((mv - c_lo) / (c_hi - c_lo).max(1e-30)).clamp(0.0, 1.0));
                                 // the external region (plume) is translucent
-                                let col = if i >= f.ni { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 80) } else { col };
+                                let col = if i >= f.ni {
+                                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 80)
+                                } else {
+                                    col
+                                };
                                 let sgn = if upper { 1.0 } else { -1.0 };
                                 let n = v.len() as u32;
                                 for (x, y) in [(xa, ea * ra), (xb, ea * rb), (xb, eb * rb), (xa, eb * ra)] {
@@ -1329,7 +1569,8 @@ impl NozzleView {
             let prange = pfield.map(|p| self.rng(case, &f, p, if fixed { None } else { Some(fi) }));
             let (mut v, mut t, mut c) = (vec![], vec![], vec![]);
             let alpha = if plane3 { 70 } else { 255 };
-            let grey = if wall_p && pf.is_some() { None } else { Some(Color32::from_rgba_unmultiplied(170, 175, 185, alpha)) };
+            let grey =
+                if wall_p && pf.is_some() { None } else { Some(Color32::from_rgba_unmultiplied(170, 175, 185, alpha)) };
             let jw = f.nj - 1;
             let fr = &f.frames[fi];
             for i in 0..=f.ni {
@@ -1401,7 +1642,11 @@ impl NozzleView {
         let line_c = if self.last_dark { Color32::from_gray(215) } else { Color32::from_gray(42) };
         for sgn in [1.0, -1.0] {
             for i in 0..f.ni {
-                out.lines.push((place([f.x[i] as f64, sgn * f.r_wall[i] as f64, 0.0]), place([f.x[i + 1] as f64, sgn * f.r_wall[i + 1] as f64, 0.0]), line_c));
+                out.lines.push((
+                    place([f.x[i] as f64, sgn * f.r_wall[i] as f64, 0.0]),
+                    place([f.x[i + 1] as f64, sgn * f.r_wall[i + 1] as f64, 0.0]),
+                    line_c,
+                ));
             }
         }
         if lo[0].is_finite() {

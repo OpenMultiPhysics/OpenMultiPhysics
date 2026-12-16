@@ -14,8 +14,13 @@
 
 use super::icons::{self, ui as ui_icons, views};
 use super::theme as app_theme;
-use super::viewkit::{self, along, arrow, fmt2, fmt_unit, mix, poly_dist, poly_len, rot, theme, tip, Cam, ColorScaleCfg, QSel, Qty, StatRow, Trace, UnitSel};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
+use super::viewkit::{
+    self, Cam, ColorScaleCfg, QSel, Qty, StatRow, Trace, UnitSel, along, arrow, fmt_unit, fmt2, mix, poly_dist,
+    poly_len, rot, theme, tip,
+};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
+};
 use egui_plot::{Line, LineStyle, PlotPoints, Points};
 use omp::run::{CaseResult, Curve, CurveDomain};
 use omp::thermviz::{ThermGeo, ThermLayout, ThermViz};
@@ -122,7 +127,10 @@ fn ch(r: &CaseResult, g: &ThermGeo, name: &str, k: usize) -> Option<f32> {
 
 fn ch_max(r: &CaseResult, g: &ThermGeo, name: &str) -> f32 {
     let Some(i) = g.ch.iter().find(|x| x.0 == name).map(|x| x.1) else { return 0.0 };
-    r.data.get(i).map(|d| d.iter().fold(0.0f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m }) as f32).unwrap_or(0.0)
+    r.data
+        .get(i)
+        .map(|d| d.iter().fold(0.0f64, |m, v| if v.is_finite() { m.max(v.abs()) } else { m }) as f32)
+        .unwrap_or(0.0)
 }
 
 fn ch_temp_c(r: &CaseResult, g: &ThermGeo, name: &str, k: usize) -> Option<f32> {
@@ -159,12 +167,22 @@ fn pin_c(r: &CaseResult, tv: &ThermViz, g: &ThermGeo, pin: &str, k: usize) -> Op
 
 /// Temperature colormap on 0..1: blue → cyan → green → amber → red.
 fn cm(t: f32) -> Color32 {
-    const S: [(f32, [u8; 3]); 5] = [(0.0, [66, 105, 232]), (0.25, [46, 188, 226]), (0.5, [116, 208, 108]), (0.75, [250, 198, 66]), (1.0, [234, 64, 52])];
+    const S: [(f32, [u8; 3]); 5] = [
+        (0.0, [66, 105, 232]),
+        (0.25, [46, 188, 226]),
+        (0.5, [116, 208, 108]),
+        (0.75, [250, 198, 66]),
+        (1.0, [234, 64, 52]),
+    ];
     let t = t.clamp(0.0, 1.0);
     for w in S.windows(2) {
         if t <= w[1].0 {
             let u = (t - w[0].0) / (w[1].0 - w[0].0);
-            return mix(Color32::from_rgb(w[0].1[0], w[0].1[1], w[0].1[2]), Color32::from_rgb(w[1].1[0], w[1].1[1], w[1].1[2]), u);
+            return mix(
+                Color32::from_rgb(w[0].1[0], w[0].1[1], w[0].1[2]),
+                Color32::from_rgb(w[1].1[0], w[1].1[1], w[1].1[2]),
+                u,
+            );
         }
     }
     Color32::from_rgb(234, 64, 52)
@@ -232,11 +250,28 @@ impl ThermView {
             hi = lo + 5.0;
         }
         lo = lo.min(hi - 5.0);
-        let q_max = l.comps.iter().filter(|g| matches!(g.kind.as_str(), "th_flow" | "th_pump")).map(|g| ch_max(r, g, "flow rate")).fold(0.0, f32::max);
+        let q_max = l
+            .comps
+            .iter()
+            .filter(|g| matches!(g.kind.as_str(), "th_flow" | "th_pump"))
+            .map(|g| ch_max(r, g, "flow rate"))
+            .fold(0.0, f32::max);
         let h_max = l
             .comps
             .iter()
-            .filter(|g| matches!(g.role.as_str(), "conduction" | "convection" | "radiation" | "heat_pipe" | "peltier" | "ref_cond" | "ref_evap" | "ref_ihx"))
+            .filter(|g| {
+                matches!(
+                    g.role.as_str(),
+                    "conduction"
+                        | "convection"
+                        | "radiation"
+                        | "heat_pipe"
+                        | "peltier"
+                        | "ref_cond"
+                        | "ref_evap"
+                        | "ref_ihx"
+                )
+            })
             .map(|g| comp_heat_max(r, g))
             .fold(0.0, f32::max)
             .max(1e-9);
@@ -262,21 +297,37 @@ impl ThermView {
                 self.sel = rings[ri].first().copied();
             } else {
                 let comp_peak = |g: &ThermGeo| -> f32 {
-                    let pin_p = g.pins.iter().filter_map(|p| p.net.and_then(|n| peak.get(n).copied())).fold(f32::NEG_INFINITY, f32::max);
+                    let pin_p = g
+                        .pins
+                        .iter()
+                        .filter_map(|p| p.net.and_then(|n| peak.get(n).copied()))
+                        .fold(f32::NEG_INFINITY, f32::max);
                     if pin_p.is_finite() {
                         return pin_p;
                     }
-                    ["temperature (°C)", "temperature", "hot node temperature", "evaporator temperature", "discharge temperature"]
-                        .iter()
-                        .filter_map(|n| g.ch.iter().find(|x| x.0 == *n))
-                        .filter_map(|(_, idx)| {
-                            let off = if r.channels.get(*idx).is_some_and(|c| c.unit.contains("°C")) { 0.0 } else { -K0 };
-                            r.data.get(*idx).map(|d| d.iter().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, |m, v| m.max(*v as f32 + off)))
+                    [
+                        "temperature (°C)",
+                        "temperature",
+                        "hot node temperature",
+                        "evaporator temperature",
+                        "discharge temperature",
+                    ]
+                    .iter()
+                    .filter_map(|n| g.ch.iter().find(|x| x.0 == *n))
+                    .filter_map(|(_, idx)| {
+                        let off = if r.channels.get(*idx).is_some_and(|c| c.unit.contains("°C")) { 0.0 } else { -K0 };
+                        r.data.get(*idx).map(|d| {
+                            d.iter().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, |m, v| m.max(*v as f32 + off))
                         })
-                        .fold(f32::NEG_INFINITY, f32::max)
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max)
                 };
                 self.sel = (0..l.comps.len())
-                    .max_by(|a, b| comp_peak(&l.comps[*a]).partial_cmp(&comp_peak(&l.comps[*b])).unwrap_or(std::cmp::Ordering::Equal))
+                    .max_by(|a, b| {
+                        comp_peak(&l.comps[*a])
+                            .partial_cmp(&comp_peak(&l.comps[*b]))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .or((!l.comps.is_empty()).then_some(0));
             }
         }
@@ -319,18 +370,24 @@ impl ThermView {
                     "Colors show temperature (click the colorbar to change colormap, per-frame/run-wide range, manual bounds or log scale).\nDots move along coolant pipes in the flow direction; arrows show heat flow (width ∝ √|Q|).\nClick a component and tick quantities to plot; drag to pan, scroll to zoom.",
                 );
             });
-            ui.checkbox(&mut self.flows, "coolant flow animation").on_hover_text("Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin");
-            ui.checkbox(&mut self.heat, "heat flow arrows").on_hover_text("Arrows on heat transfer paths, width ∝ √|Q|");
+            ui.checkbox(&mut self.flows, "coolant flow animation").on_hover_text(
+                "Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin",
+            );
+            ui.checkbox(&mut self.heat, "heat flow arrows")
+                .on_hover_text("Arrows on heat transfer paths, width ∝ √|Q|");
             ui.checkbox(&mut self.labels, "labels");
-            ui.checkbox(&mut self.values, "values").on_hover_text("Temperature, flow rate and heat flow next to the parts");
-            ui.checkbox(&mut self.panel, "graphs").on_hover_text("Temperature profile around the coolant ring and the plots of the checked quantities");
+            ui.checkbox(&mut self.values, "values")
+                .on_hover_text("Temperature, flow rate and heat flow next to the parts");
+            ui.checkbox(&mut self.panel, "graphs")
+                .on_hover_text("Temperature profile around the coolant ring and the plots of the checked quantities");
             ui.separator();
         }
         let l = &tv.layout;
         let rings = all_rings(l);
         if !rings.is_empty() {
             for (ri, ring) in rings.iter().enumerate() {
-                let title = if rings.len() == 1 { "Coolant path".to_string() } else { format!("Coolant loop {}", ri + 1) };
+                let title =
+                    if rings.len() == 1 { "Coolant path".to_string() } else { format!("Coolant loop {}", ri + 1) };
                 ui.label(RichText::new(title).strong());
                 for (i, c) in ring.iter().enumerate() {
                     let g = &l.comps[*c];
@@ -441,7 +498,11 @@ impl ThermView {
             (cache.lo, cache.hi)
         };
         let (auto_lo_u, auto_hi_u) = (ts.v(frame_lo_c as f64) as f32, ts.v(frame_hi_c as f64) as f32);
-        let (lo_u, hi_u) = if self.scale.manual && self.scale.min.is_finite() && self.scale.max.is_finite() && self.scale.min < self.scale.max {
+        let (lo_u, hi_u) = if self.scale.manual
+            && self.scale.min.is_finite()
+            && self.scale.max.is_finite()
+            && self.scale.min < self.scale.max
+        {
             (self.scale.min as f32, self.scale.max as f32)
         } else {
             (auto_lo_u, auto_hi_u)
@@ -479,7 +540,9 @@ impl ThermView {
         let zs = zoom.sqrt();
         let small = FontId::proportional((10.5 * zs).clamp(10.5, 13.0));
         let font = FontId::proportional((11.5 * zs).clamp(11.0, 15.0));
-        let col_of = |t_c: Option<f32>| t_c.map(|tc_val| eval_color_u(ts.v(tc_val as f64) as f32)).unwrap_or(wall.gamma_multiply(0.6));
+        let col_of = |t_c: Option<f32>| {
+            t_c.map(|tc_val| eval_color_u(ts.v(tc_val as f64) as f32)).unwrap_or(wall.gamma_multiply(0.6))
+        };
         let flow_q = |ci: usize| ch(r, &lay.comps[ci], "flow rate", k).unwrap_or(0.0).max(0.0);
         let mut tips: Vec<(f32, String)> = vec![];
 
@@ -490,7 +553,11 @@ impl ThermView {
             let base = col_of(t);
             let stream = l.stream.map(|(c, out)| (c, out, flow_q(c)));
             let flowing = stream.is_some_and(|s| s.2 > 1e-9);
-            let w = if flowing { (3.0 + 4.5 * (stream.unwrap().2 / q_max).sqrt()) * zs.min(1.6) } else { (2.0 * zs).max(1.2) };
+            let w = if flowing {
+                (3.0 + 4.5 * (stream.unwrap().2 / q_max).sqrt()) * zs.min(1.6)
+            } else {
+                (2.0 * zs).max(1.2)
+            };
             if flowing {
                 painter.add(Shape::line(pts.clone(), Stroke::new(w + 2.5, wall.gamma_multiply(0.55))));
             }
@@ -498,13 +565,27 @@ impl ThermView {
             if let (true, Some((c, is_out, _))) = (self.flows && flowing, stream) {
                 let flow_at_start = l.a.0 == c;
                 let rev = flow_at_start != is_out;
-                dots(&painter, &pts, phase[c], (DOT_GAP * zoom).max(11.0), rev, (1.4 + 1.2 * (stream.unwrap().2 / q_max).sqrt()) * zs, ink(base));
+                dots(
+                    &painter,
+                    &pts,
+                    phase[c],
+                    (DOT_GAP * zoom).max(11.0),
+                    rev,
+                    (1.4 + 1.2 * (stream.unwrap().2 / q_max).sqrt()) * zs,
+                    ink(base),
+                );
             }
             let d = poly_dist(pointer.unwrap_or(Pos2::new(-1e5, -1e5)), &pts);
             if d < 6.0 {
                 let nm = l.net.and_then(|n| lay.nets.get(n)).cloned().unwrap_or_default();
                 let t_str = t.map(|v| format!("{} {}", fmt2(ts.v(v as f64)), ts.shown)).unwrap_or_default();
-                let mut s = format!("{}.{} – {}.{}\nnode {nm}: {t_str}", lay.comps[l.a.0].name, lay.comps[l.a.0].pins[l.a.1].name, lay.comps[l.b.0].name, lay.comps[l.b.0].pins[l.b.1].name);
+                let mut s = format!(
+                    "{}.{} – {}.{}\nnode {nm}: {t_str}",
+                    lay.comps[l.a.0].name,
+                    lay.comps[l.a.0].pins[l.a.1].name,
+                    lay.comps[l.b.0].name,
+                    lay.comps[l.b.0].pins[l.b.1].name
+                );
                 if let Some((c, _, q)) = stream {
                     s += &format!("\ncoolant flow {} {} ({})", fmt2(qs_u.v(q as f64)), qs_u.shown, lay.comps[c].name);
                 }
@@ -513,24 +594,45 @@ impl ThermView {
         }
 
         // ------------------------------------------------------------ components
-        let ctx = Ctx { p: &painter, zoom, dark, tc, wall, font: font.clone(), small: small.clone(), ts: &ts, qs: &qs_u, ws: &ws, ps: &ps };
+        let ctx = Ctx {
+            p: &painter,
+            zoom,
+            dark,
+            tc,
+            wall,
+            font: font.clone(),
+            small: small.clone(),
+            ts: &ts,
+            qs: &qs_u,
+            ws: &ws,
+            ps: &ps,
+        };
         let mut hit: Option<(usize, f32)> = None;
         for (ci, g) in lay.comps.iter().enumerate() {
             draw_comp(&ctx, r, tv, cache, ci, g, k, &to, phase[ci], self.flows, self.heat, &col_of);
             let c = to(g.pos);
             let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
             if self.sel == Some(ci) {
-                painter.rect_stroke(box_.expand(2.0), CornerRadius::same(6), Stroke::new(1.8, app_theme::iface_active(dark)), StrokeKind::Outside);
+                painter.rect_stroke(
+                    box_.expand(2.0),
+                    CornerRadius::same(6),
+                    Stroke::new(1.8, app_theme::iface_active(dark)),
+                    StrokeKind::Outside,
+                );
             }
             if let Some(p) = pointer
-                && box_.contains(p) {
-                    let d = (p - c).length();
-                    if hit.is_none_or(|h| d < h.1) {
-                        hit = Some((ci, d));
-                    }
+                && box_.contains(p)
+            {
+                let d = (p - c).length();
+                if hit.is_none_or(|h| d < h.1) {
+                    hit = Some((ci, d));
                 }
+            }
             if self.labels {
-                let path = matches!(g.role.as_str(), "conduction" | "convection" | "radiation" | "heat_pipe" | "peltier" | "ref_valve" | "ref_ihx");
+                let path = matches!(
+                    g.role.as_str(),
+                    "conduction" | "convection" | "radiation" | "heat_pipe" | "peltier" | "ref_valve" | "ref_ihx"
+                );
                 let mut t = if path && self.values { String::new() } else { g.name.clone() };
                 if self.values {
                     t += &value_text(r, tv, g, k, &ts, &qs_u, &ws, &ps);
@@ -597,9 +699,15 @@ impl ThermView {
         let g_sum = painter.layout(sum_str, FontId::proportional(11.5), tc.gamma_multiply(0.85), max_hdr_w);
         let hdr_w = g_title.size().x.max(g_sum.size().x);
         let hdr_h = g_title.size().y + 2.0 + g_sum.size().y;
-        let hdr_pill = Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), Vec2::new(hdr_w + 14.0, hdr_h + 10.0));
+        let hdr_pill =
+            Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 6.0), Vec2::new(hdr_w + 14.0, hdr_h + 10.0));
         painter.rect_filled(hdr_pill, CornerRadius::same(app_theme::R_MD), app_theme::scrim_fill(dark));
-        painter.rect_stroke(hdr_pill, CornerRadius::same(app_theme::R_MD), Stroke::new(1.0, app_theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            hdr_pill,
+            CornerRadius::same(app_theme::R_MD),
+            Stroke::new(1.0, app_theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0), g_title.clone(), tc);
         painter.galley(hdr_pill.min + Vec2::new(7.0, 5.0 + g_title.size().y + 2.0), g_sum, tc.gamma_multiply(0.85));
 
@@ -616,23 +724,45 @@ impl ThermView {
             &eval_color_u,
         );
 
-        let g_heat = painter.layout_no_wrap("heat flow (width ∝ √|Q|)".into(), FontId::proportional(app_theme::FONT_MIN), tc);
-        let g_cool = (!rings.is_empty()).then(|| painter.layout_no_wrap("coolant flow (speed ∝ flow rate)".into(), FontId::proportional(app_theme::FONT_MIN), tc));
+        let g_heat =
+            painter.layout_no_wrap("heat flow (width ∝ √|Q|)".into(), FontId::proportional(app_theme::FONT_MIN), tc);
+        let g_cool = (!rings.is_empty()).then(|| {
+            painter.layout_no_wrap(
+                "coolant flow (speed ∝ flow rate)".into(),
+                FontId::proportional(app_theme::FONT_MIN),
+                tc,
+            )
+        });
         let leg_w = g_heat.size().x.max(g_cool.as_ref().map_or(0.0, |g| g.size().x)) + 34.0;
         let leg_h = if g_cool.is_some() { 38.0 } else { 22.0 };
-        let leg_pill = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - leg_h - 8.0), Vec2::new(leg_w, leg_h));
+        let leg_pill =
+            Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - leg_h - 8.0), Vec2::new(leg_w, leg_h));
         painter.rect_filled(leg_pill, CornerRadius::same(app_theme::R_SM), app_theme::scrim_fill(dark));
-        painter.rect_stroke(leg_pill, CornerRadius::same(app_theme::R_SM), Stroke::new(1.0, app_theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            leg_pill,
+            CornerRadius::same(app_theme::R_SM),
+            Stroke::new(1.0, app_theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         if let Some(gc) = g_cool {
             let ly = leg_pill.top() + 10.0;
             painter.circle_filled(Pos2::new(leg_pill.left() + 14.0, ly), 3.0, tc);
             painter.galley(Pos2::new(leg_pill.left() + 26.0, ly - gc.size().y * 0.5), gc, tc);
         }
         let hy = leg_pill.bottom() - 10.0;
-        arrow(&painter, Pos2::new(leg_pill.left() + 7.0, hy), Pos2::new(leg_pill.left() + 21.0, hy), heat_arrow_col(dark), 2.0, 7.0);
+        arrow(
+            &painter,
+            Pos2::new(leg_pill.left() + 7.0, hy),
+            Pos2::new(leg_pill.left() + 21.0, hy),
+            heat_arrow_col(dark),
+            2.0,
+            7.0,
+        );
         painter.galley(Pos2::new(leg_pill.left() + 26.0, hy - g_heat.size().y * 0.5), g_heat, tc);
 
-        if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
+        if let (Some(p), Some((_, t))) =
+            (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)))
+        {
             tip(&painter, rect, p, t, dark);
         }
 
@@ -678,7 +808,8 @@ impl ThermView {
                 ui.set_width(w_prof);
                 let q = cur_ring.first().and_then(|c| ch(r, &lay.comps[*c], "flow rate", k)).unwrap_or(0.0);
                 let temps: Vec<f32> = ring_nets.iter().map(|n| net_c(tv, k, Some(*n)).unwrap_or(0.0)).collect();
-                let dtl = temps.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - temps.iter().cloned().fold(f32::INFINITY, f32::min);
+                let dtl = temps.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+                    - temps.iter().cloned().fold(f32::INFINITY, f32::min);
                 let ys = viewkit::UnitSel::get(ui.ctx(), "°C");
                 let qs_u = viewkit::UnitSel::get(ui.ctx(), "L/min");
                 let (dt_val, dt_unit) = if ys.shown == "°F" { (dtl as f64 * 1.8, "°F") } else { (dtl as f64, "K") };
@@ -690,32 +821,97 @@ impl ThermView {
                             }
                         }
                     }
-                    ui.label(RichText::new(format!("Coolant loop: {} {}, ΔT {} {}", fmt2(qs_u.v(q as f64)), qs_u.shown, fmt2(dt_val), dt_unit)).small().strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "Coolant loop: {} {}, ΔT {} {}",
+                            fmt2(qs_u.v(q as f64)),
+                            qs_u.shown,
+                            fmt2(dt_val),
+                            dt_unit
+                        ))
+                        .small()
+                        .strong(),
+                    );
                 });
-                let names: Vec<String> = ring_nets.iter().map(|n| lay.nets.get(*n).cloned().unwrap_or_default()).collect();
+                let names: Vec<String> =
+                    ring_nets.iter().map(|n| lay.nets.get(*n).cloned().unwrap_or_default()).collect();
                 // axis labels must not overlap: long names are cut (the tooltip has the full name)
-                let nm: Vec<String> = names.iter().map(|n| if n.chars().count() > 9 { format!("{}…", n.chars().take(8).collect::<String>()) } else { n.clone() }).collect();
+                let nm: Vec<String> = names
+                    .iter()
+                    .map(|n| {
+                        if n.chars().count() > 9 {
+                            format!("{}…", n.chars().take(8).collect::<String>())
+                        } else {
+                            n.clone()
+                        }
+                    })
+                    .collect();
                 let now: Vec<[f64; 2]> = temps.iter().enumerate().map(|(i, v)| [i as f64, ys.v(*v as f64)]).collect();
-                let peak: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(cache.peak.get(*n).copied().unwrap_or(0.0) as f64)]).collect();
-                let t0: Vec<[f64; 2]> = ring_nets.iter().enumerate().map(|(i, n)| [i as f64, ys.v(net_c(tv, 0, Some(*n)).unwrap_or(0.0) as f64)]).collect();
+                let peak: Vec<[f64; 2]> = ring_nets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| [i as f64, ys.v(cache.peak.get(*n).copied().unwrap_or(0.0) as f64)])
+                    .collect();
+                let t0: Vec<[f64; 2]> = ring_nets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| [i as f64, ys.v(net_c(tv, 0, Some(*n)).unwrap_or(0.0) as f64)])
+                    .collect();
                 let n_pts = names.len() as f64;
                 let n_nodes = names.len();
                 let start_col = if dark { Color32::from_gray(145) } else { Color32::from_gray(105) };
                 let peak_col = viewkit::pal_for(1, dark);
                 let now_col = viewkit::pal_for(0, dark);
-                let resp = viewkit::with_legend(ui, viewkit::plot(("therm_profile", *ring_idx, &ys.shown)).width(w_prof).height(ph))
-                    .default_x_bounds(-0.5, n_pts - 0.5)
-                    .x_axis_formatter(|_, _| String::new())
-                    .x_grid_spacer(move |_| (0..n_nodes).map(|i| egui_plot::GridMark { value: i as f64, step_size: 1.0 }).collect())
-                    .show(ui, |pu| {
-                        pu.line(Line::new("start of the run", PlotPoints::from(t0)).color(start_col).style(LineStyle::dashed_dense()).allow_hover(false));
-                        pu.line(Line::new("peak over the run", PlotPoints::from(peak.clone())).color(peak_col).style(LineStyle::dashed_loose()).allow_hover(false));
-                        pu.line(Line::new(format!("t = {}", viewkit::fmt_time(t.get(k).copied().unwrap_or(0.0))), PlotPoints::from(now.clone())).color(now_col).width(2.2).allow_hover(false));
-                        pu.points(Points::new("", PlotPoints::from(now.clone())).color(now_col).radius(3.5).filled(true).allow_hover(false));
-                        for (i, nme) in nm.iter().enumerate() {
-                            pu.text(egui_plot::Text::new("", egui_plot::PlotPoint::new(i as f64, now[i][1]), RichText::new(nme.clone()).small()).anchor(Align2::CENTER_BOTTOM).allow_hover(false));
-                        }
-                    });
+                let resp = viewkit::with_legend(
+                    ui,
+                    viewkit::plot(("therm_profile", *ring_idx, &ys.shown)).width(w_prof).height(ph),
+                )
+                .default_x_bounds(-0.5, n_pts - 0.5)
+                .x_axis_formatter(|_, _| String::new())
+                .x_grid_spacer(move |_| {
+                    (0..n_nodes).map(|i| egui_plot::GridMark { value: i as f64, step_size: 1.0 }).collect()
+                })
+                .show(ui, |pu| {
+                    pu.line(
+                        Line::new("start of the run", PlotPoints::from(t0))
+                            .color(start_col)
+                            .style(LineStyle::dashed_dense())
+                            .allow_hover(false),
+                    );
+                    pu.line(
+                        Line::new("peak over the run", PlotPoints::from(peak.clone()))
+                            .color(peak_col)
+                            .style(LineStyle::dashed_loose())
+                            .allow_hover(false),
+                    );
+                    pu.line(
+                        Line::new(
+                            format!("t = {}", viewkit::fmt_time(t.get(k).copied().unwrap_or(0.0))),
+                            PlotPoints::from(now.clone()),
+                        )
+                        .color(now_col)
+                        .width(2.2)
+                        .allow_hover(false),
+                    );
+                    pu.points(
+                        Points::new("", PlotPoints::from(now.clone()))
+                            .color(now_col)
+                            .radius(3.5)
+                            .filled(true)
+                            .allow_hover(false),
+                    );
+                    for (i, nme) in nm.iter().enumerate() {
+                        pu.text(
+                            egui_plot::Text::new(
+                                "",
+                                egui_plot::PlotPoint::new(i as f64, now[i][1]),
+                                RichText::new(nme.clone()).small(),
+                            )
+                            .anchor(Align2::CENTER_BOTTOM)
+                            .allow_hover(false),
+                        );
+                    }
+                });
                 // tooltip: node under the pointer with its temperature now, at the start and at its peak
                 let frame = *resp.transform.frame();
                 if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| frame.contains(*p)) {
@@ -724,9 +920,18 @@ impl ThermView {
                     let painter = ui.painter_at(frame);
                     let px = resp.transform.position_from_point_x(i as f64);
                     let xhair = if dark { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
-                    painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.0, xhair));
+                    painter.line_segment(
+                        [Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())],
+                        Stroke::new(1.0, xhair),
+                    );
                     let un = &ys.shown;
-                    let s = format!("{}\nnow {} {un}\npeak {} {un}\nstart {} {un}", names[i], fmt2(now[i][1]), fmt2(peak[i][1]), fmt2(ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0))));
+                    let s = format!(
+                        "{}\nnow {} {un}\npeak {} {un}\nstart {} {un}",
+                        names[i],
+                        fmt2(now[i][1]),
+                        fmt2(peak[i][1]),
+                        fmt2(ys.v(tv.temp[0].get(ring_nets[i]).map(|t| (t - K0) as f64).unwrap_or(0.0)))
+                    );
                     tip(&painter, frame, p, &s, dark);
                 }
                 viewkit::axis_chips(ui, &resp.response, &resp.transform, None, Some(("", "°C")));
@@ -752,7 +957,12 @@ impl ThermView {
                         .enumerate()
                         .map(|(n, (ci, key))| {
                             let (l, q) = info(*ci, key);
-                            StatRow { label: l, unit: q.unit, vals: series(r, tv, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal_for(n, dark) }
+                            StatRow {
+                                label: l,
+                                unit: q.unit,
+                                vals: series(r, tv, *ci, key).iter().map(|p| p[1]).collect(),
+                                color: viewkit::pal_for(n, dark),
+                            }
                         })
                         .collect();
                     viewkit::static_panel(ui, "therm_static", cols, &rows, trace_h);
@@ -762,7 +972,12 @@ impl ThermView {
                         .enumerate()
                         .map(|(n, (ci, key))| {
                             let (l, q) = info(*ci, key);
-                            Trace { label: l, unit: q.unit, pts: series(r, tv, *ci, key), color: viewkit::pal_for(n, dark) }
+                            Trace {
+                                label: l,
+                                unit: q.unit,
+                                pts: series(r, tv, *ci, key),
+                                color: viewkit::pal_for(n, dark),
+                            }
                         })
                         .collect();
                     viewkit::trace_plots(ui, "therm_trace", &traces, ("time", "s"), t.get(k).copied(), trace_h);
@@ -851,7 +1066,11 @@ impl ThermView {
         }
 
         // ------------------------------------------------------------ p-h and T-s curves
-        let curves: Vec<&Curve> = r.curves.iter().filter(|c| c.domain == CurveDomain::Refrig && (sel_label.is_empty() || c.comp == sel_label)).collect();
+        let curves: Vec<&Curve> = r
+            .curves
+            .iter()
+            .filter(|c| c.domain == CurveDomain::Refrig && (sel_label.is_empty() || c.comp == sel_label))
+            .collect();
         if curves.is_empty() {
             viewkit::empty_state(
                 ui,
@@ -870,8 +1089,16 @@ impl ThermView {
         let has_ts = ts_cyc.is_some() || ts_dome.is_some();
 
         let side_by_side = has_ph && has_ts && ui.available_width() >= 580.0;
-        let plot_w = if side_by_side { ((ui.available_width() - 12.0) * 0.5).max(200.0) } else { ui.available_width().max(200.0) };
-        let plot_h = if side_by_side { ui.available_height().max(220.0) } else { ((ui.available_height() - 10.0) * 0.5).max(180.0) };
+        let plot_w = if side_by_side {
+            ((ui.available_width() - 12.0) * 0.5).max(200.0)
+        } else {
+            ui.available_width().max(200.0)
+        };
+        let plot_h = if side_by_side {
+            ui.available_height().max(220.0)
+        } else {
+            ((ui.available_height() - 10.0) * 0.5).max(180.0)
+        };
 
         let draw_ph = |ui: &mut egui::Ui, w: f32, h: f32| {
             ui.vertical(|ui| {
@@ -882,25 +1109,64 @@ impl ThermView {
                 let cyc_col = viewkit::pal_for(0, dark);
                 let to_y = |p: f64| ps.v(p).max(1e-6).log10();
                 let mut pts_raw: Vec<(usize, f64, f64)> = vec![];
-                let resp = viewkit::with_legend(ui, viewkit::plot(("refrig_ph", self.cycle_idx, &hs.shown, &ps.shown)).width(w).height((h - 22.0).max(120.0)))
-                    .y_axis_formatter(|gm, _| viewkit::log_tick(gm.value))
-                    .show(ui, |pu| {
-                        if let Some(d) = ph_dome {
-                            let pts: Vec<[f64; 2]> = d.x.iter().zip(&d.y).filter(|(x, y)| x.is_finite() && **y > 0.0).map(|(x, y)| [hs.v(*x), to_y(*y)]).collect();
-                            pu.line(Line::new("saturation dome", PlotPoints::from(pts)).color(dome_col).style(LineStyle::dashed_dense()).allow_hover(false));
+                let resp = viewkit::with_legend(
+                    ui,
+                    viewkit::plot(("refrig_ph", self.cycle_idx, &hs.shown, &ps.shown))
+                        .width(w)
+                        .height((h - 22.0).max(120.0)),
+                )
+                .y_axis_formatter(|gm, _| viewkit::log_tick(gm.value))
+                .show(ui, |pu| {
+                    if let Some(d) = ph_dome {
+                        let pts: Vec<[f64; 2]> =
+                            d.x.iter()
+                                .zip(&d.y)
+                                .filter(|(x, y)| x.is_finite() && **y > 0.0)
+                                .map(|(x, y)| [hs.v(*x), to_y(*y)])
+                                .collect();
+                        pu.line(
+                            Line::new("saturation dome", PlotPoints::from(pts))
+                                .color(dome_col)
+                                .style(LineStyle::dashed_dense())
+                                .allow_hover(false),
+                        );
+                    }
+                    if let Some(c) = ph_cyc {
+                        let pts: Vec<[f64; 2]> =
+                            c.x.iter()
+                                .zip(&c.y)
+                                .filter(|(x, y)| x.is_finite() && **y > 0.0)
+                                .map(|(x, y)| [hs.v(*x), to_y(*y)])
+                                .collect();
+                        pu.line(
+                            Line::new("cycle", PlotPoints::from(pts.clone()))
+                                .color(cyc_col)
+                                .width(2.2)
+                                .allow_hover(false),
+                        );
+                        let markers = unique_cycle_pts(&pts);
+                        let mpts: Vec<[f64; 2]> = markers.iter().map(|(_, p)| *p).collect();
+                        pu.points(
+                            Points::new("state points", PlotPoints::from(mpts))
+                                .color(cyc_col)
+                                .radius(4.5)
+                                .filled(true)
+                                .allow_hover(false),
+                        );
+                        for (idx, pt) in markers {
+                            pts_raw.push((idx, pt[0], pt[1]));
+                            pu.text(
+                                egui_plot::Text::new(
+                                    "",
+                                    egui_plot::PlotPoint::new(pt[0], pt[1]),
+                                    RichText::new(format!(" {idx}")).small().strong(),
+                                )
+                                .anchor(Align2::LEFT_BOTTOM)
+                                .allow_hover(false),
+                            );
                         }
-                        if let Some(c) = ph_cyc {
-                            let pts: Vec<[f64; 2]> = c.x.iter().zip(&c.y).filter(|(x, y)| x.is_finite() && **y > 0.0).map(|(x, y)| [hs.v(*x), to_y(*y)]).collect();
-                            pu.line(Line::new("cycle", PlotPoints::from(pts.clone())).color(cyc_col).width(2.2).allow_hover(false));
-                            let markers = unique_cycle_pts(&pts);
-                            let mpts: Vec<[f64; 2]> = markers.iter().map(|(_, p)| *p).collect();
-                            pu.points(Points::new("state points", PlotPoints::from(mpts)).color(cyc_col).radius(4.5).filled(true).allow_hover(false));
-                            for (idx, pt) in markers {
-                                pts_raw.push((idx, pt[0], pt[1]));
-                                pu.text(egui_plot::Text::new("", egui_plot::PlotPoint::new(pt[0], pt[1]), RichText::new(format!(" {idx}")).small().strong()).anchor(Align2::LEFT_BOTTOM).allow_hover(false));
-                            }
-                        }
-                    });
+                    }
+                });
                 let frame = *resp.transform.frame();
                 if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| frame.contains(*p))
                     && !pts_raw.is_empty()
@@ -914,10 +1180,12 @@ impl ThermView {
                         let sp = resp.transform.position_from_point(&egui_plot::PlotPoint::new(*hx, *py_log));
                         if (sp - p).length() < 32.0 {
                             let painter = ui.painter_at(frame);
-                            let xhair = if dark { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
+                            let xhair =
+                                if dark { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
                             painter.circle_stroke(sp, 6.0, Stroke::new(1.5, xhair));
                             let pv = 10f64.powf(*py_log);
-                            let s = format!("State {idx}\nh = {} {}\np = {} {}", fmt2(*hx), hs.shown, fmt2(pv), ps.shown);
+                            let s =
+                                format!("State {idx}\nh = {} {}\np = {} {}", fmt2(*hx), hs.shown, fmt2(pv), ps.shown);
                             tip(&painter, frame, p, &s, dark);
                         }
                     }
@@ -935,20 +1203,60 @@ impl ThermView {
                 let cyc_col = viewkit::pal_for(1, dark);
                 let to_t = |tk: f64| ts.v(tk - K0 as f64);
                 let mut pts_raw: Vec<(usize, f64, f64)> = vec![];
-                let resp = viewkit::with_legend(ui, viewkit::plot(("refrig_ts", self.cycle_idx, &ss.shown, &ts.shown)).width(w).height((h - 22.0).max(120.0))).show(ui, |pu| {
+                let resp = viewkit::with_legend(
+                    ui,
+                    viewkit::plot(("refrig_ts", self.cycle_idx, &ss.shown, &ts.shown))
+                        .width(w)
+                        .height((h - 22.0).max(120.0)),
+                )
+                .show(ui, |pu| {
                     if let Some(d) = ts_dome {
-                        let pts: Vec<[f64; 2]> = d.x.iter().zip(&d.y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [ss.v(*x), to_t(*y)]).collect();
-                        pu.line(Line::new("saturation dome", PlotPoints::from(pts)).color(dome_col).style(LineStyle::dashed_dense()).allow_hover(false));
+                        let pts: Vec<[f64; 2]> =
+                            d.x.iter()
+                                .zip(&d.y)
+                                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                .map(|(x, y)| [ss.v(*x), to_t(*y)])
+                                .collect();
+                        pu.line(
+                            Line::new("saturation dome", PlotPoints::from(pts))
+                                .color(dome_col)
+                                .style(LineStyle::dashed_dense())
+                                .allow_hover(false),
+                        );
                     }
                     if let Some(c) = ts_cyc {
-                        let pts: Vec<[f64; 2]> = c.x.iter().zip(&c.y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [ss.v(*x), to_t(*y)]).collect();
-                        pu.line(Line::new("cycle", PlotPoints::from(pts.clone())).color(cyc_col).width(2.2).allow_hover(false));
+                        let pts: Vec<[f64; 2]> =
+                            c.x.iter()
+                                .zip(&c.y)
+                                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                .map(|(x, y)| [ss.v(*x), to_t(*y)])
+                                .collect();
+                        pu.line(
+                            Line::new("cycle", PlotPoints::from(pts.clone()))
+                                .color(cyc_col)
+                                .width(2.2)
+                                .allow_hover(false),
+                        );
                         let markers = unique_cycle_pts(&pts);
                         let mpts: Vec<[f64; 2]> = markers.iter().map(|(_, p)| *p).collect();
-                        pu.points(Points::new("state points", PlotPoints::from(mpts)).color(cyc_col).radius(4.5).filled(true).allow_hover(false));
+                        pu.points(
+                            Points::new("state points", PlotPoints::from(mpts))
+                                .color(cyc_col)
+                                .radius(4.5)
+                                .filled(true)
+                                .allow_hover(false),
+                        );
                         for (idx, pt) in markers {
                             pts_raw.push((idx, pt[0], pt[1]));
-                            pu.text(egui_plot::Text::new("", egui_plot::PlotPoint::new(pt[0], pt[1]), RichText::new(format!(" {idx}")).small().strong()).anchor(Align2::LEFT_BOTTOM).allow_hover(false));
+                            pu.text(
+                                egui_plot::Text::new(
+                                    "",
+                                    egui_plot::PlotPoint::new(pt[0], pt[1]),
+                                    RichText::new(format!(" {idx}")).small().strong(),
+                                )
+                                .anchor(Align2::LEFT_BOTTOM)
+                                .allow_hover(false),
+                            );
                         }
                     }
                 });
@@ -965,9 +1273,11 @@ impl ThermView {
                         let sp = resp.transform.position_from_point(&egui_plot::PlotPoint::new(*sx, *ty));
                         if (sp - p).length() < 32.0 {
                             let painter = ui.painter_at(frame);
-                            let xhair = if dark { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
+                            let xhair =
+                                if dark { Color32::from_white_alpha(90) } else { Color32::from_black_alpha(75) };
                             painter.circle_stroke(sp, 6.0, Stroke::new(1.5, xhair));
-                            let s = format!("State {idx}\ns = {} {}\nT = {} {}", fmt2(*sx), ss.shown, fmt2(*ty), ts.shown);
+                            let s =
+                                format!("State {idx}\ns = {} {}\nT = {} {}", fmt2(*sx), ss.shown, fmt2(*ty), ts.shown);
                             tip(&painter, frame, p, &s, dark);
                         }
                     }
@@ -1025,7 +1335,14 @@ fn refrig_loop_names(r: &CaseResult) -> Vec<String> {
     out
 }
 
-fn collect_refrig_kpis(r: &CaseResult, comp_name: &str, k: usize, ts: &UnitSel, ps: &UnitSel, ws: &UnitSel) -> Vec<(String, String)> {
+fn collect_refrig_kpis(
+    r: &CaseResult,
+    comp_name: &str,
+    k: usize,
+    ts: &UnitSel,
+    ps: &UnitSel,
+    ws: &UnitSel,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     let ch_val = |comp_match: Option<&str>, names: &[&str]| -> Option<f64> {
         for name in names {
@@ -1047,13 +1364,17 @@ fn collect_refrig_kpis(r: &CaseResult, comp_name: &str, k: usize, ts: &UnitSel, 
     };
     let met_val = |names: &[&str]| -> Option<f64> {
         for name in names {
-            if let Some(m) = r.metrics.iter().find(|m| (comp_name.is_empty() || m.0 == comp_name || m.0 == "refrigerant") && m.1 == *name && m.2.is_finite()) {
+            if let Some(m) = r.metrics.iter().find(|m| {
+                (comp_name.is_empty() || m.0 == comp_name || m.0 == "refrigerant") && m.1 == *name && m.2.is_finite()
+            }) {
                 return Some(m.2);
             }
         }
         None
     };
-    let pick = |comp_match: Option<&str>, ch_names: &[&str], met_names: &[&str]| ch_val(comp_match, ch_names).or_else(|| met_val(met_names));
+    let pick = |comp_match: Option<&str>, ch_names: &[&str], met_names: &[&str]| {
+        ch_val(comp_match, ch_names).or_else(|| met_val(met_names))
+    };
     let comp_opt = (!comp_name.is_empty()).then_some(comp_name);
 
     if let Some(v) = pick(comp_opt, &["COP cooling"], &["mean COP cooling", "COP cooling"]) {
@@ -1137,20 +1458,36 @@ fn summary(r: &CaseResult, tv: &ThermViz, k: usize, ts: &UnitSel, qs: &UnitSel, 
     }
     let hot = tv.temp[k].iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
     if let Some((n, t)) = hot {
-        s += &format!(" · hottest node {} {} {}", l.nets.get(n).cloned().unwrap_or_default(), fmt2(ts.v((*t - K0) as f64)), ts.shown);
+        s += &format!(
+            " · hottest node {} {} {}",
+            l.nets.get(n).cloned().unwrap_or_default(),
+            fmt2(ts.v((*t - K0) as f64)),
+            ts.shown
+        );
     }
     s
 }
 
 /// Short value text under a part's name.
-fn value_text(r: &CaseResult, tv: &ThermViz, g: &ThermGeo, k: usize, ts: &UnitSel, qs: &UnitSel, ws: &UnitSel, ps: &UnitSel) -> String {
+fn value_text(
+    r: &CaseResult,
+    tv: &ThermViz,
+    g: &ThermGeo,
+    k: usize,
+    ts: &UnitSel,
+    qs: &UnitSel,
+    ws: &UnitSel,
+    ps: &UnitSel,
+) -> String {
     let ft = |v: f32| fmt2(ts.v(v as f64));
     let fw = |v: f32| fmt2(ws.v(v as f64));
     let fq = |v: f32| fmt2(qs.v(v as f64));
     let fp = |v: f32| fmt2(ps.v(v as f64));
     match g.role.as_str() {
         "pump" | "pipe" => ch(r, g, "flow rate", k).map(|q| format!("\n{} {}", fq(q), qs.shown)).unwrap_or_default(),
-        "conduction" | "convection" | "radiation" | "heat_pipe" | "ref_ihx" => comp_heat(r, g, k).map(|q| format!("\n{} {}", fw(q), ws.shown)).unwrap_or_default(),
+        "conduction" | "convection" | "radiation" | "heat_pipe" | "ref_ihx" => {
+            comp_heat(r, g, k).map(|q| format!("\n{} {}", fw(q), ws.shown)).unwrap_or_default()
+        }
         "peltier" => {
             let q = comp_heat(r, g, k).or_else(|| ch(r, g, "heat transferred", k));
             q.map(|q| format!("\n{} {}", fw(q), ws.shown)).unwrap_or_default()
@@ -1174,13 +1511,29 @@ fn value_text(r: &CaseResult, tv: &ThermViz, g: &ThermGeo, k: usize, ts: &UnitSe
             .map(|lvl| format!("\n{}%", fmt2((lvl * 100.0) as f64)))
             .or_else(|| ch_temp_c(r, g, "temperature", k).map(|t| format!("\n{} {}", ft(t), ts.shown)))
             .unwrap_or_default(),
-        "fe_solid" => g.pins.first().and_then(|p| net_c(tv, k, p.net)).map(|t| format!("\n{} {}", ft(t), ts.shown)).unwrap_or_default(),
+        "fe_solid" => g
+            .pins
+            .first()
+            .and_then(|p| net_c(tv, k, p.net))
+            .map(|t| format!("\n{} {}", ft(t), ts.shown))
+            .unwrap_or_default(),
         "device" => {
             let t = g.pins.first().and_then(|p| net_c(tv, k, p.net));
-            format!("\n{} {} · {} {}", ch(r, g, "power", k).map(fw).unwrap_or_default(), ws.shown, t.map(ft).unwrap_or_default(), ts.shown)
+            format!(
+                "\n{} {} · {} {}",
+                ch(r, g, "power", k).map(fw).unwrap_or_default(),
+                ws.shown,
+                t.map(ft).unwrap_or_default(),
+                ts.shown
+            )
         }
         "source" => ch(r, g, "heat flow", k).map(|q| format!("\n{} {}", fw(q), ws.shown)).unwrap_or_default(),
-        "fixed" => g.pins.first().and_then(|p| net_c(tv, k, p.net)).map(|t| format!("\n{} {}", ft(t), ts.shown)).unwrap_or_default(),
+        "fixed" => g
+            .pins
+            .first()
+            .and_then(|p| net_c(tv, k, p.net))
+            .map(|t| format!("\n{} {}", ft(t), ts.shown))
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -1216,8 +1569,20 @@ struct Ctx<'a> {
     ps: &'a UnitSel,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize, g: &ThermGeo, k: usize, to: &dyn Fn([f32; 2]) -> Pos2, phase: f32, flows: bool, heat: bool, col_of: &dyn Fn(Option<f32>) -> Color32) {
+fn draw_comp(
+    ctx: &Ctx,
+    r: &CaseResult,
+    tv: &ThermViz,
+    cache: &Cache,
+    ci: usize,
+    g: &ThermGeo,
+    k: usize,
+    to: &dyn Fn([f32; 2]) -> Pos2,
+    phase: f32,
+    flows: bool,
+    heat: bool,
+    col_of: &dyn Fn(Option<f32>) -> Color32,
+) {
     let _ = (ci, ctx.qs, ctx.ws, ctx.ps);
     let p = ctx.p;
     let z = ctx.zoom;
@@ -1325,7 +1690,14 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                 let u = (b - a) / (b - a).length().max(1.0);
                 let nvec = rot(u) * 9.0 * zs;
                 let (s, e) = if q >= 0.0 { (a, b) } else { (b, a) };
-                arrow(p, s + nvec + (e - s) * 0.14, e + nvec - (e - s) * 0.14, heat_arrow_col(ctx.dark), 1.5 + 4.0 * qa, 8.5 * zs.min(1.5) + 3.5 * qa);
+                arrow(
+                    p,
+                    s + nvec + (e - s) * 0.14,
+                    e + nvec - (e - s) * 0.14,
+                    heat_arrow_col(ctx.dark),
+                    1.5 + 4.0 * qa,
+                    8.5 * zs.min(1.5) + 3.5 * qa,
+                );
             }
         }
         "peltier" => {
@@ -1346,12 +1718,18 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             // semiconductor leg bars
             for dx in [-6.0, 6.0] {
                 let x = c.x + dx * z.clamp(0.75, 2.0);
-                p.line_segment([Pos2::new(x, rr.top() + 3.0), Pos2::new(x, rr.bottom() - 3.0)], Stroke::new(2.0 * zs, tec_ink));
+                p.line_segment(
+                    [Pos2::new(x, rr.top() + 3.0), Pos2::new(x, rr.bottom() - 3.0)],
+                    Stroke::new(2.0 * zs, tec_ink),
+                );
             }
             p.text(c, Align2::CENTER_CENTER, "TEC", ctx.small.clone(), tec_ink);
         }
         "ref_comp" => {
-            let (Some(a), Some(b)) = (pin_pos("in").or_else(|| g.pins.first().map(|pn| to(pn.pos))), pin_pos("out").or_else(|| g.pins.get(1).map(|pn| to(pn.pos)))) else {
+            let (Some(a), Some(b)) = (
+                pin_pos("in").or_else(|| g.pins.first().map(|pn| to(pn.pos))),
+                pin_pos("out").or_else(|| g.pins.get(1).map(|pn| to(pn.pos))),
+            ) else {
                 return;
             };
             p.line_segment([a, b], Stroke::new(2.2 * zs, ctx.wall.gamma_multiply(0.85)));
@@ -1370,7 +1748,9 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             for pn in &g.pins {
                 p.line_segment([c, to(pn.pos)], Stroke::new(1.6 * zs.max(1.0), ctx.wall.gamma_multiply(0.8)));
             }
-            let t = pc("out").or_else(|| ch_temp_c(r, g, "saturation temperature", k)).or_else(|| ch_temp_c(r, g, "refrigerant outlet temperature", k));
+            let t = pc("out")
+                .or_else(|| ch_temp_c(r, g, "saturation temperature", k))
+                .or_else(|| ch_temp_c(r, g, "refrigerant outlet temperature", k));
             let col = col_of(t);
             let rr = Rect::from_center_size(c, Vec2::new(40.0, 26.0) * z.clamp(0.75, 2.0));
             p.rect(rr, CornerRadius::same(4), col, stroke, StrokeKind::Inside);
@@ -1381,18 +1761,39 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             let y0 = rr.top() + rr.height() * 0.25;
             let ym = rr.center().y;
             let y1 = rr.bottom() - rr.height() * 0.25;
-            p.add(Shape::line(vec![Pos2::new(x0, y0), Pos2::new(x1, y0), Pos2::new(x0, ym), Pos2::new(x1, ym), Pos2::new(x0, y1), Pos2::new(x1, y1)], Stroke::new(1.5 * zs, ic)));
+            p.add(Shape::line(
+                vec![
+                    Pos2::new(x0, y0),
+                    Pos2::new(x1, y0),
+                    Pos2::new(x0, ym),
+                    Pos2::new(x1, ym),
+                    Pos2::new(x0, y1),
+                    Pos2::new(x1, y1),
+                ],
+                Stroke::new(1.5 * zs, ic),
+            ));
             let q = comp_heat(r, g, k).unwrap_or(0.0);
             let qa = (q.abs() / cache.h_max).sqrt().min(1.0);
-            if heat && qa > 0.02
+            if heat
+                && qa > 0.02
                 && let Some(hp) = pin_pos("heat")
             {
                 let (s, e) = if g.role == "ref_cond" { (c, hp) } else { (hp, c) };
-                arrow(p, s + (e - s) * 0.18, e - (e - s) * 0.18, heat_arrow_col(ctx.dark), 1.5 + 3.5 * qa, 8.0 * zs.min(1.5));
+                arrow(
+                    p,
+                    s + (e - s) * 0.18,
+                    e - (e - s) * 0.18,
+                    heat_arrow_col(ctx.dark),
+                    1.5 + 3.5 * qa,
+                    8.0 * zs.min(1.5),
+                );
             }
         }
         "ref_valve" => {
-            let (Some(a), Some(b)) = (pin_pos("in").or_else(|| g.pins.first().map(|pn| to(pn.pos))), pin_pos("out").or_else(|| g.pins.get(1).map(|pn| to(pn.pos)))) else {
+            let (Some(a), Some(b)) = (
+                pin_pos("in").or_else(|| g.pins.first().map(|pn| to(pn.pos))),
+                pin_pos("out").or_else(|| g.pins.get(1).map(|pn| to(pn.pos))),
+            ) else {
                 return;
             };
             p.line_segment([a, b], Stroke::new(2.0 * zs, ctx.wall.gamma_multiply(0.85)));
@@ -1414,7 +1815,10 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             p.rect(rr, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
             if let Some(lvl) = ch(r, g, "liquid level", k) {
                 let f = lvl.clamp(0.05, 0.95);
-                let liq = Rect::from_min_max(Pos2::new(rr.left() + 2.0, rr.bottom() - (rr.height() - 4.0) * f), rr.max - Vec2::splat(2.0));
+                let liq = Rect::from_min_max(
+                    Pos2::new(rr.left() + 2.0, rr.bottom() - (rr.height() - 4.0) * f),
+                    rr.max - Vec2::splat(2.0),
+                );
                 p.rect_filled(liq, CornerRadius::same(5), col);
             }
             p.rect_stroke(rr, CornerRadius::same(8), stroke, StrokeKind::Inside);
@@ -1426,8 +1830,22 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             let rr = Rect::from_center_size(c, Vec2::new(34.0, 22.0) * z.clamp(0.75, 2.0));
             p.rect(rr, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
             p.line_segment([rr.left_center(), rr.right_center()], Stroke::new(1.3 * zs, ctx.tc));
-            arrow(p, Pos2::new(rr.left() + 5.0, rr.top() + rr.height() * 0.25), Pos2::new(rr.right() - 5.0, rr.top() + rr.height() * 0.25), ctx.tc, 1.3, 5.0 * zs);
-            arrow(p, Pos2::new(rr.right() - 5.0, rr.bottom() - rr.height() * 0.25), Pos2::new(rr.left() + 5.0, rr.bottom() - rr.height() * 0.25), ctx.tc, 1.3, 5.0 * zs);
+            arrow(
+                p,
+                Pos2::new(rr.left() + 5.0, rr.top() + rr.height() * 0.25),
+                Pos2::new(rr.right() - 5.0, rr.top() + rr.height() * 0.25),
+                ctx.tc,
+                1.3,
+                5.0 * zs,
+            );
+            arrow(
+                p,
+                Pos2::new(rr.right() - 5.0, rr.bottom() - rr.height() * 0.25),
+                Pos2::new(rr.left() + 5.0, rr.bottom() - rr.height() * 0.25),
+                ctx.tc,
+                1.3,
+                5.0 * zs,
+            );
         }
         "conduction" | "convection" | "radiation" => {
             let (pa, pb) = match g.role.as_str() {
@@ -1451,21 +1869,35 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
                 let u = (b - a) / (b - a).length().max(1.0);
                 let n = rot(u) * 9.0 * zs;
                 let (s, e) = if q >= 0.0 { (a, b) } else { (b, a) };
-                arrow(p, s + n + (e - s) * 0.12, e + n - (e - s) * 0.12, heat_arrow_col(ctx.dark), 1.5 + 4.5 * qa, 9.0 * zs.min(1.5) + 4.0 * qa);
+                arrow(
+                    p,
+                    s + n + (e - s) * 0.12,
+                    e + n - (e - s) * 0.12,
+                    heat_arrow_col(ctx.dark),
+                    1.5 + 4.5 * qa,
+                    9.0 * zs.min(1.5) + 4.0 * qa,
+                );
             }
             // open pins: fluid / environment temperature as a tag
             for pn in &g.pins {
                 if pn.net.is_none()
-                    && let Some(t) = pc(&pn.name) {
-                        let q = to(pn.pos) + Vec2::new(pn.dir[0], pn.dir[1]) * 12.0 * zs;
-                        let col = col_of(Some(t));
-                        let al = if pn.dir[0] > 0.5 { Align2::LEFT_CENTER } else if pn.dir[0] < -0.5 { Align2::RIGHT_CENTER } else { Align2::CENTER_CENTER };
-                        let tx = format!("{} {}", if g.role == "radiation" { "env" } else { "air" }, ft(t));
-                        let gl = p.layout_no_wrap(tx, ctx.small.clone(), ink(col));
-                        let rr = al.anchor_size(q, gl.size());
-                        p.rect_filled(rr.expand(3.0), CornerRadius::same(4), col);
-                        p.galley(rr.min, gl, ink(col));
-                    }
+                    && let Some(t) = pc(&pn.name)
+                {
+                    let q = to(pn.pos) + Vec2::new(pn.dir[0], pn.dir[1]) * 12.0 * zs;
+                    let col = col_of(Some(t));
+                    let al = if pn.dir[0] > 0.5 {
+                        Align2::LEFT_CENTER
+                    } else if pn.dir[0] < -0.5 {
+                        Align2::RIGHT_CENTER
+                    } else {
+                        Align2::CENTER_CENTER
+                    };
+                    let tx = format!("{} {}", if g.role == "radiation" { "env" } else { "air" }, ft(t));
+                    let gl = p.layout_no_wrap(tx, ctx.small.clone(), ink(col));
+                    let rr = al.anchor_size(q, gl.size());
+                    p.rect_filled(rr.expand(3.0), CornerRadius::same(4), col);
+                    p.galley(rr.min, gl, ink(col));
+                }
             }
         }
         "fixed" => {
@@ -1491,13 +1923,22 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
             let rr = Rect::from_center_size(c, half * 1.3);
             if a > 0.02 {
                 let glow_a = if ctx.dark { (40.0 + 90.0 * a) as u8 } else { (55.0 + 100.0 * a) as u8 };
-                p.rect_filled(rr.expand((3.0 + 8.0 * a) * zs), CornerRadius::same(8), Color32::from_rgba_unmultiplied(hcol.r(), hcol.g(), hcol.b(), glow_a));
+                p.rect_filled(
+                    rr.expand((3.0 + 8.0 * a) * zs),
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(hcol.r(), hcol.g(), hcol.b(), glow_a),
+                );
             }
             p.rect(rr, CornerRadius::same(4), col, stroke, StrokeKind::Inside);
             if g.role == "device" {
                 p.text(c, Align2::CENTER_CENTER, "Ω", ctx.font.clone(), ink(col));
             } else {
-                icons::paint(p, Rect::from_center_size(c, Vec2::splat(rr.width().min(rr.height()) * 0.8)), views::HEAT_SOURCE, ink(col));
+                icons::paint(
+                    p,
+                    Rect::from_center_size(c, Vec2::splat(rr.width().min(rr.height()) * 0.8)),
+                    views::HEAT_SOURCE,
+                    ink(col),
+                );
             }
         }
     }
@@ -1506,8 +1947,12 @@ fn draw_comp(ctx: &Ctx, r: &CaseResult, tv: &ThermViz, cache: &Cache, ci: usize,
 /// Title of the shown state.
 fn state_title(r: &CaseResult, k: usize) -> String {
     match r.kind {
-        omp::model::StudyKind::Static => format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "equilibrium" }),
-        omp::model::StudyKind::Transient => format!("{} · t = {}", r.case_name, viewkit::fmt_time(r.time.get(k).copied().unwrap_or(0.0))),
+        omp::model::StudyKind::Static => {
+            format!("{} · {}", r.case_name, if k == 0 { "initial state" } else { "equilibrium" })
+        }
+        omp::model::StudyKind::Transient => {
+            format!("{} · t = {}", r.case_name, viewkit::fmt_time(r.time.get(k).copied().unwrap_or(0.0)))
+        }
         _ => format!("{} · base state", r.case_name),
     }
 }
@@ -1516,18 +1961,45 @@ fn state_title(r: &CaseResult, k: usize) -> String {
 fn preferred(g: &ThermGeo) -> &'static [&'static str] {
     match g.role.as_str() {
         "mass" | "fe_solid" => &["temperature (°C)", "temperature", "heat flow"],
-        "pump" => &["flow rate", "speed", "shaft power", "temperature in", "temperature out", "enthalpy flow (rel. 0 °C)"],
+        "pump" => {
+            &["flow rate", "speed", "shaft power", "temperature in", "temperature out", "enthalpy flow (rel. 0 °C)"]
+        }
         "pipe" => &["flow rate", "temperature in", "temperature out", "enthalpy flow (rel. 0 °C)"],
         "heat_pipe" => &["heat flow", "evaporator temperature", "condenser temperature"],
-        "peltier" => &["heat transferred", "back-conduction heat flow", "hot node temperature", "cold node temperature"],
-        "ref_comp" => &["COP cooling", "cooling capacity", "heating capacity", "shaft power", "electrical power", "suction pressure", "discharge pressure", "mass flow"],
-        "ref_cond" => &["heat rejected", "saturation temperature", "refrigerant outlet temperature", "outlet subcooling", "secondary inlet temperature"],
-        "ref_evap" => &["heat absorbed", "saturation temperature", "refrigerant outlet temperature", "outlet superheat", "secondary inlet temperature"],
+        "peltier" => {
+            &["heat transferred", "back-conduction heat flow", "hot node temperature", "cold node temperature"]
+        }
+        "ref_comp" => &[
+            "COP cooling",
+            "cooling capacity",
+            "heating capacity",
+            "shaft power",
+            "electrical power",
+            "suction pressure",
+            "discharge pressure",
+            "mass flow",
+        ],
+        "ref_cond" => &[
+            "heat rejected",
+            "saturation temperature",
+            "refrigerant outlet temperature",
+            "outlet subcooling",
+            "secondary inlet temperature",
+        ],
+        "ref_evap" => &[
+            "heat absorbed",
+            "saturation temperature",
+            "refrigerant outlet temperature",
+            "outlet superheat",
+            "secondary inlet temperature",
+        ],
         "ref_valve" => &["mass flow", "pressure drop", "outlet quality", "opening", "inlet subcooling"],
         "ref_vessel" => &["pressure", "temperature", "liquid level", "refrigerant mass"],
         "ref_ihx" => &["heat flow"],
         "conduction" => &["heat flow", "temperature a", "temperature b"],
-        "convection" | "radiation" => &["heat flow", "surface temperature", "fluid temperature", "environment temperature"],
+        "convection" | "radiation" => {
+            &["heat flow", "surface temperature", "fluid temperature", "environment temperature"]
+        }
         "source" => &["heat flow", "temperature"],
         "fixed" => &["heat flow out"],
         _ => &["power", "temperature", "current", "resistance"],
@@ -1539,7 +2011,12 @@ fn preferred(g: &ThermGeo) -> &'static [&'static str] {
 fn qtys(r: &CaseResult, tv: &ThermViz, ci: usize) -> Vec<Qty> {
     let g = &tv.layout.comps[ci];
     let unit = |n: &str| -> String {
-        let u = g.ch.iter().find(|x| x.0 == n).and_then(|x| r.channels.get(x.1)).map(|c| c.unit.clone()).unwrap_or_default();
+        let u =
+            g.ch.iter()
+                .find(|x| x.0 == n)
+                .and_then(|x| r.channels.get(x.1))
+                .map(|c| c.unit.clone())
+                .unwrap_or_default();
         if (u == "K" && n.contains("temperature")) || u.contains("°C") { "°C".to_string() } else { u }
     };
     let mut names: Vec<&str> = preferred(g).iter().copied().filter(|n| g.ch.iter().any(|c| c.0 == *n)).collect();
@@ -1547,7 +2024,10 @@ fn qtys(r: &CaseResult, tv: &ThermViz, ci: usize) -> Vec<Qty> {
     names.extend(rest);
     // a kelvin channel with a °C twin is listed once
     let all: Vec<&str> = names.clone();
-    names.retain(|n| !(unit(n) == "°C" && r.channels.iter().any(|c| c.comp == g.name && c.name == format!("{n} (°C)"))) || all.is_empty());
+    names.retain(|n| {
+        !(unit(n) == "°C" && r.channels.iter().any(|c| c.comp == g.name && c.name == format!("{n} (°C)")))
+            || all.is_empty()
+    });
     let mut out: Vec<Qty> = names.into_iter().map(|n| Qty::new(n, n, unit(n))).collect();
     for p in g.pins.iter().filter(|p| p.net.is_some()) {
         out.push(Qty::new(format!("@net:{}", p.name), format!("node temperature at {}", p.name), "°C"));
@@ -1567,7 +2047,12 @@ fn series(r: &CaseResult, tv: &ThermViz, ci: usize, key: &str) -> Vec<[f64; 2]> 
     let g = &tv.layout.comps[ci];
     if let Some(pin) = key.strip_prefix("@net:") {
         let net = g.pins.iter().find(|p| p.name == pin).and_then(|p| p.net);
-        return tv.temp.iter().zip(&r.time).filter_map(|(row, t)| net.and_then(|n| row.get(n)).map(|v| [*t, (*v - K0) as f64])).collect();
+        return tv
+            .temp
+            .iter()
+            .zip(&r.time)
+            .filter_map(|(row, t)| net.and_then(|n| row.get(n)).map(|v| [*t, (*v - K0) as f64]))
+            .collect();
     }
     let Some(i) = g.ch.iter().find(|x| x.0 == key).map(|x| x.1) else { return vec![] };
     let off = if r.channels[i].unit == "K" && r.channels[i].name.contains("temperature") { -273.15 } else { 0.0 };

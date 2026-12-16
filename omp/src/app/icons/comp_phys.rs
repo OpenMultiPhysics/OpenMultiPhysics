@@ -3,7 +3,7 @@
 //! One icon per component kind, named like the kind. Electrical parts use IEC schematic symbols
 //! drawn horizontally (resistor = box); gas parts use thermodynamic-cycle symbols.
 
-use super::pen::{Icon, Pen, P};
+use super::pen::{Icon, P, Pen};
 
 /// Declares `ALL` and `BY_KIND` from one list of kinds (each kind has an icon of the same name).
 macro_rules! kinds {
@@ -79,6 +79,13 @@ kinds! {
     "ctl_ik",
     "ctl_diff_ik",
     "ctl_osc",
+    "ctl_lidar_localize",
+    "ctl_vision_measure",
+    "ctl_plc",
+    "weld_process",
+    "am_lpbf",
+    "am_quench",
+    "heat_source_moving",
     "ctl_life_fatigue",
     "ctl_life_solder",
     "ctl_life_bondwire",
@@ -376,7 +383,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "el_clock" => {
             p.rect(3.5, 4.5, 20.5, 19.5, 3.0);
-            p.poly(&[[6.0, 15.0], [9.0, 15.0], [9.0, 9.0], [13.0, 9.0], [13.0, 15.0], [17.0, 15.0], [17.0, 9.0], [18.5, 9.0]]);
+            p.poly(&[
+                [6.0, 15.0],
+                [9.0, 15.0],
+                [9.0, 9.0],
+                [13.0, 9.0],
+                [13.0, 15.0],
+                [17.0, 15.0],
+                [17.0, 9.0],
+                [18.5, 9.0],
+            ]);
         }
         "el_pattern" => {
             p.rect(3.5, 4.0, 18.5, 20.0, 2.0);
@@ -617,7 +633,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         "gas_rotary_rotor" => {
             // 2-lobe epitrochoid housing oval + orbiting Reuleaux rotor triangle
             p.circle([12.0, 12.0], 3.0);
-            p.closed(&[[4.0, 7.5], [12.0, 4.5], [20.0, 7.5], [21.5, 12.0], [20.0, 16.5], [12.0, 19.5], [4.0, 16.5], [2.5, 12.0]]);
+            p.closed(&[
+                [4.0, 7.5],
+                [12.0, 4.5],
+                [20.0, 7.5],
+                [21.5, 12.0],
+                [20.0, 16.5],
+                [12.0, 19.5],
+                [4.0, 16.5],
+                [2.5, 12.0],
+            ]);
             p.closed(&[[7.5, 8.5], [17.0, 12.0], [7.5, 15.5]]);
         }
         "gas_pipe" => {
@@ -1373,6 +1398,89 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.arrow([13.0, 16.0], [13.0, 19.0], 1.8);
             p.arrow([17.5, 11.0], [21.5, 11.0], 1.8);
         }
+        "ctl_lidar_localize" => {
+            // 2D LiDAR scan-matching target: central sensor, radial scan rays and matched wall hits
+            p.circle([12.0, 12.0], 2.2);
+            p.arc([12.0, 12.0], 6.0, -55.0, 55.0);
+            p.arc([12.0, 12.0], 6.0, 125.0, 235.0);
+            p.thin(|p| {
+                p.line([12.0, 9.8], [12.0, 4.5]);
+                p.line([12.0, 14.2], [12.0, 19.5]);
+                p.line([14.2, 12.0], [19.5, 12.0]);
+                p.line([9.8, 12.0], [4.5, 12.0]);
+            });
+            p.dot([12.0, 4.5], 1.2);
+            p.dot([19.5, 12.0], 1.2);
+            p.dot([4.5, 12.0], 1.2);
+            p.dot([12.0, 19.5], 1.2);
+        }
+        "ctl_vision_measure" => {
+            // calibrated inspection camera frame with central optics and measurement reticle
+            p.rect(3.0, 5.5, 21.0, 18.5, 1.8);
+            p.circle([12.0, 12.0], 3.4);
+            p.dot([12.0, 12.0], 1.0);
+            p.thin(|p| {
+                p.line([5.5, 8.0], [8.0, 8.0]);
+                p.line([5.5, 8.0], [5.5, 10.5]);
+                p.line([18.5, 16.0], [16.0, 16.0]);
+                p.line([18.5, 16.0], [18.5, 13.5]);
+            });
+        }
+        "ctl_plc" => {
+            // PLC controller module with IEC 61131-3 ladder-logic rung inside
+            p.rect(3.0, 4.5, 21.0, 19.5, 1.6);
+            p.line([6.0, 7.5], [6.0, 16.5]);
+            p.line([18.0, 7.5], [18.0, 16.5]);
+            p.thin(|p| {
+                p.line([6.0, 10.0], [9.2, 10.0]);
+                p.line([9.2, 8.5], [9.2, 11.5]);
+                p.line([11.2, 8.5], [11.2, 11.5]);
+                p.line([11.2, 10.0], [14.0, 10.0]);
+                p.circle([15.4, 10.0], 1.3);
+                p.line([16.7, 10.0], [18.0, 10.0]);
+                p.line([6.0, 14.5], [18.0, 14.5]);
+            });
+        }
+        "weld_process" => {
+            // angled welding torch depositing a melt bead on a plate
+            p.line([3.0, 19.0], [21.0, 19.0]);
+            p.poly(&[[15.5, 3.5], [19.0, 6.0], [13.5, 13.5], [10.8, 11.5], [15.5, 3.5]]);
+            p.line([12.0, 12.5], [10.0, 15.8]);
+            p.arc([10.0, 18.8], 3.2, 195.0, 345.0);
+            p.thin(|p| {
+                p.line([6.0, 13.0], [7.8, 14.5]);
+                p.line([13.2, 15.2], [15.5, 14.2]);
+            });
+        }
+        "am_lpbf" => {
+            // laser powder-bed fusion: descending laser beam fusing stacked layers
+            p.rect(3.0, 12.5, 21.0, 20.0, 1.0);
+            p.arrow([12.0, 3.0], [12.0, 12.0], 2.0);
+            p.dot([12.0, 12.5], 1.2);
+            p.thin(|p| {
+                p.line([5.0, 15.0], [19.0, 15.0]);
+                p.line([5.0, 17.5], [19.0, 17.5]);
+            });
+        }
+        "am_quench" => {
+            // heat-treatment quench: workpiece submerged in wavy coolant bath with cooling plume
+            p.rect(7.0, 9.0, 17.0, 16.5, 1.2);
+            p.wave(3.0, 21.0, 18.5, 1.6, 2.0);
+            p.thin(|p| {
+                p.arrow([9.5, 7.8], [9.5, 3.5], 1.5);
+                p.arrow([14.5, 7.8], [14.5, 3.5], 1.5);
+            });
+        }
+        "heat_source_moving" => {
+            // travelling Gaussian heat source with velocity trail lines
+            p.circle([15.5, 12.0], 4.8);
+            p.dot([15.5, 12.0], 1.5);
+            p.thin(|p| {
+                p.line([3.5, 9.0], [9.2, 9.0]);
+                p.line([2.5, 12.0], [9.0, 12.0]);
+                p.line([4.5, 15.0], [9.2, 15.0]);
+            });
+        }
 
         // ---------------------------------------------------------------- life monitors
         "ctl_life_fatigue" => {
@@ -1384,7 +1492,18 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             // solder ball between two pads with a crack
             p.line([3.0, 5.0], [21.0, 5.0]);
             p.line([3.0, 19.0], [21.0, 19.0]);
-            p.closed(&[[7.0, 5.0], [7.0, 8.0], [5.5, 12.0], [7.0, 16.0], [7.0, 19.0], [17.0, 19.0], [17.0, 16.0], [18.5, 12.0], [17.0, 8.0], [17.0, 5.0]]);
+            p.closed(&[
+                [7.0, 5.0],
+                [7.0, 8.0],
+                [5.5, 12.0],
+                [7.0, 16.0],
+                [7.0, 19.0],
+                [17.0, 19.0],
+                [17.0, 16.0],
+                [18.5, 12.0],
+                [17.0, 8.0],
+                [17.0, 5.0],
+            ]);
             p.poly(&[[7.0, 12.0], [11.0, 10.5], [10.0, 13.5], [14.0, 12.0]]);
         }
         "ctl_life_bondwire" => {
@@ -1754,15 +1873,7 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
         }
         "topopt_solid_3d" => {
             // 3D isometric voxel bracket with internal diagonal truss struts
-            p.poly(&[
-                [3.0, 9.0],
-                [12.0, 4.0],
-                [21.0, 9.0],
-                [21.0, 16.5],
-                [12.0, 21.0],
-                [3.0, 16.5],
-                [3.0, 9.0],
-            ]);
+            p.poly(&[[3.0, 9.0], [12.0, 4.0], [21.0, 9.0], [21.0, 16.5], [12.0, 21.0], [3.0, 16.5], [3.0, 9.0]]);
             p.thin(|p| {
                 p.line([3.0, 9.0], [12.0, 13.5]);
                 p.line([21.0, 9.0], [12.0, 13.5]);

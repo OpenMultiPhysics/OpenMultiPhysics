@@ -89,8 +89,7 @@ pub fn request_new_with_data(ctx: &egui::Context, table: TableAsset) {
 pub fn is_stacked_table_field(comp_kind: &str, key: &str, kind: &ParamKind) -> bool {
     matches!(kind, ParamKind::Func(_, _))
         || (matches!(kind, ParamKind::Text)
-            && ((comp_kind == "el_solenoid" && (key == "psi_lut" || key == "force_lut"))
-                || key == "cap_hardening"))
+            && ((comp_kind == "el_solenoid" && (key == "psi_lut" || key == "force_lut")) || key == "cap_hardening"))
 }
 
 /// Where an inline lookup table comes from on a component and how centralizing it links back.
@@ -352,11 +351,8 @@ fn parse_extrap(s: &str) -> TableExtrap {
 }
 
 fn sanitize_table_base(s: &str) -> String {
-    let mut clean: String = s
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let mut clean: String =
+        s.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     while clean.contains("__") {
         clean = clean.replace("__", "_");
     }
@@ -547,7 +543,8 @@ fn discover_inline_tables(project: &Project) -> Vec<InlineTableSite> {
                         parse_f64_list(comp_text_param(c, def, "inline_y")),
                     ) && xs.len() >= 2
                         && xs.len() == ys.len()
-                        && let Ok(preview) = TableAsset::new_1d(&comp_slug, "x", "", xs, ys, "", TableInterp::Linear, extrap)
+                        && let Ok(preview) =
+                            TableAsset::new_1d(&comp_slug, "x", "", xs, ys, "", TableInterp::Linear, extrap)
                     {
                         out.push(InlineTableSite {
                             comp_id: c.id,
@@ -666,10 +663,9 @@ fn discover_inline_tables(project: &Project) -> Vec<InlineTableSite> {
                 }
             }
             "el_solenoid" => {
-                for (key, label, unit) in [
-                    ("psi_lut", "2D Flux LUT ψ(i, x)", "Wb"),
-                    ("force_lut", "2D Force LUT F(i, x)", "N"),
-                ] {
+                for (key, label, unit) in
+                    [("psi_lut", "2D Flux LUT ψ(i, x)", "Wb"), ("force_lut", "2D Force LUT F(i, x)", "N")]
+                {
                     let raw = comp_text_param(c, def, key).trim();
                     if raw.is_empty() || omp::materials::find_table(&project.tables, raw).is_some() {
                         continue;
@@ -699,7 +695,9 @@ fn discover_inline_tables(project: &Project) -> Vec<InlineTableSite> {
                 _ => false,
             });
             let is_non_default = c.params.get("cap_hardening").is_some_and(|v| v != &pd.default);
-            let applies = pd.visible_in_cases(c, Some(project.study.kind), Some(&project.cases)) || plast_uses_cap || is_non_default;
+            let applies = pd.visible_in_cases(c, Some(project.study.kind), Some(&project.cases))
+                || plast_uses_cap
+                || is_non_default;
             if applies {
                 let raw = comp_text_param(c, def, "cap_hardening").trim();
                 if !raw.is_empty() && omp::materials::find_table(&project.tables, raw).is_none() {
@@ -788,7 +786,15 @@ fn default_table(name: &str, ndim: usize) -> TableAsset {
         _ => (vec![ax("x"), ax("y"), ax("z")], 8),
     };
     let values = if ndim == 1 { vec![0.0, 1.0] } else { vec![0.0; len] };
-    TableAsset { name: name.into(), description: String::new(), axes, values, value_unit: String::new(), interp: TableInterp::Linear, extrap: TableExtrap::Clamp }
+    TableAsset {
+        name: name.into(),
+        description: String::new(),
+        axes,
+        values,
+        value_unit: String::new(),
+        interp: TableInterp::Linear,
+        extrap: TableExtrap::Clamp,
+    }
 }
 
 fn dims_text(t: &TableAsset) -> String {
@@ -891,8 +897,7 @@ fn sorted_indices(tables: &[TableAsset]) -> Vec<usize> {
 fn comp_uses_table(c: &Component, table: &str) -> bool {
     c.table_links.values().any(|n| n.trim().eq_ignore_ascii_case(table))
         || c.params.iter().any(|(k, v)| {
-            is_table_text_param(&c.kind, k)
-                && matches!(v, Value::Text(s) if s.trim().eq_ignore_ascii_case(table))
+            is_table_text_param(&c.kind, k) && matches!(v, Value::Text(s) if s.trim().eq_ignore_ascii_case(table))
         })
 }
 
@@ -959,7 +964,10 @@ fn rename_table(project: &mut Project, old: &str, new: &str) {
         for s in m.property_slots_mut() {
             fix(s.law, old, new);
         }
-        for l in [&mut m.yield_stress, &mut m.hardening_modulus, &mut m.br_remanence, &mut m.n_refractive].into_iter().flatten() {
+        for l in [&mut m.yield_stress, &mut m.hardening_modulus, &mut m.br_remanence, &mut m.n_refractive]
+            .into_iter()
+            .flatten()
+        {
             fix(l, old, new);
         }
         if let Some(a) = &mut m.k_th_ortho {
@@ -968,7 +976,17 @@ fn rename_table(project: &mut Project, old: &str, new: &str) {
             }
         }
         if let Some(o) = &mut m.orthotropic {
-            for l in [&mut o.e1, &mut o.e2, &mut o.e3, &mut o.g12, &mut o.g23, &mut o.g13, &mut o.nu12, &mut o.nu23, &mut o.nu13] {
+            for l in [
+                &mut o.e1,
+                &mut o.e2,
+                &mut o.e3,
+                &mut o.g12,
+                &mut o.g23,
+                &mut o.g13,
+                &mut o.nu12,
+                &mut o.nu23,
+                &mut o.nu13,
+            ] {
                 fix(l, old, new);
             }
         }
@@ -1032,9 +1050,16 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
     }
     let mut open = is_open(ctx);
     if open {
-        detach::native_window(ctx, "tables_window", "Tables — lookup tables and tabular inputs", [940.0, 640.0], &mut open, |ui| {
-            changed |= window_body(ui, &mut st, &mut *project);
-        });
+        detach::native_window(
+            ctx,
+            "tables_window",
+            "Tables — lookup tables and tabular inputs",
+            [940.0, 640.0],
+            &mut open,
+            |ui| {
+                changed |= window_body(ui, &mut st, &mut *project);
+            },
+        );
         if open != is_open(ctx) {
             ctx.data_mut(|d| d.insert_temp(open_id(), open));
         }
@@ -1085,7 +1110,8 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
         {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
+                    let stem =
+                        path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
                     let name = omp::materials::unique_table_name(&project.tables, &stem);
                     match parse_by_dim(&name, &text, st.import_dim, TableInterp::Linear) {
                         Ok(t) => {
@@ -1109,7 +1135,9 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
             ui.selectable_value(&mut st.import_dim, n, format!("{n}D"));
         }
     });
-    ui.label(RichText::new("1D: x,y columns · 2D: matrix, column axis in row 1 · 3D: x,y,z,value columns").small().weak());
+    ui.label(
+        RichText::new("1D: x,y columns · 2D: matrix, column axis in row 1 · 3D: x,y,z,value columns").small().weak(),
+    );
     if let Some((sev, msg)) = &st.status {
         viewkit::status_banner(ui, *sev, msg);
     }
@@ -1259,7 +1287,10 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
             st.confirm_delete = None;
             st.usage_cache = None;
             st.inline_cache = None;
-            st.set_ok(format!("Centralized {count} inline table{} and linked their components", if count == 1 { "" } else { "s" }));
+            st.set_ok(format!(
+                "Centralized {count} inline table{} and linked their components",
+                if count == 1 { "" } else { "s" }
+            ));
             changed = true;
         }
     } else if let Some((cid, key)) = centralize_one
@@ -1342,7 +1373,8 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
         st.slice = 0;
     }
     {
-        let others_taken = |name: &str| project.tables.iter().enumerate().any(|(i, t)| i != ti && t.name.eq_ignore_ascii_case(name));
+        let others_taken =
+            |name: &str| project.tables.iter().enumerate().any(|(i, t)| i != ti && t.name.eq_ignore_ascii_case(name));
         ui.horizontal_wrapped(|ui| {
             ui.label("Name");
             let r = ui.add(egui::TextEdit::singleline(&mut st.name_buf).desired_width(200.0));
@@ -1400,7 +1432,8 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     egui::Grid::new("tables_win_axes").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
         for (k, ax) in t.axes.iter_mut().enumerate() {
             ui.label(RichText::new(format!("Axis {}", k + 1)).small());
-            changed |= ui.add(egui::TextEdit::singleline(&mut ax.name).desired_width(110.0).hint_text("name")).changed();
+            changed |=
+                ui.add(egui::TextEdit::singleline(&mut ax.name).desired_width(110.0).hint_text("name")).changed();
             changed |= ui.add(egui::TextEdit::singleline(&mut ax.unit).desired_width(70.0).hint_text("unit")).changed();
             ui.label(RichText::new(format!("{} points", ax.coords.len())).small().weak());
             ui.end_row();
@@ -1416,7 +1449,11 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
 
     // data exchange
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Paste CSV…").on_hover_text("Paste CSV text (for example copied from a spreadsheet) to replace the data").clicked() {
+        if ui
+            .button("Paste CSV…")
+            .on_hover_text("Paste CSV text (for example copied from a spreadsheet) to replace the data")
+            .clicked()
+        {
             st.paste_open = !st.paste_open;
         }
         if ui.button("Import CSV…").on_hover_text("Replace the data with the contents of a CSV file").clicked()
@@ -1435,7 +1472,8 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
             }
         }
         if ui.button("Export CSV…").clicked()
-            && let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(format!("{}.csv", t.name)).save_file()
+            && let Some(path) =
+                rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(format!("{}.csv", t.name)).save_file()
         {
             match std::fs::write(&path, t.to_csv()) {
                 Ok(()) => st.set_ok(format!("Saved {}", path.display())),
@@ -1449,7 +1487,9 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     });
     if st.paste_open {
         ui.label(RichText::new("Paste the CSV here (Ctrl/Cmd+V), then press Apply.").small().weak());
-        ui.add(egui::TextEdit::multiline(&mut st.paste_text).code_editor().desired_rows(6).desired_width(f32::INFINITY));
+        ui.add(
+            egui::TextEdit::multiline(&mut st.paste_text).code_editor().desired_rows(6).desired_width(f32::INFINITY),
+        );
         ui.horizontal(|ui| {
             if ui.button("Apply").clicked() {
                 match parse_by_dim(&t.name, &st.paste_text, t.ndim(), t.interp) {
@@ -1485,7 +1525,9 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
                 ui.label(format!("Slice along {} (axis 1):", t.axes[0].name));
                 ui.add(egui::Slider::new(&mut st.slice, 0..=n0.saturating_sub(1)));
                 ui.label(format!("{} = ", t.axes[0].name));
-                changed |= numfield::bounded_sci(ui, &mut t.axes[0].coords[st.slice], f64::NEG_INFINITY, f64::INFINITY, 0.01).changed();
+                changed |=
+                    numfield::bounded_sci(ui, &mut t.axes[0].coords[st.slice], f64::NEG_INFINITY, f64::INFINITY, 0.01)
+                        .changed();
                 if ui.small_button("+ slice").on_hover_text("Insert a slice after this one").clicked() {
                     insert_along(t, 0, st.slice);
                     st.slice += 1;
@@ -1522,7 +1564,8 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     let nd = t.ndim().min(3);
     for k in 0..nd {
         let ax = &t.axes[k];
-        let span = (ax.coords.last().copied().unwrap_or(1.0) - ax.coords.first().copied().unwrap_or(0.0)).abs().max(1e-6);
+        let span =
+            (ax.coords.last().copied().unwrap_or(1.0) - ax.coords.first().copied().unwrap_or(0.0)).abs().max(1e-6);
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} [{}]", ax.name, ax.unit));
             numfield::bounded_sci(ui, &mut st.query[k], f64::NEG_INFINITY, f64::INFINITY, span * 0.01);
@@ -1530,9 +1573,17 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     }
     match t.eval(&st.query[..nd]) {
         Ok(v) => {
-            ui.label(RichText::new(format!("= {} {}", omp::model::fmt_sci(v), t.value_unit)).strong().color(theme::success(dark)));
+            ui.label(
+                RichText::new(format!("= {} {}", omp::model::fmt_sci(v), t.value_unit))
+                    .strong()
+                    .color(theme::success(dark)),
+            );
             if let Ok(g) = t.grad(&st.query[..nd]) {
-                let s: Vec<String> = g.iter().enumerate().map(|(k, g)| format!("∂/∂{} = {}", t.axes[k].name, omp::model::fmt_sci(*g))).collect();
+                let s: Vec<String> = g
+                    .iter()
+                    .enumerate()
+                    .map(|(k, g)| format!("∂/∂{} = {}", t.axes[k].name, omp::model::fmt_sci(*g)))
+                    .collect();
                 ui.label(RichText::new(s.join(" · ")).small().monospace().weak());
             }
         }
@@ -1562,14 +1613,29 @@ fn grid_1d(ui: &mut egui::Ui, t: &mut TableAsset) -> bool {
             for r in 0..n {
                 ui.label(RichText::new(format!("{}", r + 1)).small().weak());
                 let x = t.axes[0].coords[r];
-                changed |= numfield::bounded_sci(ui, &mut t.axes[0].coords[r], f64::NEG_INFINITY, f64::INFINITY, (x.abs() * 0.01).max(1e-4)).changed();
+                changed |= numfield::bounded_sci(
+                    ui,
+                    &mut t.axes[0].coords[r],
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    (x.abs() * 0.01).max(1e-4),
+                )
+                .changed();
                 let v = t.values[r];
-                changed |= numfield::bounded_sci(ui, &mut t.values[r], f64::NEG_INFINITY, f64::INFINITY, (v.abs() * 0.01).max(1e-4)).changed();
+                changed |= numfield::bounded_sci(
+                    ui,
+                    &mut t.values[r],
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    (v.abs() * 0.01).max(1e-4),
+                )
+                .changed();
                 ui.horizontal(|ui| {
                     if ui.small_button("+").on_hover_text("Insert a row after this one").clicked() {
                         ins = Some(r);
                     }
-                    if ui.add_enabled(n > 1, egui::Button::new("×").small()).on_hover_text("Delete this row").clicked() {
+                    if ui.add_enabled(n > 1, egui::Button::new("×").small()).on_hover_text("Delete this row").clicked()
+                    {
                         del = Some(r);
                     }
                 });
@@ -1607,7 +1673,11 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
                     if ui.small_button("+").on_hover_text("Insert a column after this one").clicked() {
                         ins_c = Some(c);
                     }
-                    if ui.add_enabled(nc > 1, egui::Button::new("×").small()).on_hover_text("Delete this column").clicked() {
+                    if ui
+                        .add_enabled(nc > 1, egui::Button::new("×").small())
+                        .on_hover_text("Delete this column")
+                        .clicked()
+                    {
                         del_c = Some(c);
                     }
                 });
@@ -1618,18 +1688,39 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
             ui.label(RichText::new(corner).small().weak());
             for c in 0..nc {
                 let x = t.axes[ca].coords[c];
-                changed |= numfield::bounded_sci(ui, &mut t.axes[ca].coords[c], f64::NEG_INFINITY, f64::INFINITY, (x.abs() * 0.01).max(1e-4)).changed();
+                changed |= numfield::bounded_sci(
+                    ui,
+                    &mut t.axes[ca].coords[c],
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    (x.abs() * 0.01).max(1e-4),
+                )
+                .changed();
             }
             ui.label("");
             ui.end_row();
             for r in 0..nr {
                 let x = t.axes[ra].coords[r];
-                changed |= numfield::bounded_sci(ui, &mut t.axes[ra].coords[r], f64::NEG_INFINITY, f64::INFINITY, (x.abs() * 0.01).max(1e-4)).changed();
+                changed |= numfield::bounded_sci(
+                    ui,
+                    &mut t.axes[ra].coords[r],
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    (x.abs() * 0.01).max(1e-4),
+                )
+                .changed();
                 for c in 0..nc {
                     let i = base + r * rs + c * cs;
                     if i < t.values.len() {
                         let v = t.values[i];
-                        changed |= numfield::bounded_sci(ui, &mut t.values[i], f64::NEG_INFINITY, f64::INFINITY, (v.abs() * 0.01).max(1e-4)).changed();
+                        changed |= numfield::bounded_sci(
+                            ui,
+                            &mut t.values[i],
+                            f64::NEG_INFINITY,
+                            f64::INFINITY,
+                            (v.abs() * 0.01).max(1e-4),
+                        )
+                        .changed();
                     } else {
                         ui.label("");
                     }
@@ -1638,7 +1729,8 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
                     if ui.small_button("+").on_hover_text("Insert a row after this one").clicked() {
                         ins_r = Some(r);
                     }
-                    if ui.add_enabled(nr > 1, egui::Button::new("×").small()).on_hover_text("Delete this row").clicked() {
+                    if ui.add_enabled(nr > 1, egui::Button::new("×").small()).on_hover_text("Delete this row").clicked()
+                    {
                         del_r = Some(r);
                     }
                 });
@@ -1690,18 +1782,24 @@ fn preview_1d(ui: &mut egui::Ui, st: &mut TablesUi, t: &TableAsset) {
     let name = t.name.clone();
     viewkit::plot(("tables_win_plot", t.name.as_str())).height(220.0).show(ui, |pu| {
         pu.line(Line::new(name.clone(), PlotPoints::from(curve)).color(theme::series_line(0, dark)).width(1.8));
-        pu.points(Points::new(format!("{name} (grid)"), PlotPoints::from(pts)).color(theme::series_line(1, dark)).radius(3.0));
+        pu.points(
+            Points::new(format!("{name} (grid)"), PlotPoints::from(pts)).color(theme::series_line(1, dark)).radius(3.0),
+        );
     });
-    ui.label(RichText::new(format!("x: {} [{}]   y: [{}]", t.axes[0].name, t.axes[0].unit, t.value_unit)).small().weak());
+    ui.label(
+        RichText::new(format!("x: {} [{}]   y: [{}]", t.axes[0].name, t.axes[0].unit, t.value_unit)).small().weak(),
+    );
 }
 
 /// Heat map of the grid values of a 2D table (or one slice of a 3D table): one cell per grid node.
-#[allow(clippy::too_many_arguments)]
 fn heat_map(ui: &mut egui::Ui, t: &TableAsset, ra: usize, ca: usize, base: usize, rs: usize, cs: usize, slice: usize) {
     // for 2D tables rows are axis 0 and columns axis 1 (the arguments say axis 1 / 2 for 3D slices)
     let (ra, ca) = if t.ndim() == 2 { (0, 1) } else { (ra, ca) };
     let (nr, nc) = (t.axes[ra].coords.len(), t.axes[ca].coords.len());
-    let vals: Vec<f64> = (0..nr).flat_map(|r| (0..nc).map(move |c| (r, c))).filter_map(|(r, c)| t.values.get(base + r * rs + c * cs).copied()).collect();
+    let vals: Vec<f64> = (0..nr)
+        .flat_map(|r| (0..nc).map(move |c| (r, c)))
+        .filter_map(|(r, c)| t.values.get(base + r * rs + c * cs).copied())
+        .collect();
     if vals.is_empty() {
         return;
     }
@@ -1737,7 +1835,16 @@ fn heat_map(ui: &mut egui::Ui, t: &TableAsset, ra: usize, ca: usize, base: usize
             ));
         }
     }
-    let slice_txt = if t.ndim() == 3 { format!(" (slice {} of {} = {})", slice + 1, t.axes[0].name, omp::model::fmt_sci(t.axes[0].coords.get(slice).copied().unwrap_or(0.0))) } else { String::new() };
+    let slice_txt = if t.ndim() == 3 {
+        format!(
+            " (slice {} of {} = {})",
+            slice + 1,
+            t.axes[0].name,
+            omp::model::fmt_sci(t.axes[0].coords.get(slice).copied().unwrap_or(0.0))
+        )
+    } else {
+        String::new()
+    };
     ui.label(
         RichText::new(format!(
             "rows (up): {} [{}] · columns (right): {} [{}]{} · color: {} .. {} {}",
@@ -1763,7 +1870,9 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
     let mut centralize_now = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("{} · {}", site.comp_name, site.label)).strong().size(15.0));
-        ui.label(RichText::new(format!("({}) · inline {}D [{}]", site.comp_kind, t.ndim(), dims_text(t))).small().weak());
+        ui.label(
+            RichText::new(format!("({}) · inline {}D [{}]", site.comp_kind, t.ndim(), dims_text(t))).small().weak(),
+        );
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -1773,7 +1882,9 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
                 egui::Button::new(RichText::new("Centralize into Tables…").strong().color(theme::on_solid(acc)))
                     .fill(acc),
             )
-            .on_hover_text("Create a centralized TableAsset with this data, link the component to it, and open the grid editor")
+            .on_hover_text(
+                "Create a centralized TableAsset with this data, link the component to it, and open the grid editor",
+            )
             .clicked()
         {
             centralize_now = true;
@@ -1783,9 +1894,7 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
             st.set_info("Copied inline table CSV to clipboard");
         }
     });
-    if centralize_now
-        && let Some((idx, name)) = centralize_inline_site(project, site)
-    {
+    if centralize_now && let Some((idx, name)) = centralize_inline_site(project, site) {
         st.selected = Some(idx);
         st.selected_inline = None;
         st.name_for = None;
@@ -1822,7 +1931,11 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
             (Some(&lo), Some(&hi)) => format!(" ({} .. {})", omp::model::fmt_sci(lo), omp::model::fmt_sci(hi)),
             _ => String::new(),
         };
-        ui.label(RichText::new(format!("Axis {}: {}{} — {} points{}", k + 1, ax.name, u, ax.coords.len(), range)).small().weak());
+        ui.label(
+            RichText::new(format!("Axis {}: {}{} — {} points{}", k + 1, ax.name, u, ax.coords.len(), range))
+                .small()
+                .weak(),
+        );
     }
     ui.separator();
 
@@ -1857,26 +1970,35 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
             let show_n = n.min(MAX_PREVIEW_ROWS);
             let hx = format!("{} [{}]", t.axes[0].name, t.axes[0].unit);
             let hy = format!("value [{}]", t.value_unit);
-            egui::ScrollArea::horizontal().id_salt(("tables_inline_prev1d", site.comp_id, site.key.as_str())).show(ui, |ui| {
-                egui::Grid::new(("tables_inline_prev1d_g", site.comp_id, site.key.as_str()))
-                    .num_columns(3)
-                    .striped(true)
-                    .spacing([12.0, 3.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("#").small().weak());
-                        ui.label(RichText::new(hx).small().strong());
-                        ui.label(RichText::new(hy).small().strong());
-                        ui.end_row();
-                        for r in 0..show_n {
-                            ui.label(RichText::new(format!("{}", r + 1)).small().weak());
-                            ui.label(RichText::new(omp::model::fmt_sci(t.axes[0].coords[r])).monospace().small());
-                            ui.label(RichText::new(omp::model::fmt_sci(t.values[r])).monospace().small());
+            egui::ScrollArea::horizontal().id_salt(("tables_inline_prev1d", site.comp_id, site.key.as_str())).show(
+                ui,
+                |ui| {
+                    egui::Grid::new(("tables_inline_prev1d_g", site.comp_id, site.key.as_str()))
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([12.0, 3.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("#").small().weak());
+                            ui.label(RichText::new(hx).small().strong());
+                            ui.label(RichText::new(hy).small().strong());
                             ui.end_row();
-                        }
-                    });
-            });
+                            for r in 0..show_n {
+                                ui.label(RichText::new(format!("{}", r + 1)).small().weak());
+                                ui.label(RichText::new(omp::model::fmt_sci(t.axes[0].coords[r])).monospace().small());
+                                ui.label(RichText::new(omp::model::fmt_sci(t.values[r])).monospace().small());
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
             if n > show_n {
-                ui.label(RichText::new(format!("Showing first {show_n} of {n} points. Centralize into Tables to view and edit all rows.")).small().weak());
+                ui.label(
+                    RichText::new(format!(
+                        "Showing first {show_n} of {n} points. Centralize into Tables to view and edit all rows."
+                    ))
+                    .small()
+                    .weak(),
+                );
             }
         }
         2 | 3 => {
@@ -1892,30 +2014,43 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
             let show_r = nr.min(MAX_PREVIEW_ROWS);
             let show_c = nc.min(MAX_PREVIEW_COLS);
             let corner = format!("{} ↓ / {} →", t.axes[ra].name, t.axes[ca].name);
-            egui::ScrollArea::horizontal().id_salt(("tables_inline_prev2d", site.comp_id, site.key.as_str())).show(ui, |ui| {
-                egui::Grid::new(("tables_inline_prev2d_g", site.comp_id, site.key.as_str()))
-                    .striped(true)
-                    .spacing([8.0, 3.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(corner).small().weak());
-                        for c in 0..show_c {
-                            ui.label(RichText::new(omp::model::fmt_sci(t.axes[ca].coords[c])).small().strong().monospace());
-                        }
-                        ui.end_row();
-                        for r in 0..show_r {
-                            ui.label(RichText::new(omp::model::fmt_sci(t.axes[ra].coords[r])).small().strong().monospace());
+            egui::ScrollArea::horizontal().id_salt(("tables_inline_prev2d", site.comp_id, site.key.as_str())).show(
+                ui,
+                |ui| {
+                    egui::Grid::new(("tables_inline_prev2d_g", site.comp_id, site.key.as_str()))
+                        .striped(true)
+                        .spacing([8.0, 3.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(corner).small().weak());
                             for c in 0..show_c {
-                                let txt = t
-                                    .values
-                                    .get(base + r * rs + c)
-                                    .map(|&v| omp::model::fmt_sci(v))
-                                    .unwrap_or_default();
-                                ui.label(RichText::new(txt).monospace().small());
+                                ui.label(
+                                    RichText::new(omp::model::fmt_sci(t.axes[ca].coords[c]))
+                                        .small()
+                                        .strong()
+                                        .monospace(),
+                                );
                             }
                             ui.end_row();
-                        }
-                    });
-            });
+                            for r in 0..show_r {
+                                ui.label(
+                                    RichText::new(omp::model::fmt_sci(t.axes[ra].coords[r]))
+                                        .small()
+                                        .strong()
+                                        .monospace(),
+                                );
+                                for c in 0..show_c {
+                                    let txt = t
+                                        .values
+                                        .get(base + r * rs + c)
+                                        .map(|&v| omp::model::fmt_sci(v))
+                                        .unwrap_or_default();
+                                    ui.label(RichText::new(txt).monospace().small());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
             if nr > show_r || nc > show_c {
                 ui.label(
                     RichText::new(format!(
@@ -1938,7 +2073,6 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
 /// above `cap_hardening` (1D table or `alpha:p_b` pairs), and above function attributes (the attribute follows
 /// the table through `links`, see `Component::table_links`). Everything else is drawn by `plain`.
 /// Returns true when the value or a link changed.
-#[allow(clippy::too_many_arguments)]
 pub fn table_field(
     ui: &mut egui::Ui,
     id: &str,
@@ -1951,7 +2085,9 @@ pub fn table_field(
     plain: impl FnOnce(&mut egui::Ui, &mut Value) -> bool,
 ) -> bool {
     let help = omp::docs::param_help(comp_kind, key);
-    let is_name_field = matches!(kind, ParamKind::Text) && comp_kind.starts_with("ctl_") && (key == "table" || key.ends_with("_table"));
+    let is_name_field = matches!(kind, ParamKind::Text)
+        && library::is_kind_family(comp_kind, "control")
+        && (key == "table" || key.ends_with("_table"));
     if is_name_field {
         let ndim = match comp_kind {
             "ctl_lut2d" => 2,
@@ -1997,8 +2133,16 @@ pub fn table_field(
     plain(ui, val)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn name_dropdown(ui: &mut egui::Ui, id: &str, project: &Project, comp_kind: &str, key: &str, ndim: usize, val: &mut Value, help: &str) -> bool {
+fn name_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    project: &Project,
+    comp_kind: &str,
+    key: &str,
+    ndim: usize,
+    val: &mut Value,
+    help: &str,
+) -> bool {
     let text = match &*val {
         Value::Text(s) | Value::Choice(s) => s.trim().to_string(),
         _ => String::new(),
@@ -2006,7 +2150,9 @@ fn name_dropdown(ui: &mut egui::Ui, id: &str, project: &Project, comp_kind: &str
     let is_existing_table = !text.is_empty() && omp::materials::find_table(&project.tables, &text).is_some();
     // Inline JSON (solenoid LUT) or inline x:y pairs (cap_hardening) count as "no table" rather than a missing name.
     let inline_json = !is_existing_table && (text.starts_with('{') || text.starts_with('['));
-    let inline_cap = !is_existing_table && key == "cap_hardening" && (text.contains(':') || text.contains(',') || text.contains(';'));
+    let inline_cap = !is_existing_table
+        && key == "cap_hardening"
+        && (text.contains(':') || text.contains(',') || text.contains(';'));
     let has_inline = inline_json || inline_cap;
     let mut name = if has_inline { String::new() } else { text.clone() };
     let base = if key == "table" { format!("lut_{ndim}d") } else { key.to_string() };
@@ -2034,11 +2180,18 @@ fn name_dropdown(ui: &mut egui::Ui, id: &str, project: &Project, comp_kind: &str
 /// created and the Tables window opens) and an "Edit…" / "Tables…" button so the Tables window is always reachable.
 /// `name` is the selected table name; with `allow_none` an empty name ("no table: inline values") can be chosen.
 /// True when `name` changed.
-pub fn table_picker(ui: &mut egui::Ui, id: &str, tables: &[TableAsset], ndim: usize, base: &str, allow_none: bool, name: &mut String) -> bool {
+pub fn table_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    tables: &[TableAsset],
+    ndim: usize,
+    base: &str,
+    allow_none: bool,
+    name: &mut String,
+) -> bool {
     table_picker_inner(ui, id, tables, ndim, base, allow_none, name, false, "", || None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn table_picker_inner(
     ui: &mut egui::Ui,
     id: &str,
@@ -2070,7 +2223,9 @@ fn table_picker_inner(
     ui.horizontal_wrapped(|ui| {
         let w = (ui.available_width() - 62.0).clamp(90.0, 200.0);
         let tip = if help.is_empty() {
-            format!("Select a centralized {ndim}D table asset from the Tables window (or leave empty to use inline values).")
+            format!(
+                "Select a centralized {ndim}D table asset from the Tables window (or leave empty to use inline values)."
+            )
         } else {
             help.to_string()
         };
@@ -2085,7 +2240,10 @@ fn table_picker_inner(
                 ui.label(RichText::new(format!("No {ndim}D tables in this model")).small().weak());
             }
             for t in list {
-                if ui.selectable_label(t.name.eq_ignore_ascii_case(&cur), format!("{}  [{}]", t.name, dims_text(t))).clicked() {
+                if ui
+                    .selectable_label(t.name.eq_ignore_ascii_case(&cur), format!("{}  [{}]", t.name, dims_text(t)))
+                    .clicked()
+                {
                     *name = t.name.clone();
                     changed = true;
                 }
@@ -2137,7 +2295,6 @@ fn table_picker_inner(
 }
 
 /// Table picker above a function attribute: the attribute follows the chosen 1D table (`links`) or is an inline curve.
-#[allow(clippy::too_many_arguments)]
 fn func_picker(
     ui: &mut egui::Ui,
     id: &str,
@@ -2170,46 +2327,58 @@ fn func_picker(
             None => "inline curve".to_string(),
         };
         let w = (ui.available_width() - 62.0).clamp(90.0, 170.0);
-        let combo = egui::ComboBox::from_id_salt(format!("{id}_fromtbl")).selected_text(shown).width(w).show_ui(ui, |ui| {
-            if ui.selectable_label(linked.is_none(), "inline curve").on_hover_text("Keep the current points as an editable curve of this component").clicked() && linked.is_some() {
-                links.remove(key);
-                changed = true;
-            }
-            let mut ones: Vec<&TableAsset> = project.tables.iter().filter(|t| t.ndim() == 1).collect();
-            ones.sort_by_key(|t| t.name.to_lowercase());
-            if ones.is_empty() {
-                ui.label(RichText::new("No 1D tables in this model").small().weak());
-            }
-            for t in ones {
+        let combo =
+            egui::ComboBox::from_id_salt(format!("{id}_fromtbl")).selected_text(shown).width(w).show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(linked.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&t.name)), &t.name)
-                    .on_hover_text("Follow this table: later edits of the table apply to this attribute")
+                    .selectable_label(linked.is_none(), "inline curve")
+                    .on_hover_text("Keep the current points as an editable curve of this component")
                     .clicked()
-                    && let Some(f) = t.to_fn_spec_1d()
+                    && linked.is_some()
                 {
-                    links.insert(key.to_string(), t.name.clone());
-                    *val = Value::Func(f);
+                    links.remove(key);
                     changed = true;
                 }
-            }
-            ui.separator();
-            if linked.is_none()
-                && let Value::Func(FnSpec::Table { pts }) = &*val
-                && pts.len() >= 2
-                && let Some(asset) = parse_fn_table(key, pts, x_label, y_unit)
-                && ui
-                    .button("Centralize inline…")
-                    .on_hover_text("Promote these inline table points into a centralized 1D table and open the Tables window")
+                let mut ones: Vec<&TableAsset> = project.tables.iter().filter(|t| t.ndim() == 1).collect();
+                ones.sort_by_key(|t| t.name.to_lowercase());
+                if ones.is_empty() {
+                    ui.label(RichText::new("No 1D tables in this model").small().weak());
+                }
+                for t in ones {
+                    if ui
+                        .selectable_label(linked.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&t.name)), &t.name)
+                        .on_hover_text("Follow this table: later edits of the table apply to this attribute")
+                        .clicked()
+                        && let Some(f) = t.to_fn_spec_1d()
+                    {
+                        links.insert(key.to_string(), t.name.clone());
+                        *val = Value::Func(f);
+                        changed = true;
+                    }
+                }
+                ui.separator();
+                if linked.is_none()
+                    && let Value::Func(FnSpec::Table { pts }) = &*val
+                    && pts.len() >= 2
+                    && let Some(asset) = parse_fn_table(key, pts, x_label, y_unit)
+                    && ui
+                        .button("Centralize inline…")
+                        .on_hover_text(
+                            "Promote these inline table points into a centralized 1D table and open the Tables window",
+                        )
+                        .clicked()
+                {
+                    centralize_asset = Some(asset);
+                    ui.close();
+                }
+                if ui
+                    .button("New table…")
+                    .on_hover_text("Create a 1D table (opens the Tables window) and follow it")
                     .clicked()
-            {
-                centralize_asset = Some(asset);
-                ui.close();
-            }
-            if ui.button("New table…").on_hover_text("Create a 1D table (opens the Tables window) and follow it").clicked() {
-                new_table = true;
-                ui.close();
-            }
-        });
+                {
+                    new_table = true;
+                    ui.close();
+                }
+            });
         super::props::attach_help(combo.response, &link_tip);
         if found {
             if let Some(n) = &linked
@@ -2232,7 +2401,11 @@ fn func_picker(
             *val = Value::Func(f);
             changed = true;
         }
-        ui.label(RichText::new(format!("follows table '{n}' ({} points); edit it in the Tables window", val_points(val))).small().weak());
+        ui.label(
+            RichText::new(format!("follows table '{n}' ({} points); edit it in the Tables window", val_points(val)))
+                .small()
+                .weak(),
+        );
     }
     if let Some(mut asset) = centralize_asset {
         let name = omp::materials::unique_table_name(&project.tables, key);

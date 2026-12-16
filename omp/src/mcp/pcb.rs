@@ -6,17 +6,15 @@
 //! synthetic reference boards) are stored in an in-memory session with an incremental
 //! [`crate::pcb::PcbCache`] so repeated L0/L1 evaluations reuse unchanged geometry hashes.
 
-use super::tools::{Ctx, Effect, ToolDef, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::pcb::board::BoardModel;
 use crate::pcb::cavity::CavitySpec;
 use crate::pcb::intent::{BoardType, DesignIntent};
 use crate::pcb::ipc2581::read_ipc2581_file;
 use crate::pcb::kicad::{PartChange, export_kicad_changes, parse_kicad_pcb, read_kicad_pcb_file};
-use crate::pcb::optimize::{
-    TraceFabSpec, optimize_decaps, optimize_key_part_placement, trace_fab_yield_mc,
-};
-use crate::pcb::si_pi::{PdnAcProblem, PdnDecap};
+use crate::pcb::optimize::{TraceFabSpec, optimize_decaps, optimize_key_part_placement, trace_fab_yield_mc};
 use crate::pcb::review::build_review_report;
+use crate::pcb::si_pi::{PdnAcProblem, PdnDecap};
 use crate::pcb::{EvalOptions, EvalReport, Fidelity, PcbCache, evaluate_pcb, explain_kpi};
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
@@ -37,17 +35,11 @@ fn session() -> &'static Mutex<PcbSession> {
     S.get_or_init(|| Mutex::new(PcbSession::default()))
 }
 
-/// Tool definitions appended to [`super::tools::tool_defs`].
-pub(super) fn defs() -> Vec<ToolDef> {
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let t = |name, effect, description, schema| ToolDef {
-        name,
-        effect,
-        description,
-        schema,
-    };
     vec![
-        t(
+        ToolEntry::edit_args(
             "import_pcb",
             Files,
             "Import a PCB layout from a KiCad 7-9 (.kicad_pcb) or open XML IPC-2581 (.xml/.cvg) file, inline KiCad text, or built-in synthetic benchmark ('sample_mixed_signal'). Optionally loads a DesignIntent JSON file or initializes a board-type checklist (general | mixed_signal | power | rf | high_speed). Returns stackup, net/footprint/track/via/zone counts, and geometry hash.",
@@ -62,8 +54,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_import_pcb,
         ),
-        t(
+        ToolEntry::edit_args(
             "review_pcb",
             ReadOnly,
             "Run a severity-ranked physics review of the loaded PCB layout at fidelity L0 (closed-form rules, <10 ms), L1 (+ 2D cross-section quasi-TEM, plane IR drop, 2.5D thermal), L2 (+ PDN cavity + decap AC impedance), or L3 (+ Ott/Paul relative EMI screening). Lists violations ranked Critical->Info with KPI values, thresholds, coordinates, physics explanations, suggested fixes, unchecked design-intent items, and timing.",
@@ -76,8 +69,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_review_pcb,
         ),
-        t(
+        ToolEntry::edit_args(
             "evaluate_pcb",
             ReadOnly,
             "Evaluate physics KPIs of the loaded PCB layout using the incremental geometry-hash cache. Supports fidelity L0, L1, L2, or L3 and optional net/rail filtering. Returns a structured summary with cache hit/miss counts and solver/wall time.",
@@ -90,8 +84,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_evaluate_pcb,
         ),
-        t(
+        ToolEntry::edit_args(
             "pcb_kpis",
             ReadOnly,
             "Return compact JSON of the most recent PCB physics KPIs (fits comfortably within tool output limits). Runs L0 automatically if no evaluation has been run yet.",
@@ -101,14 +96,16 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_pcb_kpis,
         ),
-        t(
+        ToolEntry::edit_args(
             "explain_kpi",
             ReadOnly,
             "Explain the governing physics equations, open literature reference, and layout design levers behind a PCB KPI identifier (e.g. 'return_path_split', 'trace_impedance_err', 'pdn_dc_ir_drop', 'pdn_ac_peak_z', 'board_t_max', 'cte_warpage', 'emi_screening').",
             obj(json!({"kpi_id": st("PCB KPI or rule identifier")}), &["kpi_id"]),
+            tool_explain_kpi,
         ),
-        t(
+        ToolEntry::edit_args(
             "optimize_pcb",
             Runs,
             "Optimize continuous/discrete PCB layout choices without altering routing connectivity: mode 'decap' (exact AC-adjoint continuous relaxation + discrete open-catalog MLCC selection to meet Z_target), 'trace_yield' (Monte Carlo fabrication tolerance UQ & impedance C_pk), or 'placement' (staged key-part Pareto front over dT_max, hot-loop L, analog-digital coupling, HPWL, and pin-escape).",
@@ -125,8 +122,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_optimize_pcb,
         ),
-        t(
+        ToolEntry::edit_args(
             "export_pcb_changes",
             Files,
             "Export targeted PCB part moves, rotations, and component value changes (never full re-routing) as a reviewable unified diff and optional updated .kicad_pcb file.",
@@ -141,16 +139,12 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["changes"],
             ),
+            tool_export_pcb_changes,
         ),
     ]
 }
 
-/// Dispatch of PCB tools inside `edit_tool`. Returns `None` if `name` is not a PCB tool.
-pub(super) fn call(_c: &mut Ctx, name: &str, a: &Json) -> Option<Result<String, String>> {
-    call_standalone(name, a)
-}
-
-/// Standalone dispatch usable from both `edit_tool` and direct integration tests.
+/// Standalone dispatch usable from direct integration tests.
 pub fn call_standalone(name: &str, a: &Json) -> Option<Result<String, String>> {
     Some(match name {
         "import_pcb" => tool_import_pcb(a),
@@ -171,16 +165,11 @@ fn tool_import_pcb(a: &Json) -> Result<String, String> {
     let board = if let Some(path_str) = s_arg(a, "path") {
         let p = Path::new(path_str);
         source_path = Some(p.to_path_buf());
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext == "xml" || ext == "cvg" {
             read_ipc2581_file(p)?
         } else {
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| format!("failed to read '{}': {e}", p.display()))?;
+            let text = std::fs::read_to_string(p).map_err(|e| format!("failed to read '{}': {e}", p.display()))?;
             source_kicad_text = Some(text);
             read_kicad_pcb_file(p)?
         }
@@ -196,12 +185,9 @@ fn tool_import_pcb(a: &Json) -> Result<String, String> {
         return Err("provide 'path', 'kicad_text', or 'preset'".into());
     };
 
-    let board_type = s_arg(a, "board_type")
-        .map(BoardType::parse)
-        .unwrap_or(BoardType::MixedSignal);
+    let board_type = s_arg(a, "board_type").map(BoardType::parse).unwrap_or(BoardType::MixedSignal);
     let intent = if let Some(ip) = s_arg(a, "intent_path") {
-        let txt = std::fs::read_to_string(ip)
-            .map_err(|e| format!("failed to read DesignIntent '{ip}': {e}"))?;
+        let txt = std::fs::read_to_string(ip).map_err(|e| format!("failed to read DesignIntent '{ip}': {e}"))?;
         DesignIntent::from_json(&txt)?
     } else if let Some(ij) = s_arg(a, "intent_json") {
         DesignIntent::from_json(ij)?
@@ -245,29 +231,17 @@ fn parse_eval_opts(a: &Json, default_fidelity: Fidelity) -> Result<EvalOptions, 
     let str_vec = |k: &str| -> Vec<String> {
         arg(a, k)
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default()
     };
     let wall_budget_s = f_arg(a, "wall_budget_s")?.unwrap_or(30.0);
-    Ok(EvalOptions {
-        fidelity,
-        nets: str_vec("nets"),
-        rails: str_vec("rails"),
-        wall_budget_s,
-    })
+    Ok(EvalOptions { fidelity, nets: str_vec("nets"), rails: str_vec("rails"), wall_budget_s })
 }
 
 fn tool_review_pcb(a: &Json) -> Result<String, String> {
     let opts = parse_eval_opts(a, Fidelity::L1)?;
     let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
-    let board = g
-        .board
-        .clone()
-        .ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
+    let board = g.board.clone().ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
     let intent = g.intent.clone();
     let eval = evaluate_pcb(&board, &intent, &opts, &mut g.cache)?;
     let rev = build_review_report(&eval, &intent);
@@ -282,10 +256,7 @@ fn tool_evaluate_pcb(a: &Json) -> Result<String, String> {
     if clear {
         g.cache.clear();
     }
-    let board = g
-        .board
-        .clone()
-        .ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
+    let board = g.board.clone().ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
     let intent = g.intent.clone();
     let eval = evaluate_pcb(&board, &intent, &opts, &mut g.cache)?;
     let compact = compact_kpi_json(&eval);
@@ -295,18 +266,18 @@ fn tool_evaluate_pcb(a: &Json) -> Result<String, String> {
 
 fn tool_pcb_kpis(a: &Json) -> Result<String, String> {
     let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
-    if g.last_eval.is_none() {
-        let board = g
-            .board
-            .clone()
-            .ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
+    let compact = if let Some(eval) = g.last_eval.as_ref() {
+        compact_kpi_json(eval)
+    } else {
+        let board = g.board.clone().ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
         let intent = g.intent.clone();
         let opts = parse_eval_opts(a, Fidelity::L0)?;
         let eval = evaluate_pcb(&board, &intent, &opts, &mut g.cache)?;
+        let compact = compact_kpi_json(&eval);
         g.last_eval = Some(eval);
-    }
-    let eval = g.last_eval.as_ref().unwrap();
-    serde_json::to_string_pretty(&compact_kpi_json(eval)).map_err(|e| e.to_string())
+        compact
+    };
+    serde_json::to_string_pretty(&compact).map_err(|e| e.to_string())
 }
 
 fn tool_explain_kpi(a: &Json) -> Result<String, String> {
@@ -322,18 +293,13 @@ fn tool_optimize_pcb(a: &Json) -> Result<String, String> {
     let apply = b_arg(a, "apply")?.unwrap_or(false);
 
     let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
-    let board = g
-        .board
-        .clone()
-        .ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
+    let board = g.board.clone().ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
 
     match mode.as_str() {
         "decap" => {
             let bb = board.bbox_mm();
-            let (_, h_mm, er, td) = board
-                .stackup
-                .adjacent_reference_plane("F.Cu")
-                .unwrap_or(("In1.Cu".into(), 0.2, 4.2, 0.02));
+            let (_, h_mm, er, td) =
+                board.stackup.adjacent_reference_plane("F.Cu").unwrap_or(("In1.Cu".into(), 0.2, 4.2, 0.02));
             let z_target = f_arg(a, "z_target_ohm")?.unwrap_or(0.15);
             let prob = PdnAcProblem {
                 cavity: CavitySpec {
@@ -350,14 +316,33 @@ fn tool_optimize_pcb(a: &Json) -> Result<String, String> {
                 load_pos_mm: bb.center(),
                 z_target_ohm: z_target,
                 decaps: vec![
-                    PdnDecap { name: "C_bulk".into(), pos_mm: [bb.min[0] + 0.25 * bb.width(), bb.center()[1]], c_f: 4.7e-6, esr_ohm: 0.01, esl_h: 1.2e-9, count: 1.0 },
-                    PdnDecap { name: "C_mid".into(), pos_mm: [bb.center()[0] - 8.0, bb.center()[1]], c_f: 470e-9, esr_ohm: 0.015, esl_h: 0.9e-9, count: 1.0 },
-                    PdnDecap { name: "C_hf".into(), pos_mm: [bb.center()[0] - 3.0, bb.center()[1] + 2.0], c_f: 47e-9, esr_ohm: 0.03, esl_h: 0.7e-9, count: 1.0 },
+                    PdnDecap {
+                        name: "C_bulk".into(),
+                        pos_mm: [bb.min[0] + 0.25 * bb.width(), bb.center()[1]],
+                        c_f: 4.7e-6,
+                        esr_ohm: 0.01,
+                        esl_h: 1.2e-9,
+                        count: 1.0,
+                    },
+                    PdnDecap {
+                        name: "C_mid".into(),
+                        pos_mm: [bb.center()[0] - 8.0, bb.center()[1]],
+                        c_f: 470e-9,
+                        esr_ohm: 0.015,
+                        esl_h: 0.9e-9,
+                        count: 1.0,
+                    },
+                    PdnDecap {
+                        name: "C_hf".into(),
+                        pos_mm: [bb.center()[0] - 3.0, bb.center()[1] + 2.0],
+                        c_f: 47e-9,
+                        esr_ohm: 0.03,
+                        esl_h: 0.7e-9,
+                        count: 1.0,
+                    },
                 ],
             };
-            let freqs: Vec<f64> = (0..25)
-                .map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0))
-                .collect();
+            let freqs: Vec<f64> = (0..25).map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0)).collect();
             let res = optimize_decaps(&prob, &freqs, max_evals.min(30), wall_budget_s)?;
             if apply
                 && let Some(b_mut) = g.board.as_mut()
@@ -370,15 +355,9 @@ fn tool_optimize_pcb(a: &Json) -> Result<String, String> {
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
         "trace_yield" => {
-            let (_, h_mm, er, _) = board
-                .stackup
-                .adjacent_reference_plane("F.Cu")
-                .unwrap_or(("In1.Cu".into(), 0.2, 4.2, 0.02));
-            let w_mm = board
-                .tracks
-                .first()
-                .map(|t| t.width_mm)
-                .unwrap_or(0.35);
+            let (_, h_mm, er, _) =
+                board.stackup.adjacent_reference_plane("F.Cu").unwrap_or(("In1.Cu".into(), 0.2, 4.2, 0.02));
+            let w_mm = board.tracks.first().map(|t| t.width_mm).unwrap_or(0.35);
             let spec = TraceFabSpec {
                 width_mm: w_mm,
                 gap_mm: None,
@@ -421,10 +400,9 @@ fn tool_optimize_pcb(a: &Json) -> Result<String, String> {
 }
 
 fn tool_export_pcb_changes(a: &Json) -> Result<String, String> {
-    let raw_changes = arg(a, "changes")
-        .ok_or("'changes' array is required")?;
-    let changes: Vec<PartChange> = serde_json::from_value(raw_changes.clone())
-        .map_err(|e| format!("invalid 'changes' list: {e}"))?;
+    let raw_changes = arg(a, "changes").ok_or("'changes' array is required")?;
+    let changes: Vec<PartChange> =
+        serde_json::from_value(raw_changes.clone()).map_err(|e| format!("invalid 'changes' list: {e}"))?;
     let out_path = s_arg(a, "out_path");
 
     let g = session().lock().unwrap_or_else(|e| e.into_inner());
@@ -434,8 +412,7 @@ fn tool_export_pcb_changes(a: &Json) -> Result<String, String> {
         .ok_or_else(|| "no KiCad .kicad_pcb source loaded; import a .kicad_pcb file or kicad_text first".to_string())?;
     let res = export_kicad_changes(src, &changes);
     if let Some(op) = out_path {
-        std::fs::write(op, &res.updated_text)
-            .map_err(|e| format!("failed to write '{op}': {e}"))?;
+        std::fs::write(op, &res.updated_text).map_err(|e| format!("failed to write '{op}': {e}"))?;
     }
     let out = json!({
         "applied_refdes": res.applied_refdes,

@@ -6,7 +6,9 @@ use super::comp_library::{CompType, Entry as CompEntry, index as comp_index};
 use super::icons::{self, Icon, ui as ic};
 use super::titlebar::paint_logo;
 use super::{ExampleBrowser, OmpApp, ThumbWorker, draw_sketch, theme, viewkit};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+};
 use omp::library::{self, Cat, Dim, Domain, Physics};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +25,18 @@ pub enum HomeTab {
 }
 
 /// Examples shown on the Start page (in this order, those that exist).
-pub(super) const FEATURED: &[&str] = &["slider_crank", "cfd_drone", "gas_engine_v8_ecu", "hmmwv", "el_pmsm_servo_arm", "cfd_cylinder_2d", "ref_ecompressor_ac", "nami_scooter", "csg_bracket", "gas_turbojet"];
+pub(super) const FEATURED: &[&str] = &[
+    "slider_crank",
+    "cfd_drone",
+    "gas_engine_v8_ecu",
+    "hmmwv",
+    "el_pmsm_servo_arm",
+    "cfd_cylinder_2d",
+    "ref_ecompressor_ac",
+    "nami_scooter",
+    "csg_bracket",
+    "gas_turbojet",
+];
 
 /// Recent models listed on the Start page.
 const START_RECENT: usize = 5;
@@ -66,21 +79,39 @@ impl OmpApp {
             .exact_size(236.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(theme::sidebar_fill(dark)).inner_margin(Margin { left: 12, right: 12, top: 14, bottom: 12 }))
+            .frame(egui::Frame::new().fill(theme::sidebar_fill(dark)).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 14,
+                bottom: 12,
+            }))
             .show(ui, |ui| self.home_sidebar(ui, &mut go));
-        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(Margin { left: 36, right: 28, top: 26, bottom: 0 })).show(ui, |ui| match self.home_tab {
-            HomeTab::Start => {
-                egui::ScrollArea::vertical().id_salt("home_start").auto_shrink([false, false]).show(ui, |ui| self.start_page(ui, &mut go));
-            }
-            HomeTab::Recent => {
-                egui::ScrollArea::vertical().id_salt("home_recent").auto_shrink([false, false]).show(ui, |ui| self.recent_page(ui, &mut go));
-            }
-            HomeTab::Examples => {
-                if let Some(i) = self.examples_page(ui) {
-                    go = Some(Go::Example(i));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(Margin {
+                left: 36,
+                right: 28,
+                top: 26,
+                bottom: 0,
+            }))
+            .show(ui, |ui| match self.home_tab {
+                HomeTab::Start => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("home_start")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.start_page(ui, &mut go));
                 }
-            }
-        });
+                HomeTab::Recent => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("home_recent")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.recent_page(ui, &mut go));
+                }
+                HomeTab::Examples => {
+                    if let Some(i) = self.examples_page(ui) {
+                        go = Some(Go::Example(i));
+                    }
+                }
+            });
         self.sync_thumbs(&ctx, dark);
         match go {
             Some(Go::Back) => self.home = false,
@@ -141,17 +172,21 @@ impl OmpApp {
         let m = if super::titlebar::MAC { "⌘" } else { "Ctrl+" };
         // name and versions at the bottom, in a panel of their own: the space is reserved before the nav items
         // are laid out, so a long version list never runs under "Documentation" or "Assistant"
-        egui::Panel::bottom("home_versions").resizable(false).show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                paint_logo(ui.painter(), r);
-                ui.label(RichText::new("OpenMultiPhysics").strong());
+        egui::Panel::bottom("home_versions")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new())
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    paint_logo(ui.painter(), r);
+                    ui.label(RichText::new("OpenMultiPhysics").strong());
+                });
+                ui.add_space(4.0);
+                for l in &self.version_lines {
+                    ui.label(RichText::new(l).small().weak());
+                }
             });
-            ui.add_space(4.0);
-            for l in &self.version_lines {
-                ui.label(RichText::new(l).small().weak());
-            }
-        });
         ui.spacing_mut().item_spacing.y = 2.0;
         // back to the model shown before
         let title = self.docs[self.active].title();
@@ -162,10 +197,22 @@ impl OmpApp {
             p.line(vec![pos2(cx + 3.0, cy - 6.0), pos2(cx - 3.0, cy), pos2(cx + 3.0, cy + 6.0)], Stroke::new(1.8, col));
             let x0 = rect.left() + 36.0;
             let esc = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(32.0, 20.0));
-            let g = one_line(ui, &format!("Back to {title}"), FontId::proportional(14.0), ui.visuals().strong_text_color(), esc.left() - x0 - 6.0);
+            let g = one_line(
+                ui,
+                &format!("Back to {title}"),
+                FontId::proportional(14.0),
+                ui.visuals().strong_text_color(),
+                esc.left() - x0 - 6.0,
+            );
             p.galley(pos2(x0, rect.center().y - g.size().y * 0.5), g, Color32::PLACEHOLDER);
             p.rect_stroke(esc, 4.0, Stroke::new(1.0, ui.visuals().weak_text_color()), StrokeKind::Inside);
-            p.text(esc.center(), Align2::CENTER_CENTER, "Esc", FontId::proportional(11.5), ui.visuals().weak_text_color());
+            p.text(
+                esc.center(),
+                Align2::CENTER_CENTER,
+                "Esc",
+                FontId::proportional(11.5),
+                ui.visuals().weak_text_color(),
+            );
         });
         if r.on_hover_text("Back to the model (Esc)").clicked() {
             *go = Some(Go::Back);
@@ -173,30 +220,52 @@ impl OmpApp {
         ui.add_space(12.0);
         let n_recent = self.recent.iter().filter(|p| p.exists()).count();
         let n_ex = omp::demos::demos().len();
-        for (tab, icon, label, count) in [(HomeTab::Start, ic::HOME, "Start", None), (HomeTab::Recent, ic::RELOAD, "Recent", (n_recent > 0).then_some(n_recent)), (HomeTab::Examples, ic::LIBRARY, "Examples", Some(n_ex))] {
+        for (tab, icon, label, count) in [
+            (HomeTab::Start, ic::HOME, "Start", None),
+            (HomeTab::Recent, ic::RELOAD, "Recent", (n_recent > 0).then_some(n_recent)),
+            (HomeTab::Examples, ic::LIBRARY, "Examples", Some(n_ex)),
+        ] {
             let right = count.map(|c| c.to_string());
             if nav_item(ui, icon, label, right.as_deref(), self.home_tab == tab).clicked() {
                 *go = Some(Go::Tab(tab));
             }
         }
         nav_sep(ui);
-        if nav_item(ui, ic::PLUS, "New model", Some(&format!("{m}N")), false).on_hover_text("An empty model in a new tab").clicked() {
+        if nav_item(ui, ic::PLUS, "New model", Some(&format!("{m}N")), false)
+            .on_hover_text("An empty model in a new tab")
+            .clicked()
+        {
             *go = Some(Go::New);
         }
-        if nav_item(ui, ic::FOLDER_OPEN, "Open…", Some(&format!("{m}O")), false).on_hover_text("Open a .json model or an .ompr model with results").clicked() {
+        if nav_item(ui, ic::FOLDER_OPEN, "Open…", Some(&format!("{m}O")), false)
+            .on_hover_text("Open a .json model or an .ompr model with results")
+            .clicked()
+        {
             *go = Some(Go::Open);
         }
-        if nav_item(ui, ic::SAVE, "Save", Some(&format!("{m}S")), false).on_hover_text(format!("Save '{title}'")).clicked() {
+        if nav_item(ui, ic::SAVE, "Save", Some(&format!("{m}S")), false)
+            .on_hover_text(format!("Save '{title}'"))
+            .clicked()
+        {
             *go = Some(Go::Save);
         }
-        if nav_item(ui, ic::EXPORT, "Save as…", None, false).on_hover_text(format!("Save '{title}' under a new name")).clicked() {
+        if nav_item(ui, ic::EXPORT, "Save as…", None, false)
+            .on_hover_text(format!("Save '{title}' under a new name"))
+            .clicked()
+        {
             *go = Some(Go::SaveAs);
         }
         nav_sep(ui);
-        if nav_item(ui, ic::BOOK, "Documentation", None, false).on_hover_text("User manual and component reference").clicked() {
+        if nav_item(ui, ic::BOOK, "Documentation", None, false)
+            .on_hover_text("User manual and component reference")
+            .clicked()
+        {
             *go = Some(Go::Manual);
         }
-        if nav_item(ui, ic::ASSISTANT, "Assistant", None, false).on_hover_text("Chat with an AI assistant that builds and runs models").clicked() {
+        if nav_item(ui, ic::ASSISTANT, "Assistant", None, false)
+            .on_hover_text("Chat with an AI assistant that builds and runs models")
+            .clicked()
+        {
             *go = Some(Go::Assistant);
         }
     }
@@ -208,13 +277,22 @@ impl OmpApp {
         let dark = ui.visuals().dark_mode;
         let w = ui.available_width().min(1240.0);
         ui.set_max_width(w);
-        page_title(ui, "Start", &format!("Create a model, open a recent one, or start from one of {} examples.", demos.len()));
+        page_title(
+            ui,
+            "Start",
+            &format!("Create a model, open a recent one, or start from one of {} examples.", demos.len()),
+        );
         // new / open
         section(ui, "New", None);
         let cards: [(Icon, &str, String, Go); 4] = [
             (ic::PLUS, "New model", "Empty model on the model map".into(), Go::New),
             (ic::FOLDER_OPEN, "Open…", ".json model or .ompr with results".into(), Go::Open),
-            (ic::LIBRARY, "Example library", format!("{} examples by physics & domain", demos.len()), Go::Tab(HomeTab::Examples)),
+            (
+                ic::LIBRARY,
+                "Example library",
+                format!("{} examples by physics & domain", demos.len()),
+                Go::Tab(HomeTab::Examples),
+            ),
             (ic::ASSISTANT, "Assistant", "Build and run a model by chatting".into(), Go::Assistant),
         ];
         let gap = 14.0;
@@ -265,7 +343,9 @@ impl OmpApp {
                 ui.spacing_mut().item_spacing.x = gap;
                 for i in row {
                     let d = &demos[*i];
-                    if example_card(ui, &mut self.examples, *i, cw, d.name, &format!("{} · {}", d.dim, d.topic)).clicked() {
+                    if example_card(ui, &mut self.examples, *i, cw, d.name, &format!("{} · {}", d.dim, d.topic))
+                        .clicked()
+                    {
                         *go = Some(Go::Example(*i));
                     }
                 }
@@ -280,19 +360,39 @@ impl OmpApp {
     fn recent_page(&mut self, ui: &mut egui::Ui, go: &mut Option<Go>) {
         let w = ui.available_width().min(1240.0);
         ui.set_max_width(w);
-        page_title(ui, "Recent", "Models you opened or saved, newest first. Models open in a tab are marked “Open now”.");
+        page_title(
+            ui,
+            "Recent",
+            "Models you opened or saved, newest first. Models open in a tab are marked “Open now”.",
+        );
         let missing = self.recent.iter().filter(|p| !p.exists()).count();
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), 24.0), |ui| {
-                viewkit::search_box(ui, egui::Id::unique("recent_search"), &mut self.recent_filter, "Filter by name or folder…", None);
+                viewkit::search_box(
+                    ui,
+                    egui::Id::unique("recent_search"),
+                    &mut self.recent_filter,
+                    "Filter by name or folder…",
+                    None,
+                );
             });
-            if missing > 0 && ui.button(format!("Forget {missing} missing")).on_hover_text("Remove the models whose files no longer exist from the list").clicked() {
+            if missing > 0
+                && ui
+                    .button(format!("Forget {missing} missing"))
+                    .on_hover_text("Remove the models whose files no longer exist from the list")
+                    .clicked()
+            {
                 *go = Some(Go::ForgetMissing);
             }
         });
         ui.add_space(12.0);
         let f = self.recent_filter.trim().to_lowercase();
-        let list: Vec<PathBuf> = self.recent.iter().filter(|p| f.is_empty() || p.display().to_string().to_lowercase().contains(&f)).cloned().collect();
+        let list: Vec<PathBuf> = self
+            .recent
+            .iter()
+            .filter(|p| f.is_empty() || p.display().to_string().to_lowercase().contains(&f))
+            .cloned()
+            .collect();
         if list.is_empty() {
             table_frame(ui.visuals().dark_mode).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -322,7 +422,11 @@ impl OmpApp {
             for (k, p) in list.iter().enumerate() {
                 if k > 0 {
                     let y = ui.cursor().top();
-                    ui.painter().hline(ui.max_rect().x_range().shrink(10.0), y, Stroke::new(1.0, theme::card_stroke(dark).gamma_multiply(0.6)));
+                    ui.painter().hline(
+                        ui.max_rect().x_range().shrink(10.0),
+                        y,
+                        Stroke::new(1.0, theme::card_stroke(dark).gamma_multiply(0.6)),
+                    );
                 }
                 let open_now = self.docs.iter().any(|d| d.path.as_deref() == Some(p.as_path()));
                 let (clicked, forgot) = recent_row(ui, w, p, open_now, forget);
@@ -358,7 +462,13 @@ impl OmpApp {
             ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").weak().size(14.0)).wrap());
             ui.add_space(theme::SP_SM);
             ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), 24.0), |ui| {
-                viewkit::search_box(ui, egui::Id::unique("examples_search"), &mut self.examples.filter, "Search examples…", None);
+                viewkit::search_box(
+                    ui,
+                    egui::Id::unique("examples_search"),
+                    &mut self.examples.filter,
+                    "Search examples…",
+                    None,
+                );
             });
         } else {
             ui.horizontal(|ui| {
@@ -394,7 +504,16 @@ impl OmpApp {
                         if n == 0 {
                             continue;
                         }
-                        let r = chip(ui, self.examples.physics == Some(p), Some(icons::physics(p)), &format!("{} ({n})", p.short())).on_hover_text(format!("{n} examples simulate {}; an example can belong to several physics", p.name().to_lowercase()));
+                        let r = chip(
+                            ui,
+                            self.examples.physics == Some(p),
+                            Some(icons::physics(p)),
+                            &format!("{} ({n})", p.short()),
+                        )
+                        .on_hover_text(format!(
+                            "{n} examples simulate {}; an example can belong to several physics",
+                            p.name().to_lowercase()
+                        ));
                         if r.clicked() {
                             self.examples.physics = Some(p);
                             self.examples.topic = None;
@@ -411,7 +530,8 @@ impl OmpApp {
         let fid = egui::Id::unique("examples_filters");
         let mut xf: ExFilters = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
         let sel_phys = if phys.is_some() { self.examples.physics } else { None };
-        let phys_ok = |i: usize| sel_phys.is_none_or(|p| phys.is_some_and(|v| v.get(i).is_some_and(|x| x.contains(&p))));
+        let phys_ok =
+            |i: usize| sel_phys.is_none_or(|p| phys.is_some_and(|v| v.get(i).is_some_and(|x| x.contains(&p))));
         let comp_active = comp_idx.is_some() && !self.examples.components.is_empty();
         let comp_ok = |i: usize| {
             !comp_active
@@ -428,11 +548,22 @@ impl OmpApp {
                 xf.dim = None;
             }
             for dim in ["0D", "1D", "2D", "3D"] {
-                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && comp_ok(*i) && d.has_dim(dim) && xf.cx.is_none_or(|c| c == d.complexity)).count();
+                let n = demos
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, d)| {
+                        phys_ok(*i) && comp_ok(*i) && d.has_dim(dim) && xf.cx.is_none_or(|c| c == d.complexity)
+                    })
+                    .count();
                 if n == 0 && xf.dim != Some(dim) {
                     continue;
                 }
-                if chip(ui, xf.dim == Some(dim), None, &format!("{dim} ({n})")).on_hover_text(format!("Examples with a {dim} part (a model can combine several dimensions, e.g. 0D+3D)")).clicked() {
+                if chip(ui, xf.dim == Some(dim), None, &format!("{dim} ({n})"))
+                    .on_hover_text(format!(
+                        "Examples with a {dim} part (a model can combine several dimensions, e.g. 0D+3D)"
+                    ))
+                    .clicked()
+                {
                     xf.dim = if xf.dim == Some(dim) { None } else { Some(dim) };
                 }
             }
@@ -444,15 +575,25 @@ impl OmpApp {
                 xf.cx = None;
             }
             for cx in omp::demos::Complexity::ALL {
-                let n = demos.iter().enumerate().filter(|(i, d)| phys_ok(*i) && comp_ok(*i) && d.complexity == cx && xf.dim.is_none_or(|x| d.has_dim(x))).count();
+                let n = demos
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, d)| {
+                        phys_ok(*i) && comp_ok(*i) && d.complexity == cx && xf.dim.is_none_or(|x| d.has_dim(x))
+                    })
+                    .count();
                 if n == 0 && xf.cx != Some(cx) {
                     continue;
                 }
                 let tip = match cx {
                     omp::demos::Complexity::Simple => "One concept, few components, usually an analytic check",
                     omp::demos::Complexity::Intermediate => "A realistic single-domain model or a small coupling",
-                    omp::demos::Complexity::Advanced => "Coupled multiphysics, control, uncertainty or optimization studies, large models",
-                    omp::demos::Complexity::Flagship => "Flagship-level multiphysics showcases for demonstrations and presentations",
+                    omp::demos::Complexity::Advanced => {
+                        "Coupled multiphysics, control, uncertainty or optimization studies, large models"
+                    }
+                    omp::demos::Complexity::Flagship => {
+                        "Flagship-level multiphysics showcases for demonstrations and presentations"
+                    }
                 };
                 if chip(ui, xf.cx == Some(cx), None, &format!("{} ({n})", cx.name())).on_hover_text(tip).clicked() {
                     xf.cx = if xf.cx == Some(cx) { None } else { Some(cx) };
@@ -506,7 +647,12 @@ impl OmpApp {
                 });
             });
             r.response.on_hover_text("Filter the examples by category (problem type or application)");
-            if self.examples.topic.is_some() && ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small()).on_hover_text("Show all categories").clicked() {
+            if self.examples.topic.is_some()
+                && ui
+                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small())
+                    .on_hover_text("Show all categories")
+                    .clicked()
+            {
                 self.examples.topic = None;
             }
             ui.add_space(10.0);
@@ -526,7 +672,11 @@ impl OmpApp {
         let f = self.examples.filter.trim().to_lowercase();
         // model descriptions are read in the background together with the physics groups
         let descs = omp::demos::demo_descriptions_ready();
-        let phys_names = |i: usize| -> String { phys.and_then(|v| v.get(i)).map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" ")).unwrap_or_default() };
+        let phys_names = |i: usize| -> String {
+            phys.and_then(|v| v.get(i))
+                .map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+        };
         let mut order: Vec<&'static str> = vec![];
         for d in &demos {
             if !order.contains(&d.topic) {
@@ -558,7 +708,13 @@ impl OmpApp {
             })
             .collect();
         // by category, then from simple to advanced, then by name
-        list.sort_by_key(|i| (order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0), demos[*i].complexity, demos[*i].name.to_lowercase()));
+        list.sort_by_key(|i| {
+            (
+                order.iter().position(|t| *t == demos[*i].topic).unwrap_or(0),
+                demos[*i].complexity,
+                demos[*i].name.to_lowercase(),
+            )
+        });
         // details of the selected example on the right, the list on the left
         let full = ui.available_width();
         egui::Panel::right("ex_detail")
@@ -604,9 +760,12 @@ impl OmpApp {
                     let open_clicked = ui
                         .scope(|ui| {
                             ui.spacing_mut().button_padding = vec2(16.0, 8.0);
-                            let b = egui::Button::new((icons::atom_colored(ic::FOLDER_OPEN, 16.0, open_ink), RichText::new("Open example").strong().color(open_ink)))
-                                .fill(open_bg)
-                                .corner_radius(6);
+                            let b = egui::Button::new((
+                                icons::atom_colored(ic::FOLDER_OPEN, 16.0, open_ink),
+                                RichText::new("Open example").strong().color(open_ink),
+                            ))
+                            .fill(open_bg)
+                            .corner_radius(6);
                             ui.add(b).on_hover_text("Open the example in a new tab").clicked()
                         })
                         .inner;
@@ -615,7 +774,11 @@ impl OmpApp {
                     }
                     ui.add_space(10.0);
                     if !d.chrono.is_empty() {
-                        ui.label(RichText::new(format!("Based on Project Chrono's {}", d.chrono)).small().color(theme::info(dark)));
+                        ui.label(
+                            RichText::new(format!("Based on Project Chrono's {}", d.chrono))
+                                .small()
+                                .color(theme::info(dark)),
+                        );
                         ui.add_space(4.0);
                     }
                     // description: markdown, links go to the documentation (picked up by the app each frame)
@@ -640,7 +803,15 @@ impl OmpApp {
                     last = d.topic;
                 }
                 let is_sel = self.examples.selected == *i;
-                let r = example_row(ui, &mut self.examples, *i, w, d.name, &format!("{} · {} · {}", d.dim, d.topic, d.complexity.name()), is_sel);
+                let r = example_row(
+                    ui,
+                    &mut self.examples,
+                    *i,
+                    w,
+                    d.name,
+                    &format!("{} · {} · {}", d.dim, d.topic, d.complexity.name()),
+                    is_sel,
+                );
                 if r.clicked() {
                     self.examples.selected = *i;
                 }
@@ -669,7 +840,11 @@ impl OmpApp {
         } else {
             egui::Atoms::new(icons::atom_sized(ic::LIBRARY, 15.0))
         };
-        atoms.push_right(if nsel > 0 { RichText::new(btn_text).color(accent).strong() } else { RichText::new(btn_text) });
+        atoms.push_right(if nsel > 0 {
+            RichText::new(btn_text).color(accent).strong()
+        } else {
+            RichText::new(btn_text)
+        });
         atoms.push_right(icons::atom_sized(ic::CHEVRON_DOWN, 12.0));
 
         let selected = &mut self.examples.components;
@@ -934,7 +1109,9 @@ impl OmpApp {
                 }
             });
         });
-        btn.on_hover_text("Filter examples by specific components (same hierarchy as the model builder's Component Library)");
+        btn.on_hover_text(
+            "Filter examples by specific components (same hierarchy as the model builder's Component Library)",
+        );
 
         if !self.examples.components.is_empty() {
             if ui
@@ -945,7 +1122,8 @@ impl OmpApp {
                 self.examples.components.clear();
             }
             let summary = if self.examples.components.len() == 1 {
-                let only = self.examples.components.iter().next().map(|s| filter_key_display_name(s)).unwrap_or_default();
+                let only =
+                    self.examples.components.iter().next().map(|s| filter_key_display_name(s)).unwrap_or_default();
                 only
             } else if self.examples.comp_match_all {
                 format!("all {} selected", self.examples.components.len())
@@ -983,7 +1161,15 @@ fn section(ui: &mut egui::Ui, title: &str, link: Option<&str>) -> bool {
         if let Some(l) = link {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let col = theme::accent(ui.visuals().dark_mode);
-                clicked = ui.add(egui::Button::new((RichText::new(l).color(col), icons::atom_colored(ic::CHEVRON_RIGHT, 13.0, col))).frame_when_inactive(false)).clicked();
+                clicked = ui
+                    .add(
+                        egui::Button::new((
+                            RichText::new(l).color(col),
+                            icons::atom_colored(ic::CHEVRON_RIGHT, 13.0, col),
+                        ))
+                        .frame_when_inactive(false),
+                    )
+                    .clicked();
             });
         }
     });
@@ -993,7 +1179,11 @@ fn section(ui: &mut egui::Ui, title: &str, link: Option<&str>) -> bool {
 
 /// Frame of the recent-model tables.
 fn table_frame(dark: bool) -> egui::Frame {
-    egui::Frame::new().fill(theme::card_fill(dark, false)).stroke(Stroke::new(1.0, theme::card_stroke(dark))).corner_radius(10).inner_margin(Margin::symmetric(6, 4))
+    egui::Frame::new()
+        .fill(theme::card_fill(dark, false))
+        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(6, 4))
 }
 
 /// Full-width clickable row of the sidebar; `paint` draws its contents (with the text color).
@@ -1001,11 +1191,7 @@ fn nav_row(ui: &mut egui::Ui, h: f32, selected: bool, paint: impl FnOnce(&egui::
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let v = ui.visuals();
     let dark = v.dark_mode;
-    let col = if selected {
-        if dark { Color32::WHITE } else { Color32::from_gray(15) }
-    } else {
-        v.text_color()
-    };
+    let col = if selected { if dark { Color32::WHITE } else { Color32::from_gray(15) } } else { v.text_color() };
     if selected {
         ui.painter().rect_filled(rect, 7.0, theme::accent(dark).gamma_multiply(if dark { 0.55 } else { 0.28 }));
     } else if resp.hovered() {
@@ -1022,7 +1208,13 @@ fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, right: Option<&str>, sel
         icons::paint(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0)), icon, col);
         p.text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.5), col);
         if let Some(r) = right {
-            p.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, r, FontId::proportional(12.5), if selected { col } else { ui.visuals().weak_text_color() });
+            p.text(
+                pos2(rect.right() - 10.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                r,
+                FontId::proportional(12.5),
+                if selected { col } else { ui.visuals().weak_text_color() },
+            );
         }
     })
 }
@@ -1037,14 +1229,26 @@ fn nav_sep(ui: &mut egui::Ui) {
 }
 
 /// Card with an icon tile, a title and a subtitle (Start page actions).
-fn action_card(ui: &mut egui::Ui, size: egui::Vec2, icon: Icon, title: &str, sub: &str, primary: bool) -> egui::Response {
+fn action_card(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    icon: Icon,
+    title: &str,
+    sub: &str,
+    primary: bool,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let dark = ui.visuals().dark_mode;
     let accent = theme::accent(dark);
     let hov = resp.hovered();
     let p = ui.painter();
-    let fill = if primary { accent.gamma_multiply(if dark { 0.16 } else { 0.08 }) } else { theme::card_fill(dark, hov) };
-    let stroke = if primary || hov { Stroke::new(if primary { 1.5 } else { 1.0 }, accent) } else { Stroke::new(1.0, theme::card_stroke(dark)) };
+    let fill =
+        if primary { accent.gamma_multiply(if dark { 0.16 } else { 0.08 }) } else { theme::card_fill(dark, hov) };
+    let stroke = if primary || hov {
+        Stroke::new(if primary { 1.5 } else { 1.0 }, accent)
+    } else {
+        Stroke::new(1.0, theme::card_stroke(dark))
+    };
     p.rect(rect, 10.0, fill, stroke, StrokeKind::Inside);
     let tile = Rect::from_min_size(pos2(rect.left() + 16.0, rect.center().y - 20.0), vec2(40.0, 40.0));
     p.rect_filled(tile, 8.0, accent.gamma_multiply(if dark { 0.22 } else { 0.12 }));
@@ -1086,13 +1290,20 @@ fn passes_chips(d: &omp::demos::Demo, xf: &ExFilters) -> bool {
 /// is looked for in name, id, Chrono demo, category, dimensions, complexity, physics (`phys_names`, lower case, computed
 /// only when needed) and the lower-case model description `desc`.
 #[cfg(test)]
-fn example_matches(d: &omp::demos::Demo, xf: &ExFilters, phys_ok: bool, topic: Option<&str>, query: &str, phys_names: impl Fn() -> String, desc: Option<&str>) -> bool {
+fn example_matches(
+    d: &omp::demos::Demo,
+    xf: &ExFilters,
+    phys_ok: bool,
+    topic: Option<&str>,
+    query: &str,
+    phys_names: impl Fn() -> String,
+    desc: Option<&str>,
+) -> bool {
     example_matches_with_components(d, xf, phys_ok, topic, true, query, phys_names, desc)
 }
 
 /// Full example filter predicate combining physics, dimension, complexity, category, component
 /// filter (`comp_ok`) and text search.
-#[allow(clippy::too_many_arguments)]
 fn example_matches_with_components(
     d: &omp::demos::Demo,
     xf: &ExFilters,
@@ -1246,11 +1457,7 @@ fn components_match(demo_kinds: Option<&HashSet<String>>, selected: &BTreeSet<St
     let Some(kinds) = demo_kinds else {
         return false;
     };
-    if match_all {
-        selected.iter().all(|k| kinds.contains(k))
-    } else {
-        selected.iter().any(|k| kinds.contains(k))
-    }
+    if match_all { selected.iter().all(|k| kinds.contains(k)) } else { selected.iter().any(|k| kinds.contains(k)) }
 }
 
 fn filter_key_display_name(key: &str) -> String {
@@ -1266,7 +1473,6 @@ fn filter_key_display_name(key: &str) -> String {
 }
 
 /// Renders one collapsible parent node with an expand/collapse arrow and a tri-state checkbox.
-#[allow(clippy::too_many_arguments)]
 fn comp_tree_branch(
     ui: &mut egui::Ui,
     node_id: egui::Id,
@@ -1286,7 +1492,8 @@ fn comp_tree_branch(
     };
     let st = check_state(selected, descendants);
     let nsel = descendants.iter().filter(|k| selected.contains(k.as_str())).count();
-    let count_text = if nsel > 0 { format!("({nsel}/{})", descendants.len()) } else { format!("({})", descendants.len()) };
+    let count_text =
+        if nsel > 0 { format!("({nsel}/{})", descendants.len()) } else { format!("({})", descendants.len()) };
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1372,7 +1579,8 @@ fn comp_tree_leaf(
         let cb = ui.add(egui::Checkbox::new(&mut on, ""));
         let col = if muted { ui.visuals().weak_text_color() } else { ui.visuals().text_color() };
         icons::show(ui, icon, 14.0, col);
-        let name_rt = if muted { RichText::new(label).color(ui.visuals().weak_text_color()) } else { RichText::new(label) };
+        let name_rt =
+            if muted { RichText::new(label).color(ui.visuals().weak_text_color()) } else { RichText::new(label) };
         let lbl = ui.add(egui::Label::new(name_rt).sense(Sense::click()));
         let cnt_str = match count {
             Some(n) => format!("({n})"),
@@ -1398,7 +1606,8 @@ fn chip(ui: &mut egui::Ui, selected: bool, icon: Option<Icon>, text: &str) -> eg
     let dark = ui.visuals().dark_mode;
     let accent = theme::accent(dark);
     let font = FontId::proportional(13.0);
-    let col = if selected { if dark { Color32::WHITE } else { Color32::from_gray(10) } } else { ui.visuals().text_color() };
+    let col =
+        if selected { if dark { Color32::WHITE } else { Color32::from_gray(10) } } else { ui.visuals().text_color() };
     let g = ui.painter().layout_no_wrap(text.to_owned(), font, col);
     let iw = if icon.is_some() { 18.0 } else { 0.0 };
     let size = vec2(g.size().x + iw + 20.0, 26.0);
@@ -1432,7 +1641,13 @@ fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect,
                 ex.thumb_wanted.push(i);
             }
             ui.painter().rect_filled(rect, radius as f32, ui.visuals().extreme_bg_color);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "…", FontId::proportional((rect.height() * 0.3).min(28.0)), ui.visuals().weak_text_color());
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "…",
+                FontId::proportional((rect.height() * 0.3).min(28.0)),
+                ui.visuals().weak_text_color(),
+            );
         }
     }
 }
@@ -1447,7 +1662,13 @@ fn example_card(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, na
     }
     let dark = ui.visuals().dark_mode;
     let hov = resp.hovered();
-    ui.painter().rect(rect, 10.0, theme::card_fill(dark, hov), Stroke::new(1.0, if hov { theme::accent(dark) } else { theme::card_stroke(dark) }), StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        10.0,
+        theme::card_fill(dark, hov),
+        Stroke::new(1.0, if hov { theme::accent(dark) } else { theme::card_stroke(dark) }),
+        StrokeKind::Inside,
+    );
     let tr = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(w - 2.0 * pad, th));
     paint_thumb(ui, ex, i, tr, 6);
     let tw = w - 2.0 * pad - 4.0;
@@ -1461,7 +1682,15 @@ fn example_card(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, na
 }
 
 /// Example library list row: thumbnail, name and kind.
-fn example_row(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, name: &str, sub: &str, selected: bool) -> egui::Response {
+fn example_row(
+    ui: &mut egui::Ui,
+    ex: &mut ExampleBrowser,
+    i: usize,
+    w: f32,
+    name: &str,
+    sub: &str,
+    selected: bool,
+) -> egui::Response {
     let h = 62.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -1470,7 +1699,13 @@ fn example_row(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, w: f32, nam
     let dark = ui.visuals().dark_mode;
     let accent = theme::accent(dark);
     if selected {
-        ui.painter().rect(rect, 8.0, accent.gamma_multiply(if dark { 0.28 } else { 0.14 }), Stroke::new(1.0, accent), StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            8.0,
+            accent.gamma_multiply(if dark { 0.28 } else { 0.14 }),
+            Stroke::new(1.0, accent),
+            StrokeKind::Inside,
+        );
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
@@ -1592,9 +1827,18 @@ fn when(t: SystemTime) -> String {
         _ => {
             let days = t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0) as i64;
             let (y, m, d) = civil_from_days(days);
-            const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            let this_year = civil_from_days(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0) as i64).0;
-            if y == this_year { format!("{d} {}", MON[(m - 1) as usize]) } else { format!("{d} {} {y}", MON[(m - 1) as usize]) }
+            const MON: [&str; 12] =
+                ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let this_year = civil_from_days(
+                SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0)
+                    as i64,
+            )
+            .0;
+            if y == this_year {
+                format!("{d} {}", MON[(m - 1) as usize])
+            } else {
+                format!("{d} {} {y}", MON[(m - 1) as usize])
+            }
         }
     }
 }
@@ -1622,14 +1866,37 @@ mod tests {
     }
 
     fn demo(dim: &'static str, complexity: omp::demos::Complexity) -> omp::demos::Demo {
-        omp::demos::Demo { id: "t", dim, topic: "T", name: "Test", chrono: "", complexity, build: || omp::model::Project::default() }
+        omp::demos::Demo {
+            id: "t",
+            dim,
+            topic: "T",
+            name: "Test",
+            chrono: "",
+            complexity,
+            build: || omp::model::Project::default(),
+        }
     }
 
-    fn entry(id: &'static str, dim: &'static str, topic: &'static str, name: &'static str, chrono: &'static str, cx: omp::demos::Complexity) -> omp::demos::Demo {
+    fn entry(
+        id: &'static str,
+        dim: &'static str,
+        topic: &'static str,
+        name: &'static str,
+        chrono: &'static str,
+        cx: omp::demos::Complexity,
+    ) -> omp::demos::Demo {
         omp::demos::Demo { id, dim, topic, name, chrono, complexity: cx, build: || omp::model::Project::default() }
     }
 
-    fn pass(d: &omp::demos::Demo, xf: &super::ExFilters, phys_ok: bool, topic: Option<&str>, query: &str, phys: &str, desc: Option<&str>) -> bool {
+    fn pass(
+        d: &omp::demos::Demo,
+        xf: &super::ExFilters,
+        phys_ok: bool,
+        topic: Option<&str>,
+        query: &str,
+        phys: &str,
+        desc: Option<&str>,
+    ) -> bool {
         super::example_matches(d, xf, phys_ok, topic, query, || phys.to_string(), desc)
     }
 
@@ -1663,10 +1930,32 @@ mod tests {
         use omp::demos::Complexity::Simple;
         let d = entry("id", "1D", "Topic", "Pendulum", "", Simple);
         let calls = std::cell::Cell::new(0);
-        let m = super::example_matches(&d, &NONE, true, None, "pend", || { calls.set(calls.get() + 1); String::new() }, None);
+        let m = super::example_matches(
+            &d,
+            &NONE,
+            true,
+            None,
+            "pend",
+            || {
+                calls.set(calls.get() + 1);
+                String::new()
+            },
+            None,
+        );
         assert!(m);
         assert_eq!(calls.get(), 0);
-        let m = super::example_matches(&d, &NONE, true, None, "zzz", || { calls.set(calls.get() + 1); String::new() }, None);
+        let m = super::example_matches(
+            &d,
+            &NONE,
+            true,
+            None,
+            "zzz",
+            || {
+                calls.set(calls.get() + 1);
+                String::new()
+            },
+            None,
+        );
         assert!(!m);
         assert_eq!(calls.get(), 1);
     }
@@ -1759,11 +2048,17 @@ mod tests {
             assert!(ids.insert(d.id), "duplicate example id {}", d.id);
             assert!(!d.name.trim().is_empty() && !d.topic.trim().is_empty(), "{}: empty name or category", d.id);
             let dims: Vec<&str> = d.dim.split('+').map(str::trim).collect();
-            assert!(!dims.is_empty() && dims.iter().all(|x| ["0D", "1D", "2D", "3D"].contains(x)), "{}: dim `{}` is not a join of 0D..3D", d.id, d.dim);
+            assert!(
+                !dims.is_empty() && dims.iter().all(|x| ["0D", "1D", "2D", "3D"].contains(x)),
+                "{}: dim `{}` is not a join of 0D..3D",
+                d.id,
+                d.dim
+            );
             assert!(["0D", "1D", "2D", "3D"].iter().any(|x| d.has_dim(x)), "{}: no dimension chip shows it", d.id);
             assert!(omp::demos::Complexity::ALL.contains(&d.complexity));
         }
-        let by_cx: usize = omp::demos::Complexity::ALL.iter().map(|c| demos.iter().filter(|d| d.complexity == *c).count()).sum();
+        let by_cx: usize =
+            omp::demos::Complexity::ALL.iter().map(|c| demos.iter().filter(|d| d.complexity == *c).count()).sum();
         assert_eq!(by_cx, demos.len(), "the complexity chips partition the examples");
     }
 
@@ -1814,10 +2109,7 @@ mod tests {
         p.subs.push(omp::subassembly::SubDef {
             name: "outer".to_string(),
             description: String::new(),
-            components: vec![
-                make_comp(1, "el_resistor", None),
-                make_comp(2, omp::subassembly::KIND, Some("inner")),
-            ],
+            components: vec![make_comp(1, "el_resistor", None), make_comp(2, omp::subassembly::KIND, Some("inner"))],
             connections: Vec::new(),
             notes: Vec::new(),
             next_id: 3,
@@ -1830,10 +2122,7 @@ mod tests {
         p.subs.push(omp::subassembly::SubDef {
             name: "inner".to_string(),
             description: String::new(),
-            components: vec![
-                make_comp(1, "el_capacitor", None),
-                make_comp(2, omp::subassembly::KIND, Some("outer")),
-            ],
+            components: vec![make_comp(1, "el_capacitor", None), make_comp(2, omp::subassembly::KIND, Some("outer"))],
             connections: Vec::new(),
             notes: Vec::new(),
             next_id: 3,
@@ -1919,8 +2208,10 @@ mod tests {
     #[test]
     fn component_filter_any_vs_all_and_combined_filters() {
         let mut selected = std::collections::BTreeSet::new();
-        let demo_rc: std::collections::HashSet<String> = ["el_vsource", "el_resistor", "el_capacitor"].into_iter().map(String::from).collect();
-        let demo_r: std::collections::HashSet<String> = ["el_vsource", "el_resistor"].into_iter().map(String::from).collect();
+        let demo_rc: std::collections::HashSet<String> =
+            ["el_vsource", "el_resistor", "el_capacitor"].into_iter().map(String::from).collect();
+        let demo_r: std::collections::HashSet<String> =
+            ["el_vsource", "el_resistor"].into_iter().map(String::from).collect();
 
         // Empty selection matches everything.
         assert!(super::components_match(Some(&demo_rc), &selected, false));
@@ -1943,7 +2234,25 @@ mod tests {
         let xf = super::ExFilters { dim: Some("0D"), cx: Some(omp::demos::Complexity::Simple) };
         let ok_rc = super::components_match(Some(&demo_rc), &selected, true);
         let ok_r = super::components_match(Some(&demo_r), &selected, true);
-        assert!(super::example_matches_with_components(&d, &xf, true, Some("Electrical circuits"), ok_rc, "rc", String::new, None));
-        assert!(!super::example_matches_with_components(&d, &xf, true, Some("Electrical circuits"), ok_r, "rc", String::new, None));
+        assert!(super::example_matches_with_components(
+            &d,
+            &xf,
+            true,
+            Some("Electrical circuits"),
+            ok_rc,
+            "rc",
+            String::new,
+            None
+        ));
+        assert!(!super::example_matches_with_components(
+            &d,
+            &xf,
+            true,
+            Some("Electrical circuits"),
+            ok_r,
+            "rc",
+            String::new,
+            None
+        ));
     }
 }

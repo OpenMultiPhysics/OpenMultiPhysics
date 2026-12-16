@@ -7,13 +7,13 @@
 //! per browser tab), not a user; any client with the token sees every session. Plain HTTP only: for use beyond the
 //! local machine, put a TLS proxy or an SSH tunnel in front.
 
+use crate::mcp::tools::{self, Access, Effect, Local};
+use crate::model::Project;
+use crate::run::CaseResult;
 use omp_core::cloud::client::RemotePool;
 use omp_core::cloud::http::{self, Request, Response, Server, ServerOptions};
 use omp_core::cloud::job::{self, ExecSpec, Job, JobQueue};
 use omp_core::cloud::summary;
-use crate::mcp::tools::{self, Access, Effect, Local};
-use crate::model::Project;
-use crate::run::CaseResult;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -81,8 +81,16 @@ fn not_found(msg: &str) -> Response {
 
 impl Portal {
     pub fn new(cfg: PortalConfig) -> Arc<Portal> {
+        crate::init_runtime();
         let queue = JobQueue::start(cfg.max_runs, 64, "r");
-        Arc::new(Portal { cfg, sessions: Mutex::new(HashMap::new()), queue, run_session: Mutex::new(HashMap::new()), started: Instant::now(), counter: Mutex::new(0) })
+        Arc::new(Portal {
+            cfg,
+            sessions: Mutex::new(HashMap::new()),
+            queue,
+            run_session: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+            counter: Mutex::new(0),
+        })
     }
 
     pub fn handle(&self, req: &Request) -> Response {
@@ -104,7 +112,10 @@ impl Portal {
         let ttl = Duration::from_secs(self.cfg.session_ttl_min * 60);
         let dead: Vec<String> = {
             let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            g.iter().filter(|(_, s)| s.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > ttl).map(|(k, _)| k.clone()).collect()
+            g.iter()
+                .filter(|(_, s)| s.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() > ttl)
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         for id in dead {
             self.close_session(&id);
@@ -128,7 +139,13 @@ impl Portal {
     }
 
     fn session(&self, sid: &str) -> Result<Arc<Session>, Response> {
-        let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned().ok_or_else(|| not_found(&format!("no session {sid}")))?;
+        let s = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| not_found(&format!("no session {sid}")))?;
         *s.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         Ok(s)
     }
@@ -142,28 +159,38 @@ impl Portal {
         let slot: Arc<Mutex<Option<Project>>> = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
         s.acc
-            .edit("snapshot", Box::new(move |c| {
-                *s2.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::subassembly::rooted(c.project).into_owned());
-                Ok(Json::Null)
-            }))
+            .edit(
+                "snapshot",
+                Box::new(move |c| {
+                    *s2.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(crate::subassembly::rooted(c.project).into_owned());
+                    Ok(Json::Null)
+                }),
+            )
             .map_err(|e| Response::error("internal", &e))?;
         let p = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         p.ok_or_else(|| Response::error("internal", "no model"))
     }
 
     fn read<F: FnOnce(&Project) -> Json + Send + 'static>(&self, s: &Session, f: F) -> Res {
-        s.acc.edit("read", Box::new(move |c| Ok(f(c.project)))).map(|v| Response::json(200, &v)).map_err(|e| Response::error("internal", &e))
+        s.acc
+            .edit("read", Box::new(move |c| Ok(f(c.project))))
+            .map(|v| Response::json(200, &v))
+            .map_err(|e| Response::error("internal", &e))
     }
 
     fn set_model(&self, s: &Session, p: Project) -> Result<(), Response> {
         s.acc
-            .edit("open", Box::new(move |c| {
-                *c.project = p;
-                c.results.clear();
-                c.touched = true;
-                c.replaced = true;
-                Ok(Json::Null)
-            }))
+            .edit(
+                "open",
+                Box::new(move |c| {
+                    *c.project = p;
+                    c.results.clear();
+                    c.touched = true;
+                    c.replaced = true;
+                    Ok(Json::Null)
+                }),
+            )
             .map(|_| ())
             .map_err(|e| Response::error("internal", &e))
     }
@@ -171,7 +198,12 @@ impl Portal {
     fn summary(&self, s: &Session) -> Res {
         let sid = s.id.clone();
         let modified = s.modified.load(Ordering::Relaxed);
-        let has_results = s.runs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| self.queue.get(r).is_some_and(|j| j.state().finished()));
+        let has_results = s
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| self.queue.get(r).is_some_and(|j| j.state().finished()));
         self.read(s, move |p| summary_json(&sid, p, has_results, modified))
     }
 
@@ -297,7 +329,8 @@ impl Portal {
         if model_only {
             return Ok(Response::json(200, &serde_json::to_value(&p).unwrap_or(Json::Null)));
         }
-        let (i, demo_id, topic, dim) = crate::demo_registry::example_meta(id).ok_or_else(|| not_found("no such example"))?;
+        let (i, demo_id, topic, dim) =
+            crate::demo_registry::example_meta(id).ok_or_else(|| not_found("no such example"))?;
         let mut v = summary_json("", &p, false, false);
         v["index"] = json!(i);
         v["id"] = json!(demo_id);
@@ -330,7 +363,13 @@ impl Portal {
                 return Err(bad("give \"example\", \"model\" or \"empty\": true"));
             }
         };
-        let s = Arc::new(Session { id: self.next_id("s"), acc: Local::new(), last: Mutex::new(Instant::now()), modified: AtomicBool::new(false), runs: Mutex::new(vec![]) });
+        let s = Arc::new(Session {
+            id: self.next_id("s"),
+            acc: Local::new(),
+            last: Mutex::new(Instant::now()),
+            modified: AtomicBool::new(false),
+            runs: Mutex::new(vec![]),
+        });
         self.set_model(&s, p)?;
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(s.id.clone(), s.clone());
         let mut r = self.summary(&s)?;
@@ -352,7 +391,16 @@ impl Portal {
                         // one case of a parameter: change that entry of the current values
                         let cur = self.read(s, |p| params_json(p))?;
                         let cur: Json = serde_json::from_slice(&cur.body).unwrap_or(Json::Null);
-                        let mut vals: Vec<Json> = cur["params"].as_array().into_iter().chain(cur["choice_params"].as_array()).flatten().find(|p| p["name"] == json!(name)).and_then(|p| p["values"].as_array().cloned()).ok_or_else(|| bad(&format!("'{name}' is not a case parameter yet: give a value for every case")))?;
+                        let mut vals: Vec<Json> = cur["params"]
+                            .as_array()
+                            .into_iter()
+                            .chain(cur["choice_params"].as_array())
+                            .flatten()
+                            .find(|p| p["name"] == json!(name))
+                            .and_then(|p| p["values"].as_array().cloned())
+                            .ok_or_else(|| {
+                                bad(&format!("'{name}' is not a case parameter yet: give a value for every case"))
+                            })?;
                         if k >= vals.len() {
                             return Err(bad(&format!("case {k} out of range")));
                         }
@@ -392,7 +440,10 @@ impl Portal {
         let issues = crate::subassembly::validate(&project);
         let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(&project)).collect();
         if !errors.is_empty() {
-            let mut r = Response::json(422, &json!({"error": {"code": "invalid_model", "message": format!("the model has {} error(s)", errors.len())}, "issues": errors}));
+            let mut r = Response::json(
+                422,
+                &json!({"error": {"code": "invalid_model", "message": format!("the model has {} error(s)", errors.len())}, "issues": errors}),
+            );
             r.status = 422;
             return Err(r);
         }
@@ -430,7 +481,10 @@ impl Portal {
         if b["keep_frames"].as_bool() == Some(false) {
             outputs.push("light".into());
         }
-        let job = self.queue.submit(Some(s.id.clone()), Arc::new(project), spec, outputs).map_err(|e| Response::error("busy", &e))?;
+        let job = self
+            .queue
+            .submit(Some(s.id.clone()), Arc::new(project), spec, outputs)
+            .map_err(|e| Response::error("busy", &e))?;
         {
             let mut runs = s.runs.lock().unwrap_or_else(|e| e.into_inner());
             runs.push(job.id.clone());
@@ -479,13 +533,26 @@ impl Portal {
         }
         let max_points = req.q("max_points").and_then(|v| v.parse().ok()).unwrap_or(2000usize).clamp(4, 200_000);
         match tail {
-            ["results"] => Ok(Response::json(200, &job.with_results(|rs| json!({"cases": rs.iter().map(summary::case_summary).collect::<Vec<_>>()})))),
-            ["ompr"] => omp_core::cloud::worker::ompr_bytes(&job.project, &job.results()).map(|b| Response::bytes(200, "application/x-hdf5", b).with_header("Content-Disposition", &format!("attachment; filename=\"{}.ompr\"", file_safe(&job.project.name)))).map_err(|e| Response::error("internal", &e)),
+            ["results"] => Ok(Response::json(
+                200,
+                &job.with_results(|rs| json!({"cases": rs.iter().map(summary::case_summary).collect::<Vec<_>>()})),
+            )),
+            ["ompr"] => omp_core::cloud::worker::ompr_bytes(&job.project, &job.results())
+                .map(|b| {
+                    Response::bytes(200, "application/x-hdf5", b).with_header(
+                        "Content-Disposition",
+                        &format!("attachment; filename=\"{}.ompr\"", file_safe(&job.project.name)),
+                    )
+                })
+                .map_err(|e| Response::error("internal", &e)),
             ["export"] => self.export(&job, req),
             ["cases", c, rest @ ..] => {
                 let case: usize = c.parse().map_err(|_| bad("the case is a number"))?;
                 job.with_results(|rs| {
-                    let r = rs.iter().find(|r| r.case == case).ok_or_else(|| not_found(&format!("no results for case {case}")))?;
+                    let r = rs
+                        .iter()
+                        .find(|r| r.case == case)
+                        .ok_or_else(|| not_found(&format!("no results for case {case}")))?;
                     case_endpoint(r, rest, req, max_points)
                 })
             }
@@ -498,21 +565,30 @@ impl Portal {
         let fmt = req.q("format").unwrap_or("csv");
         let rs = job.results();
         let name = file_safe(&job.project.name);
-        let dl = |ct: &str, ext: &str, body: Vec<u8>| Response::bytes(200, ct, body).with_header("Content-Disposition", &format!("attachment; filename=\"{name}.{ext}\""));
+        let dl = |ct: &str, ext: &str, body: Vec<u8>| {
+            Response::bytes(200, ct, body)
+                .with_header("Content-Disposition", &format!("attachment; filename=\"{name}.{ext}\""))
+        };
         match fmt {
-            "csv" => crate::export::export_csv_to_string(&rs, case, &crate::export::CsvOptions::default()).map(|s| dl("text/csv; charset=utf-8", "csv", s.into_bytes())).map_err(|e| bad(&e)),
+            "csv" => crate::export::export_csv_to_string(&rs, case, &crate::export::CsvOptions::default())
+                .map(|s| dl("text/csv; charset=utf-8", "csv", s.into_bytes()))
+                .map_err(|e| bad(&e)),
             "json" => {
                 let r = crate::export::select_case(&rs, case).map_err(|e| bad(&e))?;
                 Ok(Response::json(200, &serde_json::to_value(summary::light(r)).unwrap_or(Json::Null)))
             }
             "vtu" => {
                 let r = crate::export::select_case(&rs, case).map_err(|e| bad(&e))?;
-                crate::export::export_vtu_to_string(r, &crate::export::VtkOptions::default()).map(|(x, _)| dl("application/xml", "vtu", x.into_bytes())).map_err(|e| bad(&e))
+                crate::export::export_vtu_to_string(r, &crate::export::VtkOptions::default())
+                    .map(|(x, _)| dl("application/xml", "vtu", x.into_bytes()))
+                    .map_err(|e| bad(&e))
             }
             "hdf5" | "vtkhdf" => {
                 let r = crate::export::select_case(&rs, case).map_err(|e| bad(&e))?;
-                let tmp = std::env::temp_dir().join(format!("omp-portal-{}-{}.vtkhdf", std::process::id(), job::nanos()));
-                let res = crate::export::export_vtkhdf(&tmp, r, &crate::export::VtkOptions::default()).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+                let tmp =
+                    std::env::temp_dir().join(format!("omp-portal-{}-{}.vtkhdf", std::process::id(), job::nanos()));
+                let res = crate::export::export_vtkhdf(&tmp, r, &crate::export::VtkOptions::default())
+                    .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
                 let _ = std::fs::remove_file(&tmp);
                 res.map(|b| dl("application/x-hdf5", "vtkhdf", b)).map_err(|e| bad(&e))
             }
@@ -539,7 +615,13 @@ impl Portal {
         }
         let read = std::fs::read(&file).ok().map(|b| (b, file.to_string_lossy().into_owned()));
         // single-page application routing: unknown paths without an extension get index.html
-        let read = read.or_else(|| if rel.rsplit('/').next().is_some_and(|l| l.contains('.')) { None } else { std::fs::read(root.join("index.html")).ok().map(|b| (b, "index.html".into())) });
+        let read = read.or_else(|| {
+            if rel.rsplit('/').next().is_some_and(|l| l.contains('.')) {
+                None
+            } else {
+                std::fs::read(root.join("index.html")).ok().map(|b| (b, "index.html".into()))
+            }
+        });
         match read {
             Some((b, name)) => Response::bytes(200, http::mime_of(&name), b),
             None => Response::text(404, "not found\n"),
@@ -593,7 +675,10 @@ fn case_endpoint(r: &CaseResult, rest: &[&str], req: &Request, max_points: usize
     match rest {
         ["channels"] => Ok(Response::json(200, &json!({"channels": summary::channels_json(r, req.q("q"))}))),
         ["series"] => {
-            let ch: Vec<String> = req.q("channels").map(|c| c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+            let ch: Vec<String> = req
+                .q("channels")
+                .map(|c| c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default();
             if ch.is_empty() {
                 return Err(bad("channels=<index or Component|name>,... is required"));
             }
@@ -603,23 +688,42 @@ fn case_endpoint(r: &CaseResult, rest: &[&str], req: &Request, max_points: usize
             let k: usize = k.parse().map_err(|_| bad("the curve is a number"))?;
             let c = r.curves.get(k).ok_or_else(|| not_found("no such curve"))?;
             let (x, y) = summary::decimate(&c.x, &c.y, max_points);
-            Ok(Response::json(200, &json!({"component": c.comp, "name": c.name, "x_name": c.x_name, "x_unit": c.x_unit, "unit": c.unit, "x": x, "y": y, "log_x": c.log_x, "log_y": c.log_y})))
+            Ok(Response::json(
+                200,
+                &json!({"component": c.comp, "name": c.name, "x_name": c.x_name, "x_unit": c.x_unit, "unit": c.unit, "x": x, "y": y, "log_x": c.log_x, "log_y": c.log_y}),
+            ))
         }
-        ["modes"] => Ok(Response::json(200, &json!({"modes": r.modes.iter().enumerate().map(|(i, m)| json!({"index": i, "freq_hz": m.freq, "damping": m.damping, "eff_mass": m.eff_mass, "frames": m.frames.len()})).collect::<Vec<_>>()}))),
+        ["modes"] => Ok(Response::json(
+            200,
+            &json!({"modes": r.modes.iter().enumerate().map(|(i, m)| json!({"index": i, "freq_hz": m.freq, "damping": m.damping, "eff_mass": m.eff_mass, "frames": m.frames.len()})).collect::<Vec<_>>()}),
+        )),
         ["modes", k] => {
             let k: usize = k.parse().map_err(|_| bad("the mode is a number"))?;
             let m = r.modes.get(k).ok_or_else(|| not_found("no such mode"))?;
-            let frames: Vec<Json> = m.frames.iter().map(|f| json!({"t": f.t, "bodies": f.bodies, "nodes": f.nodes})).collect();
-            Ok(Response::json(200, &json!({"index": k, "freq_hz": m.freq, "damping": m.damping, "eff_mass": m.eff_mass, "frames": frames})))
+            let frames: Vec<Json> =
+                m.frames.iter().map(|f| json!({"t": f.t, "bodies": f.bodies, "nodes": f.nodes})).collect();
+            Ok(Response::json(
+                200,
+                &json!({"index": k, "freq_hz": m.freq, "damping": m.damping, "eff_mass": m.eff_mass, "frames": frames}),
+            ))
         }
-        ["spectra"] => Ok(Response::json(200, &json!({"spectra": r.spectra.iter().enumerate().map(|(i, s)| json!({"index": i, "component": s.comp, "name": s.name, "unit": s.unit, "points": s.freq.len()})).collect::<Vec<_>>()}))),
+        ["spectra"] => Ok(Response::json(
+            200,
+            &json!({"spectra": r.spectra.iter().enumerate().map(|(i, s)| json!({"index": i, "component": s.comp, "name": s.name, "unit": s.unit, "points": s.freq.len()})).collect::<Vec<_>>()}),
+        )),
         ["spectra", k] => {
             let k: usize = k.parse().map_err(|_| bad("the spectrum is a number"))?;
             let s = r.spectra.get(k).ok_or_else(|| not_found("no such spectrum"))?;
             let (f, d) = summary::decimate(&s.freq, &s.data, max_points);
-            Ok(Response::json(200, &json!({"index": k, "component": s.comp, "name": s.name, "unit": s.unit, "freq": f, "data": d})))
+            Ok(Response::json(
+                200,
+                &json!({"index": k, "component": s.comp, "name": s.name, "unit": s.unit, "freq": f, "data": d}),
+            ))
         }
-        ["fields"] => Ok(Response::json(200, &json!({"fields": r.fields.iter().enumerate().map(|(i, f)| json!({"index": i, "component": f.comp, "name": f.name, "unit": f.unit, "freqs": f.freqs, "vertices": f.verts.len(), "triangles": f.tris.len()})).collect::<Vec<_>>()}))),
+        ["fields"] => Ok(Response::json(
+            200,
+            &json!({"fields": r.fields.iter().enumerate().map(|(i, f)| json!({"index": i, "component": f.comp, "name": f.name, "unit": f.unit, "freqs": f.freqs, "vertices": f.verts.len(), "triangles": f.tris.len()})).collect::<Vec<_>>()}),
+        )),
         ["fields", k] => {
             // mesh plus the complex values at one frequency of the sweep (`?freq=<index>`, default 0)
             let k: usize = k.parse().map_err(|_| bad("the field is a number"))?;
@@ -628,30 +732,47 @@ fn case_endpoint(r: &CaseResult, rest: &[&str], req: &Request, max_points: usize
             let vals = f.values.get(fi).ok_or_else(|| not_found("no such frequency index"))?;
             let re: Vec<f32> = vals.iter().map(|v| v[0]).collect();
             let im: Vec<f32> = vals.iter().map(|v| v[1]).collect();
-            Ok(Response::json(200, &json!({
-                "index": k, "component": f.comp, "name": f.name, "unit": f.unit, "freq_index": fi, "freq": f.freqs.get(fi),
-                "verts": f.verts, "tris": f.tris, "kinds": f.kinds, "lines": f.lines, "points": f.points, "re": re, "im": im,
-            })))
+            Ok(Response::json(
+                200,
+                &json!({
+                    "index": k, "component": f.comp, "name": f.name, "unit": f.unit, "freq_index": fi, "freq": f.freqs.get(fi),
+                    "verts": f.verts, "tris": f.tris, "kinds": f.kinds, "lines": f.lines, "points": f.points, "re": re, "im": im,
+                }),
+            ))
         }
-        ["frames"] => Ok(Response::json(200, &json!({
-            "count": r.frames.len(), "t": r.frames.iter().map(|f| f.t).collect::<Vec<_>>(),
-            "bodies": r.frames.first().map(|f| f.bodies.len()).unwrap_or(0), "nodes": r.frames.first().map(|f| f.nodes.len()).unwrap_or(0),
-            "field_name": r.field_name,
-        }))),
+        ["frames"] => Ok(Response::json(
+            200,
+            &json!({
+                "count": r.frames.len(), "t": r.frames.iter().map(|f| f.t).collect::<Vec<_>>(),
+                "bodies": r.frames.first().map(|f| f.bodies.len()).unwrap_or(0), "nodes": r.frames.first().map(|f| f.nodes.len()).unwrap_or(0),
+                "field_name": r.field_name,
+            }),
+        )),
         ["frames", k] => {
             let k: usize = k.parse().map_err(|_| bad("the frame is a number"))?;
-            let f = r.frames.get(k).ok_or_else(|| not_found("no such frame (empty when the run dropped its frames)"))?;
-            Ok(Response::json(200, &json!({"index": k, "t": f.t, "bodies": f.bodies, "nodes": f.nodes, "field": f.field, "field_name": r.field_name, "stress": f.stress})))
+            let f =
+                r.frames.get(k).ok_or_else(|| not_found("no such frame (empty when the run dropped its frames)"))?;
+            Ok(Response::json(
+                200,
+                &json!({"index": k, "t": f.t, "bodies": f.bodies, "nodes": f.nodes, "field": f.field, "field_name": r.field_name, "stress": f.stress}),
+            ))
         }
         ["plot.svg"] => {
-            let spec: Vec<String> = req.q("channels").map(|c| c.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_else(|| vec!["0".into()]);
+            let spec: Vec<String> = req
+                .q("channels")
+                .map(|c| c.split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_else(|| vec!["0".into()]);
             let mut idx = vec![];
             for s in &spec {
                 idx.push(summary::find_channel(r, s).ok_or_else(|| bad(&format!("no channel '{s}'")))?);
             }
             let w = req.q("w").and_then(|v| v.parse().ok()).unwrap_or(900.0f64).clamp(200.0, 4000.0);
             let h = req.q("h").and_then(|v| v.parse().ok()).unwrap_or(420.0f64).clamp(120.0, 3000.0);
-            Ok(Response::bytes(200, "image/svg+xml", plot_svg(r, &idx, w, h, req.q("title").unwrap_or(""), max_points).into_bytes()))
+            Ok(Response::bytes(
+                200,
+                "image/svg+xml",
+                plot_svg(r, &idx, w, h, req.q("title").unwrap_or(""), max_points).into_bytes(),
+            ))
         }
         _ => Err(not_found("unknown results endpoint")),
     }
@@ -755,10 +876,13 @@ fn num_label(v: f64) -> String {
 pub fn plot_svg(r: &CaseResult, idx: &[usize], w: f64, h: f64, title: &str, max_points: usize) -> String {
     const COLORS: [&str; 8] = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2"];
     let (ml, mr, mt, mb) = (72.0, 20.0, 34.0, 44.0);
-    let series: Vec<(usize, Vec<f64>, Vec<f64>)> = idx.iter().map(|&i| {
-        let (x, y) = summary::decimate(&r.time, &r.data[i], max_points);
-        (i, x, y)
-    }).collect();
+    let series: Vec<(usize, Vec<f64>, Vec<f64>)> = idx
+        .iter()
+        .map(|&i| {
+            let (x, y) = summary::decimate(&r.time, &r.data[i], max_points);
+            (i, x, y)
+        })
+        .collect();
     let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for (_, x, y) in &series {
         for (&a, &b) in x.iter().zip(y) {
@@ -789,9 +913,15 @@ pub fn plot_svg(r: &CaseResult, idx: &[usize], w: f64, h: f64, title: &str, max_
     let (pw, ph) = (w - ml - mr, h - mt - mb);
     let sx = |x: f64| ml + (x - x0) / (x1 - x0) * pw;
     let sy = |y: f64| mt + (1.0 - (y - y0) / (y1 - y0)) * ph;
-    let mut s = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n");
+    let mut s = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"sans-serif\" font-size=\"12\">\n<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>\n"
+    );
     if !title.is_empty() {
-        s.push_str(&format!("<text x=\"{}\" y=\"20\" text-anchor=\"middle\" font-size=\"14\">{}</text>\n", w / 2.0, xml_esc(title)));
+        s.push_str(&format!(
+            "<text x=\"{}\" y=\"20\" text-anchor=\"middle\" font-size=\"14\">{}</text>\n",
+            w / 2.0,
+            xml_esc(title)
+        ));
     }
     for k in 0..=5 {
         let f = k as f64 / 5.0;
@@ -814,7 +944,14 @@ pub fn plot_svg(r: &CaseResult, idx: &[usize], w: f64, h: f64, title: &str, max_
         }
         s.push_str(&format!("<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"1.5\"/>\n"));
         let ch = &r.channels[*i];
-        s.push_str(&format!("<rect x=\"{}\" y=\"{}\" width=\"10\" height=\"10\" fill=\"{col}\"/><text x=\"{}\" y=\"{}\">{}</text>\n", ml + 8.0, mt + 6.0 + k as f64 * 16.0, ml + 22.0, mt + 15.0 + k as f64 * 16.0, xml_esc(&format!("{} | {} [{}]", ch.comp, ch.name, ch.unit))));
+        s.push_str(&format!(
+            "<rect x=\"{}\" y=\"{}\" width=\"10\" height=\"10\" fill=\"{col}\"/><text x=\"{}\" y=\"{}\">{}</text>\n",
+            ml + 8.0,
+            mt + 6.0 + k as f64 * 16.0,
+            ml + 22.0,
+            mt + 15.0 + k as f64 * 16.0,
+            xml_esc(&format!("{} | {} [{}]", ch.comp, ch.name, ch.unit))
+        ));
     }
     s.push_str("</svg>\n");
     s
@@ -848,16 +985,34 @@ pub fn run_cli(args: &[String]) -> i32 {
         };
         let num = || v.parse::<usize>().map_err(|_| format!("{} needs a number", args[i]));
         let r: Result<(), String> = match args[i].as_str() {
-            "--bind" => { cfg.bind = v.clone(); Ok(()) }
-            "--token" => { cfg.token = Some(v.clone()).filter(|s| !s.is_empty()); Ok(()) }
-            "--static-dir" => { cfg.static_dir = Some(PathBuf::from(&v)); Ok(()) }
-            "--cors-origin" => { cfg.cors_origin = Some(v.clone()); Ok(()) }
+            "--bind" => {
+                cfg.bind = v.clone();
+                Ok(())
+            }
+            "--token" => {
+                cfg.token = Some(v.clone()).filter(|s| !s.is_empty());
+                Ok(())
+            }
+            "--static-dir" => {
+                cfg.static_dir = Some(PathBuf::from(&v));
+                Ok(())
+            }
+            "--cors-origin" => {
+                cfg.cors_origin = Some(v.clone());
+                Ok(())
+            }
             "--max-runs" => num().map(|n| cfg.max_runs = n),
             "--max-sessions" => num().map(|n| cfg.max_sessions = n),
             "--max-body-mb" => num().map(|n| cfg.max_body_mb = n),
             "--session-ttl-min" => num().map(|n| cfg.session_ttl_min = n as u64),
-            "--workers" => { workers = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(); Ok(()) }
-            "--worker-token" => { wtoken = Some(v.clone()); Ok(()) }
+            "--workers" => {
+                workers = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                Ok(())
+            }
+            "--worker-token" => {
+                wtoken = Some(v.clone());
+                Ok(())
+            }
             o => Err(format!("unknown option '{o}'")),
         };
         if let Err(e) = r {
@@ -870,9 +1025,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         eprintln!("omp-server: refusing to listen on {} without a token (--token or OMP_SERVER_TOKEN)", cfg.bind);
         return 2;
     }
-    cfg.pool = if workers.is_empty() { omp_core::cloud::remote_pool() } else { Some(Arc::new(RemotePool::new(&workers, wtoken.or_else(|| std::env::var("OMP_REMOTE_TOKEN").ok())))) };
+    cfg.pool = if workers.is_empty() {
+        omp_core::cloud::remote_pool()
+    } else {
+        Some(Arc::new(RemotePool::new(&workers, wtoken.or_else(|| std::env::var("OMP_REMOTE_TOKEN").ok()))))
+    };
     let portal = Portal::new(cfg.clone());
-    let server = match Server::bind(ServerOptions { bind: cfg.bind.clone(), max_body: cfg.max_body_mb << 20, cors_origin: cfg.cors_origin.clone(), ..Default::default() }) {
+    let server = match Server::bind(ServerOptions {
+        bind: cfg.bind.clone(),
+        max_body: cfg.max_body_mb << 20,
+        cors_origin: cfg.cors_origin.clone(),
+        ..Default::default()
+    }) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("omp-server: cannot listen on {}: {e}", cfg.bind);

@@ -7,7 +7,8 @@
 use super::icons::{self, Icon, ui as ic};
 use super::{BottomTab, OmpApp, PrefsTab, View, theme};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Layout, Painter, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2, ViewportCommand, pos2, vec2,
+    self, Align, Color32, CornerRadius, Layout, Painter, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2,
+    ViewportCommand, pos2, vec2,
 };
 
 pub const BAR_H: f32 = 38.0;
@@ -31,7 +32,8 @@ pub fn paint_logo(p: &Painter, r: Rect) {
     let tex = p.ctx().data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(id)).unwrap_or_else(|| {
         let t = image::load_from_memory(include_bytes!("../../../assets/icon.png")).ok().map(|img| {
             let img = img.to_rgba8();
-            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let ci =
+                egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
             p.ctx().load_texture("omp_app_logo", ci, egui::TextureOptions::LINEAR)
         });
         p.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
@@ -138,7 +140,8 @@ struct TabInfo {
 /// Scroll arrow at the end of the tab strip (`left`: scrolls towards the first tab).
 /// Returns true when clicked; dimmed when there is nothing to scroll to.
 fn scroll_arrow(ui: &mut egui::Ui, rect: Rect, left: bool, enabled: bool) -> bool {
-    let resp = ui.interact(rect, egui::Id::unique(("tab_arrow", left)), if enabled { Sense::click() } else { Sense::hover() });
+    let resp =
+        ui.interact(rect, egui::Id::unique(("tab_arrow", left)), if enabled { Sense::click() } else { Sense::hover() });
     let v = ui.visuals();
     let col = if !enabled {
         v.weak_text_color().gamma_multiply(0.5)
@@ -148,7 +151,11 @@ fn scroll_arrow(ui: &mut egui::Ui, rect: Rect, left: bool, enabled: bool) -> boo
         v.text_color()
     };
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(rect.width(), 26.0)), 5.0, v.widgets.hovered.bg_fill.gamma_multiply(0.9));
+        ui.painter().rect_filled(
+            Rect::from_center_size(rect.center(), vec2(rect.width(), 26.0)),
+            5.0,
+            v.widgets.hovered.bg_fill.gamma_multiply(0.9),
+        );
     }
     let icon = if left { ic::CHEVRON_LEFT } else { ic::CHEVRON_RIGHT };
     icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(13.0)), icon, col);
@@ -173,7 +180,13 @@ fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct 
     } else if hov {
         ui.painter().rect_filled(rect, radius, v.widgets.hovered.bg_fill.gamma_multiply(0.45));
     }
-    let col = if active { v.strong_text_color() } else if hov { v.text_color() } else { v.weak_text_color() };
+    let col = if active {
+        v.strong_text_color()
+    } else if hov {
+        v.text_color()
+    } else {
+        v.weak_text_color()
+    };
     let mut x = rect.left() + 10.0;
     if t.running {
         let r = Rect::from_center_size(pos2(x + 6.0, rect.center().y + 1.0), vec2(13.0, 13.0));
@@ -190,7 +203,11 @@ fn draw_tab(ui: &mut egui::Ui, rect: Rect, t: &TabInfo, active: bool) -> TabAct 
     let mut job = egui::text::LayoutJob::simple_singleline(t.title.clone(), egui::FontId::proportional(13.0), col);
     job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width().max(12.0));
     let galley = ui.painter().layout_job(job);
-    ui.painter().with_clip_rect(text_rect).galley(pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5 + 1.0), galley, col);
+    ui.painter().with_clip_rect(text_rect).galley(
+        pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5 + 1.0),
+        galley,
+        col,
+    );
     // close button (shown on the active tab and on hover)
     if hov || active {
         if cresp.hovered() {
@@ -214,31 +231,40 @@ impl OmpApp {
         let ctx = ui.ctx().clone();
         let dark = ui.visuals().dark_mode;
         let fill = theme::bar_fill(dark);
-        egui::Panel::top("titlebar").exact_size(BAR_H).frame(egui::Frame::new().fill(fill)).show_separator_line(false).show(ui, |ui| {
-            let bar = ui.max_rect();
-            let width = ctx.content_rect().width();
-            let compact = width < 1400.0;
-            // drag the window by the empty bar, double-click maximizes (registered first, so the
-            // widgets added after it take precedence)
-            let drag = ui.interact(bar, egui::Id::unique("titlebar_drag"), Sense::click_and_drag());
-            if drag.drag_started_by(egui::PointerButton::Primary) {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if drag.double_clicked() {
-                let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
-            }
-            let mut right = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
-            right.spacing_mut().item_spacing.x = 3.0;
-            self.title_right(&mut right, compact);
-            let rx = right.min_rect().left();
-            let lr_right = (rx - 8.0).min(rx).max(bar.left() + 120.0).min(rx);
-            let lr = Rect::from_min_max(bar.min, pos2(lr_right, bar.max.y));
-            let mut left = ui.new_child(UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
-            left.set_clip_rect(lr);
-            self.title_left(&mut left, compact);
-            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
-        });
+        egui::Panel::top("titlebar")
+            .exact_size(BAR_H)
+            .frame(egui::Frame::new().fill(fill))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let bar = ui.max_rect();
+                let width = ctx.content_rect().width();
+                let compact = width < 1400.0;
+                // drag the window by the empty bar, double-click maximizes (registered first, so the
+                // widgets added after it take precedence)
+                let drag = ui.interact(bar, egui::Id::unique("titlebar_drag"), Sense::click_and_drag());
+                if drag.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
+                }
+                let mut right =
+                    ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
+                right.spacing_mut().item_spacing.x = 3.0;
+                self.title_right(&mut right, compact);
+                let rx = right.min_rect().left();
+                let lr_right = (rx - 8.0).min(rx).max(bar.left() + 120.0).min(rx);
+                let lr = Rect::from_min_max(bar.min, pos2(lr_right, bar.max.y));
+                let mut left = ui.new_child(UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
+                left.set_clip_rect(lr);
+                self.title_left(&mut left, compact);
+                ui.painter().hline(
+                    bar.x_range(),
+                    bar.bottom() - 0.5,
+                    Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                );
+            });
     }
 
     fn title_left(&mut self, ui: &mut egui::Ui, _compact: bool) {
@@ -247,14 +273,26 @@ impl OmpApp {
         // logo
         let (lr, lresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
         paint_logo(ui.painter(), lr);
-        if lresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("OpenMultiPhysics: Home page").clicked() {
+        if lresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("OpenMultiPhysics: Home page").clicked()
+        {
             self.home = true;
         }
         ui.add_space(6.0);
-        if icon_button(ui, vec2(32.0, BAR_H), true, self.home, "Home: new / open / recent models and examples", ic::HOME).clicked() {
+        if icon_button(
+            ui,
+            vec2(32.0, BAR_H),
+            true,
+            self.home,
+            "Home: new / open / recent models and examples",
+            ic::HOME,
+        )
+        .clicked()
+        {
             self.home = !self.home;
         }
-        bar_menu(ui, 44.0, RichText::new("File").size(14.0), "File actions: new, open, save, import, export", |ui| self.file_menu(ui));
+        bar_menu(ui, 44.0, RichText::new("File").size(14.0), "File actions: new, open, save, import, export", |ui| {
+            self.file_menu(ui)
+        });
         let recording = self.docs[self.active].recorder.recording;
         let dark = ui.visuals().dark_mode;
         if recording {
@@ -266,7 +304,13 @@ impl OmpApp {
                 |ui| self.scripting_menu(ui),
             );
         } else {
-            bar_menu(ui, 76.0, RichText::new("Scripting").size(14.0), "pyomp action recorder and script export", |ui| self.scripting_menu(ui));
+            bar_menu(
+                ui,
+                76.0,
+                RichText::new("Scripting").size(14.0),
+                "pyomp action recorder and script export",
+                |ui| self.scripting_menu(ui),
+            );
         }
         vsep(ui);
         let (can_undo, can_redo) = {
@@ -322,14 +366,20 @@ impl OmpApp {
                 new_off = Some((off + step).min(max_off));
             }
         }
-        let tabs_rect = Rect::from_min_max(pos2(x0 + arrow_w, bar.top()), pos2((x0 + strip_w - arrow_w).max(x0 + arrow_w + 16.0), bar.bottom()));
+        let tabs_rect = Rect::from_min_max(
+            pos2(x0 + arrow_w, bar.top()),
+            pos2((x0 + strip_w - arrow_w).max(x0 + arrow_w + 16.0), bar.bottom()),
+        );
         let mut activate = None;
         let mut close = None;
         let scroll_to = std::mem::take(&mut self.scroll_tab);
         let active = self.active;
         let mut state = (off, max_off);
         ui.scope_builder(UiBuilder::new().max_rect(tabs_rect).layout(Layout::left_to_right(Align::Min)), |ui| {
-            let mut area = egui::ScrollArea::horizontal().id_salt("tab_scroll").auto_shrink([true, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            let mut area = egui::ScrollArea::horizontal()
+                .id_salt("tab_scroll")
+                .auto_shrink([true, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
             if let Some(o) = new_off {
                 area = area.horizontal_scroll_offset(o);
             }
@@ -357,7 +407,9 @@ impl OmpApp {
         // Advance cursor to the exact right edge of the tab strip (including any scroll arrow) so '+' never overlaps or clips
         let strip_rect = Rect::from_min_size(pos2(x0, bar.top()), vec2(strip_w, BAR_H));
         ui.advance_cursor_after_rect(strip_rect);
-        if icon_button(ui, vec2(30.0, BAR_H), true, false, &format!("New model in a new tab ({m}N)"), ic::PLUS).clicked() {
+        if icon_button(ui, vec2(30.0, BAR_H), true, false, &format!("New model in a new tab ({m}N)"), ic::PLUS)
+            .clicked()
+        {
             self.new_tab();
         }
         if let Some(i) = activate {
@@ -378,7 +430,14 @@ impl OmpApp {
             if window_button(ui, true, "Close", ic::CLOSE).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            if window_button(ui, false, if maximized { "Restore" } else { "Maximize" }, if maximized { ic::WIN_RESTORE } else { ic::WIN_MAX }).clicked() {
+            if window_button(
+                ui,
+                false,
+                if maximized { "Restore" } else { "Maximize" },
+                if maximized { ic::WIN_RESTORE } else { ic::WIN_MAX },
+            )
+            .clicked()
+            {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
             if window_button(ui, false, "Minimize", ic::WIN_MIN).clicked() {
@@ -388,59 +447,102 @@ impl OmpApp {
         }
         // help
         let m = if MAC { "⌘" } else { "Ctrl+" };
-        bar_menu(ui, 30.0, icons::atom_sized(ic::HELP, 18.0), "Help, documentation, keyboard shortcuts, and version info", |ui| {
-            if ui.button("Documentation").clicked() {
-                self.manual = Some((0, None));
-                ui.close();
-            }
-            if ui.button("Keyboard shortcuts…").clicked() {
-                self.open_prefs(PrefsTab::Shortcuts);
-                ui.close();
-            }
-            if ui.button("Licenses and acknowledgements").clicked() {
-                let section = omp::docs::manual().iter().position(|(t, _)| *t == omp::docs::LICENSES_SECTION);
-                self.manual = Some((section.unwrap_or(0), None));
-                ui.close();
-            }
-            if ui.button("Example library…").clicked() {
-                self.show_home(super::home::HomeTab::Examples);
-                ui.close();
-            }
-            ui.separator();
-            ui.label(RichText::new(format!("{m}K Command Palette · {m}N New · {m}W Close · F5 Run")).small().weak());
-            for l in &self.version_lines {
-                ui.label(RichText::new(l).small().weak());
-            }
-        });
+        bar_menu(
+            ui,
+            30.0,
+            icons::atom_sized(ic::HELP, 18.0),
+            "Help, documentation, keyboard shortcuts, and version info",
+            |ui| {
+                if ui.button("Documentation").clicked() {
+                    self.manual = Some((0, None));
+                    ui.close();
+                }
+                if ui.button("Keyboard shortcuts…").clicked() {
+                    self.open_prefs(PrefsTab::Shortcuts);
+                    ui.close();
+                }
+                if ui.button("Licenses and acknowledgements").clicked() {
+                    let section = omp::docs::manual().iter().position(|(t, _)| *t == omp::docs::LICENSES_SECTION);
+                    self.manual = Some((section.unwrap_or(0), None));
+                    ui.close();
+                }
+                if ui.button("Example library…").clicked() {
+                    self.show_home(super::home::HomeTab::Examples);
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{m}K Command Palette · {m}N New · {m}W Close · F5 Run")).small().weak(),
+                );
+                for l in &self.version_lines {
+                    ui.label(RichText::new(l).small().weak());
+                }
+            },
+        );
         // settings (quick theme + zoom + full Preferences window)
-        bar_menu(ui, 30.0, icons::atom_sized(ic::SETTINGS, 18.0), "Settings: theme, zoom, canvas defaults, shortcuts, and remote workers", |ui| {
-            ui.label(RichText::new("Appearance").strong());
-            theme::picker(ui);
-            ui.separator();
-            egui::gui_zoom::zoom_menu_buttons(ui);
-            ui.separator();
-            if ui.add(icons::button(ic::SLIDERS, "Preferences…")).on_hover_text("Open Preferences: Appearance, Canvas defaults, Keyboard shortcuts, and Remote workers").clicked() {
-                self.open_prefs(PrefsTab::Appearance);
-                ui.close();
-            }
-            if ui.button("Remote workers…").on_hover_text("Configure and monitor remote omp-worker daemons").clicked() {
-                self.open_prefs(PrefsTab::RemoteWorkers);
-                ui.close();
-            }
-        });
+        bar_menu(
+            ui,
+            30.0,
+            icons::atom_sized(ic::SETTINGS, 18.0),
+            "Settings: theme, zoom, canvas defaults, shortcuts, and remote workers",
+            |ui| {
+                ui.label(RichText::new("Appearance").strong());
+                theme::picker(ui);
+                ui.separator();
+                egui::gui_zoom::zoom_menu_buttons(ui);
+                ui.separator();
+                if ui
+                    .add(icons::button(ic::SLIDERS, "Preferences…"))
+                    .on_hover_text(
+                        "Open Preferences: Appearance, Canvas defaults, Keyboard shortcuts, and Remote workers",
+                    )
+                    .clicked()
+                {
+                    self.open_prefs(PrefsTab::Appearance);
+                    ui.close();
+                }
+                if ui
+                    .button("Remote workers…")
+                    .on_hover_text("Configure and monitor remote omp-worker daemons")
+                    .clicked()
+                {
+                    self.open_prefs(PrefsTab::RemoteWorkers);
+                    ui.close();
+                }
+            },
+        );
         // Command Palette / Quick Insert
-        if icon_button(ui, vec2(30.0, BAR_H), true, self.cmd_palette_open, &format!("Command Palette & Quick Insert ({m}K)"), ic::SEARCH).clicked() {
+        if icon_button(
+            ui,
+            vec2(30.0, BAR_H),
+            true,
+            self.cmd_palette_open,
+            &format!("Command Palette & Quick Insert ({m}K)"),
+            ic::SEARCH,
+        )
+        .clicked()
+        {
             self.cmd_palette_open = !self.cmd_palette_open;
             self.cmd_palette_query.clear();
             self.cmd_palette_idx = 0;
         }
         // assistant, examples
-        let b = egui::Button::new(icon_atoms(ic::ASSISTANT, "Assistant", compact)).selected(self.assistant.open).frame_when_inactive(false);
+        let b = egui::Button::new(icon_atoms(ic::ASSISTANT, "Assistant", compact))
+            .selected(self.assistant.open)
+            .frame_when_inactive(false);
         if ui.add(b).on_hover_text("Chat with an AI assistant that builds and runs models, and set up MCP for Claude Desktop / Code / Antigravity / Cursor").clicked() {
             self.assistant.open = !self.assistant.open;
         }
         let ex_shown = self.home && self.home_tab == super::home::HomeTab::Examples;
-        if ui.add(egui::Button::new(icon_atoms(ic::LIBRARY, "Examples", compact)).selected(ex_shown).frame_when_inactive(false)).on_hover_text("Example library (Home page)").clicked() {
+        if ui
+            .add(
+                egui::Button::new(icon_atoms(ic::LIBRARY, "Examples", compact))
+                    .selected(ex_shown)
+                    .frame_when_inactive(false),
+            )
+            .on_hover_text("Example library (Home page)")
+            .clicked()
+        {
             if ex_shown {
                 self.home = false;
             } else {
@@ -468,7 +570,10 @@ impl OmpApp {
         ui.add_enabled_ui(!recent.is_empty(), |ui| {
             ui.menu_button("Open recent", |ui| {
                 for p in &recent {
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.display().to_string());
                     if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
                         ui.close();
                         self.open_path(p.clone());
@@ -482,16 +587,29 @@ impl OmpApp {
         }
         ui.separator();
         let saving = self.docs[self.active].saving();
-        if ui.add_enabled(!saving, egui::Button::new("Save").shortcut_text(format!("{m}S"))).on_disabled_hover_text("Saving in background…").clicked() {
+        if ui
+            .add_enabled(!saving, egui::Button::new("Save").shortcut_text(format!("{m}S")))
+            .on_disabled_hover_text("Saving in background…")
+            .clicked()
+        {
             ui.close();
             self.save_active(false, false);
         }
-        if ui.add_enabled(!saving, egui::Button::new("Save as…").shortcut_text(format!("{m}⇧S"))).on_disabled_hover_text("Saving in background…").clicked() {
+        if ui
+            .add_enabled(!saving, egui::Button::new("Save as…").shortcut_text(format!("{m}⇧S")))
+            .on_disabled_hover_text("Saving in background…")
+            .clicked()
+        {
             ui.close();
             self.save_active(true, false);
         }
         let has_res = self.docs[self.active].has_saveable_results();
-        if ui.add_enabled(!saving && has_res, egui::Button::new("Save with results…")).on_hover_text("Store the model and its simulation results in one .ompr file").on_disabled_hover_text(if saving { "Saving in background…" } else { "Run the model first" }).clicked() {
+        if ui
+            .add_enabled(!saving && has_res, egui::Button::new("Save with results…"))
+            .on_hover_text("Store the model and its simulation results in one .ompr file")
+            .on_disabled_hover_text(if saving { "Saving in background…" } else { "Run the model first" })
+            .clicked()
+        {
             ui.close();
             self.save_active(true, true);
         }
@@ -536,11 +654,8 @@ impl OmpApp {
             d.recorder.start();
             ui.close();
         }
-        let script_lbl = if n_act > 0 {
-            format!("View & Save Script ({n_act})…")
-        } else {
-            "View & Save Script…".to_string()
-        };
+        let script_lbl =
+            if n_act > 0 { format!("View & Save Script ({n_act})…") } else { "View & Save Script…".to_string() };
         if ui
             .selectable_label(self.show_script_window, script_lbl)
             .on_hover_text("Inspect, copy, or save the recorded pyomp Python or omp-cli script")
@@ -764,7 +879,6 @@ impl OmpApp {
 
     /// Model check badge (`check_badge`), Console drawer toggle, run progress and Run split-button / Stop
     /// (laid out right to left).
-    #[allow(clippy::too_many_arguments)]
     fn run_controls(
         ui: &mut egui::Ui,
         d: &mut super::doc::Doc,
@@ -780,7 +894,8 @@ impl OmpApp {
         ui.spacing_mut().item_spacing.x = 3.0;
         let nerr = d.issues.iter().filter(|i| i.error).count();
         let nwarn = d.issues.len() - nerr;
-        let (running, stopping, rt_running) = (d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed), d.rt_running());
+        let (running, stopping, rt_running) =
+            (d.running(), d.cancel.load(std::sync::atomic::Ordering::Relaxed), d.rt_running());
         let frac = if let Some((done, total, _)) = d.opt_progress.as_ref().filter(|_| d.opt_rx.is_some()) {
             *done as f32 / (*total).max(1) as f32
         } else if let Some((done, total, _)) = d.mc_progress.as_ref().filter(|_| d.mc_rx.is_some()) {
@@ -789,13 +904,24 @@ impl OmpApp {
             d.progress.iter().map(|p| p.1).sum::<f32>() / d.progress.len().max(1) as f32
         };
         let dark = ui.visuals().dark_mode;
-        let col = if nerr > 0 { theme::error(dark) } else if nwarn > 0 { theme::warn(dark) } else { ui.visuals().weak_text_color() };
+        let col = if nerr > 0 {
+            theme::error(dark)
+        } else if nwarn > 0 {
+            theme::warn(dark)
+        } else {
+            ui.visuals().weak_text_color()
+        };
         if check_badge
             && ui
                 .add(
                     egui::Button::selectable(
                         msgs_open && bottom == BottomTab::Checks,
-                        (icons::atom_colored(ic::ERROR, 15.0, col), RichText::new(format!("{nerr}  ")).color(col), icons::atom_colored(ic::WARNING, 15.0, col), RichText::new(nwarn.to_string()).color(col)),
+                        (
+                            icons::atom_colored(ic::ERROR, 15.0, col),
+                            RichText::new(format!("{nerr}  ")).color(col),
+                            icons::atom_colored(ic::WARNING, 15.0, col),
+                            RichText::new(nwarn.to_string()).color(col),
+                        ),
                     )
                     .frame_when_inactive(false),
                 )
@@ -811,13 +937,18 @@ impl OmpApp {
                 "Diagnostics & Console drawer (Run Log: {unseen_err} unread error(s) · {other_errors} error(s) in other open tabs)"
             ),
             (true, false) => format!("Diagnostics & Console drawer (Run Log: {unseen_err} unread error(s))"),
-            (false, true) => format!("Diagnostics & Console drawer (Run Log · All Models: {other_errors} error(s) in other open tabs)"),
+            (false, true) => format!(
+                "Diagnostics & Console drawer (Run Log · All Models: {other_errors} error(s) in other open tabs)"
+            ),
             (false, false) => "Diagnostics & Console drawer (Run Log, Model Check, and All Models)".to_string(),
         };
         let log_btn = if unseen_err > 0 {
             egui::Button::selectable(
                 msgs_open && matches!(bottom, BottomTab::Messages | BottomTab::AllModels),
-                (icons::atom_colored(icons::views::LOG, 16.0, log_col), RichText::new(unseen_err.to_string()).small().strong().color(log_col)),
+                (
+                    icons::atom_colored(icons::views::LOG, 16.0, log_col),
+                    RichText::new(unseen_err.to_string()).small().strong().color(log_col),
+                ),
             )
             .frame_when_inactive(false)
         } else {
@@ -831,30 +962,52 @@ impl OmpApp {
             *open_tab = Some(BottomTab::Messages);
         }
         if d.saving() {
-            ui.add_enabled(false, icons::button(ic::BUSY, "Saving…")).on_disabled_hover_text("Compressing and writing .ompr file in the background");
+            ui.add_enabled(false, icons::button(ic::BUSY, "Saving…"))
+                .on_disabled_hover_text("Compressing and writing .ompr file in the background");
         }
         if rt_running {
             let err_bg = theme::solid_error_bg(dark);
             let err_ink = theme::on_solid(err_bg);
             if ui
-                .add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, err_ink), RichText::new("Stop Live").color(err_ink).strong())).fill(err_bg))
+                .add(
+                    egui::Button::new((
+                        icons::atom_colored(ic::STOP, 14.0, err_ink),
+                        RichText::new("Stop Live").color(err_ink).strong(),
+                    ))
+                    .fill(err_bg),
+                )
                 .on_hover_text("Stop the active real-time simulation")
                 .clicked()
             {
                 *run_action = Some(RunAction::StopRealtime);
             }
             let dis_col = ui.visuals().weak_text_color();
-            ui.add_enabled(false, egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, dis_col), RichText::new("Run").color(dis_col))))
-                .on_disabled_hover_text("Stop the live real-time simulation before starting another run");
+            ui.add_enabled(
+                false,
+                egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, dis_col), RichText::new("Run").color(dis_col))),
+            )
+            .on_disabled_hover_text("Stop the live real-time simulation before starting another run");
         } else if running {
-            ui.add(egui::ProgressBar::new(frac).desired_width(if tiny { 70.0 } else { 120.0 }).desired_height(14.0).show_percentage());
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(if tiny { 70.0 } else { 120.0 })
+                    .desired_height(14.0)
+                    .show_percentage(),
+            );
             if stopping {
-                ui.add_enabled(false, icons::button(ic::BUSY, "Stopping…")).on_disabled_hover_text("Waiting for the running solver step / factorization to return");
+                ui.add_enabled(false, icons::button(ic::BUSY, "Stopping…"))
+                    .on_disabled_hover_text("Waiting for the running solver step / factorization to return");
             } else {
                 let err_bg = theme::solid_error_bg(dark);
                 let err_ink = theme::on_solid(err_bg);
                 if ui
-                    .add(egui::Button::new((icons::atom_colored(ic::STOP, 14.0, err_ink), RichText::new("Stop").color(err_ink).strong())).fill(err_bg))
+                    .add(
+                        egui::Button::new((
+                            icons::atom_colored(ic::STOP, 14.0, err_ink),
+                            RichText::new("Stop").color(err_ink).strong(),
+                        ))
+                        .fill(err_bg),
+                    )
                     .on_hover_text("Stop the running study")
                     .clicked()
                 {
@@ -869,52 +1022,70 @@ impl OmpApp {
             } else {
                 (theme::error_bg(dark), theme::error(dark), Stroke::new(1.0, theme::error(dark)))
             };
-            let chev_btn = ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
-                let chev = ui
-                    .add(
-                        egui::Button::new(icons::atom_colored(ic::CHEVRON_DOWN, 12.0, txt))
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius { nw: 0, sw: 0, ne: theme::R_SM, se: theme::R_SM })
-                            .min_size(vec2(22.0, 24.0)),
-                    )
-                    .on_hover_text("More run modes: Real-Time, Optimization, Monte Carlo");
+            let chev_btn = ui
+                .scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    let chev = ui
+                        .add(
+                            egui::Button::new(icons::atom_colored(ic::CHEVRON_DOWN, 12.0, txt))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius { nw: 0, sw: 0, ne: theme::R_SM, se: theme::R_SM })
+                                .min_size(vec2(22.0, 24.0)),
+                        )
+                        .on_hover_text("More run modes: Real-Time, Optimization, Monte Carlo");
 
-                let run_tip = if nerr == 0 {
-                    "Run all active cases (F5)".to_string()
-                } else {
-                    format!("{nerr} error(s) must be fixed first — click to open Model Check")
-                };
-                if ui
-                    .add(
-                        egui::Button::new((icons::atom_colored(ic::PLAY, 14.0, txt), RichText::new("Run").color(txt).strong()))
+                    let run_tip = if nerr == 0 {
+                        "Run all active cases (F5)".to_string()
+                    } else {
+                        format!("{nerr} error(s) must be fixed first — click to open Model Check")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new((
+                                icons::atom_colored(ic::PLAY, 14.0, txt),
+                                RichText::new("Run").color(txt).strong(),
+                            ))
                             .fill(fill)
                             .stroke(stroke)
                             .corner_radius(CornerRadius { nw: theme::R_SM, sw: theme::R_SM, ne: 0, se: 0 })
                             .min_size(vec2(58.0, 24.0)),
-                    )
-                    .on_hover_text(run_tip)
-                    .clicked()
-                {
-                    *run_action = Some(RunAction::Regular);
-                }
-                chev
-            }).inner;
+                        )
+                        .on_hover_text(run_tip)
+                        .clicked()
+                    {
+                        *run_action = Some(RunAction::Regular);
+                    }
+                    chev
+                })
+                .inner;
 
             let opt_ready = d.project.opt.as_ref().is_some_and(|o| !o.vars.is_empty() && !o.objectives.is_empty());
             let mc_ready = d.project.mc.as_ref().is_some_and(|m| !m.vars.is_empty());
 
             egui::Popup::menu(&chev_btn).show(|ui| {
                 ui.set_min_width(205.0);
-                let reg_tip = if nerr == 0 { "Run all active cases (F5)".to_string() } else { format!("{nerr} error(s) must be fixed first") };
+                let reg_tip = if nerr == 0 {
+                    "Run all active cases (F5)".to_string()
+                } else {
+                    format!("{nerr} error(s) must be fixed first")
+                };
                 if ui.button((icons::atom(ic::PLAY), "Regular Run (F5)")).on_hover_text(reg_tip).clicked() {
                     *run_action = Some(RunAction::Regular);
                     ui.close();
                 }
 
-                let rt_tip = if nerr == 0 { "Launch interactive real-time physics simulation".to_string() } else { format!("{nerr} error(s) must be fixed first") };
-                if ui.add_enabled(nerr == 0, egui::Button::new((icons::atom(ic::PLAY), "Real-Time Run"))).on_hover_text(&rt_tip).on_disabled_hover_text(&rt_tip).clicked() {
+                let rt_tip = if nerr == 0 {
+                    "Launch interactive real-time physics simulation".to_string()
+                } else {
+                    format!("{nerr} error(s) must be fixed first")
+                };
+                if ui
+                    .add_enabled(nerr == 0, egui::Button::new((icons::atom(ic::PLAY), "Real-Time Run")))
+                    .on_hover_text(&rt_tip)
+                    .on_disabled_hover_text(&rt_tip)
+                    .clicked()
+                {
                     *run_action = Some(RunAction::Realtime);
                     ui.close();
                 }
@@ -929,7 +1100,12 @@ impl OmpApp {
                 } else {
                     "Run parametric optimization".to_string()
                 };
-                if ui.add_enabled(opt_ok, egui::Button::new((icons::atom(ic::PLAY), "Optimization Run"))).on_hover_text(&opt_tip).on_disabled_hover_text(&opt_tip).clicked() {
+                if ui
+                    .add_enabled(opt_ok, egui::Button::new((icons::atom(ic::PLAY), "Optimization Run")))
+                    .on_hover_text(&opt_tip)
+                    .on_disabled_hover_text(&opt_tip)
+                    .clicked()
+                {
                     *run_action = Some(RunAction::Optimization);
                     ui.close();
                 }
@@ -942,7 +1118,12 @@ impl OmpApp {
                 } else {
                     "Run Monte Carlo uncertainty quantification".to_string()
                 };
-                if ui.add_enabled(mc_ok, egui::Button::new((icons::atom(ic::PLAY), "Monte Carlo Run"))).on_hover_text(&mc_tip).on_disabled_hover_text(&mc_tip).clicked() {
+                if ui
+                    .add_enabled(mc_ok, egui::Button::new((icons::atom(ic::PLAY), "Monte Carlo Run")))
+                    .on_hover_text(&mc_tip)
+                    .on_disabled_hover_text(&mc_tip)
+                    .clicked()
+                {
                     *run_action = Some(RunAction::MonteCarlo);
                     ui.close();
                 }
@@ -957,34 +1138,72 @@ impl OmpApp {
             return;
         }
         use egui::ResizeDirection as D;
-        let (maximized, fullscreen) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+        let (maximized, fullscreen) =
+            ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
         if maximized || fullscreen {
             return;
         }
         let r = ctx.content_rect();
         let col = ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color;
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("win_outline"))).rect_stroke(r, 0.0, Stroke::new(1.0, col), StrokeKind::Inside);
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("win_outline"))).rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.0, col),
+            StrokeKind::Inside,
+        );
         let (e, c) = (5.0, 12.0);
         let zones = [
-            (D::North, Rect::from_min_max(pos2(r.left() + c, r.top()), pos2(r.right() - c, r.top() + e)), egui::CursorIcon::ResizeNorth),
-            (D::South, Rect::from_min_max(pos2(r.left() + c, r.bottom() - e), pos2(r.right() - c, r.bottom())), egui::CursorIcon::ResizeSouth),
-            (D::West, Rect::from_min_max(pos2(r.left(), r.top() + c), pos2(r.left() + e, r.bottom() - c)), egui::CursorIcon::ResizeWest),
-            (D::East, Rect::from_min_max(pos2(r.right() - e, r.top() + c), pos2(r.right(), r.bottom() - c)), egui::CursorIcon::ResizeEast),
+            (
+                D::North,
+                Rect::from_min_max(pos2(r.left() + c, r.top()), pos2(r.right() - c, r.top() + e)),
+                egui::CursorIcon::ResizeNorth,
+            ),
+            (
+                D::South,
+                Rect::from_min_max(pos2(r.left() + c, r.bottom() - e), pos2(r.right() - c, r.bottom())),
+                egui::CursorIcon::ResizeSouth,
+            ),
+            (
+                D::West,
+                Rect::from_min_max(pos2(r.left(), r.top() + c), pos2(r.left() + e, r.bottom() - c)),
+                egui::CursorIcon::ResizeWest,
+            ),
+            (
+                D::East,
+                Rect::from_min_max(pos2(r.right() - e, r.top() + c), pos2(r.right(), r.bottom() - c)),
+                egui::CursorIcon::ResizeEast,
+            ),
             (D::NorthWest, Rect::from_min_size(r.min, vec2(c, c)), egui::CursorIcon::ResizeNorthWest),
-            (D::NorthEast, Rect::from_min_size(pos2(r.right() - c, r.top()), vec2(c, c)), egui::CursorIcon::ResizeNorthEast),
-            (D::SouthWest, Rect::from_min_size(pos2(r.left(), r.bottom() - c), vec2(c, c)), egui::CursorIcon::ResizeSouthWest),
-            (D::SouthEast, Rect::from_min_size(pos2(r.right() - c, r.bottom() - c), vec2(c, c)), egui::CursorIcon::ResizeSouthEast),
+            (
+                D::NorthEast,
+                Rect::from_min_size(pos2(r.right() - c, r.top()), vec2(c, c)),
+                egui::CursorIcon::ResizeNorthEast,
+            ),
+            (
+                D::SouthWest,
+                Rect::from_min_size(pos2(r.left(), r.bottom() - c), vec2(c, c)),
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (
+                D::SouthEast,
+                Rect::from_min_size(pos2(r.right() - c, r.bottom() - c), vec2(c, c)),
+                egui::CursorIcon::ResizeSouthEast,
+            ),
         ];
         for (k, (dir, rect, cursor)) in zones.into_iter().enumerate() {
-            egui::Area::new(egui::Id::unique(("resize_zone", k))).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
-                let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::drag());
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(cursor);
-                }
-                if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
-                }
-            });
+            egui::Area::new(egui::Id::unique(("resize_zone", k)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.min)
+                .constrain(false)
+                .show(ctx, |ui| {
+                    let (_, resp) = ui.allocate_exact_size(rect.size(), Sense::drag());
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(cursor);
+                    }
+                    if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                    }
+                });
         }
     }
 }

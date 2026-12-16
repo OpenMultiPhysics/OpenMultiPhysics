@@ -68,7 +68,9 @@ fn load(arg: &str) -> Result<(Project, String), String> {
     if let Some(d) = demos.iter().find(|d| d.id == arg) {
         return Ok(((d.build)(), d.id.to_string()));
     }
-    from_file(Path::new(arg)).map(|p| (p, arg.to_string())).map_err(|e| format!("cannot load '{arg}': {e} (an example number or id, or a model file)"))
+    from_file(Path::new(arg))
+        .map(|p| (p, arg.to_string()))
+        .map_err(|e| format!("cannot load '{arg}': {e} (an example number or id, or a model file)"))
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -107,7 +109,8 @@ pub fn main() {
             "--speed" => cfg.speed = num(value(&mut i)),
             "--format" => {
                 let f = value(&mut i);
-                cfg.format = Format::parse(&f).unwrap_or_else(|| fail(format!("unknown format '{f}' (json, bin, cdr)")));
+                cfg.format =
+                    Format::parse(&f).unwrap_or_else(|| fail(format!("unknown format '{f}' (json, bin, cdr)")));
             }
             "--prefix" => cfg.prefix = value(&mut i),
             "--t-end" => t_end = Some(num(value(&mut i))),
@@ -179,12 +182,24 @@ pub fn main() {
             let c = crate::assimilate::config::AssimConfig::load(Path::new(path)).unwrap_or_else(|e| fail(e));
             let outputs = crate::stream::Plant::outputs(&sim);
             let a = crate::stream::assim::from_config(&c, &outputs).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-            eprintln!("omp-stream: assimilation '{}' on {} measured channel(s), {} estimate channel(s)", c.filter, c.measured.len(), a.estimate_info().len());
+            eprintln!(
+                "omp-stream: assimilation '{}' on {} measured channel(s), {} estimate channel(s)",
+                c.filter,
+                c.measured.len(),
+                a.estimate_info().len()
+            );
             Some(a)
         }
         None => None,
     };
-    let result = crate::stream::run(&mut sim, &mut tx, &cfg, assim.as_mut().map(|a| &mut **a as &mut dyn crate::stream::assim::Assimilate), &STOP, &mut |l| eprintln!("{l}"));
+    let result = crate::stream::run(
+        &mut sim,
+        &mut tx,
+        &cfg,
+        assim.as_mut().map(|a| &mut **a as &mut dyn crate::stream::assim::Assimilate),
+        &STOP,
+        &mut |l| eprintln!("{l}"),
+    );
     if let Some(a) = assim.as_ref() {
         eprintln!("omp-stream: {} assimilation update(s)", a.updates());
     }

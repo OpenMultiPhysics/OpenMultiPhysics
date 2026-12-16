@@ -5,44 +5,38 @@
 //! - `run_topopt_workflow`: bounded headless multi-physics topology optimization workflows with optional one-shot CAD/AM export
 //! - `export_implicit_cad`: watertight STL, OPC-ZIP 3MF, OBJ, GLB, SolidCraft B-Rep STEP, DXF/SVG, and VTU export
 
-use super::tools::{Access, Effect, ToolDef, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::fe::geom::{V2, V3};
 use crate::fe::{ElemShape, Mesh};
 use crate::geom::dfm::{
-    DfmReport, DfmSpec, evaluate_dfm_2d, evaluate_dfm_3d, evaluate_dfm_multi_2d,
-    evaluate_dfm_multi_3d,
+    DfmReport, DfmSpec, evaluate_dfm_2d, evaluate_dfm_3d, evaluate_dfm_multi_2d, evaluate_dfm_multi_3d,
 };
 use crate::geom::export_implicit::{
-    Contour2D, IsoExtractMethod, SurfaceMesh3D, ThreeMfUnit, export_3mf_model_xml,
-    export_3mf_zip_bytes, export_dxf_2d, export_dxf_multi_2d, export_glb_3d, export_obj_3d,
-    export_stl_ascii_3d, export_stl_binary_3d, export_svg_2d, export_vtu_scalar_field_2d,
-    export_vtu_scalar_field_3d, extract_contours_2d, extract_surface_3d,
+    Contour2D, IsoExtractMethod, SurfaceMesh3D, ThreeMfUnit, export_3mf_model_xml, export_3mf_zip_bytes, export_dxf_2d,
+    export_dxf_multi_2d, export_glb_3d, export_obj_3d, export_stl_ascii_3d, export_stl_binary_3d, export_svg_2d,
+    export_vtu_scalar_field_2d, export_vtu_scalar_field_3d, extract_contours_2d, extract_surface_3d,
     extract_surface_3d_with_method, extrude_contours_2d_to_mesh, fair_surface_taubin,
 };
 use crate::geom::implicit::{
-    BSplineDomain2D, DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, ImplicitRegion3D,
-    IpmRotorParams, MultiRegionImplicit2D, MultiRegionImplicit3D, TpmsKind,
-    ipm_rotor_sector_implicit, ribbed_gearbox_housing_3d,
+    BSplineDomain2D, DomainRole, GearboxHousingParams, Implicit2D, Implicit3D, ImplicitRegion3D, IpmRotorParams,
+    MultiRegionImplicit2D, MultiRegionImplicit3D, TpmsKind, ipm_rotor_sector_implicit, ribbed_gearbox_housing_3d,
 };
 use crate::pde::solid::mat::PlaneKind;
 use crate::topopt::{
-    AcousticTopOptProblem, BetaSchedule, BuildDirection, CadDomainSdf3D, CachedStatorMotorHarness,
-    ConeFilter, CustomSolid3DBcSpec, CustomSolid3DLoadZone, CustomSolid3DParamMode,
-    CustomSolid3DTopOpt, CustomSolid3DZone, DensityFilterHook, FluidChtFilter3D, FluidChtProblem,
-    FluidChtProblem3D, FluidChtSolverBackend3D, FluidChtSolverCache3D, GearboxHousingTopOpt,
-    GradedTpmsPanelTopOpt, HeavisideProjection, LangelaarAmFilter, LoadCase, LocalVolumeCapFilter,
-    MmaConfig, MmaSolver, MotorHarnessOptions, MotorParamMode, MotorTopOptSpec, PortSpring,
-    RfTopOptProblem, SolidFemWorkspace, SolidSolverCache, SolidSolverOptions,
-    StiffnessInterpolation, StressAggregation, TopOptConfig, TopOptFilter, TopOptMode,
-    TopOptPhysics, TopOptProblem, TopOptSearchMethod, TopOptSolver, TopOptStudyConfig,
-    TopOptStudyResult, TopOptUpdater, TopologySnapshot, VolumeField3D,
+    AcousticTopOptProblem, BetaSchedule, BuildDirection, CachedStatorMotorHarness, CadDomainSdf3D, ConeFilter,
+    CustomSolid3DBcSpec, CustomSolid3DLoadZone, CustomSolid3DParamMode, CustomSolid3DTopOpt, CustomSolid3DZone,
+    DensityFilterHook, FluidChtFilter3D, FluidChtProblem, FluidChtProblem3D, FluidChtSolverBackend3D,
+    FluidChtSolverCache3D, GearboxHousingTopOpt, GradedTpmsPanelTopOpt, HeavisideProjection, LangelaarAmFilter,
+    LoadCase, LocalVolumeCapFilter, MmaConfig, MmaSolver, MotorHarnessOptions, MotorParamMode, MotorTopOptSpec,
+    PortSpring, RfTopOptProblem, SolidFemWorkspace, SolidSolverCache, SolidSolverOptions, StiffnessInterpolation,
+    StressAggregation, TopOptConfig, TopOptFilter, TopOptMode, TopOptPhysics, TopOptProblem, TopOptSearchMethod,
+    TopOptSolver, TopOptStudyConfig, TopOptStudyResult, TopOptUpdater, TopologySnapshot, VolumeField3D,
     build_surface_mesh_preview_multi, cad_assembly_to_multiregion_sdf_3d, eval_acoustic_objective,
-    eval_compliance_density, eval_compliant_mechanism_unstructured, eval_fluid_cht,
-    eval_fluid_cht_3d, eval_ks_stress_unstructured, eval_rf_objective, export_contours_2d_to_step,
-    export_surface_mesh_3d_to_step, export_volume_field_3d_vtu, extract_density_contours_2d,
-    gearbox_params_to_solidcraft_host, run_lights_out_rebuild_benchmark, run_topopt_study,
-    snapshot_to_surface_mesh_3d, solve_acoustic_topopt, solve_fluid_cht_topopt,
-    solve_fluid_cht_topopt_3d, solve_rf_topopt, solve_topopt_with_config,
+    eval_compliance_density, eval_compliant_mechanism_unstructured, eval_fluid_cht, eval_fluid_cht_3d,
+    eval_ks_stress_unstructured, eval_rf_objective, export_contours_2d_to_step, export_surface_mesh_3d_to_step,
+    export_volume_field_3d_vtu, extract_density_contours_2d, gearbox_params_to_solidcraft_host,
+    run_lights_out_rebuild_benchmark, run_topopt_study, snapshot_to_surface_mesh_3d, solve_acoustic_topopt,
+    solve_fluid_cht_topopt, solve_fluid_cht_topopt_3d, solve_rf_topopt, solve_topopt_with_config,
 };
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
@@ -52,17 +46,11 @@ use std::time::Instant;
 
 const MAX_EMBED_GEOM_BYTES: usize = 8_000;
 
-/// Tool definitions appended to [`super::tools::tool_defs`].
-pub(super) fn defs() -> Vec<ToolDef> {
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let t = |name, effect, description, schema| ToolDef {
-        name,
-        effect,
-        description,
-        schema,
-    };
     vec![
-        t(
+        ToolEntry::direct_access(
             "define_implicit_geometry",
             ReadOnly,
             "Construct or inspect a 2D/3D differentiable implicit SDF (Implicit2D, Implicit3D, MultiRegionImplicit2D, or MultiRegionImplicit3D) from raw JSON, a named preset ('ipm_rotor_mmv' | 'ipm_rotor_bspline' | 'ribbed_gearbox_3d' | 'tpms_gyroid_panel' with optional parameter overrides), or an active project CAD AssemblyAsset/GeometryAsset ('assembly_id'). Evaluates bounding box [m], solid area [m^2] or volume [m^3], per-region breakdown, and returns canonical serialized implicit JSON.",
@@ -80,8 +68,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            entry_define_implicit_geometry,
         ),
-        t(
+        ToolEntry::direct_access(
             "check_implicit_dfm",
             ReadOnly,
             "Run sub-millisecond Design-for-Manufacturing (DFM) and Design-for-Additive-Manufacturing (DfAM) checks directly on a 2D/3D implicit geometry, preset, or active project CAD assembly ('assembly_id'). Evaluates continuous signed violations (<= 0 feasible margin, > 0 violation) for minimum/maximum wall thickness, minimum fillet curvature radius, pairwise region clearance, 3D AM overhang angle, casting/milling draft angle, disconnected floating islands, and enclosed trapped voids.",
@@ -110,8 +99,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            entry_check_implicit_dfm,
         ),
-        t(
+        ToolEntry::direct(
             "run_topopt_workflow",
             Runs,
             "Run a bounded headless multi-physics topology optimization workflow: electric motor WLTC/Prius IPM rotor (cascaded DFM -> overspeed stress -> sliding-band torque/demag -> WLTC efficiency), 3D ribbed cast gearbox housing, 3D graded TPMS sandwich panel, 3D continuum Hex8 structural bracket with optional 3D Langelaar 45-deg AM overhang & local thickness cap ('structural_3d_stress_am' | 'bracket_3d_simp'), 3D volumetric Darcy-Brinkman fluid/CHT ('fluid_cht_3d'), 3D custom CAD domain ('custom_cad_3d'), 2D Darcy-Brinkman fluid pipe bend or CHT cold plate, RF waveguide bandpass filter or mode converter, acoustic duct muffler, 2D stress-constrained AM structural bracket, compliant gripper mechanism, or 3D lights-out rebuild reliability benchmark. Optionally exports the winning candidate geometry or 3D volumetric field directly to AP242 STEP, STL, OPC-ZIP 3MF, GLB, OBJ, DXF, SVG, or VTU when 'export_path' is provided. Returns compact JSON with baseline vs best objectives, Pareto front summary, binding constraints, stage cascade counts, rebuild reliability, optional export metadata, and V&V disclaimer.",
@@ -166,8 +156,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["workflow"],
             ),
-        ),
-        t(
+            entry_run_topopt_workflow,
+        )
+        .with_trace_run(),
+        ToolEntry::direct_access(
             "export_implicit_cad",
             Files,
             "Extract smooth iso-contours (2D Marching Squares), watertight manifold surfaces (3D Kuhn 6-tet Marching Tetrahedra with optional Taubin surface fairing, or 2D-to-3D extruded prisms), SolidCraft B-Rep STEP solids, or VTU scalar grids from a 2D/3D implicit geometry, preset, or project CAD assembly ('assembly_id') and write DXF, SVG, binary/ASCII STL, valid OPC-ZIP 3MF, raw 3MF XML, OBJ, GLB, AP214/AP242 STEP, or VTU to disk. Returns contour/triangle count, area/volume, watertightness check, and output path.",
@@ -195,26 +187,29 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["format", "output_path"],
             ),
+            entry_export_implicit_cad,
         ),
     ]
 }
 
-/// Dispatches implicit geometry & topology optimization tools from [`super::tools::call_tool`].
-pub(super) fn call(
-    acc: &dyn Access,
-    name: &str,
-    a: &Json,
-    cancel: &Arc<AtomicBool>,
-) -> Option<Result<String, String>> {
-    call_with_access(Some(acc), name, a, cancel.as_ref())
+fn entry_define_implicit_geometry(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    tool_define_implicit_geometry(Some(acc), a)
 }
 
-/// Standalone dispatch usable from both `call_tool` and direct integration tests (no active project).
-pub fn call_standalone(
-    name: &str,
-    a: &Json,
-    cancel: &AtomicBool,
-) -> Option<Result<String, String>> {
+fn entry_check_implicit_dfm(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    tool_check_implicit_dfm(Some(acc), a)
+}
+
+fn entry_run_topopt_workflow(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    tool_run_topopt_workflow(Some(acc), a, cancel.as_ref())
+}
+
+fn entry_export_implicit_cad(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    tool_export_implicit_cad(Some(acc), a)
+}
+
+/// Standalone dispatch usable from direct integration tests (no active project).
+pub fn call_standalone(name: &str, a: &Json, cancel: &AtomicBool) -> Option<Result<String, String>> {
     call_with_access(None, name, a, cancel)
 }
 
@@ -283,25 +278,17 @@ fn parse_tpms_kind(s: &str) -> Result<TpmsKind, String> {
         "schwarz_p" | "schwarzp" | "primitive" => Ok(TpmsKind::SchwarzP),
         "diamond" | "schwarz_d" | "schwarzd" => Ok(TpmsKind::Diamond),
         "lidinoid" => Ok(TpmsKind::Lidinoid),
-        other => Err(format!(
-            "unknown TPMS kind '{other}' (expected gyroid | schwarz_p | diamond | lidinoid)"
-        )),
+        other => Err(format!("unknown TPMS kind '{other}' (expected gyroid | schwarz_p | diamond | lidinoid)")),
     }
 }
 
 fn parse_vec2(v: &Json, label: &str) -> Result<V2, String> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| format!("'{label}' must be a 2-element number array"))?;
+    let arr = v.as_array().ok_or_else(|| format!("'{label}' must be a 2-element number array"))?;
     if arr.len() != 2 {
         return Err(format!("'{label}' must have length 2, got {}", arr.len()));
     }
-    let x = arr[0]
-        .as_f64()
-        .ok_or_else(|| format!("'{label}[0]' must be a number"))?;
-    let y = arr[1]
-        .as_f64()
-        .ok_or_else(|| format!("'{label}[1]' must be a number"))?;
+    let x = arr[0].as_f64().ok_or_else(|| format!("'{label}[0]' must be a number"))?;
+    let y = arr[1].as_f64().ok_or_else(|| format!("'{label}[1]' must be a number"))?;
     if !x.is_finite() || !y.is_finite() {
         return Err(format!("'{label}' must contain finite numbers"));
     }
@@ -309,21 +296,13 @@ fn parse_vec2(v: &Json, label: &str) -> Result<V2, String> {
 }
 
 fn parse_vec3(v: &Json, label: &str) -> Result<V3, String> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| format!("'{label}' must be a 3-element number array"))?;
+    let arr = v.as_array().ok_or_else(|| format!("'{label}' must be a 3-element number array"))?;
     if arr.len() != 3 {
         return Err(format!("'{label}' must have length 3, got {}", arr.len()));
     }
-    let x = arr[0]
-        .as_f64()
-        .ok_or_else(|| format!("'{label}[0]' must be a number"))?;
-    let y = arr[1]
-        .as_f64()
-        .ok_or_else(|| format!("'{label}[1]' must be a number"))?;
-    let z = arr[2]
-        .as_f64()
-        .ok_or_else(|| format!("'{label}[2]' must be a number"))?;
+    let x = arr[0].as_f64().ok_or_else(|| format!("'{label}[0]' must be a number"))?;
+    let y = arr[1].as_f64().ok_or_else(|| format!("'{label}[1]' must be a number"))?;
+    let z = arr[2].as_f64().ok_or_else(|| format!("'{label}[2]' must be a number"))?;
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return Err(format!("'{label}' must contain finite numbers"));
     }
@@ -331,9 +310,7 @@ fn parse_vec3(v: &Json, label: &str) -> Result<V3, String> {
 }
 
 fn parse_bbox_2d(v: &Json) -> Result<[V2; 2], String> {
-    let arr = v
-        .as_array()
-        .ok_or("'bbox' for 2D must be [[xmin, ymin], [xmax, ymax]]")?;
+    let arr = v.as_array().ok_or("'bbox' for 2D must be [[xmin, ymin], [xmax, ymax]]")?;
     if arr.len() != 2 {
         return Err(format!("'bbox' must have 2 corners, got {}", arr.len()));
     }
@@ -346,9 +323,7 @@ fn parse_bbox_2d(v: &Json) -> Result<[V2; 2], String> {
 }
 
 fn parse_bbox_3d(v: &Json) -> Result<[V3; 2], String> {
-    let arr = v
-        .as_array()
-        .ok_or("'bbox' for 3D must be [[xmin, ymin, zmin], [xmax, ymax, zmax]]")?;
+    let arr = v.as_array().ok_or("'bbox' for 3D must be [[xmin, ymin, zmin], [xmax, ymax, zmax]]")?;
     if arr.len() != 2 {
         return Err(format!("'bbox' must have 2 corners, got {}", arr.len()));
     }
@@ -375,18 +350,14 @@ fn pad_bbox_3d(bb: [V3; 2], frac: f64, min_pad: f64) -> [V3; 2] {
     let px = (sx * frac).max(min_pad);
     let py = (sy * frac).max(min_pad);
     let pz = (sz * frac).max(min_pad);
-    [
-        [bb[0][0] - px, bb[0][1] - py, bb[0][2] - pz],
-        [bb[1][0] + px, bb[1][1] + py, bb[1][2] + pz],
-    ]
+    [[bb[0][0] - px, bb[0][1] - py, bb[0][2] - pz], [bb[1][0] + px, bb[1][1] + py, bb[1][2] + pz]]
 }
 
 fn union_bb2(a: Option<[V2; 2]>, b: Option<[V2; 2]>) -> Option<[V2; 2]> {
     match (a, b) {
-        (Some(x), Some(y)) => Some([
-            [x[0][0].min(y[0][0]), x[0][1].min(y[0][1])],
-            [x[1][0].max(y[1][0]), x[1][1].max(y[1][1])],
-        ]),
+        (Some(x), Some(y)) => {
+            Some([[x[0][0].min(y[0][0]), x[0][1].min(y[0][1])], [x[1][0].max(y[1][0]), x[1][1].max(y[1][1])]])
+        }
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
@@ -397,11 +368,7 @@ fn intersect_bb2(a: Option<[V2; 2]>, b: Option<[V2; 2]>) -> Option<[V2; 2]> {
         (Some(x), Some(y)) => {
             let lo = [x[0][0].max(y[0][0]), x[0][1].max(y[0][1])];
             let hi = [x[1][0].min(y[1][0]), x[1][1].min(y[1][1])];
-            if hi[0] > lo[0] && hi[1] > lo[1] {
-                Some([lo, hi])
-            } else {
-                union_bb2(Some(x), Some(y))
-            }
+            if hi[0] > lo[0] && hi[1] > lo[1] { Some([lo, hi]) } else { union_bb2(Some(x), Some(y)) }
         }
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
@@ -414,46 +381,22 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
             let r = radius.abs();
             Some([[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
         }
-        Implicit2D::Annulus {
-            center,
-            inner_radius,
-            outer_radius,
-        } => {
+        Implicit2D::Annulus { center, inner_radius, outer_radius } => {
             let r = inner_radius.abs().max(outer_radius.abs());
             Some([[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
         }
-        Implicit2D::OrientedRect {
-            center,
-            half_extents,
-            angle_rad,
-        }
-        | Implicit2D::RoundedRect {
-            center,
-            half_extents,
-            angle_rad,
-            ..
-        } => {
+        Implicit2D::OrientedRect { center, half_extents, angle_rad }
+        | Implicit2D::RoundedRect { center, half_extents, angle_rad, .. } => {
             let (s, c) = angle_rad.sin_cos();
             let ex = half_extents[0].abs() * c.abs() + half_extents[1].abs() * s.abs();
             let ey = half_extents[0].abs() * s.abs() + half_extents[1].abs() * c.abs();
-            Some([
-                [center[0] - ex, center[1] - ey],
-                [center[0] + ex, center[1] + ey],
-            ])
+            Some([[center[0] - ex, center[1] - ey], [center[0] + ex, center[1] + ey]])
         }
         Implicit2D::Capsule { a, b, radius } => {
             let r = radius.abs();
-            Some([
-                [a[0].min(b[0]) - r, a[1].min(b[1]) - r],
-                [a[0].max(b[0]) + r, a[1].max(b[1]) + r],
-            ])
+            Some([[a[0].min(b[0]) - r, a[1].min(b[1]) - r], [a[0].max(b[0]) + r, a[1].max(b[1]) + r]])
         }
-        Implicit2D::ArcSlot {
-            center,
-            radius,
-            half_width,
-            ..
-        } => {
+        Implicit2D::ArcSlot { center, radius, half_width, .. } => {
             let r = radius.abs() + half_width.abs();
             Some([[center[0] - r, center[1] - r], [center[0] + r, center[1] + r]])
         }
@@ -473,20 +416,13 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
         }
         Implicit2D::HalfPlane { .. } => None,
         Implicit2D::BSplineField2D { domain, .. } => match *domain {
-            BSplineDomain2D::Cartesian {
-                x_min,
-                x_max,
-                y_min,
-                y_max,
-            } => Some([[x_min, y_min], [x_max, y_max]]),
+            BSplineDomain2D::Cartesian { x_min, x_max, y_min, y_max } => Some([[x_min, y_min], [x_max, y_max]]),
             BSplineDomain2D::Polar { r_max, .. } => {
                 let r = r_max.abs();
                 Some([[-r, -r], [r, r]])
             }
         },
-        Implicit2D::RbfField2D {
-            centers, radius, ..
-        } => {
+        Implicit2D::RbfField2D { centers, radius, .. } => {
             if centers.is_empty() {
                 return None;
             }
@@ -501,19 +437,9 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
             }
             Some([lo, hi])
         }
-        Implicit2D::DensityGrid2D {
-            origin,
-            dx,
-            dy,
-            nx,
-            ny,
-            ..
-        } => Some([
+        Implicit2D::DensityGrid2D { origin, dx, dy, nx, ny, .. } => Some([
             *origin,
-            [
-                origin[0] + nx.saturating_sub(1) as f64 * dx,
-                origin[1] + ny.saturating_sub(1) as f64 * dy,
-            ],
+            [origin[0] + nx.saturating_sub(1) as f64 * dx, origin[1] + ny.saturating_sub(1) as f64 * dy],
         ]),
         Implicit2D::Union { a, b } | Implicit2D::SmoothUnion { a, b, .. } => {
             union_bb2(infer_bbox_2d_opt(a), infer_bbox_2d_opt(b))
@@ -521,13 +447,9 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
         Implicit2D::Intersect { a, b } | Implicit2D::SmoothIntersect { a, b, .. } => {
             intersect_bb2(infer_bbox_2d_opt(a), infer_bbox_2d_opt(b))
         }
-        Implicit2D::Subtract { a, .. } | Implicit2D::SmoothSubtract { a, .. } => {
-            infer_bbox_2d_opt(a)
-        }
+        Implicit2D::Subtract { a, .. } | Implicit2D::SmoothSubtract { a, .. } => infer_bbox_2d_opt(a),
         Implicit2D::SmoothUnionAll { items, .. } => {
-            items
-                .iter()
-                .fold(None, |acc, it| union_bb2(acc, infer_bbox_2d_opt(it)))
+            items.iter().fold(None, |acc, it| union_bb2(acc, infer_bbox_2d_opt(it)))
         }
         Implicit2D::Offset { inner, d } => infer_bbox_2d_opt(inner).map(|bb| {
             let p = d.max(0.0);
@@ -537,20 +459,11 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
             let p = 0.5 * thickness.abs();
             [[bb[0][0] - p, bb[0][1] - p], [bb[1][0] + p, bb[1][1] + p]]
         }),
-        Implicit2D::Translate { inner, offset } => infer_bbox_2d_opt(inner).map(|bb| {
-            [
-                [bb[0][0] + offset[0], bb[0][1] + offset[1]],
-                [bb[1][0] + offset[0], bb[1][1] + offset[1]],
-            ]
-        }),
+        Implicit2D::Translate { inner, offset } => infer_bbox_2d_opt(inner)
+            .map(|bb| [[bb[0][0] + offset[0], bb[0][1] + offset[1]], [bb[1][0] + offset[0], bb[1][1] + offset[1]]]),
         Implicit2D::Rotate { inner, angle_rad } => infer_bbox_2d_opt(inner).map(|bb| {
             let (s, c) = angle_rad.sin_cos();
-            let corners = [
-                [bb[0][0], bb[0][1]],
-                [bb[1][0], bb[0][1]],
-                [bb[1][0], bb[1][1]],
-                [bb[0][0], bb[1][1]],
-            ];
+            let corners = [[bb[0][0], bb[0][1]], [bb[1][0], bb[0][1]], [bb[1][0], bb[1][1]], [bb[0][0], bb[1][1]]];
             let mut lo = [f64::INFINITY; 2];
             let mut hi = [f64::NEG_INFINITY; 2];
             for p in corners {
@@ -565,18 +478,9 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
         }),
         Implicit2D::Scale { inner, factor } => {
             let f = factor.abs().max(1e-12);
-            infer_bbox_2d_opt(inner).map(|bb| {
-                [
-                    [bb[0][0] * f, bb[0][1] * f],
-                    [bb[1][0] * f, bb[1][1] * f],
-                ]
-            })
+            infer_bbox_2d_opt(inner).map(|bb| [[bb[0][0] * f, bb[0][1] * f], [bb[1][0] * f, bb[1][1] * f]])
         }
-        Implicit2D::Mirror {
-            inner,
-            normal,
-            offset,
-        } => infer_bbox_2d_opt(inner).map(|bb| {
+        Implicit2D::Mirror { inner, normal, offset } => infer_bbox_2d_opt(inner).map(|bb| {
             let len = normal[0].hypot(normal[1]).max(1e-30);
             let nx = normal[0] / len;
             let ny = normal[1] / len;
@@ -597,10 +501,7 @@ fn infer_bbox_2d_opt(sdf: &Implicit2D) -> Option<[V2; 2]> {
         }),
         Implicit2D::PolarArray { inner, .. } | Implicit2D::DihedralFold { inner, .. } => {
             infer_bbox_2d_opt(inner).map(|bb| {
-                let r = bb[0][0]
-                    .abs()
-                    .max(bb[1][0].abs())
-                    .hypot(bb[0][1].abs().max(bb[1][1].abs()));
+                let r = bb[0][0].abs().max(bb[1][0].abs()).hypot(bb[0][1].abs().max(bb[1][1].abs()));
                 [[-r, -r], [r, r]]
             })
         }
@@ -615,16 +516,8 @@ fn infer_bbox_2d(sdf: &Implicit2D) -> [V2; 2] {
 fn union_bb3(a: Option<[V3; 2]>, b: Option<[V3; 2]>) -> Option<[V3; 2]> {
     match (a, b) {
         (Some(x), Some(y)) => Some([
-            [
-                x[0][0].min(y[0][0]),
-                x[0][1].min(y[0][1]),
-                x[0][2].min(y[0][2]),
-            ],
-            [
-                x[1][0].max(y[1][0]),
-                x[1][1].max(y[1][1]),
-                x[1][2].max(y[1][2]),
-            ],
+            [x[0][0].min(y[0][0]), x[0][1].min(y[0][1]), x[0][2].min(y[0][2])],
+            [x[1][0].max(y[1][0]), x[1][1].max(y[1][1]), x[1][2].max(y[1][2])],
         ]),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
@@ -634,21 +527,9 @@ fn union_bb3(a: Option<[V3; 2]>, b: Option<[V3; 2]>) -> Option<[V3; 2]> {
 fn intersect_bb3(a: Option<[V3; 2]>, b: Option<[V3; 2]>) -> Option<[V3; 2]> {
     match (a, b) {
         (Some(x), Some(y)) => {
-            let lo = [
-                x[0][0].max(y[0][0]),
-                x[0][1].max(y[0][1]),
-                x[0][2].max(y[0][2]),
-            ];
-            let hi = [
-                x[1][0].min(y[1][0]),
-                x[1][1].min(y[1][1]),
-                x[1][2].min(y[1][2]),
-            ];
-            if hi[0] > lo[0] && hi[1] > lo[1] && hi[2] > lo[2] {
-                Some([lo, hi])
-            } else {
-                union_bb3(Some(x), Some(y))
-            }
+            let lo = [x[0][0].max(y[0][0]), x[0][1].max(y[0][1]), x[0][2].max(y[0][2])];
+            let hi = [x[1][0].min(y[1][0]), x[1][1].min(y[1][1]), x[1][2].min(y[1][2])];
+            if hi[0] > lo[0] && hi[1] > lo[1] && hi[2] > lo[2] { Some([lo, hi]) } else { union_bb3(Some(x), Some(y)) }
         }
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
@@ -657,81 +538,35 @@ fn intersect_bb3(a: Option<[V3; 2]>, b: Option<[V3; 2]>) -> Option<[V3; 2]> {
 
 fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
     match sdf {
-        Implicit3D::Box {
-            center,
-            half_extents,
-        }
-        | Implicit3D::RoundedBox {
-            center,
-            half_extents,
-            ..
-        } => Some([
-            [
-                center[0] - half_extents[0].abs(),
-                center[1] - half_extents[1].abs(),
-                center[2] - half_extents[2].abs(),
-            ],
-            [
-                center[0] + half_extents[0].abs(),
-                center[1] + half_extents[1].abs(),
-                center[2] + half_extents[2].abs(),
-            ],
+        Implicit3D::Box { center, half_extents } | Implicit3D::RoundedBox { center, half_extents, .. } => Some([
+            [center[0] - half_extents[0].abs(), center[1] - half_extents[1].abs(), center[2] - half_extents[2].abs()],
+            [center[0] + half_extents[0].abs(), center[1] + half_extents[1].abs(), center[2] + half_extents[2].abs()],
         ]),
         Implicit3D::Sphere { center, radius } => {
             let r = radius.abs();
-            Some([
-                [center[0] - r, center[1] - r, center[2] - r],
-                [center[0] + r, center[1] + r, center[2] + r],
-            ])
+            Some([[center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + r]])
         }
         Implicit3D::Cylinder { a, b, radius } | Implicit3D::Capsule3D { a, b, radius } => {
             let r = radius.abs();
             Some([
-                [
-                    a[0].min(b[0]) - r,
-                    a[1].min(b[1]) - r,
-                    a[2].min(b[2]) - r,
-                ],
-                [
-                    a[0].max(b[0]) + r,
-                    a[1].max(b[1]) + r,
-                    a[2].max(b[2]) + r,
-                ],
+                [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[2].min(b[2]) - r],
+                [a[0].max(b[0]) + r, a[1].max(b[1]) + r, a[2].max(b[2]) + r],
             ])
         }
         Implicit3D::Cone { a, b, ra, rb } => {
             let r = ra.abs().max(rb.abs());
             Some([
-                [
-                    a[0].min(b[0]) - r,
-                    a[1].min(b[1]) - r,
-                    a[2].min(b[2]) - r,
-                ],
-                [
-                    a[0].max(b[0]) + r,
-                    a[1].max(b[1]) + r,
-                    a[2].max(b[2]) + r,
-                ],
+                [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[2].min(b[2]) - r],
+                [a[0].max(b[0]) + r, a[1].max(b[1]) + r, a[2].max(b[2]) + r],
             ])
         }
-        Implicit3D::Torus {
-            center,
-            major_radius,
-            minor_radius,
-            ..
-        } => {
+        Implicit3D::Torus { center, major_radius, minor_radius, .. } => {
             let r = major_radius.abs() + minor_radius.abs();
-            Some([
-                [center[0] - r, center[1] - r, center[2] - r],
-                [center[0] + r, center[1] + r, center[2] + r],
-            ])
+            Some([[center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + r]])
         }
         Implicit3D::ExtrudeZ { profile, z0, z1 } => {
             let bb2 = infer_bbox_2d_opt(profile)?;
-            Some([
-                [bb2[0][0], bb2[0][1], z0.min(*z1)],
-                [bb2[1][0], bb2[1][1], z0.max(*z1)],
-            ])
+            Some([[bb2[0][0], bb2[0][1], z0.min(*z1)], [bb2[1][0], bb2[1][1], z0.max(*z1)]])
         }
         Implicit3D::RevolveY { profile, offset_r } => {
             let bb2 = infer_bbox_2d_opt(profile)?;
@@ -744,16 +579,7 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
             Some([[-r, -r, bb2[0][1]], [r, r, bb2[1][1]]])
         }
         Implicit3D::Tpms { .. } => None,
-        Implicit3D::DensityGrid3D {
-            origin,
-            dx,
-            dy,
-            dz,
-            nx,
-            ny,
-            nz,
-            ..
-        } => Some([
+        Implicit3D::DensityGrid3D { origin, dx, dy, dz, nx, ny, nz, .. } => Some([
             *origin,
             [
                 origin[0] + nx.saturating_sub(1) as f64 * dx,
@@ -762,9 +588,7 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
             ],
         ]),
         Implicit3D::BSplineField3D { min, max, .. } => Some([*min, *max]),
-        Implicit3D::RbfField3D {
-            centers, radius, ..
-        } => {
+        Implicit3D::RbfField3D { centers, radius, .. } => {
             if centers.is_empty() {
                 return None;
             }
@@ -799,40 +623,22 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
         Implicit3D::Intersect { a, b } | Implicit3D::SmoothIntersect { a, b, .. } => {
             intersect_bb3(infer_bbox_3d_opt(a), infer_bbox_3d_opt(b))
         }
-        Implicit3D::Subtract { a, .. } | Implicit3D::SmoothSubtract { a, .. } => {
-            infer_bbox_3d_opt(a)
-        }
+        Implicit3D::Subtract { a, .. } | Implicit3D::SmoothSubtract { a, .. } => infer_bbox_3d_opt(a),
         Implicit3D::SmoothUnionAll { items, .. } => {
-            items
-                .iter()
-                .fold(None, |acc, it| union_bb3(acc, infer_bbox_3d_opt(it)))
+            items.iter().fold(None, |acc, it| union_bb3(acc, infer_bbox_3d_opt(it)))
         }
         Implicit3D::Offset { inner, d } => infer_bbox_3d_opt(inner).map(|bb| {
             let p = d.max(0.0);
-            [
-                [bb[0][0] - p, bb[0][1] - p, bb[0][2] - p],
-                [bb[1][0] + p, bb[1][1] + p, bb[1][2] + p],
-            ]
+            [[bb[0][0] - p, bb[0][1] - p, bb[0][2] - p], [bb[1][0] + p, bb[1][1] + p, bb[1][2] + p]]
         }),
         Implicit3D::Shell { inner, thickness } => infer_bbox_3d_opt(inner).map(|bb| {
             let p = 0.5 * thickness.abs();
-            [
-                [bb[0][0] - p, bb[0][1] - p, bb[0][2] - p],
-                [bb[1][0] + p, bb[1][1] + p, bb[1][2] + p],
-            ]
+            [[bb[0][0] - p, bb[0][1] - p, bb[0][2] - p], [bb[1][0] + p, bb[1][1] + p, bb[1][2] + p]]
         }),
         Implicit3D::Translate { inner, offset } => infer_bbox_3d_opt(inner).map(|bb| {
             [
-                [
-                    bb[0][0] + offset[0],
-                    bb[0][1] + offset[1],
-                    bb[0][2] + offset[2],
-                ],
-                [
-                    bb[1][0] + offset[0],
-                    bb[1][1] + offset[1],
-                    bb[1][2] + offset[2],
-                ],
+                [bb[0][0] + offset[0], bb[0][1] + offset[1], bb[0][2] + offset[2]],
+                [bb[1][0] + offset[0], bb[1][1] + offset[1], bb[1][2] + offset[2]],
             ]
         }),
         Implicit3D::Rotate { inner, .. } => infer_bbox_3d_opt(inner).map(|bb| {
@@ -844,21 +650,11 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
         }),
         Implicit3D::Scale { inner, factor } => {
             let f = factor.abs().max(1e-12);
-            infer_bbox_3d_opt(inner).map(|bb| {
-                [
-                    [bb[0][0] * f, bb[0][1] * f, bb[0][2] * f],
-                    [bb[1][0] * f, bb[1][1] * f, bb[1][2] * f],
-                ]
-            })
+            infer_bbox_3d_opt(inner)
+                .map(|bb| [[bb[0][0] * f, bb[0][1] * f, bb[0][2] * f], [bb[1][0] * f, bb[1][1] * f, bb[1][2] * f]])
         }
-        Implicit3D::Mirror {
-            inner,
-            normal,
-            offset,
-        } => infer_bbox_3d_opt(inner).map(|bb| {
-            let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
-                .sqrt()
-                .max(1e-30);
+        Implicit3D::Mirror { inner, normal, offset } => infer_bbox_3d_opt(inner).map(|bb| {
+            let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-30);
             let n = [normal[0] / len, normal[1] / len, normal[2] / len];
             let mut lo = bb[0];
             let mut hi = bb[1];
@@ -866,11 +662,7 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
                 for py in [bb[0][1], bb[1][1]] {
                     for pz in [bb[0][2], bb[1][2]] {
                         let d = px * n[0] + py * n[1] + pz * n[2] - offset;
-                        let r = [
-                            px - 2.0 * d * n[0],
-                            py - 2.0 * d * n[1],
-                            pz - 2.0 * d * n[2],
-                        ];
+                        let r = [px - 2.0 * d * n[0], py - 2.0 * d * n[1], pz - 2.0 * d * n[2]];
                         for k in 0..3 {
                             lo[k] = lo[k].min(r[k]);
                             hi[k] = hi[k].max(r[k]);
@@ -882,10 +674,7 @@ fn infer_bbox_3d_opt(sdf: &Implicit3D) -> Option<[V3; 2]> {
         }),
         Implicit3D::PolarArray { inner, .. } | Implicit3D::DihedralFold { inner, .. } => {
             infer_bbox_3d_opt(inner).map(|bb| {
-                let r = bb[0][0]
-                    .abs()
-                    .max(bb[1][0].abs())
-                    .hypot(bb[0][1].abs().max(bb[1][1].abs()));
+                let r = bb[0][0].abs().max(bb[1][0].abs()).hypot(bb[0][1].abs().max(bb[1][1].abs()));
                 [[-r, -r, bb[0][2]], [r, r, bb[1][2]]]
             })
         }
@@ -910,29 +699,22 @@ fn build_preset(preset: &str, params: Option<&Json>) -> Result<ResolvedImplicit,
             if let Some(ov) = params {
                 merge_json_object(&mut v, ov);
             }
-            let parsed: IpmRotorParams = serde_json::from_value(v)
-                .map_err(|e| format!("invalid parameter override for preset '{key}': {e}"))?;
+            let parsed: IpmRotorParams =
+                serde_json::from_value(v).map_err(|e| format!("invalid parameter override for preset '{key}': {e}"))?;
             let multi = ipm_rotor_sector_implicit(&parsed);
             let raw_bb = multi.bbox().unwrap_or([[-0.09, -0.09], [0.09, 0.09]]);
             let bbox = pad_bbox_2d(raw_bb, 0.05, 0.002);
-            Ok(ResolvedImplicit::Multi2D {
-                multi,
-                bbox,
-                preset: Some(key),
-            })
+            Ok(ResolvedImplicit::Multi2D { multi, bbox, preset: Some(key) })
         }
         "ribbed_gearbox_3d" => {
-            let mut v =
-                serde_json::to_value(GearboxHousingParams::default()).map_err(|e| e.to_string())?;
+            let mut v = serde_json::to_value(GearboxHousingParams::default()).map_err(|e| e.to_string())?;
             if let Some(ov) = params {
                 merge_json_object(&mut v, ov);
             }
             let parsed: GearboxHousingParams = serde_json::from_value(v)
                 .map_err(|e| format!("invalid parameter override for 'ribbed_gearbox_3d': {e}"))?;
             let multi = ribbed_gearbox_housing_3d(&parsed);
-            let raw_bb = multi
-                .bbox()
-                .unwrap_or([[-0.18, -0.15, -0.12], [0.18, 0.15, 0.12]]);
+            let raw_bb = multi.bbox().unwrap_or([[-0.18, -0.15, -0.12], [0.18, 0.15, 0.12]]);
             let bbox = pad_bbox_3d(raw_bb, 0.06, 0.008);
             Ok(ResolvedImplicit::Multi3D {
                 multi,
@@ -978,11 +760,7 @@ fn build_preset(preset: &str, params: Option<&Json>) -> Result<ResolvedImplicit,
                 }
             }
             let (sdf, bbox) = panel.build_implicit(&theta)?;
-            Ok(ResolvedImplicit::Single3D {
-                sdf,
-                bbox,
-                preset: Some(key),
-            })
+            Ok(ResolvedImplicit::Single3D { sdf, bbox, preset: Some(key) })
         }
         other => Err(format!(
             "unknown implicit geometry preset '{other}'; valid presets: ipm_rotor_mmv, ipm_rotor_bspline, ribbed_gearbox_3d, tpms_gyroid_panel"
@@ -1022,10 +800,7 @@ fn resolve_implicit(acc: Option<&dyn Access>, a: &Json) -> Result<ResolvedImplic
             .take()
             .ok_or_else(|| "failed to extract CAD assembly SDF from project".to_string())?;
         let label = if asm_id.trim().is_empty() {
-            dom.part_names
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "active_assembly".to_string())
+            dom.part_names.first().cloned().unwrap_or_else(|| "active_assembly".to_string())
         } else {
             asm_id.trim().to_string()
         };
@@ -1045,18 +820,12 @@ fn resolve_implicit(acc: Option<&dyn Access>, a: &Json) -> Result<ResolvedImplic
                 let multi: MultiRegionImplicit2D = serde_json::from_value(geom_val.clone())
                     .map_err(|e| format!("invalid MultiRegionImplicit2D JSON: {e}"))?;
                 let raw = multi.bbox().unwrap_or([[-0.05, -0.05], [0.05, 0.05]]);
-                ResolvedImplicit::Multi2D {
-                    multi,
-                    bbox: pad_bbox_2d(raw, 0.05, 0.002),
-                    preset: None,
-                }
+                ResolvedImplicit::Multi2D { multi, bbox: pad_bbox_2d(raw, 0.05, 0.002), preset: None }
             }
             (Some("3d"), true) => {
                 let multi: MultiRegionImplicit3D = serde_json::from_value(geom_val.clone())
                     .map_err(|e| format!("invalid MultiRegionImplicit3D JSON: {e}"))?;
-                let raw = multi
-                    .bbox()
-                    .unwrap_or([[-0.05, -0.05, -0.05], [0.05, 0.05, 0.05]]);
+                let raw = multi.bbox().unwrap_or([[-0.05, -0.05, -0.05], [0.05, 0.05, 0.05]]);
                 ResolvedImplicit::Multi3D {
                     multi,
                     bbox: pad_bbox_3d(raw, 0.06, 0.004),
@@ -1066,40 +835,23 @@ fn resolve_implicit(acc: Option<&dyn Access>, a: &Json) -> Result<ResolvedImplic
                 }
             }
             (Some("2d"), false) => {
-                let sdf: Implicit2D = serde_json::from_value(geom_val.clone())
-                    .map_err(|e| format!("invalid Implicit2D JSON: {e}"))?;
+                let sdf: Implicit2D =
+                    serde_json::from_value(geom_val.clone()).map_err(|e| format!("invalid Implicit2D JSON: {e}"))?;
                 let bbox = infer_bbox_2d(&sdf);
-                ResolvedImplicit::Single2D {
-                    sdf,
-                    bbox,
-                    preset: None,
-                }
+                ResolvedImplicit::Single2D { sdf, bbox, preset: None }
             }
             (Some("3d"), false) => {
-                let sdf: Implicit3D = serde_json::from_value(geom_val.clone())
-                    .map_err(|e| format!("invalid Implicit3D JSON: {e}"))?;
+                let sdf: Implicit3D =
+                    serde_json::from_value(geom_val.clone()).map_err(|e| format!("invalid Implicit3D JSON: {e}"))?;
                 let bbox = infer_bbox_3d(&sdf);
-                ResolvedImplicit::Single3D {
-                    sdf,
-                    bbox,
-                    preset: None,
-                }
+                ResolvedImplicit::Single3D { sdf, bbox, preset: None }
             }
             (None, true) => {
-                if let Ok(multi) = serde_json::from_value::<MultiRegionImplicit2D>(geom_val.clone())
-                {
+                if let Ok(multi) = serde_json::from_value::<MultiRegionImplicit2D>(geom_val.clone()) {
                     let raw = multi.bbox().unwrap_or([[-0.05, -0.05], [0.05, 0.05]]);
-                    ResolvedImplicit::Multi2D {
-                        multi,
-                        bbox: pad_bbox_2d(raw, 0.05, 0.002),
-                        preset: None,
-                    }
-                } else if let Ok(multi) =
-                    serde_json::from_value::<MultiRegionImplicit3D>(geom_val.clone())
-                {
-                    let raw = multi
-                        .bbox()
-                        .unwrap_or([[-0.05, -0.05, -0.05], [0.05, 0.05, 0.05]]);
+                    ResolvedImplicit::Multi2D { multi, bbox: pad_bbox_2d(raw, 0.05, 0.002), preset: None }
+                } else if let Ok(multi) = serde_json::from_value::<MultiRegionImplicit3D>(geom_val.clone()) {
+                    let raw = multi.bbox().unwrap_or([[-0.05, -0.05, -0.05], [0.05, 0.05, 0.05]]);
                     ResolvedImplicit::Multi3D {
                         multi,
                         bbox: pad_bbox_3d(raw, 0.06, 0.004),
@@ -1124,18 +876,10 @@ fn resolve_implicit(acc: Option<&dyn Access>, a: &Json) -> Result<ResolvedImplic
             (None, false) => {
                 if let Ok(sdf) = serde_json::from_value::<Implicit2D>(geom_val.clone()) {
                     let bbox = infer_bbox_2d(&sdf);
-                    ResolvedImplicit::Single2D {
-                        sdf,
-                        bbox,
-                        preset: None,
-                    }
+                    ResolvedImplicit::Single2D { sdf, bbox, preset: None }
                 } else if let Ok(sdf) = serde_json::from_value::<Implicit3D>(geom_val.clone()) {
                     let bbox = infer_bbox_3d(&sdf);
-                    ResolvedImplicit::Single3D {
-                        sdf,
-                        bbox,
-                        preset: None,
-                    }
+                    ResolvedImplicit::Single3D { sdf, bbox, preset: None }
                 } else {
                     let e2 = serde_json::from_value::<Implicit2D>(geom_val.clone())
                         .err()
@@ -1302,15 +1046,9 @@ fn tool_define_implicit_geometry(acc: Option<&dyn Access>, a: &Json) -> Result<S
             }
             obj
         }
-        ResolvedImplicit::Multi2D {
-            multi,
-            bbox,
-            preset,
-        } => {
+        ResolvedImplicit::Multi2D { multi, bbox, preset } => {
             let res = u_arg(a, "resolution")?.unwrap_or(64).clamp(8, 256);
-            let eff = multi
-                .to_effective_implicit(blend_k)
-                .ok_or("MultiRegionImplicit2D contains no solid regions")?;
+            let eff = multi.to_effective_implicit(blend_k).ok_or("MultiRegionImplicit2D contains no solid regions")?;
             let (area_m2, fill, phi_min, phi_max) = integrate_sdf_2d(&eff, bbox, res);
             let reg_areas = multi.region_areas_grid(bbox, res, res);
             let regions: Vec<Json> = multi
@@ -1383,17 +1121,9 @@ fn tool_define_implicit_geometry(acc: Option<&dyn Access>, a: &Json) -> Result<S
             }
             obj
         }
-        ResolvedImplicit::Multi3D {
-            multi,
-            bbox,
-            preset,
-            assembly_id,
-            ..
-        } => {
+        ResolvedImplicit::Multi3D { multi, bbox, preset, assembly_id, .. } => {
             let res = u_arg(a, "resolution")?.unwrap_or(24).clamp(8, 64);
-            let eff = multi
-                .to_effective_implicit(blend_k)
-                .ok_or("MultiRegionImplicit3D contains no solid regions")?;
+            let eff = multi.to_effective_implicit(blend_k).ok_or("MultiRegionImplicit3D contains no solid regions")?;
             let (vol_m3, fill, phi_min, phi_max) = integrate_sdf_3d(&eff, bbox, res);
             let reg_vols = multi.region_volumes_grid(bbox, res, res, res);
             let regions: Vec<Json> = multi
@@ -1519,25 +1249,13 @@ fn build_dfm_spec(a: &Json, is_3d: bool) -> Result<DfmSpec, String> {
     Ok(spec)
 }
 
-fn dfm_report_to_json(
-    report: &DfmReport,
-    dim: &str,
-    bbox: Json,
-    elapsed_ms: f64,
-) -> Result<Json, String> {
+fn dfm_report_to_json(report: &DfmReport, dim: &str, bbox: Json, elapsed_ms: f64) -> Result<Json, String> {
     let mut val = serde_json::to_value(report).map_err(|e| e.to_string())?;
     if let Some(map) = val.as_object_mut() {
         map.insert("dim".into(), Json::String(dim.into()));
         map.insert(
             "criterion_status".into(),
-            Json::String(
-                if report.passed {
-                    "meets_criterion"
-                } else {
-                    "outside_criterion"
-                }
-                .into(),
-            ),
+            Json::String(if report.passed { "meets_criterion" } else { "outside_criterion" }.into()),
         );
         map.insert("bbox_m".into(), bbox);
         if report.min_wall_m.is_finite() {
@@ -1547,16 +1265,10 @@ fn dfm_report_to_json(
             map.insert("max_wall_mm".into(), json!(report.max_wall_m * 1e3));
         }
         if report.min_curvature_radius_m.is_finite() {
-            map.insert(
-                "min_curvature_radius_mm".into(),
-                json!(report.min_curvature_radius_m * 1e3),
-            );
+            map.insert("min_curvature_radius_mm".into(), json!(report.min_curvature_radius_m * 1e3));
         }
         if report.min_clearance_m.is_finite() {
-            map.insert(
-                "min_clearance_mm".into(),
-                json!(report.min_clearance_m * 1e3),
-            );
+            map.insert("min_clearance_mm".into(), json!(report.min_clearance_m * 1e3));
         }
         map.insert("elapsed_ms".into(), json!(round2(elapsed_ms)));
     }
@@ -1575,30 +1287,15 @@ fn tool_check_implicit_dfm(acc: Option<&dyn Access>, a: &Json) -> Result<String,
         }
         ResolvedImplicit::Multi2D { multi, bbox, .. } => {
             let spec = build_dfm_spec(a, false)?;
-            (
-                evaluate_dfm_multi_2d(&multi, bbox, &spec, blend_k),
-                "2d",
-                json!(bbox),
-                None,
-            )
+            (evaluate_dfm_multi_2d(&multi, bbox, &spec, blend_k), "2d", json!(bbox), None)
         }
         ResolvedImplicit::Single3D { sdf, bbox, .. } => {
             let spec = build_dfm_spec(a, true)?;
             (evaluate_dfm_3d(&sdf, bbox, &spec), "3d", json!(bbox), None)
         }
-        ResolvedImplicit::Multi3D {
-            multi,
-            bbox,
-            assembly_id,
-            ..
-        } => {
+        ResolvedImplicit::Multi3D { multi, bbox, assembly_id, .. } => {
             let spec = build_dfm_spec(a, true)?;
-            (
-                evaluate_dfm_multi_3d(&multi, bbox, &spec, blend_k),
-                "3d",
-                json!(bbox),
-                assembly_id,
-            )
+            (evaluate_dfm_multi_3d(&multi, bbox, &spec, blend_k), "3d", json!(bbox), assembly_id)
         }
     };
 
@@ -1614,13 +1311,7 @@ fn tool_check_implicit_dfm(acc: Option<&dyn Access>, a: &Json) -> Result<String,
 // =================================================================================================
 
 fn parse_search_method(s: Option<&str>) -> Result<TopOptSearchMethod, String> {
-    match s
-        .unwrap_or("auto")
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .as_str()
-    {
+    match s.unwrap_or("auto").trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "auto" => Ok(TopOptSearchMethod::Auto),
         "cascade_bo_ehvi" | "bo" | "ehvi" => Ok(TopOptSearchMethod::CascadeBoEhvi),
         "surrogate_nsga2" | "nsga2" => Ok(TopOptSearchMethod::SurrogateNsga2),
@@ -1632,11 +1323,7 @@ fn parse_search_method(s: Option<&str>) -> Result<TopOptSearchMethod, String> {
     }
 }
 
-fn summarize_study_result(
-    workflow: &str,
-    stages: &[crate::topopt::EvalStageSpec],
-    res: &TopOptStudyResult,
-) -> Json {
+fn summarize_study_result(workflow: &str, stages: &[crate::topopt::EvalStageSpec], res: &TopOptStudyResult) -> Json {
     let obj_map = |vals: &[f64]| -> Json {
         let mut m = serde_json::Map::new();
         for ((name, _, _), &v) in res.objective_specs.iter().zip(vals.iter()) {
@@ -1657,11 +1344,7 @@ fn summarize_study_result(
     let best_cand = res
         .best_feasible_index
         .and_then(|idx| res.candidates.get(idx))
-        .or_else(|| {
-            res.candidates
-                .iter()
-                .min_by(|a, b| a.max_violation.total_cmp(&b.max_violation))
-        });
+        .or_else(|| res.candidates.iter().min_by(|a, b| a.max_violation.total_cmp(&b.max_violation)));
 
     let best_json = best_cand.map(|c| {
         let mut params = serde_json::Map::new();
@@ -1729,11 +1412,7 @@ fn summarize_study_result(
     let rebuild_rate = res.rebuild_success_count as f64 / total_builds as f64;
 
     let feasible_count = res.candidates.iter().filter(|c| c.feasible).count();
-    let status = if res.best_feasible_index.is_some() {
-        "meets_criterion"
-    } else {
-        "outside_criterion"
-    };
+    let status = if res.best_feasible_index.is_some() { "meets_criterion" } else { "outside_criterion" };
 
     json!({
         "workflow": workflow,
@@ -1785,11 +1464,7 @@ fn fast_motor_harness_opts() -> MotorHarnessOptions {
 fn select_best_candidate(res: &TopOptStudyResult) -> Option<&crate::topopt::TopOptCandidate> {
     res.best_feasible_index
         .and_then(|idx| res.candidates.get(idx))
-        .or_else(|| {
-            res.candidates
-                .iter()
-                .min_by(|a, b| a.max_violation.total_cmp(&b.max_violation))
-        })
+        .or_else(|| res.candidates.iter().min_by(|a, b| a.max_violation.total_cmp(&b.max_violation)))
 }
 
 fn parse_workflow_export(a: &Json) -> Result<Option<(PathBuf, String)>, String> {
@@ -1807,12 +1482,7 @@ fn parse_workflow_export(a: &Json) -> Result<Option<(PathBuf, String)>, String> 
     let path = PathBuf::from(raw_path);
     let fmt = match fmt_opt {
         Some(f) if !f.is_empty() => f,
-        _ => match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref()
-        {
+        _ => match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
             Some("step") | Some("stp") => "step".to_string(),
             Some("stl") => "stl_binary".to_string(),
             Some("3mf") => "3mf".to_string(),
@@ -1830,8 +1500,9 @@ fn parse_workflow_export(a: &Json) -> Result<Option<(PathBuf, String)>, String> 
         },
     };
     match fmt.as_str() {
-        "step" | "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "glb" | "obj" | "dxf" | "svg"
-        | "vtu" => Ok(Some((path, fmt))),
+        "step" | "stl_binary" | "stl_ascii" | "3mf" | "3mf_xml" | "glb" | "obj" | "dxf" | "svg" | "vtu" => {
+            Ok(Some((path, fmt)))
+        }
         other => Err(format!(
             "unsupported export_format '{other}' (expected step | stl_binary | 3mf | glb | obj | dxf | svg | vtu)"
         )),
@@ -1862,17 +1533,11 @@ fn run_motor_workflow(
                 topopt_mode = TopOptMode::ImplicitMmv;
             }
             "bspline" | "bspline_vshape" => {
-                spec.mode = MotorParamMode::BSplineVShape {
-                    nu: 4,
-                    nv: 4,
-                    theta_margin_rad: 0.03,
-                };
+                spec.mode = MotorParamMode::BSplineVShape { nu: 4, nv: 4, theta_margin_rad: 0.03 };
                 topopt_mode = TopOptMode::ImplicitLevelSet;
             }
             other => {
-                return Err(format!(
-                    "unknown motor mode '{other}' (expected 'mmv' or 'bspline')"
-                ));
+                return Err(format!("unknown motor mode '{other}' (expected 'mmv' or 'bspline')"));
             }
         }
     }
@@ -1903,27 +1568,16 @@ fn run_motor_workflow(
     let res = run_topopt_study(&harness, &cfg, cancel, None)?;
     let mut out = summarize_study_result(workflow, &stages, &res);
     if let Some((path, fmt)) = export_req {
-        let best = select_best_candidate(&res)
-            .ok_or_else(|| "motor workflow produced no candidate to export".to_string())?;
+        let best =
+            select_best_candidate(&res).ok_or_else(|| "motor workflow produced no candidate to export".to_string())?;
         let mut snap = best.snapshot.clone().unwrap_or_default();
         harness.render_full_motor_snapshot_and_3d(&best.theta, &mut snap);
-        out["exported"] = export_snapshot_geometry(
-            &snap,
-            path,
-            fmt,
-            workflow,
-            stack_length_m,
-            Some("rotor_iron"),
-        )?;
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, workflow, stack_length_m, Some("rotor_iron"))?;
     }
     Ok(out)
 }
 
-fn run_gearbox_workflow(
-    a: &Json,
-    export_req: Option<(&Path, &str)>,
-    cancel: &AtomicBool,
-) -> Result<Json, String> {
+fn run_gearbox_workflow(a: &Json, export_req: Option<(&Path, &str)>, cancel: &AtomicBool) -> Result<Json, String> {
     let mut prob = GearboxHousingTopOpt::default();
     prob.mesh_size_m = 0.024;
     prob.mesh_min_size_m = 0.018;
@@ -1966,9 +1620,10 @@ fn run_gearbox_workflow(
             let params = prob.params_from_theta(&best.theta)?;
             export_gearbox_step(&params, path, "gearbox_housing_3d")?
         } else if matches!(fmt, "dxf" | "svg") {
-            let snap = best.snapshot.as_ref().ok_or_else(|| {
-                "gearbox_housing_3d winning candidate has no 2D cross-section snapshot".to_string()
-            })?;
+            let snap = best
+                .snapshot
+                .as_ref()
+                .ok_or_else(|| "gearbox_housing_3d winning candidate has no 2D cross-section snapshot".to_string())?;
             export_snapshot_geometry(snap, path, fmt, "gearbox_housing_3d", 0.01, None)?
         } else {
             let mut snap = best.snapshot.clone().unwrap_or_default();
@@ -1981,11 +1636,7 @@ fn run_gearbox_workflow(
     Ok(out)
 }
 
-fn run_tpms_workflow(
-    a: &Json,
-    export_req: Option<(&Path, &str)>,
-    cancel: &AtomicBool,
-) -> Result<Json, String> {
+fn run_tpms_workflow(a: &Json, export_req: Option<(&Path, &str)>, cancel: &AtomicBool) -> Result<Json, String> {
     let mut prob = GradedTpmsPanelTopOpt::default();
     prob.mesh_size_m = 0.0055;
     prob.mesh_min_size_m = 0.0045;
@@ -2024,12 +1675,13 @@ fn run_tpms_workflow(
     let res = run_topopt_study(&prob, &cfg, cancel, None)?;
     let mut out = summarize_study_result("tpms_panel_3d", &stages, &res);
     if let Some((path, fmt)) = export_req {
-        let best = select_best_candidate(&res)
-            .ok_or_else(|| "tpms_panel_3d produced no candidate to export".to_string())?;
+        let best =
+            select_best_candidate(&res).ok_or_else(|| "tpms_panel_3d produced no candidate to export".to_string())?;
         out["exported"] = if matches!(fmt, "dxf" | "svg") {
-            let snap = best.snapshot.as_ref().ok_or_else(|| {
-                "tpms_panel_3d winning candidate has no 2D mid-plane snapshot".to_string()
-            })?;
+            let snap = best
+                .snapshot
+                .as_ref()
+                .ok_or_else(|| "tpms_panel_3d winning candidate has no 2D mid-plane snapshot".to_string())?;
             export_snapshot_geometry(snap, path, fmt, "tpms_panel_3d", 0.01, None)?
         } else {
             let mut snap = best.snapshot.clone().unwrap_or_default();
@@ -2053,16 +1705,10 @@ fn run_fluid_workflow(
     if !(0.05..=0.95).contains(&vf) {
         return Err("'vol_frac' must lie in [0.05, 0.95]".into());
     }
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(28)
-        .clamp(4, 120);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(28).clamp(4, 120);
 
-    let mut prob = if is_cht {
-        FluidChtProblem::cold_plate_cht_2d(22, 14, vf)
-    } else {
-        FluidChtProblem::pipe_bend_2d(18, 18, vf)
-    };
+    let mut prob =
+        if is_cht { FluidChtProblem::cold_plate_cht_2d(22, 14, vf) } else { FluidChtProblem::pipe_bend_2d(18, 18, vf) };
     prob.topopt_cfg.max_iter = max_iter;
 
     let mut cache = crate::topopt::FluidChtSolverCache::default();
@@ -2121,8 +1767,7 @@ fn run_fluid_workflow(
     });
     if let Some((path, fmt)) = export_req {
         let bbox = ([0.0, 0.0], [prob.lx_m, prob.ly_m]);
-        let contours =
-            extract_density_contours_2d(bbox, prob.nx, prob.ny, &res.rho_phys, 0.5, "fluid_channel");
+        let contours = extract_density_contours_2d(bbox, prob.nx, prob.ny, &res.rho_phys, 0.5, "fluid_channel");
         let thickness = if is_cht { 0.005 } else { 0.02 };
         let snap = TopologySnapshot {
             bbox_2d: bbox,
@@ -2144,10 +1789,7 @@ fn run_rf_workflow(
     export_req: Option<(&Path, &str)>,
 ) -> Result<Json, String> {
     let t0 = Instant::now();
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(20)
-        .clamp(3, 100);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(20).clamp(3, 100);
     let vol_frac = f_arg(a, "vol_frac")?;
 
     let mut prob = if is_mode_conv {
@@ -2255,21 +1897,13 @@ fn run_rf_workflow(
                 let ix = ix_tot - prob.pml_x_cells;
                 let iy = iy_tot - prob.pml_y_cells;
                 if ix < nx_p && iy < ny_p {
-                    eps_col[ix * ny_p + iy] =
-                        prob.eps_void + rho * (prob.eps_solid - prob.eps_void);
+                    eps_col[ix * ny_p + iy] = prob.eps_void + rho * (prob.eps_solid - prob.eps_void);
                 }
             }
         }
         let bbox = ([0.0, 0.0], [prob.length, prob.width]);
         let iso_eps = 0.5 * (prob.eps_void + prob.eps_solid);
-        let contours = extract_density_contours_2d(
-            bbox,
-            nx_p,
-            ny_p,
-            &eps_col,
-            iso_eps,
-            "dielectric_structure",
-        );
+        let contours = extract_density_contours_2d(bbox, nx_p, ny_p, &eps_col, iso_eps, "dielectric_structure");
         let snap = TopologySnapshot {
             bbox_2d: bbox,
             grid_nx: nx_p,
@@ -2283,19 +1917,13 @@ fn run_rf_workflow(
     Ok(out)
 }
 
-fn run_acoustic_workflow(
-    a: &Json,
-    export_req: Option<(&Path, &str)>,
-) -> Result<Json, String> {
+fn run_acoustic_workflow(a: &Json, export_req: Option<(&Path, &str)>) -> Result<Json, String> {
     let t0 = Instant::now();
     let vf = f_arg(a, "vol_frac")?.unwrap_or(0.40);
     if !(0.05..=0.95).contains(&vf) {
         return Err("'vol_frac' must lie in [0.05, 0.95]".into());
     }
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(20)
-        .clamp(3, 100);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(20).clamp(3, 100);
 
     let mut prob = AcousticTopOptProblem::duct_muffler_2d(&[450.0, 550.0], vf);
     prob.opt.max_iter = max_iter;
@@ -2303,8 +1931,7 @@ fn run_acoustic_workflow(
     let res = solve_acoustic_topopt(&prob)?;
     let n_des = res.physical_rho.len();
     let mut cache = crate::topopt::SparseComplexCache::new();
-    let base_ev =
-        eval_acoustic_objective(&prob, &vec![prob.opt.init_rho; n_des], false, &mut cache)?;
+    let base_ev = eval_acoustic_objective(&prob, &vec![prob.opt.init_rho; n_des], false, &mut cache)?;
 
     let samples_json = |samps: &[crate::topopt::AcousticFreqSample]| -> Vec<Json> {
         samps
@@ -2371,8 +1998,7 @@ fn run_acoustic_workflow(
             }
         }
         let bbox = ([0.0, 0.0], [prob.length, prob.height]);
-        let contours =
-            extract_density_contours_2d(bbox, nx, ny, &rho_col, 0.5, "acoustic_obstacle");
+        let contours = extract_density_contours_2d(bbox, nx, ny, &rho_col, 0.5, "acoustic_obstacle");
         let snap = TopologySnapshot {
             bbox_2d: bbox,
             grid_nx: nx,
@@ -2381,8 +2007,7 @@ fn run_acoustic_workflow(
             extrusion_thickness_m: Some(0.05),
             ..Default::default()
         };
-        out["exported"] =
-            export_snapshot_geometry(&snap, path, fmt, "acoustic_muffler", 0.05, None)?;
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, "acoustic_muffler", 0.05, None)?;
     }
     Ok(out)
 }
@@ -2414,13 +2039,7 @@ fn build_structured_tri3_rect(nx: usize, ny: usize, lx: f64, ly: f64) -> Mesh {
         }
     }
     let n_elems = elems.len();
-    Mesh {
-        nodes,
-        elems,
-        shape: ElemShape::Tri3,
-        elem_region: vec![1; n_elems],
-        ..Default::default()
-    }
+    Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region: vec![1; n_elems], ..Default::default() }
 }
 
 fn expand_cells_to_tris(cells: &[f64]) -> Vec<f64> {
@@ -2449,10 +2068,7 @@ fn run_structural_stress_am_workflow(
     }
     let sigma_allow_mpa = f_arg(a, "sigma_allow_mpa")?.unwrap_or(220.0).max(10.0);
     let sigma_allow_pa = sigma_allow_mpa * 1e6;
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(24)
-        .clamp(4, 100);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(24).clamp(4, 100);
 
     let (nx, ny) = (24usize, 12usize);
     let (lx, ly) = (0.12, 0.06);
@@ -2473,25 +2089,14 @@ fn run_structural_stress_am_workflow(
     let tip_nd = nx * (ny + 1) + ny / 2;
     loads[2 * tip_nd + 1] = -2_500.0;
 
-    let centroids: Vec<[f64; 3]> = (0..nx)
-        .flat_map(|i| (0..ny).map(move |j| [(i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy, 0.0]))
-        .collect();
+    let centroids: Vec<[f64; 3]> =
+        (0..nx).flat_map(|i| (0..ny).map(move |j| [(i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy, 0.0])).collect();
     let cell_vols = vec![dx * dy; n_cells];
     let cone = ConeFilter::new(&centroids, &cell_vols, 1.6 * dx.max(dy))?;
     let am_filter = LangelaarAmFilter::new_2d(nx, ny, BuildDirection::PosY)?;
-    let beta_sched = BetaSchedule {
-        beta_init: 1.0,
-        beta_max: 16.0,
-        factor: 2.0,
-        step_iters: 10,
-        start_iter: 8,
-    };
+    let beta_sched = BetaSchedule { beta_init: 1.0, beta_max: 16.0, factor: 2.0, step_iters: 10, start_iter: 8 };
 
-    let interp = StiffnessInterpolation::Simp {
-        p: 3.0,
-        e0: 110.0e9,
-        e_min: 110.0e3,
-    };
+    let interp = StiffnessInterpolation::Simp { p: 3.0, e0: 110.0e9, e_min: 110.0e3 };
     let solver_opts = SolidSolverOptions::default();
     let mut cache = SolidSolverCache::default();
 
@@ -2504,10 +2109,7 @@ fn run_structural_stress_am_workflow(
         interp,
         &fixed,
         None,
-        &[LoadCase {
-            forces: &loads,
-            weight: 1.0,
-        }],
+        &[LoadCase { forces: &loads, weight: 1.0 }],
         &solver_opts,
         &mut cache,
     )?;
@@ -2516,10 +2118,7 @@ fn run_structural_stress_am_workflow(
         &rho0_tri,
         interp,
         0.5,
-        StressAggregation::Ks {
-            rho_ks: 10.0,
-            sigma_ref: sigma_allow_pa,
-        },
+        StressAggregation::Ks { rho_ks: 10.0, sigma_ref: sigma_allow_pa },
         &fixed,
         None,
         &loads,
@@ -2547,11 +2146,7 @@ fn run_structural_stress_am_workflow(
         if beta_sched.is_update_iter(it) {
             mma.reset_asymptotes();
         }
-        let beta = if it < beta_sched.start_iter {
-            0.0
-        } else {
-            beta_sched.beta_at(it)
-        };
+        let beta = if it < beta_sched.start_iter { 0.0 } else { beta_sched.beta_at(it) };
         let proj = HeavisideProjection::new(beta, 0.5)?;
         let x_tilde = cone.forward(&x);
         let (x_bar, dbar_dtilde) = proj.forward_with_grad(&x_tilde);
@@ -2564,10 +2159,7 @@ fn run_structural_stress_am_workflow(
             interp,
             &fixed,
             None,
-            &[LoadCase {
-                forces: &loads,
-                weight: 1.0,
-            }],
+            &[LoadCase { forces: &loads, weight: 1.0 }],
             &solver_opts,
             &mut cache,
         )?;
@@ -2576,10 +2168,7 @@ fn run_structural_stress_am_workflow(
             &rho_tri,
             interp,
             0.5,
-            StressAggregation::Ks {
-                rho_ks: 10.0,
-                sigma_ref: sigma_allow_pa,
-            },
+            StressAggregation::Ks { rho_ks: 10.0, sigma_ref: sigma_allow_pa },
             &fixed,
             None,
             &loads,
@@ -2596,38 +2185,23 @@ fn run_structural_stress_am_workflow(
 
         let pullback = |df_dxi: &[f64]| -> Vec<f64> {
             let df_dbar = am_filter.backward(&x_bar, df_dxi);
-            let df_dtilde: Vec<f64> = df_dbar
-                .iter()
-                .zip(&dbar_dtilde)
-                .map(|(g, d)| g * d)
-                .collect();
+            let df_dtilde: Vec<f64> = df_dbar.iter().zip(&dbar_dtilde).map(|(g, d)| g * d).collect();
             cone.backward(&df_dtilde)
         };
 
-        let dc_dxi: Vec<f64> = contract_tris_to_cells(&dc_dtri)
-            .into_iter()
-            .map(|g| g / c_scale)
-            .collect();
+        let dc_dxi: Vec<f64> = contract_tris_to_cells(&dc_dtri).into_iter().map(|g| g / c_scale).collect();
         let df0 = pullback(&dc_dxi);
 
         let dvf_dxi = vec![1.0 / n_cells as f64; n_cells];
         let g_vf = vf - vf_lim;
         let dg_vf = pullback(&dvf_dxi);
 
-        let ds_dxi: Vec<f64> = contract_tris_to_cells(&stress_res.d_stress_d_rho)
-            .into_iter()
-            .map(|g| g / sigma_allow_pa)
-            .collect();
+        let ds_dxi: Vec<f64> =
+            contract_tris_to_cells(&stress_res.d_stress_d_rho).into_iter().map(|g| g / sigma_allow_pa).collect();
         let g_stress = stress_res.aggregated_stress_pa / sigma_allow_pa - 1.0;
         let dg_stress = pullback(&ds_dxi);
 
-        x = mma.step(
-            &x,
-            comp_res.compliance / c_scale,
-            &df0,
-            &[g_vf, g_stress],
-            &[dg_vf, dg_stress],
-        )?;
+        x = mma.step(&x, comp_res.compliance / c_scale, &df0, &[g_vf, g_stress], &[dg_vf, dg_stress])?;
     }
 
     let vf_viol = best_vf - vf_lim;
@@ -2697,8 +2271,7 @@ fn run_structural_stress_am_workflow(
             extrusion_thickness_m: Some(0.01),
             ..Default::default()
         };
-        out["exported"] =
-            export_snapshot_geometry(&snap, path, fmt, "structural_stress_am", 0.01, None)?;
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, "structural_stress_am", 0.01, None)?;
     }
     Ok(out)
 }
@@ -2713,10 +2286,7 @@ fn run_compliant_gripper_workflow(
     if !(0.10..=0.80).contains(&vf_lim) {
         return Err("'vol_frac' must lie in [0.10, 0.80]".into());
     }
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(24)
-        .clamp(4, 100);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(24).clamp(4, 100);
 
     // Classic half-symmetry compliant force inverter / gripper domain [0, 0.10] x [0, 0.05] m
     let (nx, ny) = (24usize, 12usize);
@@ -2747,20 +2317,10 @@ fn run_compliant_gripper_workflow(
     let mut l_out = vec![0.0; ws.ndof()];
     l_out[2 * nd_out] = -1.0; // maximize (-u_out_x) <=> minimize u_out_x
 
-    let ports = [
-        PortSpring {
-            dof: 2 * nd_in,
-            stiffness: 5.0e4,
-        },
-        PortSpring {
-            dof: 2 * nd_out,
-            stiffness: 5.0e3,
-        },
-    ];
+    let ports = [PortSpring { dof: 2 * nd_in, stiffness: 5.0e4 }, PortSpring { dof: 2 * nd_out, stiffness: 5.0e3 }];
 
-    let centroids: Vec<[f64; 3]> = (0..nx)
-        .flat_map(|i| (0..ny).map(move |j| [(i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy, 0.0]))
-        .collect();
+    let centroids: Vec<[f64; 3]> =
+        (0..nx).flat_map(|i| (0..ny).map(move |j| [(i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy, 0.0])).collect();
     let cell_vols = vec![dx * dy; n_cells];
     let cone = ConeFilter::new(&centroids, &cell_vols, 1.6 * dx.max(dy))?;
     let interp = StiffnessInterpolation::Simp {
@@ -2771,9 +2331,7 @@ fn run_compliant_gripper_workflow(
     let solver_opts = SolidSolverOptions::default();
     let mut cache = SolidSolverCache::default();
 
-    let eval_mech = |rho_cells: &[f64],
-                     cache: &mut SolidSolverCache|
-     -> Result<(f64, f64, Vec<f64>), String> {
+    let eval_mech = |rho_cells: &[f64], cache: &mut SolidSolverCache| -> Result<(f64, f64, Vec<f64>), String> {
         let rho_tri = expand_cells_to_tris(rho_cells);
         let mut moduli = Vec::with_capacity(rho_tri.len());
         let mut dmod = Vec::with_capacity(rho_tri.len());
@@ -2794,12 +2352,7 @@ fn run_compliant_gripper_workflow(
             cache,
         )?;
         // Objective = -u_out (minimize to maximize inward jaw stroke along l_out)
-        let grad_tri: Vec<f64> = res
-            .d_u_out_d_e
-            .iter()
-            .zip(&dmod)
-            .map(|(g, de)| -g * de)
-            .collect();
+        let grad_tri: Vec<f64> = res.d_u_out_d_e.iter().zip(&dmod).map(|(g, de)| -g * de).collect();
         Ok((-res.u_out, res.input_compliance, contract_tris_to_cells(&grad_tri)))
     };
 
@@ -2880,8 +2433,7 @@ fn run_compliant_gripper_workflow(
     });
     if let Some((path, fmt)) = export_req {
         let bbox = ([0.0, 0.0], [lx, ly]);
-        let contours =
-            extract_density_contours_2d(bbox, nx, ny, &best_xf, 0.5, "compliant_gripper");
+        let contours = extract_density_contours_2d(bbox, nx, ny, &best_xf, 0.5, "compliant_gripper");
         let snap = TopologySnapshot {
             bbox_2d: bbox,
             grid_nx: nx,
@@ -2890,20 +2442,13 @@ fn run_compliant_gripper_workflow(
             extrusion_thickness_m: Some(0.005),
             ..Default::default()
         };
-        out["exported"] =
-            export_snapshot_geometry(&snap, path, fmt, "compliant_gripper", 0.005, None)?;
+        out["exported"] = export_snapshot_geometry(&snap, path, fmt, "compliant_gripper", 0.005, None)?;
     }
     Ok(out)
 }
 
-fn run_rebuild_bench_workflow(
-    a: &Json,
-    export_req: Option<(&Path, &str)>,
-) -> Result<Json, String> {
-    let n = u_arg(a, "max_evals")?
-        .or(u_arg(a, "max_iter")?)
-        .unwrap_or(10)
-        .clamp(1, 200);
+fn run_rebuild_bench_workflow(a: &Json, export_req: Option<(&Path, &str)>) -> Result<Json, String> {
+    let n = u_arg(a, "max_evals")?.or(u_arg(a, "max_iter")?).unwrap_or(10).clamp(1, 200);
     let rep = run_lights_out_rebuild_benchmark(n);
     let all_ok = rep.exact_builds == rep.n_samples
         && rep.watertight_surfaces == rep.n_samples
@@ -2965,23 +2510,13 @@ fn run_rebuild_bench_workflow(
             );
         } else {
             let multi = ribbed_gearbox_housing_3d(&params);
-            let eff = multi
-                .to_effective_implicit(0.0)
-                .ok_or("ribbed_gearbox_housing_3d produced an empty implicit stack")?;
-            let raw_bb = multi
-                .bbox()
-                .unwrap_or([[-0.18, -0.15, -0.12], [0.18, 0.15, 0.12]]);
+            let eff =
+                multi.to_effective_implicit(0.0).ok_or("ribbed_gearbox_housing_3d produced an empty implicit stack")?;
+            let raw_bb = multi.bbox().unwrap_or([[-0.18, -0.15, -0.12], [0.18, 0.15, 0.12]]);
             let bbox = pad_bbox_3d(raw_bb, 0.06, 0.008);
             let mut mesh = extract_surface_3d(&eff, bbox, 48, 40, 36, 0.0, 2);
             fair_surface_taubin(&mut mesh, 2, 0.28, -0.29, 0.70);
-            let bytes = encode_surface_mesh_3d(
-                &mesh,
-                fmt,
-                "lights_out_gearbox",
-                None,
-                [182, 192, 204, 255],
-                None,
-            )?;
+            let bytes = encode_surface_mesh_3d(&mesh, fmt, "lights_out_gearbox", None, [182, 192, 204, 255], None)?;
             write_bytes_creating_parents(path, &bytes)?;
             let vol_m3 = mesh.volume();
             json!({
@@ -3001,12 +2536,7 @@ fn run_rebuild_bench_workflow(
 }
 
 fn parse_mcp_iso_method(a: &Json) -> IsoExtractMethod {
-    match s_arg(a, "iso_method")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match s_arg(a, "iso_method").unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "dual_contouring" | "dual" | "dc" => IsoExtractMethod::DualContouring,
         _ => IsoExtractMethod::MarchingTetrahedra,
     }
@@ -3027,17 +2557,12 @@ fn extract_padded_grid_mesh_3d(
     for ix in 0..nx {
         for iy in 0..ny {
             for iz in 0..nz {
-                padded[((ix + 1) * pny + (iy + 1)) * pnz + (iz + 1)] =
-                    rho[(ix * ny + iy) * nz + iz].clamp(0.0, 1.0);
+                padded[((ix + 1) * pny + (iy + 1)) * pnz + (iz + 1)] = rho[(ix * ny + iy) * nz + iz].clamp(0.0, 1.0);
             }
         }
     }
     let sdf = Implicit3D::DensityGrid3D {
-        origin: [
-            orig[0] - 0.5 * h[0],
-            orig[1] - 0.5 * h[1],
-            orig[2] - 0.5 * h[2],
-        ],
+        origin: [orig[0] - 0.5 * h[0], orig[1] - 0.5 * h[1], orig[2] - 0.5 * h[2]],
         dx: h[0],
         dy: h[1],
         dz: h[2],
@@ -3049,11 +2574,7 @@ fn extract_padded_grid_mesh_3d(
     };
     let bbox = [
         [orig[0] - h[0], orig[1] - h[1], orig[2] - h[2]],
-        [
-            orig[0] + (nx + 1) as f64 * h[0],
-            orig[1] + (ny + 1) as f64 * h[1],
-            orig[2] + (nz + 1) as f64 * h[2],
-        ],
+        [orig[0] + (nx + 1) as f64 * h[0], orig[1] + (ny + 1) as f64 * h[1], orig[2] + (nz + 1) as f64 * h[2]],
     ];
     let mut mesh = extract_surface_3d_with_method(
         &sdf,
@@ -3086,10 +2607,7 @@ fn run_structural_3d_workflow(
     if !(0.05..=0.95).contains(&vf) {
         return Err("'vol_frac' must lie in [0.05, 0.95]".into());
     }
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(28)
-        .clamp(4, 120);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(28).clamp(4, 120);
     let am_overhang = b_arg(a, "am_overhang")?.unwrap_or(default_am);
     let max_member_vf = f_arg(a, "max_member_vol_frac")?.unwrap_or(0.0).max(0.0);
     let iso_method = parse_mcp_iso_method(a);
@@ -3109,9 +2627,12 @@ fn run_structural_3d_workflow(
 
     let mut cfg = TopOptConfig::default();
     if am_overhang {
-        cfg.filter_hooks.push(DensityFilterHook::LangelaarAm(
-            LangelaarAmFilter::new_3d(nx, ny, nz, BuildDirection::PosZ)?,
-        ));
+        cfg.filter_hooks.push(DensityFilterHook::LangelaarAm(LangelaarAmFilter::new_3d(
+            nx,
+            ny,
+            nz,
+            BuildDirection::PosZ,
+        )?));
         prob.updater = TopOptUpdater::Mma;
     }
     if max_member_vf > 0.0 {
@@ -3134,12 +2655,8 @@ fn run_structural_3d_workflow(
     }
     let sol = solve_topopt_with_config(&prob, &cfg)?;
     let vm_mpa: Vec<f64> = sol.vm_stress.iter().map(|&s| s * 1e-6).collect();
-    let max_vm_mpa = vm_mpa
-        .iter()
-        .zip(&sol.x_phys)
-        .filter(|&(_, &r)| r >= 0.45)
-        .map(|(&s, _)| s)
-        .fold(0.0_f64, f64::max);
+    let max_vm_mpa =
+        vm_mpa.iter().zip(&sol.x_phys).filter(|&(_, &r)| r >= 0.45).map(|(&s, _)| s).fold(0.0_f64, f64::max);
     let max_disp_mm = sol
         .displacements
         .chunks_exact(3)
@@ -3199,43 +2716,25 @@ fn run_structural_3d_workflow(
             None,
         );
         let mut extra_vol = std::collections::BTreeMap::new();
-        extra_vol.insert(
-            "von_mises_mpa".into(),
-            (vm_mpa.iter().map(|&v| v as f32).collect(), "MPa".into()),
-        );
+        extra_vol.insert("von_mises_mpa".into(), (vm_mpa.iter().map(|&v| v as f32).collect(), "MPa".into()));
         let vf3d = VolumeField3D {
             nx,
             ny,
             nz,
-            origin: [
-                (0.5 * prob.h[0]) as f32,
-                (0.5 * prob.h[1]) as f32,
-                (0.5 * prob.h[2]) as f32,
-            ],
+            origin: [(0.5 * prob.h[0]) as f32, (0.5 * prob.h[1]) as f32, (0.5 * prob.h[2]) as f32],
             spacing: [prob.h[0] as f32, prob.h[1] as f32, prob.h[2] as f32],
             density: sol.x_phys.iter().map(|&v| v as f32).collect(),
             extra_fields: extra_vol,
         };
-        let snap = TopologySnapshot {
-            mesh_3d: Some(preview),
-            volume_field_3d: Some(vf3d),
-            ..Default::default()
-        };
+        let snap = TopologySnapshot { mesh_3d: Some(preview), volume_field_3d: Some(vf3d), ..Default::default() };
         out["exported"] = export_snapshot_geometry(&snap, path, fmt, workflow, 0.01, None)?;
     }
     Ok(out)
 }
 
-fn run_fluid_cht_3d_workflow(
-    a: &Json,
-    export_req: Option<(&Path, &str)>,
-    cancel: &AtomicBool,
-) -> Result<Json, String> {
+fn run_fluid_cht_3d_workflow(a: &Json, export_req: Option<(&Path, &str)>, cancel: &AtomicBool) -> Result<Json, String> {
     let t0 = Instant::now();
-    let mode = s_arg(a, "mode")
-        .unwrap_or("cold_plate")
-        .trim()
-        .to_ascii_lowercase();
+    let mode = s_arg(a, "mode").unwrap_or("cold_plate").trim().to_ascii_lowercase();
     let nx = u_arg(a, "nx")?.unwrap_or(10).clamp(4, 32);
     let ny = u_arg(a, "ny")?.unwrap_or(8).clamp(4, 24);
     let nz = u_arg(a, "nz")?.unwrap_or(5).clamp(3, 20);
@@ -3243,10 +2742,7 @@ fn run_fluid_cht_3d_workflow(
     if !(0.05..=0.95).contains(&vf) {
         return Err("'vol_frac' must lie in [0.05, 0.95]".into());
     }
-    let max_iter = u_arg(a, "max_iter")?
-        .or(u_arg(a, "max_evals")?)
-        .unwrap_or(18)
-        .clamp(4, 80);
+    let max_iter = u_arg(a, "max_iter")?.or(u_arg(a, "max_evals")?).unwrap_or(18).clamp(4, 80);
 
     let mut prob = match mode.as_str() {
         "pipe_bend" | "bend" => FluidChtProblem3D::pipe_bend_3d(nx, ny, nz, vf),
@@ -3327,11 +2823,7 @@ fn run_fluid_cht_3d_workflow(
             None,
         );
         let vf3d = sol.to_volume_fields(&prob);
-        let snap = TopologySnapshot {
-            mesh_3d: Some(preview),
-            volume_field_3d: Some(vf3d),
-            ..Default::default()
-        };
+        let snap = TopologySnapshot { mesh_3d: Some(preview), volume_field_3d: Some(vf3d), ..Default::default() };
         out["exported"] = export_snapshot_geometry(&snap, path, fmt, "fluid_cht_3d", 0.01, None)?;
     }
     Ok(out)
@@ -3344,9 +2836,8 @@ fn run_custom_cad_3d_workflow(
     cancel: &AtomicBool,
 ) -> Result<Json, String> {
     let cad = if let Some(asm_id) = s_arg(a, "assembly_id") {
-        let acc = acc.ok_or_else(|| {
-            "'assembly_id' for custom_cad_3d requires an active project session".to_string()
-        })?;
+        let acc =
+            acc.ok_or_else(|| "'assembly_id' for custom_cad_3d requires an active project session".to_string())?;
         let slot: Arc<Mutex<Option<CadDomainSdf3D>>> = Arc::new(Mutex::new(None));
         let slot_cl = Arc::clone(&slot);
         let query = asm_id.to_string();
@@ -3369,31 +2860,21 @@ fn run_custom_cad_3d_workflow(
                 id: 1,
                 name: "bracket_body".to_string(),
                 role: DomainRole::DesignZone,
-                sdf: Implicit3D::Box {
-                    center: [0.04, 0.015, 0.015],
-                    half_extents: [0.04, 0.015, 0.015],
-                },
+                sdf: Implicit3D::Box { center: [0.04, 0.015, 0.015], half_extents: [0.04, 0.015, 0.015] },
                 bbox: [[0.0, 0.0, 0.0], [0.08, 0.03, 0.03]],
             },
             ImplicitRegion3D {
                 id: 2,
                 name: "fixed_mount".to_string(),
                 role: DomainRole::PassiveSolid,
-                sdf: Implicit3D::Box {
-                    center: [0.006, 0.015, 0.015],
-                    half_extents: [0.006, 0.015, 0.015],
-                },
+                sdf: Implicit3D::Box { center: [0.006, 0.015, 0.015], half_extents: [0.006, 0.015, 0.015] },
                 bbox: [[0.0, 0.0, 0.0], [0.012, 0.03, 0.03]],
             },
             ImplicitRegion3D {
                 id: 3,
                 name: "bolt_hole".to_string(),
                 role: DomainRole::PassiveVoid,
-                sdf: Implicit3D::Cylinder {
-                    a: [0.006, 0.015, -0.005],
-                    b: [0.006, 0.015, 0.035],
-                    radius: 0.003,
-                },
+                sdf: Implicit3D::Cylinder { a: [0.006, 0.015, -0.005], b: [0.006, 0.015, 0.035], radius: 0.003 },
                 bbox: [[0.0, 0.0, 0.0], [0.012, 0.03, 0.03]],
             },
         ]);
@@ -3401,11 +2882,7 @@ fn run_custom_cad_3d_workflow(
             sdf: dom,
             bbox: [[0.0, 0.0, 0.0], [0.08, 0.03, 0.03]],
             volume_m3: 0.08 * 0.03 * 0.03,
-            part_names: vec![
-                "bracket_body".into(),
-                "fixed_mount".into(),
-                "bolt_hole".into(),
-            ],
+            part_names: vec!["bracket_body".into(), "fixed_mount".into(), "bolt_hole".into()],
         }
     };
 
@@ -3413,10 +2890,7 @@ fn run_custom_cad_3d_workflow(
         .max(cad.bbox[1][1] - cad.bbox[0][1])
         .max(cad.bbox[1][2] - cad.bbox[0][2])
         .max(0.02);
-    let mode_str = s_arg(a, "mode")
-        .unwrap_or("bspline")
-        .trim()
-        .to_ascii_lowercase();
+    let mode_str = s_arg(a, "mode").unwrap_or("bspline").trim().to_ascii_lowercase();
     let (param_mode, topopt_mode) = match mode_str.as_str() {
         "tpms" | "gyroid" => (
             CustomSolid3DParamMode::GradedTpmsInfill {
@@ -3448,19 +2922,11 @@ fn run_custom_cad_3d_workflow(
 
     let bc_spec = CustomSolid3DBcSpec {
         fixed_zones: vec![(
-            CustomSolid3DZone::PlaneSlice {
-                axis: 0,
-                coord: cad.bbox[0][0],
-                tol: 0.06 * span,
-            },
+            CustomSolid3DZone::PlaneSlice { axis: 0, coord: cad.bbox[0][0], tol: 0.06 * span },
             "Fixed Mount".into(),
         )],
         load_zones: vec![CustomSolid3DLoadZone {
-            zone: CustomSolid3DZone::PlaneSlice {
-                axis: 0,
-                coord: cad.bbox[1][0],
-                tol: 0.08 * span,
-            },
+            zone: CustomSolid3DZone::PlaneSlice { axis: 0, coord: cad.bbox[1][0], tol: 0.08 * span },
             force_n: [0.0, 0.0, -500.0],
             label: "Tip Load".into(),
         }],
@@ -3520,8 +2986,8 @@ fn run_custom_cad_3d_workflow(
     }
 
     if let Some((path, fmt)) = export_req {
-        let best = select_best_candidate(&res)
-            .ok_or_else(|| "custom_cad_3d produced no candidate to export".to_string())?;
+        let best =
+            select_best_candidate(&res).ok_or_else(|| "custom_cad_3d produced no candidate to export".to_string())?;
         let snap = best
             .snapshot
             .as_ref()
@@ -3531,43 +2997,24 @@ fn run_custom_cad_3d_workflow(
     Ok(out)
 }
 
-fn tool_run_topopt_workflow(
-    acc: Option<&dyn Access>,
-    a: &Json,
-    cancel: &AtomicBool,
-) -> Result<String, String> {
-    let wf = s_arg(a, "workflow")
-        .ok_or("'workflow' is required")?
-        .trim()
-        .to_ascii_lowercase();
+fn tool_run_topopt_workflow(acc: Option<&dyn Access>, a: &Json, cancel: &AtomicBool) -> Result<String, String> {
+    let wf = s_arg(a, "workflow").ok_or("'workflow' is required")?.trim().to_ascii_lowercase();
     let export_parsed = parse_workflow_export(a)?;
-    let export_req = export_parsed
-        .as_ref()
-        .map(|(p, f)| (p.as_path(), f.as_str()));
+    let export_req = export_parsed.as_ref().map(|(p, f)| (p.as_path(), f.as_str()));
 
     let res = match wf.as_str() {
-        "ipm_motor_wltc" => run_motor_workflow(
-            "ipm_motor_wltc",
-            MotorTopOptSpec::ev_150kw_hairpin_ipm(),
-            a,
-            export_req,
-            cancel,
-        )?,
-        "ipm_motor_prius" => run_motor_workflow(
-            "ipm_motor_prius",
-            MotorTopOptSpec::prius_2010_ipm(),
-            a,
-            export_req,
-            cancel,
-        )?,
+        "ipm_motor_wltc" => {
+            run_motor_workflow("ipm_motor_wltc", MotorTopOptSpec::ev_150kw_hairpin_ipm(), a, export_req, cancel)?
+        }
+        "ipm_motor_prius" => {
+            run_motor_workflow("ipm_motor_prius", MotorTopOptSpec::prius_2010_ipm(), a, export_req, cancel)?
+        }
         "gearbox_housing_3d" => run_gearbox_workflow(a, export_req, cancel)?,
         "tpms_panel_3d" => run_tpms_workflow(a, export_req, cancel)?,
         "structural_3d_stress_am" => {
             run_structural_3d_workflow("structural_3d_stress_am", true, a, export_req, cancel)?
         }
-        "bracket_3d_simp" => {
-            run_structural_3d_workflow("bracket_3d_simp", false, a, export_req, cancel)?
-        }
+        "bracket_3d_simp" => run_structural_3d_workflow("bracket_3d_simp", false, a, export_req, cancel)?,
         "fluid_cht_3d" => run_fluid_cht_3d_workflow(a, export_req, cancel)?,
         "custom_cad_3d" => run_custom_cad_3d_workflow(acc, a, export_req, cancel)?,
         "fluid_pipe_bend" => run_fluid_workflow("fluid_pipe_bend", false, a, export_req)?,
@@ -3595,20 +3042,15 @@ fn ensure_parent_dirs(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create output directory '{}': {e}",
-                parent.display()
-            )
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output directory '{}': {e}", parent.display()))?;
     }
     Ok(())
 }
 
 fn write_bytes_creating_parents(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ensure_parent_dirs(path)?;
-    std::fs::write(path, bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", path.display()))
+    std::fs::write(path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
 fn encode_surface_mesh_3d(
@@ -3636,11 +3078,7 @@ fn encode_surface_mesh_3d(
     }
 }
 
-fn export_gearbox_step(
-    params: &GearboxHousingParams,
-    out_path: &Path,
-    name: &str,
-) -> Result<Json, String> {
+fn export_gearbox_step(params: &GearboxHousingParams, out_path: &Path, name: &str) -> Result<Json, String> {
     ensure_parent_dirs(out_path)?;
     let mut host = gearbox_params_to_solidcraft_host(params, name)?;
     let path_str = out_path.to_string_lossy().to_string();
@@ -3670,31 +3108,16 @@ fn export_snapshot_geometry(
     match fmt {
         "dxf" | "svg" => {
             if snap.contours.is_empty() {
-                return Err(format!(
-                    "winning candidate for '{part_name}' contains no 2D contours for '{fmt}' export"
-                ));
+                return Err(format!("winning candidate for '{part_name}' contains no 2D contours for '{fmt}' export"));
             }
-            let all_contours: Vec<Contour2D> = snap
-                .contours
-                .iter()
-                .map(|c| Contour2D {
-                    points: c.pts.clone(),
-                    closed: c.closed,
-                })
-                .collect();
+            let all_contours: Vec<Contour2D> =
+                snap.contours.iter().map(|c| Contour2D { points: c.pts.clone(), closed: c.closed }).collect();
             let closed_count = all_contours.iter().filter(|c| c.closed).count();
             let text = if fmt == "dxf" {
                 let mut grouped: Vec<(String, Vec<Contour2D>)> = Vec::new();
                 for c in &snap.contours {
-                    let layer = if c.region.trim().is_empty() {
-                        part_name.to_string()
-                    } else {
-                        c.region.clone()
-                    };
-                    let c2 = Contour2D {
-                        points: c.pts.clone(),
-                        closed: c.closed,
-                    };
+                    let layer = if c.region.trim().is_empty() { part_name.to_string() } else { c.region.clone() };
+                    let c2 = Contour2D { points: c.pts.clone(), closed: c.closed };
                     if let Some((_, list)) = grouped.iter_mut().find(|(n, _)| n == &layer) {
                         list.push(c2);
                     } else {
@@ -3702,10 +3125,8 @@ fn export_snapshot_geometry(
                     }
                 }
                 if grouped.len() > 1 {
-                    let refs: Vec<(&str, &[Contour2D])> = grouped
-                        .iter()
-                        .map(|(n, cs)| (n.as_str(), cs.as_slice()))
-                        .collect();
+                    let refs: Vec<(&str, &[Contour2D])> =
+                        grouped.iter().map(|(n, cs)| (n.as_str(), cs.as_slice())).collect();
                     export_dxf_multi_2d(&refs, 1.0, 6)
                 } else {
                     export_dxf_2d(&all_contours, part_name)
@@ -3724,9 +3145,7 @@ fn export_snapshot_geometry(
         }
         "step" => {
             let is_true_3d = snap.extrusion_thickness_m.is_none() && snap.mesh_3d.is_some();
-            if is_true_3d
-                && let Some(mesh) = snapshot_to_surface_mesh_3d(snap)
-            {
+            if is_true_3d && let Some(mesh) = snapshot_to_surface_mesh_3d(snap) {
                 ensure_parent_dirs(out_path)?;
                 export_surface_mesh_3d_to_step(&mesh, out_path, part_name)?;
                 let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
@@ -3749,10 +3168,7 @@ fn export_snapshot_geometry(
                     .contours
                     .iter()
                     .filter(|c| c.closed && c.pts.len() >= 3 && c.region == pref)
-                    .map(|c| Contour2D {
-                        points: c.pts.clone(),
-                        closed: true,
-                    })
+                    .map(|c| Contour2D { points: c.pts.clone(), closed: true })
                     .collect();
             }
             if closed_contours.is_empty() {
@@ -3760,17 +3176,11 @@ fn export_snapshot_geometry(
                     .contours
                     .iter()
                     .filter(|c| c.closed && c.pts.len() >= 3)
-                    .map(|c| Contour2D {
-                        points: c.pts.clone(),
-                        closed: true,
-                    })
+                    .map(|c| Contour2D { points: c.pts.clone(), closed: true })
                     .collect();
             }
             if !closed_contours.is_empty() {
-                let thickness_m = snap
-                    .extrusion_thickness_m
-                    .unwrap_or(fallback_thickness_m)
-                    .max(1e-4);
+                let thickness_m = snap.extrusion_thickness_m.unwrap_or(fallback_thickness_m).max(1e-4);
                 ensure_parent_dirs(out_path)?;
                 export_contours_2d_to_step(&closed_contours, thickness_m, part_name, out_path)?;
                 let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
@@ -3805,11 +3215,10 @@ fn export_snapshot_geometry(
             }
         }
         "vtu" => {
-            let vf = snap.volume_field_3d.as_ref().ok_or_else(|| {
-                format!(
-                    "winning candidate for '{part_name}' has no 3D VolumeField3D for VTU export"
-                )
-            })?;
+            let vf = snap
+                .volume_field_3d
+                .as_ref()
+                .ok_or_else(|| format!("winning candidate for '{part_name}' has no 3D VolumeField3D for VTU export"))?;
             ensure_parent_dirs(out_path)?;
             export_volume_field_3d_vtu(vf, out_path)?;
             let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
@@ -3837,8 +3246,7 @@ fn export_snapshot_geometry(
                 ),
                 _ => ([182, 192, 204, 255], None),
             };
-            let bytes =
-                encode_surface_mesh_3d(&mesh, fmt, part_name, None, color, scalars)?;
+            let bytes = encode_surface_mesh_3d(&mesh, fmt, part_name, None, color, scalars)?;
             write_bytes_creating_parents(out_path, &bytes)?;
             let vol_m3 = mesh.volume();
             Ok(json!({
@@ -3866,9 +3274,7 @@ fn tool_export_implicit_cad(acc: Option<&dyn Access>, a: &Json) -> Result<String
         .ok_or("'format' is required (dxf | svg | stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb | step | vtu)")?
         .trim()
         .to_ascii_lowercase();
-    let out_path_str = s_arg(a, "output_path")
-        .ok_or("'output_path' is required")?
-        .trim();
+    let out_path_str = s_arg(a, "output_path").ok_or("'output_path' is required")?.trim();
     if out_path_str.is_empty() {
         return Err("'output_path' must not be empty".into());
     }
@@ -3903,9 +3309,7 @@ fn tool_export_implicit_cad(acc: Option<&dyn Access>, a: &Json) -> Result<String
         }
         ResolvedImplicit::Multi2D { multi, bbox, .. } => {
             let res = u_arg(a, "resolution")?.unwrap_or(96).clamp(8, 384);
-            let eff = multi
-                .to_effective_implicit(blend_k)
-                .ok_or("MultiRegionImplicit2D contains no solid regions")?;
+            let eff = multi.to_effective_implicit(blend_k).ok_or("MultiRegionImplicit2D contains no solid regions")?;
             export_2d_impl(
                 &eff,
                 Some(&multi),
@@ -3938,17 +3342,9 @@ fn tool_export_implicit_cad(acc: Option<&dyn Access>, a: &Json) -> Result<String
                 t0,
             )
         }
-        ResolvedImplicit::Multi3D {
-            multi,
-            bbox,
-            gearbox_params,
-            assembly_id,
-            ..
-        } => {
+        ResolvedImplicit::Multi3D { multi, bbox, gearbox_params, assembly_id, .. } => {
             let res = u_arg(a, "resolution")?.unwrap_or(48).clamp(6, 160);
-            let eff = multi
-                .to_effective_implicit(blend_k)
-                .ok_or("MultiRegionImplicit3D contains no solid regions")?;
+            let eff = multi.to_effective_implicit(blend_k).ok_or("MultiRegionImplicit3D contains no solid regions")?;
             export_3d_impl(
                 &eff,
                 bbox,
@@ -3967,7 +3363,6 @@ fn tool_export_implicit_cad(acc: Option<&dyn Access>, a: &Json) -> Result<String
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn export_2d_impl(
     eff: &Implicit2D,
     multi: Option<&MultiRegionImplicit2D>,
@@ -3999,17 +3394,9 @@ fn export_2d_impl(
                     let per_reg: Vec<(String, Vec<_>)> = m
                         .regions
                         .iter()
-                        .map(|r| {
-                            (
-                                r.name.clone(),
-                                extract_contours_2d(&r.sdf, bbox, res, res, 0.0, proj_iters),
-                            )
-                        })
+                        .map(|r| (r.name.clone(), extract_contours_2d(&r.sdf, bbox, res, res, 0.0, proj_iters)))
                         .collect();
-                    let refs: Vec<(&str, &[_])> = per_reg
-                        .iter()
-                        .map(|(n, cs)| (n.as_str(), cs.as_slice()))
-                        .collect();
+                    let refs: Vec<(&str, &[_])> = per_reg.iter().map(|(n, cs)| (n.as_str(), cs.as_slice())).collect();
                     export_dxf_multi_2d(&refs, scale, insunits)
                 } else if (scale - 1.0).abs() < 1e-12 {
                     export_dxf_2d(&contours, layer_name)
@@ -4099,14 +3486,7 @@ fn export_2d_impl(
             let watertight = mesh.is_watertight_manifold();
             let volume_m3 = mesh.volume();
             let surface_area_m2 = mesh.surface_area();
-            let bytes = encode_surface_mesh_3d(
-                &mesh,
-                fmt,
-                layer_name,
-                unit_str,
-                [182, 192, 204, 255],
-                None,
-            )?;
+            let bytes = encode_surface_mesh_3d(&mesh, fmt, layer_name, unit_str, [182, 192, 204, 255], None)?;
             write_bytes_creating_parents(out_path, &bytes)?;
             let out = json!({
                 "format": fmt,
@@ -4134,7 +3514,6 @@ fn export_2d_impl(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn export_3d_impl(
     eff: &Implicit3D,
     bbox: [V3; 2],
@@ -4159,14 +3538,7 @@ fn export_3d_impl(
             let volume_m3 = mesh.volume();
             let surface_area_m2 = mesh.surface_area();
 
-            let bytes = encode_surface_mesh_3d(
-                &mesh,
-                fmt,
-                layer_name,
-                unit_str,
-                [182, 192, 204, 255],
-                None,
-            )?;
+            let bytes = encode_surface_mesh_3d(&mesh, fmt, layer_name, unit_str, [182, 192, 204, 255], None)?;
             write_bytes_creating_parents(out_path, &bytes)?;
             let mut out = json!({
                 "format": fmt,
@@ -4269,19 +3641,14 @@ mod tests {
 
     #[test]
     fn defs_registers_four_tools_with_valid_schemas() {
-        let ds = defs();
-        let names: Vec<&str> = ds.iter().map(|d| d.name).collect();
+        let ds = entries();
+        let names: Vec<&str> = ds.iter().map(|d| d.def.name).collect();
         assert_eq!(
             names,
-            vec![
-                "define_implicit_geometry",
-                "check_implicit_dfm",
-                "run_topopt_workflow",
-                "export_implicit_cad",
-            ]
+            vec!["define_implicit_geometry", "check_implicit_dfm", "run_topopt_workflow", "export_implicit_cad",]
         );
         for d in &ds {
-            let mcp = d.mcp();
+            let mcp = d.def.mcp();
             assert!(mcp["inputSchema"]["properties"].is_object());
         }
     }
@@ -4289,19 +3656,11 @@ mod tests {
     #[test]
     fn define_and_dfm_presets_and_raw_sdf_roundtrip() {
         let cancel = AtomicBool::new(false);
-        for preset in [
-            "ipm_rotor_mmv",
-            "ipm_rotor_bspline",
-            "ribbed_gearbox_3d",
-            "tpms_gyroid_panel",
-        ] {
-            let out = call_standalone(
-                "define_implicit_geometry",
-                &json!({"preset": preset, "resolution": 16}),
-                &cancel,
-            )
-            .expect("handled")
-            .expect("preset ok");
+        for preset in ["ipm_rotor_mmv", "ipm_rotor_bspline", "ribbed_gearbox_3d", "tpms_gyroid_panel"] {
+            let out =
+                call_standalone("define_implicit_geometry", &json!({"preset": preset, "resolution": 16}), &cancel)
+                    .expect("handled")
+                    .expect("preset ok");
             let v: Json = serde_json::from_str(&out).expect("valid json");
             assert!(v["bbox_m"].is_array());
         }
@@ -4313,13 +3672,9 @@ mod tests {
             "inner_radius": 0.015,
             "outer_radius": 0.030
         });
-        let def_out = call_standalone(
-            "define_implicit_geometry",
-            &json!({"geometry": ann, "resolution": 48}),
-            &cancel,
-        )
-        .unwrap()
-        .unwrap();
+        let def_out = call_standalone("define_implicit_geometry", &json!({"geometry": ann, "resolution": 48}), &cancel)
+            .unwrap()
+            .unwrap();
         let def_v: Json = serde_json::from_str(&def_out).unwrap();
         assert_eq!(def_v["dim"], "2d");
         assert!(def_v["solid_area_m2"].as_f64().unwrap() > 0.0018);
@@ -4527,8 +3882,7 @@ mod tests {
     fn assembly_id_bridges_project_cad_to_define_dfm_and_export() {
         use super::super::tools::Local;
         use omp_cad::{
-            AssemblyAsset, CadFeatureKind, CadPart, DimValue, FeatureOp, PartInstance,
-            PhysicsRole, Transform3D,
+            AssemblyAsset, CadFeatureKind, CadPart, DimValue, FeatureOp, PartInstance, PhysicsRole, Transform3D,
         };
 
         let acc = Local::new();
@@ -4541,11 +3895,7 @@ mod tests {
                     "block",
                     CadFeatureKind::PrimitiveBox {
                         center: [0.0, 0.0, 0.0],
-                        size: [
-                            DimValue::Value(0.06),
-                            DimValue::Value(0.04),
-                            DimValue::Value(0.02),
-                        ],
+                        size: [DimValue::Value(0.06), DimValue::Value(0.04), DimValue::Value(0.02)],
                         op: FeatureOp::NewBody,
                     },
                 );
@@ -4566,8 +3916,8 @@ mod tests {
         .unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let def_out = call(
-            &acc,
+        let def_out = call_with_access(
+            Some(&acc),
             "define_implicit_geometry",
             &json!({"assembly_id": "BracketCad", "resolution": 16}),
             &cancel,
@@ -4578,8 +3928,8 @@ mod tests {
         assert_eq!(def_v["assembly_id"], "BracketCad");
         assert!(def_v["solid_volume_m3"].as_f64().unwrap() > 3.0e-5);
 
-        let dfm_out = call(
-            &acc,
+        let dfm_out = call_with_access(
+            Some(&acc),
             "check_implicit_dfm",
             &json!({
                 "assembly_id": "BracketCad",
@@ -4596,8 +3946,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join("omp_mcp_topopt_asm_export_test");
         let p_glb = dir.join("bracket.glb");
-        let exp_out = call(
-            &acc,
+        let exp_out = call_with_access(
+            Some(&acc),
             "export_implicit_cad",
             &json!({
                 "assembly_id": "BracketCad",

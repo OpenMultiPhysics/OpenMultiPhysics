@@ -59,7 +59,11 @@ pub fn display_affine(base_unit: &str, display_unit: &str) -> (f64, f64) {
 /// otherwise `base_unit` itself.
 pub fn shown_unit(base_unit: &str, display_unit: &str) -> String {
     let alts = omp::units::alternatives(base_unit);
-    if !display_unit.is_empty() && alts.contains(&display_unit) { display_unit.to_string() } else { base_unit.to_string() }
+    if !display_unit.is_empty() && alts.contains(&display_unit) {
+        display_unit.to_string()
+    } else {
+        base_unit.to_string()
+    }
 }
 
 /// Compact unit dropdown replacing the static unit label of an input. Offers
@@ -67,12 +71,16 @@ pub fn shown_unit(base_unit: &str, display_unit: &str) -> String {
 /// plain weak label. `display_unit` is the chosen unit, empty = the stored `base_unit` (choosing the
 /// stored unit clears it again). Returns true when the choice changed. Does not touch any value, so
 /// the caller keeps the stored value and only changes what it is shown as.
-pub fn unit_selector(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, base_unit: &str, display_unit: &mut String) -> bool {
+pub fn unit_selector(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    base_unit: &str,
+    display_unit: &mut String,
+) -> bool {
     let alts = omp::units::alternatives(base_unit);
     if alts.is_empty() {
         if !base_unit.is_empty() {
-            ui.label(RichText::new(base_unit).weak())
-                .on_hover_text(format!("Stored unit: {base_unit}"));
+            ui.label(RichText::new(base_unit).weak()).on_hover_text(format!("Stored unit: {base_unit}"));
         }
         return false;
     }
@@ -106,12 +114,25 @@ pub fn unit_selector(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt
 /// while `value` stays in `base_unit` (the attribute definition's unit). Offset units (°C, °F) are handled.
 /// Returns the DragValue response (`changed()` = the value changed); a unit switch only changes
 /// `display_unit`, so compare it before / after to persist it. `id_salt` must be unique per input.
-pub fn num_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut f64, base_unit: &str, display_unit: &mut String) -> egui::Response {
+pub fn num_with_unit(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut f64,
+    base_unit: &str,
+    display_unit: &mut String,
+) -> egui::Response {
     num_with_unit_speed(ui, id_salt, value, base_unit, display_unit, 1e-4)
 }
 
 /// [`num_with_unit`] with the minimum drag speed `min_speed` (in the stored unit, for values near 0).
-pub fn num_with_unit_speed(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, value: &mut f64, base_unit: &str, display_unit: &mut String, min_speed: f64) -> egui::Response {
+pub fn num_with_unit_speed(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut f64,
+    base_unit: &str,
+    display_unit: &mut String,
+    min_speed: f64,
+) -> egui::Response {
     let (a, b) = display_affine(base_unit, display_unit);
     let r = num_edit_aff_ms(ui, value, a, b, min_speed);
     unit_selector(ui, id_salt, base_unit, display_unit);
@@ -119,7 +140,13 @@ pub fn num_with_unit_speed(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + st
 }
 
 /// Three numeric inputs sharing one unit dropdown (see [`num_with_unit`]); true when a component changed.
-pub fn vec3_with_unit(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, v: &mut [f64; 3], base_unit: &str, display_unit: &mut String) -> bool {
+pub fn vec3_with_unit(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut [f64; 3],
+    base_unit: &str,
+    display_unit: &mut String,
+) -> bool {
     vec3_with_unit_help(ui, id_salt, v, base_unit, display_unit, "")
 }
 
@@ -152,10 +179,17 @@ pub(super) fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -
 /// Marks an absolute tolerance that uses its default: a weak "(default X)" tag while the value is the default
 /// (or 0 when `zero_is_default`, meaning "use the default"), otherwise a small reset button that restores
 /// it. `default` is the value restored; `default_text` names it. True when the reset changed the value.
-pub(super) fn abs_tol_tag(ui: &mut egui::Ui, v: &mut f64, default: f64, zero_is_default: bool, default_text: &str) -> bool {
+pub(super) fn abs_tol_tag(
+    ui: &mut egui::Ui,
+    v: &mut f64,
+    default: f64,
+    zero_is_default: bool,
+    default_text: &str,
+) -> bool {
     let is_default = *v == default || (zero_is_default && *v == 0.0);
     if is_default {
-        ui.label(RichText::new(format!("(default {default_text})")).small().weak()).on_hover_text("This value is the default of the solver; type another value to override it.");
+        ui.label(RichText::new(format!("(default {default_text})")).small().weak())
+            .on_hover_text("This value is the default of the solver; type another value to override it.");
         false
     } else if ui.small_button("reset").on_hover_text(format!("Back to the default {default_text}")).clicked() {
         *v = default;
@@ -172,7 +206,11 @@ pub(super) fn file_pick(ui: &mut egui::Ui, path: &mut String, desc: &str, ext: &
         let w = (ui.available_width() - 30.0).clamp(90.0, 220.0);
         let r = ui.add(egui::TextEdit::singleline(path).desired_width(w).hint_text("file path"));
         changed |= attach_help(r, tip).changed();
-        if ui.add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small()).on_hover_text("Browse for a file").clicked() {
+        if ui
+            .add(egui::Button::new(icons::atom_sized(ic::FOLDER_OPEN, 14.0)).small())
+            .on_hover_text("Browse for a file")
+            .clicked()
+        {
             let mut d = rfd::FileDialog::new();
             if !ext.is_empty() {
                 d = d.add_filter(desc, ext);
@@ -269,7 +307,14 @@ pub(super) fn expr_help(unit: &str) -> String {
     )
 }
 
-fn layout_expr(ui: &egui::Ui, t: &str, wrap: f32, ex: &ExprCtx, unit: &str, dark: bool) -> std::sync::Arc<egui::Galley> {
+fn layout_expr(
+    ui: &egui::Ui,
+    t: &str,
+    wrap: f32,
+    ex: &ExprCtx,
+    unit: &str,
+    dark: bool,
+) -> std::sync::Arc<egui::Galley> {
     use egui::text::{LayoutJob, TextFormat};
     let base = ui.visuals().text_color();
     let weak = ui.visuals().weak_text_color();
@@ -315,7 +360,14 @@ fn layout_expr(ui: &egui::Ui, t: &str, wrap: f32, ex: &ExprCtx, unit: &str, dark
 /// Input field for an attribute expression (`;` separates the components of a vector attribute). The text is
 /// colored by what it is (numbers, parameters, unknown names, functions, units), the outline and the tooltip
 /// by the verdict of the dimension check against `unit`, the attribute's unit. True when the text changed.
-pub(in crate::app) fn expr_edit(ui: &mut egui::Ui, text: &mut String, ex: &ExprCtx, unit: &str, width: f32, hint: &str) -> bool {
+pub(in crate::app) fn expr_edit(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    ex: &ExprCtx,
+    unit: &str,
+    width: f32,
+    hint: &str,
+) -> bool {
     expr_edit_help(ui, text, ex, unit, width, hint, "")
 }
 
@@ -332,10 +384,16 @@ pub(super) fn expr_edit_help(
     let dark = ui.visuals().dark_mode;
     let checks = ex.cases.check_attr(text, ex.case, unit);
     let worst = worst_verdict(&checks);
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| layout_expr(ui, buf.as_str(), wrap, ex, unit, dark);
+    let mut layouter =
+        |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| layout_expr(ui, buf.as_str(), wrap, ex, unit, dark);
     let resp = ui.add(egui::TextEdit::singleline(text).desired_width(width).hint_text(hint).layouter(&mut layouter));
     let oc = verdict_color(dark, worst);
-    ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, egui::Stroke::new(if worst == Verdict::Unchecked { 1.0 } else { 1.5 }, oc), egui::StrokeKind::Outside);
+    ui.painter().rect_stroke(
+        resp.rect.expand(1.0),
+        3.0,
+        egui::Stroke::new(if worst == Verdict::Unchecked { 1.0 } else { 1.5 }, oc),
+        egui::StrokeKind::Outside,
+    );
     let changed = resp.changed();
     resp.on_hover_ui(|ui| {
         ui.set_max_width(420.0);
@@ -391,7 +449,6 @@ pub(super) fn show_attr_expr_modal(
 }
 
 /// [`show_attr_expr_modal`] showing the attribute's `help` text inside the modal and on the input field.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn show_attr_expr_modal_help(
     ctx: &egui::Context,
     modal_key: &str,
@@ -476,18 +533,15 @@ pub(super) fn show_attr_expr_modal_help(
                 .corner_radius(theme::R_MD)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    let case_name = ex
-                        .cases
-                        .cases
-                        .get(ex.case)
-                        .map(|c| c.name.as_str())
-                        .unwrap_or("Case 1");
+                    let case_name = ex.cases.cases.get(ex.case).map(|c| c.name.as_str()).unwrap_or("Case 1");
                     ui.label(RichText::new(format!("Live preview ({case_name})")).small().strong());
                     for (i, c) in checks.iter().enumerate() {
                         let who = if checks.len() == 3 { ["x: ", "y: ", "z: "][i] } else { "" };
                         let col = verdict_color(dark, c.verdict);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("{who}{}", verdict_title(c.verdict))).small().strong().color(col));
+                            ui.label(
+                                RichText::new(format!("{who}{}", verdict_title(c.verdict))).small().strong().color(col),
+                            );
                             ui.label(RichText::new(&c.message).small());
                         });
                     }
@@ -511,20 +565,14 @@ pub(super) fn show_attr_expr_modal_help(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for p in &ex.cases.params {
-                        let val_str = ex
-                            .cases
-                            .value(&p.name, ex.case)
-                            .map(omp::model::fmt_sci)
-                            .unwrap_or_else(|| "…".into());
+                        let val_str =
+                            ex.cases.value(&p.name, ex.case).map(omp::model::fmt_sci).unwrap_or_else(|| "…".into());
                         let chip = if p.unit.trim().is_empty() || p.unit.trim() == "-" {
                             format!("{} ({val_str})", p.name)
                         } else {
                             format!("{} ({val_str} {})", p.name, p.unit.trim())
                         };
-                        if ui
-                            .small_button(chip)
-                            .on_hover_text(format!("Insert case parameter '{}'", p.name))
-                            .clicked()
+                        if ui.small_button(chip).on_hover_text(format!("Insert case parameter '{}'", p.name)).clicked()
                         {
                             insert_token(text, &p.name);
                             changed = true;
@@ -776,19 +824,13 @@ fn layout_meas_expr(ui: &egui::Ui, t: &str, wrap: f32, dark: bool) -> std::sync:
 /// Width-filling number input that shows `unit` as a suffix (Case Setup values); true when the value changed.
 pub(super) fn num_edit_unit_w(ui: &mut egui::Ui, v: &mut f64, unit: &str, width: f32) -> bool {
     let speed = (v.abs() * 0.01).max(1e-4);
-    let suffix = if !unit.trim().is_empty() && unit.trim() != "-" {
-        format!(" {}", unit.trim())
-    } else {
-        String::new()
-    };
+    let suffix =
+        if !unit.trim().is_empty() && unit.trim() != "-" { format!(" {}", unit.trim()) } else { String::new() };
     let w = (width - 4.0).max(40.0);
     ui.scope(|ui| {
         ui.style_mut().spacing.interact_size.x = w;
         numfield::bounded_drag(ui, v, f64::NEG_INFINITY, f64::INFINITY, |mut dv| {
-            dv = dv
-                .speed(speed)
-                .custom_formatter(|n, _| omp::model::fmt_sci(n))
-                .custom_parser(omp::model::parse_sci);
+            dv = dv.speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci);
             if !suffix.is_empty() {
                 dv = dv.suffix(suffix);
             }
@@ -807,7 +849,12 @@ pub(super) fn unit_edit(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::
 }
 
 /// Width-customizable variant of [`unit_edit`] for resizable table cells.
-pub(super) fn unit_edit_w(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, unit: &mut String, text_width: f32) -> bool {
+pub(super) fn unit_edit_w(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    unit: &mut String,
+    text_width: f32,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -869,7 +916,6 @@ impl FnExprs<'_, '_> {
 /// expression of case parameters (`fx` switches between the two). `y` fields are shown in the display
 /// unit map `(ya, yb)`; `funit` is the unit the field's expression is checked against; `help` is shown on
 /// hover over the field input. True when changed.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn fn_field(
     ui: &mut egui::Ui,
     key: Option<String>,
@@ -898,8 +944,7 @@ pub(super) fn fn_field(
                 *v = x;
             }
             if !funit.is_empty() {
-                ui.label(RichText::new(funit).weak())
-                    .on_hover_text(format!("Expected unit: {funit}"));
+                ui.label(RichText::new(funit).weak()).on_hover_text(format!("Expected unit: {funit}"));
             }
             if ui.small_button("#").on_hover_text("Use a fixed number").clicked() {
                 fx.map.remove(k);
@@ -909,7 +954,10 @@ pub(super) fn fn_field(
             let r = if y { num_edit_aff(ui, v, ya, yb) } else { num_edit_resp(ui, v) };
             changed |= attach_help(r, help).changed();
             if let (Some(k), Some(fx)) = (key.as_ref(), fx.as_mut())
-                && ui.small_button("fx").on_hover_text("Give this value as an expression of case parameters, e.g. 2*L + 5[mm]").clicked()
+                && ui
+                    .small_button("fx")
+                    .on_hover_text("Give this value as an expression of case parameters, e.g. 2*L + 5[mm]")
+                    .clicked()
             {
                 fx.map.insert(k.clone(), omp::model::fmt_sci(*v));
                 changed = true;
@@ -921,7 +969,8 @@ pub(super) fn fn_field(
 
 /// Moves the expressions of the table rows after row `removed` of function `base` (`"<attribute>.table."`) up.
 pub(super) fn shift_table_exprs(map: &mut BTreeMap<String, String>, base: &str, removed: usize) {
-    let old: Vec<(String, String)> = map.iter().filter(|(k, _)| k.starts_with(base)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let old: Vec<(String, String)> =
+        map.iter().filter(|(k, _)| k.starts_with(base)).map(|(k, v)| (k.clone(), v.clone())).collect();
     for (k, _) in &old {
         map.remove(k);
     }
@@ -957,24 +1006,16 @@ pub(super) fn apply_new_params(project: &mut Project, new_params: Vec<NewParam>)
             }
             NewParam::Num(n, v, unit, promote) => {
                 project.cases.add_param(&n, v);
-                let valid_unit = if !unit.is_empty() && omp::units::parse_unit(&unit).is_ok() {
-                    unit
-                } else {
-                    String::new()
-                };
+                let valid_unit =
+                    if !unit.is_empty() && omp::units::parse_unit(&unit).is_ok() { unit } else { String::new() };
                 if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == n)
                     && p.unit.is_empty()
                     && !valid_unit.is_empty()
                 {
                     p.unit = valid_unit.clone();
                 }
-                let case_unit = project
-                    .cases
-                    .params
-                    .iter()
-                    .find(|p| p.name == n)
-                    .map(|p| p.unit.clone())
-                    .unwrap_or(valid_unit);
+                let case_unit =
+                    project.cases.params.iter().find(|p| p.name == n).map(|p| p.unit.clone()).unwrap_or(valid_unit);
                 match promote {
                     OptPromote::CaseOnly => {}
                     OptPromote::DesignVar => {
@@ -1001,10 +1042,7 @@ pub(super) fn apply_new_params(project: &mut Project, new_params: Vec<NewParam>)
                             mc.vars.push(UncertainVar {
                                 param: n,
                                 unit: case_unit,
-                                dist: Distribution::Normal {
-                                    mean: v,
-                                    std: (0.05 * v.abs()).max(1e-3),
-                                },
+                                dist: Distribution::Normal { mean: v, std: (0.05 * v.abs()).max(1e-3) },
                             });
                         }
                     }

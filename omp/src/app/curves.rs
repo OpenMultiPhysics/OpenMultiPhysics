@@ -48,13 +48,8 @@ fn interp_curve(c: &Curve, xq: f64) -> Option<f64> {
     if c.x.is_empty() || c.x.len() != c.y.len() {
         return None;
     }
-    let mut pairs: Vec<(f64, f64)> = c
-        .x
-        .iter()
-        .copied()
-        .zip(c.y.iter().copied())
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .collect();
+    let mut pairs: Vec<(f64, f64)> =
+        c.x.iter().copied().zip(c.y.iter().copied()).filter(|(x, y)| x.is_finite() && y.is_finite()).collect();
     if pairs.is_empty() {
         return None;
     }
@@ -117,7 +112,11 @@ fn compute_snm(c_a: &Curve, c_b: &Curve) -> Option<(f64, f64, [f64; 2], f64, [f6
         Some(pts[i - 1].1 + t * (pts[i].1 - pts[i - 1].1))
     };
     let u_lo = u_a.iter().copied().fold(f64::INFINITY, f64::min).max(u_b.iter().copied().fold(f64::INFINITY, f64::min));
-    let u_hi = u_a.iter().copied().fold(f64::NEG_INFINITY, f64::max).min(u_b.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let u_hi = u_a
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        .min(u_b.iter().copied().fold(f64::NEG_INFINITY, f64::max));
     if u_hi <= u_lo {
         return None;
     }
@@ -167,11 +166,7 @@ fn compute_snm(c_a: &Curve, c_b: &Curve) -> Option<(f64, f64, [f64; 2], f64, [f6
             best_r_sq = [x_c - 0.5 * side, y_c - 0.5 * side];
         }
     }
-    let snm = if best_l > 0.0 && best_r > 0.0 {
-        best_l.min(best_r)
-    } else {
-        best_l.max(best_r)
-    };
+    let snm = if best_l > 0.0 && best_r > 0.0 { best_l.min(best_r) } else { best_l.max(best_r) };
     (snm > 0.0).then_some((snm, best_l, best_l_sq, best_r, best_r_sq))
 }
 
@@ -182,12 +177,24 @@ fn snm_fingerprint(ca: &Curve, cb: &Curve) -> u64 {
         c.name.hash(&mut h);
         c.x.len().hash(&mut h);
         c.y.len().hash(&mut h);
-        if let Some(&v) = c.x.first() { v.to_bits().hash(&mut h); }
-        if let Some(&v) = c.x.last() { v.to_bits().hash(&mut h); }
-        if let Some(&v) = c.x.get(c.x.len() / 2) { v.to_bits().hash(&mut h); }
-        if let Some(&v) = c.y.first() { v.to_bits().hash(&mut h); }
-        if let Some(&v) = c.y.last() { v.to_bits().hash(&mut h); }
-        if let Some(&v) = c.y.get(c.y.len() / 2) { v.to_bits().hash(&mut h); }
+        if let Some(&v) = c.x.first() {
+            v.to_bits().hash(&mut h);
+        }
+        if let Some(&v) = c.x.last() {
+            v.to_bits().hash(&mut h);
+        }
+        if let Some(&v) = c.x.get(c.x.len() / 2) {
+            v.to_bits().hash(&mut h);
+        }
+        if let Some(&v) = c.y.first() {
+            v.to_bits().hash(&mut h);
+        }
+        if let Some(&v) = c.y.last() {
+            v.to_bits().hash(&mut h);
+        }
+        if let Some(&v) = c.y.get(c.y.len() / 2) {
+            v.to_bits().hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -263,12 +270,14 @@ impl CurveView {
                     }
                 }
                 for (base, unit) in bases {
-                    let members: Vec<_> = items.iter().filter(|a| family_base(a.1).0 == base && a.2 == unit).copied().collect();
+                    let members: Vec<_> =
+                        items.iter().filter(|a| family_base(a.1).0 == base && a.2 == unit).copied().collect();
                     if members.len() == 1 && family_base(members[0].1).1.is_none() {
                         let a = members[0];
                         let k = (a.0.to_string(), a.1.to_string());
                         let mut on = sel.contains(&k);
-                        let lbl = if a.2.is_empty() || a.2 == "-" { a.1.to_string() } else { format!("{} [{}]", a.1, a.2) };
+                        let lbl =
+                            if a.2.is_empty() || a.2 == "-" { a.1.to_string() } else { format!("{} [{}]", a.1, a.2) };
                         if ui.checkbox(&mut on, lbl).changed() {
                             if on {
                                 sel.insert(k);
@@ -277,7 +286,8 @@ impl CurveView {
                             }
                         }
                     } else {
-                        let m_sel = members.iter().filter(|a| sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
+                        let m_sel =
+                            members.iter().filter(|a| sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
                         let mut fam_on = m_sel == members.len();
                         ui.horizontal(|ui| {
                             if ui.checkbox(&mut fam_on, "").changed() {
@@ -342,7 +352,8 @@ impl CurveView {
             }
         }
         let f = self.filter.to_lowercase();
-        let hit = |a: &(&str, &str, &str)| f.is_empty() || a.0.to_lowercase().contains(&f) || a.1.to_lowercase().contains(&f);
+        let hit =
+            |a: &(&str, &str, &str)| f.is_empty() || a.0.to_lowercase().contains(&f) || a.1.to_lowercase().contains(&f);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Curves").strong());
             if ui.small_button("all").on_hover_text("Select every curve matching the filter").clicked() {
@@ -373,7 +384,11 @@ impl CurveView {
             Self::render_curve_groups(ui, &mut self.sel, &comps, &nz, "curve_");
             if !zr.is_empty() {
                 let z_nsel = zr.iter().filter(|a| self.sel.contains(&(a.0.to_string(), a.1.to_string()))).count();
-                let z_title = if z_nsel > 0 { format!("Zero value  ({z_nsel}/{})", zr.len()) } else { format!("Zero value  ({})", zr.len()) };
+                let z_title = if z_nsel > 0 {
+                    format!("Zero value  ({z_nsel}/{})", zr.len())
+                } else {
+                    format!("Zero value  ({})", zr.len())
+                };
                 ui.add_space(4.0);
                 let resp = egui::CollapsingHeader::new(RichText::new(z_title).strong().weak())
                     .id_salt("curve_zero_value")
@@ -401,21 +416,16 @@ impl CurveView {
                 .any(|(_, r)| r.curves.iter().any(|c| c.x_unit == "V" && c.unit == "V"));
         if has_vtc {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.butterfly, "Butterfly / SNM overlay")
-                    .on_hover_text("Plot VTC alongside its mirrored curve V_1(V_2) & V_2(V_1) and compute Static Noise Margin");
+                ui.checkbox(&mut self.butterfly, "Butterfly / SNM overlay").on_hover_text(
+                    "Plot VTC alongside its mirrored curve V_1(V_2) & V_2(V_1) and compute Static Noise Margin",
+                );
             });
         }
         if has_vtc && self.butterfly {
             self.show_butterfly(ui, results, case_on, reset);
         }
         let on = |c: &Curve| self.sel.contains(&key(c));
-        if !results
-            .iter()
-            .enumerate()
-            .filter(|(ci, _)| enabled(*ci))
-            .flat_map(|(_, r)| r.curves.iter())
-            .any(on)
-        {
+        if !results.iter().enumerate().filter(|(ci, _)| enabled(*ci)).flat_map(|(_, r)| r.curves.iter()).any(on) {
             ui.label(RichText::new("Select curves in the tree on the left.").weak());
             return;
         }
@@ -456,25 +466,36 @@ impl CurveView {
             for (xn, xu, unit) in &groups {
                 let gk = format!("{xn}|{xu}|{unit}");
                 // units shown on the axes (click the axis chip to change; "-" = dimensionless)
-                let (xnat, ynat) = (if xu == "-" { "" } else { xu.as_str() }, if unit == "-" { "" } else { unit.as_str() });
+                let (xnat, ynat) =
+                    (if xu == "-" { "" } else { xu.as_str() }, if unit == "-" { "" } else { unit.as_str() });
                 let (xs, ys) = (UnitSel::get(&ctx, xnat), UnitSel::get(&ctx, ynat));
                 let (mut lx, mut ly) = self.log.get(&gk).copied().unwrap_or((false, false));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if unit == "-" { "dimensionless".to_string() } else { ys.shown.clone() }).strong());
+                    ui.label(
+                        RichText::new(if unit == "-" { "dimensionless".to_string() } else { ys.shown.clone() })
+                            .strong(),
+                    );
                     ui.checkbox(&mut lx, "log x");
                     ui.checkbox(&mut ly, "log y");
                 });
                 self.log.insert(gk.clone(), (lx, ly));
-                let mut plot = viewkit::with_legend(ui, viewkit::plot(("curve", &gk, xu, &xs.shown, &ys.shown, lx, ly)).height(h));
+                let mut plot =
+                    viewkit::with_legend(ui, viewkit::plot(("curve", &gk, xu, &xs.shown, &ys.shown, lx, ly)).height(h));
                 if reset {
                     plot = plot.reset();
                 }
-                let spacer = |i: egui_plot::GridInput| if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] };
+                let spacer = |i: egui_plot::GridInput| {
+                    if i.bounds.1 - i.bounds.0 < 3.0 { [0.1, 0.5, 1.0] } else { [1.0, 2.0, 10.0] }
+                };
                 if lx {
-                    plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).x_axis_formatter(|m, _| log_label(m.value));
+                    plot = plot
+                        .x_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
+                        .x_axis_formatter(|m, _| log_label(m.value));
                 }
                 if ly {
-                    plot = plot.y_grid_spacer(egui_plot::uniform_grid_spacer(spacer)).y_axis_formatter(|m, _| log_label(m.value));
+                    plot = plot
+                        .y_grid_spacer(egui_plot::uniform_grid_spacer(spacer))
+                        .y_axis_formatter(|m, _| log_label(m.value));
                 }
                 let resp = plot.show(ui, |pu| {
                     let mut hv = Hover::begin_scaled(pu, None, [!lx, !ly]);
@@ -483,7 +504,9 @@ impl CurveView {
                         if !enabled(ci) {
                             continue;
                         }
-                        for c in r.curves.iter().filter(|c| &c.x_name == xn && &c.x_unit == xu && &c.unit == unit && on(c)) {
+                        for c in
+                            r.curves.iter().filter(|c| &c.x_name == xn && &c.x_unit == xu && &c.unit == unit && on(c))
+                        {
                             let k = key(c);
                             if !seen.contains(&k) {
                                 seen.push(k.clone());
@@ -491,17 +514,22 @@ impl CurveView {
                             let idx = seen.iter().position(|s| *s == k).unwrap_or(0);
                             let tx = |v: f64| if lx { v.log10() } else { v };
                             let ty = |v: f64| if ly { v.log10() } else { v };
-                            let pts: Vec<[f64; 2]> = c
-                                .x
-                                .iter()
-                                .zip(&c.y)
-                                .filter_map(|(x, y)| {
-                                    let (xv, yv) = (xs.v(*x), ys.v(*y));
-                                    (xv.is_finite() && yv.is_finite() && (!lx || xv > 0.0) && (!ly || yv > 0.0)).then(|| [tx(xv), ty(yv)])
-                                })
-                                .collect();
-                            let label = if ncases > 1 { format!("{}: {} — {}", c.comp, c.name, r.case_name) } else { format!("{}: {}", c.comp, c.name) };
-                            let col = if ncases > 1 { theme::series_line(ci, dark) } else { theme::series_line(idx, dark) };
+                            let pts: Vec<[f64; 2]> =
+                                c.x.iter()
+                                    .zip(&c.y)
+                                    .filter_map(|(x, y)| {
+                                        let (xv, yv) = (xs.v(*x), ys.v(*y));
+                                        (xv.is_finite() && yv.is_finite() && (!lx || xv > 0.0) && (!ly || yv > 0.0))
+                                            .then(|| [tx(xv), ty(yv)])
+                                    })
+                                    .collect();
+                            let label = if ncases > 1 {
+                                format!("{}: {} — {}", c.comp, c.name, r.case_name)
+                            } else {
+                                format!("{}: {}", c.comp, c.name)
+                            };
+                            let col =
+                                if ncases > 1 { theme::series_line(ci, dark) } else { theme::series_line(idx, dark) };
                             if pts.len() == 1 {
                                 pu.points(Points::new(label, pts).radius(4.0).color(col));
                             } else {
@@ -521,9 +549,25 @@ impl CurveView {
                     hv
                 });
                 let (ux, uy) = (lx, ly);
-                resp.inner.paint_with(ui, &resp.transform, xn, &xs.shown, &move |x| if ux { 10f64.powf(x) } else { x }, &move |y| if uy { 10f64.powf(y) } else { y });
-                let (xname, yname) = (if lx { format!("{xn} (log scale)") } else { xn.clone() }, if ly { "log scale".to_string() } else { String::new() });
-                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((xname.as_str(), xnat)), Some((yname.as_str(), ynat)));
+                resp.inner.paint_with(
+                    ui,
+                    &resp.transform,
+                    xn,
+                    &xs.shown,
+                    &move |x| if ux { 10f64.powf(x) } else { x },
+                    &move |y| if uy { 10f64.powf(y) } else { y },
+                );
+                let (xname, yname) = (
+                    if lx { format!("{xn} (log scale)") } else { xn.clone() },
+                    if ly { "log scale".to_string() } else { String::new() },
+                );
+                viewkit::axis_chips(
+                    ui,
+                    &resp.response,
+                    &resp.transform,
+                    Some((xname.as_str(), xnat)),
+                    Some((yname.as_str(), ynat)),
+                );
                 ui.add_space(10.0);
             }
         });
@@ -556,21 +600,28 @@ impl CurveView {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label("VTC A:");
-            egui::ComboBox::from_id_salt("snm_a").selected_text(label_of(&self.snm_curve_a)).width(160.0).show_ui(ui, |ui| {
-                for c in &v_curves {
-                    let k = key(c);
-                    ui.selectable_value(&mut self.snm_curve_a, Some(k), format!("{}: {}", c.comp, c.name));
-                }
-            });
+            egui::ComboBox::from_id_salt("snm_a").selected_text(label_of(&self.snm_curve_a)).width(160.0).show_ui(
+                ui,
+                |ui| {
+                    for c in &v_curves {
+                        let k = key(c);
+                        ui.selectable_value(&mut self.snm_curve_a, Some(k), format!("{}: {}", c.comp, c.name));
+                    }
+                },
+            );
             ui.label("VTC B (mirrored):");
-            egui::ComboBox::from_id_salt("snm_b").selected_text(label_of(&self.snm_curve_b)).width(160.0).show_ui(ui, |ui| {
-                for c in &v_curves {
-                    let k = key(c);
-                    ui.selectable_value(&mut self.snm_curve_b, Some(k), format!("{}: {}", c.comp, c.name));
-                }
-            });
+            egui::ComboBox::from_id_salt("snm_b").selected_text(label_of(&self.snm_curve_b)).width(160.0).show_ui(
+                ui,
+                |ui| {
+                    for c in &v_curves {
+                        let k = key(c);
+                        ui.selectable_value(&mut self.snm_curve_b, Some(k), format!("{}: {}", c.comp, c.name));
+                    }
+                },
+            );
         });
-        let find = |k: &Option<(String, String)>| k.as_ref().and_then(|k| v_curves.iter().find(|c| key(c) == *k).copied());
+        let find =
+            |k: &Option<(String, String)>| k.as_ref().and_then(|k| v_curves.iter().find(|c| key(c) == *k).copied());
         if let (Some(ca), Some(cb)) = (find(&self.snm_curve_a), find(&self.snm_curve_b)) {
             let dark = ui.visuals().dark_mode;
             let fp = snm_fingerprint(ca, cb);
@@ -596,16 +647,49 @@ impl CurveView {
                 );
             }
             let vs = UnitSel::get(ui.ctx(), "V");
-            let mut plot = viewkit::with_legend(ui, viewkit::plot(("butterfly", &ca.comp, &ca.name, &cb.comp, &cb.name, &vs.shown)).height(240.0).data_aspect(1.0));
+            let mut plot = viewkit::with_legend(
+                ui,
+                viewkit::plot(("butterfly", &ca.comp, &ca.name, &cb.comp, &cb.name, &vs.shown))
+                    .height(240.0)
+                    .data_aspect(1.0),
+            );
             if reset {
                 plot = plot.reset();
             }
             let resp = plot.show(ui, |pu| {
                 let mut hv = Hover::begin(pu, None);
-                let pts_a: Vec<[f64; 2]> = ca.x.iter().copied().zip(ca.y.iter().copied()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [vs.v(x), vs.v(y)]).collect();
-                let pts_b: Vec<[f64; 2]> = cb.y.iter().copied().zip(cb.x.iter().copied()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [vs.v(x), vs.v(y)]).collect();
-                hv.line(pu, format!("{}: {}", ca.comp, ca.name), theme::series_line(0, dark), 2.0, LineStyle::Solid, &vs.shown, pts_a);
-                hv.line(pu, format!("{}: {} (mirrored)", cb.comp, cb.name), theme::series_line(1, dark), 2.0, LineStyle::Solid, &vs.shown, pts_b);
+                let pts_a: Vec<[f64; 2]> =
+                    ca.x.iter()
+                        .copied()
+                        .zip(ca.y.iter().copied())
+                        .filter(|(x, y)| x.is_finite() && y.is_finite())
+                        .map(|(x, y)| [vs.v(x), vs.v(y)])
+                        .collect();
+                let pts_b: Vec<[f64; 2]> =
+                    cb.y.iter()
+                        .copied()
+                        .zip(cb.x.iter().copied())
+                        .filter(|(x, y)| x.is_finite() && y.is_finite())
+                        .map(|(x, y)| [vs.v(x), vs.v(y)])
+                        .collect();
+                hv.line(
+                    pu,
+                    format!("{}: {}", ca.comp, ca.name),
+                    theme::series_line(0, dark),
+                    2.0,
+                    LineStyle::Solid,
+                    &vs.shown,
+                    pts_a,
+                );
+                hv.line(
+                    pu,
+                    format!("{}: {} (mirrored)", cb.comp, cb.name),
+                    theme::series_line(1, dark),
+                    2.0,
+                    LineStyle::Solid,
+                    &vs.shown,
+                    pts_b,
+                );
                 if let Some((_, best_l, sq_l, best_r, sq_r)) = snm {
                     for (idx, (side, sq)) in [(best_l, sq_l), (best_r, sq_r)].into_iter().enumerate() {
                         if side <= 0.0 {
@@ -616,11 +700,14 @@ impl CurveView {
                         let s = vs.a * side;
                         let poly = vec![[x0, y0], [x0 + s, y0], [x0 + s, y0 + s], [x0, y0 + s], [x0, y0]];
                         pu.line(
-                            egui_plot::Line::new(if idx == 0 { "SNM square" } else { "" }, egui_plot::PlotPoints::from(poly))
-                                .color(theme::success(dark))
-                                .style(LineStyle::dashed_dense())
-                                .width(1.6)
-                                .allow_hover(false),
+                            egui_plot::Line::new(
+                                if idx == 0 { "SNM square" } else { "" },
+                                egui_plot::PlotPoints::from(poly),
+                            )
+                            .color(theme::success(dark))
+                            .style(LineStyle::dashed_dense())
+                            .width(1.6)
+                            .allow_hover(false),
                         );
                     }
                 }

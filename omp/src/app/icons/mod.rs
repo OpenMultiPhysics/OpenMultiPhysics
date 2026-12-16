@@ -37,7 +37,11 @@ const MISSING: Icon = Icon("missing");
 
 fn draw(icon: Icon) -> Pen {
     let mut p = Pen::new();
-    if !(ui::draw(icon.0, &mut p) || views::draw(icon.0, &mut p) || comp_mech::draw(icon.0, &mut p) || comp_phys::draw(icon.0, &mut p)) {
+    if !(ui::draw(icon.0, &mut p)
+        || views::draw(icon.0, &mut p)
+        || comp_mech::draw(icon.0, &mut p)
+        || comp_phys::draw(icon.0, &mut p))
+    {
         debug_assert!(icon == MISSING || cfg!(test), "icon {:?} is not drawn by any module", icon.0);
         p = Pen::new();
         p.rect(4.0, 4.0, 20.0, 20.0, 3.0);
@@ -263,7 +267,10 @@ mod tests {
                     assert!(pts.len() >= 3, "{name} op#{idx} fill has fewer than 3 vertices");
                     let hw = 0.25;
                     for pt in pts {
-                        assert!(pt[0].is_finite() && pt[1].is_finite(), "{name} op#{idx} has non-finite fill point {pt:?}");
+                        assert!(
+                            pt[0].is_finite() && pt[1].is_finite(),
+                            "{name} op#{idx} has non-finite fill point {pt:?}"
+                        );
                         assert!(
                             pt[0] - hw >= MIN && pt[0] + hw <= MAX && pt[1] - hw >= MIN && pt[1] + hw <= MAX,
                             "{name} op#{idx} fill point {pt:?} exceeds [{MIN}, {MAX}]"
@@ -291,14 +298,28 @@ mod tests {
         for set in [ui::ALL, views::ALL, comp_mech::ALL, comp_phys::ALL] {
             for i in set {
                 let mut p = Pen::new();
-                assert!(ui::draw(i.0, &mut p) || views::draw(i.0, &mut p) || comp_mech::draw(i.0, &mut p) || comp_phys::draw(i.0, &mut p), "{:?} not drawn", i.0);
+                assert!(
+                    ui::draw(i.0, &mut p)
+                        || views::draw(i.0, &mut p)
+                        || comp_mech::draw(i.0, &mut p)
+                        || comp_phys::draw(i.0, &mut p),
+                    "{:?} not drawn",
+                    i.0
+                );
                 assert!(!p.ops.is_empty(), "{:?} draws nothing", i.0);
             }
         }
         for table in [comp_mech::BY_KIND, comp_phys::BY_KIND] {
             for (kind_name, icon) in table {
                 let mut p = Pen::new();
-                assert!(ui::draw(icon.0, &mut p) || views::draw(icon.0, &mut p) || comp_mech::draw(icon.0, &mut p) || comp_phys::draw(icon.0, &mut p), "kind {kind_name} -> {:?} not drawn", icon.0);
+                assert!(
+                    ui::draw(icon.0, &mut p)
+                        || views::draw(icon.0, &mut p)
+                        || comp_mech::draw(icon.0, &mut p)
+                        || comp_phys::draw(icon.0, &mut p),
+                    "kind {kind_name} -> {:?} not drawn",
+                    icon.0
+                );
                 assert!(!p.ops.is_empty(), "kind {kind_name} -> {:?} draws nothing", icon.0);
             }
         }

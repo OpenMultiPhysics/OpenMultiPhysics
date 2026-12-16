@@ -14,8 +14,13 @@
 
 use super::icons;
 use super::theme;
-use super::viewkit::{self, along, arrow, fmt2, fmt_unit, max_abs, mix, phasor_text, poly_dist, poly_len, rot, tip, Cam, ColorScaleCfg, EeCache, EeRow, FreqCurve, Hover, Phasor, QSel, Qty, StatRow, Trace, UnitSel};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
+use super::viewkit::{
+    self, Cam, ColorScaleCfg, EeCache, EeRow, FreqCurve, Hover, Phasor, QSel, Qty, StatRow, Trace, UnitSel, along,
+    arrow, fmt_unit, fmt2, max_abs, mix, phasor_text, poly_dist, poly_len, rot, tip,
+};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
+};
 use egui_plot::LineStyle;
 use omp::circuit::viz::{CircGeo, CircuitViz, CompSt};
 use omp::run::CaseResult;
@@ -135,7 +140,15 @@ fn has_digital_logic(c: &CircuitViz) -> bool {
         || c.layout.comps.iter().any(|g| {
             matches!(
                 g.kind.as_str(),
-                "el_gate" | "el_dff" | "el_dlatch" | "el_comparator" | "el_schmitt" | "el_clock" | "el_pattern" | "el_adc" | "el_dac"
+                "el_gate"
+                    | "el_dff"
+                    | "el_dlatch"
+                    | "el_comparator"
+                    | "el_schmitt"
+                    | "el_clock"
+                    | "el_pattern"
+                    | "el_adc"
+                    | "el_dac"
             )
         })
 }
@@ -172,8 +185,14 @@ fn comp_st_x_qtys(kind: &str) -> Vec<Qty> {
         "el_pv" => vec![Qty::new("x:0", "irradiance", "W/m²")],
         "el_peltier" => vec![Qty::new("x:0", "cooling power Q_c", "W"), Qty::new("x:1", "heat rejected Q_h", "W")],
         "el_opamp" => vec![Qty::new("x:0", "internal pole v1_op", "V")],
-        "el_saturable_inductor" => vec![Qty::new("x:0", "flux linkage ψ_op", "Wb"), Qty::new("x:1", "differential inductance L_d", "H")],
-        "el_solenoid" => vec![Qty::new("x:0", "displacement", "m"), Qty::new("x:1", "velocity", "m/s"), Qty::new("x:2", "force", "N")],
+        "el_saturable_inductor" => {
+            vec![Qty::new("x:0", "flux linkage ψ_op", "Wb"), Qty::new("x:1", "differential inductance L_d", "H")]
+        }
+        "el_solenoid" => vec![
+            Qty::new("x:0", "displacement", "m"),
+            Qty::new("x:1", "velocity", "m/s"),
+            Qty::new("x:2", "force", "N"),
+        ],
         "el_adc" => vec![Qty::new("x:0", "code", "-").primary(), Qty::new("x:1", "output", "-")],
         "el_dac" => vec![Qty::new("x:0", "code", "-").primary(), Qty::new("x:1", "target voltage", "V")],
         "el_dff" => vec![Qty::new("x:0", "violations", "-")],
@@ -219,7 +238,9 @@ fn is_redundant_channel(kind: &str, ch_name: &str, has_temp: bool) -> bool {
     if !ctrl && matches!(ch_name, "voltage" | "current" | "power") {
         return true;
     }
-    if has_temp && matches!(ch_name, "Tj" | "temperature" | "cell temperature" | "winding temperature" | "coil temperature") {
+    if has_temp
+        && matches!(ch_name, "Tj" | "temperature" | "cell temperature" | "winding temperature" | "coil temperature")
+    {
         return true;
     }
     if machine && matches!(ch_name, "speed" | "speed (rpm)" | "electromagnetic torque" | "torque") {
@@ -233,11 +254,23 @@ fn is_redundant_channel(kind: &str, ch_name: &str, has_temp: bool) -> bool {
         "el_adc" | "el_dac" => ch_name == "code",
         "el_dff" => ch_name == "violations",
         "el_solenoid" => matches!(ch_name, "displacement" | "velocity" | "force"),
-        "el_foc" => matches!(ch_name, "speed reference" | "torque reference" | "id reference" | "iq reference" | "id" | "iq" | "vd command" | "vq command"),
+        "el_foc" => matches!(
+            ch_name,
+            "speed reference"
+                | "torque reference"
+                | "id reference"
+                | "iq reference"
+                | "id"
+                | "iq"
+                | "vd command"
+                | "vq command"
+        ),
         "el_vhz" => matches!(ch_name, "stator frequency" | "voltage amplitude"),
         "el_dc_ctrl" => matches!(ch_name, "speed reference" | "current reference" | "voltage command"),
         "el_afe_ctrl" => matches!(ch_name, "DC voltage reference" | "id reference" | "iq reference" | "active power"),
-        "el_dab_ctrl" => matches!(ch_name, "voltage reference" | "output voltage" | "phase shift" | "output current command"),
+        "el_dab_ctrl" => {
+            matches!(ch_name, "voltage reference" | "output voltage" | "phase shift" | "output current command")
+        }
         _ => false,
     }
 }
@@ -256,7 +289,11 @@ fn qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
     }
     if conv && let Some(st) = circ.frames.first().and_then(|f| f.c.get(ci)) {
         for k in 0..st.x.len() / 3 {
-            let q = Qty::new(format!("duty{k}"), if st.x.len() > 3 { format!("duty ratio leg {}", k + 1) } else { "duty ratio".to_string() }, "-");
+            let q = Qty::new(
+                format!("duty{k}"),
+                if st.x.len() > 3 { format!("duty ratio leg {}", k + 1) } else { "duty ratio".to_string() },
+                "-",
+            );
             out.push(if k < 2 { q.primary() } else { q });
         }
     }
@@ -349,7 +386,9 @@ fn ac_qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
 
 /// Time (or DC sweep) series `[x, value]` of a quantity of [`qtys`].
 fn series(r: &CaseResult, circ: &CircuitViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
-    let st = |f: &dyn Fn(&CompSt) -> Option<f64>| -> Vec<[f64; 2]> { circ.frames.iter().filter_map(|fr| fr.c.get(ci).and_then(f).map(|v| [fr.t, v])).collect() };
+    let st = |f: &dyn Fn(&CompSt) -> Option<f64>| -> Vec<[f64; 2]> {
+        circ.frames.iter().filter_map(|fr| fr.c.get(ci).and_then(f).map(|v| [fr.t, v])).collect()
+    };
     match key {
         "v" => st(&|s| Some(s.v as f64)),
         "i" => st(&|s| Some(s.i as f64)),
@@ -417,11 +456,8 @@ fn ac_series(r: &CaseResult, circ: &CircuitViz, ci: usize, key: &str) -> Vec<[f6
         } else {
             String::new()
         };
-        let ph_sp = if ph_name.is_empty() {
-            None
-        } else {
-            r.spectra.iter().find(|s| s.comp == sp.comp && s.name == ph_name)
-        };
+        let ph_sp =
+            if ph_name.is_empty() { None } else { r.spectra.iter().find(|s| s.comp == sp.comp && s.name == ph_name) };
         return circ
             .ac
             .iter()
@@ -475,7 +511,10 @@ struct Draw {
 }
 
 fn comp_main_node_v(g: &CircGeo, d: &Draw, pin: usize) -> f32 {
-    g.pins.get(pin).map(|p| if p.node >= 0 { d.v.get(p.node as usize).copied().unwrap_or(0.0) } else { 0.0 }).unwrap_or(0.0)
+    g.pins
+        .get(pin)
+        .map(|p| if p.node >= 0 { d.v.get(p.node as usize).copied().unwrap_or(0.0) } else { 0.0 })
+        .unwrap_or(0.0)
 }
 
 impl CircuitView {
@@ -506,7 +545,16 @@ impl CircuitView {
                 }
                 let dt = (f.t - c.frames[k - 1].t).abs() as f32;
                 let prev = &c.frames[k - 1];
-                let row: Vec<f32> = (0..nw).map(|w| ph[k - 1][w] + DOT_TRAVEL * 0.5 * (a(f.w.get(w).copied().unwrap_or(0.0)) + a(prev.w.get(w).copied().unwrap_or(0.0))) * dt / span).collect();
+                let row: Vec<f32> = (0..nw)
+                    .map(|w| {
+                        ph[k - 1][w]
+                            + DOT_TRAVEL
+                                * 0.5
+                                * (a(f.w.get(w).copied().unwrap_or(0.0)) + a(prev.w.get(w).copied().unwrap_or(0.0)))
+                                * dt
+                                / span
+                    })
+                    .collect();
                 ph.push(row);
             }
             phase = ph;
@@ -529,7 +577,12 @@ impl CircuitView {
             .fold(0.0f32, f32::max);
         // the component dissipating most (a load) is shown until another one is picked
         let best = (0..nc)
-            .filter(|i| !matches!(c.layout.comps[*i].kind.as_str(), "el_vsource" | "el_isource" | "el_pwm" | "el_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe"))
+            .filter(|i| {
+                !matches!(
+                    c.layout.comps[*i].kind.as_str(),
+                    "el_vsource" | "el_isource" | "el_pwm" | "el_ground" | "el_voltmeter" | "el_ammeter" | "el_zprobe"
+                )
+            })
             .max_by(|a, b| pmax[*a].partial_cmp(&pmax[*b]).unwrap_or(std::cmp::Ordering::Equal))
             .or_else(|| (0..nc).find(|i| c.layout.comps[*i].kind != "el_ground"));
         if self.sel.is_none() {
@@ -553,11 +606,17 @@ impl CircuitView {
         ui.checkbox(&mut self.labels, "labels");
         ui.checkbox(&mut self.values, "values").on_hover_text("Voltage and current next to the components");
         ui.checkbox(&mut self.panel, "plots of the checked quantities");
-        ui.label(RichText::new("Click the colorbar on the schematic to change colormap, range, or log scale.").small().weak());
+        ui.label(
+            RichText::new("Click the colorbar on the schematic to change colormap, range, or log scale.")
+                .small()
+                .weak(),
+        );
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Components").strong());
-            if !self.qs.is_empty() && ui.small_button("Clear all traces").on_hover_text("Uncheck every plotted quantity").clicked() {
+            if !self.qs.is_empty()
+                && ui.small_button("Clear all traces").on_hover_text("Uncheck every plotted quantity").clicked()
+            {
                 self.qs.clear_all();
             }
         });
@@ -618,7 +677,13 @@ impl CircuitView {
         // frame values
         let draw = if !ac_mode {
             let f = &circ.frames[k];
-            Draw { v: f.v.clone(), wi: f.w.clone(), ph: cache.phase.get(k).cloned().unwrap_or_default(), cs: f.c.clone(), ac: None }
+            Draw {
+                v: f.v.clone(),
+                wi: f.w.clone(),
+                ph: cache.phase.get(k).cloned().unwrap_or_default(),
+                cs: f.c.clone(),
+                ac: None,
+            }
         } else {
             let f = &circ.ac[k];
             let (s, c) = theta.sin_cos();
@@ -628,12 +693,25 @@ impl CircuitView {
                 v: f.v.iter().map(inst).collect(),
                 wi: f.w.iter().map(inst).collect(),
                 ph: f.w.iter().map(|z| 1.2 * q(z) / cache.imax).collect(),
-                cs: f.c.iter().map(|z| CompSt { v: inst(&z[0]), i: inst(&z[1]), p: inst(&z[0]) * inst(&z[1]), ..Default::default() }).collect(),
+                cs: f
+                    .c
+                    .iter()
+                    .map(|z| CompSt {
+                        v: inst(&z[0]),
+                        i: inst(&z[1]),
+                        p: inst(&z[0]) * inst(&z[1]),
+                        ..Default::default()
+                    })
+                    .collect(),
                 ac: Some(k),
             }
         };
         let auto_vr = if self.scale_cfg.global_range { cache.vmax } else { max_abs(draw.v.iter().copied()).max(1e-9) };
-        let (v_lo, v_hi) = if self.scale_cfg.manual && self.scale_cfg.min < self.scale_cfg.max && self.scale_cfg.min.is_finite() && self.scale_cfg.max.is_finite() {
+        let (v_lo, v_hi) = if self.scale_cfg.manual
+            && self.scale_cfg.min < self.scale_cfg.max
+            && self.scale_cfg.min.is_finite()
+            && self.scale_cfg.max.is_finite()
+        {
             (self.scale_cfg.min as f32, self.scale_cfg.max as f32)
         } else {
             (-auto_vr, auto_vr)
@@ -755,10 +833,20 @@ impl CircuitView {
                 let a = (i.abs() / cache.imax).sqrt().min(1.0);
                 if n >= 1 && (a > 0.03 || draw.ac.is_some()) {
                     let off = draw.ph.get(wi).copied().unwrap_or(0.0);
-                    let strength = if let Some(ac) = draw.ac { (cache.imax.recip() * circ.ac[ac].w.get(wi).map(|z| z[0].hypot(z[1])).unwrap_or(0.0)).sqrt().min(1.0) } else { a };
+                    let strength = if let Some(ac) = draw.ac {
+                        (cache.imax.recip() * circ.ac[ac].w.get(wi).map(|z| z[0].hypot(z[1])).unwrap_or(0.0))
+                            .sqrt()
+                            .min(1.0)
+                    } else {
+                        a
+                    };
                     if strength > 0.03 {
                         let r = (1.3 + 1.1 * strength) * zoom.sqrt();
-                        let dc = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 + 140.0 * strength) as u8) } else { Color32::from_rgba_unmultiplied(20, 20, 20, (110.0 + 140.0 * strength) as u8) };
+                        let dc = if dark {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 + 140.0 * strength) as u8)
+                        } else {
+                            Color32::from_rgba_unmultiplied(20, 20, 20, (110.0 + 140.0 * strength) as u8)
+                        };
                         for j in 0..=n {
                             let s = (j as f32 + off.rem_euclid(1.0)) * gap;
                             if s < 0.0 || s > len {
@@ -796,19 +884,36 @@ impl CircuitView {
             let half = Vec2::new(g.size[0], g.size[1]) * 0.5 * zoom;
             let hit = Rect::from_center_size(c, half * 2.0);
             if self.sel == Some(ci) {
-                painter.rect_stroke(hit.expand(2.0), CornerRadius::same(6), Stroke::new(1.8, theme::iface_active(dark)), StrokeKind::Outside);
+                painter.rect_stroke(
+                    hit.expand(2.0),
+                    CornerRadius::same(6),
+                    Stroke::new(1.8, theme::iface_active(dark)),
+                    StrokeKind::Outside,
+                );
             }
             if let Some(p) = pointer
-                && hit.contains(p) {
-                    let d = (p - c).length();
-                    if d < hit_d {
-                        hit_d = d;
-                        hit_comp = Some(ci);
-                    }
+                && hit.contains(p)
+            {
+                let d = (p - c).length();
+                if d < hit_d {
+                    hit_d = d;
+                    hit_comp = Some(ci);
                 }
+            }
             // name and parameter text
             if self.labels && g.kind != "el_ground" {
-                label(&ctx, g, &st, self.values, &to, ac_mode, draw.ac.map(|a| &circ.ac[a].c[ci]), &u_vol, &u_cur, &u_pwr);
+                label(
+                    &ctx,
+                    g,
+                    &st,
+                    self.values,
+                    &to,
+                    ac_mode,
+                    draw.ac.map(|a| &circ.ac[a].c[ci]),
+                    &u_vol,
+                    &u_cur,
+                    &u_pwr,
+                );
             }
         }
         if let Some(ci) = hit_comp {
@@ -824,11 +929,16 @@ impl CircuitView {
 
         // overlay: title, interactive legend
         let title = if ac_mode {
-            format!("{} · f = {} (steady state, amplitude animated)", r.case_name, fmt_unit(u_hz.v(circ.ac[k].f), &u_hz.shown))
+            format!(
+                "{} · f = {} (steady state, amplitude animated)",
+                r.case_name,
+                fmt_unit(u_hz.v(circ.ac[k].f), &u_hz.shown)
+            )
         } else if r.kind == omp::model::StudyKind::DcSweep {
             let sw_name = if circ.sweep_name.is_empty() { "sweep" } else { circ.sweep_name.as_str() };
             let sw_sel = UnitSel::get(&ui_ctx, &circ.sweep_unit);
-            let sec = if circ.sweep_secondary.is_empty() { String::new() } else { format!(" · {}", circ.sweep_secondary) };
+            let sec =
+                if circ.sweep_secondary.is_empty() { String::new() } else { format!(" · {}", circ.sweep_secondary) };
             format!("{} · {sw_name} = {}{sec}", r.case_name, fmt_unit(sw_sel.v(circ.frames[k].t), &sw_sel.shown))
         } else if stat {
             format!("{} · DC operating point ({})", r.case_name, if k == 0 { "initial state" } else { "equilibrium" })
@@ -862,7 +972,9 @@ impl CircuitView {
             }
         }
         let _ = (&u_pwr, &u_tmp);
-        if let (Some(p), Some((_, t))) = (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))) {
+        if let (Some(p), Some((_, t))) =
+            (pointer, tips.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)))
+        {
             tip(&painter, rect, p, t, dark);
         }
 
@@ -875,8 +987,16 @@ impl CircuitView {
 
     /// Bottom panel: the checked quantities as traces / read-outs / phasors (transient), Bode / Nyquist /
     /// phasors (AC sweep), transfer curves (DC sweep), or value table and bars (static).
-    #[allow(clippy::too_many_arguments)]
-    fn bottom_panel(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, circ: &CircuitViz, k: usize, theta: f32, h: f32) {
+    fn bottom_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: usize,
+        r: &CaseResult,
+        circ: &CircuitViz,
+        k: usize,
+        theta: f32,
+        h: f32,
+    ) {
         let nc = circ.layout.comps.len();
         let items: Vec<(usize, String)> = self.qs.items().iter().filter(|(c, _)| *c < nc).cloned().collect();
         let label = |ci: usize, key: &str| -> (String, Qty) {
@@ -896,7 +1016,14 @@ impl CircuitView {
                 for (ci, g) in circ.layout.comps.iter().enumerate() {
                     if !matches!(
                         g.kind.as_str(),
-                        "el_diode" | "el_mosfet" | "el_igbt" | "el_nmos" | "el_pmos" | "el_npn" | "el_pnp" | "el_switch"
+                        "el_diode"
+                            | "el_mosfet"
+                            | "el_igbt"
+                            | "el_nmos"
+                            | "el_pmos"
+                            | "el_npn"
+                            | "el_pnp"
+                            | "el_switch"
                     ) {
                         continue;
                     }
@@ -908,7 +1035,13 @@ impl CircuitView {
                             2 => ("DIODE", true),
                             _ => ("ON+D", true),
                         },
-                        _ => if st.on & 1 != 0 { ("ON", true) } else { ("OFF", false) },
+                        _ => {
+                            if st.on & 1 != 0 {
+                                ("ON", true)
+                            } else {
+                                ("OFF", false)
+                            }
+                        }
                     };
                     let mut detail = format!(
                         "{}: {} ({}, {})",
@@ -943,7 +1076,12 @@ impl CircuitView {
                 .enumerate()
                 .map(|(n, (ci, key))| {
                     let (l, q) = label(*ci, key);
-                    StatRow { label: l, unit: q.unit, vals: series(r, circ, *ci, key).iter().map(|p| p[1]).collect(), color: viewkit::pal_for(n, dark) }
+                    StatRow {
+                        label: l,
+                        unit: q.unit,
+                        vals: series(r, circ, *ci, key).iter().map(|p| p[1]).collect(),
+                        color: viewkit::pal_for(n, dark),
+                    }
                 })
                 .collect();
             viewkit::static_panel(ui, "circ_static", &["initial", "equilibrium"], &rows, body_h);
@@ -967,7 +1105,10 @@ impl CircuitView {
                 }
             }
             if units.is_empty() {
-                ui.label(RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+                ui.label(
+                    RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+                        .weak(),
+                );
                 return;
             }
             let ctx = ui.ctx().clone();
@@ -977,7 +1118,8 @@ impl CircuitView {
             let cols = ((avail_w / 220.0).floor() as usize).clamp(1, units.len().min(3));
             let w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
             let n_rows = units.len().div_ceil(cols);
-            let plot_h = if n_rows > 1 { ((h - 10.0) / n_rows as f32).clamp(130.0, 220.0) } else { (h - 6.0).max(120.0) };
+            let plot_h =
+                if n_rows > 1 { ((h - 10.0) / n_rows as f32).clamp(130.0, 220.0) } else { (h - 6.0).max(120.0) };
             let axis = egui::Id::unique(("circ_dc_sweep", "trace_axis", &xs.shown));
             let now = circ.frames.get(k).map(|f| f.t);
             egui::ScrollArea::vertical().id_salt("circ_dc_sweep_scroll").max_height(h).show(ui, |ui| {
@@ -1010,20 +1152,35 @@ impl CircuitView {
                             viewkit::now_line(ui, &resp.transform, xs.v(xv), theme::cursor_now(dark));
                         }
                         resp.inner.paint(ui, &resp.transform, x_name, &xs.shown);
-                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, x_unit)), Some(("", unit)));
+                        viewkit::axis_chips(
+                            ui,
+                            &resp.response,
+                            &resp.transform,
+                            Some((x_name, x_unit)),
+                            Some(("", unit)),
+                        );
                     }
                 });
             });
             return;
         }
-        let tabs: &[(PTab, &str)] = if ac_mode { &[(PTab::Bode, "Bode"), (PTab::Nyquist, "Nyquist"), (PTab::Phasors, "Phasors")] } else { &[(PTab::Traces, "Traces"), (PTab::Readouts, "RMS · ripple · THD"), (PTab::Phasors, "Phasors")] };
+        let tabs: &[(PTab, &str)] = if ac_mode {
+            &[(PTab::Bode, "Bode"), (PTab::Nyquist, "Nyquist"), (PTab::Phasors, "Phasors")]
+        } else {
+            &[(PTab::Traces, "Traces"), (PTab::Readouts, "RMS · ripple · THD"), (PTab::Phasors, "Phasors")]
+        };
         if !tabs.iter().any(|t| t.0 == self.ptab) {
             self.ptab = tabs[0].0;
         }
         if ac_mode && !self.ref_init {
             self.ref_init = true;
             // the transfer function of the circuit: against the voltage of the first source
-            self.ref_sel = circ.layout.comps.iter().position(|g| matches!(g.kind.as_str(), "el_vsource" | "el_pwm")).map(|c| (c, false));
+            self.ref_sel = circ
+                .layout
+                .comps
+                .iter()
+                .position(|g| matches!(g.kind.as_str(), "el_vsource" | "el_pwm"))
+                .map(|c| (c, false));
         }
         ui.horizontal_wrapped(|ui| {
             for (t, name) in tabs {
@@ -1058,7 +1215,10 @@ impl CircuitView {
             let f_now = circ.ac.get(k).map(|a| a.f);
             let curves = |this: &Self| -> Vec<FreqCurve> {
                 let f: Vec<f64> = circ.ac.iter().map(|a| a.f).collect();
-                let rz = this.ref_sel.filter(|(c, _)| *c < nc).map(|(c, cur)| ac_series(r, circ, c, if cur { "i" } else { "v" }));
+                let rz = this
+                    .ref_sel
+                    .filter(|(c, _)| *c < nc)
+                    .map(|(c, cur)| ac_series(r, circ, c, if cur { "i" } else { "v" }));
                 let mut out = vec![];
                 for (n, (ci, key)) in items.iter().enumerate() {
                     let z = ac_series(r, circ, *ci, key);
@@ -1070,7 +1230,12 @@ impl CircuitView {
                         }
                         None => z,
                     };
-                    let (ff, zz): (Vec<f64>, Vec<[f64; 2]>) = f.iter().zip(&z).filter(|(_, z)| z[0].is_finite() && z[1].is_finite()).map(|(f, z)| (*f, *z)).unzip();
+                    let (ff, zz): (Vec<f64>, Vec<[f64; 2]>) = f
+                        .iter()
+                        .zip(&z)
+                        .filter(|(_, z)| z[0].is_finite() && z[1].is_finite())
+                        .map(|(f, z)| (*f, *z))
+                        .unzip();
                     out.push(FreqCurve { label: l, f: ff, z: zz, color: viewkit::pal_for(n, dark) });
                 }
                 out
@@ -1127,7 +1292,13 @@ impl CircuitView {
                             let (lbl, q) = label(*ci, key);
                             let zs = ac_series(r, circ, *ci, key);
                             let z = zs.get(kk).copied()?;
-                            Some(Phasor { tag: format!("{}", n + 1), label: lbl, unit: q.unit, z, color: viewkit::pal_for(n, dark) })
+                            Some(Phasor {
+                                tag: format!("{}", n + 1),
+                                label: lbl,
+                                unit: q.unit,
+                                z,
+                                color: viewkit::pal_for(n, dark),
+                            })
                         })
                         .collect();
                     viewkit::phasor_diagram(ui, body, &ph, Some(theta));
@@ -1143,7 +1314,12 @@ impl CircuitView {
                     .enumerate()
                     .map(|(n, (ci, key))| {
                         let (l, q) = label(*ci, key);
-                        Trace { label: l, unit: q.unit, pts: series(r, circ, *ci, key), color: viewkit::pal_for(n, dark) }
+                        Trace {
+                            label: l,
+                            unit: q.unit,
+                            pts: series(r, circ, *ci, key),
+                            color: viewkit::pal_for(n, dark),
+                        }
                     })
                     .collect();
                 viewkit::trace_plots(ui, "circ_trace", &traces, ("time", "s"), circ.frames.get(k).map(|f| f.t), body);
@@ -1183,7 +1359,13 @@ impl CircuitView {
                         rot0 = st.phase1;
                     }
                     let a = st.phase1 - rot0;
-                    ph.push(Phasor { tag: format!("{}", n + 1), label: l, unit: q.unit, z: [st.amp1 * a.cos(), st.amp1 * a.sin()], color: viewkit::pal_for(n, dark) });
+                    ph.push(Phasor {
+                        tag: format!("{}", n + 1),
+                        label: l,
+                        unit: q.unit,
+                        z: [st.amp1 * a.cos(), st.amp1 * a.sin()],
+                        color: viewkit::pal_for(n, dark),
+                    });
                 }
                 if let Some(f) = f0 {
                     let hz = UnitSel::get(ui.ctx(), "Hz");
@@ -1198,7 +1380,10 @@ impl CircuitView {
 fn logic_legend(painter: &egui::Painter, rect: Rect, v_il: f32, v_ih: f32, u_vol: &UnitSel, dark: bool, tc: Color32) {
     let items = [
         (theme::info(dark), format!("0 (< {})", fmt_unit(u_vol.v(v_il as f64), &u_vol.shown))),
-        (theme::warn(dark), format!("X ({}..{})", fmt2(u_vol.v(v_il as f64)), fmt_unit(u_vol.v(v_ih as f64), &u_vol.shown))),
+        (
+            theme::warn(dark),
+            format!("X ({}..{})", fmt2(u_vol.v(v_il as f64)), fmt_unit(u_vol.v(v_ih as f64), &u_vol.shown)),
+        ),
         (theme::success(dark), format!("1 (> {})", fmt_unit(u_vol.v(v_ih as f64), &u_vol.shown))),
     ];
     let font = FontId::proportional(theme::FONT_MIN);
@@ -1209,17 +1394,40 @@ fn logic_legend(painter: &egui::Painter, rect: Rect, v_il: f32, v_ih: f32, u_vol
     let box_h = 20.0 + row_h * items.len() as f32;
     let r = Rect::from_min_size(Pos2::new(rect.right() - box_w - 10.0, rect.top() + 34.0), Vec2::new(box_w, box_h));
     painter.rect_filled(r, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
-    painter.rect_stroke(r, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
-    painter.text(Pos2::new(r.left() + 6.0, r.top() + 4.0), Align2::LEFT_TOP, "logic levels", font, tc.gamma_multiply(0.8));
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(theme::R_MD),
+        Stroke::new(1.0, theme::popover_stroke(dark)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(r.left() + 6.0, r.top() + 4.0),
+        Align2::LEFT_TOP,
+        "logic levels",
+        font,
+        tc.gamma_multiply(0.8),
+    );
     for (i, ((col, _), g)) in items.iter().zip(gals).enumerate() {
         let y = r.top() + 20.0 + i as f32 * row_h;
-        painter.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 6.0, y + 2.0), Vec2::new(10.0, 10.0)), CornerRadius::same(2), *col);
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(r.left() + 6.0, y + 2.0), Vec2::new(10.0, 10.0)),
+            CornerRadius::same(2),
+            *col,
+        );
         painter.galley(Pos2::new(r.left() + 20.0, y), g, tc);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn comp_tip(ctx: &egui::Context, r: &CaseResult, circ: &CircuitViz, g: &CircGeo, ci: usize, st: &CompSt, k: usize, ac: Option<usize>) -> String {
+fn comp_tip(
+    ctx: &egui::Context,
+    r: &CaseResult,
+    circ: &CircuitViz,
+    g: &CircGeo,
+    ci: usize,
+    st: &CompSt,
+    k: usize,
+    ac: Option<usize>,
+) -> String {
     let u_vol = UnitSel::get(ctx, "V");
     let u_cur = UnitSel::get(ctx, "A");
     let u_pwr = UnitSel::get(ctx, "W");
@@ -1271,21 +1479,66 @@ fn comp_tip(ctx: &egui::Context, r: &CaseResult, circ: &CircuitViz, g: &CircGeo,
         match g.kind.as_str() {
             "el_nmos" | "el_pmos" => s += &format!("\ngm = {} S, gds = {} S", fmt2(x(0)), fmt2(x(1))),
             "el_npn" | "el_pnp" => s += &format!("\ngm = {} S", fmt2(x(0))),
-            "el_battery" => s += &format!("\nSoC = {} %, OCV = {}", fmt2(x(0) * 100.0), fmt_unit(u_vol.v(x(1)), &u_vol.shown)),
+            "el_battery" => {
+                s += &format!("\nSoC = {} %, OCV = {}", fmt2(x(0) * 100.0), fmt_unit(u_vol.v(x(1)), &u_vol.shown))
+            }
             "el_pv" => s += &format!("\nirradiance = {} W/m²", fmt2(x(0))),
-            "el_peltier" => s += &format!("\nQ_c = {}, Q_h = {}", fmt_unit(u_pwr.v(x(0)), &u_pwr.shown), fmt_unit(u_pwr.v(x(1)), &u_pwr.shown)),
+            "el_peltier" => {
+                s += &format!(
+                    "\nQ_c = {}, Q_h = {}",
+                    fmt_unit(u_pwr.v(x(0)), &u_pwr.shown),
+                    fmt_unit(u_pwr.v(x(1)), &u_pwr.shown)
+                )
+            }
             "el_opamp" => s += &format!("\nv1_op = {}", fmt_unit(u_vol.v(x(0)), &u_vol.shown)),
             "el_saturable_inductor" => s += &format!("\nψ_op = {} Wb, L_d = {} H", fmt2(x(0)), fmt2(x(1))),
             "el_solenoid" => s += &format!("\nx = {} m, v = {} m/s, F = {} N", fmt2(x(0)), fmt2(x(1)), fmt2(x(2))),
             "el_adc" => s += &format!("\ncode = {}, out = {}", x(0).round() as i64, fmt2(x(1))),
-            "el_dac" => s += &format!("\ncode = {}, V_target = {}", x(0).round() as i64, fmt_unit(u_vol.v(x(1)), &u_vol.shown)),
+            "el_dac" => {
+                s += &format!("\ncode = {}, V_target = {}", x(0).round() as i64, fmt_unit(u_vol.v(x(1)), &u_vol.shown))
+            }
             "el_dff" => s += &format!("\nviolations = {}", x(0).round() as u64),
             "el_pattern" => s += &format!("\nbus = 0x{:X}", x(0).round() as u32),
-            "el_foc" => s += &format!("\nn* = {} rpm, T* = {} N·m\nid* = {}, iq* = {}\nid = {}, iq = {}\nvd = {}, vq = {}", fmt2(x(0)), fmt2(x(1)), fmt_unit(u_cur.v(x(2)), &u_cur.shown), fmt_unit(u_cur.v(x(3)), &u_cur.shown), fmt_unit(u_cur.v(x(4)), &u_cur.shown), fmt_unit(u_cur.v(x(5)), &u_cur.shown), fmt_unit(u_vol.v(x(6)), &u_vol.shown), fmt_unit(u_vol.v(x(7)), &u_vol.shown)),
+            "el_foc" => {
+                s += &format!(
+                    "\nn* = {} rpm, T* = {} N·m\nid* = {}, iq* = {}\nid = {}, iq = {}\nvd = {}, vq = {}",
+                    fmt2(x(0)),
+                    fmt2(x(1)),
+                    fmt_unit(u_cur.v(x(2)), &u_cur.shown),
+                    fmt_unit(u_cur.v(x(3)), &u_cur.shown),
+                    fmt_unit(u_cur.v(x(4)), &u_cur.shown),
+                    fmt_unit(u_cur.v(x(5)), &u_cur.shown),
+                    fmt_unit(u_vol.v(x(6)), &u_vol.shown),
+                    fmt_unit(u_vol.v(x(7)), &u_vol.shown)
+                )
+            }
             "el_vhz" => s += &format!("\nf = {} Hz, V̂ = {}", fmt2(x(0)), fmt_unit(u_vol.v(x(1)), &u_vol.shown)),
-            "el_dc_ctrl" => s += &format!("\nn* = {} rpm, i* = {}, u = {}", fmt2(x(0)), fmt_unit(u_cur.v(x(1)), &u_cur.shown), fmt_unit(u_vol.v(x(2)), &u_vol.shown)),
-            "el_afe_ctrl" => s += &format!("\nVdc* = {}, id* = {}, iq* = {}, P = {}", fmt_unit(u_vol.v(x(0)), &u_vol.shown), fmt_unit(u_cur.v(x(1)), &u_cur.shown), fmt_unit(u_cur.v(x(2)), &u_cur.shown), fmt_unit(u_pwr.v(x(3)), &u_pwr.shown)),
-            "el_dab_ctrl" => s += &format!("\nVout* = {}, V2 = {}, D = {}°, i* = {}", fmt_unit(u_vol.v(x(0)), &u_vol.shown), fmt_unit(u_vol.v(x(1)), &u_vol.shown), fmt2(x(2)), fmt_unit(u_cur.v(x(3)), &u_cur.shown)),
+            "el_dc_ctrl" => {
+                s += &format!(
+                    "\nn* = {} rpm, i* = {}, u = {}",
+                    fmt2(x(0)),
+                    fmt_unit(u_cur.v(x(1)), &u_cur.shown),
+                    fmt_unit(u_vol.v(x(2)), &u_vol.shown)
+                )
+            }
+            "el_afe_ctrl" => {
+                s += &format!(
+                    "\nVdc* = {}, id* = {}, iq* = {}, P = {}",
+                    fmt_unit(u_vol.v(x(0)), &u_vol.shown),
+                    fmt_unit(u_cur.v(x(1)), &u_cur.shown),
+                    fmt_unit(u_cur.v(x(2)), &u_cur.shown),
+                    fmt_unit(u_pwr.v(x(3)), &u_pwr.shown)
+                )
+            }
+            "el_dab_ctrl" => {
+                s += &format!(
+                    "\nVout* = {}, V2 = {}, D = {}°, i* = {}",
+                    fmt_unit(u_vol.v(x(0)), &u_vol.shown),
+                    fmt_unit(u_vol.v(x(1)), &u_vol.shown),
+                    fmt2(x(2)),
+                    fmt_unit(u_cur.v(x(3)), &u_cur.shown)
+                )
+            }
             _ => {}
         }
     }
@@ -1293,7 +1546,12 @@ fn comp_tip(ctx: &egui::Context, r: &CaseResult, circ: &CircuitViz, g: &CircGeo,
     if ac.is_none() {
         let has_temp = st.temp.is_some();
         let mut n = 0;
-        for (i, ch) in r.channels.iter().enumerate().filter(|(_, c)| c.comp == g.name && !is_redundant_channel(&g.kind, &c.name, has_temp)) {
+        for (i, ch) in r
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.comp == g.name && !is_redundant_channel(&g.kind, &c.name, has_temp))
+        {
             if n == 0 {
                 s += "\n──────────";
             }
@@ -1335,11 +1593,23 @@ impl Fr {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn label(ctx: &Ctx, g: &CircGeo, st: &CompSt, values: bool, to: &dyn Fn([f32; 2]) -> Pos2, ac: bool, acz: Option<&[[f32; 2]; 2]>, u_vol: &UnitSel, u_cur: &UnitSel, u_pwr: &UnitSel) {
+fn label(
+    ctx: &Ctx,
+    g: &CircGeo,
+    st: &CompSt,
+    values: bool,
+    to: &dyn Fn([f32; 2]) -> Pos2,
+    ac: bool,
+    acz: Option<&[[f32; 2]; 2]>,
+    u_vol: &UnitSel,
+    u_cur: &UnitSel,
+    u_pwr: &UnitSel,
+) {
     let c = to(g.pos);
     let two = g.pins.iter().filter(|p| p.node >= 0).count() == 2;
-    let vertical = two && g.pins.len() >= 2 && (g.pins[0].pos[1] - g.pins[1].pos[1]).abs() > (g.pins[0].pos[0] - g.pins[1].pos[0]).abs();
+    let vertical = two
+        && g.pins.len() >= 2
+        && (g.pins[0].pos[1] - g.pins[1].pos[1]).abs() > (g.pins[0].pos[0] - g.pins[1].pos[0]).abs();
     let mut text = g.name.clone();
     if !g.label.is_empty() {
         text += &format!("\n{}", g.label);
@@ -1377,10 +1647,18 @@ fn label(ctx: &Ctx, g: &CircGeo, st: &CompSt, values: bool, to: &dyn Fn([f32; 2]
                 | "el_thermostat"
                 | "el_voice_coil"
         ) {
-            text += &format!("\n{}  {}", fmt_unit(u_vol.v(st.v as f64), &u_vol.shown), fmt_unit(u_cur.v(st.i as f64), &u_cur.shown));
-            if g.kind == "el_battery" && let Some(&soc) = st.x.first() {
+            text += &format!(
+                "\n{}  {}",
+                fmt_unit(u_vol.v(st.v as f64), &u_vol.shown),
+                fmt_unit(u_cur.v(st.i as f64), &u_cur.shown)
+            );
+            if g.kind == "el_battery"
+                && let Some(&soc) = st.x.first()
+            {
                 text += &format!("  ({}%)", fmt2(soc as f64 * 100.0));
-            } else if g.kind == "el_pv" && let Some(&irr) = st.x.first() {
+            } else if g.kind == "el_pv"
+                && let Some(&irr) = st.x.first()
+            {
                 text += &format!("  ({} W/m²)", fmt2(irr as f64));
             } else if g.kind == "el_peltier" && st.x.len() >= 2 {
                 text += &format!("  (Qc {})", fmt_unit(u_pwr.v(st.x[0] as f64), &u_pwr.shown));
@@ -1398,8 +1676,16 @@ fn label(ctx: &Ctx, g: &CircGeo, st: &CompSt, values: bool, to: &dyn Fn([f32; 2]
     ctx.painter.galley(r.min, g_, ctx.tc);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2, d: &Draw, cm: &dyn Fn(f32) -> Color32, heat: f32, ac: bool) {
+fn draw_glyph(
+    ctx: &Ctx,
+    g: &CircGeo,
+    st: &CompSt,
+    to: &dyn Fn([f32; 2]) -> Pos2,
+    d: &Draw,
+    cm: &dyn Fn(f32) -> Color32,
+    heat: f32,
+    ac: bool,
+) {
     let p = ctx.painter;
     let zr = ctx.zoom;
     let z = ctx.zoom * GS;
@@ -1443,10 +1729,12 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 p.line_segment([q - n * *w * z, q + n * *w * z], stroke);
             }
         }
-        "el_resistor" | "el_capacitor" | "el_inductor" | "el_diode" | "el_vsource" | "el_isource" | "el_pwm" | "el_ammeter" | "el_voltmeter" | "el_zprobe" | "el_dc_motor" | "el_battery" | "el_pv" | "el_thermostat" => {
+        "el_resistor" | "el_capacitor" | "el_inductor" | "el_diode" | "el_vsource" | "el_isource" | "el_pwm"
+        | "el_ammeter" | "el_voltmeter" | "el_zprobe" | "el_dc_motor" | "el_battery" | "el_pv" | "el_thermostat" => {
             let Some((f, l)) = two("p", "n") else { return };
             let h = match g.kind.as_str() {
-                "el_vsource" | "el_isource" | "el_pwm" | "el_ammeter" | "el_voltmeter" | "el_zprobe" | "el_dc_motor" | "el_pv" => 12.0,
+                "el_vsource" | "el_isource" | "el_pwm" | "el_ammeter" | "el_voltmeter" | "el_zprobe"
+                | "el_dc_motor" | "el_pv" => 12.0,
                 "el_thermostat" => 11.0,
                 "el_battery" => 6.0,
                 "el_capacitor" => 3.0,
@@ -1464,7 +1752,12 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                     }
                     pts.push(f.p(h, 0.0));
                     if heat > 0.0 {
-                        let col = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (60.0 + 170.0 * heat) as u8);
+                        let col = Color32::from_rgba_unmultiplied(
+                            255,
+                            (170.0 - 120.0 * heat) as u8,
+                            40,
+                            (60.0 + 170.0 * heat) as u8,
+                        );
                         p.add(Shape::line(pts.clone(), Stroke::new(ctx.lw + 5.0 * heat * z.sqrt(), col)));
                     }
                     p.add(Shape::line(pts, stroke));
@@ -1477,7 +1770,11 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                         if s == 0.0 {
                             ctx.tc
                         } else {
-                            mix(ctx.tc, if s > 0.0 { Color32::from_rgb(240, 110, 80) } else { Color32::from_rgb(80, 140, 240) }, q.abs().sqrt().min(1.0))
+                            mix(
+                                ctx.tc,
+                                if s > 0.0 { Color32::from_rgb(240, 110, 80) } else { Color32::from_rgb(80, 140, 240) },
+                                q.abs().sqrt().min(1.0),
+                            )
                         }
                     };
                     p.line_segment([f.p(-h, -9.0), f.p(-h, 9.0)], Stroke::new(ctx.lw + 1.0, col(sgn)));
@@ -1492,7 +1789,13 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                     p.text(f.p(-h - 3.5, -8.5), Align2::CENTER_CENTER, "+", ctx.small.clone(), ctx.tc);
                     if let Some(&soc) = st.x.first() {
                         let frac = soc.clamp(0.0, 1.0);
-                        let bcol = if frac < 0.2 { theme::error(ctx.dark) } else if frac < 0.5 { theme::warn(ctx.dark) } else { green };
+                        let bcol = if frac < 0.2 {
+                            theme::error(ctx.dark)
+                        } else if frac < 0.5 {
+                            theme::warn(ctx.dark)
+                        } else {
+                            green
+                        };
                         let bar_a = f.p(-h, 12.0);
                         let bar_b = f.p(h, 12.0);
                         p.line_segment([bar_a, bar_b], Stroke::new(2.5, ctx.tc.gamma_multiply(0.2)));
@@ -1513,7 +1816,8 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                     arrow(p, f.p(-7.0, -17.5), f.p(-2.0, -12.0), Color32::from_rgb(245, 190, 55), 1.3, 4.0 * z);
                 }
                 "el_thermostat" => {
-                    let closed = st.i.abs() > 1e-6 * st.v.abs().max(1.0) && (st.v.abs() / st.i.abs().max(1e-12)) < 500.0;
+                    let closed =
+                        st.i.abs() > 1e-6 * st.v.abs().max(1.0) && (st.v.abs() / st.i.abs().max(1e-12)) < 500.0;
                     let col = on_col(closed);
                     let tip_ = if closed { f.p(h, 0.0) } else { f.p(8.0, -8.0) };
                     p.line_segment([f.p(-h, 0.0), tip_], Stroke::new(ctx.lw + 0.6, col));
@@ -1536,20 +1840,37 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 }
                 "el_diode" => {
                     if heat > 0.0 {
-                        let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (60.0 + 160.0 * heat) as u8);
+                        let hcol = Color32::from_rgba_unmultiplied(
+                            255,
+                            (170.0 - 120.0 * heat) as u8,
+                            40,
+                            (60.0 + 160.0 * heat) as u8,
+                        );
                         p.circle_filled(f.o, 11.0 * z, hcol);
                     }
                     let fill = if st.on > 0 { green.gamma_multiply(0.85) } else { Color32::TRANSPARENT };
                     p.add(Shape::convex_polygon(vec![f.p(-6.0, -7.0), f.p(-6.0, 7.0), f.p(7.0, 0.0)], fill, stroke));
                     p.line_segment([f.p(7.0, -7.0), f.p(7.0, 7.0)], stroke);
                 }
-                "el_vsource" | "el_isource" | "el_pwm" | "el_ammeter" | "el_voltmeter" | "el_zprobe" | "el_dc_motor" => {
-                    let fill = if g.kind == "el_dc_motor" { mix(ctx.tc, Color32::TRANSPARENT, 0.9) } else { Color32::TRANSPARENT };
+                "el_vsource" | "el_isource" | "el_pwm" | "el_ammeter" | "el_voltmeter" | "el_zprobe"
+                | "el_dc_motor" => {
+                    let fill = if g.kind == "el_dc_motor" {
+                        mix(ctx.tc, Color32::TRANSPARENT, 0.9)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
                     p.circle(f.o, 12.0 * z, fill, stroke);
                     match g.kind.as_str() {
                         "el_vsource" => match g.wave.as_str() {
                             "sine" => {
-                                let pts: Vec<Pos2> = (0..=16).map(|i| f.p(-7.0 + 14.0 * i as f32 / 16.0, -4.5 * (std::f32::consts::TAU * i as f32 / 16.0).sin())).collect();
+                                let pts: Vec<Pos2> = (0..=16)
+                                    .map(|i| {
+                                        f.p(
+                                            -7.0 + 14.0 * i as f32 / 16.0,
+                                            -4.5 * (std::f32::consts::TAU * i as f32 / 16.0).sin(),
+                                        )
+                                    })
+                                    .collect();
                                 p.add(Shape::line(pts, stroke));
                             }
                             _ => {
@@ -1562,7 +1883,15 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                             arrow(p, f.p(7.0, 0.0), f.p(-7.0, 0.0), ctx.tc, ctx.lw, 6.0 * z);
                         }
                         "el_pwm" => {
-                            let pts = [(-8.0, 3.0), (-8.0, -3.0), (-3.0, -3.0), (-3.0, 3.0), (2.0, 3.0), (2.0, -3.0), (8.0, -3.0)];
+                            let pts = [
+                                (-8.0, 3.0),
+                                (-8.0, -3.0),
+                                (-3.0, -3.0),
+                                (-3.0, 3.0),
+                                (2.0, 3.0),
+                                (2.0, -3.0),
+                                (8.0, -3.0),
+                            ];
                             p.add(Shape::line(pts.iter().map(|q| f.p(q.0 * 0.85, q.1)).collect(), stroke));
                         }
                         "el_ammeter" => {
@@ -1578,7 +1907,10 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                             p.text(f.o, Align2::CENTER_CENTER, "M", ctx.font.clone(), ctx.tc);
                             // armature angle
                             let th = st.x.get(1).copied().unwrap_or(0.0);
-                            p.line_segment([f.o, f.o + Vec2::new(th.cos(), th.sin()) * 8.5 * z], Stroke::new(1.4, theme::warn(ctx.dark)));
+                            p.line_segment(
+                                [f.o, f.o + Vec2::new(th.cos(), th.sin()) * 8.5 * z],
+                                Stroke::new(1.4, theme::warn(ctx.dark)),
+                            );
                         }
                     }
                 }
@@ -1604,7 +1936,12 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             p.circle_filled(f.p(-11.0, 0.0), 2.2 * z.sqrt(), ctx.tc);
             p.circle_filled(f.p(11.0, 0.0), 2.2 * z.sqrt(), ctx.tc);
             if let Some(gp) = pos_of("g") {
-                for s in Shape::dashed_line(&[f.p(-2.0, 4.0 * side), gp], Stroke::new(1.0, ctx.tc.gamma_multiply(0.6)), 3.0, 3.0) {
+                for s in Shape::dashed_line(
+                    &[f.p(-2.0, 4.0 * side), gp],
+                    Stroke::new(1.0, ctx.tc.gamma_multiply(0.6)),
+                    3.0,
+                    3.0,
+                ) {
                     p.add(s);
                 }
                 p.circle_filled(gp, (2.4 * z.sqrt()).max(2.0), cm(volt("g")));
@@ -1625,7 +1962,8 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let f = Fr { o: pd + dv * 0.5, u, v, s: z * 1.35 };
             let l = l / f.s;
             if heat > 0.0 {
-                let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
+                let hcol =
+                    Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.circle_filled(f.o, 13.0 * f.s, hcol);
             }
             lead(f.p(-l / 2.0, 0.0), f.p(-9.0, 0.0), volt("d"));
@@ -1652,7 +1990,11 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             p.line_segment([f.p(9.0, 0.0), f.p(9.0, -8.0)], stroke);
             p.line_segment([f.p(-9.0, -8.0), f.p(-3.5, -8.0)], stroke);
             p.line_segment([f.p(3.5, -8.0), f.p(9.0, -8.0)], stroke);
-            p.add(Shape::convex_polygon(vec![f.p(3.5, -11.5), f.p(3.5, -4.5), f.p(-3.0, -8.0)], if dd { green } else { Color32::TRANSPARENT }, Stroke::new(1.0, ctx.tc)));
+            p.add(Shape::convex_polygon(
+                vec![f.p(3.5, -11.5), f.p(3.5, -4.5), f.p(-3.0, -8.0)],
+                if dd { green } else { Color32::TRANSPARENT },
+                Stroke::new(1.0, ctx.tc),
+            ));
             p.line_segment([f.p(-3.0, -11.5), f.p(-3.0, -4.5)], Stroke::new(1.0, ctx.tc));
             pin_dots(&["d", "s"]);
         }
@@ -1662,13 +2004,16 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let l = dv.length();
             let u = dv / l.max(1.0);
             let mut v = rot(u);
-            if let Some(gp) = pos_of("g") && (gp - (pc + dv * 0.5)).dot(v) < 0.0 {
+            if let Some(gp) = pos_of("g")
+                && (gp - (pc + dv * 0.5)).dot(v) < 0.0
+            {
                 v = -v;
             }
             let f = Fr { o: pc + dv * 0.5, u, v, s: z * 1.35 };
             let l = l / f.s;
             if heat > 0.0 {
-                let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
+                let hcol =
+                    Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.circle_filled(f.o, 13.0 * f.s, hcol);
             }
             let arm = (l * 0.42).max(8.0);
@@ -1694,7 +2039,11 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             p.line_segment([f.p(arm, 0.0), f.p(arm, -8.0)], stroke);
             p.line_segment([f.p(-arm, -8.0), f.p(-3.5, -8.0)], stroke);
             p.line_segment([f.p(3.5, -8.0), f.p(arm, -8.0)], stroke);
-            p.add(Shape::convex_polygon(vec![f.p(3.5, -11.5), f.p(3.5, -4.5), f.p(-3.0, -8.0)], if dd { green } else { Color32::TRANSPARENT }, Stroke::new(1.0, ctx.tc)));
+            p.add(Shape::convex_polygon(
+                vec![f.p(3.5, -11.5), f.p(3.5, -4.5), f.p(-3.0, -8.0)],
+                if dd { green } else { Color32::TRANSPARENT },
+                Stroke::new(1.0, ctx.tc),
+            ));
             p.line_segment([f.p(-3.0, -11.5), f.p(-3.0, -4.5)], Stroke::new(1.0, ctx.tc));
             pin_dots(&["c", "e"]);
         }
@@ -1705,13 +2054,16 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let l = dv.length();
             let u = dv / l.max(1.0);
             let mut v = rot(u);
-            if let Some(gp) = pos_of("g") && (gp - (pd + dv * 0.5)).dot(v) < 0.0 {
+            if let Some(gp) = pos_of("g")
+                && (gp - (pd + dv * 0.5)).dot(v) < 0.0
+            {
                 v = -v;
             }
             let f = Fr { o: pd + dv * 0.5, u, v, s: z * 1.25 };
             let l = l / f.s;
             if heat > 0.0 {
-                let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
+                let hcol =
+                    Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.circle_filled(f.o, 12.0 * f.s, hcol);
             }
             lead(f.p(-l / 2.0, 0.0), f.p(-8.0, 0.0), volt("d"));
@@ -1754,13 +2106,16 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let l = dv.length();
             let u = dv / l.max(1.0);
             let mut v = rot(u);
-            if let Some(bp) = pos_of("b") && (bp - (pc + dv * 0.5)).dot(v) < 0.0 {
+            if let Some(bp) = pos_of("b")
+                && (bp - (pc + dv * 0.5)).dot(v) < 0.0
+            {
                 v = -v;
             }
             let f = Fr { o: pc + dv * 0.5, u, v, s: z * 1.25 };
             let l = l / f.s;
             if heat > 0.0 {
-                let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
+                let hcol =
+                    Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.circle_filled(f.o, 12.0 * f.s, hcol);
             }
             let ch_on = st.on & 1 != 0;
@@ -1798,26 +2153,56 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 }
             }
             if g.kind == "el_opamp" {
-                p.text(Pos2::new(c.x - hw + 6.0 * z, c.y - hh * 0.35), Align2::LEFT_CENTER, "+", ctx.small.clone(), ctx.tc);
-                p.text(Pos2::new(c.x - hw + 6.0 * z, c.y + hh * 0.35), Align2::LEFT_CENTER, "−", ctx.small.clone(), ctx.tc);
+                p.text(
+                    Pos2::new(c.x - hw + 6.0 * z, c.y - hh * 0.35),
+                    Align2::LEFT_CENTER,
+                    "+",
+                    ctx.small.clone(),
+                    ctx.tc,
+                );
+                p.text(
+                    Pos2::new(c.x - hw + 6.0 * z, c.y + hh * 0.35),
+                    Align2::LEFT_CENTER,
+                    "−",
+                    ctx.small.clone(),
+                    ctx.tc,
+                );
             } else if g.kind == "el_comparator" {
-                p.text(Pos2::new(c.x - hw + 6.0 * z, c.y - hh * 0.35), Align2::LEFT_CENTER, "+", ctx.small.clone(), ctx.tc);
-                p.text(Pos2::new(c.x - hw + 6.0 * z, c.y + hh * 0.35), Align2::LEFT_CENTER, "−", ctx.small.clone(), ctx.tc);
+                p.text(
+                    Pos2::new(c.x - hw + 6.0 * z, c.y - hh * 0.35),
+                    Align2::LEFT_CENTER,
+                    "+",
+                    ctx.small.clone(),
+                    ctx.tc,
+                );
+                p.text(
+                    Pos2::new(c.x - hw + 6.0 * z, c.y + hh * 0.35),
+                    Align2::LEFT_CENTER,
+                    "−",
+                    ctx.small.clone(),
+                    ctx.tc,
+                );
                 p.circle_filled(Pos2::new(c.x + hw - 5.0 * z, c.y), 2.5 * z, on_col(st.on > 0));
             } else {
                 // Schmitt hysteresis loop
                 let s = 4.0 * z;
-                p.add(Shape::line(vec![
-                    Pos2::new(c.x - s * 1.4, c.y + s),
-                    Pos2::new(c.x + s * 0.4, c.y + s),
-                    Pos2::new(c.x + s * 0.4, c.y - s),
-                    Pos2::new(c.x + s * 1.2, c.y - s),
-                ], stroke));
-                p.add(Shape::line(vec![
-                    Pos2::new(c.x - s * 0.4, c.y + s),
-                    Pos2::new(c.x - s * 0.4, c.y - s),
-                    Pos2::new(c.x + s * 0.4, c.y - s),
-                ], stroke));
+                p.add(Shape::line(
+                    vec![
+                        Pos2::new(c.x - s * 1.4, c.y + s),
+                        Pos2::new(c.x + s * 0.4, c.y + s),
+                        Pos2::new(c.x + s * 0.4, c.y - s),
+                        Pos2::new(c.x + s * 1.2, c.y - s),
+                    ],
+                    stroke,
+                ));
+                p.add(Shape::line(
+                    vec![
+                        Pos2::new(c.x - s * 0.4, c.y + s),
+                        Pos2::new(c.x - s * 0.4, c.y - s),
+                        Pos2::new(c.x + s * 0.4, c.y - s),
+                    ],
+                    stroke,
+                ));
                 if g.label.starts_with("INV") {
                     p.circle(Pos2::new(c.x + hw + 3.0 * z, c.y), 3.0 * z, fill, stroke);
                 }
@@ -1864,15 +2249,24 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 "el_dff" | "el_dlatch" => {
                     let tag = if g.kind == "el_dff" { "DFF" } else { "DLT" };
                     p.text(r.center() - Vec2::new(0.0, 4.0 * z), Align2::CENTER_CENTER, tag, ctx.small.clone(), ctx.tc);
-                    p.text(r.center() + Vec2::new(0.0, 7.0 * z), Align2::CENTER_CENTER, if st.on > 0 { "Q=1" } else { "Q=0" }, ctx.small.clone(), on_col(st.on > 0));
+                    p.text(
+                        r.center() + Vec2::new(0.0, 7.0 * z),
+                        Align2::CENTER_CENTER,
+                        if st.on > 0 { "Q=1" } else { "Q=0" },
+                        ctx.small.clone(),
+                        on_col(st.on > 0),
+                    );
                     if g.kind == "el_dff" {
                         if let Some(cp) = pos_of("clk") {
                             let cy = cp.y.clamp(r.top() + 5.0 * z, r.bottom() - 5.0 * z);
-                            p.add(Shape::line(vec![
-                                Pos2::new(r.left(), cy - 3.5 * z),
-                                Pos2::new(r.left() + 5.0 * z, cy),
-                                Pos2::new(r.left(), cy + 3.5 * z),
-                            ], stroke));
+                            p.add(Shape::line(
+                                vec![
+                                    Pos2::new(r.left(), cy - 3.5 * z),
+                                    Pos2::new(r.left() + 5.0 * z, cy),
+                                    Pos2::new(r.left(), cy + 3.5 * z),
+                                ],
+                                stroke,
+                            ));
                         }
                         let viol = st.x.first().copied().unwrap_or(0.0) as u64;
                         if viol > 0 {
@@ -1898,14 +2292,32 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 }
                 "el_pattern" => {
                     let word = st.x.first().copied().unwrap_or(0.0).round() as u32;
-                    p.text(r.center() - Vec2::new(0.0, 5.0 * z), Align2::CENTER_CENTER, "PAT", ctx.small.clone(), ctx.tc);
-                    p.text(r.center() + Vec2::new(0.0, 6.0 * z), Align2::CENTER_CENTER, format!("0x{word:X}"), ctx.small.clone(), theme::info(ctx.dark));
+                    p.text(
+                        r.center() - Vec2::new(0.0, 5.0 * z),
+                        Align2::CENTER_CENTER,
+                        "PAT",
+                        ctx.small.clone(),
+                        ctx.tc,
+                    );
+                    p.text(
+                        r.center() + Vec2::new(0.0, 6.0 * z),
+                        Align2::CENTER_CENTER,
+                        format!("0x{word:X}"),
+                        ctx.small.clone(),
+                        theme::info(ctx.dark),
+                    );
                 }
                 _ => {
                     let tag = if g.kind == "el_adc" { "ADC" } else { "DAC" };
                     let code = st.x.first().copied().unwrap_or(0.0).round() as u32;
                     p.text(r.center() - Vec2::new(0.0, 5.0 * z), Align2::CENTER_CENTER, tag, ctx.small.clone(), ctx.tc);
-                    p.text(r.center() + Vec2::new(0.0, 6.0 * z), Align2::CENTER_CENTER, format!("{code}"), ctx.small.clone(), theme::accent(ctx.dark));
+                    p.text(
+                        r.center() + Vec2::new(0.0, 6.0 * z),
+                        Align2::CENTER_CENTER,
+                        format!("{code}"),
+                        ctx.small.clone(),
+                        theme::accent(ctx.dark),
+                    );
                 }
             }
         }
@@ -1932,7 +2344,8 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let r = Rect::from_center_size(c, Vec2::new(g.size[0] * 0.65, g.size[1] * 0.78) * z);
             let fill = if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) };
             if heat > 0.0 {
-                let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
+                let hcol =
+                    Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.rect_filled(r.expand(4.0 * z), CornerRadius::same(6), hcol);
             }
             p.rect(r, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
@@ -1946,8 +2359,19 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 }
             }
             // cold (top) & hot (bottom) bands + TEC pellets
-            p.rect_filled(Rect::from_min_max(r.left_top() + Vec2::splat(2.0), Pos2::new(r.right() - 2.0, r.top() + 5.0 * z)), 1.0, Color32::from_rgb(80, 175, 240));
-            p.rect_filled(Rect::from_min_max(Pos2::new(r.left() + 2.0, r.bottom() - 5.0 * z), r.right_bottom() - Vec2::splat(2.0)), 1.0, Color32::from_rgb(235, 95, 70));
+            p.rect_filled(
+                Rect::from_min_max(r.left_top() + Vec2::splat(2.0), Pos2::new(r.right() - 2.0, r.top() + 5.0 * z)),
+                1.0,
+                Color32::from_rgb(80, 175, 240),
+            );
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(r.left() + 2.0, r.bottom() - 5.0 * z),
+                    r.right_bottom() - Vec2::splat(2.0),
+                ),
+                1.0,
+                Color32::from_rgb(235, 95, 70),
+            );
             p.text(r.center(), Align2::CENTER_CENTER, "TEC", ctx.small.clone(), ctx.tc);
         }
         "el_voice_coil" => {
@@ -1972,7 +2396,13 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 Pos2::new(r.center().x - 2.0 * z, r.center().y + 6.0 * z),
             ];
             p.add(Shape::closed_line(cone, stroke));
-            p.text(Pos2::new(r.left() + 10.0 * z, r.center().y), Align2::CENTER_CENTER, "Bl", ctx.small.clone(), ctx.tc);
+            p.text(
+                Pos2::new(r.left() + 10.0 * z, r.center().y),
+                Align2::CENTER_CENTER,
+                "Bl",
+                ctx.small.clone(),
+                ctx.tc,
+            );
         }
         "el_solenoid" => {
             let z = zr;
@@ -1989,10 +2419,19 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 }
             }
             let x_disp = (st.x.first().copied().unwrap_or(0.0) * 500.0).clamp(-4.0, 4.0) * z;
-            let plunger = Rect::from_center_size(r.center() + Vec2::new(x_disp, 0.0), Vec2::new(r.width() * 0.45, r.height() * 0.36));
+            let plunger = Rect::from_center_size(
+                r.center() + Vec2::new(x_disp, 0.0),
+                Vec2::new(r.width() * 0.45, r.height() * 0.36),
+            );
             p.rect_filled(plunger, CornerRadius::same(2), Color32::from_rgb(120, 175, 225).gamma_multiply(0.75));
             let fem = st.x.get(2).copied().unwrap_or(0.0);
-            p.text(Pos2::new(r.center().x, r.bottom() - 3.0 * z), Align2::CENTER_BOTTOM, format!("F={} N", fmt2(fem as f64)), ctx.small.clone(), ctx.tc);
+            p.text(
+                Pos2::new(r.center().x, r.bottom() - 3.0 * z),
+                Align2::CENTER_BOTTOM,
+                format!("F={} N", fmt2(fem as f64)),
+                ctx.small.clone(),
+                ctx.tc,
+            );
         }
         "el_vcvs" | "el_vccs" | "el_ccvs" | "el_cccs" => {
             let Some((f, l)) = two("p", "n") else { return };
@@ -2015,7 +2454,10 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             pin_dots(&["p", "n", "cp", "cn"]);
         }
         "el_transformer" | "el_ideal_transformer" | "el_coupled_inductors" => {
-            let (Some(a1), Some(b1), Some(a2), Some(b2)) = (pos_of("p1"), pos_of("n1"), pos_of("p2"), pos_of("n2")) else { return };
+            let (Some(a1), Some(b1), Some(a2), Some(b2)) = (pos_of("p1"), pos_of("n1"), pos_of("p2"), pos_of("n2"))
+            else {
+                return;
+            };
             let m1 = a1 + (b1 - a1) * 0.5;
             let m2 = a2 + (b2 - a2) * 0.5;
             let cen = m1 + (m2 - m1) * 0.5;
@@ -2056,10 +2498,17 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0] * 0.56, g.size[1] * 0.9) * z);
             if heat > 0.0 {
-                let hcol = Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
+                let hcol =
+                    Color32::from_rgba_unmultiplied(255, (170.0 - 120.0 * heat) as u8, 40, (55.0 + 160.0 * heat) as u8);
                 p.rect_filled(r.expand(4.0 * z), CornerRadius::same(6), hcol);
             }
-            p.rect(r, CornerRadius::same(4), if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) }, stroke, StrokeKind::Inside);
+            p.rect(
+                r,
+                CornerRadius::same(4),
+                if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) },
+                stroke,
+                StrokeKind::Inside,
+            );
             for pn in &g.pins {
                 let pp = to(pn.pos);
                 let inner = Pos2::new(pp.x.clamp(r.left(), r.right()), pp.y.clamp(r.top(), r.bottom()));
@@ -2078,22 +2527,45 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
             let _ = nleg;
             for k in 0..n {
                 let cx = r.left() + r.width() * (k as f32 + 0.5) / n as f32;
-                let (duty, hi, lo) = (st.x.get(3 * k).copied().unwrap_or(0.0), st.x.get(3 * k + 1).copied().unwrap_or(0.0), st.x.get(3 * k + 2).copied().unwrap_or(0.0));
+                let (duty, hi, lo) = (
+                    st.x.get(3 * k).copied().unwrap_or(0.0),
+                    st.x.get(3 * k + 1).copied().unwrap_or(0.0),
+                    st.x.get(3 * k + 2).copied().unwrap_or(0.0),
+                );
                 let bw = (r.width() / n as f32 * 0.5).min(14.0 * z);
                 let bh = r.height() * 0.2;
                 let top = r.top() + r.height() * 0.1;
-                let boxes = [(Rect::from_min_size(Pos2::new(cx - bw / 2.0, top), Vec2::new(bw, bh)), hi), (Rect::from_min_size(Pos2::new(cx - bw / 2.0, top + bh * 1.2), Vec2::new(bw, bh)), lo)];
-                if st.x.len() >= 3 * (k + 1) && !(hi == 0.0 && lo == 0.0 && duty > 0.0 && st.x.len() == 3 * n && false) {
+                let boxes = [
+                    (Rect::from_min_size(Pos2::new(cx - bw / 2.0, top), Vec2::new(bw, bh)), hi),
+                    (Rect::from_min_size(Pos2::new(cx - bw / 2.0, top + bh * 1.2), Vec2::new(bw, bh)), lo),
+                ];
+                if st.x.len() >= 3 * (k + 1) && !(hi == 0.0 && lo == 0.0 && duty > 0.0 && st.x.len() == 3 * n && false)
+                {
                     for (rc, on) in boxes {
                         p.rect_filled(rc, 2.0, if on > 0.5 { green } else { ctx.tc.gamma_multiply(0.18) });
                     }
                 }
                 // duty bar
-                let bar = Rect::from_min_size(Pos2::new(cx - bw / 2.0, top + bh * 2.5), Vec2::new(bw, 4.0 * z.max(0.8)));
+                let bar =
+                    Rect::from_min_size(Pos2::new(cx - bw / 2.0, top + bh * 2.5), Vec2::new(bw, 4.0 * z.max(0.8)));
                 p.rect_filled(bar, 1.0, ctx.tc.gamma_multiply(0.2));
-                p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * duty.clamp(0.0, 1.0), bar.height())), 1.0, Color32::from_rgb(90, 160, 240));
+                p.rect_filled(
+                    Rect::from_min_size(bar.min, Vec2::new(bar.width() * duty.clamp(0.0, 1.0), bar.height())),
+                    1.0,
+                    Color32::from_rgb(90, 160, 240),
+                );
             }
-            p.text(Pos2::new(r.center().x, r.bottom() - 3.0 * z), Align2::CENTER_BOTTOM, match g.kind.as_str() { "el_inverter3" => "3~", "el_hbridge" => "H", _ => "½H" }, ctx.small.clone(), ctx.tc);
+            p.text(
+                Pos2::new(r.center().x, r.bottom() - 3.0 * z),
+                Align2::CENTER_BOTTOM,
+                match g.kind.as_str() {
+                    "el_inverter3" => "3~",
+                    "el_hbridge" => "H",
+                    _ => "½H",
+                },
+                ctx.small.clone(),
+                ctx.tc,
+            );
         }
         "el_pmsm" | "el_induction" => {
             let z = zr;
@@ -2106,10 +2578,19 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
                 p.circle_filled(pp, (2.4 * z.sqrt()).max(2.0), cm(vlt));
             }
             p.circle(c, rad, if ctx.dark { Color32::from_gray(39) } else { Color32::from_rgb(232, 236, 244) }, stroke);
-            p.text(c - Vec2::new(0.0, 5.0 * z), Align2::CENTER_CENTER, if g.kind == "el_pmsm" { "PM" } else { "IM" }, ctx.font.clone(), ctx.tc);
+            p.text(
+                c - Vec2::new(0.0, 5.0 * z),
+                Align2::CENTER_CENTER,
+                if g.kind == "el_pmsm" { "PM" } else { "IM" },
+                ctx.font.clone(),
+                ctx.tc,
+            );
             p.text(c + Vec2::new(0.0, 7.0 * z), Align2::CENTER_CENTER, "3~", ctx.small.clone(), ctx.tc);
             let th = st.x.get(1).copied().unwrap_or(0.0);
-            p.line_segment([c + Vec2::new(th.cos(), th.sin()) * rad * 0.55, c + Vec2::new(th.cos(), th.sin()) * rad * 0.95], Stroke::new(2.0, theme::warn(ctx.dark)));
+            p.line_segment(
+                [c + Vec2::new(th.cos(), th.sin()) * rad * 0.55, c + Vec2::new(th.cos(), th.sin()) * rad * 0.95],
+                Stroke::new(2.0, theme::warn(ctx.dark)),
+            );
             if let Some(sp) = pos_of("sense") {
                 let _ = sp;
             }
@@ -2117,7 +2598,13 @@ fn draw_glyph(ctx: &Ctx, g: &CircGeo, st: &CompSt, to: &dyn Fn([f32; 2]) -> Pos2
         "el_foc" | "el_vhz" | "el_dc_ctrl" | "el_afe_ctrl" | "el_dab_ctrl" => {
             let z = zr;
             let r = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1] * 0.9) * z);
-            p.rect(r, CornerRadius::same(5), if ctx.dark { Color32::from_gray(47) } else { Color32::from_rgb(226, 230, 244) }, stroke, StrokeKind::Inside);
+            p.rect(
+                r,
+                CornerRadius::same(5),
+                if ctx.dark { Color32::from_gray(47) } else { Color32::from_rgb(226, 230, 244) },
+                stroke,
+                StrokeKind::Inside,
+            );
             for pn in &g.pins {
                 let pp = to(pn.pos);
                 p.circle_filled(pp, (2.4 * z.sqrt()).max(2.0), Color32::from_rgb(150, 170, 210));

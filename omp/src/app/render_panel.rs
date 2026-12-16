@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static PREFS: OnceLock<Mutex<LiveSettings>> = OnceLock::new();
 static PREFS_DIRTY: AtomicBool = AtomicBool::new(false);
+/// True once at least one Enhanced / Path traced frame has completed cleanly in this session.
+/// Until confirmed, `render_live.json` is never written with a traced preset so a GPU driver crash
+/// or hang cannot trap subsequent launches in a startup crash-loop.
+static TRACED_CONFIRMED: AtomicBool = AtomicBool::new(false);
 /// Time (ms since the epoch) at which some 3D view last drew a traced preset (0: never).
 static VOLUME_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -32,7 +36,8 @@ fn prefs_path() -> std::path::PathBuf {
 
 fn prefs() -> &'static Mutex<LiveSettings> {
     PREFS.get_or_init(|| {
-        let s: LiveSettings = std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let s: LiveSettings =
+            std::fs::read_to_string(prefs_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         Mutex::new(s)
     })
 }
@@ -53,10 +58,49 @@ fn remember(s: &LiveSettings) {
     PREFS_DIRTY.store(true, Ordering::Relaxed);
 }
 
+/// Records that a traced preset (`Enhanced` / `Path traced`) has completed at least one GPU frame
+/// cleanly, allowing that preset to be persisted to `render_live.json`.
+pub fn confirm_traced_frame(s: &LiveSettings) {
+    if s.preset == LivePreset::Raster {
+        return;
+    }
+    let was_confirmed = TRACED_CONFIRMED.swap(true, Ordering::Relaxed);
+    let mut keep = s.clone();
+    keep.volume = VolumeSetting::default();
+    let changed = if let Ok(mut p) = prefs().lock() {
+        let diff = *p != keep;
+        *p = keep;
+        diff
+    } else {
+        false
+    };
+    if !was_confirmed || changed {
+        PREFS_DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Clears traced-preset confirmation after a live GPU error and downgrades the persisted default
+/// back to `Raster` so future app launches cannot crash-loop.
+pub fn clear_traced_confirmation() {
+    TRACED_CONFIRMED.store(false, Ordering::Relaxed);
+    if let Ok(mut p) = prefs().lock()
+        && p.preset != LivePreset::Raster
+    {
+        p.preset = LivePreset::Raster;
+        PREFS_DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
 fn flush_prefs(ctx: &egui::Context) {
     if PREFS_DIRTY.load(Ordering::Relaxed) && !ctx.input(|i| i.pointer.any_down()) {
         PREFS_DIRTY.store(false, Ordering::Relaxed);
-        let text = prefs().lock().ok().and_then(|s| serde_json::to_string_pretty(&*s).ok());
+        let text = prefs().lock().ok().and_then(|s| {
+            let mut to_disk = s.clone();
+            if to_disk.preset != LivePreset::Raster && !TRACED_CONFIRMED.load(Ordering::Relaxed) {
+                to_disk.preset = LivePreset::Raster;
+            }
+            serde_json::to_string_pretty(&to_disk).ok()
+        });
         if let Some(text) = text {
             let path = prefs_path();
             if let Some(dir) = path.parent() {
@@ -95,8 +139,12 @@ pub fn preset_name(p: LivePreset) -> &'static str {
 fn preset_help(p: LivePreset) -> &'static str {
     match p {
         LivePreset::Raster => "The standard viewer: shaded surfaces with slices and isosurfaces",
-        LivePreset::Enhanced => "Ray traced shadows, ambient occlusion and reflections with a denoiser; a volume of the CFD / magnetics panel",
-        LivePreset::Pt => "Progressive path tracing: soft shadows and reflections that refine while the camera rests; a volume of the CFD / magnetics panel",
+        LivePreset::Enhanced => {
+            "Ray traced shadows, ambient occlusion and reflections with a denoiser; a volume of the CFD / magnetics panel"
+        }
+        LivePreset::Pt => {
+            "Progressive path tracing: soft shadows and reflections that refine while the camera rests; a volume of the CFD / magnetics panel"
+        }
     }
 }
 
@@ -141,13 +189,17 @@ pub fn color_mode_label(m: ColorMode) -> &'static str {
 pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
     let before = st.clone();
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt((salt, "preset")).selected_text(preset_name(st.preset)).width(104.0).show_ui(ui, |ui| {
-            for p in [LivePreset::Raster, LivePreset::Enhanced, LivePreset::Pt] {
-                ui.selectable_value(&mut st.preset, p, preset_name(p)).on_hover_text(preset_help(p));
-            }
-        });
-        let menu = egui::containers::menu::MenuButton::new(icons::atom(icons::ui::SETTINGS))
-            .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
+        egui::ComboBox::from_id_salt((salt, "preset")).selected_text(preset_name(st.preset)).width(104.0).show_ui(
+            ui,
+            |ui| {
+                for p in [LivePreset::Raster, LivePreset::Enhanced, LivePreset::Pt] {
+                    ui.selectable_value(&mut st.preset, p, preset_name(p)).on_hover_text(preset_help(p));
+                }
+            },
+        );
+        let menu = egui::containers::menu::MenuButton::new(icons::atom(icons::ui::SETTINGS)).config(
+            egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        );
         let (btn, _) = menu.ui(ui, |ui| settings(ui, st));
         btn.on_hover_text("Render settings");
     });
@@ -218,7 +270,9 @@ fn env_label(p: &EnvPreset) -> String {
         EnvPreset::Studio => "Studio".into(),
         EnvPreset::Hdri(id) => match bundled_hdris().iter().find(|(i, _)| i == id) {
             Some((_, label)) => (*label).to_string(),
-            None => std::path::Path::new(id).file_name().map_or_else(|| id.clone(), |f| f.to_string_lossy().into_owned()),
+            None => {
+                std::path::Path::new(id).file_name().map_or_else(|| id.clone(), |f| f.to_string_lossy().into_owned())
+            }
         },
     }
 }
@@ -237,26 +291,36 @@ pub fn env_controls(ui: &mut egui::Ui, env: &mut EnvSettings, salt: &str) -> boo
     let before = env.clone();
     ui.horizontal(|ui| {
         ui.label("lighting");
-        egui::ComboBox::from_id_salt((salt, "env_preset")).selected_text(env_label(&env.preset)).width(170.0).show_ui(ui, |ui| {
-            ui.selectable_value(&mut env.preset, EnvPreset::Default, "Default");
-            ui.selectable_value(&mut env.preset, EnvPreset::Studio, "Studio");
-            for (id, label) in bundled_hdris() {
-                let cur = matches!(&env.preset, EnvPreset::Hdri(c) if c == id);
-                if ui.selectable_label(cur, *label).clicked() {
-                    env.preset = EnvPreset::Hdri((*id).to_string());
+        egui::ComboBox::from_id_salt((salt, "env_preset")).selected_text(env_label(&env.preset)).width(170.0).show_ui(
+            ui,
+            |ui| {
+                ui.selectable_value(&mut env.preset, EnvPreset::Default, "Default");
+                ui.selectable_value(&mut env.preset, EnvPreset::Studio, "Studio");
+                for (id, label) in bundled_hdris() {
+                    let cur = matches!(&env.preset, EnvPreset::Hdri(c) if c == id);
+                    if ui.selectable_label(cur, *label).clicked() {
+                        env.preset = EnvPreset::Hdri((*id).to_string());
+                    }
                 }
-            }
-            ui.separator();
-            if ui.selectable_label(false, "HDRI file…").clicked()
-                && let Some(path) = rfd::FileDialog::new().set_title("HDRI environment").add_filter("HDR image", &["hdr", "exr"]).pick_file()
-            {
-                env.preset = EnvPreset::Hdri(path.to_string_lossy().into_owned());
-            }
-        });
+                ui.separator();
+                if ui.selectable_label(false, "HDRI file…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("HDRI environment")
+                        .add_filter("HDR image", &["hdr", "exr"])
+                        .pick_file()
+                {
+                    env.preset = EnvPreset::Hdri(path.to_string_lossy().into_owned());
+                }
+            },
+        );
     });
     let hdri = matches!(env.preset, EnvPreset::Hdri(_));
     ui.add(egui::Slider::new(&mut env.intensity, 0.0..=10.0).text("intensity").max_decimals(2));
-    ui.add_enabled(hdri, egui::Slider::new(&mut env.rotation_deg, 0.0..=360.0).text("rotation").suffix("°").max_decimals(0)).on_disabled_hover_text("Rotation applies to HDRI environments");
+    ui.add_enabled(
+        hdri,
+        egui::Slider::new(&mut env.rotation_deg, 0.0..=360.0).text("rotation").suffix("°").max_decimals(0),
+    )
+    .on_disabled_hover_text("Rotation applies to HDRI environments");
     ui.checkbox(&mut env.sun, "sun").on_hover_text("Add a directional sun light to the environment");
     ui.horizontal(|ui| {
         ui.label("ground");
@@ -281,6 +345,11 @@ pub fn overlay(ui: &mut egui::Ui, st: &mut LiveSettings, _info: PanelInfo, salt:
 pub fn status_text(st: &LiveSettings, info: PanelInfo, dark: bool) -> Option<(String, Color32)> {
     match (info.note, info.status) {
         (Some(n), _) => Some((format!("raster: {n}"), theme::warn(dark))),
+        (None, Some(s)) if st.preset != LivePreset::Raster && s.preparing => {
+            let weak = if dark { Color32::from_gray(176) } else { Color32::from_gray(96) };
+            let msg = if s.note.is_empty() { "Preparing GPU renderer…".to_string() } else { s.note.clone() };
+            Some((msg, weak))
+        }
         (None, Some(s)) if st.preset != LivePreset::Raster => {
             let weak = if dark { Color32::from_gray(176) } else { Color32::from_gray(96) };
             Some((status_line(st.preset, s), weak))
@@ -323,11 +392,29 @@ pub struct VolumeUi {
 
 impl Default for VolumeUi {
     fn default() -> Self {
-        VolumeUi { on: false, colormap: "auto".into(), auto_range: true, range: [0.0, 1.0], opacity: TransferFunction::default().opacity, scale: 1.0, liquid_absorption: 1.0, shadows: false, shape: None, edited: false }
+        VolumeUi {
+            on: false,
+            colormap: "auto".into(),
+            auto_range: true,
+            range: [0.0, 1.0],
+            opacity: TransferFunction::default().opacity,
+            scale: 1.0,
+            liquid_absorption: 1.0,
+            shadows: false,
+            shape: None,
+            edited: false,
+        }
     }
 }
 
-const COLORMAPS: [(&str, &str); 6] = [("auto", "auto (viridis; diverging for signed)"), ("default", "blue-red"), ("viridis", "viridis"), ("turbo", "turbo"), ("diverging", "diverging"), ("phase", "phase")];
+const COLORMAPS: [(&str, &str); 6] = [
+    ("auto", "auto (viridis; diverging for signed)"),
+    ("default", "blue-red"),
+    ("viridis", "viridis"),
+    ("turbo", "turbo"),
+    ("diverging", "diverging"),
+    ("phase", "phase"),
+];
 
 impl VolumeUi {
     /// Follows the shape of the quantity: an unedited curve takes the default of the shape.
@@ -344,13 +431,25 @@ impl VolumeUi {
     pub fn tf(&self, shape: TfShape) -> TransferFunction {
         let mut pts = self.opacity.clone();
         pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        TransferFunction { colormap: self.colormap.clone(), range: (!self.auto_range && self.range[1] > self.range[0]).then_some(self.range), opacity: pts, ..TransferFunction::default_for(shape) }
+        TransferFunction {
+            colormap: self.colormap.clone(),
+            range: (!self.auto_range && self.range[1] > self.range[0]).then_some(self.range),
+            opacity: pts,
+            ..TransferFunction::default_for(shape)
+        }
     }
 
     /// The setting of the live renderer for `choice`.
     pub fn setting(&self, choice: VolumeChoice, shape: TfShape) -> VolumeSetting {
         let liq_abs = if self.liquid_absorption.is_finite() { self.liquid_absorption.max(0.0) } else { 1.0 };
-        VolumeSetting { choice, opacity: self.scale, tf: Some(self.tf(shape)), liquid: None, liquid_absorption: liq_abs, shadows: self.shadows }
+        VolumeSetting {
+            choice,
+            opacity: self.scale,
+            tf: Some(self.tf(shape)),
+            liquid: None,
+            liquid_absorption: liq_abs,
+            shadows: self.shadows,
+        }
     }
 
     /// Hash of everything that changes the volume (not its data).
@@ -384,7 +483,14 @@ impl VolumeUi {
 
     /// As [`Self::ui`], with explicit control over whether the free-surface liquid absorption slider is shown
     /// (displayed even when scalar volume rendering is off).
-    pub fn ui_with_liquid(&mut self, ui: &mut egui::Ui, salt: &str, shape: TfShape, unit: &str, show_liquid_abs: bool) -> bool {
+    pub fn ui_with_liquid(
+        &mut self,
+        ui: &mut egui::Ui,
+        salt: &str,
+        shape: TfShape,
+        unit: &str,
+        show_liquid_abs: bool,
+    ) -> bool {
         let before = self.clone();
         self.follow(shape);
         if show_liquid_abs {
@@ -418,7 +524,11 @@ impl VolumeUi {
                 }
             });
         }
-        ui.label(RichText::new("opacity over the range (drag the points; double-click adds, right-click removes)").small().weak());
+        ui.label(
+            RichText::new("opacity over the range (drag the points; double-click adds, right-click removes)")
+                .small()
+                .weak(),
+        );
         let cm = self.color_fn(shape);
         if curve_editor(ui, egui::Id::unique((salt, "vol_curve")), &mut self.opacity, &*cm) {
             self.edited = true;
@@ -429,7 +539,8 @@ impl VolumeUi {
                 self.edited = false;
             }
         });
-        ui.add(egui::Slider::new(&mut self.scale, 0.1..=10.0).logarithmic(true).text("opacity scale")).on_hover_text("Factor on the density of the volume");
+        ui.add(egui::Slider::new(&mut self.scale, 0.1..=10.0).logarithmic(true).text("opacity scale"))
+            .on_hover_text("Factor on the density of the volume");
         ui.checkbox(&mut self.shadows, "volume casts shadows");
         *self != before
     }
@@ -465,10 +576,8 @@ fn curve_editor(ui: &mut egui::Ui, id: egui::Id, pts: &mut Vec<[f32; 2]>, cm: &d
         Pos2::new(rect.min.x + y_axis_w, rect.min.y + 4.0),
         Pos2::new(rect.max.x - 4.0, rect.max.y - 12.0 - x_tick_h),
     );
-    let strip = Rect::from_min_max(
-        Pos2::new(plot.left(), plot.bottom() + 3.0),
-        Pos2::new(plot.right(), plot.bottom() + 11.0),
-    );
+    let strip =
+        Rect::from_min_max(Pos2::new(plot.left(), plot.bottom() + 3.0), Pos2::new(plot.right(), plot.bottom() + 11.0));
     let painter = ui.painter_at(rect.expand(4.0));
     let vis = ui.visuals();
     let dark = vis.dark_mode;
@@ -479,7 +588,10 @@ fn curve_editor(ui: &mut egui::Ui, id: egui::Id, pts: &mut Vec<[f32; 2]>, cm: &d
     painter.rect_stroke(plot, 2.0, vis.widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
     for k in 1..4 {
         let y = plot.bottom() - plot.height() * k as f32 / 4.0;
-        painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.4)));
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color.gamma_multiply(0.4)),
+        );
     }
     // Y-axis opacity ticks (0, 0.5, 1)
     for (frac, lbl) in [(0.0, "0"), (0.5, "0.5"), (1.0, "1")] {
@@ -489,24 +601,49 @@ fn curve_editor(ui: &mut egui::Ui, id: egui::Id, pts: &mut Vec<[f32; 2]>, cm: &d
     let n_seg = 48;
     for i in 0..n_seg {
         let (a, b) = (i as f32 / n_seg as f32, (i + 1) as f32 / n_seg as f32);
-        painter.rect_filled(Rect::from_min_max(Pos2::new(strip.left() + a * strip.width(), strip.top()), Pos2::new(strip.left() + b * strip.width() + 0.5, strip.bottom())), 0.0, cm((a + b) * 0.5));
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(strip.left() + a * strip.width(), strip.top()),
+                Pos2::new(strip.left() + b * strip.width() + 0.5, strip.bottom()),
+            ),
+            0.0,
+            cm((a + b) * 0.5),
+        );
     }
     // X-axis normalized value ticks (0, 0.5, 1)
     painter.text(Pos2::new(strip.left(), strip.bottom() + 2.0), Align2::LEFT_TOP, "0", tick_font.clone(), tick_col);
-    painter.text(Pos2::new(strip.center().x, strip.bottom() + 2.0), Align2::CENTER_TOP, "0.5", tick_font.clone(), tick_col);
+    painter.text(
+        Pos2::new(strip.center().x, strip.bottom() + 2.0),
+        Align2::CENTER_TOP,
+        "0.5",
+        tick_font.clone(),
+        tick_col,
+    );
     painter.text(Pos2::new(strip.right(), strip.bottom() + 2.0), Align2::RIGHT_TOP, "1", tick_font, tick_col);
 
-    let to_screen = |p: [f32; 2]| Pos2::new(plot.left() + p[0].clamp(0.0, 1.0) * plot.width(), plot.bottom() - (p[1] / TOP).clamp(0.0, 1.0) * plot.height());
+    let to_screen = |p: [f32; 2]| {
+        Pos2::new(
+            plot.left() + p[0].clamp(0.0, 1.0) * plot.width(),
+            plot.bottom() - (p[1] / TOP).clamp(0.0, 1.0) * plot.height(),
+        )
+    };
     let mut changed = false;
     if pts.len() < 2 {
         *pts = TransferFunction::default().opacity;
         changed = true;
     }
-    let line: Vec<Pos2> = std::iter::once(Pos2::new(plot.left(), to_screen(pts[0]).y)).chain(pts.iter().map(|p| to_screen(*p))).chain(std::iter::once(Pos2::new(plot.right(), to_screen(pts[pts.len() - 1]).y))).collect();
+    let line: Vec<Pos2> = std::iter::once(Pos2::new(plot.left(), to_screen(pts[0]).y))
+        .chain(pts.iter().map(|p| to_screen(*p)))
+        .chain(std::iter::once(Pos2::new(plot.right(), to_screen(pts[pts.len() - 1]).y)))
+        .collect();
     let accent = theme::accent(dark);
     // the area under the curve as one convex trapezoid per segment
     for w in line.windows(2) {
-        painter.add(egui::Shape::convex_polygon(vec![w[0], w[1], Pos2::new(w[1].x, plot.bottom()), Pos2::new(w[0].x, plot.bottom())], accent.gamma_multiply(0.18), Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(
+            vec![w[0], w[1], Pos2::new(w[1].x, plot.bottom()), Pos2::new(w[0].x, plot.bottom())],
+            accent.gamma_multiply(0.18),
+            Stroke::NONE,
+        ));
     }
     painter.add(egui::Shape::line(line, Stroke::new(1.5, accent)));
     let n = pts.len();

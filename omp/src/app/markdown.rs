@@ -92,7 +92,12 @@ pub fn show(ui: &mut egui::Ui, id_salt: impl Hash + std::fmt::Debug, text: &str)
 }
 
 /// Renders `text` with optional search highlighting and match navigation, returning any clicked link.
-pub fn show_search(ui: &mut egui::Ui, id_salt: impl Hash + std::fmt::Debug, text: &str, search: &mut SearchHighlight<'_>) -> Option<DocLink> {
+pub fn show_search(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    text: &str,
+    search: &mut SearchHighlight<'_>,
+) -> Option<DocLink> {
     let blocks = cached(ui.ctx(), text);
     let mut clicked = None;
     ui.push_id(id_salt, |ui| {
@@ -295,13 +300,16 @@ fn parse(text: &str) -> Vec<Block> {
                 rows.push(split_cells(lines[i].trim()));
                 i += 1;
             }
-            let is_sep = |r: &Vec<String>| !r.is_empty() && r.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')));
+            let is_sep = |r: &Vec<String>| {
+                !r.is_empty() && r.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+            };
             let has_sep = rows.len() >= 2 && is_sep(&rows[1]);
             let head = if has_sep { rows.remove(0) } else { vec![] };
             if has_sep {
                 rows.remove(0);
             }
-            let body: Vec<Vec<Vec<Span>>> = rows.iter().filter(|r| !is_sep(r)).map(|r| r.iter().map(|c| inline(c)).collect()).collect();
+            let body: Vec<Vec<Vec<Span>>> =
+                rows.iter().filter(|r| !is_sep(r)).map(|r| r.iter().map(|c| inline(c)).collect()).collect();
             blocks.push(Block::Table { head: head.iter().map(|c| inline(c)).collect(), rows: body });
             continue;
         }
@@ -315,7 +323,15 @@ fn parse(text: &str) -> Vec<Block> {
                 let n = lines[i];
                 let nt = n.trim();
                 let ni = n.len() - n.trim_start().len();
-                if nt.is_empty() || ni <= indent || list_marker(nt).is_some() || nt.starts_with('#') || nt.starts_with('|') || nt.starts_with("$$") || nt.starts_with('>') || nt.starts_with("```") {
+                if nt.is_empty()
+                    || ni <= indent
+                    || list_marker(nt).is_some()
+                    || nt.starts_with('#')
+                    || nt.starts_with('|')
+                    || nt.starts_with("$$")
+                    || nt.starts_with('>')
+                    || nt.starts_with("```")
+                {
                     break;
                 }
                 text.push(' ');
@@ -426,7 +442,10 @@ fn inline_into(c: &[char], bold: bool, italic: bool, strike: bool, out: &mut Vec
         let ch = c[i];
         let prev_alnum = i > 0 && c[i - 1].is_alphanumeric();
         // escapes
-        if ch == '\\' && i + 1 < c.len() && matches!(c[i + 1], '*' | '$' | '`' | '[' | ']' | '\\' | '_' | '#' | '|' | '~') {
+        if ch == '\\'
+            && i + 1 < c.len()
+            && matches!(c[i + 1], '*' | '$' | '`' | '[' | ']' | '\\' | '_' | '#' | '|' | '~')
+        {
             buf.push(c[i + 1]);
             i += 2;
             continue;
@@ -450,8 +469,14 @@ fn inline_into(c: &[char], bold: bool, italic: bool, strike: bool, out: &mut Vec
             }
         }
         // italic
-        if ch == '*' && !prev_alnum && !(i > 0 && c[i - 1] == '_') && c.get(i + 1).is_some_and(|x| x.is_alphanumeric()) {
-            let close = (i + 2..c.len()).find(|&k| c[k] == '*' && !c[k - 1].is_whitespace() && c.get(k + 1) != Some(&'*') && !c.get(k + 1).is_some_and(|x| x.is_alphanumeric()));
+        if ch == '*' && !prev_alnum && !(i > 0 && c[i - 1] == '_') && c.get(i + 1).is_some_and(|x| x.is_alphanumeric())
+        {
+            let close = (i + 2..c.len()).find(|&k| {
+                c[k] == '*'
+                    && !c[k - 1].is_whitespace()
+                    && c.get(k + 1) != Some(&'*')
+                    && !c.get(k + 1).is_some_and(|x| x.is_alphanumeric())
+            });
             if let Some(e) = close {
                 push_text(out, &mut buf, bold, italic, strike);
                 inline_into(&c[i + 1..e], bold, true, strike, out);
@@ -539,17 +564,35 @@ fn cross_ref(body: &str) -> Option<Span> {
     }
     if let Some(sec) = target.strip_prefix("manual:") {
         let sec = sec.trim();
-        return Some(Span::Link { label: text.unwrap_or_else(|| sec.to_string()), link: DocLink::Manual(sec.to_string()) });
+        return Some(Span::Link {
+            label: text.unwrap_or_else(|| sec.to_string()),
+            link: DocLink::Manual(sec.to_string()),
+        });
     }
     if let Some(id) = target.strip_prefix("example:") {
         let id = id.trim();
-        let label = text.unwrap_or_else(|| omp::demos::demos().iter().find(|d| d.id == id).map(|d| d.name.to_string()).unwrap_or_else(|| id.to_string()));
+        let label = text.unwrap_or_else(|| {
+            omp::demos::demos()
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.name.to_string())
+                .unwrap_or_else(|| id.to_string())
+        });
         return Some(Span::Link { label, link: DocLink::Example(id.to_string()) });
     }
     match omp::library::def(target) {
-        Some(d) => Some(Span::Link { label: text.unwrap_or_else(|| d.name.to_string()), link: DocLink::Component(target.to_string()) }),
+        Some(d) => Some(Span::Link {
+            label: text.unwrap_or_else(|| d.name.to_string()),
+            link: DocLink::Component(target.to_string()),
+        }),
         // unknown kind: show the text without a dead link
-        None => Some(Span::Text { t: text.unwrap_or_else(|| target.to_string()), bold: false, italic: false, code: false, strike: false }),
+        None => Some(Span::Text {
+            t: text.unwrap_or_else(|| target.to_string()),
+            bold: false,
+            italic: false,
+            code: false,
+            strike: false,
+        }),
     }
 }
 
@@ -599,7 +642,27 @@ fn emit_auto(out: &mut Runs, t: &str, pos: i8, force_upright: bool) {
 fn is_std_func(name: &str) -> bool {
     matches!(
         name,
-        "sin" | "cos" | "tan" | "exp" | "ln" | "log" | "min" | "max" | "det" | "sinh" | "cosh" | "tanh" | "arcsin" | "arccos" | "arctan" | "lim" | "sup" | "inf" | "arg" | "Re" | "Im"
+        "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "ln"
+            | "log"
+            | "min"
+            | "max"
+            | "det"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "lim"
+            | "sup"
+            | "inf"
+            | "arg"
+            | "Re"
+            | "Im"
     )
 }
 
@@ -699,7 +762,8 @@ fn symbol(name: &str) -> Option<&'static str> {
         "forall" => "∀",
         "exists" => "∃",
         "quad" | "qquad" => "  ",
-        "sin" | "cos" | "tan" | "exp" | "ln" | "log" | "min" | "max" | "det" | "sinh" | "cosh" | "tanh" | "arctan" | "lim" | "sup" | "inf" => return None,
+        "sin" | "cos" | "tan" | "exp" | "ln" | "log" | "min" | "max" | "det" | "sinh" | "cosh" | "tanh" | "arctan"
+        | "lim" | "sup" | "inf" => return None,
         _ => return None,
     })
 }
@@ -764,7 +828,13 @@ fn script(arg: &[char], up: bool, out: &mut Runs, pos: i8, force_upright: bool) 
     match mapped {
         Some(m) if !p.is_empty() => emit(out, &m, pos, true),
         _ => {
-            let target_pos = if pos != 0 { pos } else if up { 1 } else { -1 };
+            let target_pos = if pos != 0 {
+                pos
+            } else if up {
+                1
+            } else {
+                -1
+            };
             for r in runs {
                 emit(out, &r.text, target_pos, r.upright);
             }
@@ -1015,7 +1085,14 @@ fn split_spans_lines(spans: &[Span]) -> Vec<Vec<Span>> {
 }
 
 /// Lays out spans: runs of plain text become single wrapped labels, links flow inline with word-level wrapping.
-fn show_spans(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, clicked: &mut Option<DocLink>, search: &mut SearchHighlight<'_>) {
+fn show_spans(
+    ui: &mut egui::Ui,
+    spans: &[Span],
+    size: f32,
+    strong: bool,
+    clicked: &mut Option<DocLink>,
+    search: &mut SearchHighlight<'_>,
+) {
     let has_link = spans.iter().any(|s| matches!(s, Span::Link { .. }));
     let text_col = if strong { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
     let strong_col = ui.visuals().strong_text_color();
@@ -1023,7 +1100,11 @@ fn show_spans(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, clicke
     let make_fmt = |bold: bool, italic: bool, code: bool, strike: bool| -> TextFormat {
         let col = if bold || strong { strong_col } else { text_col };
         TextFormat {
-            font_id: if code { FontId::monospace((size * 0.92).max(theme::FONT_MIN)) } else { FontId::proportional(size) },
+            font_id: if code {
+                FontId::monospace((size * 0.92).max(theme::FONT_MIN))
+            } else {
+                FontId::proportional(size)
+            },
             color: col,
             italics: italic,
             strikethrough: if strike { Stroke::new(1.0, col) } else { Stroke::NONE },
@@ -1098,7 +1179,11 @@ fn show_spans(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, clicke
                     append_highlighted(&mut job, t, fmt, ui, search, &mut hit_active);
                 }
                 Span::Math(runs) => append_runs(&mut job, ui, runs, size, math_color(ui)),
-                Span::EqRef(n) => job.append(&format!("({n})"), 0.0, TextFormat { font_id: FontId::proportional(size), color: text_col, ..Default::default() }),
+                Span::EqRef(n) => job.append(
+                    &format!("({n})"),
+                    0.0,
+                    TextFormat { font_id: FontId::proportional(size), color: text_col, ..Default::default() },
+                ),
                 Span::Link { .. } => {}
             }
         }
@@ -1111,7 +1196,14 @@ fn show_spans(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool, clicke
     }
 }
 
-fn render_block(ui: &mut egui::Ui, bi: usize, b: &Block, clicked: &mut Option<DocLink>, first: bool, search: &mut SearchHighlight<'_>) {
+fn render_block(
+    ui: &mut egui::Ui,
+    bi: usize,
+    b: &Block,
+    clicked: &mut Option<DocLink>,
+    first: bool,
+    search: &mut SearchHighlight<'_>,
+) {
     let size = body_size(ui);
     let dark = ui.visuals().dark_mode;
     match b {
@@ -1182,7 +1274,11 @@ fn render_block(ui: &mut egui::Ui, bi: usize, b: &Block, clicked: &mut Option<Do
         Block::Eq { num, runs } => {
             let w = ui.available_width();
             let num_txt = format!("({num})");
-            let num_galley = ui.painter().layout_no_wrap(num_txt.clone(), FontId::proportional(size), ui.visuals().weak_text_color());
+            let num_galley = ui.painter().layout_no_wrap(
+                num_txt.clone(),
+                FontId::proportional(size),
+                ui.visuals().weak_text_color(),
+            );
             let num_reserve = num_galley.size().x + 14.0;
             let mut job = LayoutJob::default();
             append_runs(&mut job, ui, runs, size * 1.15, math_color(ui));
@@ -1191,10 +1287,17 @@ fn render_block(ui: &mut egui::Ui, bi: usize, b: &Block, clicked: &mut Option<Do
             let h = galley.size().y.max(num_galley.size().y) + 8.0;
             let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             let usable_w = (w - num_reserve).max(48.0);
-            let eq_x = (rect.left() + 0.5 * (usable_w - galley.size().x)).clamp(rect.left(), (rect.right() - num_reserve - galley.size().x).max(rect.left()));
+            let eq_x = (rect.left() + 0.5 * (usable_w - galley.size().x))
+                .clamp(rect.left(), (rect.right() - num_reserve - galley.size().x).max(rect.left()));
             let eq_y = rect.center().y - 0.5 * galley.size().y;
             ui.painter().galley(egui::pos2(eq_x, eq_y), galley, math_color(ui));
-            ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, num_txt, FontId::proportional(size), ui.visuals().weak_text_color());
+            ui.painter().text(
+                rect.right_center(),
+                egui::Align2::RIGHT_CENTER,
+                num_txt,
+                FontId::proportional(size),
+                ui.visuals().weak_text_color(),
+            );
             ui.add_space(4.0);
         }
         Block::Code { lang, code } => {
@@ -1353,10 +1456,17 @@ mod tests {
     fn headings_levels_one_to_four() {
         let b = parse("# One\n## Two\n### Three\n#### Four\n##### Five\n#NoSpace");
         assert_eq!(kinds(&b), ["heading", "heading", "heading", "heading", "para"]);
-        let levels: Vec<u8> = b.iter().filter_map(|x| if let Block::Heading(l, _) = x { Some(*l) } else { None }).collect();
+        let levels: Vec<u8> =
+            b.iter().filter_map(|x| if let Block::Heading(l, _) = x { Some(*l) } else { None }).collect();
         assert_eq!(levels, [1, 2, 3, 4]);
         // five hashes and a missing space are text; single newlines inside a paragraph stay line breaks
-        assert_eq!(flat(match &b[4] { Block::Para(s) => s, _ => unreachable!() }), "##### Five\n#NoSpace");
+        assert_eq!(
+            flat(match &b[4] {
+                Block::Para(s) => s,
+                _ => unreachable!(),
+            }),
+            "##### Five\n#NoSpace"
+        );
     }
 
     #[test]
@@ -1397,7 +1507,14 @@ mod tests {
                 _ => panic!("expected items"),
             })
             .collect();
-        assert_eq!(got, [("1.".to_string(), "first".to_string()), ("2.".to_string(), "second".to_string()), ("12.".to_string(), "twelfth".to_string())]);
+        assert_eq!(
+            got,
+            [
+                ("1.".to_string(), "first".to_string()),
+                ("2.".to_string(), "second".to_string()),
+                ("12.".to_string(), "twelfth".to_string())
+            ]
+        );
         // four digits are not a list marker
         assert_eq!(kinds(&parse("2024. a year")), ["para"]);
     }
@@ -1461,9 +1578,12 @@ mod tests {
 
     #[test]
     fn display_equations_are_numbered_and_resolved() {
-        let b = parse("$$ E = mc^2 $$ {#eq:emc}\n\n$$ F = ma $$\n\n$$ a = b $$ {#eq:last}\n\nSee (@eq:emc), (@eq:last) and (@eq:nope).");
+        let b = parse(
+            "$$ E = mc^2 $$ {#eq:emc}\n\n$$ F = ma $$\n\n$$ a = b $$ {#eq:last}\n\nSee (@eq:emc), (@eq:last) and (@eq:nope).",
+        );
         assert_eq!(kinds(&b), ["eq", "eq", "eq", "para"]);
-        let nums: Vec<usize> = b.iter().filter_map(|x| if let Block::Eq { num, .. } = x { Some(*num) } else { None }).collect();
+        let nums: Vec<usize> =
+            b.iter().filter_map(|x| if let Block::Eq { num, .. } = x { Some(*num) } else { None }).collect();
         assert_eq!(nums, [1, 2, 3]);
         let Block::Para(s) = &b[3] else { unreachable!() };
         assert_eq!(flat(s), "See (1), (3) and (?).", "labels resolve to the number, an unknown label to (?)");
@@ -1507,12 +1627,26 @@ mod tests {
 
     #[test]
     fn bold_and_italic() {
-        assert_eq!(styled(&inline("**bold** text")), [("bold".to_string(), true, false, false), (" text".to_string(), false, false, false)]);
-        assert_eq!(styled(&inline("an *emphasis* word")), [("an ".to_string(), false, false, false), ("emphasis".to_string(), false, true, false), (" word".to_string(), false, false, false)]);
+        assert_eq!(
+            styled(&inline("**bold** text")),
+            [("bold".to_string(), true, false, false), (" text".to_string(), false, false, false)]
+        );
+        assert_eq!(
+            styled(&inline("an *emphasis* word")),
+            [
+                ("an ".to_string(), false, false, false),
+                ("emphasis".to_string(), false, true, false),
+                (" word".to_string(), false, false, false)
+            ]
+        );
         // italic inside bold keeps both styles
         assert_eq!(
             styled(&inline("**a *b* c**")),
-            [("a ".to_string(), true, false, false), ("b".to_string(), true, true, false), (" c".to_string(), true, false, false)]
+            [
+                ("a ".to_string(), true, false, false),
+                ("b".to_string(), true, true, false),
+                (" c".to_string(), true, false, false)
+            ]
         );
     }
 
@@ -1579,13 +1713,28 @@ mod tests {
     fn cross_references_to_components_manual_and_examples() {
         let body = omp::library::def("body").expect("body kind");
         assert_eq!(links(&inline("[[body]]")), [(body.name.to_string(), DocLink::Component("body".into()))]);
-        assert_eq!(links(&inline("[[body|rigid bodies]]")), [("rigid bodies".to_string(), DocLink::Component("body".into()))]);
-        assert_eq!(links(&inline("[[manual:Model map]]")), [("Model map".to_string(), DocLink::Manual("Model map".into()))]);
-        assert_eq!(links(&inline("[[manual: Model map |the map]]")), [("the map".to_string(), DocLink::Manual("Model map".into()))]);
+        assert_eq!(
+            links(&inline("[[body|rigid bodies]]")),
+            [("rigid bodies".to_string(), DocLink::Component("body".into()))]
+        );
+        assert_eq!(
+            links(&inline("[[manual:Model map]]")),
+            [("Model map".to_string(), DocLink::Manual("Model map".into()))]
+        );
+        assert_eq!(
+            links(&inline("[[manual: Model map |the map]]")),
+            [("the map".to_string(), DocLink::Manual("Model map".into()))]
+        );
         let demo = omp::demos::demos().into_iter().next().expect("there are examples");
-        assert_eq!(links(&inline(&format!("[[example:{}]]", demo.id))), [(demo.name.to_string(), DocLink::Example(demo.id.to_string()))]);
+        assert_eq!(
+            links(&inline(&format!("[[example:{}]]", demo.id))),
+            [(demo.name.to_string(), DocLink::Example(demo.id.to_string()))]
+        );
         // an example id that does not exist still links, labelled by the id
-        assert_eq!(links(&inline("[[example:no_such_example]]")), [("no_such_example".to_string(), DocLink::Example("no_such_example".into()))]);
+        assert_eq!(
+            links(&inline("[[example:no_such_example]]")),
+            [("no_such_example".to_string(), DocLink::Example("no_such_example".into()))]
+        );
     }
 
     #[test]
@@ -1668,7 +1817,20 @@ mod tests {
 
     #[test]
     fn hostile_tex_does_not_panic() {
-        for t in [r"\frac{", r"\frac{a}", r"x^", r"x_", r"\", r"{{{", "}}}", r"\sqrt[", r"\dot", r"^^^^", r"\left\right", "\u{1F600}^2"] {
+        for t in [
+            r"\frac{",
+            r"\frac{a}",
+            r"x^",
+            r"x_",
+            r"\",
+            r"{{{",
+            "}}}",
+            r"\sqrt[",
+            r"\dot",
+            r"^^^^",
+            r"\left\right",
+            "\u{1F600}^2",
+        ] {
             let _ = tex_runs(t);
             let _ = parse(&format!("$$ {t} $$"));
             let _ = inline(&format!("$ {t}$ and ${t}$"));
@@ -1680,7 +1842,10 @@ mod tests {
     #[test]
     fn headings_lists_levels_one_to_three() {
         let h = headings("# A\ntext\n## B C\n### D\n#### E\n#NoSpace\n  ## Indented");
-        assert_eq!(h, [(1, "A".to_string()), (2, "B C".to_string()), (3, "D".to_string()), (2, "Indented".to_string())]);
+        assert_eq!(
+            h,
+            [(1, "A".to_string()), (2, "B C".to_string()), (3, "D".to_string()), (2, "Indented".to_string())]
+        );
         assert!(headings("no headings here").is_empty());
     }
 
@@ -1717,7 +1882,11 @@ mod tests {
     fn check_target(body: &str, manual_titles: &[&str], example_ids: &[&str]) -> Result<(), String> {
         let target = body.split_once('|').map_or(body, |(a, _)| a).trim();
         if let Some(sec) = target.strip_prefix("manual:") {
-            return if manual_titles.contains(&sec.trim()) { Ok(()) } else { Err(format!("no manual section `{}`", sec.trim())) };
+            return if manual_titles.contains(&sec.trim()) {
+                Ok(())
+            } else {
+                Err(format!("no manual section `{}`", sec.trim()))
+            };
         }
         if let Some(id) = target.strip_prefix("example:") {
             return if example_ids.contains(&id.trim()) { Ok(()) } else { Err(format!("no example `{}`", id.trim())) };
@@ -1742,10 +1911,25 @@ mod tests {
                 }
             }
             // every reference that resolves is a link in the parsed text (backticked kinds add more)
-            let n_links = all_spans(&blocks).iter().filter(|s| matches!(s, Span::Link { link: DocLink::Component(_) | DocLink::Manual(_) | DocLink::Example(_), .. })).count();
-            assert!(n_links >= targets.len(), "section `{title}`: {} references but only {n_links} links", targets.len());
+            let n_links = all_spans(&blocks)
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        Span::Link { link: DocLink::Component(_) | DocLink::Manual(_) | DocLink::Example(_), .. }
+                    )
+                })
+                .count();
+            assert!(
+                n_links >= targets.len(),
+                "section `{title}`: {} references but only {n_links} links",
+                targets.len()
+            );
             // no unresolved equation reference is left over
-            assert!(!all_spans(&blocks).iter().any(|s| matches!(s, Span::EqRef(_))), "section `{title}` keeps an unresolved EqRef");
+            assert!(
+                !all_spans(&blocks).iter().any(|s| matches!(s, Span::EqRef(_))),
+                "section `{title}` keeps an unresolved EqRef"
+            );
             let _ = headings(text);
         }
         assert!(bad.is_empty(), "unresolved references in the manual:\n{}", bad.join("\n"));
@@ -1754,7 +1938,13 @@ mod tests {
     #[test]
     fn manual_equation_references_all_resolve() {
         for (title, text) in omp::docs::manual() {
-            let rendered: String = parse(text).iter().filter_map(|b| if let Block::Para(s) | Block::Item { spans: s, .. } = b { Some(flat(s)) } else { None }).collect::<Vec<_>>().join("\n");
+            let rendered: String = parse(text)
+                .iter()
+                .filter_map(
+                    |b| if let Block::Para(s) | Block::Item { spans: s, .. } = b { Some(flat(s)) } else { None },
+                )
+                .collect::<Vec<_>>()
+                .join("\n");
             assert!(!rendered.contains("(?)"), "section `{title}` refers to an equation label that does not exist");
         }
     }
@@ -1780,8 +1970,21 @@ mod tests {
                         bad.push(format!("{} {what}: [[{t}]]: {why}", d.kind));
                     }
                 }
-                let n_links = all_spans(&blocks).iter().filter(|s| matches!(s, Span::Link { link: DocLink::Component(_) | DocLink::Manual(_) | DocLink::Example(_), .. })).count();
-                assert!(n_links >= targets.len(), "{} {what}: {} references but only {n_links} links", d.kind, targets.len());
+                let n_links = all_spans(&blocks)
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            Span::Link { link: DocLink::Component(_) | DocLink::Manual(_) | DocLink::Example(_), .. }
+                        )
+                    })
+                    .count();
+                assert!(
+                    n_links >= targets.len(),
+                    "{} {what}: {} references but only {n_links} links",
+                    d.kind,
+                    targets.len()
+                );
             }
         }
         assert!(bad.is_empty(), "unresolved references in component docs:\n{}", bad.join("\n"));
@@ -1794,7 +1997,11 @@ mod tests {
             let p = (d.build)();
             let blocks = parse(&p.description);
             let _ = headings(&p.description);
-            assert!(!all_spans(&blocks).iter().any(|s| matches!(s, Span::EqRef(_))), "{}: unresolved equation reference", d.id);
+            assert!(
+                !all_spans(&blocks).iter().any(|s| matches!(s, Span::EqRef(_))),
+                "{}: unresolved equation reference",
+                d.id
+            );
         }
     }
 }

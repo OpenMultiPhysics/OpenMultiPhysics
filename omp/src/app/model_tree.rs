@@ -47,17 +47,9 @@ fn cat_short_name(cat: Cat) -> &'static str {
 /// Paints a small disclosure triangle (`▸` or `▾`).
 fn paint_disclosure(painter: &egui::Painter, center: Pos2, open: bool, col: Color32) {
     let pts = if open {
-        vec![
-            center + Vec2::new(-3.5, -2.0),
-            center + Vec2::new(3.5, -2.0),
-            center + Vec2::new(0.0, 2.8),
-        ]
+        vec![center + Vec2::new(-3.5, -2.0), center + Vec2::new(3.5, -2.0), center + Vec2::new(0.0, 2.8)]
     } else {
-        vec![
-            center + Vec2::new(-2.0, -3.5),
-            center + Vec2::new(2.8, 0.0),
-            center + Vec2::new(-2.0, 3.5),
-        ]
+        vec![center + Vec2::new(-2.0, -3.5), center + Vec2::new(2.8, 0.0), center + Vec2::new(-2.0, 3.5)]
     };
     painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
 }
@@ -71,7 +63,6 @@ struct RowRes {
 
 /// Renders one compact tree row (optional disclosure arrow, icon, truncated
 /// label, optional right-side badge/action) with subtle pill backing and blue selection highlight.
-#[allow(clippy::too_many_arguments)]
 fn tree_row(
     ui: &mut egui::Ui,
     indent_level: usize,
@@ -96,7 +87,8 @@ fn tree_row(
     let tri_center = Pos2::new(rect.left() + indent + 7.0, rect.center().y);
     let tri_rect = Rect::from_center_size(tri_center, Vec2::splat(16.0));
     let pill_left = rect.left() + indent + 15.0;
-    let pill_rect = Rect::from_min_max(Pos2::new(pill_left, rect.top() + 1.0), Pos2::new(rect.right() - 2.0, rect.bottom() - 1.0));
+    let pill_rect =
+        Rect::from_min_max(Pos2::new(pill_left, rect.top() + 1.0), Pos2::new(rect.right() - 2.0, rect.bottom() - 1.0));
 
     let geom_btn_rect = if has_geom_btn {
         Some(Rect::from_center_size(Pos2::new(pill_rect.right() - 10.0, pill_rect.center().y), Vec2::new(16.0, 16.0)))
@@ -112,9 +104,17 @@ fn tree_row(
     let pill_bg = if selected {
         Some(sel_bg)
     } else if hovered {
-        Some(if dark { Color32::from_rgba_unmultiplied(120, 150, 200, 42) } else { Color32::from_rgba_unmultiplied(50, 110, 200, 28) })
+        Some(if dark {
+            Color32::from_rgba_unmultiplied(120, 150, 200, 42)
+        } else {
+            Color32::from_rgba_unmultiplied(50, 110, 200, 28)
+        })
     } else if leaf_pill {
-        Some(if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 10) } else { Color32::from_rgba_unmultiplied(20, 30, 50, 12) })
+        Some(if dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        } else {
+            Color32::from_rgba_unmultiplied(20, 30, 50, 12)
+        })
     } else {
         None
     };
@@ -122,11 +122,7 @@ fn tree_row(
         painter.rect_filled(pill_rect, CornerRadius::same(3), bg);
     }
 
-    let text_col = if selected {
-        sel_fg
-    } else {
-        ui.visuals().text_color()
-    };
+    let text_col = if selected { sel_fg } else { ui.visuals().text_color() };
     let tri_col = ui.visuals().weak_text_color();
 
     if let Some(open) = expandable {
@@ -153,21 +149,14 @@ fn tree_row(
         right_edge = gr.left() - 3.0;
     }
     if let Some(is_err) = issue {
-        let (iss_icon, iss_col) = if is_err {
-            (ic::ERROR, theme::error(dark))
-        } else {
-            (ic::WARNING, theme::warn(dark))
-        };
+        let (iss_icon, iss_col) =
+            if is_err { (ic::ERROR, theme::error(dark)) } else { (ic::WARNING, theme::warn(dark)) };
         let ir = Rect::from_center_size(Pos2::new(right_edge - 6.0, pill_rect.center().y), Vec2::splat(12.0));
         icons::paint(painter, ir, iss_icon, iss_col);
         right_edge -= 14.0;
     }
     if let Some(badge) = right_badge {
-        let bcol = if selected {
-            sel_fg.gamma_multiply(0.85)
-        } else {
-            ui.visuals().weak_text_color()
-        };
+        let bcol = if selected { sel_fg.gamma_multiply(0.85) } else { ui.visuals().weak_text_color() };
         let bgal = painter.layout_no_wrap(badge.to_string(), FontId::proportional(theme::FONT_MIN), bcol);
         let bx = right_edge - bgal.size().x;
         painter.galley(Pos2::new(bx, pill_rect.center().y - bgal.size().y * 0.5), bgal, bcol);
@@ -202,12 +191,7 @@ fn tree_row(
     } else if let Some(tip) = tooltip {
         resp.on_hover_text(tip);
     }
-    RowRes {
-        clicked,
-        double_clicked,
-        toggled,
-        geom_clicked,
-    }
+    RowRes { clicked, double_clicked, toggled, geom_clicked }
 }
 
 fn clip_text(painter: &egui::Painter, s: &str, font: &FontId, max_w: f32) -> String {
@@ -341,7 +325,12 @@ fn show_navigator(
                 let mini_bg = theme::canvas_fill(dark);
                 let mini_border = theme::border_subtle(dark);
                 painter.rect_filled(mini_rect, CornerRadius::same(theme::R_SM), mini_bg);
-                painter.rect_stroke(mini_rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, mini_border), StrokeKind::Inside);
+                painter.rect_stroke(
+                    mini_rect,
+                    CornerRadius::same(theme::R_SM),
+                    Stroke::new(1.0, mini_border),
+                    StrokeKind::Inside,
+                );
 
                 let view_world = canvas.view_world_rect(map_rect);
                 let world = if let Some(b) = components_bounds(project) {
@@ -398,7 +387,12 @@ fn show_navigator(
 
                     let is_sel = canvas.selected == Some(Selection::Comp(c.id)) || canvas.multi.contains(&c.id);
                     if is_sel {
-                        cpainter.rect_stroke(mr.expand(0.5), CornerRadius::same(1), Stroke::new(1.0, sel_accent), StrokeKind::Outside);
+                        cpainter.rect_stroke(
+                            mr.expand(0.5),
+                            CornerRadius::same(1),
+                            Stroke::new(1.0, sel_accent),
+                            StrokeKind::Outside,
+                        );
                     }
                 }
 
@@ -438,13 +432,7 @@ fn show_navigator(
 /// Draws the collapsible Model Tree overlay (with the floating Navigator window directly above it)
 /// anchored to the left side of the Model Map viewport (`canvas.last_rect`), including the live
 /// component search bar.
-pub fn show(
-    ctx: &egui::Context,
-    doc_id: u64,
-    canvas: &mut Canvas,
-    project: &Project,
-    issues: &[Issue],
-) -> TreeOut {
+pub fn show(ctx: &egui::Context, doc_id: u64, canvas: &mut Canvas, project: &Project, issues: &[Issue]) -> TreeOut {
     let mut out = TreeOut::default();
     let map_rect = canvas.last_rect;
     if !map_rect.is_positive() || map_rect.width() < 120.0 || map_rect.height() < 80.0 {

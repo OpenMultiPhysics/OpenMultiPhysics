@@ -14,7 +14,8 @@ fn embed_icon(manifest: &Path, out_dir: &Path, version: &str) {
     println!("cargo:rerun-if-changed=../assets/omp.ico");
     let ico = ico.display().to_string().replace('\\', "/");
     let ver = version;
-    let mut nums: Vec<String> = ver.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+    let mut nums: Vec<String> =
+        ver.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
     nums.resize(4, "0".to_string());
     let v = nums[..4].join(",");
     let rc = format!(
@@ -25,8 +26,11 @@ fn embed_icon(manifest: &Path, out_dir: &Path, version: &str) {
     );
     let rc_path = out_dir.join("omp.rc");
     std::fs::write(&rc_path, rc).expect("write omp.rc");
-    if let Err(e) = embed_resource::compile_for(&rc_path, &["omp"], embed_resource::NONE).manifest_required() {
-        panic!("embedding the application icon failed: {e} (rc.exe from the MSVC / Windows SDK environment is required)");
+    if let Err(e) = embed_resource::compile_for(&rc_path, &["omp", "omp-cli"], embed_resource::NONE).manifest_required()
+    {
+        panic!(
+            "embedding the application icon failed: {e} (rc.exe from the MSVC / Windows SDK environment is required)"
+        );
     }
 }
 
@@ -41,7 +45,8 @@ fn main() {
     let bridge_dir = env::var("DEP_OMP_BRIDGE_BRIDGE_DIR").unwrap_or_default();
     let chrono_lib_dir = env::var("DEP_OMP_BRIDGE_CHRONO_LIB_DIR").unwrap_or_default();
     let cantera_lib_dir = env::var("DEP_OMP_BRIDGE_CANTERA_LIB_DIR").unwrap_or_default();
-    let version = env::var("DEP_OMP_BRIDGE_VERSION").unwrap_or_else(|_| env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    let version =
+        env::var("DEP_OMP_BRIDGE_VERSION").unwrap_or_else(|_| env::var("CARGO_PKG_VERSION").unwrap_or_default());
 
     if target_os != "windows" {
         let rel = if target_os == "macos" { "@executable_path" } else { "$ORIGIN" };

@@ -98,13 +98,12 @@ fn block_on<F: std::future::Future>(f: F) -> Option<F::Output> {
     None
 }
 
-fn bytes<T: Copy>(v: &[T]) -> &[u8] {
-    // SAFETY: called with the #[repr(C)] vertex / uniform structs below, made of 4-byte fields only
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+fn bytes<T: bytemuck::Pod>(v: &[T]) -> &[u8] {
+    bytemuck::cast_slice(v)
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     /// view size (points)
     size: [f32; 2],
@@ -127,7 +126,7 @@ struct Uniforms {
 
 /// Triangle vertex: position (points, from the view's corner), camera depth, color, component.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct TriV {
     p: [f32; 2],
     z: f32,
@@ -137,7 +136,7 @@ struct TriV {
 
 /// Sphere instance: center (camera coordinates) and radius, body axes, screen bounds, octant colors.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SphI {
     c: [f32; 4],
     ax: [f32; 3],
@@ -151,7 +150,7 @@ struct SphI {
 
 /// Line segment instance: ends (points), camera depths, half width (pixels), color, pick id.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SegI {
     ab: [f32; 4],
     z: [f32; 2],
@@ -165,7 +164,7 @@ const MAX_LIQ_MATS: usize = 32;
 
 /// Uniform table of per-mesh liquid optical parameters (`@group(0) @binding(1)`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct LiqMats {
     mats: [LiquidMat; MAX_LIQ_MATS],
 }
@@ -179,7 +178,7 @@ impl Default for LiqMats {
 /// Translucent liquid triangle vertex (48 bytes, 16-byte aligned): screen pos, depth, camera-space pos/normal,
 /// packed unorm shallow sRGB + foam, spatial depth cue, and per-mesh material index.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct LiqV {
     p: [f32; 2],
     z: f32,
@@ -192,7 +191,7 @@ struct LiqV {
 
 /// Local-space triangle vertex of a persistent GPU-retained rigid body or terrain tile (28 bytes).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RetainedVert {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
@@ -205,7 +204,7 @@ pub struct RetainedVert {
 /// `model_mat` transforms local-space vertices into camera-relative world space (`world - cam.eye`),
 /// preserving full `f64` translational precision even kilometers from the origin.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BodyTransform {
     /// Column-major 4x4 local -> camera-relative world matrix.
     pub model_mat: [[f32; 4]; 4],
@@ -221,7 +220,7 @@ pub struct BodyTransform {
 
 /// Camera uniform for the GPU-retained rigid-body pipeline (96 bytes, 16-byte aligned).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct RetainedCam {
     /// Column-major 4x4 camera-relative world -> clip matrix (reversed-Z perspective or linear ortho).
     view_proj: [[f32; 4]; 4],
@@ -293,7 +292,13 @@ impl RetainedMeshCache {
     }
 
     /// Uploads `verts` into a persistent GPU vertex buffer keyed by `(scene_gen, visual_idx)`.
-    pub fn insert_verts(&mut self, scene_gen: u64, visual_idx: usize, verts: &[RetainedVert], local_radius: f64) -> Option<RetainedMesh> {
+    pub fn insert_verts(
+        &mut self,
+        scene_gen: u64,
+        visual_idx: usize,
+        verts: &[RetainedVert],
+        local_radius: f64,
+    ) -> Option<RetainedMesh> {
         let g = gpu()?;
         if verts.is_empty() {
             return None;
@@ -337,7 +342,6 @@ impl RetainedMeshCache {
 
     /// Incremental deformable soil tile lookup/upload. Rebuilds the tile GPU buffer ONLY when its
     /// `Arc<Vec<f32>>` height array changed since it was cached.
-    #[allow(clippy::too_many_arguments)]
     pub fn get_or_update_soil_tile(
         &mut self,
         scene_gen: u64,
@@ -1114,13 +1118,21 @@ impl RetainedPipes {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -1140,7 +1152,12 @@ impl RetainedPipes {
             dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("retained_vs"), compilation_options: Default::default(), buffers: &[Some(vbuf.clone())] },
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("retained_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vbuf.clone())],
+                },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH,
@@ -1191,33 +1208,65 @@ impl Pipes {
         let ms4 = |f: wgpu::TextureFormat| rs.adapter.get_texture_format_features(f).flags.sample_count_supported(4);
         let samples = if ms4(COLOR) && ms4(DEPTH) { 4 } else { 1 };
         let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("view3d"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
         });
-        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("view3d"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let tri_attr = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Unorm8x4, 3 => Uint32];
         let sph_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x4, 5 => Unorm8x4, 6 => Unorm8x4, 7 => Uint32];
-        let seg_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Unorm8x4, 4 => Uint32];
+        let seg_attr =
+            wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Unorm8x4, 4 => Uint32];
         let liq_attr = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x3, 3 => Float32x3, 4 => Unorm8x4, 5 => Float32, 6 => Uint32];
-        let tri_buf = wgpu::VertexBufferLayout { array_stride: size_of::<TriV>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tri_attr };
-        let sph_buf = wgpu::VertexBufferLayout { array_stride: size_of::<SphI>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &sph_attr };
-        let seg_buf = wgpu::VertexBufferLayout { array_stride: size_of::<SegI>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &seg_attr };
-        let liq_buf = wgpu::VertexBufferLayout { array_stride: size_of::<LiqV>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &liq_attr };
+        let tri_buf = wgpu::VertexBufferLayout {
+            array_stride: size_of::<TriV>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &tri_attr,
+        };
+        let sph_buf = wgpu::VertexBufferLayout {
+            array_stride: size_of::<SphI>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &sph_attr,
+        };
+        let seg_buf = wgpu::VertexBufferLayout {
+            array_stride: size_of::<SegI>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &seg_attr,
+        };
+        let liq_buf = wgpu::VertexBufferLayout {
+            array_stride: size_of::<LiqV>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &liq_attr,
+        };
         struct P<'b> {
             vs: &'b str,
             fs: &'b str,
@@ -1232,29 +1281,116 @@ impl Pipes {
             dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(p.fs),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some(p.vs), compilation_options: Default::default(), buffers: &[Some(p.buf.clone())] },
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(p.vs),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(p.buf.clone())],
+                },
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(p.write), depth_compare: Some(p.cmp), stencil: Default::default(), bias: Default::default() }),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(p.write),
+                    depth_compare: Some(p.cmp),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
                 multisample: wgpu::MultisampleState { count: p.samples, ..Default::default() },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some(p.fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: p.format, blend: p.blend, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: p.format,
+                        blend: p.blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
         use wgpu::CompareFunction::{Greater, GreaterEqual};
-        let tri = make(P { vs: "tri_vs", fs: "tri_fs", buf: &tri_buf, format: COLOR, blend: None, samples, write: true, cmp: Greater });
-        let tri_a = make(P { vs: "tri_vs", fs: "tri_a_fs", buf: &tri_buf, format: COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), samples, write: false, cmp: Greater });
-        let tri_id = make(P { vs: "tri_vs", fs: "tri_id_fs", buf: &tri_buf, format: ID, blend: None, samples: 1, write: true, cmp: Greater });
-        let sph = make(P { vs: "sph_vs", fs: "sph_fs", buf: &sph_buf, format: COLOR, blend: None, samples, write: true, cmp: Greater });
-        let sph_id = make(P { vs: "sph_vs", fs: "sph_id_fs", buf: &sph_buf, format: ID, blend: None, samples: 1, write: true, cmp: Greater });
-        let seg = make(P { vs: "seg_vs", fs: "seg_fs", buf: &seg_buf, format: COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), samples, write: false, cmp: GreaterEqual });
-        let seg_id = make(P { vs: "seg_id_vs", fs: "seg_id_fs", buf: &seg_buf, format: ID, blend: None, samples: 1, write: true, cmp: GreaterEqual });
-        let liq = make(P { vs: "liquid_vs", fs: "liquid_fs", buf: &liq_buf, format: COLOR, blend: Some(wgpu::BlendState::ALPHA_BLENDING), samples, write: false, cmp: GreaterEqual });
+        let tri = make(P {
+            vs: "tri_vs",
+            fs: "tri_fs",
+            buf: &tri_buf,
+            format: COLOR,
+            blend: None,
+            samples,
+            write: true,
+            cmp: Greater,
+        });
+        let tri_a = make(P {
+            vs: "tri_vs",
+            fs: "tri_a_fs",
+            buf: &tri_buf,
+            format: COLOR,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            samples,
+            write: false,
+            cmp: Greater,
+        });
+        let tri_id = make(P {
+            vs: "tri_vs",
+            fs: "tri_id_fs",
+            buf: &tri_buf,
+            format: ID,
+            blend: None,
+            samples: 1,
+            write: true,
+            cmp: Greater,
+        });
+        let sph = make(P {
+            vs: "sph_vs",
+            fs: "sph_fs",
+            buf: &sph_buf,
+            format: COLOR,
+            blend: None,
+            samples,
+            write: true,
+            cmp: Greater,
+        });
+        let sph_id = make(P {
+            vs: "sph_vs",
+            fs: "sph_id_fs",
+            buf: &sph_buf,
+            format: ID,
+            blend: None,
+            samples: 1,
+            write: true,
+            cmp: Greater,
+        });
+        let seg = make(P {
+            vs: "seg_vs",
+            fs: "seg_fs",
+            buf: &seg_buf,
+            format: COLOR,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            samples,
+            write: false,
+            cmp: GreaterEqual,
+        });
+        let seg_id = make(P {
+            vs: "seg_id_vs",
+            fs: "seg_id_fs",
+            buf: &seg_buf,
+            format: ID,
+            blend: None,
+            samples: 1,
+            write: true,
+            cmp: GreaterEqual,
+        });
+        let liq = make(P {
+            vs: "liquid_vs",
+            fs: "liquid_fs",
+            buf: &liq_buf,
+            format: COLOR,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            samples,
+            write: false,
+            cmp: GreaterEqual,
+        });
         if let Some(e) = block_on(scope.pop()).flatten() {
             return Err(e.to_string());
         }
@@ -1278,7 +1414,12 @@ impl Buf {
         let n = data.len() as u64;
         if self.buf.is_none() || self.cap < n {
             let cap = n.next_power_of_two().max(4096);
-            self.buf = Some(dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d"), size: cap, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+            self.buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("view3d"),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
             self.cap = cap;
         }
         if let Some(b) = &self.buf {
@@ -1306,8 +1447,18 @@ struct Res {
 impl Res {
     fn new(g: &Gpu) -> Self {
         let dev = &g.rs.device;
-        let ubuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d uniforms"), size: size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let liq_mbuf = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d liquid mats"), size: size_of::<LiqMats>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let ubuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d uniforms"),
+            size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let liq_mbuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d liquid mats"),
+            size: size_of::<LiqMats>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("view3d"),
             layout: &g.p.layout,
@@ -1322,8 +1473,26 @@ impl Res {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let readback = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d pick"), size: 256, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Res { ubuf, liq_mbuf, bind, ret_cam_buf, body_buf: None, body_cap: 0, ret_bind: None, tri: Buf::default(), sph: Buf::default(), seg: Buf::default(), liq: Buf::default(), readback }
+        let readback = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d pick"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Res {
+            ubuf,
+            liq_mbuf,
+            bind,
+            ret_cam_buf,
+            body_buf: None,
+            body_cap: 0,
+            ret_bind: None,
+            tri: Buf::default(),
+            sph: Buf::default(),
+            seg: Buf::default(),
+            liq: Buf::default(),
+            readback,
+        }
     }
 
     fn upload_retained(&mut self, g: &Gpu, cam: &RetainedCam, transforms: &[BodyTransform]) {
@@ -1378,12 +1547,26 @@ impl Targets {
     fn new(g: &Gpu, w: u32, h: u32) -> Self {
         let dev = &g.rs.device;
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let tex = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages, view_formats: &[wgpu::TextureFormat]| {
-            dev.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format, usage, view_formats })
+        let tex = |label: &str,
+                   format: wgpu::TextureFormat,
+                   samples: u32,
+                   usage: wgpu::TextureUsages,
+                   view_formats: &[wgpu::TextureFormat]| {
+            dev.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats,
+            })
         };
         let att = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let s = g.p.samples;
-        let color = tex("view3d color", COLOR, 1, att | wgpu::TextureUsages::TEXTURE_BINDING, &[]).create_view(&Default::default());
+        let color = tex("view3d color", COLOR, 1, att | wgpu::TextureUsages::TEXTURE_BINDING, &[])
+            .create_view(&Default::default());
         let color_ms = (s > 1).then(|| tex("view3d color ms", COLOR, s, att, &[]).create_view(&Default::default()));
         let depth = tex("view3d depth", DEPTH, s, att, &[]).create_view(&Default::default());
         let id_tex = tex("view3d pick", ID, 1, att | wgpu::TextureUsages::COPY_SRC, &[]);
@@ -1449,7 +1632,12 @@ fn draw(pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline, buf: &Buf,
     }
 }
 
-fn draw_retained(pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, items: &[(Arc<wgpu::Buffer>, u32, u32)]) {
+fn draw_retained(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipe: &wgpu::RenderPipeline,
+    bind: &wgpu::BindGroup,
+    items: &[(Arc<wgpu::Buffer>, u32, u32)],
+) {
     if items.is_empty() {
         return;
     }
@@ -1471,7 +1659,14 @@ fn draw_retained(pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline, b
 
 /// Builds the column-major camera-relative view-projection matrix matching `tri_vs` / `z_to_depth`
 /// in both reversed-Z perspective and linear orthographic modes.
-fn build_retained_cam(cam: &omp::render::project::Cam, light: [f64; 3], origin: Pos2, w: u32, h: u32, px: f32) -> RetainedCam {
+fn build_retained_cam(
+    cam: &omp::render::project::Cam,
+    light: [f64; 3],
+    origin: Pos2,
+    w: u32,
+    h: u32,
+    px: f32,
+) -> RetainedCam {
     let wf = (w as f64 / px as f64).max(1e-6);
     let hf = (h as f64 / px as f64).max(1e-6);
     let cx = (cam.c.x - origin.x) as f64;
@@ -1508,16 +1703,30 @@ fn build_retained_cam(cam: &omp::render::project::Cam, light: [f64; 3], origin: 
 }
 
 /// Renders the components and depths of the surfaces into the picking target.
-fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, counts: [u32; 3], retained_opaque: &[(Arc<wgpu::Buffer>, u32, u32)]) {
+fn id_pass(
+    enc: &mut wgpu::CommandEncoder,
+    g: &Gpu,
+    t: &Targets,
+    res: &Res,
+    counts: [u32; 3],
+    retained_opaque: &[(Arc<wgpu::Buffer>, u32, u32)],
+) {
     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("view3d pick"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: &t.id,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: BG_ID as f64, g: 0.0, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color { r: BG_ID as f64, g: 0.0, b: 0.0, a: 0.0 }),
+                store: wgpu::StoreOp::Store,
+            },
         })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth1, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &t.depth1,
+            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+            stencil_ops: None,
+        }),
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
@@ -1536,8 +1745,17 @@ fn id_pass(enc: &mut wgpu::CommandEncoder, g: &Gpu, t: &Targets, res: &Res, coun
 impl GpuView {
     /// Renders `sc`, optional GPU-retained rigid bodies (`retained`), and translucent `liquids`
     /// (view corner `origin`, w × h pixels, `px` pixels per point); returns the egui texture of the image.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(&mut self, sc: &Scene, retained: Option<&RetainedFrame>, liquids: &ProjectedLiquids, origin: Pos2, w: u32, h: u32, px: f32, bg: Color32) -> Result<egui::TextureId, String> {
+    pub fn render(
+        &mut self,
+        sc: &Scene,
+        retained: Option<&RetainedFrame>,
+        liquids: &ProjectedLiquids,
+        origin: Pos2,
+        w: u32,
+        h: u32,
+        px: f32,
+        bg: Color32,
+    ) -> Result<egui::TextureId, String> {
         let g = gpu().ok_or("no GPU")?;
         let (dev, q) = (&g.rs.device, &g.rs.queue);
         let lim = dev.limits().max_texture_dimension_2d;
@@ -1559,10 +1777,17 @@ impl GpuView {
         let make_tri_v = |t: &omp::render::project::Tri, blend: bool| -> [TriV; 3] {
             [0, 1, 2].map(|k| {
                 let [r, g, b, a] = t.colors[k].to_srgba_unmultiplied();
-                TriV { p: [t.p[k].x - o.x, t.p[k].y - o.y], z: t.d[k].max(1e-6), c: [r, g, b, if blend { a } else { 255 }], id: t.comp }
+                TriV {
+                    p: [t.p[k].x - o.x, t.p[k].y - o.y],
+                    z: t.d[k].max(1e-6),
+                    c: [r, g, b, if blend { a } else { 255 }],
+                    id: t.comp,
+                }
             })
         };
-        let rgb = |c: [f32; 3]| [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255];
+        let rgb = |c: [f32; 3]| {
+            [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255]
+        };
         let make_sph = |s: &omp::render::project::Sphere| SphI {
             c: [s.c[0], s.c[1], s.c[2], s.r],
             ax: s.axes[0],
@@ -1595,76 +1820,74 @@ impl GpuView {
         };
 
         let total_prims = sc.tris.len() + sc.spheres.len() + sc.segs.len() + liquids.tris.len();
-        let (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris) = if total_prims >= UI_PAR_PRIM_THRESHOLD {
-            ui_rayon_pool().install(|| {
-                let mut tris: Vec<TriV> = sc
-                    .tris
-                    .par_iter()
-                    .filter(|t| !t.blend)
-                    .flat_map_iter(|t| make_tri_v(t, false))
-                    .collect();
-                let n_opaque = tris.len();
-                let mut blend_keys: Vec<(u32, usize)> = sc
-                    .tris
-                    .par_iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.blend)
-                    .map(|(i, t)| {
+        let (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris) =
+            if total_prims >= UI_PAR_PRIM_THRESHOLD {
+                ui_rayon_pool().install(|| {
+                    let mut tris: Vec<TriV> =
+                        sc.tris.par_iter().filter(|t| !t.blend).flat_map_iter(|t| make_tri_v(t, false)).collect();
+                    let n_opaque = tris.len();
+                    let mut blend_keys: Vec<(u32, usize)> = sc
+                        .tris
+                        .par_iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.blend)
+                        .map(|(i, t)| {
+                            let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                            (!sum.to_bits(), i)
+                        })
+                        .collect();
+                    blend_keys.par_sort_unstable_by_key(|&(k, _)| k);
+                    let blended_verts: Vec<TriV> =
+                        blend_keys.par_iter().flat_map_iter(|&(_, i)| make_tri_v(&sc.tris[i], true)).collect();
+                    let blended_len = blended_verts.len();
+                    tris.extend(blended_verts);
+                    let sph: Vec<SphI> = sc.spheres.par_iter().map(&make_sph).collect();
+                    let seg: Vec<SegI> = sc.segs.par_iter().map(&make_seg).collect();
+                    let mut liq_keys: Vec<(u32, u32)> = liquids
+                        .tris
+                        .par_iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
+                            (!sum.to_bits(), i as u32)
+                        })
+                        .collect();
+                    liq_keys.par_sort_unstable_by_key(|&(k, _)| k);
+                    let liq_tris: Vec<[LiqV; 3]> = liq_keys.par_iter().map(|&(_, idx)| make_liq(idx)).collect();
+                    (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris)
+                })
+            } else {
+                let mut tris: Vec<TriV> = Vec::with_capacity(sc.tris.len() * 3);
+                let mut blend_keys: Vec<(u32, usize)> = Vec::new();
+                for (i, t) in sc.tris.iter().enumerate() {
+                    if !t.blend {
+                        tris.extend_from_slice(&make_tri_v(t, false));
+                    } else {
                         let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
-                        (!sum.to_bits(), i)
-                    })
-                    .collect();
-                blend_keys.par_sort_unstable_by_key(|&(k, _)| k);
-                let blended_verts: Vec<TriV> = blend_keys.par_iter().flat_map_iter(|&(_, i)| make_tri_v(&sc.tris[i], true)).collect();
-                let blended_len = blended_verts.len();
-                tris.extend(blended_verts);
-                let sph: Vec<SphI> = sc.spheres.par_iter().map(&make_sph).collect();
-                let seg: Vec<SegI> = sc.segs.par_iter().map(&make_seg).collect();
+                        blend_keys.push((!sum.to_bits(), i));
+                    }
+                }
+                let n_opaque = tris.len();
+                blend_keys.sort_unstable_by_key(|&(k, _)| k);
+                let blended_len = blend_keys.len() * 3;
+                for &(_, i) in &blend_keys {
+                    tris.extend_from_slice(&make_tri_v(&sc.tris[i], true));
+                }
+                let sph: Vec<SphI> = sc.spheres.iter().map(&make_sph).collect();
+                let seg: Vec<SegI> = sc.segs.iter().map(&make_seg).collect();
                 let mut liq_keys: Vec<(u32, u32)> = liquids
                     .tris
-                    .par_iter()
+                    .iter()
                     .enumerate()
                     .map(|(i, t)| {
                         let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
                         (!sum.to_bits(), i as u32)
                     })
                     .collect();
-                liq_keys.par_sort_unstable_by_key(|&(k, _)| k);
-                let liq_tris: Vec<[LiqV; 3]> = liq_keys.par_iter().map(|&(_, idx)| make_liq(idx)).collect();
+                liq_keys.sort_unstable_by_key(|&(k, _)| k);
+                let liq_tris: Vec<[LiqV; 3]> = liq_keys.iter().map(|&(_, idx)| make_liq(idx)).collect();
                 (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris)
-            })
-        } else {
-            let mut tris: Vec<TriV> = Vec::with_capacity(sc.tris.len() * 3);
-            let mut blend_keys: Vec<(u32, usize)> = Vec::new();
-            for (i, t) in sc.tris.iter().enumerate() {
-                if !t.blend {
-                    tris.extend_from_slice(&make_tri_v(t, false));
-                } else {
-                    let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
-                    blend_keys.push((!sum.to_bits(), i));
-                }
-            }
-            let n_opaque = tris.len();
-            blend_keys.sort_unstable_by_key(|&(k, _)| k);
-            let blended_len = blend_keys.len() * 3;
-            for &(_, i) in &blend_keys {
-                tris.extend_from_slice(&make_tri_v(&sc.tris[i], true));
-            }
-            let sph: Vec<SphI> = sc.spheres.iter().map(&make_sph).collect();
-            let seg: Vec<SegI> = sc.segs.iter().map(&make_seg).collect();
-            let mut liq_keys: Vec<(u32, u32)> = liquids
-                .tris
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let sum = t.d[0].max(1e-6) + t.d[1].max(1e-6) + t.d[2].max(1e-6);
-                    (!sum.to_bits(), i as u32)
-                })
-                .collect();
-            liq_keys.sort_unstable_by_key(|&(k, _)| k);
-            let liq_tris: Vec<[LiqV; 3]> = liq_keys.iter().map(|&(_, idx)| make_liq(idx)).collect();
-            (tris, n_opaque, blend_keys, blended_len, sph, seg, liq_keys, liq_tris)
-        };
+            };
         self.n_blend = blended_len as u32;
         self.n_liq = (liq_tris.len() * 3) as u32;
         if !liquids.mats.is_empty() {
@@ -1679,10 +1902,23 @@ impl GpuView {
         res.liq.upload(dev, q, bytes(&liq_tris));
         self.counts = [n_opaque as u32, sph.len() as u32, seg.len() as u32];
         let cam = sc.cam;
-        let light = [cam.r, cam.u, cam.f].map(|a| (a[0] * sc.light[0] + a[1] * sc.light[1] + a[2] * sc.light[2]) as f32);
+        let light =
+            [cam.r, cam.u, cam.f].map(|a| (a[0] * sc.light[0] + a[1] * sc.light[1] + a[2] * sc.light[2]) as f32);
         let ortho_scale = if cam.ortho { cam.ortho_scale as f32 } else { 0.0 };
         let ortho_inv_far = if cam.ortho { cam.ortho_inv_far as f32 } else { 0.0 };
-        let un = Uniforms { size: [w as f32 / px, h as f32 / px], center: [cam.c.x - o.x, cam.c.y - o.y], light: [light[0], light[1], light[2], 0.0], focal: cam.focal as f32, near: NEAR_Z, px, ortho_scale, ortho_inv_far, pad0: 0.0, pad1: 0.0, pad2: 0.0 };
+        let un = Uniforms {
+            size: [w as f32 / px, h as f32 / px],
+            center: [cam.c.x - o.x, cam.c.y - o.y],
+            light: [light[0], light[1], light[2], 0.0],
+            focal: cam.focal as f32,
+            near: NEAR_Z,
+            px,
+            ortho_scale,
+            ortho_inv_far,
+            pad0: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
+        };
         q.write_buffer(&res.ubuf, 0, bytes(std::slice::from_ref(&un)));
 
         // Upload tiny per-frame BodyTransform array (~1-5 KB) for GPU-retained rigid bodies & terrain tiles
@@ -1707,7 +1943,8 @@ impl GpuView {
                 retained_trans_sorted.sort_unstable_by(|a, b| b.3.total_cmp(&a.3));
             }
         }
-        let retained_trans: Vec<(Arc<wgpu::Buffer>, u32, u32)> = retained_trans_sorted.into_iter().map(|(b, v, i, _)| (b, v, i)).collect();
+        let retained_trans: Vec<(Arc<wgpu::Buffer>, u32, u32)> =
+            retained_trans_sorted.into_iter().map(|(b, v, i, _)| (b, v, i)).collect();
 
         // Interleave translucent slices (`tri_a`) and liquids (`liq`) in back-to-front depth slabs when both exist,
         // so slices in front of a liquid are not occluded behind it while capping pipeline switches at <= 64.
@@ -1756,9 +1993,19 @@ impl GpuView {
                     let b_far = (bi > bi0).then(|| z_of_key(blend_keys[bi0].0)).unwrap_or(-1.0);
                     if l_far >= b_far {
                         push_run(&mut trans_runs, TransKind::Liq, (li0 * 3) as u32, (li * 3) as u32);
-                        push_run(&mut trans_runs, TransKind::Slice, base_b + (bi0 * 3) as u32, base_b + (bi * 3) as u32);
+                        push_run(
+                            &mut trans_runs,
+                            TransKind::Slice,
+                            base_b + (bi0 * 3) as u32,
+                            base_b + (bi * 3) as u32,
+                        );
                     } else {
-                        push_run(&mut trans_runs, TransKind::Slice, base_b + (bi0 * 3) as u32, base_b + (bi * 3) as u32);
+                        push_run(
+                            &mut trans_runs,
+                            TransKind::Slice,
+                            base_b + (bi0 * 3) as u32,
+                            base_b + (bi * 3) as u32,
+                        );
                         push_run(&mut trans_runs, TransKind::Liq, (li0 * 3) as u32, (li * 3) as u32);
                     }
                 }
@@ -1776,11 +2023,21 @@ impl GpuView {
                 Some(ms) => (ms, Some(&t.color)),
                 None => (&t.color, None),
             };
-            let clear = wgpu::Color { r: bg.r() as f64 / 255.0, g: bg.g() as f64 / 255.0, b: bg.b() as f64 / 255.0, a: 1.0 };
+            let clear =
+                wgpu::Color { r: bg.r() as f64 / 255.0, g: bg.g() as f64 / 255.0, b: bg.b() as f64 / 255.0, a: 1.0 };
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("view3d"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: resolve, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: resolve,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -1838,7 +2095,12 @@ impl GpuView {
         let st = *self.pick.lock().unwrap_or_else(|e| e.into_inner());
         match st {
             PickState::Mapped(px, py, generation) => {
-                let v = res.readback.get_mapped_range(0..8).ok().map(|b| (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_bits(u32::from_le_bytes([b[4], b[5], b[6], b[7]]))));
+                let v = res.readback.get_mapped_range(0..8).ok().map(|b| {
+                    (
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        f32::from_bits(u32::from_le_bytes([b[4], b[5], b[6], b[7]])),
+                    )
+                });
                 res.readback.unmap();
                 if let Some((id, z)) = v {
                     self.last = Some((px, py, generation, id, z));
@@ -1858,8 +2120,20 @@ impl GpuView {
                 self.id_dirty = false;
             }
             enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo { texture: &t.id_tex, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                wgpu::TexelCopyBufferInfo { buffer: &res.readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) } },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t.id_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &res.readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
                 wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             );
             g.rs.queue.submit([enc.finish()]);
@@ -1867,7 +2141,8 @@ impl GpuView {
             *self.pick.lock().unwrap_or_else(|e| e.into_inner()) = PickState::Pending;
             let st = self.pick.clone();
             res.readback.map_async(wgpu::MapMode::Read, 0..8, move |r| {
-                *st.lock().unwrap_or_else(|e| e.into_inner()) = if r.is_ok() { PickState::Mapped(x, y, generation) } else { PickState::Failed };
+                *st.lock().unwrap_or_else(|e| e.into_inner()) =
+                    if r.is_ok() { PickState::Mapped(x, y, generation) } else { PickState::Failed };
             });
             if block_on(scope.pop()).flatten().is_some() {
                 *self.pick.lock().unwrap_or_else(|e| e.into_inner()) = PickState::Idle;
@@ -1910,20 +2185,48 @@ struct Blit {
 }
 
 impl Blit {
-    fn new(dev: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d live blit"), source: wgpu::ShaderSource::Wgsl(BLIT.into()) });
+    fn new(dev: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Self, String> {
+        let val_scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+        let int_scope = dev.push_error_scope(wgpu::ErrorFilter::Internal);
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("view3d live blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT.into()),
+        });
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d live blit"),
             entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d live blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("view3d live blit"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d live blit"),
             layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
@@ -1931,20 +2234,36 @@ impl Blit {
                 module: &module,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             multiview_mask: None,
             cache: None,
         });
-        let sampler = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Blit { layout, pipe, sampler }
+        let sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let e_int = block_on(int_scope.pop()).flatten();
+        let e_val = block_on(val_scope.pop()).flatten();
+        if let Some(e) = e_val.or(e_int) {
+            return Err(format!("live blit pipeline: {e}"));
+        }
+        Ok(Blit { layout, pipe, sampler })
     }
 
     fn bind(&self, dev: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
         dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("view3d live blit"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
         })
     }
 }
@@ -1955,6 +2274,7 @@ struct Slot {
     r: Option<LiveRenderer>,
     bind: Option<wgpu::BindGroup>,
     out_size: [u32; 2],
+    tex_gen: u64,
     status: Option<LiveStatus>,
     /// scene revision that `status` reflects
     rendered_rev: Option<u64>,
@@ -1967,6 +2287,7 @@ struct Slot {
 struct LiveStore {
     slots: HashMap<u64, Slot>,
     blit: Option<Blit>,
+    blit_err: Option<String>,
 }
 
 static LIVE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1983,9 +2304,21 @@ impl LiveView {
 
     /// The paint callback of one frame: `scene` with its revision (uploaded when the revision is new), the camera, the target size
     /// in pixels and the settings.
-    #[allow(clippy::too_many_arguments)]
-    pub fn callback(&self, rect: egui::Rect, scene: Arc<RenderScene>, revision: u64, cam: LiveCam, w: u32, h: u32, settings: LiveSettings, interacting: bool) -> egui::PaintCallback {
-        egui_wgpu::Callback::new_paint_callback(rect, LiveCb { id: self.id, scene, revision, cam, w, h, settings, interacting })
+    pub fn callback(
+        &self,
+        rect: egui::Rect,
+        scene: Arc<RenderScene>,
+        revision: u64,
+        cam: LiveCam,
+        w: u32,
+        h: u32,
+        settings: LiveSettings,
+        interacting: bool,
+    ) -> egui::PaintCallback {
+        egui_wgpu::Callback::new_paint_callback(
+            rect,
+            LiveCb { id: self.id, scene, revision, cam, w, h, settings, interacting },
+        )
     }
 
     /// Status of the renderer and its error, if any.
@@ -2002,13 +2335,6 @@ impl LiveView {
             Some(s) => (s.status.clone(), s.error.clone(), s.rendered_rev),
             None => (None, None, None),
         }
-    }
-
-    /// Component (packed pick id) under pixel (x, y) of the last image.
-    pub fn pick(&self, x: u32, y: u32) -> Option<u32> {
-        let g = gpu()?;
-        let r = g.rs.renderer.read();
-        r.callback_resources.get::<LiveStore>()?.slots.get(&self.id)?.r.as_ref()?.pick(x, y)
     }
 }
 
@@ -2034,53 +2360,109 @@ struct LiveCb {
 }
 
 impl egui_wgpu::CallbackTrait for LiveCb {
-    fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, _sd: &egui_wgpu::ScreenDescriptor, enc: &mut wgpu::CommandEncoder, res: &mut egui_wgpu::CallbackResources) -> Vec<wgpu::CommandBuffer> {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _sd: &egui_wgpu::ScreenDescriptor,
+        enc: &mut wgpu::CommandEncoder,
+        res: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
         let Some(g) = gpu() else { return vec![] };
         if res.get::<LiveStore>().is_none() {
             res.insert(LiveStore::default());
         }
         let Some(store) = res.get_mut::<LiveStore>() else { return vec![] };
-        let LiveStore { slots, blit } = store;
-        let blit = blit.get_or_insert_with(|| Blit::new(device, g.rs.target_format));
+        let LiveStore { slots, blit, blit_err } = store;
         let slot = slots.entry(self.id).or_default();
         if slot.error.is_some() {
             slot.bind = None;
             return vec![];
         }
-        if slot.r.is_none() {
-            match LiveRenderer::new(&g.rs.adapter, device, queue, g.rs.target_format) {
-                Ok(r) => slot.r = Some(r),
+        if blit.is_none() {
+            if let Some(e) = blit_err.as_ref() {
+                slot.bind = None;
+                slot.error = Some(e.clone());
+                return vec![];
+            }
+            match Blit::new(device, g.rs.target_format) {
+                Ok(b) => *blit = Some(b),
                 Err(e) => {
+                    *blit_err = Some(e.clone());
+                    slot.bind = None;
                     slot.error = Some(e);
                     return vec![];
                 }
             }
         }
-        let Slot { r, bind, out_size, status, rendered_rev, error } = slot;
+        let Some(blit) = blit.as_ref() else { return vec![] };
+        if slot.r.is_none() {
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let created = LiveRenderer::new(&g.rs.adapter, device, queue, g.rs.target_format);
+            let e_int = block_on(int_scope.pop()).flatten();
+            let e_val = block_on(val_scope.pop()).flatten();
+            let scope_err = e_val.or(e_int).map(|e| e.to_string());
+            match (created, scope_err) {
+                (Ok(r), None) => slot.r = Some(r),
+                (Err(e), _) | (_, Some(e)) => {
+                    slot.error = Some(e);
+                    return vec![];
+                }
+            }
+        }
+        let Slot { r, bind, out_size, tex_gen, status, rendered_rev, error } = slot;
         let Some(r) = r.as_mut() else { return vec![] };
-        r.set_scene(&self.scene, self.revision);
+        r.set_scene_arc(&self.scene, self.revision);
         let cur_size = [self.w.max(1), self.h.max(1)];
-        match r.render(enc, &self.cam, cur_size[0], cur_size[1], &self.settings, self.interacting) {
-            Ok(view) => {
-                if bind.is_none() || *out_size != cur_size {
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let render_err = r.render(enc, &self.cam, cur_size[0], cur_size[1], &self.settings, self.interacting).err();
+        let cur_gen = r.texture_generation();
+        let bind_ok = if render_err.is_none() {
+            if let Some(view) = r.output_view() {
+                if bind.is_none() || *out_size != cur_size || *tex_gen != cur_gen {
                     *bind = Some(blit.bind(device, view));
                     *out_size = cur_size;
+                    *tex_gen = cur_gen;
                 }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let e_int = block_on(int_scope.pop()).flatten();
+        let e_val = block_on(val_scope.pop()).flatten();
+        let scope_err = e_val.or(e_int).map(|e| e.to_string());
+        match (render_err, scope_err) {
+            (None, None) if bind_ok => {
                 *rendered_rev = Some(self.revision);
             }
-            Err(e) => {
+            (Some(e), _) | (_, Some(e)) => {
                 *bind = None;
                 *out_size = [0, 0];
+                *tex_gen = 0;
                 *error = Some(e);
             }
+            _ => {}
         }
         *status = Some(r.status());
         vec![]
     }
 
-    fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, res: &egui_wgpu::CallbackResources) {
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        res: &egui_wgpu::CallbackResources,
+    ) {
         let Some(store) = res.get::<LiveStore>() else { return };
-        let (Some(blit), Some(bind)) = (store.blit.as_ref(), store.slots.get(&self.id).and_then(|s| s.bind.as_ref())) else { return };
+        let (Some(blit), Some(bind)) = (store.blit.as_ref(), store.slots.get(&self.id).and_then(|s| s.bind.as_ref()))
+        else {
+            return;
+        };
         pass.set_pipeline(&blit.pipe);
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);

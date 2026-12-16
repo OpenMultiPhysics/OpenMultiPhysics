@@ -203,7 +203,10 @@ fn handle_omp_help(args: &Json) -> Result<String, String> {
     let filter = args.get("filter").and_then(Json::as_str).unwrap_or("").trim().to_lowercase();
     let mut lines = Vec::new();
     for d in tools::tool_defs() {
-        if !filter.is_empty() && !d.name.to_lowercase().contains(&filter) && !d.description.to_lowercase().contains(&filter) {
+        if !filter.is_empty()
+            && !d.name.to_lowercase().contains(&filter)
+            && !d.description.to_lowercase().contains(&filter)
+        {
             continue;
         }
         lines.push(format!("{}: {}", d.name, short_desc(d.description, 110)));
@@ -211,7 +214,11 @@ fn handle_omp_help(args: &Json) -> Result<String, String> {
     if lines.is_empty() {
         Ok(format!("no tools matching '{filter}'"))
     } else {
-        Ok(format!("{} tool(s) (call omp_help(tool=...) for full schema; invoke non-core tools via omp_call):\n{}", lines.len(), lines.join("\n")))
+        Ok(format!(
+            "{} tool(s) (call omp_help(tool=...) for full schema; invoke non-core tools via omp_call):\n{}",
+            lines.len(),
+            lines.join("\n")
+        ))
     }
 }
 
@@ -238,7 +245,11 @@ fn handle_sync(msg: &Json, backend: &dyn Backend, compact: bool) -> Option<Json>
     let id = o.get("id").cloned();
     let Some(method) = o.get("method").and_then(Json::as_str) else {
         // a response to a request of ours (there are none) or junk
-        return if o.contains_key("result") || o.contains_key("error") { None } else { Some(error(id.unwrap_or(Json::Null), INVALID_REQUEST, "missing `method`")) };
+        return if o.contains_key("result") || o.contains_key("error") {
+            None
+        } else {
+            Some(error(id.unwrap_or(Json::Null), INVALID_REQUEST, "missing `method`"))
+        };
     };
     let params = o.get("params").cloned().unwrap_or(Json::Null);
     let id = id?;
@@ -269,7 +280,11 @@ fn send<W: Write>(out: &Out<W>, msg: &Json) {
 }
 
 /// Serves newline-delimited JSON-RPC until `input` closes. Only protocol messages go to `output`.
-pub fn serve<R: BufRead, W: Write + Send + 'static>(backend: Arc<dyn Backend>, input: R, output: W) -> std::io::Result<()> {
+pub fn serve<R: BufRead, W: Write + Send + 'static>(
+    backend: Arc<dyn Backend>,
+    input: R,
+    output: W,
+) -> std::io::Result<()> {
     serve_with_compact(backend, input, output, false)
 }
 

@@ -1,14 +1,86 @@
 //! Unified materials and 1D/2D/3D lookup-table MCP tools.
 
 use super::params::num_of;
-use super::tools::{Ctx, arg, f_arg, find_arg, norm, s_arg, u_arg};
+use super::tools::{Ctx, Effect, ToolEntry, arg, comp_ref, f_arg, find_arg, int, norm, nu, obj, s_arg, st, u_arg};
+use crate::materials::{
+    LAMBDA_D_NM, MaterialCategory, MaterialDef, MaterialState, PropLaw, T_REF_K, TableAsset, TableAxis, TableExtrap,
+    TableInterp, apply_material_to_component_params, find_builtin_material, find_material, find_table,
+};
 use crate::model::{Project, fmt_num};
 use serde_json::{Map, Value as Json, json};
-use crate::materials::{
-    LAMBDA_D_NM, MaterialCategory, MaterialDef, MaterialState, PropLaw, T_REF_K, TableAsset,
-    TableAxis, TableExtrap, TableInterp, apply_material_to_component_params,
-    find_builtin_material, find_material, find_table,
-};
+
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
+    use Effect::*;
+    vec![
+        ToolEntry::edit_project(
+            "manage_materials",
+            Edits,
+            "Manage unified multiphysics engineering materials: list_builtins (the material library: the built-in presets and the materials of installed material packages), list project materials, add_builtin, add_custom, eval at operating state (T, freq, H, wavelength), or assign_to_component.",
+            obj(
+                json!({
+                    "action": st("list_builtins | list | add_builtin | add_custom | eval | assign_to_component"),
+                    "id": st("material id or name (for add_builtin, add_custom, eval, assign_to_component)"),
+                    "name": st("human-readable material name (for add_custom)"),
+                    "category": st("category filter (list_builtins) or category for add_custom: StructuralAlloy | Polymer | PcbPackaging | OpticalGlass | CoolantFluid | PhaseChange | Magnetic | Semiconductor | Composite | Custom"),
+                    "query": st("substring search filter for list_builtins / list"),
+                    "description": st("description for add_custom"),
+                    "material": json!({"type": "object", "description": "optional full MaterialDef JSON object for add_custom"}),
+                    "props": json!({"type": "object", "description": "property values/laws for add_custom (SI): rho [kg/m³], youngs/E [Pa], poisson/nu [-], yield_stress [Pa], hardening_modulus [Pa], k_th/k [W/(m·K)], cp [J/(kg·K)], alpha_cte [1/K], emissivity [-], sigma_el [S/m], eps_r [-], tan_delta [-], mu_r [-], br_remanence [T], n_refractive [-], sellmeier [B1,B2,B3,C1,C2,C3], dn_dt [1/K], steinmetz [ks,alpha,beta], curie_temp [K]"}),
+                    "prop": st("single property name to evaluate for action='eval' (omit to resolve all properties)"),
+                    "t_k": nu("evaluation temperature [K] (default 293.15)"),
+                    "t_c": nu("evaluation temperature [°C] (overrides t_k when given)"),
+                    "freq": nu("evaluation frequency [Hz] (default 0)"),
+                    "h_field": nu("magnetic field |H| [A/m] (default 0)"),
+                    "strain": nu("equivalent strain [-] (default 0)"),
+                    "strain_rate": nu("equivalent strain rate [1/s] (default 0)"),
+                    "wavelength_nm": nu("optical wavelength [nm] (default 587.5618)"),
+                    "component": comp_ref("target component id or name for assign_to_component")
+                }),
+                &["action"],
+            ),
+            manage_materials,
+        ),
+        ToolEntry::edit_ctx(
+            "manage_tables",
+            Edits,
+            "Manage first-class 1D/2D/3D engineering lookup tables (TableAsset with Linear, Akima, or monotonic PCHIP cubic interpolation and analytical gradients): list, add_1d, add_2d, import_csv, eval, or from_doe.",
+            obj(
+                json!({
+                    "action": st("list | add_1d | add_2d | import_csv | eval | from_doe"),
+                    "name": st("unique table name"),
+                    "description": st("optional table description"),
+                    "axis_name": st("1D axis name (for add_1d)"),
+                    "axis_unit": st("1D axis unit (for add_1d)"),
+                    "coords": json!({"type": "array", "items": {"type": "number"}, "description": "1D breakpoints (add_1d) or evaluation query coordinates [x, ...] (eval)"}),
+                    "axis0": json!({"type": "object", "description": "2D row axis {name, unit?, coords: [...]}"}),
+                    "axis1": json!({"type": "object", "description": "2D column axis {name, unit?, coords: [...]}"}),
+                    "values": json!({"type": "array", "description": "table values (flat row-major numbers, or 2D array of rows for add_2d)"}),
+                    "value_unit": st("unit of table output values"),
+                    "interp": st("interpolation scheme: linear | akima | monotonic_cubic (pchip) (default linear)"),
+                    "extrap": st("extrapolation mode: clamp | linear | error (default clamp)"),
+                    "csv": st("inline CSV/TSV text (for import_csv)"),
+                    "path": st("path to CSV/TSV file on disk (for import_csv)"),
+                    "csv_mode": st("import_csv mode: 1d | 2d_grid | scattered (default 1d)"),
+                    "x_col": int("import_csv (1d): x column index (default 0)"),
+                    "y_col": int("import_csv (1d): y column index (default 1)"),
+                    "axis_cols": json!({"type": "array", "items": {"type": "integer"}, "description": "import_csv (scattered): 1..=3 axis column indices"}),
+                    "val_col": int("import_csv (scattered): output value column index"),
+                    "axis0_name": st("import_csv (2d_grid): row axis name"),
+                    "axis0_unit": st("import_csv (2d_grid): row axis unit"),
+                    "axis1_name": st("import_csv (2d_grid): column axis name"),
+                    "axis1_unit": st("import_csv (2d_grid): column axis unit"),
+                    "axis_params": json!({"type": "array", "items": {"type": "string"}, "description": "from_doe: 1..=3 CaseSetup parameter names (or custom axis names when samples given)"}),
+                    "axis_units": json!({"type": "array", "items": {"type": "string"}, "description": "from_doe: optional axis units when explicit samples are provided"}),
+                    "channel": st("from_doe: result channel or metric selector ('comp | name' or substring) to extract from c.results"),
+                    "samples": json!({"type": "array", "items": {"type": "object"}, "description": "from_doe: optional explicit [{coords: [...], value: number}] samples"})
+                }),
+                &["action"],
+            ),
+            manage_tables,
+        ),
+    ]
+}
 
 fn parse_category(s: &str) -> Result<MaterialCategory, String> {
     match norm(s).as_str() {
@@ -124,8 +196,9 @@ pub(super) fn manage_materials(p: &mut Project, a: &Json) -> Result<String, Stri
         }
         "addbuiltin" => {
             let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("add_builtin requires 'id'")?;
-            let mat = find_builtin_material(id_q)
-                .ok_or_else(|| format!("unknown built-in material '{id_q}'; call manage_materials action='list_builtins'"))?;
+            let mat = find_builtin_material(id_q).ok_or_else(|| {
+                format!("unknown built-in material '{id_q}'; call manage_materials action='list_builtins'")
+            })?;
             let (mid, mname) = (mat.id.clone(), mat.name.clone());
             // a material of an installed package brings the tables it refers to
             crate::materials::import_library_tables(&mat, &mut p.tables);
@@ -233,8 +306,7 @@ pub(super) fn manage_materials(p: &mut Project, a: &Json) -> Result<String, Stri
         }
         "eval" => {
             let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("eval requires 'id'")?;
-            let mat = find_material(&p.materials, id_q)
-                .ok_or_else(|| format!("unknown material '{id_q}'"))?;
+            let mat = find_material(&p.materials, id_q).ok_or_else(|| format!("unknown material '{id_q}'"))?;
             let state = parse_state(a)?;
             if let Some(prop) = s_arg(a, "prop") {
                 let val = mat.eval_prop(prop, &state, &p.tables)?;
@@ -274,8 +346,7 @@ pub(super) fn manage_materials(p: &mut Project, a: &Json) -> Result<String, Stri
         }
         "assigntocomponent" | "assign" => {
             let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("assign_to_component requires 'id'")?;
-            let mat = find_material(&p.materials, id_q)
-                .ok_or_else(|| format!("unknown material '{id_q}'"))?;
+            let mat = find_material(&p.materials, id_q).ok_or_else(|| format!("unknown material '{id_q}'"))?;
             if !p.materials.iter().any(|m| m.id.eq_ignore_ascii_case(&mat.id)) {
                 p.materials.push(mat.clone());
             }
@@ -425,8 +496,7 @@ pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
             let text = if let Some(inline) = s_arg(a, "csv") {
                 inline.to_string()
             } else if let Some(path) = s_arg(a, "path") {
-                std::fs::read_to_string(path)
-                    .map_err(|e| format!("cannot read CSV '{path}': {e}"))?
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read CSV '{path}': {e}"))?
             } else {
                 return Err("import_csv requires 'csv' text or 'path'".into());
             };
@@ -478,8 +548,7 @@ pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
         }
         "eval" => {
             let name = s_arg(a, "name").ok_or("eval requires 'name'")?;
-            let tbl = find_table(&c.project.tables, name)
-                .ok_or_else(|| format!("table '{name}' not found"))?;
+            let tbl = find_table(&c.project.tables, name).ok_or_else(|| format!("table '{name}' not found"))?;
             let coords = parse_f64_vec(arg(a, "coords").ok_or("eval requires 'coords'")?, "coords")?;
             let val = tbl.eval(&coords)?;
             let grad = tbl.grad(&coords)?;
@@ -520,7 +589,10 @@ pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
                 TableAsset::from_doe_cases(name.clone(), &axis_refs, &unit_refs, value_unit, &samples, interp)?
             } else {
                 if c.results.is_empty() {
-                    return Err("no simulation results available for from_doe; run_study first or pass explicit 'samples'".into());
+                    return Err(
+                        "no simulation results available for from_doe; run_study first or pass explicit 'samples'"
+                            .into(),
+                    );
                 }
                 let q = s_arg(a, "channel")
                     .ok_or("from_doe requires 'channel' selector (or explicit 'samples')")?
@@ -534,15 +606,15 @@ pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
                     value_unit,
                     |res| {
                         if let Some((_, _, v, _)) = res.metrics.iter().find(|(comp, nm, _, _)| {
-                            format!("{comp} | {nm}").to_lowercase().contains(&q)
-                                || nm.to_lowercase().contains(&q)
+                            format!("{comp} | {nm}").to_lowercase().contains(&q) || nm.to_lowercase().contains(&q)
                         }) {
                             return Some(*v);
                         }
                         for (ci, ch) in res.channels.iter().enumerate() {
                             let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
                             if full.contains(&q) || ch.name.to_lowercase().contains(&q) {
-                                if let Some(v) = res.data.get(ci).and_then(|d| d.last()).copied() {
+                                if let Some(v) = res.channel_len(ci).checked_sub(1).and_then(|i| res.channel_at(ci, i))
+                                {
                                     return Some(v);
                                 }
                             }

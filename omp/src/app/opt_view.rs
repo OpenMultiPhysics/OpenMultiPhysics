@@ -4,12 +4,16 @@
 use super::icons;
 use super::theme;
 use super::topopt_view::{TopOptInspectorView, TopOptViewAction};
-use super::viewkit::{self, fmt2, fmt_time, fmt_unit};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, Vec2};
+use super::viewkit::{self, fmt_time, fmt_unit, fmt2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, Vec2,
+};
 use egui_plot::{Bar, BarChart, GridMark, Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points, Polygon};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::mc::pearson_r;
-use omp::opt::schema::{Candidate, EvalStatus, KpiStats, MonteCarloResult, OptimizationResult, SurrogateDiagnostics, SurrogateKind};
+use omp::opt::schema::{
+    Candidate, EvalStatus, KpiStats, MonteCarloResult, OptimizationResult, SurrogateDiagnostics, SurrogateKind,
+};
 use omp::topopt::TopOptStudyResult;
 use std::sync::Arc;
 
@@ -163,11 +167,10 @@ impl DesignSpaceView {
             self.opt_case_sel = None;
             return;
         };
-        self.selected_cand = opt.best_index.or_else(|| opt.pareto_indices.first().copied()).or_else(|| {
-            opt.candidates
-                .iter()
-                .position(|c| matches!(c.status, EvalStatus::Ok))
-        });
+        self.selected_cand = opt
+            .best_index
+            .or_else(|| opt.pareto_indices.first().copied())
+            .or_else(|| opt.candidates.iter().position(|c| matches!(c.status, EvalStatus::Ok)));
         let total_axes = opt.var_names.len() + opt.obj_names.len();
         self.pareto_x = 0;
         self.pareto_y = if opt.obj_names.len() >= 2 {
@@ -254,17 +257,10 @@ impl DesignSpaceView {
                         ))
                         .small(),
                     );
-                    ui.label(
-                        RichText::new(format!("Pareto points: {}", study.pareto_indices.len()))
-                            .small(),
-                    );
+                    ui.label(RichText::new(format!("Pareto points: {}", study.pareto_indices.len())).small());
                     if study.total_elapsed_ms > 0.0 {
                         ui.label(
-                            RichText::new(format!(
-                                "Wall time: {}",
-                                fmt_time(study.total_elapsed_ms * 1e-3)
-                            ))
-                            .small(),
+                            RichText::new(format!("Wall time: {}", fmt_time(study.total_elapsed_ms * 1e-3))).small(),
                         );
                     }
                     if let Some(bi) = study.best_feasible_index
@@ -282,10 +278,7 @@ impl DesignSpaceView {
                             if let Some(&v) = c.objectives.get(k)
                                 && v.is_finite()
                             {
-                                ui.label(
-                                    RichText::new(format!("  {name} = {}", fmt_unit(v, unit)))
-                                        .small(),
-                                );
+                                ui.label(RichText::new(format!("  {name} = {}", fmt_unit(v, unit))).small());
                             }
                         }
                     }
@@ -311,11 +304,8 @@ impl DesignSpaceView {
                     pick = Some(None);
                 }
                 for (i, opt) in opt_results.iter().enumerate() {
-                    let n_feas = opt
-                        .candidates
-                        .iter()
-                        .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                        .count();
+                    let n_feas =
+                        opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
                     let best_str = opt
                         .best_index
                         .and_then(|bi| opt.candidates.get(bi))
@@ -330,10 +320,7 @@ impl DesignSpaceView {
                     let col = theme::series_line(i, dark);
                     let lbl = opt_case_label(opt);
                     if ui
-                        .add(egui::Button::selectable(
-                            sel,
-                            (RichText::new("●").color(col), RichText::new(lbl)),
-                        ))
+                        .add(egui::Button::selectable(sel, (RichText::new("●").color(col), RichText::new(lbl))))
                         .clicked()
                     {
                         pick = Some(Some(i));
@@ -378,41 +365,36 @@ impl DesignSpaceView {
                 self.mc_case_sel = mc_results[0].case;
             }
             let mut pick_mc: Option<usize> = None;
-            egui::CollapsingHeader::new(
-                RichText::new(format!("Monte Carlo UQ ({} cases)", mc_results.len())).strong(),
-            )
-            .id_salt("ds_tree_mc")
-            .default_open(true)
-            .show(ui, |ui| {
-                for (i, mc) in mc_results.iter().enumerate() {
-                    let sel = self.mc_case_sel == mc.case;
-                    let col = theme::series_line(i, dark);
-                    let lbl = mc_case_label(mc);
-                    if ui
-                        .add(egui::Button::selectable(
-                            sel,
-                            (RichText::new("●").color(col), RichText::new(lbl)),
-                        ))
-                        .clicked()
-                    {
-                        pick_mc = Some(mc.case);
+            egui::CollapsingHeader::new(RichText::new(format!("Monte Carlo UQ ({} cases)", mc_results.len())).strong())
+                .id_salt("ds_tree_mc")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for (i, mc) in mc_results.iter().enumerate() {
+                        let sel = self.mc_case_sel == mc.case;
+                        let col = theme::series_line(i, dark);
+                        let lbl = mc_case_label(mc);
+                        if ui
+                            .add(egui::Button::selectable(sel, (RichText::new("●").color(col), RichText::new(lbl))))
+                            .clicked()
+                        {
+                            pick_mc = Some(mc.case);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "  Pf={:.2}% · β={} · n={}",
+                                mc.pf * 100.0,
+                                fmt2(mc.reliability_beta),
+                                mc.samples_x.len()
+                            ))
+                            .small()
+                            .weak(),
+                        );
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "  Pf={:.2}% · β={} · n={}",
-                            mc.pf * 100.0,
-                            fmt2(mc.reliability_beta),
-                            mc.samples_x.len()
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                }
-                if let Some(mc) = mc_results.iter().find(|m| m.case == self.mc_case_sel) {
-                    ui.separator();
-                    render_mc_tree_details(ui, mc);
-                }
-            });
+                    if let Some(mc) = mc_results.iter().find(|m| m.case == self.mc_case_sel) {
+                        ui.separator();
+                        render_mc_tree_details(ui, mc);
+                    }
+                });
             if let Some(ci) = pick_mc {
                 self.mc_case_sel = ci;
                 self.mc_kpi = 0;
@@ -433,13 +415,11 @@ impl DesignSpaceView {
 
     fn render_opt_tree_details(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
         let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
-        let n_feas = opt
-            .candidates
-            .iter()
-            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-            .count();
+        let n_feas = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
         ui.label(RichText::new(format!("Method: {}", opt.method_used)).small());
-        ui.label(RichText::new(format!("Evaluations: {} ({n_ok} ok, {n_feas} feasible)", opt.candidates.len())).small());
+        ui.label(
+            RichText::new(format!("Evaluations: {} ({n_ok} ok, {n_feas} feasible)", opt.candidates.len())).small(),
+        );
         ui.label(RichText::new(format!("Pareto points: {}", opt.pareto_indices.len())).small());
         ui.label(RichText::new(format!("Wall time: {}", fmt_time(opt.wall_time))).small());
         if let Some(reason) = &opt.stopped_reason {
@@ -504,7 +484,9 @@ impl DesignSpaceView {
         let has_opt = !opt_results.is_empty();
         let has_mc = !mc_results.is_empty();
         let tab_ok = |t: DsTab| match t {
-            DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => has_opt,
+            DsTab::Convergence | DsTab::Pareto | DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface => {
+                has_opt
+            }
             DsTab::Sensitivity | DsTab::MonteCarlo => has_mc,
             DsTab::TopologyMorph => topopt.is_some(),
         };
@@ -543,16 +525,10 @@ impl DesignSpaceView {
                     let sel = self.opt_case_sel == Some(r.case);
                     let col = theme::series_line(i, dark);
                     let lbl = opt_case_label(r);
-                    let n_feas = r
-                        .candidates
-                        .iter()
-                        .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                        .count();
+                    let n_feas =
+                        r.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
                     let resp = ui
-                        .add(egui::Button::selectable(
-                            sel,
-                            (RichText::new("●").color(col), RichText::new(lbl)),
-                        ))
+                        .add(egui::Button::selectable(sel, (RichText::new("●").color(col), RichText::new(lbl))))
                         .on_hover_text(format!(
                             "{} · {n_feas}/{} feasible · {}",
                             r.method_used,
@@ -587,10 +563,7 @@ impl DesignSpaceView {
                     let col = theme::series_line(i, dark);
                     let lbl = mc_case_label(m);
                     let resp = ui
-                        .add(egui::Button::selectable(
-                            sel,
-                            (RichText::new("●").color(col), RichText::new(lbl)),
-                        ))
+                        .add(egui::Button::selectable(sel, (RichText::new("●").color(col), RichText::new(lbl))))
                         .on_hover_text(format!(
                             "n={} ({} feasible) · Pf={:.3}% · β={}",
                             m.samples_x.len(),
@@ -621,11 +594,8 @@ impl DesignSpaceView {
                 None => opt_results.first().map(|r| r.as_ref()),
             }
         };
-        let active_mc: Option<&MonteCarloResult> = mc_results
-            .iter()
-            .find(|m| m.case == self.mc_case_sel)
-            .or_else(|| mc_results.first())
-            .map(|m| m.as_ref());
+        let active_mc: Option<&MonteCarloResult> =
+            mc_results.iter().find(|m| m.case == self.mc_case_sel).or_else(|| mc_results.first()).map(|m| m.as_ref());
 
         let single_case_opt_tab = matches!(self.tab, DsTab::Parallel | DsTab::PairMatrix | DsTab::ResponseSurface);
         let show_single_opt_controls = !compare_opt || single_case_opt_tab;
@@ -693,14 +663,12 @@ impl DesignSpaceView {
         ui.separator();
 
         // Helper banner on single-case optimization tabs when "All Cases" is active
-        if compare_opt && single_case_opt_tab && let Some(opt) = active_opt {
+        if compare_opt
+            && single_case_opt_tab
+            && let Some(opt) = active_opt
+        {
             ui.label(
-                RichText::new(format!(
-                    "Showing {} — pick a case above to switch.",
-                    opt_case_label(opt)
-                ))
-                .small()
-                .weak(),
+                RichText::new(format!("Showing {} — pick a case above to switch.", opt_case_label(opt))).small().weak(),
             );
             ui.add_space(2.0);
         }
@@ -750,12 +718,9 @@ impl DesignSpaceView {
                 if let Some(mc) = active_mc {
                     if mc_results.len() > 1 {
                         ui.label(
-                            RichText::new(format!(
-                                "Showing {} — pick an MC case above to switch.",
-                                mc_case_label(mc)
-                            ))
-                            .small()
-                            .weak(),
+                            RichText::new(format!("Showing {} — pick an MC case above to switch.", mc_case_label(mc)))
+                                .small()
+                                .weak(),
                         );
                         ui.add_space(2.0);
                     }
@@ -808,7 +773,10 @@ impl DesignSpaceView {
                     } else if cand.feasible {
                         ui.colored_label(theme::success(dark), "Feasible");
                     } else {
-                        ui.colored_label(theme::warn(dark), format!("Infeasible (viol = {})", fmt2(cand.max_violation)));
+                        ui.colored_label(
+                            theme::warn(dark),
+                            format!("Infeasible (viol = {})", fmt2(cand.max_violation)),
+                        );
                     }
                     if opt.pareto_indices.contains(&idx) {
                         ui.colored_label(theme::accent(dark), "★ Pareto");
@@ -842,13 +810,25 @@ impl DesignSpaceView {
                         ui.label(RichText::new(objs_summary.join(", ")).small().strong());
                     }
                     ui.separator();
-                    if ui.button("Apply Design to Model").on_hover_text("Write this candidate's design variables into Case Setup (undoable)").clicked() {
+                    if ui
+                        .button("Apply Design to Model")
+                        .on_hover_text("Write this candidate's design variables into Case Setup (undoable)")
+                        .clicked()
+                    {
                         action = Some(DesignSpaceAction::ApplyToModel { case: opt.case, cand: idx });
                     }
-                    if ui.button("Add as Case").on_hover_text("Append a new case in Case Setup with these design parameters").clicked() {
+                    if ui
+                        .button("Add as Case")
+                        .on_hover_text("Append a new case in Case Setup with these design parameters")
+                        .clicked()
+                    {
                         action = Some(DesignSpaceAction::AddAsCase { case: opt.case, cand: idx });
                     }
-                    if ui.button("Inspect Full 3D/CFD Results").on_hover_text("Re-run this single design with full 3D animation, fields, and CFD outputs").clicked() {
+                    if ui
+                        .button("Inspect Full 3D/CFD Results")
+                        .on_hover_text("Re-run this single design with full 3D animation, fields, and CFD outputs")
+                        .clicked()
+                    {
                         action = Some(DesignSpaceAction::InspectFull { case: opt.case, cand: idx });
                     }
                 });
@@ -884,9 +864,7 @@ impl DesignSpaceView {
             self.show_opt_comparison_table(ui, opt_results);
             ui.add_space(10.0);
 
-            let any_conv = opt_results
-                .iter()
-                .any(|r| r.convergence.iter().any(|(_, y)| y.is_finite()));
+            let any_conv = opt_results.iter().any(|r| r.convergence.iter().any(|(_, y)| y.is_finite()));
             if any_conv {
                 let (obj0_name, obj0_unit) = opt_results
                     .iter()
@@ -935,10 +913,7 @@ impl DesignSpaceView {
                     Some((obj0_name, obj0_unit)),
                 );
             } else {
-                ui.label(
-                    RichText::new("No scalar convergence traces recorded across these cases.")
-                        .weak(),
-                );
+                ui.label(RichText::new("No scalar convergence traces recorded across these cases.").weak());
             }
         });
     }
@@ -959,10 +934,8 @@ impl DesignSpaceView {
         }
 
         // Best candidate per case (preferring best_index; noting feasibility).
-        let best_cands: Vec<Option<&Candidate>> = opt_results
-            .iter()
-            .map(|opt| opt.best_index.and_then(|bi| opt.candidates.get(bi)))
-            .collect();
+        let best_cands: Vec<Option<&Candidate>> =
+            opt_results.iter().map(|opt| opt.best_index.and_then(|bi| opt.candidates.get(bi))).collect();
 
         // Determine per-objective highlight direction and best case index across feasible winners.
         let mut best_case_for_obj: Vec<Option<usize>> = vec![None; obj_cols.len()];
@@ -1032,137 +1005,107 @@ impl DesignSpaceView {
             best_case_for_obj[oi] = best_ci.map(|(ci, _)| ci);
         }
 
-        let obj_sels: Vec<viewkit::UnitSel> = obj_cols
-            .iter()
-            .map(|(_, u)| viewkit::UnitSel::get(ui.ctx(), u))
-            .collect();
+        let obj_sels: Vec<viewkit::UnitSel> =
+            obj_cols.iter().map(|(_, u)| viewkit::UnitSel::get(ui.ctx(), u)).collect();
 
         let mut inspect_idx: Option<usize> = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("ds_opt_cmp_table_scroll")
-            .show(ui, |ui| {
-                egui::Grid::new("ds_opt_cmp_grid")
-                    .striped(true)
-                    .spacing([12.0, 5.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Case").strong());
-                        ui.label(RichText::new("Method").strong());
-                        ui.label(RichText::new("Candidates").strong());
-                        for (oi, (name, _)) in obj_cols.iter().enumerate() {
-                            let shown_u = &obj_sels[oi].shown;
-                            let hdr = if shown_u.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{name} [{shown_u}]")
-                            };
-                            ui.label(RichText::new(hdr).strong());
-                        }
-                        ui.label(RichText::new("Best Design").strong());
-                        ui.label(RichText::new("Wall time").strong());
-                        ui.label("");
-                        ui.end_row();
+        egui::ScrollArea::horizontal().id_salt("ds_opt_cmp_table_scroll").show(ui, |ui| {
+            egui::Grid::new("ds_opt_cmp_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
+                ui.label(RichText::new("Case").strong());
+                ui.label(RichText::new("Method").strong());
+                ui.label(RichText::new("Candidates").strong());
+                for (oi, (name, _)) in obj_cols.iter().enumerate() {
+                    let shown_u = &obj_sels[oi].shown;
+                    let hdr = if shown_u.is_empty() { name.clone() } else { format!("{name} [{shown_u}]") };
+                    ui.label(RichText::new(hdr).strong());
+                }
+                ui.label(RichText::new("Best Design").strong());
+                ui.label(RichText::new("Wall time").strong());
+                ui.label("");
+                ui.end_row();
 
-                        for (i, opt) in opt_results.iter().enumerate() {
-                            let col = theme::series_line(i, dark);
-                            let lbl = opt_case_label(opt);
-                            let n_ok = opt
-                                .candidates
-                                .iter()
-                                .filter(|c| matches!(c.status, EvalStatus::Ok))
-                                .count();
-                            let n_feas = opt
-                                .candidates
-                                .iter()
-                                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                                .count();
-                            let n_fail = opt.candidates.len().saturating_sub(n_ok);
+                for (i, opt) in opt_results.iter().enumerate() {
+                    let col = theme::series_line(i, dark);
+                    let lbl = opt_case_label(opt);
+                    let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
+                    let n_feas =
+                        opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
+                    let n_fail = opt.candidates.len().saturating_sub(n_ok);
 
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("●").color(col));
-                                ui.label(RichText::new(lbl).strong());
-                            });
-                            ui.label(&opt.method_used);
-                            let cand_txt = format!("{n_feas} / {}", opt.candidates.len());
-                            let cand_resp = if n_feas == 0 {
-                                ui.colored_label(theme::warn(dark), cand_txt)
-                            } else {
-                                ui.label(RichText::new(cand_txt).monospace())
-                            };
-                            cand_resp.on_hover_text(format!(
-                                "{n_ok} ok · {n_feas} feasible · {n_fail} failed · {} Pareto",
-                                opt.pareto_indices.len()
-                            ));
-
-                            let bc = best_cands[i];
-                            for (oi, (obj_name, _)) in obj_cols.iter().enumerate() {
-                                let us = &obj_sels[oi];
-                                if let Some(k) = opt.obj_names.iter().position(|n| n == obj_name)
-                                    && let Some(c) = bc
-                                    && let Some(&v) = c.objectives.get(k)
-                                    && v.is_finite()
-                                {
-                                    let val_str = fmt_unit(us.v(v), &us.shown);
-                                    if c.feasible {
-                                        if best_case_for_obj[oi] == Some(i) {
-                                            ui.colored_label(
-                                                theme::success(dark),
-                                                RichText::new(val_str).monospace().strong(),
-                                            )
-                                            .on_hover_text("Best feasible value across cases");
-                                        } else {
-                                            ui.label(RichText::new(val_str).monospace());
-                                        }
-                                    } else {
-                                        ui.colored_label(
-                                            theme::warn(dark),
-                                            RichText::new(format!("{val_str}*")).monospace(),
-                                        )
-                                        .on_hover_text("Best infeasible candidate (no feasible design found)");
-                                    }
-                                } else {
-                                    ui.label(RichText::new("–").weak());
-                                }
-                            }
-
-                            if let Some(c) = bc {
-                                let parts: Vec<String> = opt
-                                    .var_names
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(j, n)| {
-                                        c.params.get(j).map(|&v| {
-                                            let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
-                                            let us = viewkit::UnitSel::get(ui.ctx(), u);
-                                            format!("{n}={}", fmt_unit(us.v(v), &us.shown))
-                                        })
-                                    })
-                                    .collect();
-                                let full = parts.join(", ");
-                                let short = if parts.len() > 3 {
-                                    format!("{}, …", parts[..3].join(", "))
-                                } else {
-                                    full.clone()
-                                };
-                                let resp = ui.label(RichText::new(short).small().monospace());
-                                if parts.len() > 3 {
-                                    resp.on_hover_text(full);
-                                }
-                            } else {
-                                ui.label(RichText::new("–").weak());
-                            }
-
-                            ui.label(RichText::new(fmt_time(opt.wall_time)).monospace());
-                            if ui
-                                .small_button("Inspect")
-                                .on_hover_text("Jump to this case's full Design Space view")
-                                .clicked()
-                            {
-                                inspect_idx = Some(i);
-                            }
-                            ui.end_row();
-                        }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(col));
+                        ui.label(RichText::new(lbl).strong());
                     });
+                    ui.label(&opt.method_used);
+                    let cand_txt = format!("{n_feas} / {}", opt.candidates.len());
+                    let cand_resp = if n_feas == 0 {
+                        ui.colored_label(theme::warn(dark), cand_txt)
+                    } else {
+                        ui.label(RichText::new(cand_txt).monospace())
+                    };
+                    cand_resp.on_hover_text(format!(
+                        "{n_ok} ok · {n_feas} feasible · {n_fail} failed · {} Pareto",
+                        opt.pareto_indices.len()
+                    ));
+
+                    let bc = best_cands[i];
+                    for (oi, (obj_name, _)) in obj_cols.iter().enumerate() {
+                        let us = &obj_sels[oi];
+                        if let Some(k) = opt.obj_names.iter().position(|n| n == obj_name)
+                            && let Some(c) = bc
+                            && let Some(&v) = c.objectives.get(k)
+                            && v.is_finite()
+                        {
+                            let val_str = fmt_unit(us.v(v), &us.shown);
+                            if c.feasible {
+                                if best_case_for_obj[oi] == Some(i) {
+                                    ui.colored_label(theme::success(dark), RichText::new(val_str).monospace().strong())
+                                        .on_hover_text("Best feasible value across cases");
+                                } else {
+                                    ui.label(RichText::new(val_str).monospace());
+                                }
+                            } else {
+                                ui.colored_label(theme::warn(dark), RichText::new(format!("{val_str}*")).monospace())
+                                    .on_hover_text("Best infeasible candidate (no feasible design found)");
+                            }
+                        } else {
+                            ui.label(RichText::new("–").weak());
+                        }
+                    }
+
+                    if let Some(c) = bc {
+                        let parts: Vec<String> = opt
+                            .var_names
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(j, n)| {
+                                c.params.get(j).map(|&v| {
+                                    let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                                    let us = viewkit::UnitSel::get(ui.ctx(), u);
+                                    format!("{n}={}", fmt_unit(us.v(v), &us.shown))
+                                })
+                            })
+                            .collect();
+                        let full = parts.join(", ");
+                        let short =
+                            if parts.len() > 3 { format!("{}, …", parts[..3].join(", ")) } else { full.clone() };
+                        let resp = ui.label(RichText::new(short).small().monospace());
+                        if parts.len() > 3 {
+                            resp.on_hover_text(full);
+                        }
+                    } else {
+                        ui.label(RichText::new("–").weak());
+                    }
+
+                    ui.label(RichText::new(fmt_time(opt.wall_time)).monospace());
+                    if ui.small_button("Inspect").on_hover_text("Jump to this case's full Design Space view").clicked()
+                    {
+                        inspect_idx = Some(i);
+                    }
+                    ui.end_row();
+                }
             });
+        });
 
         if let Some(i) = inspect_idx {
             self.select_opt_case(opt_results[i].as_ref());
@@ -1170,10 +1113,8 @@ impl DesignSpaceView {
     }
 
     fn show_pareto_compare(&mut self, ui: &mut egui::Ui, opt_results: &[Arc<OptimizationResult>]) {
-        let Some(ref_opt) = opt_results
-            .iter()
-            .find(|r| Self::axis_count(r) > 0 && !r.candidates.is_empty())
-            .map(|r| r.as_ref())
+        let Some(ref_opt) =
+            opt_results.iter().find(|r| Self::axis_count(r) > 0 && !r.candidates.is_empty()).map(|r| r.as_ref())
         else {
             viewkit::empty_state(
                 ui,
@@ -1190,182 +1131,156 @@ impl DesignSpaceView {
         let dark = ui.visuals().dark_mode;
         let mut jump_to: Option<(usize, usize)> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("ds_pareto_cmp_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let axis_text = |i: usize| {
-                        let (n, u) = Self::axis_label(ref_opt, i);
-                        if u.is_empty() { n } else { format!("{n} [{u}]") }
-                    };
-                    ui.label("X:");
-                    egui::ComboBox::from_id_salt("pareto_cmp_x")
-                        .selected_text(axis_text(self.pareto_x))
-                        .show_ui(ui, |ui| {
-                            for i in 0..n_axes {
-                                ui.selectable_value(&mut self.pareto_x, i, axis_text(i));
-                            }
-                        });
-                    ui.label("Y:");
-                    egui::ComboBox::from_id_salt("pareto_cmp_y")
-                        .selected_text(axis_text(self.pareto_y))
-                        .show_ui(ui, |ui| {
-                            for i in 0..n_axes {
-                                ui.selectable_value(&mut self.pareto_y, i, axis_text(i));
-                            }
-                        });
-                    ui.checkbox(&mut self.pareto_cmp_show_all, "Show Non-Pareto Feasible");
-                    ui.label(
-                        RichText::new("Click any point to inspect that case & candidate")
-                            .small()
-                            .weak(),
-                    );
-                });
-
-                let (x_name, x_unit) = Self::axis_label(ref_opt, self.pareto_x);
-                let (y_name, y_unit) = Self::axis_label(ref_opt, self.pareto_y);
-                let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
-                let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
-
-                let mut hit_pts: Vec<(usize, usize, [f64; 2])> = Vec::new();
-                struct CaseParetoSeries {
-                    label: String,
-                    color: Color32,
-                    pareto_line: Vec<[f64; 2]>,
-                    pareto_pts: Vec<[f64; 2]>,
-                    feas_non_p: Vec<[f64; 2]>,
-                }
-                let mut series: Vec<CaseParetoSeries> = Vec::with_capacity(opt_results.len());
-                for (ci, opt) in opt_results.iter().enumerate() {
-                    let col = theme::series_line(ci, dark);
-                    let lbl = opt_case_label(opt);
-                    let mut pareto_pts = Vec::new();
-                    let mut feas_non_p = Vec::new();
-                    for (idx, c) in opt.candidates.iter().enumerate() {
-                        if !matches!(c.status, EvalStatus::Ok) || !c.feasible {
-                            continue;
-                        }
-                        let rx = axis_value_matched(opt, c, self.pareto_x, ref_opt);
-                        let ry = axis_value_matched(opt, c, self.pareto_y, ref_opt);
-                        if !rx.is_finite() || !ry.is_finite() {
-                            continue;
-                        }
-                        let pt = [xs.v(rx), ys.v(ry)];
-                        if opt.pareto_indices.contains(&idx) {
-                            pareto_pts.push(pt);
-                            hit_pts.push((ci, idx, pt));
-                        } else {
-                            feas_non_p.push(pt);
-                            if self.pareto_cmp_show_all || opt.pareto_indices.is_empty() {
-                                hit_pts.push((ci, idx, pt));
-                            }
-                        }
-                    }
-                    let mut pareto_line = pareto_pts.clone();
-                    pareto_line.sort_by(|a, b| a[0].total_cmp(&b[0]));
-                    series.push(CaseParetoSeries {
-                        label: lbl,
-                        color: col,
-                        pareto_line,
-                        pareto_pts,
-                        feas_non_p,
-                    });
-                }
-
-                let h = ui.available_height().max(280.0);
-                let mut plot = viewkit::with_legend(
+        egui::ScrollArea::vertical().id_salt("ds_pareto_cmp_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let axis_text = |i: usize| {
+                    let (n, u) = Self::axis_label(ref_opt, i);
+                    if u.is_empty() { n } else { format!("{n} [{u}]") }
+                };
+                ui.label("X:");
+                egui::ComboBox::from_id_salt("pareto_cmp_x").selected_text(axis_text(self.pareto_x)).show_ui(
                     ui,
-                    viewkit::plot((
-                        "opt_pareto_cmp_plot",
-                        opt_results.len(),
-                        self.pareto_x,
-                        self.pareto_y,
-                        &xs.shown,
-                        &ys.shown,
-                    ))
-                    .height(h),
+                    |ui| {
+                        for i in 0..n_axes {
+                            ui.selectable_value(&mut self.pareto_x, i, axis_text(i));
+                        }
+                    },
                 );
-                if self.reset {
-                    plot = plot.reset();
-                }
-                let resp = plot.show(ui, |pu| {
-                    viewkit::axis_input(pu, [true, true]);
-                    for s in series {
-                        if self.pareto_cmp_show_all && !s.feas_non_p.is_empty() {
-                            pu.points(
-                                Points::new("", s.feas_non_p.clone())
-                                    .shape(MarkerShape::Circle)
-                                    .radius(3.2)
-                                    .color(s.color.gamma_multiply(0.45)),
-                            );
-                        }
-                        if s.pareto_line.len() >= 2 {
-                            pu.line(Line::new(s.label, s.pareto_line).color(s.color).width(2.0));
-                            pu.points(
-                                Points::new("", s.pareto_pts)
-                                    .shape(MarkerShape::Diamond)
-                                    .radius(5.5)
-                                    .color(s.color),
-                            );
-                        } else if !s.pareto_pts.is_empty() {
-                            pu.points(
-                                Points::new(s.label, s.pareto_pts)
-                                    .shape(MarkerShape::Diamond)
-                                    .radius(5.5)
-                                    .color(s.color),
-                            );
-                        } else if !s.feas_non_p.is_empty() {
-                            pu.points(
-                                Points::new(s.label, s.feas_non_p)
-                                    .shape(MarkerShape::Circle)
-                                    .radius(4.0)
-                                    .color(s.color),
-                            );
-                        }
-                    }
-                });
-
-                let frame = *resp.transform.frame();
-                let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
-                let nearest = ptr.and_then(|p| {
-                    hit_pts
-                        .iter()
-                        .map(|&(ci, idx, pt)| {
-                            let s = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
-                            (ci, idx, s.distance(p))
-                        })
-                        .filter(|(_, _, d)| *d <= 18.0)
-                        .min_by(|a, b| a.2.total_cmp(&b.2))
-                        .map(|(ci, idx, _)| (ci, idx))
-                });
-                if resp.response.clicked()
-                    && !resp.response.dragged()
-                    && let Some((ci, idx)) = nearest
-                {
-                    jump_to = Some((ci, idx));
-                }
-                if let Some((ci, idx)) = nearest
-                    && let Some(p) = ptr
-                    && let Some(opt) = opt_results.get(ci)
-                    && let Some(c) = opt.candidates.get(idx)
-                {
-                    let txt = format!(
-                        "[{}]\n{}",
-                        opt_case_label(opt),
-                        format_candidate_tooltip(ui.ctx(), opt, idx, c)
-                    );
-                    viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
-                }
-
-                viewkit::axis_chips(
+                ui.label("Y:");
+                egui::ComboBox::from_id_salt("pareto_cmp_y").selected_text(axis_text(self.pareto_y)).show_ui(
                     ui,
-                    &resp.response,
-                    &resp.transform,
-                    Some((&x_name, &x_unit)),
-                    Some((&y_name, &y_unit)),
+                    |ui| {
+                        for i in 0..n_axes {
+                            ui.selectable_value(&mut self.pareto_y, i, axis_text(i));
+                        }
+                    },
                 );
+                ui.checkbox(&mut self.pareto_cmp_show_all, "Show Non-Pareto Feasible");
+                ui.label(RichText::new("Click any point to inspect that case & candidate").small().weak());
             });
+
+            let (x_name, x_unit) = Self::axis_label(ref_opt, self.pareto_x);
+            let (y_name, y_unit) = Self::axis_label(ref_opt, self.pareto_y);
+            let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
+            let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
+
+            let mut hit_pts: Vec<(usize, usize, [f64; 2])> = Vec::new();
+            struct CaseParetoSeries {
+                label: String,
+                color: Color32,
+                pareto_line: Vec<[f64; 2]>,
+                pareto_pts: Vec<[f64; 2]>,
+                feas_non_p: Vec<[f64; 2]>,
+            }
+            let mut series: Vec<CaseParetoSeries> = Vec::with_capacity(opt_results.len());
+            for (ci, opt) in opt_results.iter().enumerate() {
+                let col = theme::series_line(ci, dark);
+                let lbl = opt_case_label(opt);
+                let mut pareto_pts = Vec::new();
+                let mut feas_non_p = Vec::new();
+                for (idx, c) in opt.candidates.iter().enumerate() {
+                    if !matches!(c.status, EvalStatus::Ok) || !c.feasible {
+                        continue;
+                    }
+                    let rx = axis_value_matched(opt, c, self.pareto_x, ref_opt);
+                    let ry = axis_value_matched(opt, c, self.pareto_y, ref_opt);
+                    if !rx.is_finite() || !ry.is_finite() {
+                        continue;
+                    }
+                    let pt = [xs.v(rx), ys.v(ry)];
+                    if opt.pareto_indices.contains(&idx) {
+                        pareto_pts.push(pt);
+                        hit_pts.push((ci, idx, pt));
+                    } else {
+                        feas_non_p.push(pt);
+                        if self.pareto_cmp_show_all || opt.pareto_indices.is_empty() {
+                            hit_pts.push((ci, idx, pt));
+                        }
+                    }
+                }
+                let mut pareto_line = pareto_pts.clone();
+                pareto_line.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                series.push(CaseParetoSeries { label: lbl, color: col, pareto_line, pareto_pts, feas_non_p });
+            }
+
+            let h = ui.available_height().max(280.0);
+            let mut plot = viewkit::with_legend(
+                ui,
+                viewkit::plot((
+                    "opt_pareto_cmp_plot",
+                    opt_results.len(),
+                    self.pareto_x,
+                    self.pareto_y,
+                    &xs.shown,
+                    &ys.shown,
+                ))
+                .height(h),
+            );
+            if self.reset {
+                plot = plot.reset();
+            }
+            let resp = plot.show(ui, |pu| {
+                viewkit::axis_input(pu, [true, true]);
+                for s in series {
+                    if self.pareto_cmp_show_all && !s.feas_non_p.is_empty() {
+                        pu.points(
+                            Points::new("", s.feas_non_p.clone())
+                                .shape(MarkerShape::Circle)
+                                .radius(3.2)
+                                .color(s.color.gamma_multiply(0.45)),
+                        );
+                    }
+                    if s.pareto_line.len() >= 2 {
+                        pu.line(Line::new(s.label, s.pareto_line).color(s.color).width(2.0));
+                        pu.points(Points::new("", s.pareto_pts).shape(MarkerShape::Diamond).radius(5.5).color(s.color));
+                    } else if !s.pareto_pts.is_empty() {
+                        pu.points(
+                            Points::new(s.label, s.pareto_pts).shape(MarkerShape::Diamond).radius(5.5).color(s.color),
+                        );
+                    } else if !s.feas_non_p.is_empty() {
+                        pu.points(
+                            Points::new(s.label, s.feas_non_p).shape(MarkerShape::Circle).radius(4.0).color(s.color),
+                        );
+                    }
+                }
+            });
+
+            let frame = *resp.transform.frame();
+            let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
+            let nearest = ptr.and_then(|p| {
+                hit_pts
+                    .iter()
+                    .map(|&(ci, idx, pt)| {
+                        let s = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                        (ci, idx, s.distance(p))
+                    })
+                    .filter(|(_, _, d)| *d <= 18.0)
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(ci, idx, _)| (ci, idx))
+            });
+            if resp.response.clicked()
+                && !resp.response.dragged()
+                && let Some((ci, idx)) = nearest
+            {
+                jump_to = Some((ci, idx));
+            }
+            if let Some((ci, idx)) = nearest
+                && let Some(p) = ptr
+                && let Some(opt) = opt_results.get(ci)
+                && let Some(c) = opt.candidates.get(idx)
+            {
+                let txt = format!("[{}]\n{}", opt_case_label(opt), format_candidate_tooltip(ui.ctx(), opt, idx, c));
+                viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
+            }
+
+            viewkit::axis_chips(
+                ui,
+                &resp.response,
+                &resp.transform,
+                Some((&x_name, &x_unit)),
+                Some((&y_name, &y_unit)),
+            );
+        });
 
         if let Some((ci, idx)) = jump_to
             && let Some(opt) = opt_results.get(ci)
@@ -1386,7 +1301,12 @@ impl DesignSpaceView {
         egui::ScrollArea::vertical().id_salt("ds_conv_scroll").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 stat_card(ui, "Method", &opt.method_used, &format!("Wall: {}", fmt_time(opt.wall_time)));
-                stat_card(ui, "Evaluations", &opt.candidates.len().to_string(), &format!("{n_ok} ok · {n_feas} feasible · {n_fail} failed"));
+                stat_card(
+                    ui,
+                    "Evaluations",
+                    &opt.candidates.len().to_string(),
+                    &format!("{n_ok} ok · {n_feas} feasible · {n_fail} failed"),
+                );
                 stat_card(ui, "Pareto Set", &opt.pareto_indices.len().to_string(), "non-dominated feasible");
                 if let Some(bi) = opt.best_index
                     && let Some(c) = opt.candidates.get(bi)
@@ -1400,7 +1320,12 @@ impl DesignSpaceView {
                             format!("{n}: {}", fmt_unit(v, u))
                         })
                         .unwrap_or_else(|| format!("#{}", c.id));
-                    stat_card(ui, &format!("Best (#{})", c.id), &best_txt, if c.feasible { "feasible" } else { "best infeasible" });
+                    stat_card(
+                        ui,
+                        &format!("Best (#{})", c.id),
+                        &best_txt,
+                        if c.feasible { "feasible" } else { "best infeasible" },
+                    );
                 }
             });
             ui.add_space(8.0);
@@ -1417,7 +1342,8 @@ impl DesignSpaceView {
                     .collect();
                 let h = 280.0_f32.min((ui.available_height() * 0.45).max(180.0));
                 let col = theme::accent(dark);
-                let mut plot = viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", opt.case, &ys.shown)).height(h));
+                let mut plot =
+                    viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", opt.case, &ys.shown)).height(h));
                 if self.reset {
                     plot = plot.reset();
                 }
@@ -1428,19 +1354,27 @@ impl DesignSpaceView {
                     hv
                 });
                 resp.inner.paint(ui, &resp.transform, "Evaluation", "");
-                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("Evaluation", "")), Some((obj0_name, obj0_unit)));
+                viewkit::axis_chips(
+                    ui,
+                    &resp.response,
+                    &resp.transform,
+                    Some(("Evaluation", "")),
+                    Some((obj0_name, obj0_unit)),
+                );
                 ui.add_space(8.0);
             } else {
-                ui.label(RichText::new("No scalar convergence trace recorded (DOE or no feasible objective improvements yet).").weak());
+                ui.label(
+                    RichText::new(
+                        "No scalar convergence trace recorded (DOE or no feasible objective improvements yet).",
+                    )
+                    .weak(),
+                );
                 ui.add_space(6.0);
             }
 
             // Surrogate diagnostics
-            let all_diag: Vec<&SurrogateDiagnostics> = opt
-                .surrogate_diag
-                .iter()
-                .chain(mc.iter().flat_map(|m| m.surrogate_diag.iter()))
-                .collect();
+            let all_diag: Vec<&SurrogateDiagnostics> =
+                opt.surrogate_diag.iter().chain(mc.iter().flat_map(|m| m.surrogate_diag.iter())).collect();
             if !all_diag.is_empty() {
                 draw_surrogate_diag(ui, "ds_diag_grid", &all_diag, dark);
                 ui.add_space(6.0);
@@ -1466,107 +1400,110 @@ impl DesignSpaceView {
             // Searchable Candidate & Pareto Table with CSV Copy/Export
             if !opt.candidates.is_empty() {
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new(RichText::new(format!("Candidates & Pareto Table ({})", opt.candidates.len())).strong())
-                    .id_salt("ds_cand_table_hdr")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.table_pareto_only, format!("Pareto Only ({})", opt.pareto_indices.len()));
-                            viewkit::search_box(
-                                ui,
-                                ui.make_persistent_id("ds_cand_table_search"),
-                                &mut self.cand_search,
-                                "Filter by ID or status…",
-                                None,
-                            );
-                            if ui.add(icons::button(icons::ui::COPY, "Copy CSV")).clicked() {
-                                ui.ctx().copy_text(build_candidates_csv(opt, self.table_pareto_only));
-                                self.export_status = Some((true, "Copied candidates CSV to clipboard.".into()));
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Candidates & Pareto Table ({})", opt.candidates.len())).strong(),
+                )
+                .id_salt("ds_cand_table_hdr")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.table_pareto_only, format!("Pareto Only ({})", opt.pareto_indices.len()));
+                        viewkit::search_box(
+                            ui,
+                            ui.make_persistent_id("ds_cand_table_search"),
+                            &mut self.cand_search,
+                            "Filter by ID or status…",
+                            None,
+                        );
+                        if ui.add(icons::button(icons::ui::COPY, "Copy CSV")).clicked() {
+                            ui.ctx().copy_text(build_candidates_csv(opt, self.table_pareto_only));
+                            self.export_status = Some((true, "Copied candidates CSV to clipboard.".into()));
+                        }
+                        if ui.add(icons::button(icons::ui::EXPORT, "Save CSV…")).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("CSV", &["csv"])
+                                .set_file_name(if self.table_pareto_only {
+                                    "pareto_candidates.csv"
+                                } else {
+                                    "all_candidates.csv"
+                                })
+                                .save_file()
+                        {
+                            let csv = build_candidates_csv(opt, self.table_pareto_only);
+                            self.export_status = Some(match std::fs::write(&path, csv) {
+                                Ok(()) => (true, format!("Saved CSV to {}", path.display())),
+                                Err(e) => (false, format!("Failed to write CSV: {e}")),
+                            });
+                        }
+                    });
+                    let q = self.cand_search.trim().trim_start_matches('#').to_ascii_lowercase();
+                    egui::ScrollArea::both().id_salt("ds_cand_table_scroll").max_height(260.0).show(ui, |ui| {
+                        egui::Grid::new("ds_cand_table_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                            ui.label(RichText::new("ID").strong());
+                            ui.label(RichText::new("Status").strong());
+                            for (j, n) in opt.var_names.iter().enumerate() {
+                                let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
+                                let hdr = if u.is_empty() { n.clone() } else { format!("{n} [{u}]") };
+                                ui.label(RichText::new(hdr).strong());
                             }
-                            if ui.add(icons::button(icons::ui::EXPORT, "Save CSV…")).clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("CSV", &["csv"])
-                                    .set_file_name(if self.table_pareto_only { "pareto_candidates.csv" } else { "all_candidates.csv" })
-                                    .save_file()
-                            {
-                                let csv = build_candidates_csv(opt, self.table_pareto_only);
-                                self.export_status = Some(match std::fs::write(&path, csv) {
-                                    Ok(()) => (true, format!("Saved CSV to {}", path.display())),
-                                    Err(e) => (false, format!("Failed to write CSV: {e}")),
-                                });
+                            for (k, n) in opt.obj_names.iter().enumerate() {
+                                let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                                let hdr = if u.is_empty() { n.clone() } else { format!("{n} [{u}]") };
+                                ui.label(RichText::new(hdr).strong());
+                            }
+                            ui.end_row();
+                            let mut shown = 0usize;
+                            for (idx, c) in opt.candidates.iter().enumerate() {
+                                let is_p = opt.pareto_indices.contains(&idx);
+                                if self.table_pareto_only && !is_p {
+                                    continue;
+                                }
+                                let status_str = if !matches!(c.status, EvalStatus::Ok) {
+                                    "Failed"
+                                } else if is_p {
+                                    "★ Pareto"
+                                } else if c.feasible {
+                                    "Feasible"
+                                } else {
+                                    "Infeasible"
+                                };
+                                if !q.is_empty()
+                                    && !c.id.to_string().contains(&q)
+                                    && !status_str.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                shown += 1;
+                                if shown > 500 {
+                                    break;
+                                }
+                                let is_sel = self.selected_cand == Some(idx);
+                                if ui.selectable_label(is_sel, format!("#{}", c.id)).clicked() {
+                                    self.selected_cand = Some(idx);
+                                }
+                                let st_col = if !matches!(c.status, EvalStatus::Ok) {
+                                    theme::error(dark)
+                                } else if is_p {
+                                    theme::order_line(dark)
+                                } else if c.feasible {
+                                    theme::success(dark)
+                                } else {
+                                    theme::warn(dark)
+                                };
+                                ui.colored_label(st_col, status_str);
+                                for j in 0..opt.var_names.len() {
+                                    let txt = c.params.get(j).map(|&v| fmt2(v)).unwrap_or_else(|| "–".into());
+                                    ui.label(RichText::new(txt).monospace());
+                                }
+                                for k in 0..opt.obj_names.len() {
+                                    let txt = c.objectives.get(k).map(|&v| fmt2(v)).unwrap_or_else(|| "–".into());
+                                    ui.label(RichText::new(txt).monospace());
+                                }
+                                ui.end_row();
                             }
                         });
-                        let q = self.cand_search.trim().trim_start_matches('#').to_ascii_lowercase();
-                        egui::ScrollArea::both()
-                            .id_salt("ds_cand_table_scroll")
-                            .max_height(260.0)
-                            .show(ui, |ui| {
-                                egui::Grid::new("ds_cand_table_grid").striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
-                                    ui.label(RichText::new("ID").strong());
-                                    ui.label(RichText::new("Status").strong());
-                                    for (j, n) in opt.var_names.iter().enumerate() {
-                                        let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
-                                        let hdr = if u.is_empty() { n.clone() } else { format!("{n} [{u}]") };
-                                        ui.label(RichText::new(hdr).strong());
-                                    }
-                                    for (k, n) in opt.obj_names.iter().enumerate() {
-                                        let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
-                                        let hdr = if u.is_empty() { n.clone() } else { format!("{n} [{u}]") };
-                                        ui.label(RichText::new(hdr).strong());
-                                    }
-                                    ui.end_row();
-                                    let mut shown = 0usize;
-                                    for (idx, c) in opt.candidates.iter().enumerate() {
-                                        let is_p = opt.pareto_indices.contains(&idx);
-                                        if self.table_pareto_only && !is_p {
-                                            continue;
-                                        }
-                                        let status_str = if !matches!(c.status, EvalStatus::Ok) {
-                                            "Failed"
-                                        } else if is_p {
-                                            "★ Pareto"
-                                        } else if c.feasible {
-                                            "Feasible"
-                                        } else {
-                                            "Infeasible"
-                                        };
-                                        if !q.is_empty()
-                                            && !c.id.to_string().contains(&q)
-                                            && !status_str.to_ascii_lowercase().contains(&q)
-                                        {
-                                            continue;
-                                        }
-                                        shown += 1;
-                                        if shown > 500 {
-                                            break;
-                                        }
-                                        let is_sel = self.selected_cand == Some(idx);
-                                        if ui.selectable_label(is_sel, format!("#{}", c.id)).clicked() {
-                                            self.selected_cand = Some(idx);
-                                        }
-                                        let st_col = if !matches!(c.status, EvalStatus::Ok) {
-                                            theme::error(dark)
-                                        } else if is_p {
-                                            theme::order_line(dark)
-                                        } else if c.feasible {
-                                            theme::success(dark)
-                                        } else {
-                                            theme::warn(dark)
-                                        };
-                                        ui.colored_label(st_col, status_str);
-                                        for j in 0..opt.var_names.len() {
-                                            let txt = c.params.get(j).map(|&v| fmt2(v)).unwrap_or_else(|| "–".into());
-                                            ui.label(RichText::new(txt).monospace());
-                                        }
-                                        for k in 0..opt.obj_names.len() {
-                                            let txt = c.objectives.get(k).map(|&v| fmt2(v)).unwrap_or_else(|| "–".into());
-                                            ui.label(RichText::new(txt).monospace());
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                            });
                     });
+                });
             }
         });
     }
@@ -1605,7 +1542,12 @@ impl DesignSpaceView {
     fn show_pareto(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
         let n_axes = Self::axis_count(opt);
         if n_axes == 0 || opt.candidates.is_empty() {
-            viewkit::empty_state(ui, icons::ui::CHART, "No Pareto Candidates", "Evaluate designs to inspect the Pareto front.");
+            viewkit::empty_state(
+                ui,
+                icons::ui::CHART,
+                "No Pareto Candidates",
+                "Evaluate designs to inspect the Pareto front.",
+            );
             return;
         }
         self.pareto_x = self.pareto_x.min(n_axes - 1);
@@ -1613,127 +1555,123 @@ impl DesignSpaceView {
         self.pareto_color = self.pareto_color.min(n_axes - 1);
 
         egui::ScrollArea::vertical().id_salt("ds_pareto_scroll").auto_shrink([false, false]).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let axis_text = |i: usize| {
-                let (n, u) = Self::axis_label(opt, i);
-                if u.is_empty() { n } else { format!("{n} [{u}]") }
-            };
-            ui.label("X:");
-            egui::ComboBox::from_id_salt("pareto_x")
-                .selected_text(axis_text(self.pareto_x))
-                .show_ui(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let axis_text = |i: usize| {
+                    let (n, u) = Self::axis_label(opt, i);
+                    if u.is_empty() { n } else { format!("{n} [{u}]") }
+                };
+                ui.label("X:");
+                egui::ComboBox::from_id_salt("pareto_x").selected_text(axis_text(self.pareto_x)).show_ui(ui, |ui| {
                     for i in 0..n_axes {
                         ui.selectable_value(&mut self.pareto_x, i, axis_text(i));
                     }
                 });
-            ui.label("Y:");
-            egui::ComboBox::from_id_salt("pareto_y")
-                .selected_text(axis_text(self.pareto_y))
-                .show_ui(ui, |ui| {
+                ui.label("Y:");
+                egui::ComboBox::from_id_salt("pareto_y").selected_text(axis_text(self.pareto_y)).show_ui(ui, |ui| {
                     for i in 0..n_axes {
                         ui.selectable_value(&mut self.pareto_y, i, axis_text(i));
                     }
                 });
-            ui.label("Color:");
-            egui::ComboBox::from_id_salt("pareto_c")
-                .selected_text(axis_text(self.pareto_color))
-                .show_ui(ui, |ui| {
-                    for i in 0..n_axes {
-                        ui.selectable_value(&mut self.pareto_color, i, axis_text(i));
-                    }
-                });
-            ui.checkbox(&mut self.pareto_show_infeasible, "Show Infeasible");
-            if ui.add(icons::button(icons::ui::COPY, "Copy Pareto CSV")).clicked() {
-                ui.ctx().copy_text(build_candidates_csv(opt, !opt.pareto_indices.is_empty()));
-                self.export_status = Some((true, "Copied Pareto table CSV to clipboard.".into()));
+                ui.label("Color:");
+                egui::ComboBox::from_id_salt("pareto_c").selected_text(axis_text(self.pareto_color)).show_ui(
+                    ui,
+                    |ui| {
+                        for i in 0..n_axes {
+                            ui.selectable_value(&mut self.pareto_color, i, axis_text(i));
+                        }
+                    },
+                );
+                ui.checkbox(&mut self.pareto_show_infeasible, "Show Infeasible");
+                if ui.add(icons::button(icons::ui::COPY, "Copy Pareto CSV")).clicked() {
+                    ui.ctx().copy_text(build_candidates_csv(opt, !opt.pareto_indices.is_empty()));
+                    self.export_status = Some((true, "Copied Pareto table CSV to clipboard.".into()));
+                }
+                ui.label(RichText::new("Click a point to select candidate").small().weak());
+            });
+
+            let (x_name, x_unit) = Self::axis_label(opt, self.pareto_x);
+            let (y_name, y_unit) = Self::axis_label(opt, self.pareto_y);
+            let (c_name, c_unit) = Self::axis_label(opt, self.pareto_color);
+            let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
+            let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
+            let cs = viewkit::UnitSel::get(ui.ctx(), &c_unit);
+
+            let mut c_min = f64::INFINITY;
+            let mut c_max = f64::NEG_INFINITY;
+            let mut plotted: Vec<(usize, [f64; 2], f64, bool, bool)> = Vec::new();
+            for (i, c) in opt.candidates.iter().enumerate() {
+                if !matches!(c.status, EvalStatus::Ok) {
+                    continue;
+                }
+                if !self.pareto_show_infeasible && !c.feasible {
+                    continue;
+                }
+                let raw_x = Self::axis_value(opt, c, self.pareto_x);
+                let raw_y = Self::axis_value(opt, c, self.pareto_y);
+                let raw_c = Self::axis_value(opt, c, self.pareto_color);
+                if !raw_x.is_finite() || !raw_y.is_finite() {
+                    continue;
+                }
+                let xv = xs.v(raw_x);
+                let yv = ys.v(raw_y);
+                let cv = if raw_c.is_finite() { cs.v(raw_c) } else { f64::NAN };
+                if c.feasible && cv.is_finite() {
+                    c_min = c_min.min(cv);
+                    c_max = c_max.max(cv);
+                }
+                let is_pareto = opt.pareto_indices.contains(&i);
+                plotted.push((i, [xv, yv], cv, c.feasible, is_pareto));
             }
-            ui.label(RichText::new("Click a point to select candidate").small().weak());
-        });
 
-        let (x_name, x_unit) = Self::axis_label(opt, self.pareto_x);
-        let (y_name, y_unit) = Self::axis_label(opt, self.pareto_y);
-        let (c_name, c_unit) = Self::axis_label(opt, self.pareto_color);
-        let xs = viewkit::UnitSel::get(ui.ctx(), &x_unit);
-        let ys = viewkit::UnitSel::get(ui.ctx(), &y_unit);
-        let cs = viewkit::UnitSel::get(ui.ctx(), &c_unit);
+            let dark = ui.visuals().dark_mode;
+            let h = ui.available_height().max(260.0);
+            let mut pareto_line: Vec<[f64; 2]> = opt
+                .pareto_indices
+                .iter()
+                .filter_map(|&i| {
+                    let c = opt.candidates.get(i)?;
+                    let x = Self::axis_value(opt, c, self.pareto_x);
+                    let y = Self::axis_value(opt, c, self.pareto_y);
+                    (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
+                })
+                .collect();
+            pareto_line.sort_by(|a, b| a[0].total_cmp(&b[0]));
 
-        let mut c_min = f64::INFINITY;
-        let mut c_max = f64::NEG_INFINITY;
-        let mut plotted: Vec<(usize, [f64; 2], f64, bool, bool)> = Vec::new();
-        for (i, c) in opt.candidates.iter().enumerate() {
-            if !matches!(c.status, EvalStatus::Ok) {
-                continue;
+            let infeas_pts: Vec<[f64; 2]> = plotted.iter().filter(|p| !p.3).map(|p| p.1).collect();
+            let feas_non_p: Vec<[f64; 2]> = plotted.iter().filter(|p| p.3 && !p.4).map(|p| p.1).collect();
+            let pareto_pts: Vec<[f64; 2]> = plotted.iter().filter(|p| p.4).map(|p| p.1).collect();
+            let sel_pt: Vec<[f64; 2]> = self
+                .selected_cand
+                .and_then(|si| plotted.iter().find(|p| p.0 == si).map(|p| vec![p.1]))
+                .unwrap_or_default();
+
+            let pareto_col = theme::order_line(dark);
+            let feas_col = theme::accent(dark);
+            let infeas_col = Color32::from_gray(if dark { 115 } else { 135 });
+            let sel_col = theme::error(dark);
+
+            let has_colorbar = c_max > c_min && c_min.is_finite() && c_max.is_finite();
+            let mut plot =
+                viewkit::plot(("opt_pareto_plot", opt.case, self.pareto_x, self.pareto_y, &xs.shown, &ys.shown))
+                    .height(h);
+            if self.reset {
+                plot = plot.reset();
             }
-            if !self.pareto_show_infeasible && !c.feasible {
-                continue;
-            }
-            let raw_x = Self::axis_value(opt, c, self.pareto_x);
-            let raw_y = Self::axis_value(opt, c, self.pareto_y);
-            let raw_c = Self::axis_value(opt, c, self.pareto_color);
-            if !raw_x.is_finite() || !raw_y.is_finite() {
-                continue;
-            }
-            let xv = xs.v(raw_x);
-            let yv = ys.v(raw_y);
-            let cv = if raw_c.is_finite() { cs.v(raw_c) } else { f64::NAN };
-            if c.feasible && cv.is_finite() {
-                c_min = c_min.min(cv);
-                c_max = c_max.max(cv);
-            }
-            let is_pareto = opt.pareto_indices.contains(&i);
-            plotted.push((i, [xv, yv], cv, c.feasible, is_pareto));
-        }
-
-        let dark = ui.visuals().dark_mode;
-        let h = ui.available_height().max(260.0);
-        let mut pareto_line: Vec<[f64; 2]> = opt
-            .pareto_indices
-            .iter()
-            .filter_map(|&i| {
-                let c = opt.candidates.get(i)?;
-                let x = Self::axis_value(opt, c, self.pareto_x);
-                let y = Self::axis_value(opt, c, self.pareto_y);
-                (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
-            })
-            .collect();
-        pareto_line.sort_by(|a, b| a[0].total_cmp(&b[0]));
-
-        let infeas_pts: Vec<[f64; 2]> = plotted.iter().filter(|p| !p.3).map(|p| p.1).collect();
-        let feas_non_p: Vec<[f64; 2]> = plotted.iter().filter(|p| p.3 && !p.4).map(|p| p.1).collect();
-        let pareto_pts: Vec<[f64; 2]> = plotted.iter().filter(|p| p.4).map(|p| p.1).collect();
-        let sel_pt: Vec<[f64; 2]> = self
-            .selected_cand
-            .and_then(|si| plotted.iter().find(|p| p.0 == si).map(|p| vec![p.1]))
-            .unwrap_or_default();
-
-        let pareto_col = theme::order_line(dark);
-        let feas_col = theme::accent(dark);
-        let infeas_col = Color32::from_gray(if dark { 115 } else { 135 });
-        let sel_col = theme::error(dark);
-
-        let has_colorbar = c_max > c_min && c_min.is_finite() && c_max.is_finite();
-        let mut plot = viewkit::plot(("opt_pareto_plot", opt.case, self.pareto_x, self.pareto_y, &xs.shown, &ys.shown)).height(h);
-        if self.reset {
-            plot = plot.reset();
-        }
-        // Keep the series legend in the top-left when the color bar occupies the top-right.
-        let plot = if has_colorbar {
-            if viewkit::legend_on(ui.ctx()) {
-                plot.legend(egui_plot::Legend::default().position(egui_plot::Corner::LeftTop))
+            // Keep the series legend in the top-left when the color bar occupies the top-right.
+            let plot = if has_colorbar {
+                if viewkit::legend_on(ui.ctx()) {
+                    plot.legend(egui_plot::Legend::default().position(egui_plot::Corner::LeftTop))
+                } else {
+                    plot
+                }
             } else {
-                plot
-            }
-        } else {
-            viewkit::with_legend(ui, plot)
-        };
-        let resp = plot.show(ui, |pu| {
+                viewkit::with_legend(ui, plot)
+            };
+            let resp = plot.show(ui, |pu| {
                 viewkit::axis_input(pu, [true, true]);
                 if !infeas_pts.is_empty() {
                     pu.points(
-                        Points::new("Infeasible", infeas_pts)
-                            .shape(MarkerShape::Cross)
-                            .radius(4.0)
-                            .color(infeas_col),
+                        Points::new("Infeasible", infeas_pts).shape(MarkerShape::Cross).radius(4.0).color(infeas_col),
                     );
                 }
                 if !feas_non_p.is_empty() {
@@ -1745,11 +1683,7 @@ impl DesignSpaceView {
                     );
                 }
                 if pareto_line.len() >= 2 {
-                    pu.line(
-                        Line::new("Pareto front", pareto_line)
-                            .color(pareto_col)
-                            .width(1.8),
-                    );
+                    pu.line(Line::new("Pareto front", pareto_line).color(pareto_col).width(1.8));
                 }
                 if !pareto_pts.is_empty() {
                     pu.points(
@@ -1760,72 +1694,73 @@ impl DesignSpaceView {
                     );
                 }
                 if !sel_pt.is_empty() {
-                    pu.points(
-                        Points::new("Selected", sel_pt)
-                            .shape(MarkerShape::Asterisk)
-                            .radius(8.5)
-                            .color(sel_col),
-                    );
+                    pu.points(Points::new("Selected", sel_pt).shape(MarkerShape::Asterisk).radius(8.5).color(sel_col));
                 }
             });
 
-        // Paint color-mapped feasible dots & color bar when metric varies
-        let frame = *resp.transform.frame();
-        if c_max > c_min && c_min.is_finite() && c_max.is_finite() {
-            let painter = ui.painter_at(frame);
-            for &(idx, pt, cv, feas, is_p) in &plotted {
-                if !feas || !cv.is_finite() {
-                    continue;
+            // Paint color-mapped feasible dots & color bar when metric varies
+            let frame = *resp.transform.frame();
+            if c_max > c_min && c_min.is_finite() && c_max.is_finite() {
+                let painter = ui.painter_at(frame);
+                for &(idx, pt, cv, feas, is_p) in &plotted {
+                    if !feas || !cv.is_finite() {
+                        continue;
+                    }
+                    let t = ((cv - c_min) / (c_max - c_min)).clamp(0.0, 1.0) as f32;
+                    let col = colormap(t);
+                    let screen = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                    let r = if is_p { 5.5 } else { 4.2 };
+                    painter.circle_filled(screen, r, col);
+                    if Some(idx) == self.selected_cand {
+                        painter.circle_stroke(screen, 8.0, Stroke::new(2.0, sel_col));
+                    } else if is_p {
+                        painter.circle_stroke(screen, r + 1.0, Stroke::new(1.3, pareto_col));
+                    }
                 }
-                let t = ((cv - c_min) / (c_max - c_min)).clamp(0.0, 1.0) as f32;
-                let col = colormap(t);
-                let screen = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
-                let r = if is_p { 5.5 } else { 4.2 };
-                painter.circle_filled(screen, r, col);
-                if Some(idx) == self.selected_cand {
-                    painter.circle_stroke(screen, 8.0, Stroke::new(2.0, sel_col));
-                } else if is_p {
-                    painter.circle_stroke(screen, r + 1.0, Stroke::new(1.3, pareto_col));
-                }
+                let (_, tc, _) = viewkit::theme(dark);
+                let clbl = if cs.shown.is_empty() { c_name } else { format!("{c_name} [{}]", cs.shown) };
+                viewkit::legend(&painter, frame, &clbl, c_min as f32, c_max as f32, tc, &|v| {
+                    let t = ((v as f64 - c_min) / (c_max - c_min)).clamp(0.0, 1.0) as f32;
+                    colormap(t)
+                });
             }
-            let (_, tc, _) = viewkit::theme(dark);
-            let clbl = if cs.shown.is_empty() { c_name } else { format!("{c_name} [{}]", cs.shown) };
-            viewkit::legend(&painter, frame, &clbl, c_min as f32, c_max as f32, tc, &|v| {
-                let t = ((v as f64 - c_min) / (c_max - c_min)).clamp(0.0, 1.0) as f32;
-                colormap(t)
+
+            // Hover tooltip & click-to-select
+            let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
+            let nearest = ptr.and_then(|p| {
+                plotted
+                    .iter()
+                    .map(|&(idx, pt, _, _, _)| {
+                        let s = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
+                        (idx, s.distance(p))
+                    })
+                    .filter(|(_, d)| *d <= 18.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(idx, _)| idx)
             });
-        }
 
-        // Hover tooltip & click-to-select
-        let ptr = resp.response.hover_pos().filter(|p| frame.contains(*p));
-        let nearest = ptr.and_then(|p| {
-            plotted
-                .iter()
-                .map(|&(idx, pt, _, _, _)| {
-                    let s = resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1]));
-                    (idx, s.distance(p))
-                })
-                .filter(|(_, d)| *d <= 18.0)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(idx, _)| idx)
-        });
+            if resp.response.clicked()
+                && !resp.response.dragged()
+                && let Some(idx) = nearest
+            {
+                self.selected_cand = Some(idx);
+            }
 
-        if resp.response.clicked()
-            && !resp.response.dragged()
-            && let Some(idx) = nearest
-        {
-            self.selected_cand = Some(idx);
-        }
+            if let Some(idx) = nearest
+                && let Some(p) = ptr
+                && let Some(c) = opt.candidates.get(idx)
+            {
+                let txt = format_candidate_tooltip(ui.ctx(), opt, idx, c);
+                viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
+            }
 
-        if let Some(idx) = nearest
-            && let Some(p) = ptr
-            && let Some(c) = opt.candidates.get(idx)
-        {
-            let txt = format_candidate_tooltip(ui.ctx(), opt, idx, c);
-            viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
-        }
-
-        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((&x_name, &x_unit)), Some((&y_name, &y_unit)));
+            viewkit::axis_chips(
+                ui,
+                &resp.response,
+                &resp.transform,
+                Some((&x_name, &x_unit)),
+                Some((&y_name, &y_unit)),
+            );
         });
     }
 
@@ -1837,7 +1772,12 @@ impl DesignSpaceView {
         let nc = opt.con_names.len();
         let m = nv + no + nc;
         if m == 0 || opt.candidates.is_empty() {
-            viewkit::empty_state(ui, icons::ui::CHART, "No Variables or Objectives", "Run an optimization or DOE study to inspect parallel coordinates.");
+            viewkit::empty_state(
+                ui,
+                icons::ui::CHART,
+                "No Variables or Objectives",
+                "Run an optimization or DOE study to inspect parallel coordinates.",
+            );
             return;
         }
         if self.pc_filters.len() != m {
@@ -2137,12 +2077,8 @@ impl DesignSpaceView {
         if k == 0 {
             return;
         }
-        let ok_cands: Vec<(usize, &Candidate)> = opt
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| matches!(c.status, EvalStatus::Ok))
-            .collect();
+        let ok_cands: Vec<(usize, &Candidate)> =
+            opt.candidates.iter().enumerate().filter(|(_, c)| matches!(c.status, EvalStatus::Ok)).collect();
         if ok_cands.is_empty() {
             ui.label(RichText::new("No successful evaluations yet.").weak());
             return;
@@ -2153,7 +2089,9 @@ impl DesignSpaceView {
         let feas_col = theme::accent(dark);
         let infeas_col = Color32::from_gray(if dark { 115 } else { 135 });
 
-        let cell_sz = ((ui.available_width() - 24.0) / k as f32).min((ui.available_height() - 40.0) / k as f32).clamp(110.0, 240.0);
+        let cell_sz = ((ui.available_width() - 24.0) / k as f32)
+            .min((ui.available_height() - 40.0) / k as f32)
+            .clamp(110.0, 240.0);
 
         egui::ScrollArea::both().id_salt("ds_pair_matrix_scroll").show(ui, |ui| {
             egui::Grid::new("ds_pair_grid").spacing([6.0, 6.0]).show(ui, |ui| {
@@ -2165,7 +2103,8 @@ impl DesignSpaceView {
                             ui.allocate_exact_size(Vec2::splat(cell_sz), egui::Sense::hover());
                         } else if col == row {
                             // Diagonal histogram
-                            let vals: Vec<f64> = ok_cands.iter().map(|(_, c)| axis_val(c, xi)).filter(|v| v.is_finite()).collect();
+                            let vals: Vec<f64> =
+                                ok_cands.iter().map(|(_, c)| axis_val(c, xi)).filter(|v| v.is_finite()).collect();
                             let mut sorted = vals.clone();
                             sorted.sort_by(|a, b| a.total_cmp(b));
                             let (edges, counts) = omp::opt::mc::build_histogram(&sorted);
@@ -2220,7 +2159,9 @@ impl DesignSpaceView {
                             ui.vertical(|ui| {
                                 ui.set_width(cell_sz);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format!("{} vs {}", axis_title(yi), axis_title(xi))).small());
+                                    ui.label(
+                                        RichText::new(format!("{} vs {}", axis_title(yi), axis_title(xi))).small(),
+                                    );
                                     ui.colored_label(
                                         if r.abs() > 0.7 { pareto_col } else { ui.visuals().weak_text_color() },
                                         RichText::new(format!("r={r:.2}")).small().strong(),
@@ -2233,22 +2174,39 @@ impl DesignSpaceView {
                                     plot = plot.reset();
                                 }
                                 let resp = plot.show(ui, |pu| {
-                                        viewkit::axis_input(pu, [true, true]);
-                                        if !pts_inf.is_empty() {
-                                            pu.points(Points::new("Infeasible", pts_inf).shape(MarkerShape::Cross).radius(2.8).color(infeas_col));
-                                        }
-                                        if !pts_feas.is_empty() {
-                                            pu.points(Points::new("Feasible", pts_feas).radius(3.0).color(feas_col));
-                                        }
-                                        if !pts_par.is_empty() {
-                                            pu.points(Points::new("Pareto", pts_par).shape(MarkerShape::Diamond).radius(4.5).color(pareto_col));
-                                        }
-                                    });
+                                    viewkit::axis_input(pu, [true, true]);
+                                    if !pts_inf.is_empty() {
+                                        pu.points(
+                                            Points::new("Infeasible", pts_inf)
+                                                .shape(MarkerShape::Cross)
+                                                .radius(2.8)
+                                                .color(infeas_col),
+                                        );
+                                    }
+                                    if !pts_feas.is_empty() {
+                                        pu.points(Points::new("Feasible", pts_feas).radius(3.0).color(feas_col));
+                                    }
+                                    if !pts_par.is_empty() {
+                                        pu.points(
+                                            Points::new("Pareto", pts_par)
+                                                .shape(MarkerShape::Diamond)
+                                                .radius(4.5)
+                                                .color(pareto_col),
+                                        );
+                                    }
+                                });
                                 let frame = *resp.transform.frame();
                                 if let Some(p) = resp.response.hover_pos().filter(|p| frame.contains(*p))
                                     && let Some((ci, _)) = all_pts
                                         .iter()
-                                        .map(|(ci, pt)| (*ci, resp.transform.position_from_point(&PlotPoint::new(pt[0], pt[1])).distance(p)))
+                                        .map(|(ci, pt)| {
+                                            (
+                                                *ci,
+                                                resp.transform
+                                                    .position_from_point(&PlotPoint::new(pt[0], pt[1]))
+                                                    .distance(p),
+                                            )
+                                        })
                                         .filter(|(_, d)| *d <= 12.0)
                                         .min_by(|a, b| a.1.total_cmp(&b.1))
                                 {
@@ -2257,7 +2215,13 @@ impl DesignSpaceView {
                                     }
                                     if let Some(c) = opt.candidates.get(ci) {
                                         let txt = format_candidate_tooltip(ui.ctx(), opt, ci, c);
-                                        viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), p, &txt, dark);
+                                        viewkit::tip(
+                                            &ui.painter_at(frame.expand(200.0)),
+                                            ui.ctx().content_rect(),
+                                            p,
+                                            &txt,
+                                            dark,
+                                        );
                                     }
                                 }
                             });
@@ -2279,13 +2243,11 @@ impl DesignSpaceView {
         self.mc_kpi = self.mc_kpi.min(mc.stats.len() - 1);
         ui.horizontal(|ui| {
             ui.label("Output KPI:");
-            egui::ComboBox::from_id_salt("sens_kpi")
-                .selected_text(&mc.stats[self.mc_kpi].name)
-                .show_ui(ui, |ui| {
-                    for (i, s) in mc.stats.iter().enumerate() {
-                        ui.selectable_value(&mut self.mc_kpi, i, &s.name);
-                    }
-                });
+            egui::ComboBox::from_id_salt("sens_kpi").selected_text(&mc.stats[self.mc_kpi].name).show_ui(ui, |ui| {
+                for (i, s) in mc.stats.iter().enumerate() {
+                    ui.selectable_value(&mut self.mc_kpi, i, &s.name);
+                }
+            });
         });
         let stat = &mc.stats[self.mc_kpi];
         if stat.sensitivities.is_empty() {
@@ -2304,7 +2266,11 @@ impl DesignSpaceView {
                     ui.set_width(w);
                     ui.label(RichText::new("Sobol Indices (First-Order S_i vs Total-Effect S_Ti)").strong());
                     if !has_sobol {
-                        ui.label(RichText::new("Sobol indices not computed (enable 'Compute Sobol' in MC settings).").small().weak());
+                        ui.label(
+                            RichText::new("Sobol indices not computed (enable 'Compute Sobol' in MC settings).")
+                                .small()
+                                .weak(),
+                        );
                     }
                     let names: Vec<String> = stat.sensitivities.iter().map(|s| s.var_name.clone()).collect();
                     let n = names.len();
@@ -2338,7 +2304,9 @@ impl DesignSpaceView {
                                     String::new()
                                 }
                             })
-                            .x_grid_spacer(move |_| (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect()),
+                            .x_grid_spacer(move |_| {
+                                (0..n).map(|i| GridMark { value: i as f64, step_size: 1.0 }).collect()
+                            }),
                     );
                     if self.reset {
                         plot = plot.reset();
@@ -2360,15 +2328,19 @@ impl DesignSpaceView {
                     let (bg, tc, wall) = viewkit::theme(dark);
                     let row_h = 24.0_f32;
                     let content_h = (sorted.len() as f32 * row_h + 36.0).max(plot_h);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("ds_prcc_scroll", self.mc_kpi))
-                        .max_height(plot_h)
-                        .show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("ds_prcc_scroll", self.mc_kpi)).max_height(plot_h).show(
+                        ui,
+                        |ui| {
                             let inner_w = ui.available_width().min(w).max(160.0);
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, content_h), egui::Sense::hover());
                             let painter = ui.painter_at(rect);
                             painter.rect_filled(rect, CornerRadius::same(theme::R_SM), bg);
-                            painter.rect_stroke(rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, wall.gamma_multiply(0.3)), StrokeKind::Inside);
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::same(theme::R_SM),
+                                Stroke::new(1.0, wall.gamma_multiply(0.3)),
+                                StrokeKind::Inside,
+                            );
 
                             let label_w = 114.0_f32.min(inner_w * 0.34);
                             let right_pad = 48.0;
@@ -2382,9 +2354,27 @@ impl DesignSpaceView {
                                 Stroke::new(1.2, wall.gamma_multiply(0.7)),
                             );
                             let font_min = FontId::proportional(theme::FONT_MIN);
-                            painter.text(Pos2::new(bar_left, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, "-1", font_min.clone(), tc.gamma_multiply(0.75));
-                            painter.text(Pos2::new(zero_x, rect.bottom() - 4.0), Align2::CENTER_BOTTOM, "0", font_min.clone(), tc.gamma_multiply(0.75));
-                            painter.text(Pos2::new(bar_right, rect.bottom() - 4.0), Align2::RIGHT_BOTTOM, "+1", font_min.clone(), tc.gamma_multiply(0.75));
+                            painter.text(
+                                Pos2::new(bar_left, rect.bottom() - 4.0),
+                                Align2::LEFT_BOTTOM,
+                                "-1",
+                                font_min.clone(),
+                                tc.gamma_multiply(0.75),
+                            );
+                            painter.text(
+                                Pos2::new(zero_x, rect.bottom() - 4.0),
+                                Align2::CENTER_BOTTOM,
+                                "0",
+                                font_min.clone(),
+                                tc.gamma_multiply(0.75),
+                            );
+                            painter.text(
+                                Pos2::new(bar_right, rect.bottom() - 4.0),
+                                Align2::RIGHT_BOTTOM,
+                                "+1",
+                                font_min.clone(),
+                                tc.gamma_multiply(0.75),
+                            );
 
                             let lbl_clip = painter.with_clip_rect(Rect::from_min_max(
                                 Pos2::new(rect.left() + 4.0, rect.top()),
@@ -2394,7 +2384,13 @@ impl DesignSpaceView {
                             let neg_col = theme::series_line(6, dark);
                             for (i, s) in sorted.iter().enumerate() {
                                 let yc = rect.top() + 10.0 + (i as f32 + 0.5) * row_h;
-                                lbl_clip.text(Pos2::new(bar_left - 6.0, yc), Align2::RIGHT_CENTER, &s.var_name, font_min.clone(), tc);
+                                lbl_clip.text(
+                                    Pos2::new(bar_left - 6.0, yc),
+                                    Align2::RIGHT_CENTER,
+                                    &s.var_name,
+                                    font_min.clone(),
+                                    tc,
+                                );
                                 let dx = (s.prcc.clamp(-1.0, 1.0) as f32) * half_span;
                                 let (x0, x1, col) = if dx >= 0.0 {
                                     (zero_x, zero_x + dx, pos_col)
@@ -2402,7 +2398,10 @@ impl DesignSpaceView {
                                     (zero_x + dx, zero_x, neg_col)
                                 };
                                 let bh = (row_h * 0.62).max(10.0);
-                                let br = Rect::from_min_max(Pos2::new(x0, yc - 0.5 * bh), Pos2::new(x1.max(x0 + 1.0), yc + 0.5 * bh));
+                                let br = Rect::from_min_max(
+                                    Pos2::new(x0, yc - 0.5 * bh),
+                                    Pos2::new(x1.max(x0 + 1.0), yc + 0.5 * bh),
+                                );
                                 painter.rect_filled(br, 2.0, col);
                                 painter.text(
                                     Pos2::new(bar_right + 4.0, yc),
@@ -2412,7 +2411,8 @@ impl DesignSpaceView {
                                     tc,
                                 );
                             }
-                        });
+                        },
+                    );
                 });
             };
 
@@ -2486,10 +2486,7 @@ impl DesignSpaceView {
                 opt_ptr: ptr,
                 n_cands,
                 obj_idx: self.rs_obj,
-                gp: Err(format!(
-                    "GP response surface needs at least 3 evaluated points (got {})",
-                    pts.len()
-                )),
+                gp: Err(format!("GP response surface needs at least 3 evaluated points (got {})", pts.len())),
                 lo: vec![0.0; d],
                 hi: vec![1.0; d],
                 subsampled_from: None,
@@ -2516,19 +2513,13 @@ impl DesignSpaceView {
         const MAX_GP_PTS: usize = 150;
         let subsampled_from = (pts.len() > MAX_GP_PTS).then_some(pts.len());
         let fit_pts: Vec<&Candidate> = if pts.len() > MAX_GP_PTS {
-            (0..MAX_GP_PTS)
-                .map(|i| pts[i * (pts.len() - 1) / (MAX_GP_PTS - 1)])
-                .collect()
+            (0..MAX_GP_PTS).map(|i| pts[i * (pts.len() - 1) / (MAX_GP_PTS - 1)]).collect()
         } else {
             pts
         };
         let x_norm: Vec<Vec<f64>> = fit_pts
             .iter()
-            .map(|c| {
-                (0..d)
-                    .map(|j| ((c.params[j] - lo[j]) / (hi[j] - lo[j])).clamp(0.0, 1.0))
-                    .collect()
-            })
+            .map(|c| (0..d).map(|j| ((c.params[j] - lo[j]) / (hi[j] - lo[j])).clamp(0.0, 1.0)).collect())
             .collect();
         let y: Vec<f64> = fit_pts.iter().map(|c| c.objectives[self.rs_obj]).collect();
         let gp = GaussianProcess::fit(&x_norm, &y, MeanKind::Universal, 3, 42);
@@ -2548,7 +2539,12 @@ impl DesignSpaceView {
     fn show_response_surface(&mut self, ui: &mut egui::Ui, opt: &OptimizationResult) {
         let d = opt.var_names.len();
         if d == 0 || opt.obj_names.is_empty() {
-            viewkit::empty_state(ui, icons::ui::CHART, "Response Surface Unavailable", "At least 1 design variable and 1 objective are required.");
+            viewkit::empty_state(
+                ui,
+                icons::ui::CHART,
+                "Response Surface Unavailable",
+                "At least 1 design variable and 1 objective are required.",
+            );
             return;
         }
         self.rs_obj = self.rs_obj.min(opt.obj_names.len() - 1);
@@ -2565,63 +2561,60 @@ impl DesignSpaceView {
         }
 
         egui::ScrollArea::vertical().id_salt("ds_rs_outer_scroll").auto_shrink([false, false]).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Objective:");
-            egui::ComboBox::from_id_salt("rs_obj")
-                .selected_text(&opt.obj_names[self.rs_obj])
-                .show_ui(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Objective:");
+                egui::ComboBox::from_id_salt("rs_obj").selected_text(&opt.obj_names[self.rs_obj]).show_ui(ui, |ui| {
                     for (k, n) in opt.obj_names.iter().enumerate() {
                         ui.selectable_value(&mut self.rs_obj, k, n);
                     }
                 });
-            if d >= 2 {
-                ui.selectable_value(&mut self.rs_2d, false, "1D Slice");
-                ui.selectable_value(&mut self.rs_2d, true, "2D Contour");
-            }
-            ui.label("X:");
-            egui::ComboBox::from_id_salt("rs_xv")
-                .selected_text(&opt.var_names[self.rs_x_var])
-                .show_ui(ui, |ui| {
+                if d >= 2 {
+                    ui.selectable_value(&mut self.rs_2d, false, "1D Slice");
+                    ui.selectable_value(&mut self.rs_2d, true, "2D Contour");
+                }
+                ui.label("X:");
+                egui::ComboBox::from_id_salt("rs_xv").selected_text(&opt.var_names[self.rs_x_var]).show_ui(ui, |ui| {
                     for (j, n) in opt.var_names.iter().enumerate() {
                         ui.selectable_value(&mut self.rs_x_var, j, n);
                     }
                 });
-            if self.rs_2d && d >= 2 {
-                ui.label("Y:");
-                egui::ComboBox::from_id_salt("rs_yv")
-                    .selected_text(&opt.var_names[self.rs_y_var])
-                    .show_ui(ui, |ui| {
-                        for (j, n) in opt.var_names.iter().enumerate() {
-                            if j != self.rs_x_var {
-                                ui.selectable_value(&mut self.rs_y_var, j, n);
+                if self.rs_2d && d >= 2 {
+                    ui.label("Y:");
+                    egui::ComboBox::from_id_salt("rs_yv").selected_text(&opt.var_names[self.rs_y_var]).show_ui(
+                        ui,
+                        |ui| {
+                            for (j, n) in opt.var_names.iter().enumerate() {
+                                if j != self.rs_x_var {
+                                    ui.selectable_value(&mut self.rs_y_var, j, n);
+                                }
                             }
-                        }
-                    });
-            }
-        });
+                        },
+                    );
+                }
+            });
 
-        self.ensure_gp_cache(opt);
-        let rs_obj = self.rs_obj;
-        let rs_x = self.rs_x_var;
-        let rs_y = self.rs_y_var;
-        let rs_2d = self.rs_2d;
-        let selected_cand = self.selected_cand;
-        let Some(cache) = &mut self.gp_cache else { return };
-        let subsampled_from = cache.subsampled_from;
-        let (gp, lo, hi) = match &cache.gp {
-            Ok(g) => (g, &cache.lo, &cache.hi),
-            Err(e) => {
-                viewkit::status_banner(ui, viewkit::Severity::Warn, e);
-                return;
-            }
-        };
+            self.ensure_gp_cache(opt);
+            let rs_obj = self.rs_obj;
+            let rs_x = self.rs_x_var;
+            let rs_y = self.rs_y_var;
+            let rs_2d = self.rs_2d;
+            let selected_cand = self.selected_cand;
+            let Some(cache) = &mut self.gp_cache else { return };
+            let subsampled_from = cache.subsampled_from;
+            let (gp, lo, hi) = match &cache.gp {
+                Ok(g) => (g, &cache.lo, &cache.hi),
+                Err(e) => {
+                    viewkit::status_banner(ui, viewkit::Severity::Warn, e);
+                    return;
+                }
+            };
 
-        // Collapsible Fixed variable sliders (auto-collapsed when > 3 variables so plot stays tall)
-        let fixed_indices: Vec<usize> = (0..d)
-            .filter(|&j| j != rs_x && (!rs_2d || j != rs_y))
-            .collect();
-        if !fixed_indices.is_empty() {
-            egui::CollapsingHeader::new(RichText::new(format!("Fixed Variables ({})", fixed_indices.len())).small().strong())
+            // Collapsible Fixed variable sliders (auto-collapsed when > 3 variables so plot stays tall)
+            let fixed_indices: Vec<usize> = (0..d).filter(|&j| j != rs_x && (!rs_2d || j != rs_y)).collect();
+            if !fixed_indices.is_empty() {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Fixed Variables ({})", fixed_indices.len())).small().strong(),
+                )
                 .id_salt("ds_rs_fixed_vars")
                 .default_open(fixed_indices.len() <= 3)
                 .show(ui, |ui| {
@@ -2634,157 +2627,175 @@ impl DesignSpaceView {
                             } else {
                                 format!("{} [{}]", opt.var_names[j], u)
                             };
-                            if ui
-                                .add(egui::Slider::new(&mut v, lo[j]..=hi[j]).text(lbl))
-                                .changed()
-                            {
+                            if ui.add(egui::Slider::new(&mut v, lo[j]..=hi[j]).text(lbl)).changed() {
                                 self.rs_fixed[j] = v;
                             }
                         }
                     });
                 });
-        }
-        let rs_fixed = self.rs_fixed.clone();
-
-        let dark = ui.visuals().dark_mode;
-        let obj_name = &opt.obj_names[rs_obj];
-        let obj_unit = opt.obj_units.get(rs_obj).map(|s| s.as_str()).unwrap_or("");
-        let x_name = &opt.var_names[rs_x];
-        let x_unit = opt.var_units.get(rs_x).map(|s| s.as_str()).unwrap_or("");
-
-        let gp_note = match subsampled_from {
-            Some(total) => format!(
-                "GP Matérn-5/2 ARD (fitted on 150 of {total} points) · LOO Q² = {:.3} · NRMSE = {:.4}",
-                gp.q2_loo, gp.nrmse_loo
-            ),
-            None => format!(
-                "GP Matérn-5/2 ARD · LOO Q² = {:.3} · NRMSE = {:.4}",
-                gp.q2_loo, gp.nrmse_loo
-            ),
-        };
-        ui.label(RichText::new(gp_note).small().weak());
-
-        let base_norm: Vec<f64> = (0..d)
-            .map(|j| ((rs_fixed[j] - lo[j]) / (hi[j] - lo[j])).clamp(0.0, 1.0))
-            .collect();
-        let h = ui.available_height().max(260.0);
-
-        if !rs_2d {
-            let xs = viewkit::UnitSel::get(ui.ctx(), x_unit);
-            let ys = viewkit::UnitSel::get(ui.ctx(), obj_unit);
-            let n = 100usize;
-            let mut mean_pts = Vec::with_capacity(n);
-            let mut hi_pts = Vec::with_capacity(n);
-            let mut lo_pts = Vec::with_capacity(n);
-            let mut q = base_norm.clone();
-            for i in 0..n {
-                let t = i as f64 / (n - 1) as f64;
-                q[rs_x] = t;
-                let (mu, std) = gp.predict(&q);
-                let x = xs.v(lo[rs_x] + t * (hi[rs_x] - lo[rs_x]));
-                mean_pts.push([x, ys.v(mu)]);
-                hi_pts.push([x, ys.v(mu + 2.0 * std)]);
-                lo_pts.push([x, ys.v(mu - 2.0 * std)]);
             }
-            let obs_feas: Vec<[f64; 2]> = opt
-                .candidates
-                .iter()
-                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                .filter_map(|c| {
-                    let x = *c.params.get(rs_x)?;
-                    let y = *c.objectives.get(rs_obj)?;
-                    (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
-                })
-                .collect();
-            let obs_inf: Vec<[f64; 2]> = opt
-                .candidates
-                .iter()
-                .filter(|c| matches!(c.status, EvalStatus::Ok) && !c.feasible)
-                .filter_map(|c| {
-                    let x = *c.params.get(rs_x)?;
-                    let y = *c.objectives.get(rs_obj)?;
-                    (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
-                })
-                .collect();
+            let rs_fixed = self.rs_fixed.clone();
 
-            let col = theme::accent(dark);
-            let band_col = col.gamma_multiply(0.14);
-            let mut plot = viewkit::with_legend(ui, viewkit::plot(("rs_1d", opt.case, rs_obj, rs_x, &xs.shown, &ys.shown)).height(h));
-            if self.reset {
-                plot = plot.reset();
-            }
-            let resp = plot.show(ui, |pu| {
-                let mut hv = viewkit::Hover::begin(pu, None);
-                for w in 0..(n - 1) {
-                    let poly = vec![hi_pts[w], hi_pts[w + 1], lo_pts[w + 1], lo_pts[w]];
-                    pu.polygon(
-                        Polygon::new("", PlotPoints::from(poly))
-                            .fill_color(band_col)
-                            .stroke(Stroke::NONE)
+            let dark = ui.visuals().dark_mode;
+            let obj_name = &opt.obj_names[rs_obj];
+            let obj_unit = opt.obj_units.get(rs_obj).map(|s| s.as_str()).unwrap_or("");
+            let x_name = &opt.var_names[rs_x];
+            let x_unit = opt.var_units.get(rs_x).map(|s| s.as_str()).unwrap_or("");
+
+            let gp_note = match subsampled_from {
+                Some(total) => format!(
+                    "GP Matérn-5/2 ARD (fitted on 150 of {total} points) · LOO Q² = {:.3} · NRMSE = {:.4}",
+                    gp.q2_loo, gp.nrmse_loo
+                ),
+                None => format!("GP Matérn-5/2 ARD · LOO Q² = {:.3} · NRMSE = {:.4}", gp.q2_loo, gp.nrmse_loo),
+            };
+            ui.label(RichText::new(gp_note).small().weak());
+
+            let base_norm: Vec<f64> =
+                (0..d).map(|j| ((rs_fixed[j] - lo[j]) / (hi[j] - lo[j])).clamp(0.0, 1.0)).collect();
+            let h = ui.available_height().max(260.0);
+
+            if !rs_2d {
+                let xs = viewkit::UnitSel::get(ui.ctx(), x_unit);
+                let ys = viewkit::UnitSel::get(ui.ctx(), obj_unit);
+                let n = 100usize;
+                let mut mean_pts = Vec::with_capacity(n);
+                let mut hi_pts = Vec::with_capacity(n);
+                let mut lo_pts = Vec::with_capacity(n);
+                let mut q = base_norm.clone();
+                for i in 0..n {
+                    let t = i as f64 / (n - 1) as f64;
+                    q[rs_x] = t;
+                    let (mu, std) = gp.predict(&q);
+                    let x = xs.v(lo[rs_x] + t * (hi[rs_x] - lo[rs_x]));
+                    mean_pts.push([x, ys.v(mu)]);
+                    hi_pts.push([x, ys.v(mu + 2.0 * std)]);
+                    lo_pts.push([x, ys.v(mu - 2.0 * std)]);
+                }
+                let obs_feas: Vec<[f64; 2]> = opt
+                    .candidates
+                    .iter()
+                    .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                    .filter_map(|c| {
+                        let x = *c.params.get(rs_x)?;
+                        let y = *c.objectives.get(rs_obj)?;
+                        (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
+                    })
+                    .collect();
+                let obs_inf: Vec<[f64; 2]> = opt
+                    .candidates
+                    .iter()
+                    .filter(|c| matches!(c.status, EvalStatus::Ok) && !c.feasible)
+                    .filter_map(|c| {
+                        let x = *c.params.get(rs_x)?;
+                        let y = *c.objectives.get(rs_obj)?;
+                        (x.is_finite() && y.is_finite()).then_some([xs.v(x), ys.v(y)])
+                    })
+                    .collect();
+
+                let col = theme::accent(dark);
+                let band_col = col.gamma_multiply(0.14);
+                let mut plot = viewkit::with_legend(
+                    ui,
+                    viewkit::plot(("rs_1d", opt.case, rs_obj, rs_x, &xs.shown, &ys.shown)).height(h),
+                );
+                if self.reset {
+                    plot = plot.reset();
+                }
+                let resp = plot.show(ui, |pu| {
+                    let mut hv = viewkit::Hover::begin(pu, None);
+                    for w in 0..(n - 1) {
+                        let poly = vec![hi_pts[w], hi_pts[w + 1], lo_pts[w + 1], lo_pts[w]];
+                        pu.polygon(
+                            Polygon::new("", PlotPoints::from(poly))
+                                .fill_color(band_col)
+                                .stroke(Stroke::NONE)
+                                .allow_hover(false),
+                        );
+                    }
+                    pu.line(
+                        Line::new("μ ± 2σ", hi_pts)
+                            .color(col.gamma_multiply(0.45))
+                            .width(1.0)
+                            .style(LineStyle::dashed_dense())
                             .allow_hover(false),
                     );
-                }
-                pu.line(Line::new("μ ± 2σ", hi_pts).color(col.gamma_multiply(0.45)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
-                pu.line(Line::new("", lo_pts).color(col.gamma_multiply(0.45)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
-                hv.line(pu, "GP mean μ", col, 2.2, LineStyle::Solid, &ys.shown, mean_pts);
-                if !obs_feas.is_empty() {
-                    pu.points(Points::new("Observed (feasible)", obs_feas).radius(4.0).color(theme::order_line(dark)));
-                }
-                if !obs_inf.is_empty() {
-                    pu.points(Points::new("Observed (infeasible)", obs_inf).shape(MarkerShape::Cross).radius(3.8).color(Color32::from_gray(if dark { 115 } else { 135 })));
-                }
-                hv
-            });
-            resp.inner.paint(ui, &resp.transform, x_name, &xs.shown);
-            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, x_unit)), Some((obj_name, obj_unit)));
-        } else {
-            // 2D Contour heatmap
-            let y_name = &opt.var_names[rs_y];
-            let y_unit = opt.var_units.get(rs_y).map(|s| s.as_str()).unwrap_or("");
-            let xs = viewkit::UnitSel::get(ui.ctx(), x_unit);
-            let ys = viewkit::UnitSel::get(ui.ctx(), y_unit);
-            let zs = viewkit::UnitSel::get(ui.ctx(), obj_unit);
-            let fixed_bits: Vec<u64> = rs_fixed.iter().map(|v| v.to_bits()).collect();
-            let gkey = (rs_x, rs_y, fixed_bits);
-            let gn = 28usize;
-            if cache.grid_key.as_ref() != Some(&gkey) {
-                let mut gm = Vec::with_capacity(gn * gn);
-                let mut q = base_norm.clone();
-                for iy in 0..gn {
-                    let ty = (iy as f64 + 0.5) / gn as f64;
-                    q[rs_y] = ty;
-                    for ix in 0..gn {
-                        let tx = (ix as f64 + 0.5) / gn as f64;
-                        q[rs_x] = tx;
-                        let (m, _) = gp.predict(&q);
-                        gm.push(m);
+                    pu.line(
+                        Line::new("", lo_pts)
+                            .color(col.gamma_multiply(0.45))
+                            .width(1.0)
+                            .style(LineStyle::dashed_dense())
+                            .allow_hover(false),
+                    );
+                    hv.line(pu, "GP mean μ", col, 2.2, LineStyle::Solid, &ys.shown, mean_pts);
+                    if !obs_feas.is_empty() {
+                        pu.points(
+                            Points::new("Observed (feasible)", obs_feas).radius(4.0).color(theme::order_line(dark)),
+                        );
                     }
+                    if !obs_inf.is_empty() {
+                        pu.points(
+                            Points::new("Observed (infeasible)", obs_inf)
+                                .shape(MarkerShape::Cross)
+                                .radius(3.8)
+                                .color(Color32::from_gray(if dark { 115 } else { 135 })),
+                        );
+                    }
+                    hv
+                });
+                resp.inner.paint(ui, &resp.transform, x_name, &xs.shown);
+                viewkit::axis_chips(
+                    ui,
+                    &resp.response,
+                    &resp.transform,
+                    Some((x_name, x_unit)),
+                    Some((obj_name, obj_unit)),
+                );
+            } else {
+                // 2D Contour heatmap
+                let y_name = &opt.var_names[rs_y];
+                let y_unit = opt.var_units.get(rs_y).map(|s| s.as_str()).unwrap_or("");
+                let xs = viewkit::UnitSel::get(ui.ctx(), x_unit);
+                let ys = viewkit::UnitSel::get(ui.ctx(), y_unit);
+                let zs = viewkit::UnitSel::get(ui.ctx(), obj_unit);
+                let fixed_bits: Vec<u64> = rs_fixed.iter().map(|v| v.to_bits()).collect();
+                let gkey = (rs_x, rs_y, fixed_bits);
+                let gn = 28usize;
+                if cache.grid_key.as_ref() != Some(&gkey) {
+                    let mut gm = Vec::with_capacity(gn * gn);
+                    let mut q = base_norm.clone();
+                    for iy in 0..gn {
+                        let ty = (iy as f64 + 0.5) / gn as f64;
+                        q[rs_y] = ty;
+                        for ix in 0..gn {
+                            let tx = (ix as f64 + 0.5) / gn as f64;
+                            q[rs_x] = tx;
+                            let (m, _) = gp.predict(&q);
+                            gm.push(m);
+                        }
+                    }
+                    cache.grid_mean = gm;
+                    cache.grid_key = Some(gkey);
                 }
-                cache.grid_mean = gm;
-                cache.grid_key = Some(gkey);
-            }
 
-            let z_min_nat = cache.grid_mean.iter().copied().fold(f64::INFINITY, f64::min);
-            let z_max_nat = cache.grid_mean.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let z_min = zs.v(z_min_nat);
-            let z_max = zs.v(z_max_nat);
+                let z_min_nat = cache.grid_mean.iter().copied().fold(f64::INFINITY, f64::min);
+                let z_max_nat = cache.grid_mean.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let z_min = zs.v(z_min_nat);
+                let z_max = zs.v(z_max_nat);
 
-            let obs_feas: Vec<[f64; 2]> = opt
-                .candidates
-                .iter()
-                .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
-                .filter_map(|c| Some([xs.v(*c.params.get(rs_x)?), ys.v(*c.params.get(rs_y)?)]))
-                .collect();
-            let corners = vec![
-                [xs.v(lo[rs_x]), ys.v(lo[rs_y])],
-                [xs.v(hi[rs_x]), ys.v(hi[rs_y])],
-            ];
+                let obs_feas: Vec<[f64; 2]> = opt
+                    .candidates
+                    .iter()
+                    .filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible)
+                    .filter_map(|c| Some([xs.v(*c.params.get(rs_x)?), ys.v(*c.params.get(rs_y)?)]))
+                    .collect();
+                let corners = vec![[xs.v(lo[rs_x]), ys.v(lo[rs_y])], [xs.v(hi[rs_x]), ys.v(hi[rs_y])]];
 
-            let mut plot = viewkit::plot(("rs_2d", opt.case, rs_obj, rs_x, rs_y, &xs.shown, &ys.shown)).height(h);
-            if self.reset {
-                plot = plot.reset();
-            }
-            let resp = plot.show(ui, |pu| {
+                let mut plot = viewkit::plot(("rs_2d", opt.case, rs_obj, rs_x, rs_y, &xs.shown, &ys.shown)).height(h);
+                if self.reset {
+                    plot = plot.reset();
+                }
+                let resp = plot.show(ui, |pu| {
                     viewkit::axis_input(pu, [true, true]);
                     pu.points(Points::new("", corners).radius(0.1).color(Color32::TRANSPARENT));
                     if !obs_feas.is_empty() {
@@ -2792,93 +2803,114 @@ impl DesignSpaceView {
                     }
                 });
 
-            let frame = *resp.transform.frame();
-            let painter = ui.painter_at(frame);
-            let dx = (hi[rs_x] - lo[rs_x]) / gn as f64;
-            let dy = (hi[rs_y] - lo[rs_y]) / gn as f64;
-            let span = (z_max - z_min).max(1e-12);
-            for iy in 0..gn {
-                let y0 = ys.v(lo[rs_y] + iy as f64 * dy);
-                let y1 = ys.v(lo[rs_y] + (iy + 1) as f64 * dy);
-                for ix in 0..gn {
-                    let x0 = xs.v(lo[rs_x] + ix as f64 * dx);
-                    let x1 = xs.v(lo[rs_x] + (ix + 1) as f64 * dx);
-                    let v = zs.v(cache.grid_mean[iy * gn + ix]);
-                    let t = ((v - z_min) / span).clamp(0.0, 1.0) as f32;
-                    let p0 = resp.transform.position_from_point(&PlotPoint::new(x0, y1));
-                    let p1 = resp.transform.position_from_point(&PlotPoint::new(x1, y0));
-                    let cell = Rect::from_min_max(
-                        Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
-                        Pos2::new(p0.x.max(p1.x) + 0.8, p0.y.max(p1.y) + 0.8),
-                    );
-                    painter.rect_filled(cell, 0.0, colormap(t).gamma_multiply(0.82));
+                let frame = *resp.transform.frame();
+                let painter = ui.painter_at(frame);
+                let dx = (hi[rs_x] - lo[rs_x]) / gn as f64;
+                let dy = (hi[rs_y] - lo[rs_y]) / gn as f64;
+                let span = (z_max - z_min).max(1e-12);
+                for iy in 0..gn {
+                    let y0 = ys.v(lo[rs_y] + iy as f64 * dy);
+                    let y1 = ys.v(lo[rs_y] + (iy + 1) as f64 * dy);
+                    for ix in 0..gn {
+                        let x0 = xs.v(lo[rs_x] + ix as f64 * dx);
+                        let x1 = xs.v(lo[rs_x] + (ix + 1) as f64 * dx);
+                        let v = zs.v(cache.grid_mean[iy * gn + ix]);
+                        let t = ((v - z_min) / span).clamp(0.0, 1.0) as f32;
+                        let p0 = resp.transform.position_from_point(&PlotPoint::new(x0, y1));
+                        let p1 = resp.transform.position_from_point(&PlotPoint::new(x1, y0));
+                        let cell = Rect::from_min_max(
+                            Pos2::new(p0.x.min(p1.x), p0.y.min(p1.y)),
+                            Pos2::new(p0.x.max(p1.x) + 0.8, p0.y.max(p1.y) + 0.8),
+                        );
+                        painter.rect_filled(cell, 0.0, colormap(t).gamma_multiply(0.82));
+                    }
                 }
-            }
-            // Re-draw observed points crisp on top of heatmap
-            for (ci, c) in opt.candidates.iter().enumerate() {
-                if !matches!(c.status, EvalStatus::Ok) {
-                    continue;
-                }
-                if let (Some(&x), Some(&y)) = (c.params.get(rs_x), c.params.get(rs_y)) {
-                    let s = resp.transform.position_from_point(&PlotPoint::new(xs.v(x), ys.v(y)));
-                    let is_sel = selected_cand == Some(ci);
-                    painter.circle_filled(s, if is_sel { 5.5 } else { 3.5 }, if c.feasible { Color32::WHITE } else { Color32::from_gray(140) });
-                    painter.circle_stroke(s, if is_sel { 6.5 } else { 3.5 }, Stroke::new(if is_sel { 2.0 } else { 1.0 }, if is_sel { theme::error(dark) } else { Color32::from_gray(24) }));
-                }
-            }
-            let (_, tc, _) = viewkit::theme(dark);
-            let lbl = if zs.shown.is_empty() { obj_name.clone() } else { format!("{obj_name} [{}]", zs.shown) };
-            viewkit::legend(&painter, frame, &lbl, z_min as f32, z_max as f32, tc, &|v| {
-                let t = ((v as f64 - z_min) / span).clamp(0.0, 1.0) as f32;
-                colormap(t)
-            });
-
-            if let Some(ptr) = resp.response.hover_pos().filter(|p| frame.contains(*p)) {
-                let pt = resp.transform.value_from_position(ptr);
-                let x_nat = if xs.a.abs() > 1e-30 { (pt.x - xs.b) / xs.a } else { pt.x };
-                let y_nat = if ys.a.abs() > 1e-30 { (pt.y - ys.b) / ys.a } else { pt.y };
-                let tx = ((x_nat - lo[rs_x]) / (hi[rs_x] - lo[rs_x])).clamp(0.0, 1.0);
-                let ty = ((y_nat - lo[rs_y]) / (hi[rs_y] - lo[rs_y])).clamp(0.0, 1.0);
-                let mut q = base_norm;
-                q[rs_x] = tx;
-                q[rs_y] = ty;
-                let (m, s) = gp.predict(&q);
-                let mut txt = format!(
-                    "{x_name} = {}\n{y_name} = {}\nGP {obj_name} (height): {} ± {}",
-                    fmt_unit(pt.x, &xs.shown),
-                    fmt_unit(pt.y, &ys.shown),
-                    fmt_unit(zs.v(m), &zs.shown),
-                    fmt2(s * zs.a.abs()),
-                );
-                // If hovering near an evaluated candidate marker, include its exact evaluated details
-                let mut near_cand: Option<(usize, f32)> = None;
+                // Re-draw observed points crisp on top of heatmap
                 for (ci, c) in opt.candidates.iter().enumerate() {
                     if !matches!(c.status, EvalStatus::Ok) {
                         continue;
                     }
-                    if let (Some(&cx), Some(&cy)) = (c.params.get(rs_x), c.params.get(rs_y)) {
-                        let sp = resp.transform.position_from_point(&PlotPoint::new(xs.v(cx), ys.v(cy)));
-                        let d = sp.distance(ptr);
-                        if d <= 10.0 && near_cand.is_none_or(|(_, bd)| d < bd) {
-                            near_cand = Some((ci, d));
+                    if let (Some(&x), Some(&y)) = (c.params.get(rs_x), c.params.get(rs_y)) {
+                        let s = resp.transform.position_from_point(&PlotPoint::new(xs.v(x), ys.v(y)));
+                        let is_sel = selected_cand == Some(ci);
+                        painter.circle_filled(
+                            s,
+                            if is_sel { 5.5 } else { 3.5 },
+                            if c.feasible { Color32::WHITE } else { Color32::from_gray(140) },
+                        );
+                        painter.circle_stroke(
+                            s,
+                            if is_sel { 6.5 } else { 3.5 },
+                            Stroke::new(
+                                if is_sel { 2.0 } else { 1.0 },
+                                if is_sel { theme::error(dark) } else { Color32::from_gray(24) },
+                            ),
+                        );
+                    }
+                }
+                let (_, tc, _) = viewkit::theme(dark);
+                let lbl = if zs.shown.is_empty() { obj_name.clone() } else { format!("{obj_name} [{}]", zs.shown) };
+                viewkit::legend(&painter, frame, &lbl, z_min as f32, z_max as f32, tc, &|v| {
+                    let t = ((v as f64 - z_min) / span).clamp(0.0, 1.0) as f32;
+                    colormap(t)
+                });
+
+                if let Some(ptr) = resp.response.hover_pos().filter(|p| frame.contains(*p)) {
+                    let pt = resp.transform.value_from_position(ptr);
+                    let x_nat = if xs.a.abs() > 1e-30 { (pt.x - xs.b) / xs.a } else { pt.x };
+                    let y_nat = if ys.a.abs() > 1e-30 { (pt.y - ys.b) / ys.a } else { pt.y };
+                    let tx = ((x_nat - lo[rs_x]) / (hi[rs_x] - lo[rs_x])).clamp(0.0, 1.0);
+                    let ty = ((y_nat - lo[rs_y]) / (hi[rs_y] - lo[rs_y])).clamp(0.0, 1.0);
+                    let mut q = base_norm;
+                    q[rs_x] = tx;
+                    q[rs_y] = ty;
+                    let (m, s) = gp.predict(&q);
+                    let mut txt = format!(
+                        "{x_name} = {}\n{y_name} = {}\nGP {obj_name} (height): {} ± {}",
+                        fmt_unit(pt.x, &xs.shown),
+                        fmt_unit(pt.y, &ys.shown),
+                        fmt_unit(zs.v(m), &zs.shown),
+                        fmt2(s * zs.a.abs()),
+                    );
+                    // If hovering near an evaluated candidate marker, include its exact evaluated details
+                    let mut near_cand: Option<(usize, f32)> = None;
+                    for (ci, c) in opt.candidates.iter().enumerate() {
+                        if !matches!(c.status, EvalStatus::Ok) {
+                            continue;
+                        }
+                        if let (Some(&cx), Some(&cy)) = (c.params.get(rs_x), c.params.get(rs_y)) {
+                            let sp = resp.transform.position_from_point(&PlotPoint::new(xs.v(cx), ys.v(cy)));
+                            let d = sp.distance(ptr);
+                            if d <= 10.0 && near_cand.is_none_or(|(_, bd)| d < bd) {
+                                near_cand = Some((ci, d));
+                            }
                         }
                     }
-                }
-                if let Some((ci, _)) = near_cand
-                    && let Some(c) = opt.candidates.get(ci)
-                {
-                    let feas = if c.feasible { "feasible" } else { "infeasible" };
-                    if let Some(&ov) = c.objectives.get(rs_obj) {
-                        txt.push_str(&format!("\nCandidate #{} ({feas}): {}", ci + 1, fmt_unit(zs.v(ov), &zs.shown)));
-                    } else {
-                        txt.push_str(&format!("\nCandidate #{} ({feas})", ci + 1));
+                    if let Some((ci, _)) = near_cand
+                        && let Some(c) = opt.candidates.get(ci)
+                    {
+                        let feas = if c.feasible { "feasible" } else { "infeasible" };
+                        if let Some(&ov) = c.objectives.get(rs_obj) {
+                            txt.push_str(&format!(
+                                "\nCandidate #{} ({feas}): {}",
+                                ci + 1,
+                                fmt_unit(zs.v(ov), &zs.shown)
+                            ));
+                        } else {
+                            txt.push_str(&format!("\nCandidate #{} ({feas})", ci + 1));
+                        }
                     }
+                    viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), ptr, &txt, dark);
                 }
-                viewkit::tip(&ui.painter_at(frame.expand(200.0)), ui.ctx().content_rect(), ptr, &txt, dark);
-            }
 
-            viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, x_unit)), Some((y_name, y_unit)));
-        }
+                viewkit::axis_chips(
+                    ui,
+                    &resp.response,
+                    &resp.transform,
+                    Some((x_name, x_unit)),
+                    Some((y_name, y_unit)),
+                );
+            }
         });
     }
 
@@ -2894,10 +2926,8 @@ impl DesignSpaceView {
                 }
             }
         }
-        let kpi_sels: Vec<viewkit::UnitSel> = kpi_cols
-            .iter()
-            .map(|(_, u)| viewkit::UnitSel::get(ui.ctx(), u))
-            .collect();
+        let kpi_sels: Vec<viewkit::UnitSel> =
+            kpi_cols.iter().map(|(_, u)| viewkit::UnitSel::get(ui.ctx(), u)).collect();
         let best_pf_ci = mc_results
             .iter()
             .enumerate()
@@ -2912,72 +2942,64 @@ impl DesignSpaceView {
         .id_salt("ds_mc_cmp_hdr")
         .default_open(true)
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("ds_mc_cmp_scroll")
-                .show(ui, |ui| {
-                    egui::Grid::new("ds_mc_cmp_grid")
-                        .striped(true)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Case").strong());
-                            ui.label(RichText::new("Samples").strong());
-                            ui.label(RichText::new("Pf").strong());
-                            ui.label(RichText::new("Reliability β").strong());
-                            for (ki, (name, _)) in kpi_cols.iter().enumerate() {
-                                let shown_u = &kpi_sels[ki].shown;
-                                let hdr = if shown_u.is_empty() {
-                                    format!("{name} (mean ± σ)")
-                                } else {
-                                    format!("{name} [{shown_u}]")
-                                };
-                                ui.label(RichText::new(hdr).strong());
-                            }
-                            ui.label(RichText::new("Wall time").strong());
-                            ui.label("");
-                            ui.end_row();
+            egui::ScrollArea::horizontal().id_salt("ds_mc_cmp_scroll").show(ui, |ui| {
+                egui::Grid::new("ds_mc_cmp_grid").striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Case").strong());
+                    ui.label(RichText::new("Samples").strong());
+                    ui.label(RichText::new("Pf").strong());
+                    ui.label(RichText::new("Reliability β").strong());
+                    for (ki, (name, _)) in kpi_cols.iter().enumerate() {
+                        let shown_u = &kpi_sels[ki].shown;
+                        let hdr = if shown_u.is_empty() {
+                            format!("{name} (mean ± σ)")
+                        } else {
+                            format!("{name} [{shown_u}]")
+                        };
+                        ui.label(RichText::new(hdr).strong());
+                    }
+                    ui.label(RichText::new("Wall time").strong());
+                    ui.label("");
+                    ui.end_row();
 
-                            for (i, mc) in mc_results.iter().enumerate() {
-                                let col = theme::series_line(i, dark);
-                                let lbl = mc_case_label(mc);
-                                let is_active = self.mc_case_sel == mc.case;
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("●").color(col));
-                                    if ui.selectable_label(is_active, RichText::new(lbl).strong()).clicked() && !is_active {
-                                        pick_mc = Some(mc.case);
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(format!("{} ({} feas)", mc.samples_x.len(), mc.n_feasible))
-                                        .monospace(),
-                                );
-                                let pf_txt = format!("{:.3}%", mc.pf * 100.0);
-                                if best_pf_ci == Some(i) {
-                                    ui.colored_label(theme::success(dark), RichText::new(pf_txt).monospace().strong())
-                                        .on_hover_text("Lowest failure probability across cases");
-                                } else {
-                                    ui.label(RichText::new(pf_txt).monospace());
-                                }
-                                ui.label(RichText::new(fmt2(mc.reliability_beta)).monospace());
-                                for (ki, (name, _)) in kpi_cols.iter().enumerate() {
-                                    if let Some(s) = mc.stats.iter().find(|s| &s.name == name) {
-                                        let us = &kpi_sels[ki];
-                                        let mean_s = fmt_unit(us.v(s.mean), &us.shown);
-                                        let std_s = fmt2(s.std * us.a.abs());
-                                        ui.label(RichText::new(format!("{mean_s} ± {std_s}")).monospace());
-                                    } else {
-                                        ui.label(RichText::new("–").weak());
-                                    }
-                                }
-                                ui.label(RichText::new(fmt_time(mc.wall_time)).monospace());
-                                if is_active {
-                                    ui.label(RichText::new("Active").small().weak());
-                                } else if ui.small_button("Inspect").clicked() {
-                                    pick_mc = Some(mc.case);
-                                }
-                                ui.end_row();
+                    for (i, mc) in mc_results.iter().enumerate() {
+                        let col = theme::series_line(i, dark);
+                        let lbl = mc_case_label(mc);
+                        let is_active = self.mc_case_sel == mc.case;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").color(col));
+                            if ui.selectable_label(is_active, RichText::new(lbl).strong()).clicked() && !is_active {
+                                pick_mc = Some(mc.case);
                             }
                         });
+                        ui.label(RichText::new(format!("{} ({} feas)", mc.samples_x.len(), mc.n_feasible)).monospace());
+                        let pf_txt = format!("{:.3}%", mc.pf * 100.0);
+                        if best_pf_ci == Some(i) {
+                            ui.colored_label(theme::success(dark), RichText::new(pf_txt).monospace().strong())
+                                .on_hover_text("Lowest failure probability across cases");
+                        } else {
+                            ui.label(RichText::new(pf_txt).monospace());
+                        }
+                        ui.label(RichText::new(fmt2(mc.reliability_beta)).monospace());
+                        for (ki, (name, _)) in kpi_cols.iter().enumerate() {
+                            if let Some(s) = mc.stats.iter().find(|s| &s.name == name) {
+                                let us = &kpi_sels[ki];
+                                let mean_s = fmt_unit(us.v(s.mean), &us.shown);
+                                let std_s = fmt2(s.std * us.a.abs());
+                                ui.label(RichText::new(format!("{mean_s} ± {std_s}")).monospace());
+                            } else {
+                                ui.label(RichText::new("–").weak());
+                            }
+                        }
+                        ui.label(RichText::new(fmt_time(mc.wall_time)).monospace());
+                        if is_active {
+                            ui.label(RichText::new("Active").small().weak());
+                        } else if ui.small_button("Inspect").clicked() {
+                            pick_mc = Some(mc.case);
+                        }
+                        ui.end_row();
+                    }
                 });
+            });
         });
 
         if let Some(ci) = pick_mc {
@@ -2987,12 +3009,7 @@ impl DesignSpaceView {
         }
     }
 
-    fn show_monte_carlo(
-        &mut self,
-        ui: &mut egui::Ui,
-        mc_results: &[Arc<MonteCarloResult>],
-        mc: &MonteCarloResult,
-    ) {
+    fn show_monte_carlo(&mut self, ui: &mut egui::Ui, mc_results: &[Arc<MonteCarloResult>], mc: &MonteCarloResult) {
         let dark = ui.visuals().dark_mode;
         egui::ScrollArea::vertical().id_salt("ds_mc_scroll").show(ui, |ui| {
             let mc = if mc_results.len() > 1 {
@@ -3041,25 +3058,41 @@ impl DesignSpaceView {
                 self.mc_kpi = self.mc_kpi.min(mc.stats.len() - 1);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Output KPI:").strong());
-                    egui::ComboBox::from_id_salt("mc_kpi_pick")
-                        .selected_text(&mc.stats[self.mc_kpi].name)
-                        .show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("mc_kpi_pick").selected_text(&mc.stats[self.mc_kpi].name).show_ui(
+                        ui,
+                        |ui| {
                             for (i, s) in mc.stats.iter().enumerate() {
                                 ui.selectable_value(&mut self.mc_kpi, i, &s.name);
                             }
-                        });
+                        },
+                    );
                 });
                 let stat = &mc.stats[self.mc_kpi];
                 ui.horizontal_wrapped(|ui| {
-                    stat_card(ui, "Mean ± Std", &format!("{} ± {}", fmt_unit(stat.mean, &stat.unit), fmt2(stat.std)), &format!("n = {}", stat.n));
-                    stat_card(ui, "Median (P50)", &fmt_unit(stat.p50, &stat.unit), &format!("P5={} · P95={}", fmt2(stat.p5), fmt2(stat.p95)));
+                    stat_card(
+                        ui,
+                        "Mean ± Std",
+                        &format!("{} ± {}", fmt_unit(stat.mean, &stat.unit), fmt2(stat.std)),
+                        &format!("n = {}", stat.n),
+                    );
+                    stat_card(
+                        ui,
+                        "Median (P50)",
+                        &fmt_unit(stat.p50, &stat.unit),
+                        &format!("P5={} · P95={}", fmt2(stat.p5), fmt2(stat.p95)),
+                    );
                     stat_card(
                         ui,
                         "IQR (P25–P75)",
                         &format!("[{}, {}]", fmt2(stat.p25), fmt2(stat.p75)),
                         &format!("P1={} · P99={}", fmt2(stat.p1), fmt2(stat.p99)),
                     );
-                    stat_card(ui, "Range", &format!("[{}, {}]", fmt2(stat.min), fmt2(stat.max)), &format!("skew={:.2} · kurt={:.2}", stat.skewness, stat.excess_kurtosis));
+                    stat_card(
+                        ui,
+                        "Range",
+                        &format!("[{}, {}]", fmt2(stat.min), fmt2(stat.max)),
+                        &format!("skew={:.2} · kurt={:.2}", stat.skewness, stat.excess_kurtosis),
+                    );
                     if stat.cp.is_some() || stat.cpk.is_some() {
                         let cp = stat.cp.map(|v| format!("{v:.2}")).unwrap_or_else(|| "–".into());
                         let cpk = stat.cpk.map(|v| format!("{v:.2}")).unwrap_or_else(|| "–".into());
@@ -3093,7 +3126,8 @@ impl DesignSpaceView {
                                 )
                             })
                             .collect();
-                        let mut plot = viewkit::plot(("mc_hist", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
+                        let mut plot =
+                            viewkit::plot(("mc_hist", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
                         if self.reset {
                             plot = plot.reset();
                         }
@@ -3102,7 +3136,13 @@ impl DesignSpaceView {
                             pu.bar_chart(BarChart::new("Count", bars));
                         });
                         paint_spec_markers(ui, &resp.transform, stat, &xs);
-                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((&stat.name, &stat.unit)), Some(("Count", "")));
+                        viewkit::axis_chips(
+                            ui,
+                            &resp.response,
+                            &resp.transform,
+                            Some((&stat.name, &stat.unit)),
+                            Some(("Count", "")),
+                        );
                     });
                 };
 
@@ -3123,7 +3163,8 @@ impl DesignSpaceView {
                             .enumerate()
                             .map(|(i, &v)| [xs.v(v), (i as f64 + 0.5) / n.max(1) as f64])
                             .collect();
-                        let mut plot = viewkit::plot(("mc_cdf", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
+                        let mut plot =
+                            viewkit::plot(("mc_cdf", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
                         if self.reset {
                             plot = plot.reset();
                         }
@@ -3134,7 +3175,13 @@ impl DesignSpaceView {
                         });
                         paint_spec_markers(ui, &resp.transform, stat, &xs);
                         resp.inner.paint(ui, &resp.transform, &stat.name, &xs.shown);
-                        viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((&stat.name, &stat.unit)), Some(("CDF", "")));
+                        viewkit::axis_chips(
+                            ui,
+                            &resp.response,
+                            &resp.transform,
+                            Some((&stat.name, &stat.unit)),
+                            Some(("CDF", "")),
+                        );
                     });
                 };
 
@@ -3187,7 +3234,10 @@ impl DesignSpaceView {
                     let col = theme::accent(dark);
                     let c_outer = col.gamma_multiply(0.12);
                     let c_inner = col.gamma_multiply(0.22);
-                    let mut plot = viewkit::with_legend(ui, viewkit::plot(("mc_band_plot", mc.case, self.mc_band, &ys.shown)).height(260.0));
+                    let mut plot = viewkit::with_legend(
+                        ui,
+                        viewkit::plot(("mc_band_plot", mc.case, self.mc_band, &ys.shown)).height(260.0),
+                    );
                     if self.reset {
                         plot = plot.reset();
                     }
@@ -3209,15 +3259,35 @@ impl DesignSpaceView {
                                     .allow_hover(false),
                             );
                         }
-                        pu.line(Line::new("P5 / P95", p5).color(col.gamma_multiply(0.35)).width(1.0).allow_hover(false));
+                        pu.line(
+                            Line::new("P5 / P95", p5).color(col.gamma_multiply(0.35)).width(1.0).allow_hover(false),
+                        );
                         pu.line(Line::new("", p95).color(col.gamma_multiply(0.35)).width(1.0).allow_hover(false));
-                        pu.line(Line::new("P25 / P75", p25).color(col.gamma_multiply(0.55)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
-                        pu.line(Line::new("", p75).color(col.gamma_multiply(0.55)).width(1.0).style(LineStyle::dashed_dense()).allow_hover(false));
+                        pu.line(
+                            Line::new("P25 / P75", p25)
+                                .color(col.gamma_multiply(0.55))
+                                .width(1.0)
+                                .style(LineStyle::dashed_dense())
+                                .allow_hover(false),
+                        );
+                        pu.line(
+                            Line::new("", p75)
+                                .color(col.gamma_multiply(0.55))
+                                .width(1.0)
+                                .style(LineStyle::dashed_dense())
+                                .allow_hover(false),
+                        );
                         hv.line(pu, "Median (P50)", col, 2.2, LineStyle::Solid, &ys.shown, p50);
                         hv
                     });
                     resp.inner.paint(ui, &resp.transform, "Grid", "");
-                    viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("Grid", "")), Some((&band.channel, &band.unit)));
+                    viewkit::axis_chips(
+                        ui,
+                        &resp.response,
+                        &resp.transform,
+                        Some(("Grid", "")),
+                        Some((&band.channel, &band.unit)),
+                    );
                 }
             }
         });
@@ -3225,30 +3295,17 @@ impl DesignSpaceView {
 }
 
 fn opt_case_label(opt: &OptimizationResult) -> String {
-    if !opt.case_name.trim().is_empty() {
-        opt.case_name.clone()
-    } else {
-        format!("Case {}", opt.case + 1)
-    }
+    if !opt.case_name.trim().is_empty() { opt.case_name.clone() } else { format!("Case {}", opt.case + 1) }
 }
 
 fn mc_case_label(mc: &MonteCarloResult) -> String {
-    if !mc.case_name.trim().is_empty() {
-        mc.case_name.clone()
-    } else {
-        format!("Case {}", mc.case + 1)
-    }
+    if !mc.case_name.trim().is_empty() { mc.case_name.clone() } else { format!("Case {}", mc.case + 1) }
 }
 
 fn render_mc_tree_details(ui: &mut egui::Ui, mc: &MonteCarloResult) {
     ui.label(
-        RichText::new(format!(
-            "Samples: {} ({} feasible, {} failed)",
-            mc.samples_x.len(),
-            mc.n_feasible,
-            mc.n_failed
-        ))
-        .small(),
+        RichText::new(format!("Samples: {} ({} feasible, {} failed)", mc.samples_x.len(), mc.n_feasible, mc.n_failed))
+            .small(),
     );
     ui.label(
         RichText::new(format!(
@@ -3272,12 +3329,7 @@ fn render_mc_tree_details(ui: &mut egui::Ui, mc: &MonteCarloResult) {
     }
 }
 
-fn axis_value_matched(
-    opt: &OptimizationResult,
-    cand: &Candidate,
-    ref_idx: usize,
-    ref_opt: &OptimizationResult,
-) -> f64 {
+fn axis_value_matched(opt: &OptimizationResult, cand: &Candidate, ref_idx: usize, ref_opt: &OptimizationResult) -> f64 {
     let ref_no = ref_opt.obj_names.len();
     let ref_nv = ref_opt.var_names.len();
     if ref_idx < ref_no {
@@ -3350,7 +3402,13 @@ fn build_candidates_csv(opt: &OptimizationResult, pareto_only: bool) -> String {
             s.to_string()
         }
     };
-    let mut hdr = vec!["id".to_string(), "status".to_string(), "feasible".to_string(), "pareto".to_string(), "max_violation".to_string()];
+    let mut hdr = vec![
+        "id".to_string(),
+        "status".to_string(),
+        "feasible".to_string(),
+        "pareto".to_string(),
+        "max_violation".to_string(),
+    ];
     for (j, n) in opt.var_names.iter().enumerate() {
         let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
         hdr.push(esc(&if u.is_empty() { n.clone() } else { format!("{n} [{u}]") }));
@@ -3402,7 +3460,8 @@ fn paint_spec_markers(ui: &egui::Ui, tr: &egui_plot::PlotTransform, stat: &KpiSt
             let vd = xs.v(v);
             let px = tr.position_from_point_x(vd);
             if px.is_finite() && px >= frame.left() && px <= frame.right() {
-                painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.6, col));
+                painter
+                    .line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.6, col));
                 let g = painter.layout_no_wrap(format!("{lbl}={}", fmt2(vd)), font.clone(), col);
                 let gw = g.size().x;
                 let gh = g.size().y;
@@ -3414,7 +3473,9 @@ fn paint_spec_markers(ui: &egui::Ui, tr: &egui_plot::PlotTransform, stat: &KpiSt
                 lx = lx.clamp(frame.left() + 4.0, (frame.right() - 4.0 - gw).max(frame.left() + 4.0));
                 let mut ly = frame.top() + 3.0;
                 let mut cand_rect = Rect::from_min_size(Pos2::new(lx, ly), Vec2::new(gw, gh));
-                if let Some(pr) = prev_label_rect && pr.intersects(cand_rect.expand(2.0)) {
+                if let Some(pr) = prev_label_rect
+                    && pr.intersects(cand_rect.expand(2.0))
+                {
                     ly = pr.bottom() + 3.0;
                     cand_rect = Rect::from_min_size(Pos2::new(lx, ly), Vec2::new(gw, gh));
                 }

@@ -10,9 +10,9 @@ use super::{BottomTab, View};
 use eframe::egui;
 use omp::mcp::bridge::UiJob;
 use omp::model::Project;
-use omp::opt::{McMsg, OptMsg};
 use omp::opt::schema::{Candidate, DesignLogEntry, EvalStatus, MonteCarloResult, OptSetup, OptimizationResult};
 use omp::opt::surrogate::SurrogateModel;
+use omp::opt::{McMsg, OptMsg};
 use omp::realtime::RtAssessment;
 use omp::run::{self, CaseResult, Preview, RunMsg};
 use omp::validate::Issue;
@@ -309,11 +309,7 @@ impl Doc {
         let notes = omp::migrate::migrate(&mut p);
         let mut d = Doc::new(p, path);
         for m in notes {
-            let msg = if newer_format || m.starts_with("warning:") {
-                m
-            } else {
-                format!("upgraded: {m}")
-            };
+            let msg = if newer_format || m.starts_with("warning:") { m } else { format!("upgraded: {m}") };
             d.messages.push((false, msg));
         }
         d.messages.push((false, format!("loaded '{}'", d.project.name)));
@@ -348,14 +344,7 @@ impl Doc {
         if self.project.cases.cases.is_empty() {
             vec![0]
         } else {
-            self.project
-                .cases
-                .cases
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.active)
-                .map(|(i, _)| i)
-                .collect()
+            self.project.cases.cases.iter().enumerate().filter(|(_, c)| c.active).map(|(i, _)| i).collect()
         }
     }
 
@@ -375,12 +364,10 @@ impl Doc {
                         && self.case_fingerprints.get(&ci) == Some(&fp)
                 }
                 RunKind::Optimization | RunKind::Doe => {
-                    self.opt_results.iter().any(|r| r.case == ci)
-                        && self.opt_case_fingerprints.get(&ci) == Some(&fp)
+                    self.opt_results.iter().any(|r| r.case == ci) && self.opt_case_fingerprints.get(&ci) == Some(&fp)
                 }
                 RunKind::MonteCarlo => {
-                    self.mc_results.iter().any(|r| r.case == ci)
-                        && self.mc_case_fingerprints.get(&ci) == Some(&fp)
+                    self.mc_results.iter().any(|r| r.case == ci) && self.mc_case_fingerprints.get(&ci) == Some(&fp)
                 }
             };
             if has_current {
@@ -413,7 +400,8 @@ impl Doc {
             let has_mc = !has_reg
                 && !has_opt
                 && self.mc_results.iter().any(|r| r.case == ci)
-                && self.mc_case_fingerprints.get(&ci) == Some(&case_run_fingerprint(&self.project, ci, RunKind::MonteCarlo));
+                && self.mc_case_fingerprints.get(&ci)
+                    == Some(&case_run_fingerprint(&self.project, ci, RunKind::MonteCarlo));
             if has_reg || has_opt || has_mc {
                 set.insert(ci);
             }
@@ -592,7 +580,8 @@ impl Doc {
             self.mc_case_fingerprints.clear();
             for mut r in all {
                 r.peer_cases.clear();
-                self.mc_case_fingerprints.insert(r.case, case_run_fingerprint(&self.project, r.case, RunKind::MonteCarlo));
+                self.mc_case_fingerprints
+                    .insert(r.case, case_run_fingerprint(&self.project, r.case, RunKind::MonteCarlo));
                 self.mc_results.push(Arc::new(r));
             }
             self.mc_result = self.mc_results.first().cloned();
@@ -669,11 +658,7 @@ impl Doc {
     }
 
     /// Pastes `clip` into this document and commits an undo snapshot when anything was pasted.
-    pub fn paste_clipboard(
-        &mut self,
-        clip: &mut super::canvas::ComponentClipboard,
-        at: Option<[f32; 2]>,
-    ) -> bool {
+    pub fn paste_clipboard(&mut self, clip: &mut super::canvas::ComponentClipboard, at: Option<[f32; 2]>) -> bool {
         if !self.canvas.paste_clipboard(&mut self.project, clip, at) {
             return false;
         }
@@ -693,11 +678,7 @@ impl Doc {
 
     /// Renames component `id` while enforcing non-empty, unique component names, committing an
     /// undo snapshot when the name actually changes.
-    pub fn rename_component(
-        &mut self,
-        id: u32,
-        new_name: &str,
-    ) -> Result<String, super::props::RenameError> {
+    pub fn rename_component(&mut self, id: u32, new_name: &str) -> Result<String, super::props::RenameError> {
         let before = self.project.comp(id).map(|c| c.name.clone());
         let renamed = super::props::rename_component_unique(&mut self.project, id, new_name)?;
         if before.as_deref() != Some(renamed.as_str()) {
@@ -757,7 +738,8 @@ impl Doc {
         let depth_before = c.project.nav.len();
         let r = (job.f)(&mut c);
         let depth_after = c.project.nav.len();
-        let (touched, replaced, results_changed, opt_mc_changed, saved_now) = (c.touched, c.replaced, c.results_changed, c.opt_mc_changed, c.saved_now);
+        let (touched, replaced, results_changed, opt_mc_changed, saved_now) =
+            (c.touched, c.replaced, c.results_changed, c.opt_mc_changed, c.saved_now);
         let _ = job.reply.send(r);
         if touched {
             self.messages.push((false, format!("assistant: {}", job.label)));
@@ -805,7 +787,8 @@ impl Doc {
             self.case_fingerprints.clear();
             for r in self.results.iter() {
                 if r.error.is_none() {
-                    self.case_fingerprints.insert(r.case, case_run_fingerprint(&self.project, r.case, RunKind::Regular));
+                    self.case_fingerprints
+                        .insert(r.case, case_run_fingerprint(&self.project, r.case, RunKind::Regular));
                 }
             }
             self.results_rev = self.results_rev.wrapping_add(1);
@@ -844,7 +827,8 @@ impl Doc {
                 all.sort_by_key(|r| r.case);
                 for mut r in all {
                     r.peer_cases.clear();
-                    self.mc_case_fingerprints.insert(r.case, case_run_fingerprint(&self.project, r.case, RunKind::MonteCarlo));
+                    self.mc_case_fingerprints
+                        .insert(r.case, case_run_fingerprint(&self.project, r.case, RunKind::MonteCarlo));
                     self.mc_results.push(Arc::new(r));
                 }
             }
@@ -896,7 +880,10 @@ impl Doc {
         self.mc_err = None;
         self.rview.live.clear();
         self.rview.live_progress.clear();
-        self.messages.push((true, "the run was stopped: the assistant replaced the model or the results while it was running".into()));
+        self.messages.push((
+            true,
+            "the run was stopped: the assistant replaced the model or the results while it was running".into(),
+        ));
     }
 
     /// Starts the study for all active cases (no confirmation: the GUI asks first when up-to-date results exist).
@@ -922,7 +909,10 @@ impl Doc {
             return Some(BottomTab::Checks);
         }
         if cases.is_empty() {
-            self.messages.push((true, "cannot run: no active cases selected — enable at least one case in Case Setup or Run Setup".into()));
+            self.messages.push((
+                true,
+                "cannot run: no active cases selected — enable at least one case in Case Setup or Run Setup".into(),
+            ));
             return None;
         }
         self.fresh = false;
@@ -986,10 +976,16 @@ impl Doc {
         if cases.len() < self.project.cases.cases.len() {
             self.messages.push((
                 false,
-                format!("running {} case(s) of '{}' ({}) …", cases.len(), self.project.name, self.project.study.kind.name()),
+                format!(
+                    "running {} case(s) of '{}' ({}) …",
+                    cases.len(),
+                    self.project.name,
+                    self.project.study.kind.name()
+                ),
             ));
         } else {
-            self.messages.push((false, format!("running '{}' ({}) …", self.project.name, self.project.study.kind.name())));
+            self.messages
+                .push((false, format!("running '{}' ({}) …", self.project.name, self.project.study.kind.name())));
         }
         None
     }
@@ -998,7 +994,8 @@ impl Doc {
         self.issues = omp::subassembly::validate(&self.project);
         let errors: Vec<String> = self.issues.iter().filter(|i| i.error).map(|i| i.text(&self.project)).collect();
         if !errors.is_empty() {
-            self.messages.push((true, format!("cannot run {what}: {} error(s) in the model — see Model check", errors.len())));
+            self.messages
+                .push((true, format!("cannot run {what}: {} error(s) in the model — see Model check", errors.len())));
             for e in errors {
                 self.messages.push((true, format!("  • {e}")));
             }
@@ -1050,7 +1047,10 @@ impl Doc {
             return None;
         }
         if cases.is_empty() {
-            self.messages.push((true, "cannot run DOE: no active cases selected — enable at least one case in Case Setup or Run Setup".into()));
+            self.messages.push((
+                true,
+                "cannot run DOE: no active cases selected — enable at least one case in Case Setup or Run Setup".into(),
+            ));
             return None;
         }
         self.retain_unmodified_opt_results(&cases);
@@ -1085,7 +1085,10 @@ impl Doc {
             })
             .ok();
         if cases.len() > 1 {
-            self.messages.push((false, format!("running DOE ({total} samples/case across {} cases) on '{}' …", cases.len(), self.project.name)));
+            self.messages.push((
+                false,
+                format!("running DOE ({total} samples/case across {} cases) on '{}' …", cases.len(), self.project.name),
+            ));
         } else {
             self.messages.push((false, format!("running DOE ({total} samples) on '{}' …", self.project.name)));
         }
@@ -1148,9 +1151,17 @@ impl Doc {
             })
             .ok();
         if cases.len() > 1 {
-            self.messages.push((false, format!("running optimization (budget {total} evals/case across {} cases) on '{}' …", cases.len(), self.project.name)));
+            self.messages.push((
+                false,
+                format!(
+                    "running optimization (budget {total} evals/case across {} cases) on '{}' …",
+                    cases.len(),
+                    self.project.name
+                ),
+            ));
         } else {
-            self.messages.push((false, format!("running optimization (budget {total} evals) on '{}' …", self.project.name)));
+            self.messages
+                .push((false, format!("running optimization (budget {total} evals) on '{}' …", self.project.name)));
         }
         // the Design Space view fills in with the candidates as they finish
         self.view = View::Results;
@@ -1227,7 +1238,14 @@ impl Doc {
             })
             .ok();
         if cases.len() > 1 {
-            self.messages.push((false, format!("running Monte Carlo ({total} samples/case across {} cases) on '{}' …", cases.len(), self.project.name)));
+            self.messages.push((
+                false,
+                format!(
+                    "running Monte Carlo ({total} samples/case across {} cases) on '{}' …",
+                    cases.len(),
+                    self.project.name
+                ),
+            ));
         } else {
             self.messages.push((false, format!("running Monte Carlo ({total} samples) on '{}' …", self.project.name)));
         }
@@ -1257,7 +1275,11 @@ impl Doc {
         list.iter().find(|o| o.case == case).cloned().or_else(|| list.into_iter().next())
     }
 
-    fn candidate_case_overrides(&self, case: usize, cand_idx: usize) -> Option<(usize, Vec<(String, f64)>, Vec<String>)> {
+    fn candidate_case_overrides(
+        &self,
+        case: usize,
+        cand_idx: usize,
+    ) -> Option<(usize, Vec<(String, f64)>, Vec<String>)> {
         let opt = self.find_opt_for_case(case)?;
         let cand = opt.candidates.get(cand_idx)?;
         let mut out = Vec::with_capacity(opt.var_names.len());
@@ -1280,7 +1302,14 @@ impl Doc {
                     && ut.factor != 0.0
                 {
                     (raw * uf.factor + uf.offset - ut.offset) / ut.factor
-                } else if self.project.cases.params.iter().find(|p| p.name == *name).is_none_or(|p| p.unit.trim().is_empty()) {
+                } else if self
+                    .project
+                    .cases
+                    .params
+                    .iter()
+                    .find(|p| p.name == *name)
+                    .is_none_or(|p| p.unit.trim().is_empty())
+                {
                     raw * uf.factor + uf.offset
                 } else {
                     raw
@@ -1388,10 +1417,7 @@ impl Doc {
         let (tx, rx) = channel();
         self.cancel = Arc::new(AtomicBool::new(false));
         let c = self.cancel.clone();
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(move || run::run_all_live(proj, c, tx, true))
-            .ok();
+        std::thread::Builder::new().stack_size(64 << 20).spawn(move || run::run_all_live(proj, c, tx, true)).ok();
         self.rx = Some(rx);
         self.results = Arc::new(vec![]);
         self.results_project = None;
@@ -1422,7 +1448,8 @@ impl Doc {
         if let Some(rx) = &self.preview_rx {
             match rx.try_recv() {
                 Ok(p) => {
-                    if !self.preview_view.fitted || self.preview.as_ref().map(|q| q.visuals.is_empty()).unwrap_or(true) {
+                    if !self.preview_view.fitted || self.preview.as_ref().map(|q| q.visuals.is_empty()).unwrap_or(true)
+                    {
                         self.preview_view.fitted = false;
                     }
                     self.preview = Some(p);
@@ -1449,18 +1476,19 @@ impl Doc {
             && !self.rt_running()
             && (self.view == View::Map || self.geom_editor.show_model_preview)
             && let Some(t) = self.changed_at
-                && t.elapsed() > Duration::from_millis(350) {
-                    self.changed_at = None;
-                    let (tx, rx) = channel();
-                    let p = self.project.clone();
-                    std::thread::Builder::new()
-                        .stack_size(64 << 20)
-                        .spawn(move || {
-                            let _ = tx.send(run::preview(&p));
-                        })
-                        .ok();
-                    self.preview_rx = Some(rx);
-                }
+            && t.elapsed() > Duration::from_millis(350)
+        {
+            self.changed_at = None;
+            let (tx, rx) = channel();
+            let p = self.project.clone();
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let _ = tx.send(run::preview(&p));
+                })
+                .ok();
+            self.preview_rx = Some(rx);
+        }
         if let Some(res) = self.rt.poll(&mut self.messages) {
             self.apply_realtime_result(res);
         }
@@ -1479,7 +1507,12 @@ impl Doc {
                         if case_total > 1 {
                             self.messages.push((
                                 false,
-                                format!("starting {} [{}/{}]: '{case_name}'", self.opt_live.method, case_pos + 1, case_total),
+                                format!(
+                                    "starting {} [{}/{}]: '{case_name}'",
+                                    self.opt_live.method,
+                                    case_pos + 1,
+                                    case_total
+                                ),
                             ));
                         }
                     }
@@ -1525,7 +1558,10 @@ impl Doc {
                 self.design_log.extend(res.log.iter().cloned());
                 let arc = Arc::new(res);
                 self.merge_opt_result(arc.clone());
-                if !cancelled && !was_stopped && let Some(fp) = self.opt_run_fps.remove(&ci) {
+                if !cancelled
+                    && !was_stopped
+                    && let Some(fp) = self.opt_run_fps.remove(&ci)
+                {
                     self.opt_case_fingerprints.insert(ci, fp);
                 }
                 self.rview.opt_view.sync_opt(Some(arc.as_ref()));
@@ -1601,19 +1637,30 @@ impl Doc {
                 self.design_log.push(DesignLogEntry {
                     timestamp: format!("{:.2}s", res.wall_time),
                     stage: if cname.is_empty() { "Monte Carlo".into() } else { format!("Monte Carlo ({cname})") },
-                    summary: format!("Evaluated {n} samples (Pf = {:.3}%, β = {:.2})", pf * 100.0, res.reliability_beta),
+                    summary: format!(
+                        "Evaluated {n} samples (Pf = {:.3}%, β = {:.2})",
+                        pf * 100.0,
+                        res.reliability_beta
+                    ),
                     verified: true,
                 });
                 let arc = Arc::new(res);
                 self.merge_mc_result(arc.clone());
-                if !cancelled && !was_stopped && let Some(fp) = self.mc_run_fps.remove(&ci) {
+                if !cancelled
+                    && !was_stopped
+                    && let Some(fp) = self.mc_run_fps.remove(&ci)
+                {
                     self.mc_case_fingerprints.insert(ci, fp);
                 }
                 self.rview.opt_view.sync_mc(Some(arc.as_ref()));
                 if !cname.is_empty() {
-                    self.messages.push((false, format!("Monte Carlo finished for '{cname}' ({n} sample(s), Pf = {:.3}%)", pf * 100.0)));
+                    self.messages.push((
+                        false,
+                        format!("Monte Carlo finished for '{cname}' ({n} sample(s), Pf = {:.3}%)", pf * 100.0),
+                    ));
                 } else {
-                    self.messages.push((false, format!("Monte Carlo finished ({n} sample(s), Pf = {:.3}%)", pf * 100.0)));
+                    self.messages
+                        .push((false, format!("Monte Carlo finished ({n} sample(s), Pf = {:.3}%)", pf * 100.0)));
                 }
             }
             if finished_done {
@@ -1747,7 +1794,8 @@ impl Doc {
                 RunMsg::Finished => finished = true,
             }
         }
-        self.rview.live_progress = self.progress.iter().map(|p| (self.run_names.get(p.0).cloned().unwrap_or_default(), p.1)).collect();
+        self.rview.live_progress =
+            self.progress.iter().map(|p| (self.run_names.get(p.0).cloned().unwrap_or_default(), p.1)).collect();
         if finished {
             self.rx = None;
             Arc::make_mut(&mut self.results).sort_by_key(|r| r.case);
@@ -1811,7 +1859,10 @@ impl Doc {
                     .set_file_name(format!("{base}.ompr"))
                     .save_file()
             } else {
-                rfd::FileDialog::new().add_filter("OpenMultiPhysics model", &["omp.json", "json"]).set_file_name(format!("{base}.omp.json")).save_file()
+                rfd::FileDialog::new()
+                    .add_filter("OpenMultiPhysics model", &["omp.json", "json"])
+                    .set_file_name(format!("{base}.omp.json"))
+                    .save_file()
             }
         } else {
             self.path.clone()
@@ -1846,7 +1897,15 @@ impl Doc {
             None
         };
         if ompr && !include_res && !self.results.is_empty() {
-            self.messages.push((true, if self.running() { "the run is still in progress: the partial results were not saved" } else { "the results belong to another model and were not saved" }.into()));
+            self.messages.push((
+                true,
+                if self.running() {
+                    "the run is still in progress: the partial results were not saved"
+                } else {
+                    "the results belong to another model and were not saved"
+                }
+                .into(),
+            ));
         }
 
         if ompr {
@@ -1877,7 +1936,8 @@ impl Doc {
             let (tx, rx) = channel();
             let spawn_res = std::thread::Builder::new().name("omp-save".into()).spawn(move || {
                 let res_slice = Some(res_arc.as_deref().map(|v| v.as_slice()).unwrap_or(&[]));
-                let out = run::save_file_full(&path_for_bg, &proj_for_bg, res_slice, opt_arc.as_deref(), mc_arc.as_deref());
+                let out =
+                    run::save_file_full(&path_for_bg, &proj_for_bg, res_slice, opt_arc.as_deref(), mc_arc.as_deref());
                 let _ = tx.send(out);
             });
             match spawn_res {
@@ -2090,9 +2150,19 @@ impl OptLive {
                     .objectives
                     .iter()
                     .zip(&c.objectives)
-                    .map(|(o, v)| if o.unit.is_empty() { format!("{} = {}", o.name, super::viewkit::fmt2(*v)) } else { format!("{} = {} {}", o.name, super::viewkit::fmt2(*v), o.unit) })
+                    .map(|(o, v)| {
+                        if o.unit.is_empty() {
+                            format!("{} = {}", o.name, super::viewkit::fmt2(*v))
+                        } else {
+                            format!("{} = {} {}", o.name, super::viewkit::fmt2(*v), o.unit)
+                        }
+                    })
                     .collect();
-                let feas = if c.feasible || setup.constraints.is_empty() { String::new() } else { format!(" (infeasible, violation {})", super::viewkit::fmt2(c.max_violation)) };
+                let feas = if c.feasible || setup.constraints.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (infeasible, violation {})", super::viewkit::fmt2(c.max_violation))
+                };
                 (false, format!("  eval {n} (#{}): {}{feas}", c.id, objs.join(", ")))
             }
         })
@@ -2420,7 +2490,8 @@ mod edit_state_tests {
         assert!(new_conn.auto_sides, "routing flags are preserved");
         assert!(
             !doc.project.connections.iter().any(|conn| {
-                let touches_copy = conn.a.comp == copy_a || conn.a.comp == copy_b || conn.b.comp == copy_a || conn.b.comp == copy_b;
+                let touches_copy =
+                    conn.a.comp == copy_a || conn.a.comp == copy_b || conn.b.comp == copy_a || conn.b.comp == copy_b;
                 let touches_ext = conn.a.comp == g || conn.b.comp == g || conn.a.comp == c || conn.b.comp == c;
                 touches_copy && touches_ext
             }),
@@ -2458,7 +2529,8 @@ mod edit_state_tests {
         assert_eq!((c1.a.comp, c1.a.interface.as_str()), (p1a, "frame"));
         assert_eq!((c1.b.comp, c1.b.interface.as_str()), (p1b, "frame"));
         assert!(!doc.project.connections.iter().any(|c| {
-            (c.a.comp == g || c.b.comp == g) && (c.a.comp == p1a || c.b.comp == p1a || c.a.comp == p1b || c.b.comp == p1b)
+            (c.a.comp == g || c.b.comp == g)
+                && (c.a.comp == p1a || c.b.comp == p1a || c.a.comp == p1b || c.b.comp == p1b)
         }));
         let s1 = doc.project.clone();
 
@@ -2556,7 +2628,8 @@ mod edit_state_tests {
     fn duplicating_a_component_with_geometry_copies_the_asset() {
         let mut p = Project::default();
         let f = p.add("fe_line", [0.0, 0.0]);
-        let asset = p.comp(f).and_then(|c| c.geom.as_ref()).map(|g| g.asset_id).expect("fe_line is bound to a default asset");
+        let asset =
+            p.comp(f).and_then(|c| c.geom.as_ref()).map(|g| g.asset_id).expect("fe_line is bound to a default asset");
         let mut doc = Doc::new(p, None);
         let s0 = doc.project.clone();
         let n_assets = s0.geometries.len();
@@ -2622,14 +2695,8 @@ mod edit_state_tests {
         assert_eq!(doc.undo.len(), 1);
 
         // Duplicate name (exact or padded with whitespace) is rejected with no state change or undo step
-        assert_eq!(
-            doc.rename_component(b, "Chassis"),
-            Err(RenameError::Duplicate("Chassis".to_string()))
-        );
-        assert_eq!(
-            doc.rename_component(b, "  Chassis  "),
-            Err(RenameError::Duplicate("Chassis".to_string()))
-        );
+        assert_eq!(doc.rename_component(b, "Chassis"), Err(RenameError::Duplicate("Chassis".to_string())));
+        assert_eq!(doc.rename_component(b, "  Chassis  "), Err(RenameError::Duplicate("Chassis".to_string())));
         assert_eq!(doc.project.comp(b).unwrap().name, "RigidBody-2");
         assert_eq!(doc.undo.len(), 1);
 
@@ -2773,8 +2840,14 @@ mod edit_state_tests {
         sizes.sort_by_key(|s| s.3);
         let (id, nc, ng, bytes) = sizes.last().unwrap().clone();
         let median = sizes[sizes.len() / 2].3;
-        eprintln!("undo step size (serialized project, {} models with geometry): median {median} B, largest {id} ({nc} components, {ng} assets) {bytes} B", sizes.len());
-        eprintln!("history of 300 steps of the largest: about {:.1} MB (serialized size; heap is larger)", 300.0 * bytes as f64 / 1e6);
+        eprintln!(
+            "undo step size (serialized project, {} models with geometry): median {median} B, largest {id} ({nc} components, {ng} assets) {bytes} B",
+            sizes.len()
+        );
+        eprintln!(
+            "history of 300 steps of the largest: about {:.1} MB (serialized size; heap is larger)",
+            300.0 * bytes as f64 / 1e6
+        );
         // the history grows with the model: a step of a model with geometry is not smaller than one
         // of an empty model, and each step is an independent clone
         let empty = serde_json::to_vec(&Project::default()).unwrap().len();

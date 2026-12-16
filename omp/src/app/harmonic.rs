@@ -151,7 +151,10 @@ pub fn fields(r: &CaseResult) -> Vec<(HField, String)> {
         v.push((HField::Temperature, "temperature".to_string()));
     }
     if !h.field.is_empty() {
-        v.push((HField::Scalar, if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() }));
+        v.push((
+            HField::Scalar,
+            if r.field_name.is_empty() { "scalar field".to_string() } else { r.field_name.clone() },
+        ));
     }
     v
 }
@@ -162,7 +165,9 @@ pub fn unit(f: HField, r: &CaseResult) -> String {
         HField::Displacement => "m".into(),
         HField::Stress => "Pa".into(),
         HField::Temperature => "K".into(),
-        HField::Scalar => r.field_name.rsplit_once('[').map(|x| x.1.trim_end_matches(']').to_string()).unwrap_or_default(),
+        HField::Scalar => {
+            r.field_name.rsplit_once('[').map(|x| x.1.trim_end_matches(']').to_string()).unwrap_or_default()
+        }
         HField::None => String::new(),
     }
 }
@@ -188,7 +193,12 @@ fn vec_value(v: &[[f32; 2]], comp: usize, q: Quantity, phase: f64, animate: bool
         Quantity::Real => len(&|x| Quantity::Real.value(x, phase, false)),
         Quantity::Imag => len(&|x| Quantity::Imag.value(x, phase, false)),
         Quantity::Magnitude if animate => len(&|x| Quantity::Real.value(x, phase, false)),
-        Quantity::Phase => v.iter().copied().max_by(|a, b| amp(*a).total_cmp(&amp(*b))).map(|x| Quantity::Phase.value(x, phase, false)).unwrap_or(f64::NAN),
+        Quantity::Phase => v
+            .iter()
+            .copied()
+            .max_by(|a, b| amp(*a).total_cmp(&amp(*b)))
+            .map(|x| Quantity::Phase.value(x, phase, false))
+            .unwrap_or(f64::NAN),
         _ => len(&amp),
     }
 }
@@ -264,7 +274,10 @@ pub fn snapshot(r: &CaseResult, h: &Harmonic, phase: f64, s: f64) -> Snapshot {
 /// A frame whose vectors are the amplitudes of each component (≥ the vectors at any phase),
 /// for the automatic vector scale.
 pub fn arrow_amplitudes(h: &Harmonic) -> Snapshot {
-    Snapshot { arrows: h.arrows.iter().map(|a| std::array::from_fn(|k| amp(a[k]) as f32)).collect(), ..Default::default() }
+    Snapshot {
+        arrows: h.arrows.iter().map(|a| std::array::from_fn(|k| amp(a[k]) as f32)).collect(),
+        ..Default::default()
+    }
 }
 
 /// Color values of the selected quantity: per node / element for meshes, per body (body id
@@ -280,13 +293,15 @@ pub fn values(h: &Harmonic, hv: &mut HarmonicView) -> (NodeValues, Vec<f64>) {
     match hv.field {
         HField::Displacement => {
             for (i, b) in h.bodies.iter().enumerate() {
-                let src = if vec_amp(&b[..3], comp) > 1e-15 || vec_amp(&b[3..], comp) <= 1e-15 { &b[..3] } else { &b[3..] };
+                let src =
+                    if vec_amp(&b[..3], comp) > 1e-15 || vec_amp(&b[3..], comp) <= 1e-15 { &b[..3] } else { &b[3..] };
                 bodies[i] = vec_value(src, comp, q, ph, anim);
                 amps.push(vec_amp(src, comp));
             }
             nv.global = h.nodes.iter().map(|n| vec_value(n, comp, q, ph, anim) as f32).collect();
             amps.extend(h.nodes.iter().map(|n| vec_amp(n, comp)));
-            nv.mp = h.mp.iter().map(|m| m.iter().map(|n| vec_value(&n[..3], comp, q, ph, anim) as f32).collect()).collect();
+            nv.mp =
+                h.mp.iter().map(|m| m.iter().map(|n| vec_value(&n[..3], comp, q, ph, anim) as f32).collect()).collect();
             amps.extend(h.mp.iter().flatten().map(|n| vec_amp(&n[..3], comp)));
         }
         HField::Stress => {
@@ -317,7 +332,11 @@ pub fn values(h: &Harmonic, hv: &mut HarmonicView) -> (NodeValues, Vec<f64>) {
             let a = amps.iter().copied().filter(|x| x.is_finite()).fold(0.0, f64::max).max(1e-30);
             if signed { (-a, a) } else { (0.0, a) }
         } else {
-            let (lo, hi) = vals.iter().copied().filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
+            let (lo, hi) = vals
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
             if !lo.is_finite() {
                 (0.0, 1.0)
             } else if signed {

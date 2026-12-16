@@ -107,15 +107,23 @@ pub fn active_line(ctx: &egui::Context) -> Option<String> {
         if !busy {
             refresh(ctx);
         }
-        return Some("Remote workers are configured (OMP_REMOTE_WORKERS / workers.json): checking their health …".into());
+        return Some(
+            "Remote workers are configured (OMP_REMOTE_WORKERS / workers.json): checking their health …".into(),
+        );
     }
     let ws = workers_of(&status?);
     let healthy = ws.iter().filter(|w| w.healthy).count();
     let cap: u64 = ws.iter().filter(|w| w.healthy).map(|w| w.capacity).sum();
     Some(if healthy == 0 {
-        format!("Remote workers are configured ({} listed) but none answers: study evaluations run locally. See Tools > Remote workers.", ws.len())
+        format!(
+            "Remote workers are configured ({} listed) but none answers: study evaluations run locally. See Tools > Remote workers.",
+            ws.len()
+        )
     } else {
-        format!("Remote workers active: {healthy} of {} healthy, {cap} parallel evaluation(s). Study evaluations (optimization, DOE, Monte Carlo, reliability) run there. See Tools > Remote workers.", ws.len())
+        format!(
+            "Remote workers active: {healthy} of {} healthy, {cap} parallel evaluation(s). Study evaluations (optimization, DOE, Monte Carlo, reliability) run there. See Tools > Remote workers.",
+            ws.len()
+        )
     })
 }
 

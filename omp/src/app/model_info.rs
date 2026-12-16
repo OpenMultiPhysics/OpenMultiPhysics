@@ -100,11 +100,7 @@ pub(super) fn diagnostics_summary(ui: &mut egui::Ui, d: &Doc, tab: &mut BottomTa
         ui.label(RichText::new(status).color(col));
     });
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .small_button("Open Model Check")
-            .on_hover_text("Open the Diagnostics drawer on Model Check")
-            .clicked()
-        {
+        if ui.small_button("Open Model Check").on_hover_text("Open the Diagnostics drawer on Model Check").clicked() {
             *tab = BottomTab::Checks;
             *drawer_open = true;
         }
@@ -152,7 +148,10 @@ fn checks_list(ui: &mut egui::Ui, d: &mut Doc) {
         let col = if i.error { theme::error(dark) } else { theme::warn(dark) };
         let icon = if i.error { ic::ERROR } else { ic::WARNING };
         let r = ui
-            .selectable_label(false, (icons::atom_colored(icon, 14.0, col), RichText::new(i.text(&d.project)).color(col)))
+            .selectable_label(
+                false,
+                (icons::atom_colored(icon, 14.0, col), RichText::new(i.text(&d.project)).color(col)),
+            )
             .on_hover_text("Click to select, inspect in Properties, and center on the Model Map");
         if r.clicked() {
             target = Some((i.comp, i.conn));
@@ -196,17 +195,29 @@ pub(super) fn bottom_drawer(
         } else {
             ui.visuals().text_color()
         };
-        let chk_icon = if nerr > 0 { ic::ERROR } else if nwarn > 0 { ic::WARNING } else { ic::CHECK };
+        let chk_icon = if nerr > 0 {
+            ic::ERROR
+        } else if nwarn > 0 {
+            ic::WARNING
+        } else {
+            ic::CHECK
+        };
         let chk_lbl = format!("Model Check ({nerr} errors, {nwarn} warnings)");
         if ui
-            .selectable_label(*tab == BottomTab::Checks, (icons::atom_colored(chk_icon, 14.0, chk_col), RichText::new(chk_lbl).strong().color(chk_col)))
+            .selectable_label(
+                *tab == BottomTab::Checks,
+                (icons::atom_colored(chk_icon, 14.0, chk_col), RichText::new(chk_lbl).strong().color(chk_col)),
+            )
             .clicked()
         {
             *tab = BottomTab::Checks;
         }
         let log_lbl = if nmsg > 0 { format!("Run Log ({nmsg})") } else { "Run Log".to_string() };
         if ui
-            .selectable_label(*tab == BottomTab::Messages, (icons::atom_sized(super::icons::views::LOG, 14.0), RichText::new(log_lbl).strong()))
+            .selectable_label(
+                *tab == BottomTab::Messages,
+                (icons::atom_sized(super::icons::views::LOG, 14.0), RichText::new(log_lbl).strong()),
+            )
             .clicked()
         {
             *tab = BottomTab::Messages;
@@ -220,7 +231,10 @@ pub(super) fn bottom_drawer(
         };
         let all_col = if total_all_issues > 0 { theme::error(dark) } else { ui.visuals().text_color() };
         if ui
-            .selectable_label(*tab == BottomTab::AllModels, (icons::atom_colored(ic::CASES, 14.0, all_col), RichText::new(all_lbl).strong().color(all_col)))
+            .selectable_label(
+                *tab == BottomTab::AllModels,
+                (icons::atom_colored(ic::CASES, 14.0, all_col), RichText::new(all_lbl).strong().color(all_col)),
+            )
             .on_hover_text("Run logs and model checks across every open model tab")
             .clicked()
         {
@@ -250,12 +264,9 @@ pub(super) fn bottom_drawer(
 
     match *tab {
         BottomTab::Checks => {
-            egui::ScrollArea::vertical()
-                .id_salt("drawer_checks_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    checks_list(ui, &mut docs[active]);
-                });
+            egui::ScrollArea::vertical().id_salt("drawer_checks_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                checks_list(ui, &mut docs[active]);
+            });
         }
         BottomTab::Messages => {
             let d = &docs[active];
@@ -314,11 +325,7 @@ pub(super) fn minimized_bar(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
 
-        let msg_col = if unseen_err > 0 || nerr_msgs > 0 {
-            theme::error(dark)
-        } else {
-            ui.visuals().text_color()
-        };
+        let msg_col = if unseen_err > 0 || nerr_msgs > 0 { theme::error(dark) } else { ui.visuals().text_color() };
         let msg_lbl = if unseen_err > 0 {
             format!("Messages ({nmsg} · {unseen_err} new error{})", if unseen_err == 1 { "" } else { "s" })
         } else if nmsg > 0 {
@@ -331,7 +338,10 @@ pub(super) fn minimized_bar(
             msg_rt = msg_rt.strong();
         }
         if ui
-            .add(egui::Button::new((icons::atom_colored(ic::CHEVRON_UP, 11.0, msg_col), msg_rt)).frame_when_inactive(false))
+            .add(
+                egui::Button::new((icons::atom_colored(ic::CHEVRON_UP, 11.0, msg_col), msg_rt))
+                    .frame_when_inactive(false),
+            )
             .on_hover_text("Expand Diagnostics & Console drawer (Run Log)")
             .clicked()
         {
@@ -346,16 +356,22 @@ pub(super) fn minimized_bar(
         } else {
             ui.visuals().weak_text_color()
         };
-        let chk_icon = if nerr > 0 { ic::ERROR } else if nwarn > 0 { ic::WARNING } else { ic::CHECK };
-        let chk_lbl = if nerr == 0 && nwarn == 0 {
-            "Model Check".to_string()
+        let chk_icon = if nerr > 0 {
+            ic::ERROR
+        } else if nwarn > 0 {
+            ic::WARNING
         } else {
-            format!("{nerr} err, {nwarn} warn")
+            ic::CHECK
         };
+        let chk_lbl =
+            if nerr == 0 && nwarn == 0 { "Model Check".to_string() } else { format!("{nerr} err, {nwarn} warn") };
         if ui
             .add(
-                egui::Button::new((icons::atom_colored(chk_icon, 12.0, chk_col), RichText::new(chk_lbl).small().color(chk_col)))
-                    .frame_when_inactive(false),
+                egui::Button::new((
+                    icons::atom_colored(chk_icon, 12.0, chk_col),
+                    RichText::new(chk_lbl).small().color(chk_col),
+                ))
+                .frame_when_inactive(false),
             )
             .on_hover_text("Expand Diagnostics & Console drawer (Model Check)")
             .clicked()
@@ -368,12 +384,8 @@ pub(super) fn minimized_bar(
             let err_col = theme::error(dark);
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(format!("Other tabs: {other_errors} err"))
-                            .small()
-                            .color(err_col),
-                    )
-                    .frame_when_inactive(false),
+                    egui::Button::new(RichText::new(format!("Other tabs: {other_errors} err")).small().color(err_col))
+                        .frame_when_inactive(false),
                 )
                 .on_hover_text("Expand All Models tab to inspect errors in other open models")
                 .clicked()
@@ -386,27 +398,27 @@ pub(super) fn minimized_bar(
         if let Some((is_err, latest)) = d.messages.last() {
             ui.separator();
             let line = latest.lines().next().unwrap_or(latest.as_str()).trim();
-            let snippet_col = if *is_err {
-                theme::error(dark)
-            } else {
-                ui.visuals().weak_text_color()
-            };
+            let snippet_col = if *is_err { theme::error(dark) } else { ui.visuals().weak_text_color() };
             let avail = (ui.available_width() - 26.0).max(0.0);
             if avail > 40.0 {
-                ui.allocate_ui_with_layout(egui::vec2(avail, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let resp = ui
-                        .add(
-                            egui::Label::new(RichText::new(line).small().color(snippet_col))
-                                .sense(egui::Sense::click())
-                                .truncate(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(latest);
-                    if resp.clicked() {
-                        *tab = BottomTab::Messages;
-                        expand = true;
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let resp = ui
+                            .add(
+                                egui::Label::new(RichText::new(line).small().color(snippet_col))
+                                    .sense(egui::Sense::click())
+                                    .truncate(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(latest);
+                        if resp.clicked() {
+                            *tab = BottomTab::Messages;
+                            expand = true;
+                        }
+                    },
+                );
             }
         }
 
@@ -425,11 +437,11 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
     let mut goto = None;
     let mut focus_target: Option<(usize, Option<u32>, Option<usize>)> = None;
 
-    let mut order: Vec<usize> = (0..docs.len())
-        .filter(|&i| !docs[i].messages.is_empty() || !docs[i].issues.is_empty())
-        .collect();
+    let mut order: Vec<usize> =
+        (0..docs.len()).filter(|&i| !docs[i].messages.is_empty() || !docs[i].issues.is_empty()).collect();
     order.sort_by_key(|&i| docs[i].project.name.to_lowercase());
-    let name_of = |d: &Doc| if d.project.name.trim().is_empty() { "Untitled".to_string() } else { d.project.name.clone() };
+    let name_of =
+        |d: &Doc| if d.project.name.trim().is_empty() { "Untitled".to_string() } else { d.project.name.clone() };
 
     let tab_id = egui::Id::unique("omp_global_msgs_tab");
     let mut sel: Option<u64> = ui.ctx().data(|m| m.get_temp::<Option<u64>>(tab_id)).flatten();
@@ -445,7 +457,11 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if ui.selectable_label(sel.is_none(), RichText::new("All").strong()).on_hover_text("Diagnostics and logs of every open model").clicked() {
+                if ui
+                    .selectable_label(sel.is_none(), RichText::new("All").strong())
+                    .on_hover_text("Diagnostics and logs of every open model")
+                    .clicked()
+                {
                     sel = None;
                 }
                 for &i in &order {
@@ -466,8 +482,12 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
                         "Messages and model check of '{name}'{}",
                         if nerr > 0 { format!(": {nerr} error(s)") } else { String::new() }
                     );
-                    let label = (style(name).atom_max_width(MAX_MSG_TAB_NAME_W), style(format!("({})", d.messages.len() + d.issues.len())));
-                    if ui.add(egui::Button::selectable(sel == Some(d.id), label).gap(3.0)).on_hover_text(tip).clicked() {
+                    let label = (
+                        style(name).atom_max_width(MAX_MSG_TAB_NAME_W),
+                        style(format!("({})", d.messages.len() + d.issues.len())),
+                    );
+                    if ui.add(egui::Button::selectable(sel == Some(d.id), label).gap(3.0)).on_hover_text(tip).clicked()
+                    {
                         sel = Some(d.id);
                     }
                 }
@@ -477,11 +497,9 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
     ui.add_space(2.0);
 
     let sel_idx = sel.and_then(|id| docs.iter().position(|d| d.id == id));
-    egui::ScrollArea::vertical()
-        .id_salt(("global_msgs", sel))
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(("global_msgs", sel)).auto_shrink([false, false]).stick_to_bottom(true).show(
+        ui,
+        |ui| {
             let shown: Vec<usize> = match sel_idx {
                 Some(i) => vec![i],
                 None => order.clone(),
@@ -512,8 +530,16 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
                     let col = if x.error { theme::error(dark) } else { theme::warn(dark) };
                     let icon = if x.error { ic::ERROR } else { ic::WARNING };
                     let r = ui
-                        .selectable_label(false, (icons::atom_colored(icon, 13.0, col), RichText::new(x.text(&d.project)).small().color(col)))
-                        .on_hover_text("Click to switch to this model, select component, open Properties, and center on map");
+                        .selectable_label(
+                            false,
+                            (
+                                icons::atom_colored(icon, 13.0, col),
+                                RichText::new(x.text(&d.project)).small().color(col),
+                            ),
+                        )
+                        .on_hover_text(
+                            "Click to switch to this model, select component, open Properties, and center on map",
+                        );
                     if r.clicked() {
                         focus_target = Some((i, x.comp, x.conn));
                     }
@@ -539,7 +565,8 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> Option
             if order.is_empty() {
                 ui.label(RichText::new("No messages or model check issues in any open model.").weak());
             }
-        });
+        },
+    );
 
     if let Some((idx, comp, conn)) = focus_target {
         goto = Some(idx);
@@ -559,9 +586,16 @@ impl super::OmpApp {
             let p = ctx.layer_painter(layer);
             let r = ctx.content_rect();
             p.rect_filled(r, 0.0, egui::Color32::from_black_alpha(140));
-            p.text(r.center(), egui::Align2::CENTER_CENTER, "Drop to open a model or import geometry", egui::FontId::proportional(22.0), egui::Color32::WHITE);
+            p.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to open a model or import geometry",
+                egui::FontId::proportional(22.0),
+                egui::Color32::WHITE,
+            );
         }
-        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let dropped: Vec<std::path::PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         for path in dropped {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
             match ext.as_str() {

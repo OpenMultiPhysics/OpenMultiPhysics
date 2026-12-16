@@ -20,9 +20,7 @@
 //!   flagging regressions whenever `|b - a| > abs_tol && |b - a| > rel_tol * max(|a|, |b|)`.
 
 use crate::geom::GeometryAsset;
-use crate::model::{
-    CaseParam, CaseSetup, ChoiceCaseParam, Component, Project, Study, Value, fmt_num,
-};
+use crate::model::{CaseParam, CaseSetup, ChoiceCaseParam, Component, Project, Study, Value, fmt_num};
 use crate::run::CaseResult;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,20 +69,12 @@ pub fn load_target(spec: &str) -> Result<LoadedTarget, String> {
     if let Ok(idx) = spec.parse::<usize>() {
         let all = crate::demos::demos();
         if let Some(d) = all.get(idx) {
-            return Ok(LoadedTarget {
-                label: format!("demo:{}", d.id),
-                project: (d.build)(),
-                results: Vec::new(),
-            });
+            return Ok(LoadedTarget { label: format!("demo:{}", d.id), project: (d.build)(), results: Vec::new() });
         }
         return Err(format!("no built-in example at index {idx}"));
     }
     if let Some(d) = crate::demos::demos().into_iter().find(|d| d.id == spec) {
-        return Ok(LoadedTarget {
-            label: format!("demo:{}", d.id),
-            project: (d.build)(),
-            results: Vec::new(),
-        });
+        return Ok(LoadedTarget { label: format!("demo:{}", d.id), project: (d.build)(), results: Vec::new() });
     }
     // Fall back to filesystem load so the caller receives the underlying I/O or parse error.
     let (mut project, results, _, _) = crate::run::load_file_full(path)?;
@@ -349,10 +339,11 @@ impl CaseKpiDiff {
             || !self.removed_spectra.is_empty()
             || self.metrics.iter().any(|m| m.abs_diff > 0.0 || m.regression)
             || self.channels.iter().any(|c| {
-                c.regression
-                    || (c.final_after - c.final_before).abs() > 0.0
-                    || (c.min_after - c.min_before).abs() > 0.0
-                    || (c.max_after - c.max_before).abs() > 0.0
+                !is_wall_clock_label(&c.label)
+                    && (c.regression
+                        || (c.final_after - c.final_before).abs() > 0.0
+                        || (c.min_after - c.min_before).abs() > 0.0
+                        || (c.max_after - c.max_before).abs() > 0.0)
             })
             || self.modes.iter().any(|m| m.abs_diff > 0.0 || m.regression)
             || self.spectra.iter().any(|s| {
@@ -405,9 +396,7 @@ impl ModelDiff {
         let results_empty = match &self.results {
             None => true,
             Some(r) => {
-                r.added_cases.is_empty()
-                    && r.removed_cases.is_empty()
-                    && r.cases.iter().all(|c| !c.has_changes())
+                r.added_cases.is_empty() && r.removed_cases.is_empty() && r.cases.iter().all(|c| !c.has_changes())
             }
         };
         model_empty && results_empty
@@ -441,15 +430,7 @@ pub fn diff_projects(
 
 /// Computes a semantic diff between two [`LoadedTarget`]s (model + results when present on both).
 pub fn diff_targets(left: &LoadedTarget, right: &LoadedTarget, opts: DiffOptions) -> ModelDiff {
-    diff_full(
-        &left.label,
-        &left.project,
-        &left.results,
-        &right.label,
-        &right.project,
-        &right.results,
-        opts,
-    )
+    diff_full(&left.label, &left.project, &left.results, &right.label, &right.project, &right.results, opts)
 }
 
 /// Computes a complete semantic model and KPI diff between two projects and their optional results.
@@ -505,11 +486,7 @@ fn push_change(out: &mut Vec<FieldChange>, field: &str, before: String, after: S
 
 fn push_f64(out: &mut Vec<FieldChange>, field: &str, before: f64, after: f64) {
     if (before - after).abs() > 0.0 && !(before.is_nan() && after.is_nan()) {
-        out.push(FieldChange {
-            field: field.to_string(),
-            before: fmt_num(before),
-            after: fmt_num(after),
-        });
+        out.push(FieldChange { field: field.to_string(), before: fmt_num(before), after: fmt_num(after) });
     }
 }
 
@@ -533,12 +510,9 @@ fn diff_metadata(a: &Project, b: &Project) -> Vec<FieldChange> {
     if a.opt != b.opt {
         let desc = |o: &Option<crate::opt::schema::OptSetup>| match o {
             None => "none".into(),
-            Some(s) => format!(
-                "{} var(s), {} obj(s), {} con(s)",
-                s.vars.len(),
-                s.objectives.len(),
-                s.constraints.len()
-            ),
+            Some(s) => {
+                format!("{} var(s), {} obj(s), {} con(s)", s.vars.len(), s.objectives.len(), s.constraints.len())
+            }
         };
         let (da, db) = (desc(&a.opt), desc(&b.opt));
         if da == db {
@@ -550,12 +524,9 @@ fn diff_metadata(a: &Project, b: &Project) -> Vec<FieldChange> {
     if a.mc != b.mc {
         let desc = |m: &Option<crate::opt::schema::McSetup>| match m {
             None => "none".into(),
-            Some(s) => format!(
-                "{} sample(s), {} var(s), {} output(s)",
-                s.settings.n_samples,
-                s.vars.len(),
-                s.outputs.len()
-            ),
+            Some(s) => {
+                format!("{} sample(s), {} var(s), {} output(s)", s.settings.n_samples, s.vars.len(), s.outputs.len())
+            }
         };
         let (da, db) = (desc(&a.mc), desc(&b.mc));
         if da == db {
@@ -609,23 +580,58 @@ fn diff_study(a: &Study, b: &Study) -> Vec<FieldChange> {
         push_change(&mut out, "circuit.max_iter", a.circuit.max_iter.to_string(), b.circuit.max_iter.to_string());
         push_change(&mut out, "circuit.dc_init", a.circuit.dc_init.to_string(), b.circuit.dc_init.to_string());
         push_f64(&mut out, "circuit.t_amb", a.circuit.t_amb, b.circuit.t_amb);
-        push_change(&mut out, "circuit.locate_events", a.circuit.locate_events.to_string(), b.circuit.locate_events.to_string());
-        push_change(&mut out, "circuit.continuation", a.circuit.continuation.to_string(), b.circuit.continuation.to_string());
-        push_change(&mut out, "circuit.step_halving", a.circuit.step_halving.to_string(), b.circuit.step_halving.to_string());
+        push_change(
+            &mut out,
+            "circuit.locate_events",
+            a.circuit.locate_events.to_string(),
+            b.circuit.locate_events.to_string(),
+        );
+        push_change(
+            &mut out,
+            "circuit.continuation",
+            a.circuit.continuation.to_string(),
+            b.circuit.continuation.to_string(),
+        );
+        push_change(
+            &mut out,
+            "circuit.step_halving",
+            a.circuit.step_halving.to_string(),
+            b.circuit.step_halving.to_string(),
+        );
     }
 
     // DC sweep settings
     if a.dc_sweep != b.dc_sweep {
-        push_change(&mut out, "dc_sweep.primary_comp", a.dc_sweep.primary_comp.clone(), b.dc_sweep.primary_comp.clone());
-        push_change(&mut out, "dc_sweep.primary_attr", a.dc_sweep.primary_attr.clone(), b.dc_sweep.primary_attr.clone());
+        push_change(
+            &mut out,
+            "dc_sweep.primary_comp",
+            a.dc_sweep.primary_comp.clone(),
+            b.dc_sweep.primary_comp.clone(),
+        );
+        push_change(
+            &mut out,
+            "dc_sweep.primary_attr",
+            a.dc_sweep.primary_attr.clone(),
+            b.dc_sweep.primary_attr.clone(),
+        );
         push_f64(&mut out, "dc_sweep.start", a.dc_sweep.start, b.dc_sweep.start);
         push_f64(&mut out, "dc_sweep.stop", a.dc_sweep.stop, b.dc_sweep.stop);
         push_change(&mut out, "dc_sweep.steps", a.dc_sweep.steps.to_string(), b.dc_sweep.steps.to_string());
         push_change(&mut out, "dc_sweep.log", a.dc_sweep.log.to_string(), b.dc_sweep.log.to_string());
-        push_change(&mut out, "dc_sweep.secondary_enabled", a.dc_sweep.secondary_enabled.to_string(), b.dc_sweep.secondary_enabled.to_string());
+        push_change(
+            &mut out,
+            "dc_sweep.secondary_enabled",
+            a.dc_sweep.secondary_enabled.to_string(),
+            b.dc_sweep.secondary_enabled.to_string(),
+        );
         if a.dc_sweep.secondary_values != b.dc_sweep.secondary_values {
             let fmt_vals = |vs: &[f64]| vs.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(", ");
-            push_change(&mut out, "dc_sweep.secondary_values", fmt_vals(&a.dc_sweep.secondary_values), fmt_vals(&b.dc_sweep.secondary_values));
+            push_change(
+                &mut out,
+                "dc_sweep.secondary_values",
+                fmt_vals(&a.dc_sweep.secondary_values),
+                fmt_vals(&b.dc_sweep.secondary_values),
+            );
         }
     }
 
@@ -634,7 +640,12 @@ fn diff_study(a: &Study, b: &Study) -> Vec<FieldChange> {
         push_f64(&mut out, "chem.rtol", a.chem.rtol, b.chem.rtol);
         push_f64(&mut out, "chem.atol", a.chem.atol, b.chem.atol);
         push_f64(&mut out, "chem.ign_rise", a.chem.ign_rise, b.chem.ign_rise);
-        push_change(&mut out, "chem.flame_transport", a.chem.flame_transport.name().into(), b.chem.flame_transport.name().into());
+        push_change(
+            &mut out,
+            "chem.flame_transport",
+            a.chem.flame_transport.name().into(),
+            b.chem.flame_transport.name().into(),
+        );
         push_f64(&mut out, "chem.flame_ratio", a.chem.flame_ratio, b.chem.flame_ratio);
         push_f64(&mut out, "chem.flame_slope", a.chem.flame_slope, b.chem.flame_slope);
         push_f64(&mut out, "chem.flame_curve", a.chem.flame_curve, b.chem.flame_curve);
@@ -649,10 +660,7 @@ fn diff_study(a: &Study, b: &Study) -> Vec<FieldChange> {
 
 fn geom_binding_label(p: &Project, c: &Component) -> Option<String> {
     let g = c.geom.as_ref()?;
-    let asset_name = p
-        .geometry(g.asset_id)
-        .map(|a| a.name.clone())
-        .unwrap_or_else(|| format!("#{}", g.asset_id));
+    let asset_name = p.geometry(g.asset_id).map(|a| a.name.clone()).unwrap_or_else(|| format!("#{}", g.asset_id));
     let mut s = asset_name;
     if let Some(reg) = &g.region {
         let _ = write!(s, " [region={reg}]");
@@ -795,8 +803,8 @@ fn diff_components(left: &Project, right: &Project) -> ComponentDiff {
         let ga = geom_binding_label(left, ca);
         let gb = geom_binding_label(right, cb);
         let geom_changed = (ga != gb).then_some((ga, gb));
-        let mag_regions_changed = (ca.mag_regions != cb.mag_regions)
-            .then_some((ca.mag_regions.is_some(), cb.mag_regions.is_some()));
+        let mag_regions_changed =
+            (ca.mag_regions != cb.mag_regions).then_some((ca.mag_regions.is_some(), cb.mag_regions.is_some()));
 
         if old_name.is_some()
             || kind_changed
@@ -831,20 +839,12 @@ fn diff_components(left: &Project, right: &Project) -> ComponentDiff {
 // -------------------------------------------------------------------------------------------------
 
 fn canonical_connections(p: &Project) -> BTreeSet<String> {
-    let comp_name = |id: u32| -> String {
-        p.comp(id)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| format!("#{id}"))
-    };
+    let comp_name = |id: u32| -> String { p.comp(id).map(|c| c.name.clone()).unwrap_or_else(|| format!("#{id}")) };
     let mut set = BTreeSet::new();
     for cn in &p.connections {
         let ea = format!("{}.{}", comp_name(cn.a.comp), cn.a.interface);
         let eb = format!("{}.{}", comp_name(cn.b.comp), cn.b.interface);
-        let key = if ea <= eb {
-            format!("{ea} — {eb}")
-        } else {
-            format!("{eb} — {ea}")
-        };
+        let key = if ea <= eb { format!("{ea} — {eb}") } else { format!("{eb} — {ea}") };
         set.insert(key);
     }
     set
@@ -868,11 +868,7 @@ fn diff_geometries(left: &[GeometryAsset], right: &[GeometryAsset]) -> GeometryD
     let mut pairs: Vec<(usize, usize)> = Vec::new();
 
     for (i, ga) in left.iter().enumerate() {
-        if let Some(j) = right
-            .iter()
-            .enumerate()
-            .position(|(j, gb)| !matched_right[j] && gb.name == ga.name)
-        {
+        if let Some(j) = right.iter().enumerate().position(|(j, gb)| !matched_right[j] && gb.name == ga.name) {
             matched_left[i] = true;
             matched_right[j] = true;
             pairs.push((i, j));
@@ -882,11 +878,7 @@ fn diff_geometries(left: &[GeometryAsset], right: &[GeometryAsset]) -> GeometryD
         if matched_left[i] {
             continue;
         }
-        if let Some(j) = right
-            .iter()
-            .enumerate()
-            .position(|(j, gb)| !matched_right[j] && gb.id == ga.id)
-        {
+        if let Some(j) = right.iter().enumerate().position(|(j, gb)| !matched_right[j] && gb.id == ga.id) {
             matched_left[i] = true;
             matched_right[j] = true;
             pairs.push((i, j));
@@ -979,18 +971,10 @@ fn diff_geometries(left: &[GeometryAsset], right: &[GeometryAsset]) -> GeometryD
 fn diff_cases(a: &CaseSetup, b: &CaseSetup) -> CaseSetupDiff {
     let mut out = CaseSetupDiff::default();
 
-    let a_names: BTreeMap<&str, (usize, bool)> = a
-        .cases
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.name.as_str(), (i, c.active)))
-        .collect();
-    let b_names: BTreeMap<&str, (usize, bool)> = b
-        .cases
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.name.as_str(), (i, c.active)))
-        .collect();
+    let a_names: BTreeMap<&str, (usize, bool)> =
+        a.cases.iter().enumerate().map(|(i, c)| (c.name.as_str(), (i, c.active))).collect();
+    let b_names: BTreeMap<&str, (usize, bool)> =
+        b.cases.iter().enumerate().map(|(i, c)| (c.name.as_str(), (i, c.active))).collect();
 
     for c in &b.cases {
         if !a_names.contains_key(c.name.as_str()) {
@@ -1041,21 +1025,15 @@ fn diff_cases(a: &CaseSetup, b: &CaseSetup) -> CaseSetupDiff {
                     }
                 }
                 if unit_changed.is_some() || !value_changes.is_empty() {
-                    out.param_changes.push(CaseParamChange {
-                        name: (*name).to_string(),
-                        unit_changed,
-                        value_changes,
-                    });
+                    out.param_changes.push(CaseParamChange { name: (*name).to_string(), unit_changed, value_changes });
                 }
             }
         }
     }
 
     // Choice case parameters
-    let a_choices: BTreeMap<&str, &ChoiceCaseParam> =
-        a.choice_params.iter().map(|p| (p.name.as_str(), p)).collect();
-    let b_choices: BTreeMap<&str, &ChoiceCaseParam> =
-        b.choice_params.iter().map(|p| (p.name.as_str(), p)).collect();
+    let a_choices: BTreeMap<&str, &ChoiceCaseParam> = a.choice_params.iter().map(|p| (p.name.as_str(), p)).collect();
+    let b_choices: BTreeMap<&str, &ChoiceCaseParam> = b.choice_params.iter().map(|p| (p.name.as_str(), p)).collect();
 
     for (name, _) in &b_choices {
         if !a_choices.contains_key(name) {
@@ -1098,13 +1076,24 @@ fn diff_cases(a: &CaseSetup, b: &CaseSetup) -> CaseSetupDiff {
 // Result KPI diff
 // -------------------------------------------------------------------------------------------------
 
+/// Returns `true` for non-deterministic host wall-clock timing channels (such as
+/// `Solver | wall time per step`, `Solver | real-time factor`, and `energy_probe` wall-clock
+/// diagnostics) that depend on machine load and are reported as informational timing deltas
+/// rather than KPI regressions.
+fn is_wall_clock_channel(_comp: &str, name: &str) -> bool {
+    matches!(name, "wall time per step" | "real-time factor" | "real-time factor (wall time / simulated time)")
+}
+
+fn is_wall_clock_label(label: &str) -> bool {
+    label.split_once(" | ").is_some_and(|(comp, name)| is_wall_clock_channel(comp, name))
+}
+
 /// Evaluates whether two scalar KPIs exceed `(rel_tol, abs_tol)`, returning `(abs_diff, rel_diff, regression)`.
 fn eval_kpi_delta(before: f64, after: f64, opts: DiffOptions) -> (f64, Option<f64>, bool) {
     if !before.is_finite() || !after.is_finite() {
         let same_nan = before.is_nan() && after.is_nan();
-        let same_inf = before.is_infinite()
-            && after.is_infinite()
-            && before.is_sign_positive() == after.is_sign_positive();
+        let same_inf =
+            before.is_infinite() && after.is_infinite() && before.is_sign_positive() == after.is_sign_positive();
         let reg = !(same_nan || same_inf);
         return ((after - before).abs(), None, reg);
     }
@@ -1221,6 +1210,7 @@ fn diff_case_result(a: &CaseResult, b: &CaseResult, opts: DiffOptions) -> CaseKp
                     .into_iter()
                     .flatten()
                     .fold(None, |acc: Option<f64>, x| Some(acc.map_or(x, |m| m.max(x))));
+                let timing_only = is_wall_clock_channel(&k.0, &k.1);
                 channels.push(ChannelKpiDelta {
                     label: format!("{} | {}", k.0, k.1),
                     unit: (*unit_b).to_string(),
@@ -1232,7 +1222,7 @@ fn diff_case_result(a: &CaseResult, b: &CaseResult, opts: DiffOptions) -> CaseKp
                     max_before: mxa,
                     max_after: mxb,
                     max_rel_diff,
-                    regression: reg_fin || reg_min || reg_max,
+                    regression: !timing_only && (reg_fin || reg_min || reg_max),
                 });
             }
         } else {
@@ -1343,10 +1333,7 @@ fn diff_results(left: &[CaseResult], right: &[CaseResult], opts: DiffOptions) ->
 
     // Pass 1: match by case_name
     for (i, ra) in left.iter().enumerate() {
-        if let Some(j) = right
-            .iter()
-            .enumerate()
-            .position(|(j, rb)| !matched_right[j] && rb.case_name == ra.case_name)
+        if let Some(j) = right.iter().enumerate().position(|(j, rb)| !matched_right[j] && rb.case_name == ra.case_name)
         {
             matched_left[i] = true;
             matched_right[j] = true;
@@ -1358,29 +1345,17 @@ fn diff_results(left: &[CaseResult], right: &[CaseResult], opts: DiffOptions) ->
         if matched_left[i] {
             continue;
         }
-        if let Some(j) = right
-            .iter()
-            .enumerate()
-            .position(|(j, rb)| !matched_right[j] && rb.case == ra.case)
-        {
+        if let Some(j) = right.iter().enumerate().position(|(j, rb)| !matched_right[j] && rb.case == ra.case) {
             matched_left[i] = true;
             matched_right[j] = true;
             pairs.push((i, j));
         }
     }
 
-    let removed_cases: Vec<String> = left
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !matched_left[*i])
-        .map(|(_, r)| r.case_name.clone())
-        .collect();
-    let added_cases: Vec<String> = right
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| !matched_right[*j])
-        .map(|(_, r)| r.case_name.clone())
-        .collect();
+    let removed_cases: Vec<String> =
+        left.iter().enumerate().filter(|(i, _)| !matched_left[*i]).map(|(_, r)| r.case_name.clone()).collect();
+    let added_cases: Vec<String> =
+        right.iter().enumerate().filter(|(j, _)| !matched_right[*j]).map(|(_, r)| r.case_name.clone()).collect();
 
     let mut cases = Vec::with_capacity(pairs.len());
     let mut regression_count = 0usize;
@@ -1461,11 +1436,7 @@ pub fn format_text(diff: &ModelDiff) -> String {
             let _ = writeln!(out, "  - {} [{}] (id={})", c.name, c.kind, c.id);
         }
         for c in &diff.components.modified {
-            let rename_s = c
-                .old_name
-                .as_deref()
-                .map(|old| format!(" (renamed from '{old}')"))
-                .unwrap_or_default();
+            let rename_s = c.old_name.as_deref().map(|old| format!(" (renamed from '{old}')")).unwrap_or_default();
             let kind_s = if c.kind_before != c.kind_after {
                 format!(" [kind: {} -> {}]", c.kind_before, c.kind_after)
             } else {
@@ -1534,11 +1505,7 @@ pub fn format_text(diff: &ModelDiff) -> String {
             let _ = writeln!(out, "  - {g}");
         }
         for g in &diff.geometries.modified {
-            let ren = g
-                .old_name
-                .as_deref()
-                .map(|o| format!(" (renamed from '{o}')"))
-                .unwrap_or_default();
+            let ren = g.old_name.as_deref().map(|o| format!(" (renamed from '{o}')")).unwrap_or_default();
             let _ = writeln!(out, "  ~ {}{ren}", g.name);
             for ch in &g.changes {
                 let _ = writeln!(out, "      .{:<16} {} -> {}", ch.field, ch.before, ch.after);
@@ -1587,11 +1554,7 @@ pub fn format_text(diff: &ModelDiff) -> String {
     }
 
     if let Some(res) = &diff.results {
-        let _ = writeln!(
-            out,
-            "\n-- Results & KPI Comparison ({} regression(s)) --",
-            res.regression_count
-        );
+        let _ = writeln!(out, "\n-- Results & KPI Comparison ({} regression(s)) --", res.regression_count);
         for c in &res.added_cases {
             let _ = writeln!(out, "  + result case '{c}'");
         }
@@ -1611,11 +1574,7 @@ pub fn format_text(diff: &ModelDiff) -> String {
             );
             if c.error_before != c.error_after {
                 let flag = if c.error_regression { " [REGRESSION]" } else { "" };
-                let _ = writeln!(
-                    out,
-                    "    error: {:?} -> {:?}{flag}",
-                    c.error_before, c.error_after
-                );
+                let _ = writeln!(out, "    error: {:?} -> {:?}{flag}", c.error_before, c.error_after);
             }
             if !c.metrics.is_empty() {
                 let _ = writeln!(out, "    Metrics:");
@@ -1676,14 +1635,15 @@ pub fn format_text(diff: &ModelDiff) -> String {
                     })
                     .collect();
                 let unchanged = c.channels.len().saturating_sub(changed_or_reg.len());
-                let _ = writeln!(
-                    out,
-                    "    Channels ({} compared, {} unchanged):",
-                    c.channels.len(),
-                    unchanged
-                );
+                let _ = writeln!(out, "    Channels ({} compared, {} unchanged):", c.channels.len(), unchanged);
                 for ch in changed_or_reg {
-                    let flag = if ch.regression { "REGRESS" } else { "OK" };
+                    let flag = if ch.regression {
+                        "REGRESS"
+                    } else if is_wall_clock_label(&ch.label) {
+                        "INFO"
+                    } else {
+                        "OK"
+                    };
                     let _ = writeln!(
                         out,
                         "      [{flag:<7}] {:<34} final {} -> {} {} | range [{}, {}] -> [{}, {}] (max rel {})",
@@ -1753,13 +1713,7 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
         let _ = writeln!(out, "| Field | Baseline | Candidate |");
         let _ = writeln!(out, "|---|---|---|");
         for f in &diff.metadata {
-            let _ = writeln!(
-                out,
-                "| `{}` | {} | {} |",
-                md_escape(&f.field),
-                md_escape(&f.before),
-                md_escape(&f.after)
-            );
+            let _ = writeln!(out, "| `{}` | {} | {} |", md_escape(&f.field), md_escape(&f.before), md_escape(&f.after));
         }
     }
 
@@ -1768,13 +1722,8 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
         let _ = writeln!(out, "| Parameter | Baseline | Candidate |");
         let _ = writeln!(out, "|---|---|---|");
         for f in &diff.study {
-            let _ = writeln!(
-                out,
-                "| `{}` | `{}` | `{}` |",
-                md_escape(&f.field),
-                md_escape(&f.before),
-                md_escape(&f.after)
-            );
+            let _ =
+                writeln!(out, "| `{}` | `{}` | `{}` |", md_escape(&f.field), md_escape(&f.before), md_escape(&f.after));
         }
     }
 
@@ -1864,11 +1813,8 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
                     );
                 }
                 if let Some((ma, mb)) = c.mag_regions_changed {
-                    let _ = writeln!(
-                        out,
-                        "| `{}` | _(mag_regions)_ | `{ma}` | `{mb}` | modified |",
-                        md_escape(&c.name)
-                    );
+                    let _ =
+                        writeln!(out, "| `{}` | _(mag_regions)_ | `{ma}` | `{mb}` | modified |", md_escape(&c.name));
                 }
             }
         }
@@ -1909,7 +1855,13 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
         }
         for g in &diff.geometries.modified {
             if let Some(old) = &g.old_name {
-                let _ = writeln!(out, "| `{}` | _(renamed)_ | `{}` | `{}` |", md_escape(&g.name), md_escape(old), md_escape(&g.name));
+                let _ = writeln!(
+                    out,
+                    "| `{}` | _(renamed)_ | `{}` | `{}` |",
+                    md_escape(&g.name),
+                    md_escape(old),
+                    md_escape(&g.name)
+                );
             }
             for ch in &g.changes {
                 let _ = writeln!(
@@ -1945,10 +1897,23 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
         }
         for p in &diff.cases.param_changes {
             if let Some((ua, ub)) = &p.unit_changed {
-                let _ = writeln!(out, "| Param `[{}]` | unit | `{}` | `{}` |", md_escape(&p.name), md_escape(ua), md_escape(ub));
+                let _ = writeln!(
+                    out,
+                    "| Param `[{}]` | unit | `{}` | `{}` |",
+                    md_escape(&p.name),
+                    md_escape(ua),
+                    md_escape(ub)
+                );
             }
             for vc in &p.value_changes {
-                let _ = writeln!(out, "| Param `[{}]` | `{}` | `{}` | `{}` |", md_escape(&p.name), md_escape(&vc.field), md_escape(&vc.before), md_escape(&vc.after));
+                let _ = writeln!(
+                    out,
+                    "| Param `[{}]` | `{}` | `{}` | `{}` |",
+                    md_escape(&p.name),
+                    md_escape(&vc.field),
+                    md_escape(&vc.before),
+                    md_escape(&vc.after)
+                );
             }
         }
         for p in &diff.cases.added_choice_params {
@@ -1959,17 +1924,20 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
         }
         for p in &diff.cases.choice_param_changes {
             for vc in &p.value_changes {
-                let _ = writeln!(out, "| Choice `[{}]` | `{}` | `{}` | `{}` |", md_escape(&p.name), md_escape(&vc.field), md_escape(&vc.before), md_escape(&vc.after));
+                let _ = writeln!(
+                    out,
+                    "| Choice `[{}]` | `{}` | `{}` | `{}` |",
+                    md_escape(&p.name),
+                    md_escape(&vc.field),
+                    md_escape(&vc.before),
+                    md_escape(&vc.after)
+                );
             }
         }
     }
 
     if let Some(res) = &diff.results {
-        let _ = writeln!(
-            out,
-            "\n### Results & KPI Deltas ({} regression(s))\n",
-            res.regression_count
-        );
+        let _ = writeln!(out, "\n### Results & KPI Deltas ({} regression(s))\n", res.regression_count);
         for c in &res.cases {
             let _ = writeln!(
                 out,
@@ -1982,11 +1950,7 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
             );
             if c.error_before != c.error_after {
                 let tag = if c.error_regression { "**REGRESSION**" } else { "changed" };
-                let _ = writeln!(
-                    out,
-                    "- **Run error ({tag}):** `{:?}` -> `{:?}`\n",
-                    c.error_before, c.error_after
-                );
+                let _ = writeln!(out, "- **Run error ({tag}):** `{:?}` -> `{:?}`\n", c.error_before, c.error_after);
             }
             if !c.metrics.is_empty() || !c.modes.is_empty() {
                 let _ = writeln!(out, "| Kind | KPI | Unit | Baseline | Candidate | Rel Diff | Status |");
@@ -2049,10 +2013,17 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
                 })
                 .collect();
             if !shown_ch.is_empty() {
-                let _ = writeln!(out, "| Channel | Unit | Final (Base -> Cand) | Min -> Max (Cand) | Max Rel | Status |");
+                let _ =
+                    writeln!(out, "| Channel | Unit | Final (Base -> Cand) | Min -> Max (Cand) | Max Rel | Status |");
                 let _ = writeln!(out, "|---|---|---|---|---:|---|");
                 for ch in shown_ch {
-                    let st = if ch.regression { "REGRESS" } else { "OK" };
+                    let st = if ch.regression {
+                        "REGRESS"
+                    } else if is_wall_clock_label(&ch.label) {
+                        "INFO"
+                    } else {
+                        "OK"
+                    };
                     let _ = writeln!(
                         out,
                         "| `{}` | {} | {} -> {} | [{}, {}] | {} | {} |",
@@ -2107,11 +2078,7 @@ mod tests {
         let p = Project::default();
         let mut r = crate::run::empty_result(&p, 0);
         r.case_name = case_name.into();
-        r.channels = vec![ChannelMeta {
-            comp: "C1".into(),
-            name: "voltage".into(),
-            unit: "V".into(),
-        }];
+        r.channels = vec![ChannelMeta { comp: "C1".into(), name: "voltage".into(), unit: "V".into() }];
         r.time = vec![0.0, 1e-3, 5e-3];
         r.data = vec![vec![0.0, 0.632 * v_final, v_final]];
         r.modes = vec![Mode { freq: f1, damping: 0.01, eff_mass: [0.0; 3], frames: vec![] }];
@@ -2193,10 +2160,8 @@ mod tests {
             description: String::new(),
             values: vec![1000.0],
         }];
-        b.cases.cases = vec![
-            Case { name: "Nominal".into(), active: true },
-            Case { name: "HighR".into(), active: true },
-        ];
+        b.cases.cases =
+            vec![Case { name: "Nominal".into(), active: true }, Case { name: "HighR".into(), active: true }];
         b.cases.params = vec![CaseParam {
             name: "R_val".into(),
             unit: "Ohm".into(),
@@ -2233,5 +2198,50 @@ mod tests {
         assert!(md.contains("FAIL (4 regression(s))"));
         let json = serde_json::to_string_pretty(&d_bad).expect("json serialize");
         assert!(json.contains("\"regression_count\": 4"));
+    }
+
+    #[test]
+    fn wall_clock_solver_channels_are_informational_and_do_not_trigger_regressions() {
+        let p = sample_project();
+        let mut ra = dummy_result("Case 1", 5.0, 10.0, 13.2, 2.84);
+        let mut rb = dummy_result("Case 1", 5.0, 10.0, 13.2, 2.84);
+
+        for (r, dt_wall, rtf, probe_rtf) in [(&mut ra, 1.0e-4, 0.25, 0.25), (&mut rb, 5.0e-4, 1.50, 1.50)] {
+            r.channels.push(ChannelMeta { comp: "Solver".into(), name: "wall time per step".into(), unit: "s".into() });
+            r.data.push(vec![dt_wall, dt_wall * 1.1, dt_wall]);
+            r.channels.push(ChannelMeta { comp: "Solver".into(), name: "real-time factor".into(), unit: "-".into() });
+            r.data.push(vec![rtf, rtf * 1.1, rtf]);
+            r.channels.push(ChannelMeta {
+                comp: "Energy Monitor".into(),
+                name: "real-time factor (wall time / simulated time)".into(),
+                unit: "-".into(),
+            });
+            r.data.push(vec![probe_rtf, probe_rtf * 1.1, probe_rtf]);
+        }
+
+        let d_same_phys =
+            diff_full("base.ompr", &p, &[ra.clone()], "cand.ompr", &p, &[rb.clone()], DiffOptions::default());
+        assert_eq!(d_same_phys.regression_count(), 0);
+        assert!(!d_same_phys.has_regressions());
+        assert!(
+            d_same_phys.is_empty(),
+            "wall-clock-only diffs should report empty semantic diff:\n{}",
+            format_text(&d_same_phys)
+        );
+        let case_diff = &d_same_phys.results.as_ref().unwrap().cases[0];
+        assert!(case_diff.channels.iter().any(|c| c.label == "Solver | wall time per step" && !c.regression));
+        assert!(case_diff.channels.iter().any(|c| c.label == "Solver | real-time factor" && !c.regression));
+
+        // When a real physics channel regresses alongside timing jitter, only the physics channel counts.
+        rb.data[0] = vec![0.0, 0.632 * 5.25, 5.25];
+        let d_phys_reg = diff_full("base.ompr", &p, &[ra], "cand_reg.ompr", &p, &[rb], DiffOptions::default());
+        assert_eq!(d_phys_reg.regression_count(), 1);
+        let txt = format_text(&d_phys_reg);
+        assert!(txt.contains("[INFO   ] Solver | wall time per step"), "{txt}");
+        assert!(txt.contains("[INFO   ] Solver | real-time factor"), "{txt}");
+        assert!(txt.contains("[REGRESS] C1 | voltage"), "{txt}");
+        let md = format_markdown(&d_phys_reg);
+        assert!(md.contains("FAIL (1 regression(s))"), "{md}");
+        assert!(md.contains("| `Solver \\| wall time per step` |"), "{md}");
     }
 }

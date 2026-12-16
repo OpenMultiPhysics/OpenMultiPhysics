@@ -78,9 +78,75 @@ pub const PHYS_THERMAL: Icon = Icon("phys_thermal");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    HOME, SAVE, PLUS, CLOSE, WIN_MIN, WIN_MAX, WIN_RESTORE, PLAY, PAUSE, STOP, SETTINGS, SLIDERS, WARNING, ERROR, CHECK, INFO, HELP, TRASH, FOLDER_OPEN, IMPORT, EXPORT, BOOK, CHART, COPY, COPY_CHECK, RELOAD, RESET, UNDO, REDO, SEARCH,
-    CHEVRON_UP, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, POP_OUT, CUBE, GEOM, EDIT, LINK, BUSY, FIT, EYE, EYE_OFF, FILTER, PIN, SUN, MOON, MAXIMIZE, ASSISTANT, CHAT, LIBRARY, MAP, CASES, SEND, BRUSH, ARROW_UP, MINUS, MENU, DOT, VEHICLE,
-    Icon("component"), PHYS_ACOUSTICS, PHYS_CHEMISTRY, PHYS_ELECTRIC, PHYS_CFD, PHYS_FLUIDS, PHYS_MAGNETIC, PHYS_MECHANICS, PHYS_THERMAL,
+    HOME,
+    SAVE,
+    PLUS,
+    CLOSE,
+    WIN_MIN,
+    WIN_MAX,
+    WIN_RESTORE,
+    PLAY,
+    PAUSE,
+    STOP,
+    SETTINGS,
+    SLIDERS,
+    WARNING,
+    ERROR,
+    CHECK,
+    INFO,
+    HELP,
+    TRASH,
+    FOLDER_OPEN,
+    IMPORT,
+    EXPORT,
+    BOOK,
+    CHART,
+    COPY,
+    COPY_CHECK,
+    RELOAD,
+    RESET,
+    UNDO,
+    REDO,
+    SEARCH,
+    CHEVRON_UP,
+    CHEVRON_DOWN,
+    CHEVRON_LEFT,
+    CHEVRON_RIGHT,
+    POP_OUT,
+    CUBE,
+    GEOM,
+    EDIT,
+    LINK,
+    BUSY,
+    FIT,
+    EYE,
+    EYE_OFF,
+    FILTER,
+    PIN,
+    SUN,
+    MOON,
+    MAXIMIZE,
+    ASSISTANT,
+    CHAT,
+    LIBRARY,
+    MAP,
+    CASES,
+    SEND,
+    BRUSH,
+    ARROW_UP,
+    MINUS,
+    MENU,
+    DOT,
+    VEHICLE,
+    Icon("component"),
+    PHYS_ACOUSTICS,
+    PHYS_CHEMISTRY,
+    PHYS_ELECTRIC,
+    PHYS_CFD,
+    PHYS_FLUIDS,
+    PHYS_MAGNETIC,
+    PHYS_MECHANICS,
+    PHYS_THERMAL,
 ];
 
 /// Draws icon `name` if this module owns it.
@@ -92,7 +158,17 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.poly(&[[10.0, 20.0], [10.0, 14.5], [14.0, 14.5], [14.0, 20.0]]);
         }
         "save" => {
-            p.poly(&[[4.0, 6.0], [4.0, 18.0], [6.0, 20.0], [18.0, 20.0], [20.0, 18.0], [20.0, 8.0], [16.0, 4.0], [6.0, 4.0], [4.0, 6.0]]);
+            p.poly(&[
+                [4.0, 6.0],
+                [4.0, 18.0],
+                [6.0, 20.0],
+                [18.0, 20.0],
+                [20.0, 18.0],
+                [20.0, 8.0],
+                [16.0, 4.0],
+                [6.0, 4.0],
+                [4.0, 6.0],
+            ]);
             p.poly(&[[8.0, 4.0], [8.0, 8.5], [15.0, 8.5], [15.0, 4.0]]);
             p.rect(7.5, 13.0, 16.5, 20.0, 1.0);
         }
@@ -189,11 +265,29 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         "copy" => {
             p.rect(9.0, 9.0, 20.0, 20.0, 2.5);
-            p.poly(&[[9.0, 15.0], [6.0, 15.0], [4.0, 13.0], [4.0, 6.0], [6.0, 4.0], [13.0, 4.0], [15.0, 6.0], [15.0, 9.0]]);
+            p.poly(&[
+                [9.0, 15.0],
+                [6.0, 15.0],
+                [4.0, 13.0],
+                [4.0, 6.0],
+                [6.0, 4.0],
+                [13.0, 4.0],
+                [15.0, 6.0],
+                [15.0, 9.0],
+            ]);
         }
         "copy_check" => {
             p.rect(8.5, 8.5, 20.0, 20.0, 2.0);
-            p.poly(&[[8.5, 15.0], [6.0, 15.0], [4.0, 13.0], [4.0, 6.0], [6.0, 4.0], [13.0, 4.0], [15.0, 6.0], [15.0, 8.5]]);
+            p.poly(&[
+                [8.5, 15.0],
+                [6.0, 15.0],
+                [4.0, 13.0],
+                [4.0, 6.0],
+                [6.0, 4.0],
+                [13.0, 4.0],
+                [15.0, 6.0],
+                [15.0, 8.5],
+            ]);
             p.poly(&[[11.3, 14.5], [13.4, 16.6], [17.3, 12.2]]);
         }
         "reload" => {
@@ -225,7 +319,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         "chevron_left" => p.poly(&[[15.0, 6.0], [9.0, 12.0], [15.0, 18.0]]),
         "chevron_right" => p.poly(&[[9.0, 6.0], [15.0, 12.0], [9.0, 18.0]]),
         "pop_out" => {
-            p.poly(&[[10.5, 5.0], [6.0, 5.0], [5.0, 6.0], [5.0, 18.0], [6.0, 19.0], [18.0, 19.0], [19.0, 18.0], [19.0, 13.5]]);
+            p.poly(&[
+                [10.5, 5.0],
+                [6.0, 5.0],
+                [5.0, 6.0],
+                [5.0, 18.0],
+                [6.0, 19.0],
+                [18.0, 19.0],
+                [19.0, 18.0],
+                [19.0, 13.5],
+            ]);
             p.line([11.0, 13.0], [20.0, 4.0]);
             p.poly(&[[14.5, 4.0], [20.0, 4.0], [20.0, 9.5]]);
         }
@@ -309,7 +412,18 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([9.5, 17.0], [14.5, 17.0]);
         }
         "chat" => {
-            p.closed(&[[6.0, 4.5], [18.0, 4.5], [20.0, 6.5], [20.0, 14.5], [18.0, 16.5], [10.5, 16.5], [6.0, 20.5], [6.0, 16.5], [4.0, 14.5], [4.0, 6.5]]);
+            p.closed(&[
+                [6.0, 4.5],
+                [18.0, 4.5],
+                [20.0, 6.5],
+                [20.0, 14.5],
+                [18.0, 16.5],
+                [10.5, 16.5],
+                [6.0, 20.5],
+                [6.0, 16.5],
+                [4.0, 14.5],
+                [4.0, 6.5],
+            ]);
             p.thin(|p| {
                 p.line([8.0, 9.0], [16.0, 9.0]);
                 p.line([8.0, 12.0], [13.0, 12.0]);
@@ -321,7 +435,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.closed(&[[16.5, 6.5], [19.5, 5.5], [22.0, 18.5], [18.5, 19.5]]);
         }
         "map" => {
-            p.closed(&[[3.0, 6.0], [9.0, 4.0], [15.0, 6.0], [21.0, 4.0], [21.0, 18.0], [15.0, 20.0], [9.0, 18.0], [3.0, 20.0]]);
+            p.closed(&[
+                [3.0, 6.0],
+                [9.0, 4.0],
+                [15.0, 6.0],
+                [21.0, 4.0],
+                [21.0, 18.0],
+                [15.0, 20.0],
+                [9.0, 18.0],
+                [3.0, 20.0],
+            ]);
             p.line([9.0, 4.0], [9.0, 18.0]);
             p.line([15.0, 6.0], [15.0, 20.0]);
         }
@@ -354,7 +477,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.arc([12.5, 12.0], 8.5, -48.0, 48.0);
         }
         "phys_chemistry" => {
-            p.poly(&[[9.5, 3.5], [9.5, 10.0], [4.5, 18.5], [5.5, 20.5], [18.5, 20.5], [19.5, 18.5], [14.5, 10.0], [14.5, 3.5]]);
+            p.poly(&[
+                [9.5, 3.5],
+                [9.5, 10.0],
+                [4.5, 18.5],
+                [5.5, 20.5],
+                [18.5, 20.5],
+                [19.5, 18.5],
+                [14.5, 10.0],
+                [14.5, 3.5],
+            ]);
             p.line([8.0, 3.5], [16.0, 3.5]);
             p.thin(|p| p.line([7.5, 15.0], [16.5, 15.0]));
         }

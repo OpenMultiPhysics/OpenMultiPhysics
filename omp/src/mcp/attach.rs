@@ -34,16 +34,21 @@ impl std::fmt::Debug for Image {
 impl Image {
     /// From straight (not premultiplied) RGBA pixels, row by row.
     pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>) -> Result<Image, String> {
-        let img = RgbaImage::from_raw(width as u32, height as u32, rgba).ok_or("the pasted image has an unexpected pixel format")?;
+        let img = RgbaImage::from_raw(width as u32, height as u32, rgba)
+            .ok_or("the pasted image has an unexpected pixel format")?;
         encode(img)
     }
 
     /// From the bytes of a PNG or JPEG file.
     pub fn from_file_bytes(bytes: &[u8]) -> Result<Image, String> {
-        let img = image::load_from_memory(bytes).map_err(|e| format!("cannot read the image ({e}); PNG and JPEG files are supported"))?;
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| format!("cannot read the image ({e}); PNG and JPEG files are supported"))?;
         let (w, h) = (img.width(), img.height());
         // a PNG that is small enough already is sent as it is; anything else is re-encoded
-        if w.max(h) <= MAX_EDGE && bytes.len() <= MAX_BYTES && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if w.max(h) <= MAX_EDGE
+            && bytes.len() <= MAX_BYTES
+            && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        {
             return Ok(Image { mime: "image/png", data: Arc::new(bytes.to_vec()), width: w, height: h });
         }
         encode(img.to_rgba8())
@@ -87,7 +92,8 @@ fn is_saved_name(n: &str) -> bool {
 
 /// A file name with only letters, digits and `.-_`, at most 80 characters (the extension is kept).
 fn safe_name(name: &str) -> String {
-    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    let safe: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
     if safe.len() <= 80 {
         return safe;
     }
@@ -104,7 +110,13 @@ pub fn save_bytes(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String
     if let Ok(rd) = std::fs::read_dir(dir) {
         let old = std::time::Duration::from_secs(7 * 24 * 3600);
         for e in rd.flatten() {
-            if is_saved_name(&e.file_name().to_string_lossy()) && e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > old) {
+            if is_saved_name(&e.file_name().to_string_lossy())
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > old)
+            {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -112,7 +124,8 @@ pub fn save_bytes(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     // a counter keeps the names of several files of one message apart
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let path = dir.join(format!("{stamp}-{}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), safe_name(name)));
+    let path =
+        dir.join(format!("{stamp}-{}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), safe_name(name)));
     std::fs::write(&path, data).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -194,16 +207,14 @@ fn mime_of(ext: &str) -> &'static str {
         "obj" => "model/obj",
         "3mf" => "model/3mf",
         "usda" | "usdc" | "usdz" => "model/vnd.usd",
-        "txt" | "log" | "rs" | "py" | "cpp" | "cc" | "c" | "h" | "hpp" | "js" | "ts" | "m" | "tex" | "ini" | "cfg" | "sh" | "cmake" => "text/plain",
+        "txt" | "log" | "rs" | "py" | "cpp" | "cc" | "c" | "h" | "hpp" | "js" | "ts" | "m" | "tex" | "ini" | "cfg"
+        | "sh" | "cmake" => "text/plain",
         _ => "application/octet-stream",
     }
 }
 
 fn is_cad_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "urdf" | "mjcf" | "usda" | "usdc" | "usdz"
-    )
+    matches!(ext, "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "urdf" | "mjcf" | "usda" | "usdc" | "usdz")
 }
 
 fn is_mesh_ext(ext: &str) -> bool {
@@ -349,11 +360,7 @@ fn inspect_cad_or_mesh_header(ext: &str, data: &[u8]) -> String {
         "bdf" => {
             let up = head.to_ascii_uppercase();
             let has_bc = up.contains("SPC") || up.contains("FORCE") || up.contains("PLOAD");
-            if has_bc {
-                "Nastran bulk data deck (mesh + SPC/FORCE)".into()
-            } else {
-                "Nastran bulk data mesh".into()
-            }
+            if has_bc { "Nastran bulk data deck (mesh + SPC/FORCE)".into() } else { "Nastran bulk data mesh".into() }
         }
         "vtu" => "VTK UnstructuredGrid (.vtu)".into(),
         _ => format!("{ext} file"),
@@ -369,7 +376,9 @@ fn is_text(data: &[u8]) -> bool {
 }
 
 fn looks_like_model(data: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(data).ok().is_some_and(|v| v["components"].is_array() && v["connections"].is_array())
+    serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .is_some_and(|v| v["components"].is_array() && v["connections"].is_array())
 }
 
 impl File {
@@ -381,7 +390,11 @@ impl File {
     /// Like [`File::new`], saving model attachments inside `dir`.
     pub fn new_in(name: &str, data: Vec<u8>, dir: &Path) -> Result<File, String> {
         if data.len() as u64 > MAX_FILE_BYTES {
-            return Err(format!("{name} is {}, over the {} limit for an attached file", fmt_size(data.len() as u64), fmt_size(MAX_FILE_BYTES)));
+            return Err(format!(
+                "{name} is {}, over the {} limit for an attached file",
+                fmt_size(data.len() as u64),
+                fmt_size(MAX_FILE_BYTES)
+            ));
         }
         let ext = ext_of(name);
         let kind = if ext == "ompr" {
@@ -398,7 +411,13 @@ impl File {
             FileKind::Binary
         };
         let mime = (if kind == FileKind::Pdf { "application/pdf" } else { mime_of(&ext) }).to_string();
-        let f = File { name: name.to_string(), mime, data: Arc::new(data), kind, saved: Arc::new(std::sync::Mutex::new(None)) };
+        let f = File {
+            name: name.to_string(),
+            mime,
+            data: Arc::new(data),
+            kind,
+            saved: Arc::new(std::sync::Mutex::new(None)),
+        };
         if matches!(kind, FileKind::Model | FileKind::Cad | FileKind::Mesh) {
             f.save(dir)?;
         }
@@ -423,7 +442,12 @@ impl File {
         while !full.is_char_boundary(cut) {
             cut -= 1;
         }
-        Some(format!("{}\n[truncated: the first {} of {} are shown]", &full[..cut], fmt_size(cut as u64), fmt_size(full.len() as u64)))
+        Some(format!(
+            "{}\n[truncated: the first {} of {} are shown]",
+            &full[..cut],
+            fmt_size(cut as u64),
+            fmt_size(full.len() as u64)
+        ))
     }
 
     /// The file as plain text for a model: a text file wrapped with its name, and for the other
@@ -440,33 +464,59 @@ impl File {
         let name = clean_name(&self.name);
         let ext = ext_of(&self.name);
         match self.kind {
-            FileKind::Text => format!("<file name=\"{name}\">\n{}\n</file>", self.text().unwrap_or_default().replace("</file", "<\\/file")),
+            FileKind::Text => format!(
+                "<file name=\"{name}\">\n{}\n</file>",
+                self.text().unwrap_or_default().replace("</file", "<\\/file")
+            ),
             FileKind::Model => format!(
                 "[The user attached the OpenMultiPhysics model file \"{name}\" ({size}), saved at {}. It is not open in the app; if the user wants it opened or analysed, call open_model with that path (this replaces the open model).]",
-                self.save(dir).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(the copy could not be saved: {e})"))
+                self.save(dir)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|e| format!("(the copy could not be saved: {e})"))
             ),
             FileKind::Cad => {
                 let info = inspect_cad_or_mesh_header(&ext, &self.data);
-                let saved = self.save(dir).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(could not be saved: {e})"));
+                let saved = self
+                    .save(dir)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|e| format!("(could not be saved: {e})"));
                 let hint = match ext.as_str() {
-                    "urdf" | "mjcf" | "usda" => "Call import_robot(path=...) for a turnkey robot model or cad_import_assembly(path=...) to load into project.assemblies.",
-                    "step" | "stp" => "Call cad_import_assembly(path=...) to import into project.assemblies (preserving B-rep topology) or import_geometry(path=...) to create a GeometryAsset.",
-                    _ => "Call import_geometry(path=...) to import into a GeometryAsset (or cad_import_assembly(path=...) where supported).",
+                    "urdf" | "mjcf" | "usda" => {
+                        "Call import_robot(path=...) for a turnkey robot model or cad_import_assembly(path=...) to load into project.assemblies."
+                    }
+                    "step" | "stp" => {
+                        "Call cad_import_assembly(path=...) to import into project.assemblies (preserving B-rep topology) or import_geometry(path=...) to create a GeometryAsset."
+                    }
+                    _ => {
+                        "Call import_geometry(path=...) to import into a GeometryAsset (or cad_import_assembly(path=...) where supported)."
+                    }
                 };
                 format!("[The user attached the CAD file \"{name}\" ({info}, {size}), saved at {saved}. {hint}]")
             }
             FileKind::Mesh => {
                 let info = inspect_cad_or_mesh_header(&ext, &self.data);
-                let saved = self.save(dir).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("(could not be saved: {e})"));
+                let saved = self
+                    .save(dir)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|e| format!("(could not be saved: {e})"));
                 let hint = match ext.as_str() {
-                    "inp" | "bdf" => "Call import_geometry(path=...) to import the FE mesh (pass apply_deck=true and part=... to also apply supports, loads, and material from the deck).",
+                    "inp" | "bdf" => {
+                        "Call import_geometry(path=...) to import the FE mesh (pass apply_deck=true and part=... to also apply supports, loads, and material from the deck)."
+                    }
                     "msh" | "vtu" => "Call import_geometry(path=...) to import this volume mesh into a GeometryAsset.",
-                    _ => "Call cad_import_assembly(path=...) to import into project.assemblies or import_geometry(path=...) to import into a GeometryAsset.",
+                    _ => {
+                        "Call cad_import_assembly(path=...) to import into project.assemblies or import_geometry(path=...) to import into a GeometryAsset."
+                    }
                 };
                 format!("[The user attached the mesh file \"{name}\" ({info}, {size}), saved at {saved}. {hint}]")
             }
-            FileKind::Pdf => format!("[The user attached the PDF \"{name}\" ({size}); this model cannot read PDF files, so its contents were not sent. Ask the user to paste the relevant text.]"),
-            FileKind::Binary => format!("[The user attached the file \"{name}\" ({}, {size}); its contents could not be sent because the file type cannot be read as text.]", self.mime),
+            FileKind::Pdf => format!(
+                "[The user attached the PDF \"{name}\" ({size}); this model cannot read PDF files, so its contents were not sent. Ask the user to paste the relevant text.]"
+            ),
+            FileKind::Binary => format!(
+                "[The user attached the file \"{name}\" ({}, {size}); its contents could not be sent because the file type cannot be read as text.]",
+                self.mime
+            ),
         }
     }
 
@@ -489,7 +539,8 @@ impl File {
 
 /// A file name for the prompt: no control characters, quotes or angle brackets, at most 100 characters.
 pub fn clean_name(name: &str) -> String {
-    let n: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '<' | '>' | '`')).take(100).collect();
+    let n: String =
+        name.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '<' | '>' | '`')).take(100).collect();
     if n.trim().is_empty() { "file".into() } else { n }
 }
 
@@ -526,7 +577,11 @@ impl Attachment {
             return Err(format!("{name} is a folder; attach files"));
         }
         let len = meta.len();
-        let cap = if matches!(ext_of(&name).as_str(), "png" | "jpg" | "jpeg") { MAX_IMAGE_FILE_BYTES } else { MAX_FILE_BYTES };
+        let cap = if matches!(ext_of(&name).as_str(), "png" | "jpg" | "jpeg") {
+            MAX_IMAGE_FILE_BYTES
+        } else {
+            MAX_FILE_BYTES
+        };
         if len > cap {
             return Err(format!("{name} is {}, over the {} limit for an attached file", fmt_size(len), fmt_size(cap)));
         }
@@ -584,7 +639,9 @@ fn encode(img: RgbaImage) -> Result<Image, String> {
     let img = scale_to(img, MAX_EDGE);
     let (w, h) = (img.width(), img.height());
     let mut png = vec![];
-    image::codecs::png::PngEncoder::new(&mut png).write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8).map_err(|e| format!("cannot encode the image: {e}"))?;
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
+        .map_err(|e| format!("cannot encode the image: {e}"))?;
     if png.len() <= MAX_BYTES {
         return Ok(Image { mime: "image/png", data: Arc::new(png), width: w, height: h });
     }
@@ -592,7 +649,9 @@ fn encode(img: RgbaImage) -> Result<Image, String> {
     let rgb = DynamicImage::ImageRgba8(flatten_on_white(&img)).to_rgb8();
     for q in [85u8, 70, 55] {
         let mut jpg = vec![];
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, q).write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8).map_err(|e| format!("cannot encode the image: {e}"))?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, q)
+            .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+            .map_err(|e| format!("cannot encode the image: {e}"))?;
         if jpg.len() <= MAX_BYTES || q == 55 {
             return Ok(Image { mime: "image/jpeg", data: Arc::new(jpg), width: w, height: h });
         }
@@ -676,7 +735,9 @@ mod tests {
         assert_eq!(kept.data, png.data);
         let mut jpg = vec![];
         let rgb = image::RgbImage::from_raw(8, 8, vec![100; 192]).unwrap();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 80).write_image(rgb.as_raw(), 8, 8, ExtendedColorType::Rgb8).unwrap();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 80)
+            .write_image(rgb.as_raw(), 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
         assert_eq!(Image::from_file_bytes(&jpg).unwrap().mime, "image/png");
     }
 
@@ -701,7 +762,10 @@ mod tests {
         let f_urdf = File::new_in("arm.urdf", urdf.to_vec(), &dir).unwrap();
         assert_eq!(f_urdf.kind, FileKind::Cad);
         let unote = f_urdf.as_text_in(&dir);
-        assert!(unote.contains("2 link(s)") && unote.contains("1 joint(s)") && unote.contains("import_robot"), "{unote}");
+        assert!(
+            unote.contains("2 link(s)") && unote.contains("1 joint(s)") && unote.contains("import_robot"),
+            "{unote}"
+        );
 
         let mut bin_stl = vec![0u8; 84 + 50 * 2];
         bin_stl[80..84].copy_from_slice(&2u32.to_le_bytes());

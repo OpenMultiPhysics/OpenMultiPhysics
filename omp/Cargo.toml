@@ -10,6 +10,8 @@ autobins = false
 [features]
 default = ["gui"]
 gui = ["dep:eframe", "dep:egui_plot", "dep:rfd"]
+# Opt-in on Unix to also compile the GUI entry point into `omp-cli` (always active on Windows when `gui` is enabled).
+cli-gui = ["gui"]
 
 [dependencies]
 omp-core = { path = "../omp-core" }
@@ -41,11 +43,17 @@ libc.workspace = true
 omp-render = { path = "../omp-render" }
 wgpu.workspace = true
 pollster.workspace = true
-exr = "1"
+exr.workspace = true
 
 # Windows: embeds assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
+
+[dev-dependencies]
+rand_distr.workspace = true
+roxmltree.workspace = true
+semver = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [[bin]]
 name = "omp"
@@ -72,5 +80,5 @@ path = "src/bin/omp-worker.rs"
 name = "omp-server"
 path = "src/bin/omp-server.rs"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zenoh"))'] }
+[lints]
+workspace = true

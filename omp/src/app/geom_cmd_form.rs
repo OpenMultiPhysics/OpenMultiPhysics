@@ -72,7 +72,11 @@ fn kind_of(root: &Value, v: &Value) -> Kind {
     let v = deref(root, v);
     for key in ["anyOf", "oneOf"] {
         if let Some(variants) = v.get(key).and_then(|x| x.as_array()) {
-            let live: Vec<&Value> = variants.iter().map(|x| deref(root, x)).filter(|x| x.get("type").and_then(|t| t.as_str()) != Some("null")).collect();
+            let live: Vec<&Value> = variants
+                .iter()
+                .map(|x| deref(root, x))
+                .filter(|x| x.get("type").and_then(|t| t.as_str()) != Some("null"))
+                .collect();
             let names: Vec<String> = live.iter().filter_map(|x| const_str(x)).collect();
             if !live.is_empty() && names.len() == live.len() {
                 return Kind::Enum(names);
@@ -104,7 +108,10 @@ fn kind_of(root: &Value, v: &Value) -> Kind {
             let item_ty = items.and_then(|i| i.get("type")).and_then(|t| t.as_str());
             match item_ty {
                 Some("number") | Some("integer") => {
-                    let n = v.get("minItems").and_then(|x| x.as_u64()).or_else(|| v.get("maxItems").and_then(|x| x.as_u64()));
+                    let n = v
+                        .get("minItems")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| v.get("maxItems").and_then(|x| x.as_u64()));
                     match n {
                         Some(n) if (1..=4).contains(&n) => Kind::NumList(n as usize),
                         _ => Kind::Other,
@@ -119,7 +126,10 @@ fn kind_of(root: &Value, v: &Value) -> Kind {
 }
 
 fn is_body_key(k: &str) -> bool {
-    matches!(k, "body" | "bodies" | "target" | "targets" | "tool" | "tools" | "target_body" | "tool_bodies" | "tool_body")
+    matches!(
+        k,
+        "body" | "bodies" | "target" | "targets" | "tool" | "tools" | "target_body" | "tool_bodies" | "tool_body"
+    )
 }
 
 fn default_value(kind: &Kind, prop: &Value, key: &str, ctx: &FormCtx) -> Value {
@@ -134,8 +144,12 @@ fn default_value(kind: &Kind, prop: &Value, key: &str, ctx: &FormCtx) -> Value {
         Kind::Bool => Value::Bool(false),
         Kind::Enum(names) => Value::String(names.first().cloned().unwrap_or_default()),
         Kind::NumList(n) => Value::Array(vec![Value::from(0.0); *n]),
-        Kind::Str if is_body_key(key) => Value::String(ctx.selected_body.map(str::to_string).or_else(|| ctx.bodies.first().cloned()).unwrap_or_default()),
-        Kind::StrList if is_body_key(key) => Value::Array(ctx.selected_body.map(|b| vec![Value::String(b.to_string())]).unwrap_or_default()),
+        Kind::Str if is_body_key(key) => Value::String(
+            ctx.selected_body.map(str::to_string).or_else(|| ctx.bodies.first().cloned()).unwrap_or_default(),
+        ),
+        Kind::StrList if is_body_key(key) => {
+            Value::Array(ctx.selected_body.map(|b| vec![Value::String(b.to_string())]).unwrap_or_default())
+        }
         Kind::Str => Value::String(String::new()),
         Kind::StrList => Value::Array(Vec::new()),
         Kind::Other => Value::Null,
@@ -182,18 +196,23 @@ fn num_bounds(prop: &Value, int: bool) -> (f64, f64) {
         let eps = if int { 1.0 } else { (m.abs() * 1e-9).max(1e-9) };
         hi = hi.min(if int { m.ceil() - eps } else { m - eps });
     }
-    if lo > hi {
-        (lo, lo)
-    } else {
-        (lo, hi)
-    }
+    if lo > hi { (lo, lo) } else { (lo, hi) }
 }
 
-fn flatten_definition(prefix: &str, obj: &Map<String, Value>, props: &mut Map<String, Value>, vals: &mut Map<String, Value>, req: &mut Vec<Value>) {
+fn flatten_definition(
+    prefix: &str,
+    obj: &Map<String, Value>,
+    props: &mut Map<String, Value>,
+    vals: &mut Map<String, Value>,
+    req: &mut Vec<Value>,
+) {
     for (k, v) in obj {
         let full = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
         match v {
-            Value::Object(sub) if !sub.is_empty() && sub.values().all(|sv| !sv.is_object() || sv.as_object().is_some_and(|m| m.len() <= 6)) => {
+            Value::Object(sub)
+                if !sub.is_empty()
+                    && sub.values().all(|sv| !sv.is_object() || sv.as_object().is_some_and(|m| m.len() <= 6)) =>
+            {
                 // Flatten simple nested parameter objects into dotted keys (`extent.distance`) for `timeline.edit`.
                 flatten_definition(&full, sub, props, vals, req);
             }
@@ -207,7 +226,14 @@ fn flatten_definition(prefix: &str, obj: &Map<String, Value>, props: &mut Map<St
                 let mut p = Map::new();
                 p.insert("type".into(), Value::String(if is_int { "integer" } else { "number" }.into()));
                 let low = full.to_ascii_lowercase();
-                if low.contains("radius") || low.contains("diameter") || low.contains("thickness") || low.contains("length") || low.contains("width") || low.contains("height") || low.contains("distance") {
+                if low.contains("radius")
+                    || low.contains("diameter")
+                    || low.contains("thickness")
+                    || low.contains("length")
+                    || low.contains("width")
+                    || low.contains("height")
+                    || low.contains("distance")
+                {
                     p.insert("description".into(), Value::String("Value in mm".into()));
                 } else if low.contains("angle") || low.contains("taper") || low.contains("draft") {
                     p.insert("description".into(), Value::String("Angle in degrees".into()));
@@ -258,7 +284,11 @@ impl CmdForm {
         self.vals = Map::new();
         self.raw.clear();
         if let Some(root) = &schema {
-            let required: BTreeSet<String> = root.get("required").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let required: BTreeSet<String> = root
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
             if let Some(props) = root.get("properties").and_then(|p| p.as_object()) {
                 for (k, p) in props {
                     if required.contains(k) {
@@ -320,7 +350,11 @@ impl CmdForm {
             ui.label(RichText::new("This command takes no parameters (or none the form can show).").small().weak());
             return false;
         };
-        let required: BTreeSet<String> = root.get("required").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let required: BTreeSet<String> = root
+            .get("required")
+            .and_then(|r| r.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         let mut keys: Vec<&String> = props.keys().collect();
         keys.sort_by(|a, b| required.contains(*b).cmp(&required.contains(*a)).then_with(|| a.cmp(b)));
         let mut changed = false;
@@ -357,7 +391,16 @@ impl CmdForm {
         changed
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui, root: &Value, key: &str, kind: &Kind, prop: &Value, desc: &str, ctx: &FormCtx) -> bool {
+    fn editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        root: &Value,
+        key: &str,
+        kind: &Kind,
+        prop: &Value,
+        desc: &str,
+        ctx: &FormCtx,
+    ) -> bool {
         let mut changed = false;
         let suffix = unit_suffix(key, desc);
         match kind {
@@ -390,21 +433,29 @@ impl CmdForm {
             }
             Kind::Enum(names) => {
                 let cur = self.vals.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                egui::ComboBox::from_id_salt(("cmd_form_enum", self.cmd.as_str(), key)).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for n in names {
-                        if ui.selectable_label(*n == cur, n).clicked() {
-                            self.vals.insert(key.to_string(), Value::String(n.clone()));
-                            changed = true;
+                egui::ComboBox::from_id_salt(("cmd_form_enum", self.cmd.as_str(), key))
+                    .selected_text(cur.clone())
+                    .show_ui(ui, |ui| {
+                        for n in names {
+                            if ui.selectable_label(*n == cur, n).clicked() {
+                                self.vals.insert(key.to_string(), Value::String(n.clone()));
+                                changed = true;
+                            }
                         }
-                    }
-                });
+                    });
             }
             Kind::NumList(n) => {
-                let mut arr: Vec<f64> = self.vals.get(key).and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
+                let mut arr: Vec<f64> = self
+                    .vals
+                    .get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
+                    .unwrap_or_default();
                 arr.resize(*n, 0.0);
                 let item_prop = prop.get("items").map(|i| deref(root, i));
                 let item_int = item_prop.and_then(|i| i.get("type")).and_then(|t| t.as_str()) == Some("integer");
-                let (lo, hi) = item_prop.map(|ip| num_bounds(ip, item_int)).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                let (lo, hi) =
+                    item_prop.map(|ip| num_bounds(ip, item_int)).unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
                 let mut any = false;
                 for x in arr.iter_mut() {
                     let resp = numfield::bounded_drag(ui, x, lo, hi, |mut dv| {
@@ -428,7 +479,12 @@ impl CmdForm {
                 let multi = matches!(kind, Kind::StrList);
                 if let Some(opts) = pick_options(key, ctx) {
                     if multi {
-                        let mut cur: Vec<String> = self.vals.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                        let mut cur: Vec<String> = self
+                            .vals
+                            .get(key)
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
                         let before = cur.clone();
                         ui.vertical(|ui| {
                             for o in opts {
@@ -443,19 +499,22 @@ impl CmdForm {
                             }
                         });
                         if cur != before {
-                            self.vals.insert(key.to_string(), Value::Array(cur.into_iter().map(Value::String).collect()));
+                            self.vals
+                                .insert(key.to_string(), Value::Array(cur.into_iter().map(Value::String).collect()));
                             changed = true;
                         }
                     } else {
                         let cur = self.vals.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        egui::ComboBox::from_id_salt(("cmd_form_pick", self.cmd.as_str(), key)).selected_text(cur.clone()).show_ui(ui, |ui| {
-                            for o in opts {
-                                if ui.selectable_label(*o == cur, o).clicked() {
-                                    self.vals.insert(key.to_string(), Value::String(o.clone()));
-                                    changed = true;
+                        egui::ComboBox::from_id_salt(("cmd_form_pick", self.cmd.as_str(), key))
+                            .selected_text(cur.clone())
+                            .show_ui(ui, |ui| {
+                                for o in opts {
+                                    if ui.selectable_label(*o == cur, o).clicked() {
+                                        self.vals.insert(key.to_string(), Value::String(o.clone()));
+                                        changed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
                     }
                 } else if multi {
                     changed |= self.json_editor(ui, key);
@@ -574,14 +633,23 @@ mod tests {
     fn any_of_and_one_of_resolve_to_the_live_variant() {
         let root = json!({});
         // optional number: [number, null]
-        assert!(matches!(kind(&root, json!({"anyOf": [{"type": "number"}, {"type": "null"}]})), Kind::Num { int: false }));
-        assert!(matches!(kind(&root, json!({"oneOf": [{"type": "null"}, {"type": "integer"}]})), Kind::Num { int: true }));
+        assert!(matches!(
+            kind(&root, json!({"anyOf": [{"type": "number"}, {"type": "null"}]})),
+            Kind::Num { int: false }
+        ));
+        assert!(matches!(
+            kind(&root, json!({"oneOf": [{"type": "null"}, {"type": "integer"}]})),
+            Kind::Num { int: true }
+        ));
         // tagged string alternatives become an enum, by const or by single-value enum
         match kind(&root, json!({"oneOf": [{"const": "x"}, {"const": "y"}]})) {
             Kind::Enum(n) => assert_eq!(n, ["x", "y"]),
             k => panic!("expected an enum, got {k:?}"),
         }
-        match kind(&root, json!({"anyOf": [{"type": "string", "enum": ["fillet"]}, {"type": "string", "enum": ["chamfer"]}, {"type": "null"}]})) {
+        match kind(
+            &root,
+            json!({"anyOf": [{"type": "string", "enum": ["fillet"]}, {"type": "string", "enum": ["chamfer"]}, {"type": "null"}]}),
+        ) {
             Kind::Enum(n) => assert_eq!(n, ["fillet", "chamfer"]),
             k => panic!("expected an enum, got {k:?}"),
         }
@@ -597,20 +665,41 @@ mod tests {
             k => panic!("expected an enum, got {k:?}"),
         }
         assert!(matches!(kind(&root, json!({"$ref": "#/$defs/Dist"})), Kind::Num { int: false }));
-        assert!(matches!(kind(&root, json!({"anyOf": [{"$ref": "#/$defs/Dist"}, {"type": "null"}]})), Kind::Num { int: false }));
+        assert!(matches!(
+            kind(&root, json!({"anyOf": [{"$ref": "#/$defs/Dist"}, {"type": "null"}]})),
+            Kind::Num { int: false }
+        ));
     }
 
     #[test]
     fn fixed_length_number_arrays() {
         let root = json!({"$defs": {"Num": {"type": "number"}}});
-        assert!(matches!(kind(&root, json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3})), Kind::NumList(3)));
+        assert!(matches!(
+            kind(&root, json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3})),
+            Kind::NumList(3)
+        ));
         // either bound alone fixes the count; minItems wins
-        assert!(matches!(kind(&root, json!({"type": "array", "items": {"type": "number"}, "maxItems": 2})), Kind::NumList(2)));
-        assert!(matches!(kind(&root, json!({"type": "array", "items": {"type": "integer"}, "minItems": 4})), Kind::NumList(4)));
-        assert!(matches!(kind(&root, json!({"type": "array", "items": {"$ref": "#/$defs/Num"}, "minItems": 3})), Kind::NumList(3)));
+        assert!(matches!(
+            kind(&root, json!({"type": "array", "items": {"type": "number"}, "maxItems": 2})),
+            Kind::NumList(2)
+        ));
+        assert!(matches!(
+            kind(&root, json!({"type": "array", "items": {"type": "integer"}, "minItems": 4})),
+            Kind::NumList(4)
+        ));
+        assert!(matches!(
+            kind(&root, json!({"type": "array", "items": {"$ref": "#/$defs/Num"}, "minItems": 3})),
+            Kind::NumList(3)
+        ));
         // a list that is too long or of unknown length is edited as JSON
-        assert!(matches!(kind(&root, json!({"type": "array", "items": {"type": "number"}, "minItems": 5})), Kind::Other));
-        assert!(matches!(kind(&root, json!({"type": "array", "items": {"type": "number"}, "minItems": 0})), Kind::Other));
+        assert!(matches!(
+            kind(&root, json!({"type": "array", "items": {"type": "number"}, "minItems": 5})),
+            Kind::Other
+        ));
+        assert!(matches!(
+            kind(&root, json!({"type": "array", "items": {"type": "number"}, "minItems": 0})),
+            Kind::Other
+        ));
         assert!(matches!(kind(&root, json!({"type": "array", "items": {"type": "number"}})), Kind::Other));
     }
 
@@ -748,7 +837,12 @@ mod tests {
     #[test]
     fn seed_prefills_and_overrides_defaults() {
         let mut form = CmdForm::default();
-        form.reset("solid.box", Some(box_schema()), Some(json!({"length": 25.0, "angle": 45, "corner": [1.0, 2.0, 3.0]})), &no_ctx());
+        form.reset(
+            "solid.box",
+            Some(box_schema()),
+            Some(json!({"length": 25.0, "angle": 45, "corner": [1.0, 2.0, 3.0]})),
+            &no_ctx(),
+        );
         assert_eq!(form.vals.get("length"), Some(&json!(25.0)));
         assert_eq!(form.vals.get("angle"), Some(&json!(45)), "a seeded optional parameter is included");
         assert_eq!(form.vals.get("corner"), Some(&json!([1.0, 2.0, 3.0])));
@@ -763,7 +857,12 @@ mod tests {
         let mut form = CmdForm::default();
         form.reset("solid.box", Some(box_schema()), None, &no_ctx());
         assert!(form.vals.contains_key("length"));
-        form.reset("sketch.create", Some(json!({"type": "object", "properties": {"plane": {"type": "string"}}, "required": ["plane"]})), None, &no_ctx());
+        form.reset(
+            "sketch.create",
+            Some(json!({"type": "object", "properties": {"plane": {"type": "string"}}, "required": ["plane"]})),
+            None,
+            &no_ctx(),
+        );
         assert_eq!(form.cmd, "sketch.create");
         assert_eq!(form.vals.len(), 1);
         assert_eq!(form.vals.get("plane"), Some(&json!("")));

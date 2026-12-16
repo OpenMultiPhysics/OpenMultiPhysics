@@ -15,7 +15,7 @@ use super::icons;
 use super::numfield;
 use super::theme;
 use super::view3d::{self, DrawOpts, Field, View3D};
-use super::viewkit::{self, fmt2, fmt_unit};
+use super::viewkit::{self, fmt_unit, fmt2};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::schema::{Candidate, EvalStatus, OptimizationResult};
@@ -77,7 +77,9 @@ impl FieldSurrogate for omp::rom::FieldRom {
         omp::rom::FieldRom::predict(self, p)
     }
     fn mesh(&self) -> SurfaceMesh {
-        omp::rom::FieldRom::mesh(self).map(|m| SurfaceMesh { nodes: m.nodes.clone(), tris: m.tris.clone() }).unwrap_or_default()
+        omp::rom::FieldRom::mesh(self)
+            .map(|m| SurfaceMesh { nodes: m.nodes.clone(), tris: m.tris.clone() })
+            .unwrap_or_default()
     }
     fn field_label(&self) -> String {
         self.meta().name.clone()
@@ -159,7 +161,9 @@ fn opt_sig(o: &OptimizationResult) -> (usize, u64, usize) {
 
 /// Enough evaluated points for the GP response surface.
 fn opt_usable(o: &OptimizationResult) -> bool {
-    o.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count() >= 3 && !o.var_names.is_empty() && !o.obj_names.is_empty()
+    o.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count() >= 3
+        && !o.var_names.is_empty()
+        && !o.obj_names.is_empty()
 }
 
 fn open_id() -> egui::Id {
@@ -230,11 +234,8 @@ impl OptSurrogate {
         if d == 0 || m == 0 {
             return Err("Optimization result has no design variables or objectives to explore.".into());
         }
-        let ok_pts: Vec<&Candidate> = opt
-            .candidates
-            .iter()
-            .filter(|c| matches!(c.status, EvalStatus::Ok) && c.params.len() == d)
-            .collect();
+        let ok_pts: Vec<&Candidate> =
+            opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.params.len() == d).collect();
         let n_ok = ok_pts.len();
 
         let mut lo = vec![f64::INFINITY; d];
@@ -311,29 +312,21 @@ impl OptSurrogate {
             })
             .collect();
         if pts.len() < 3 {
-            self.gps[obj_idx] = Some(Err(format!(
-                "GP surrogate needs at least 3 evaluated points (got {}).",
-                pts.len()
-            )));
+            self.gps[obj_idx] =
+                Some(Err(format!("GP surrogate needs at least 3 evaluated points (got {}).", pts.len())));
             return;
         }
         if pts.len() > MAX_GP_PTS {
             self.subsampled_from = Some(pts.len());
         }
         let fit_pts: Vec<&Candidate> = if pts.len() > MAX_GP_PTS {
-            (0..MAX_GP_PTS)
-                .map(|i| pts[i * (pts.len() - 1) / (MAX_GP_PTS - 1)])
-                .collect()
+            (0..MAX_GP_PTS).map(|i| pts[i * (pts.len() - 1) / (MAX_GP_PTS - 1)]).collect()
         } else {
             pts
         };
         let x_norm: Vec<Vec<f64>> = fit_pts
             .iter()
-            .map(|c| {
-                (0..d)
-                    .map(|j| ((c.params[j] - self.lo[j]) / (self.hi[j] - self.lo[j])).clamp(0.0, 1.0))
-                    .collect()
-            })
+            .map(|c| (0..d).map(|j| ((c.params[j] - self.lo[j]) / (self.hi[j] - self.lo[j])).clamp(0.0, 1.0)).collect())
             .collect();
         let y: Vec<f64> = fit_pts.iter().map(|c| c.objectives[obj_idx]).collect();
         let gp = GaussianProcess::fit(&x_norm, &y, MeanKind::Universal, 3, 42);
@@ -497,9 +490,7 @@ impl Explorer {
                 let d = os.opt.var_names.len();
                 self.elem = false;
                 self.names = os.opt.var_names.clone();
-                self.units = (0..d)
-                    .map(|j| os.opt.var_units.get(j).cloned().unwrap_or_default())
-                    .collect();
+                self.units = (0..d).map(|j| os.opt.var_units.get(j).cloned().unwrap_or_default()).collect();
                 self.bounds = (0..d).map(|j| (os.lo[j], os.hi[j])).collect();
                 self.defaults = os.best_params.clone();
                 self.params = self.defaults.clone();
@@ -572,10 +563,8 @@ impl Explorer {
             n += 1;
         }
         self.stats = (lo, hi, if n > 0 { sum / n as f64 } else { 0.0 });
-        let smax = s
-            .as_ref()
-            .map(|s| s.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max))
-            .unwrap_or(0.0);
+        let smax =
+            s.as_ref().map(|s| s.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max)).unwrap_or(0.0);
         if lo.is_finite() {
             self.run_range = (self.run_range.0.min(lo), self.run_range.1.max(hi));
         }
@@ -614,12 +603,8 @@ impl Explorer {
 
         // Live predictions across all fitted objectives at the current slider point
         for k in 0..m {
-            os.obj_preds[k] = os
-                .gps
-                .get(k)
-                .and_then(|g| g.as_ref())
-                .and_then(|r| r.as_ref().ok())
-                .map(|gp| gp.predict(&q_cur));
+            os.obj_preds[k] =
+                os.gps.get(k).and_then(|g| g.as_ref()).and_then(|r| r.as_ref().ok()).map(|gp| gp.predict(&q_cur));
         }
 
         // Nearest evaluated candidate in normalized parameter space
@@ -913,8 +898,12 @@ impl Explorer {
                             }
                         }
                     }
-                    if ui.small_button("Open ROM File…").on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom").clicked()
-                        && let Some(path) = rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
+                    if ui
+                        .small_button("Open ROM File…")
+                        .on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom")
+                        .clicked()
+                        && let Some(path) =
+                            rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
                     {
                         match omp::rom::FieldRom::load(&path) {
                             Ok(rom) => {
@@ -928,9 +917,15 @@ impl Explorer {
                     }
                     if let Source::Field(m) = &self.source {
                         let can_save = !self.is_demo;
-                        let resp = ui.add_enabled(can_save, egui::Button::new("Save ROM…").small()).on_hover_text("Write this field ROM as a .omprom file (reload it with 'Open ROM File…')").on_disabled_hover_text("The built-in demo surrogate cannot be saved");
+                        let resp = ui
+                            .add_enabled(can_save, egui::Button::new("Save ROM…").small())
+                            .on_hover_text("Write this field ROM as a .omprom file (reload it with 'Open ROM File…')")
+                            .on_disabled_hover_text("The built-in demo surrogate cannot be saved");
                         if resp.clicked()
-                            && let Some(path) = rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).set_file_name(format!("{}.omprom", self.label.replace(['/', '\\', ' '], "_"))).save_file()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Reduced-order model", &["omprom"])
+                                .set_file_name(format!("{}.omprom", self.label.replace(['/', '\\', ' '], "_")))
+                                .save_file()
                         {
                             let path = if path.extension().is_none() { path.with_extension("omprom") } else { path };
                             match m.save_rom(&path) {
@@ -943,7 +938,12 @@ impl Explorer {
                             }
                         }
                     }
-                    if !self.is_demo && ui.small_button("3D Field Demo").on_hover_text("Load the synthetic heated-block 3D field surrogate demo").clicked() {
+                    if !self.is_demo
+                        && ui
+                            .small_button("3D Field Demo")
+                            .on_hover_text("Load the synthetic heated-block 3D field surrogate demo")
+                            .clicked()
+                    {
                         load_demo_req = true;
                     }
                 });
@@ -1096,7 +1096,9 @@ impl Explorer {
                 self.params = self.defaults.clone();
                 moved = true;
             }
-            if matches!(self.source, Source::Opt(_)) && ui.button("Midpoint").on_hover_text("Set all parameters to the middle of their ranges").clicked() {
+            if matches!(self.source, Source::Opt(_))
+                && ui.button("Midpoint").on_hover_text("Set all parameters to the middle of their ranges").clicked()
+            {
                 for i in 0..self.params.len() {
                     let (a, b) = self.bounds[i];
                     self.params[i] = 0.5 * (a + b);
@@ -1223,7 +1225,9 @@ impl Explorer {
             .show_ui(ui, |ui| {
                 changed |= ui.selectable_value(&mut self.shown, Shown::Field, "Field").changed();
                 ui.add_enabled_ui(has_std, |ui| {
-                    changed |= ui.selectable_value(&mut self.shown, Shown::FieldFaded, "Field, faded by uncertainty").changed();
+                    changed |= ui
+                        .selectable_value(&mut self.shown, Shown::FieldFaded, "Field, faded by uncertainty")
+                        .changed();
                     changed |= ui.selectable_value(&mut self.shown, Shown::StdDev, "Uncertainty (std. dev.)").changed();
                 });
             });
@@ -1240,11 +1244,8 @@ impl Explorer {
                 changed |= ui.selectable_value(&mut self.range_mode, RangeMode::Running, "Grows with use").changed();
                 changed |= ui.selectable_value(&mut self.range_mode, RangeMode::PerFrame, "Every prediction").changed();
                 if ui.selectable_value(&mut self.range_mode, RangeMode::Fixed, "Fixed").changed() {
-                    self.fixed_range = if self.run_range.0.is_finite() {
-                        self.run_range
-                    } else {
-                        (self.stats.0, self.stats.1)
-                    };
+                    self.fixed_range =
+                        if self.run_range.0.is_finite() { self.run_range } else { (self.stats.0, self.stats.1) };
                     changed = true;
                 }
             });
@@ -1287,12 +1288,25 @@ impl Explorer {
         ui.separator();
         if !matches!(self.source, Source::None) && self.error.is_none() {
             let u = if self.unit.is_empty() { String::new() } else { format!(" {}", self.unit) };
-            ui.label(RichText::new(format!("{}: min {}, max {}, mean {}{u}", self.label, fmt2(self.stats.0), fmt2(self.stats.1), fmt2(self.stats.2))).small());
+            ui.label(
+                RichText::new(format!(
+                    "{}: min {}, max {}, mean {}{u}",
+                    self.label,
+                    fmt2(self.stats.0),
+                    fmt2(self.stats.1),
+                    fmt2(self.stats.2)
+                ))
+                .small(),
+            );
             if let Some(s) = &self.std {
                 let m = s.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max);
                 ui.label(RichText::new(format!("Max std. dev. {}{u}", fmt2(m))).small());
             }
-            let txt = format!("Prediction {} ms ({} Hz possible)", fmt2(self.predict_ms), fmt2(1e3 / self.predict_ms.max(1e-3)));
+            let txt = format!(
+                "Prediction {} ms ({} Hz possible)",
+                fmt2(self.predict_ms),
+                fmt2(1e3 / self.predict_ms.max(1e-3))
+            );
             if self.predict_ms > 16.7 {
                 ui.label(RichText::new(txt).small().color(theme::warn(dark)));
             } else {
@@ -1397,7 +1411,8 @@ impl Explorer {
         let fresh = sig != self.seen_active;
         if let Some(opt) = active_opt.as_ref()
             && opt_usable(opt)
-            && (matches!(self.source, Source::None) || (fresh && (matches!(self.source, Source::Opt(_)) || self.is_demo)))
+            && (matches!(self.source, Source::None)
+                || (fresh && (matches!(self.source, Source::Opt(_)) || self.is_demo)))
         {
             self.load_opt(opt.clone());
         }
@@ -1533,7 +1548,11 @@ impl Explorer {
                             let feas = if c.feasible { "feasible" } else { "infeasible" };
                             if let Some(&ov) = c.objectives.get(os.obj_idx) {
                                 let obj_unit = os.opt.obj_units.get(os.obj_idx).map(String::as_str).unwrap_or("");
-                                tip_lines.push(format!("Candidate #{} ({feas}): {}", ci + 1, viewkit::fmt_unit(ov, obj_unit)));
+                                tip_lines.push(format!(
+                                    "Candidate #{} ({feas}): {}",
+                                    ci + 1,
+                                    viewkit::fmt_unit(ov, obj_unit)
+                                ));
                             } else {
                                 tip_lines.push(format!("Candidate #{} ({feas})", ci + 1));
                             }
@@ -1554,7 +1573,12 @@ impl Explorer {
                         };
                         if let Some(val) = interp(&self.field) {
                             if let Some(sd) = self.std.as_deref().and_then(interp) {
-                                tip_lines.push(format!("{}: {} ± {}", self.label, viewkit::fmt_unit(val, &self.unit), viewkit::fmt2(sd)));
+                                tip_lines.push(format!(
+                                    "{}: {} ± {}",
+                                    self.label,
+                                    viewkit::fmt_unit(val, &self.unit),
+                                    viewkit::fmt2(sd)
+                                ));
                             } else {
                                 tip_lines.push(format!("{}: {}", self.label, viewkit::fmt_unit(val, &self.unit)));
                             }
@@ -1583,13 +1607,17 @@ pub fn show(ctx: &egui::Context) {
     }
     let (doc, active_opt) = active_snapshot();
     let (key, title) = match doc {
-        Some((id, name)) => (id, format!("Design-space explorer — {}", if name.trim().is_empty() { "Untitled" } else { name.trim() })),
+        Some((id, name)) => {
+            (id, format!("Design-space explorer — {}", if name.trim().is_empty() { "Untitled" } else { name.trim() }))
+        }
         None => (0, "Design-space explorer".to_string()),
     };
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let ex = s.entry(key).or_insert_with(Explorer::new);
-        detach::native_window(ctx, "rom_explorer", &title, [1120.0, 720.0], &mut open, |ui| ex.ui(ui, active_opt.clone()));
+        detach::native_window(ctx, "rom_explorer", &title, [1120.0, 720.0], &mut open, |ui| {
+            ex.ui(ui, active_opt.clone())
+        });
     });
     if !open {
         set_open(ctx, false);

@@ -4,7 +4,7 @@
 //! `omp-cli mc <model.json|demo_id> [--out <file.ompr>] [--json]`,
 //! `omp-cli diff <a.omp.json|a.ompr|demo> <b.omp.json|b.ompr|demo> [--md] [--json] [--kpi-tol 1e-3] [--fail-on-regression] [--out <path>]`,
 //! `omp-cli scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]`,
-//! `omp-cli info [--require-cantera] [--require-lbm]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model.json|results.ompr|demo> --output <path> [--case N]`.
+//! `omp-cli info [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd]` (library versions), `omp-cli cfd-devices` (compute devices of `omp-lbm`), `omp-cli check <demo | model.json>` (validation rules), `omp-cli export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model.json|results.ompr|demo> --output <path> [--case N]`.
 //! `omp-cli post [file.ompr] --mode <mac|clt|expr> [options]`, `omp-cli psycho <file.ompr> [--channel <comp|name>] [--field free|diffuse]`, `omp-cli cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>]`.
 //! `omp-cli export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs a;b] [--outputs a;b] [--params a;b] [--id name] [--binary lib] [--require-binary]` writes the model as a Co-Simulation FMU.
 //! `omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <json>] [--camera-path orbit|keyframes.json|follow:<body>] [--format png|png16|exr] [--aovs albedo,normal,depth,value] [--video mp4|gif] [--oidn] [--baseline-cam 0|1] [--mag3d <layers|json|none>] [--env <spec>] [--run]` writes stills (PNG, 16-bit PNG or OpenEXR), image sequences and videos of the 3D scene without a window, with a JSON sidecar per image.
@@ -19,8 +19,8 @@
 
 use crate::demos::demos;
 use crate::export::{
-    self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit,
-    TouchstoneOptions, TouchstoneParam, VtkOptions, VtkSource,
+    self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit, TouchstoneOptions,
+    TouchstoneParam, VtkOptions, VtkSource,
 };
 use crate::model::{Project, StudyKind};
 use crate::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
@@ -55,21 +55,11 @@ fn load_full(arg: &str) -> Result<LoadedModel, String> {
         let d = demos();
         return d
             .get(i)
-            .map(|d| LoadedModel {
-                project: (d.build)(),
-                results: Vec::new(),
-                opt_result: None,
-                mc_result: None,
-            })
+            .map(|d| LoadedModel { project: (d.build)(), results: Vec::new(), opt_result: None, mc_result: None })
             .ok_or_else(|| format!("no demo {i}"));
     }
     if let Some(d) = demos().into_iter().find(|d| d.id == arg) {
-        return Ok(LoadedModel {
-            project: (d.build)(),
-            results: Vec::new(),
-            opt_result: None,
-            mc_result: None,
-        });
+        return Ok(LoadedModel { project: (d.build)(), results: Vec::new(), opt_result: None, mc_result: None });
     }
     let (mut p, results, opt_result, mc_result) = crate::run::load_file_full(Path::new(arg))?;
     migrate_and_warn(&mut p);
@@ -107,7 +97,8 @@ usage: omp-cli <command> [arguments]
 
   list [physics] [--complexity simple|intermediate|advanced|flagship] [--dim 0D|1D|2D|3D]
                                          the built-in examples (physics: %PHYSICS%)
-  info [--require-cantera] [--require-lbm]   versions and data folders of the loaded libraries
+  info [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd]
+                                         versions, GPU diagnostics, and data folders of the loaded libraries
   licenses                               license of OpenMultiPhysics, third-party notices and acknowledgements
   oidn-install                           download Intel Open Image Denoise (opt-in, ~50 MB)
   cfd-devices                            compute devices omp-lbm sees (CUDA / wgpu)
@@ -239,14 +230,25 @@ Global opt-in flags:
 An example is its number or id from `omp-cli list`. -h / --help prints this text.";
 
 fn usage_text() -> String {
-    USAGE.replace("%PHYSICS%", &crate::library::Physics::ALL.iter().map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", "))
+    USAGE.replace(
+        "%PHYSICS%",
+        &crate::library::Physics::ALL
+            .iter()
+            .map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// Loads the example / model named on the command line (preserving any stored results), or says why not and exits.
 fn load_full_or_exit(arg: Option<&String>) -> LoadedModel {
     let a = arg.map(|s| s.as_str()).unwrap_or("0");
     load_full(a).unwrap_or_else(|e| {
-        let hint = if Path::new(a).exists() || a.parse::<usize>().is_ok() { "" } else { " (an example number or id from `omp-cli list`, or a model file)" };
+        let hint = if Path::new(a).exists() || a.parse::<usize>().is_ok() {
+            ""
+        } else {
+            " (an example number or id from `omp-cli list`, or a model file)"
+        };
         eprintln!("error: cannot load '{a}': {e}{hint}");
         std::process::exit(1)
     })
@@ -530,7 +532,6 @@ fn parse_export_args(args: &[String]) -> ExportCliArgs {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_export_dispatch(
     fmt: ExportFormat,
     out_path: &Path,
@@ -546,7 +547,11 @@ fn run_export_dispatch(
     initial_field: Option<&str>,
     model_dir: Option<&Path>,
 ) -> Result<export::ExportSummary, String> {
-    let glb = || crate::gltf_export::GlbOptions { appearances: crate::materials::component_appearances(project), texture_dir: model_dir.map(|d| d.to_path_buf()), ..Default::default() };
+    let glb = || crate::gltf_export::GlbOptions {
+        appearances: crate::materials::component_appearances(project),
+        texture_dir: model_dir.map(|d| d.to_path_buf()),
+        ..Default::default()
+    };
     match fmt {
         ExportFormat::Csv => export::export_csv(out_path, results, case, csv),
         ExportFormat::Vtu => {
@@ -647,9 +652,7 @@ fn run_opt_study(p: &Project, is_doe: bool, json_mode: bool) -> OptimizationResu
             }
         });
         for msg in rx {
-            if !json_mode
-                && let OptMsg::Progress { done, total, best, stage } = msg
-            {
+            if !json_mode && let OptMsg::Progress { done, total, best, stage } = msg {
                 let best_s = best.map(|b| format!(" | best = {b:.6e}")).unwrap_or_default();
                 println!("   [{stage}] {done}/{total}{best_s}");
             }
@@ -669,9 +672,7 @@ fn run_mc_study(p: &Project, json_mode: bool) -> MonteCarloResult {
         let cancel = &cancel;
         let handle = s.spawn(move || crate::opt::run_monte_carlo(p, cancel, Some(&tx)));
         for msg in rx {
-            if !json_mode
-                && let McMsg::Progress { done, total, stage } = msg
-            {
+            if !json_mode && let McMsg::Progress { done, total, stage } = msg {
                 println!("   [{stage}] {done}/{total}");
             }
         }
@@ -688,7 +689,11 @@ fn print_opt_summary(title: &str, res: &OptimizationResult) {
     let feas_count = res.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
     let fail_count = res.candidates.len().saturating_sub(ok_count);
     println!("== {title} | method: {} | {:.2} s wall", res.method_used, res.wall_time);
-    println!("   evaluations: {} total ({ok_count} ok, {fail_count} failed), {feas_count} feasible, {} Pareto", res.candidates.len(), res.pareto_indices.len());
+    println!(
+        "   evaluations: {} total ({ok_count} ok, {fail_count} failed), {feas_count} feasible, {} Pareto",
+        res.candidates.len(),
+        res.pareto_indices.len()
+    );
     if let Some(reason) = &res.stopped_reason {
         println!("   stopped early: {reason}");
     }
@@ -730,19 +735,17 @@ fn print_opt_summary(title: &str, res: &OptimizationResult) {
         println!("   surrogate diagnostics:");
         for d in &res.surrogate_diag {
             let warn = d.warning.as_deref().map(|w| format!(" [{w}]")).unwrap_or_default();
-            println!("      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}", d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse);
+            println!(
+                "      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}",
+                d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse
+            );
         }
     }
 }
 
 fn print_mc_summary(title: &str, res: &MonteCarloResult) {
     println!("== {title} | Monte Carlo UQ | {:.2} s wall", res.wall_time);
-    println!(
-        "   samples: {} total ({} feasible, {} failed)",
-        res.samples_x.len(),
-        res.n_feasible,
-        res.n_failed
-    );
+    println!("   samples: {} total ({} feasible, {} failed)", res.samples_x.len(), res.n_feasible, res.n_failed);
     println!(
         "   Pf = {:.4}% ({:.4e}), 95% CI [{:.4}%, {:.4}%], reliability beta = {:.4}",
         res.pf * 100.0,
@@ -760,7 +763,10 @@ fn print_mc_summary(title: &str, res: &MonteCarloResult) {
     for s in &res.stats {
         let unit_s = if s.unit.is_empty() { String::new() } else { format!(" [{}]", s.unit) };
         println!("   output {}{unit_s} (n={}):", s.name, s.n);
-        println!("      mean = {:.6e} +/- {:.6e} (skew = {:.3}, kurt = {:.3})", s.mean, s.std, s.skewness, s.excess_kurtosis);
+        println!(
+            "      mean = {:.6e} +/- {:.6e} (skew = {:.3}, kurt = {:.3})",
+            s.mean, s.std, s.skewness, s.excess_kurtosis
+        );
         println!(
             "      quantiles: min={:.4e}  P5={:.4e}  P50={:.4e}  P95={:.4e}  max={:.4e}",
             s.min, s.p5, s.p50, s.p95, s.max
@@ -799,7 +805,10 @@ fn print_mc_summary(title: &str, res: &MonteCarloResult) {
         println!("   surrogate diagnostics:");
         for d in &res.surrogate_diag {
             let warn = d.warning.as_deref().map(|w| format!(" [{w}]")).unwrap_or_default();
-            println!("      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}", d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse);
+            println!(
+                "      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}",
+                d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse
+            );
         }
     }
 }
@@ -990,7 +999,11 @@ fn parse_size(s: &str) -> Option<(usize, usize)> {
 
 /// `omp-cli render`: stills of the 3D scene (see `crate::render::export`).
 fn render_command(args: &[String]) {
-    use crate::render::export::{Aovs, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, FrameSel, ImageFormat, MagSetting, Preset, StillRequest, StillSource, VideoFormat, VolumeSetting, render_mag_case, render_still, select_backend, run_export, write_still};
+    use crate::render::export::{
+        Aovs, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, FrameSel, ImageFormat, MagSetting,
+        Preset, StillRequest, StillSource, VideoFormat, VolumeSetting, render_mag_case, render_still, run_export,
+        select_backend, write_still,
+    };
     const USAGE: &str = "usage: omp-cli render <example | model.json | results.ompr> --out <png> [--frame N | --all-frames | --frames first:last[:step]] [--preset raster|enhanced|pt|offline] [--size WxH] [--spp N] [--camera <file.json | '{...}'>] [--camera-path orbit[:turns[:elev]] | <keyframes.json> | follow:<body>[:dx,dy,dz]] [--format png|png16|exr] [--aovs albedo,normal,depth,value|all] [--video mp4|gif] [--fps N] [--crf N] [--oidn] [--repeat-frame N] [--baseline-cam 0|1] [--mag3d <surface,slice,vectors,streamlines,isosurface | json | none>] [--color-mode data|flat|cinematic] [--max-depth N] [--seed N] [--time-budget <s>] [--exposure <EV>] [--volume <quantity | json | none>] [--volume-opacity k] [--no-cfd-box] [--env default|studio|hdri:<id|file>[,intensity=k,rot=deg,sun=on|off,ground=none|plane|catcher]] [--run]";
     fn die(msg: &str) -> ! {
         eprintln!("error: {msg}");
@@ -998,7 +1011,11 @@ fn render_command(args: &[String]) {
     }
     let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
     let has = |n: &str| args.iter().any(|a| a == n);
-    let num = |n: &str| flag(n).map(|v| v.parse::<usize>().unwrap_or_else(|_| die(&format!("{n} expects a non-negative integer (got '{v}')"))));
+    let num = |n: &str| {
+        flag(n).map(|v| {
+            v.parse::<usize>().unwrap_or_else(|_| die(&format!("{n} expects a non-negative integer (got '{v}')")))
+        })
+    };
     let Some(out) = flag("--out") else {
         eprintln!("{USAGE}");
         std::process::exit(1);
@@ -1015,9 +1032,19 @@ fn render_command(args: &[String]) {
     let color_mode = flag("--color-mode").map(|m| crate::render::pt::ColorMode::parse(&m).unwrap_or_else(|e| die(&e)));
     let max_depth = num("--max-depth").map(|v| v.max(1) as u32);
     let seed = num("--seed").map_or(1, |v| v as u32);
-    let time_budget_ms = flag("--time-budget").map(|v| v.parse::<f64>().ok().filter(|t| *t > 0.0).unwrap_or_else(|| die(&format!("--time-budget expects seconds > 0 (got '{v}')"))) * 1e3);
-    let env = flag("--env").map(|e| crate::render::env::parse_env(&e).unwrap_or_else(|e| die(&format!("--env: {e}")))).unwrap_or_default();
-    let exposure_ev = flag("--exposure").map_or(0.0, |v| v.parse::<f32>().unwrap_or_else(|_| die(&format!("--exposure expects EV as a number (got '{v}')"))));
+    let time_budget_ms = flag("--time-budget").map(|v| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|t| *t > 0.0)
+            .unwrap_or_else(|| die(&format!("--time-budget expects seconds > 0 (got '{v}')")))
+            * 1e3
+    });
+    let env = flag("--env")
+        .map(|e| crate::render::env::parse_env(&e).unwrap_or_else(|e| die(&format!("--env: {e}"))))
+        .unwrap_or_default();
+    let exposure_ev = flag("--exposure").map_or(0.0, |v| {
+        v.parse::<f32>().unwrap_or_else(|_| die(&format!("--exposure expects EV as a number (got '{v}')")))
+    });
     if has("--camera") && has("--baseline-cam") {
         die("--camera and --baseline-cam exclude each other");
     }
@@ -1029,10 +1056,12 @@ fn render_command(args: &[String]) {
     }
     let cams: Vec<CameraSpec> = if let Some(b) = flag("--baseline-cam") {
         // `--examples-from` also takes 0,1 (both cameras of every example)
-        b.split(',').map(|c| match c.trim().parse::<u8>() {
-            Ok(v) if v < crate::render::baseline::VARIANTS => CameraSpec::Baseline(v),
-            _ => die(&format!("--baseline-cam expects 0 or 1 (got '{b}')")),
-        }).collect()
+        b.split(',')
+            .map(|c| match c.trim().parse::<u8>() {
+                Ok(v) if v < crate::render::baseline::VARIANTS => CameraSpec::Baseline(v),
+                _ => die(&format!("--baseline-cam expects 0 or 1 (got '{b}')")),
+            })
+            .collect()
     } else if let Some(c) = flag("--camera") {
         vec![CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e)))]
     } else {
@@ -1042,10 +1071,30 @@ fn render_command(args: &[String]) {
     let mag3d = flag("--mag3d").map(|m| MagSetting::parse(&m).unwrap_or_else(|e| die(&e))).unwrap_or_default();
     let mut volume = flag("--volume").map(|v| VolumeSetting::parse(&v).unwrap_or_else(|e| die(&e))).unwrap_or_default();
     if let Some(k) = flag("--volume-opacity") {
-        volume.opacity *= k.parse::<f32>().ok().filter(|k| *k >= 0.0 && k.is_finite()).unwrap_or_else(|| die(&format!("--volume-opacity expects a factor >= 0 (got '{k}')")));
+        volume.opacity *= k
+            .parse::<f32>()
+            .ok()
+            .filter(|k| *k >= 0.0 && k.is_finite())
+            .unwrap_or_else(|| die(&format!("--volume-opacity expects a factor >= 0 (got '{k}')")));
     }
     let show_cfd_box = !has("--no-cfd-box");
-    let request = |camera: CameraSpec, frame: Option<usize>| StillRequest { frame, preset, width, height, spp, camera, mag3d: mag3d.clone(), color_mode, max_depth, seed, time_budget_ms, exposure_ev, volume: volume.clone(), env: env.clone(), show_cfd_box };
+    let request = |camera: CameraSpec, frame: Option<usize>| StillRequest {
+        frame,
+        preset,
+        width,
+        height,
+        spp,
+        camera,
+        mag3d: mag3d.clone(),
+        color_mode,
+        max_depth,
+        seed,
+        time_budget_ms,
+        exposure_ev,
+        volume: volume.clone(),
+        env: env.clone(),
+        show_cfd_box,
+    };
     // hidden: the 3D magnetics cases (every display variant of the Helmholtz coil result and of the scratch models in the
     // folder, both baseline cameras): <out>/<kind>_<case>_cam<k>.png; the argument is the folder with the cached runs
     if let Some(cache) = flag("--mag-baseline") {
@@ -1057,8 +1106,13 @@ fn render_command(args: &[String]) {
             for case in crate::render::baseline::mag_cases(sc.kind, viz) {
                 for k in 0..crate::render::baseline::VARIANTS {
                     let name = format!("{}_{}_cam{k}.png", sc.kind.id(), case.name);
-                    match render_mag_case(sc, &case, k, &request(CameraSpec::Baseline(k), None)).and_then(|st| write_still(&dir.join(&name), &st).map(|_| st)) {
-                        Ok(st) => println!("wrote {name} ({} tris, {} spheres, {} segs, {:.0} ms)", st.sidecar.tris, st.sidecar.spheres, st.sidecar.segs, st.sidecar.time_ms),
+                    match render_mag_case(sc, &case, k, &request(CameraSpec::Baseline(k), None))
+                        .and_then(|st| write_still(&dir.join(&name), &st).map(|_| st))
+                    {
+                        Ok(st) => println!(
+                            "wrote {name} ({} tris, {} spheres, {} segs, {:.0} ms)",
+                            st.sidecar.tris, st.sidecar.spheres, st.sidecar.segs, st.sidecar.time_ms
+                        ),
                         Err(e) => eprintln!("render: {name}: {e}"),
                     }
                     count += 1;
@@ -1089,8 +1143,13 @@ fn render_command(args: &[String]) {
                     CameraSpec::Baseline(k) if baseline_cam => format!("{id}_cam{k}.png"),
                     _ => format!("{id}.png"),
                 };
-                match render_still(&src, &request(cam.clone(), None)).and_then(|st| write_still(&dir.join(&name), &st).map(|_| st)) {
-                    Ok(st) => println!("wrote {name} ({} tris, {} spheres, {} segs, {:.0} ms)", st.sidecar.tris, st.sidecar.spheres, st.sidecar.segs, st.sidecar.time_ms),
+                match render_still(&src, &request(cam.clone(), None))
+                    .and_then(|st| write_still(&dir.join(&name), &st).map(|_| st))
+                {
+                    Ok(st) => println!(
+                        "wrote {name} ({} tris, {} spheres, {} segs, {:.0} ms)",
+                        st.sidecar.tris, st.sidecar.spheres, st.sidecar.segs, st.sidecar.time_ms
+                    ),
                     Err(e) => eprintln!("render: {id}: {e}"),
                 }
             }
@@ -1115,7 +1174,46 @@ fn render_command(args: &[String]) {
             eprintln!("warning: the run reported an error: {e}");
         }
     }
-    let mut src = match results.iter().find(|r| !r.frames.is_empty() || crate::mag::viz::has_mag3d_frames(&r.mag_3d) || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())) {
+    let mut frame_sel = if has("--all-frames") {
+        FrameSel::All
+    } else if let Some(f) = flag("--frames") {
+        FrameSel::parse(&f).unwrap_or_else(|e| die(&e))
+    } else {
+        num("--frame").map_or(FrameSel::Last, FrameSel::One)
+    };
+    let mut src = match results.iter().find(|r| {
+        r.frame_count() > 0
+            || crate::mag::viz::has_mag3d_frames(&r.mag_3d)
+            || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())
+    }) {
+        Some(r) if r.frames.is_empty() && r.frame_count() > 0 => {
+            let nf = r.frame_count();
+            let mut tmp = r.clone();
+            let fetch = |i: usize| r.frame_at(i).map(|f| f.into_owned()).unwrap_or_default();
+            match frame_sel {
+                FrameSel::Last => tmp.frames = if nf == 1 { vec![fetch(0)] } else { vec![fetch(0), fetch(nf - 1)] },
+                FrameSel::One(k) => {
+                    let k = k.min(nf - 1);
+                    tmp.frames = if k == 0 { vec![fetch(0)] } else { vec![fetch(0), fetch(k)] };
+                    frame_sel = FrameSel::Last;
+                }
+                FrameSel::All => tmp.frames = (0..nf).map(fetch).collect(),
+                FrameSel::Range { first, last, step } => {
+                    let end = last.min(nf - 1);
+                    let mut idxs: Vec<usize> = (first.min(end)..=end).step_by(step.max(1)).collect();
+                    if idxs.first() != Some(&0) {
+                        idxs.insert(0, 0);
+                    }
+                    tmp.frames = idxs.into_iter().map(fetch).collect();
+                    frame_sel = if first == 0 {
+                        FrameSel::All
+                    } else {
+                        FrameSel::Range { first: 1, last: tmp.frames.len() - 1, step: 1 }
+                    };
+                }
+            }
+            StillSource::from_result(&name, &tmp).unwrap_or_else(|e| die(&e))
+        }
         Some(r) => StillSource::from_result(&name, r).unwrap_or_else(|e| die(&e)),
         None => StillSource::from_project_with_cad(&name, &loaded.project, true),
     }
@@ -1126,7 +1224,6 @@ fn render_command(args: &[String]) {
     if src.visuals.is_empty() && !crate::mag::viz::has_mag3d_frames(&src.mag_3d) && !src.has_cfd() {
         die("the model has no 3D visuals to render");
     }
-    // a turntable of a static model: the one frame of a model preview repeated for the frames of the orbit
     if let Some(n) = num("--repeat-frame") {
         if src.frames.len() != 1 || n == 0 {
             die("--repeat-frame N needs a source with one frame (a model without results) and N >= 1");
@@ -1136,18 +1233,16 @@ fn render_command(args: &[String]) {
     }
     let format = flag("--format").map_or(ImageFormat::Png8, |f| ImageFormat::parse(&f).unwrap_or_else(|e| die(&e)));
     let aovs = flag("--aovs").map_or(Aovs::default(), |a| Aovs::parse(&a).unwrap_or_else(|e| die(&e)));
-    let frame_sel = if has("--all-frames") {
-        FrameSel::All
-    } else if let Some(f) = flag("--frames") {
-        FrameSel::parse(&f).unwrap_or_else(|e| die(&e))
-    } else {
-        num("--frame").map_or(FrameSel::Last, FrameSel::One)
-    };
     let camera_path = match flag("--camera-path") {
         Some(c) => CameraPath::parse(&c).unwrap_or_else(|e| die(&e)),
         None => CameraPath::Fixed(cams[0].clone()),
     };
-    let fps = flag("--fps").map_or(30.0, |v| v.parse::<f64>().ok().filter(|f| *f > 0.0 && f.is_finite()).unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')"))));
+    let fps = flag("--fps").map_or(30.0, |v| {
+        v.parse::<f64>()
+            .ok()
+            .filter(|f| *f > 0.0 && f.is_finite())
+            .unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')")))
+    });
     let crf = num("--crf").map_or(18, |v| v.min(51) as u8);
     let video = match flag("--video").as_deref() {
         None => VideoFormat::None,
@@ -1158,7 +1253,16 @@ fn render_command(args: &[String]) {
     if video != VideoFormat::None && !frame_sel.is_sequence() {
         die("--video needs a sequence: add --all-frames or --frames first:last[:step]");
     }
-    let job = ExportJob { frames: frame_sel, request: request(cams[0].clone(), None), format, aovs, camera_path, out: Path::new(&out).to_path_buf(), video, oidn: has("--oidn") };
+    let job = ExportJob {
+        frames: frame_sel,
+        request: request(cams[0].clone(), None),
+        format,
+        aovs,
+        camera_path,
+        out: Path::new(&out).to_path_buf(),
+        video,
+        oidn: has("--oidn"),
+    };
     let mut last_reported: Option<std::path::PathBuf> = None;
     let mut encoding_said = false;
     let report = run_export(&src, &job, &mut |p: &ExportProgress| {
@@ -1182,11 +1286,23 @@ fn render_command(args: &[String]) {
     for f in &report.files {
         let mut side = f.as_os_str().to_owned();
         side.push(".json");
-        let sc: Option<serde_json::Value> = std::fs::read_to_string(&side).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let sc: Option<serde_json::Value> =
+            std::fs::read_to_string(&side).ok().and_then(|t| serde_json::from_str(&t).ok());
         match sc {
             Some(sc) => println!(
                 "wrote {} ({}x{}, {}, frame {} of {}, t = {:.4} s): {} triangles, {} spheres, {} segments, {:.0} ms; sidecar {}",
-                f.display(), sc["width"], sc["height"], sc["backend"].as_str().unwrap_or("?"), sc["frame"], sc["frames"], sc["t"].as_f64().unwrap_or(0.0), sc["tris"], sc["spheres"], sc["segs"], sc["time_ms"].as_f64().unwrap_or(0.0), Path::new(&side).display()
+                f.display(),
+                sc["width"],
+                sc["height"],
+                sc["backend"].as_str().unwrap_or("?"),
+                sc["frame"],
+                sc["frames"],
+                sc["t"].as_f64().unwrap_or(0.0),
+                sc["tris"],
+                sc["spheres"],
+                sc["segs"],
+                sc["time_ms"].as_f64().unwrap_or(0.0),
+                Path::new(&side).display()
             ),
             None => println!("wrote {}", f.display()),
         }
@@ -1197,8 +1313,8 @@ fn render_command(args: &[String]) {
 }
 
 pub fn main() {
-    crate::platform::init();   // first: bundled libraries on the search path (Windows)
-    wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
+    crate::platform::init(); // first: bundled libraries on the search path (Windows)
+    wbm::sparse::init_runtime(); // before MKL loads: Intel OpenMP busy-wait
     crate::platform::preload();
     let raw_args: Vec<String> = std::env::args().collect();
     let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
@@ -1237,14 +1353,25 @@ pub fn main() {
         println!("{}", export_fmu_usage());
         return;
     }
-    if args.get(1).is_some_and(|a| matches!(a.as_str(), "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report")) && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+    if args
+        .get(1)
+        .is_some_and(|a| matches!(a.as_str(), "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report"))
+        && args.iter().skip(2).any(|a| a == "--help" || a == "-h")
+    {
         println!("{}", e5_usage());
         return;
     }
     if let Some(c @ ("attest" | "certify" | "pkg" | "cluster")) = args.get(1).map(|a| a.as_str())
         && args.iter().skip(2).any(|a| a == "--help" || a == "-h")
     {
-        println!("{}", match c { "attest" | "certify" => crate::attest::usage(), "pkg" => crate::pkg::usage(), _ => crate::cloud::cluster::usage() });
+        println!(
+            "{}",
+            match c {
+                "attest" | "certify" => crate::attest::usage(),
+                "pkg" => crate::pkg::usage(),
+                _ => crate::cloud::cluster::usage(),
+            }
+        );
         return;
     }
     // `help` only as the command, so that an option value spelled "help" (e.g. `--source help`) is not taken for it
@@ -1257,16 +1384,32 @@ pub fn main() {
             println!("Chrono {}", crate::chrono::chrono_version());
             // `list [physics]`: physics groups (see crate::library::Physics) per example
             let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).map(|s| s.as_str());
-            let want_phys = args.iter().enumerate().skip(2).find(|(i, a)| !a.starts_with("--") && !matches!(args[i - 1].as_str(), "--complexity" | "--dim")).map(|(_, a)| a);
-            let want = want_phys.map(|w| crate::library::Physics::parse(w).unwrap_or_else(|| {
-                    eprintln!("unknown physics '{w}': use {}", crate::library::Physics::ALL.iter().map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase()).collect::<Vec<_>>().join(", "));
-                    std::process::exit(2)
-                }));
-            let want_cx = flag("--complexity").map(|c| {
-                crate::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).unwrap_or_else(|| {
-                    eprintln!("unknown complexity '{c}': use simple, intermediate, advanced or flagship");
+            let want_phys = args
+                .iter()
+                .enumerate()
+                .skip(2)
+                .find(|(i, a)| !a.starts_with("--") && !matches!(args[i - 1].as_str(), "--complexity" | "--dim"))
+                .map(|(_, a)| a);
+            let want = want_phys.map(|w| {
+                crate::library::Physics::parse(w).unwrap_or_else(|| {
+                    eprintln!(
+                        "unknown physics '{w}': use {}",
+                        crate::library::Physics::ALL
+                            .iter()
+                            .map(|p| p.name().split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
                     std::process::exit(2)
                 })
+            });
+            let want_cx = flag("--complexity").map(|c| {
+                crate::demos::Complexity::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(c)).unwrap_or_else(
+                    || {
+                        eprintln!("unknown complexity '{c}': use simple, intermediate, advanced or flagship");
+                        std::process::exit(2)
+                    },
+                )
             });
             let want_dim = flag("--dim").map(|d| {
                 let d = d.to_uppercase();
@@ -1294,7 +1437,12 @@ pub fn main() {
             for ph in crate::library::Physics::ALL {
                 let t = crate::demos::topics_in(&all, phys, Some(ph));
                 let n = phys.iter().filter(|v| v.contains(&ph)).count();
-                println!("{} {}: {n} examples; problem types: {}", ph.icon(), ph.name(), t.iter().map(|(t, n)| format!("{t} ({n})")).collect::<Vec<_>>().join(", "));
+                println!(
+                    "{} {}: {n} examples; problem types: {}",
+                    ph.icon(),
+                    ph.name(),
+                    t.iter().map(|(t, n)| format!("{t} ({n})")).collect::<Vec<_>>().join(", ")
+                );
             }
         }
         Some("oidn-install") => match crate::render::oidn::install(|m| eprintln!("{m}")) {
@@ -1308,8 +1456,9 @@ pub fn main() {
             // ignore a closed pipe (`omp-cli licenses | head`)
             let _ = std::io::Write::write_all(&mut std::io::stdout(), crate::docs::LICENSES.as_bytes());
         }
-        // `info [--require-cantera]`: versions and data folders of the libraries this build loaded; the package
-        // smoke test (scripts/package.sh) uses --require-cantera to make sure Cantera is really linked in
+        // `info [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd]`:
+        // versions, GPU diagnostics, and data folders of the libraries this build loaded; the package
+        // smoke test (scripts/package.sh) uses --require-* to make sure required libraries/helpers are present
         Some("info") => {
             let ct = crate::gas::cantera::available();
             for l in crate::versions::lines() {
@@ -1319,10 +1468,40 @@ pub fn main() {
             if ct {
                 println!("Cantera mechanisms: {}", crate::gas::cantera::data_dir());
             }
+            let sensor_status = match crate::chrono::sensor_available() {
+                2 => "available (IMU/GPS + ray-traced Camera/LiDAR/Radar)",
+                1 => "dynamic only (IMU/GPS; no ray-tracing backend)",
+                _ => "not available in this build",
+            };
+            println!("Chrono::Sensor: {sensor_status}");
+            let gpu_helper = crate::cfd::helper::locate_gpu();
             let lbm = crate::cfd::helper::locate_lbm();
-            match &lbm {
-                None => println!("omp-lbm CFD helper: not found (cargo build --release -p lbm --bin omp-lbm)"),
+            let mpm = crate::mpm::link::locate_mpm();
+            let vbd = crate::vbd::link::locate_vbd();
+            match &gpu_helper {
+                None => println!("omp-gpu unified helper: not found (cargo build --release -p omp-gpu)"),
+                Some(path) => println!("omp-gpu unified helper: {}", path.display()),
+            }
+            match crate::cfd::helper::locate_lbm_standalone() {
                 Some(path) => println!("omp-lbm CFD helper: {}", path.display()),
+                None => match &gpu_helper {
+                    Some(path) => println!("omp-lbm CFD helper: {} (via omp-gpu lbm)", path.display()),
+                    None => println!("omp-lbm CFD helper: not found (cargo build --release -p omp-gpu)"),
+                },
+            }
+            match crate::mpm::link::locate_mpm_standalone() {
+                Some(path) => println!("omp-mpm helper: {}", path.display()),
+                None => match &gpu_helper {
+                    Some(path) => println!("omp-mpm helper: {} (via omp-gpu mpm)", path.display()),
+                    None => println!("omp-mpm helper: not found (CPU fallback; cargo build --release -p omp-gpu)"),
+                },
+            }
+            match crate::vbd::link::locate_vbd_standalone() {
+                Some(path) => println!("omp-vbd helper: {}", path.display()),
+                None => match &gpu_helper {
+                    Some(path) => println!("omp-vbd helper: {} (via omp-gpu vbd)", path.display()),
+                    None => println!("omp-vbd helper: not found (CPU fallback; cargo build --release -p omp-gpu)"),
+                },
             }
             match crate::fmu_export::locate_fmu_library() {
                 None => println!("omp-fmu FMU library: not found (cargo build --release -p omp-fmu)"),
@@ -1333,6 +1512,22 @@ pub fn main() {
                 _ => println!("Open Image Denoise: not installed (omp-cli oidn-install)"),
             }
             println!("PDE matrix engine: {}", crate::pde::accel::backend_name());
+            match crate::pde::gpu::status() {
+                Ok(info) => println!(
+                    "PDE GPU: {} ({}, {}, {})",
+                    info.name,
+                    info.backend,
+                    info.device_type,
+                    if info.has_f64 { "f64" } else { "f32+refinement" }
+                ),
+                Err(err) => println!("PDE GPU: unavailable ({err})"),
+            }
+            if crate::sph::gpu::gpu_available() {
+                let dev = crate::sph::gpu::gpu_device_name().unwrap_or_else(|| "wgpu compute adapter".to_string());
+                println!("SPH GPU: available ({dev})");
+            } else {
+                println!("SPH GPU: unavailable (CPU fallback)");
+            }
             let npu = crate::opt::probe_npu_runtime();
             if npu.available {
                 let ver = npu.runtime_version.as_deref().unwrap_or("?");
@@ -1341,10 +1536,7 @@ pub fn main() {
                 } else {
                     npu.available_providers.join(", ")
                 };
-                println!(
-                    "NPU / ONNX Runtime: v{ver} (selected={}, providers=[{eps}])",
-                    npu.selected_provider
-                );
+                println!("NPU / ONNX Runtime: v{ver} (selected={}, providers=[{eps}])", npu.selected_provider);
             } else {
                 println!(
                     "NPU / ONNX Runtime: not loaded (selected={}, set OMP_ONNXRUNTIME_LIB to enable)",
@@ -1356,13 +1548,27 @@ pub fn main() {
                 std::process::exit(3);
             }
             if args.iter().any(|a| a == "--require-lbm") && lbm.is_none() {
-                eprintln!("error: --require-lbm: the omp-lbm CFD helper is not installed");
+                eprintln!("error: --require-lbm: neither omp-lbm nor omp-gpu CFD helper is installed");
                 std::process::exit(4);
+            }
+            if args.iter().any(|a| a == "--require-gpu") && gpu_helper.is_none() {
+                eprintln!("error: --require-gpu: the unified omp-gpu helper is not installed");
+                std::process::exit(5);
+            }
+            if args.iter().any(|a| a == "--require-mpm") && mpm.is_none() {
+                eprintln!("error: --require-mpm: neither omp-mpm nor omp-gpu helper is installed");
+                std::process::exit(6);
+            }
+            if args.iter().any(|a| a == "--require-vbd") && vbd.is_none() {
+                eprintln!("error: --require-vbd: neither omp-vbd nor omp-gpu helper is installed");
+                std::process::exit(7);
             }
         }
         // `cfd-devices`: compute devices `omp-lbm` sees (ids for the CFD domain's `device` / `devices` attributes)
         Some("cfd-devices") => match crate::cfd::helper::device_infos() {
-            Ok(v) if v.is_empty() => println!("no compute device found (install a GPU driver for CUDA/Vulkan/Metal/DX12, or a CPU runtime)"),
+            Ok(v) if v.is_empty() => {
+                println!("no compute device found (install a GPU driver for CUDA/Vulkan/Metal/DX12, or a CPU runtime)")
+            }
             Ok(v) => {
                 for d in v {
                     println!(
@@ -1393,7 +1599,10 @@ pub fn main() {
             }
         }
         Some("render-caps") => {
-            let selected = crate::render::device::RenderDevice::create(&crate::render::device::DeviceOptions { allow_software: true, ..Default::default() });
+            let selected = crate::render::device::RenderDevice::create(&crate::render::device::DeviceOptions {
+                allow_software: true,
+                ..Default::default()
+            });
             match crate::render::device::enumerate() {
                 Ok(list) => {
                     let sel = selected.as_ref().ok().map(|d| d.adapter.get_info());
@@ -1402,12 +1611,19 @@ pub fn main() {
                         .enumerate()
                         .map(|(i, (a, caps))| {
                             let info = a.get_info();
-                            let is_selected = sel.as_ref().is_some_and(|s| s.name == info.name && s.backend == info.backend && s.device == info.device && s.vendor == info.vendor);
+                            let is_selected = sel.as_ref().is_some_and(|s| {
+                                s.name == info.name
+                                    && s.backend == info.backend
+                                    && s.device == info.device
+                                    && s.vendor == info.vendor
+                            });
                             serde_json::json!({ "index": i, "selected": is_selected, "caps": caps })
                         })
                         .collect();
                     let sel_json = match &selected {
-                        Ok(d) => serde_json::json!({ "adapter": d.caps.adapter, "summary": d.caps.summary_line(), "request": d.request }),
+                        Ok(d) => {
+                            serde_json::json!({ "adapter": d.caps.adapter, "summary": d.caps.summary_line(), "request": d.request })
+                        }
                         Err(e) => serde_json::json!({ "error": e.to_string() }),
                     };
                     let out = serde_json::json!({
@@ -1439,14 +1655,23 @@ pub fn main() {
                 std::process::exit(1);
             };
             let (width, height) = match flag("--size") {
-                Some(sz) => parse_size(&sz).unwrap_or_else(|| die(&format!("--size expects WxH, e.g. 1920x1080 (got '{sz}')"))),
+                Some(sz) => {
+                    parse_size(&sz).unwrap_or_else(|| die(&format!("--size expects WxH, e.g. 1920x1080 (got '{sz}')")))
+                }
                 None => (1280, 720),
             };
-            let camera = flag("--camera").map_or(CameraSpec::Fit, |c| CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e))));
-            let fps = flag("--fps").map(|v| v.parse::<f64>().ok().filter(|f| *f > 0.0 && f.is_finite()).unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')"))));
+            let camera = flag("--camera")
+                .map_or(CameraSpec::Fit, |c| CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e))));
+            let fps = flag("--fps").map(|v| {
+                v.parse::<f64>()
+                    .ok()
+                    .filter(|f| *f > 0.0 && f.is_finite())
+                    .unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')")))
+            });
             let loaded = load_full_or_exit(Some(&name));
             if has("--physics-only") {
-                let report = crate::usd_export::export_usd_physics_project(&loaded.project, Path::new(&out)).unwrap_or_else(|e| die(&e));
+                let report = crate::usd_export::export_usd_physics_project(&loaded.project, Path::new(&out))
+                    .unwrap_or_else(|e| die(&e));
                 for w in &report.warnings {
                     eprintln!("warning: {w}");
                 }
@@ -1460,7 +1685,11 @@ pub fn main() {
                     eprintln!("warning: the run reported an error: {e}");
                 }
             }
-            let src = match results.iter().find(|r| !r.frames.is_empty() || crate::mag::viz::has_mag3d_frames(&r.mag_3d) || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())) {
+            let src = match results.iter().find(|r| {
+                r.frame_count() > 0
+                    || crate::mag::viz::has_mag3d_frames(&r.mag_3d)
+                    || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())
+            }) {
                 Some(r) => StillSource::from_result(&name, r).unwrap_or_else(|e| die(&e)),
                 None => StillSource::from_preview(&name, &loaded.project),
             };
@@ -1481,18 +1710,29 @@ pub fn main() {
             };
             let req = StillRequest { width, height, camera, ..Default::default() };
             let mut last = 0usize;
-            let report = crate::usd_export::export_usda_with(&src, &frames, &req, Path::new(&out), &opts, &mut |done, total| {
-                if done != last && (done % 10 == 0 || done == total) {
-                    eprintln!("export-usd: [{done}/{total}]");
-                    last = done;
-                }
-                true
-            })
-            .unwrap_or_else(|e| die(&e));
+            let report =
+                crate::usd_export::export_usda_with(&src, &frames, &req, Path::new(&out), &opts, &mut |done, total| {
+                    if done != last && (done % 10 == 0 || done == total) {
+                        eprintln!("export-usd: [{done}/{total}]");
+                        last = done;
+                    }
+                    true
+                })
+                .unwrap_or_else(|e| die(&e));
             for w in &report.warnings {
                 eprintln!("warning: {w}");
             }
-            println!("wrote {} ({} prims, {} time samples){}", out, report.prims, report.time_samples, if report.files.len() > 1 { format!(" + {} texture file(s)", report.files.len() - 1) } else { String::new() });
+            println!(
+                "wrote {} ({} prims, {} time samples){}",
+                out,
+                report.prims,
+                report.time_samples,
+                if report.files.len() > 1 {
+                    format!(" + {} texture file(s)", report.files.len() - 1)
+                } else {
+                    String::new()
+                }
+            );
         }
         Some("import-usd") => {
             const USAGE: &str = "usage: omp-cli import-usd <scene.usda> --out <model.json>";
@@ -1513,7 +1753,13 @@ pub fn main() {
                 eprintln!("error: cannot write {out}: {e}");
                 std::process::exit(1);
             });
-            println!("imported {} ({} components, {} connections) -> {}", src, proj.components.len(), proj.connections.len(), out);
+            println!(
+                "imported {} ({} components, {} connections) -> {}",
+                src,
+                proj.components.len(),
+                proj.connections.len(),
+                out
+            );
         }
         Some("import-robot") => {
             const USAGE: &str = "usage: omp-cli import-robot <robot.(xml|urdf|usda)> --out <model.json> [--controller none|ik|onnx] [--contact-sensors] [--name <name>]";
@@ -1549,7 +1795,16 @@ pub fn main() {
             });
             println!(
                 "imported {} [{}] -> {} ({} bodies, {} joints, {} motors, {} tendons, {} contact sensors, controller={}, validation_errors={})",
-                src, rep.format, out, rep.bodies, rep.joints, rep.motors, rep.tendons, rep.contact_sensors.len(), rep.controller_kind, rep.validation_errors
+                src,
+                rep.format,
+                out,
+                rep.bodies,
+                rep.joints,
+                rep.motors,
+                rep.tendons,
+                rep.contact_sensors.len(),
+                rep.controller_kind,
+                rep.validation_errors
             );
         }
         Some("render-check") => {
@@ -1563,7 +1818,9 @@ pub fn main() {
                 let mut r = crate::usd_export::check(&Path::new(&out).join("usd"));
                 r["pass"] = r["ok"].clone();
                 Ok(r)
-            } else { crate::render::pt_check::run(&only, quick, Path::new(&out)) };
+            } else {
+                crate::render::pt_check::run(&only, quick, Path::new(&out))
+            };
             match report {
                 Ok(report) => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -1587,13 +1844,16 @@ pub fn main() {
             // GPU geometry benchmark; path tracing is now `render --preset pt`
             let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
             let Some(out) = flag("--out").filter(|_| args.iter().any(|a| a == "--geom-bench")) else {
-                eprintln!("usage: omp-cli render-spike <example | model.json | results.ompr> --out <png> --geom-bench [--size WxH] [--run] [--subdivide L]");
+                eprintln!(
+                    "usage: omp-cli render-spike <example | model.json | results.ompr> --out <png> --geom-bench [--size WxH] [--run] [--subdivide L]"
+                );
                 eprintln!("(the path tracer spike was replaced by: omp-cli render <example> --preset pt --out <png>)");
                 std::process::exit(1);
             };
             let (mut width, mut height) = (1280u32, 720u32);
             if let Some(sz) = flag("--size") {
-                let parsed = sz.split_once(['x', 'X']).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
+                let parsed =
+                    sz.split_once(['x', 'X']).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
                 match parsed {
                     Some((w, h)) if w > 0 && h > 0 => (width, height) = (w, h),
                     _ => {
@@ -1602,10 +1862,14 @@ pub fn main() {
                     }
                 }
             }
-            let num = |n: &str| flag(n).map(|v| v.parse::<u32>().unwrap_or_else(|_| {
-                eprintln!("error: {n} expects a non-negative integer (got '{v}')");
-                std::process::exit(1)
-            }));
+            let num = |n: &str| {
+                flag(n).map(|v| {
+                    v.parse::<u32>().unwrap_or_else(|_| {
+                        eprintln!("error: {n} expects a non-negative integer (got '{v}')");
+                        std::process::exit(1)
+                    })
+                })
+            };
             let loaded = load_full_or_exit(args.get(2));
             let mut results = loaded.results;
             if results.is_empty() && args.iter().any(|a| a == "--run") {
@@ -1615,8 +1879,13 @@ pub fn main() {
                 }
             }
             let name = args.get(2).cloned().unwrap_or_default();
-            let scene = match results.first().filter(|r| !r.frames.is_empty()) {
-                Some(r) => crate::render::spike::SpikeScene::from_visuals(&name, &r.visuals, r.frames.last().unwrap(), &r.field_name),
+            let scene = match results
+                .first()
+                .and_then(|r| r.frame_count().checked_sub(1).and_then(|i| r.frame_at(i)).map(|frame| (r, frame)))
+            {
+                Some((r, frame)) => {
+                    crate::render::spike::SpikeScene::from_visuals(&name, &r.visuals, &frame, &r.field_name)
+                }
                 None => {
                     let pv = crate::run::preview(&loaded.project);
                     if let Some(e) = &pv.error {
@@ -1629,7 +1898,12 @@ pub fn main() {
                 Some(l) if l > 0 => scene.subdivided(l),
                 _ => scene,
             };
-            eprintln!("scene: {} vertices, {} triangles, scalar: {}", scene.positions.len(), scene.triangles.len(), scene.scalar_source);
+            eprintln!(
+                "scene: {} vertices, {} triangles, scalar: {}",
+                scene.positions.len(),
+                scene.triangles.len(),
+                scene.scalar_source
+            );
             let rd = match crate::render::device::RenderDevice::create(&Default::default()) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1648,7 +1922,9 @@ pub fn main() {
                         }
                         for (name, rgba) in &images {
                             let file = format!("{stem}_{name}.png");
-                            if let Err(e) = crate::render::export::write_png(Path::new(&file), report.width, report.height, rgba) {
+                            if let Err(e) =
+                                crate::render::export::write_png(Path::new(&file), report.width, report.height, rgba)
+                            {
                                 eprintln!("error: {e}");
                             }
                         }
@@ -1656,15 +1932,29 @@ pub fn main() {
                         let _ = std::fs::write(&side, serde_json::to_string_pretty(&report).unwrap_or_default());
                         println!(
                             "geometry: {} vertices, {} triangles, {} meshlets (max {}v/{}t, mean fill {:.1}v/{:.1}t, build {:.1} ms)",
-                            report.vertices, report.triangles, report.meshlets, report.meshlet_max_vertices, report.meshlet_max_triangles,
-                            report.mean_meshlet_fill_vertices, report.mean_meshlet_fill_triangles, report.meshlet_build_ms
+                            report.vertices,
+                            report.triangles,
+                            report.meshlets,
+                            report.meshlet_max_vertices,
+                            report.meshlet_max_triangles,
+                            report.mean_meshlet_fill_vertices,
+                            report.mean_meshlet_fill_triangles,
+                            report.meshlet_build_ms
                         );
                         for p in &report.paths {
                             match &p.error {
                                 Some(e) => println!("  {:8} unavailable: {e}", p.path),
                                 None => println!(
                                     "  {:8} frame {:.3} ms (p90 {:.3}), pipelined {:.3} ms, visible meshlets {:?}, triangles {:?}, max diff vs cpu {:?}, pixels>2 {:?}, setup {:.1} ms",
-                                    p.path, p.frame_ms_median, p.frame_ms_p90, p.pipelined_ms_median, p.visible_meshlets, p.visible_triangles, p.max_channel_diff, p.pixels_over_2, p.setup_ms
+                                    p.path,
+                                    p.frame_ms_median,
+                                    p.frame_ms_p90,
+                                    p.pipelined_ms_median,
+                                    p.visible_meshlets,
+                                    p.visible_triangles,
+                                    p.max_channel_diff,
+                                    p.pixels_over_2,
+                                    p.setup_ms
                                 ),
                             }
                         }
@@ -1692,7 +1982,12 @@ pub fn main() {
             if let Some(e) = &pv.error {
                 println!("ERROR: {e}");
             }
-            println!("{} visuals, {} bodies in snapshot, {} FE nodes", pv.visuals.len(), pv.snap.bodies.len(), pv.snap.nodes.len());
+            println!(
+                "{} visuals, {} bodies in snapshot, {} FE nodes",
+                pv.visuals.len(),
+                pv.snap.bodies.len(),
+                pv.snap.nodes.len()
+            );
             for v in &pv.visuals {
                 let s = format!("{v:?}");
                 println!("  {}", &s[..s.len().min(140)]);
@@ -1835,10 +2130,23 @@ pub fn main() {
             });
             for r in &all {
                 println!("-- case '{}': {:.2} s wall, coords {:?}", r.case_name, r.wall_time, r.n_coords);
-                let nc = r.frames.iter().filter(|f| !f.contacts.is_empty()).count();
-                if nc > 0 {
-                    let mx = r.frames.iter().flat_map(|f| f.contacts.iter()).map(|c| (c[3] * c[3] + c[4] * c[4] + c[5] * c[5]).sqrt()).fold(0.0f32, f32::max);
-                    println!("   contact vectors in {nc} of {} frames (up to {} per frame), largest {mx:.4e} N", r.frames.len(), r.frames.iter().map(|f| f.contacts.len()).max().unwrap_or(0));
+                if !r.frames.is_empty() {
+                    let nc = r.frames.iter().filter(|f| !f.contacts.is_empty()).count();
+                    if nc > 0 {
+                        let mx = r
+                            .frames
+                            .iter()
+                            .flat_map(|f| f.contacts.iter())
+                            .map(|c| (c[3] * c[3] + c[4] * c[4] + c[5] * c[5]).sqrt())
+                            .fold(0.0f32, f32::max);
+                        println!(
+                            "   contact vectors in {nc} of {} frames (up to {} per frame), largest {mx:.4e} N",
+                            r.frames.len(),
+                            r.frames.iter().map(|f| f.contacts.len()).max().unwrap_or(0)
+                        );
+                    }
+                } else if r.has_contacts() {
+                    println!("   contact vectors recorded across {} disk-backed frames", r.frame_count());
                 }
                 if let Some(e) = &r.error {
                     println!("   ERROR: {e}");
@@ -1850,27 +2158,52 @@ pub fn main() {
                     }
                 }
                 for sp in &r.spectra {
-                    println!("   spectrum {:>14} | {:<34} {}", sp.comp, sp.name, sp.data.iter().zip(&sp.freq).map(|(v, f)| format!("{f:.0} Hz: {v:.3}")).collect::<Vec<_>>().join(", "));
+                    println!(
+                        "   spectrum {:>14} | {:<34} {}",
+                        sp.comp,
+                        sp.name,
+                        sp.data
+                            .iter()
+                            .zip(&sp.freq)
+                            .map(|(v, f)| format!("{f:.0} Hz: {v:.3}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
                 }
                 for c in &r.curves {
                     let at = |i: usize| format!("{}={:.4}: {:.5e}", c.x_name, c.x[i], c.y[i]);
                     let n = c.x.len();
-                    let pick: Vec<usize> = if n <= 6 { (0..n).collect() } else { (0..6).map(|k| k * (n - 1) / 5).collect() };
-                    println!("   curve {:>14} | {:<28} [{}] {} pts: {}", c.comp, c.name, c.unit, n, pick.iter().map(|i| at(*i)).collect::<Vec<_>>().join("; "));
+                    let pick: Vec<usize> =
+                        if n <= 6 { (0..n).collect() } else { (0..6).map(|k| k * (n - 1) / 5).collect() };
+                    println!(
+                        "   curve {:>14} | {:<28} [{}] {} pts: {}",
+                        c.comp,
+                        c.name,
+                        c.unit,
+                        n,
+                        pick.iter().map(|i| at(*i)).collect::<Vec<_>>().join("; ")
+                    );
                 }
                 for (comp, name, v, unit) in &r.metrics {
                     println!("   metric {comp} | {name} = {v:.6e} {unit}");
                 }
-                let last = r.time.len().saturating_sub(1);
-                println!("   {} samples, t_end = {:.4}", r.time.len(), r.time.get(last).copied().unwrap_or(0.0));
+                let n_samples = r.sample_count();
+                let last = n_samples.saturating_sub(1);
+                println!("   {} samples, t_end = {:.4}", n_samples, r.time_at(last).unwrap_or(0.0));
                 for (i, ch) in r.channels.iter().enumerate() {
-                    let d = &r.data[i];
-                    if d.is_empty() {
+                    let n_ch = r.channel_len(i);
+                    if n_ch == 0 {
                         continue;
                     }
-                    let mn = d.iter().cloned().fold(f64::INFINITY, f64::min);
-                    let mx = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    println!("   {:>22} | {:<34} final {:>12.5e}  [{:.4e}, {:.4e}] {}", ch.comp, ch.name, d[last.min(d.len() - 1)], mn, mx, ch.unit);
+                    let fin_v = r.channel_at(i, last.min(n_ch - 1)).unwrap_or(f64::NAN);
+                    let (mn, mx) = match r.channel_summary(i) {
+                        Some(cs) if cs.finite_count > 0 => (cs.min, cs.max),
+                        _ => (f64::INFINITY, f64::NEG_INFINITY),
+                    };
+                    println!(
+                        "   {:>22} | {:<34} final {:>12.5e}  [{:.4e}, {:.4e}] {}",
+                        ch.comp, ch.name, fin_v, mn, mx, ch.unit
+                    );
                 }
             }
             if let Some(i) = args.iter().position(|a| a == "--save") {
@@ -1879,7 +2212,13 @@ pub fn main() {
                     std::process::exit(1);
                 };
                 let path = Path::new(file);
-                match crate::run::save_file_full(path, &p, Some(&all), loaded.opt_result.as_ref(), loaded.mc_result.as_ref()) {
+                match crate::run::save_file_full(
+                    path,
+                    &p,
+                    Some(&all),
+                    loaded.opt_result.as_ref(),
+                    loaded.mc_result.as_ref(),
+                ) {
                     Ok(()) => println!("saved model with {} result case(s) to {}", all.len(), path.display()),
                     Err(e) => {
                         eprintln!("error: cannot save '{}': {e}", path.display());
@@ -1887,8 +2226,13 @@ pub fn main() {
                     }
                 }
             }
-            let explicit_export_fmt = args.iter().position(|a| a == "--export-format").and_then(|i| args.get(i + 1)).cloned();
-            let run_case_opt = args.iter().position(|a| a == "--case").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
+            let explicit_export_fmt =
+                args.iter().position(|a| a == "--export-format").and_then(|i| args.get(i + 1)).cloned();
+            let run_case_opt = args
+                .iter()
+                .position(|a| a == "--case")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse::<usize>().ok());
             let run_quantities: Option<Vec<String>> = {
                 let mut acc: Option<Vec<String>> = None;
                 for (qi, qa) in args.iter().enumerate() {
@@ -1906,7 +2250,8 @@ pub fn main() {
                 }
                 acc
             };
-            let run_initial_field = args.iter().position(|a| a == "--initial-field").and_then(|i| args.get(i + 1)).cloned();
+            let run_initial_field =
+                args.iter().position(|a| a == "--initial-field").and_then(|i| args.get(i + 1)).cloned();
             for (idx, a) in args.iter().enumerate() {
                 if a == "--export" {
                     let Some(file) = args.get(idx + 1) else {
@@ -1941,7 +2286,8 @@ pub fn main() {
                         crate::html3d::HtmlViewerMode::Interactive,
                         run_quantities.as_deref(),
                         run_initial_field.as_deref(),
-                        crate::render::export::model_dir(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("0"))).as_deref(),
+                        crate::render::export::model_dir(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("0")))
+                            .as_deref(),
                     ) {
                         Ok(sum) => println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note),
                         Err(e) => {
@@ -2036,7 +2382,9 @@ pub fn main() {
         }
         Some("audio") => {
             let Some(arg) = args.get(2) else {
-                eprintln!("usage: omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S] [--speed X] [--from T] [--excitation KIND] [--f0 HZ] [--rate HZ] [--calibrated PA] [--dry] [--variation PCT] [--noise-db DB] [--room PCT]");
+                eprintln!(
+                    "usage: omp-cli audio <saved.ompr | demo | model.json> [out_dir] [--source TEXT] [--seconds S] [--speed X] [--from T] [--excitation KIND] [--f0 HZ] [--rate HZ] [--calibrated PA] [--dry] [--variation PCT] [--noise-db DB] [--room PCT]"
+                );
                 std::process::exit(1);
             };
             let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -2112,17 +2460,39 @@ pub fn main() {
                         continue;
                     }
                     match &out {
-                        None => println!("{:>3}  {}{} — {}", n, if multi { format!("[{}] ", r.case_name) } else { String::new() }, s.label(), s.detail()),
+                        None => println!(
+                            "{:>3}  {}{} — {}",
+                            n,
+                            if multi { format!("[{}] ", r.case_name) } else { String::new() },
+                            s.label(),
+                            s.detail()
+                        ),
                         Some(dir) => {
                             let _ = std::fs::create_dir_all(dir);
-                            let stem = if multi { format!("{}_{}", r.case_name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"), crate::audio::file_stem(&s)) } else { crate::audio::file_stem(&s) };
+                            let stem = if multi {
+                                format!(
+                                    "{}_{}",
+                                    r.case_name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                                    crate::audio::file_stem(&s)
+                                )
+                            } else {
+                                crate::audio::file_stem(&s)
+                            };
                             let path = dir.join(format!("{stem}.wav"));
                             let mut src_set = set.clone();
                             if explicit_seconds.is_none() && !s.is_spectrum() && s.duration > 0.0 {
                                 src_set.seconds = s.duration;
                             }
-                            match crate::audio::render(r, &s, &src_set).and_then(|c| crate::audio::write_wav(&path, &c).map(|_| c)) {
-                                Ok(c) => println!("wrote {} ({} s): {}{}", path.display(), crate::model::fmt_num(c.seconds()), c.note, if c.clipped { " [clipped]" } else { "" }),
+                            match crate::audio::render(r, &s, &src_set)
+                                .and_then(|c| crate::audio::write_wav(&path, &c).map(|_| c))
+                            {
+                                Ok(c) => println!(
+                                    "wrote {} ({} s): {}{}",
+                                    path.display(),
+                                    crate::model::fmt_num(c.seconds()),
+                                    c.note,
+                                    if c.clipped { " [clipped]" } else { "" }
+                                ),
                                 Err(e) => eprintln!("{}: {e}", s.label()),
                             }
                         }
@@ -2142,11 +2512,20 @@ pub fn main() {
                 std::process::exit(1);
             }
         },
-        Some("show") => match crate::run::load_file_full(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
+        Some("show") => match crate::run::load_file_paged(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or(""))) {
             Ok((p, r, opt_res, mc_res)) => {
                 println!("{}: {} components, {} result case(s)", p.name, p.components.len(), r.len());
                 for c in &r {
-                    println!("  {}: {} channels, {} samples, {} frames, {} modes, {} spectra, {} visuals", c.case_name, c.channels.len(), c.time.len(), c.frames.len(), c.modes.len(), c.spectra.len(), c.visuals.len());
+                    println!(
+                        "  {}: {} channels, {} samples, {} frames, {} modes, {} spectra, {} visuals",
+                        c.case_name,
+                        c.channels.len(),
+                        c.sample_count(),
+                        c.frame_count(),
+                        c.modes.len(),
+                        c.spectra.len(),
+                        c.visuals.len()
+                    );
                 }
                 if let Some(opt) = &opt_res {
                     print_opt_summary("optimization/DOE", opt);
@@ -2156,7 +2535,10 @@ pub fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("error: cannot load '{}': {e}\nusage: omp-cli show <saved.ompr>", args.get(2).map(|s| s.as_str()).unwrap_or(""));
+                eprintln!(
+                    "error: cannot load '{}': {e}\nusage: omp-cli show <saved.ompr>",
+                    args.get(2).map(|s| s.as_str()).unwrap_or("")
+                );
                 std::process::exit(1);
             }
         },
@@ -2206,15 +2588,13 @@ pub fn main() {
                 std::process::exit(2);
             }
         }
-        Some("chem-sensitivity") => {
-            match crate::chem::cli_sensitivity(&args[2..]) {
-                Ok(out) => print!("{out}"),
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
+        Some("chem-sensitivity") => match crate::chem::cli_sensitivity(&args[2..]) {
+            Ok(out) => print!("{out}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
-        }
+        },
         Some("scorecard") => {
             let cli = parse_scorecard_args(&args);
             if cli.list {
@@ -2253,10 +2633,7 @@ pub fn main() {
                 std::process::exit(1);
             }
             let total = selected.len();
-            let opts = crate::scorecard::ScorecardOptions {
-                domains: cli.domains,
-                timeout_s: cli.timeout_s,
-            };
+            let opts = crate::scorecard::ScorecardOptions { domains: cli.domains, timeout_s: cli.timeout_s };
             let mut idx = 0usize;
             let report = crate::scorecard::run_scorecard(&opts, |o| {
                 idx += 1;
@@ -2306,7 +2683,9 @@ pub fn main() {
             // `certify` is the old name of `attest` (and `certify verify` of `attest check`); kept for one release
             let mut rest: Vec<String> = args[2..].to_vec();
             if c == "certify" {
-                eprintln!("note: `omp-cli certify` is deprecated: use `omp-cli attest` (`certify verify` is now `attest check`)");
+                eprintln!(
+                    "note: `omp-cli certify` is deprecated: use `omp-cli attest` (`certify verify` is now `attest check`)"
+                );
                 if rest.first().is_some_and(|a| a == "verify") {
                     rest[0] = "check".into();
                 }
@@ -2365,7 +2744,9 @@ pub fn main() {
         Some("psycho") => run_psycho_cli(&args),
         Some("cad") => run_cad_cli(&args),
         Some("export-fmu") => run_export_fmu_cli(&args),
-        Some("daq") | Some("calibrate") | Some("efficiency-map") | Some("drive-cycle") | Some("report") => run_e5_cli(&args),
+        Some("daq") | Some("calibrate") | Some("efficiency-map") | Some("drive-cycle") | Some("report") => {
+            run_e5_cli(&args)
+        }
         Some("post3d") => match crate::post3d::tools::cli(&args[2..]) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -2384,7 +2765,8 @@ pub fn main() {
                 Ok((_, results, _, _)) => {
                     let case = a.get("case").and_then(|v| v.as_u64()).map(|v| v as usize);
                     let hit = results.iter().find(|r| case.is_none_or(|i| r.case == i));
-                    match hit.ok_or_else(|| "no result case".to_string()).and_then(|r| crate::life::fatigue_tool(r, &a)) {
+                    match hit.ok_or_else(|| "no result case".to_string()).and_then(|r| crate::life::fatigue_tool(r, &a))
+                    {
                         Ok(s) => print!("{s}"),
                         Err(e) => {
                             eprintln!("error: {e}");
@@ -2467,22 +2849,70 @@ fn run_post_cli(args: &[String]) {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--mode" | "-m" => { mode = Some(need_val(args, i, a)); i += 1; }
-            "--other" => { other_file = Some(need_val(args, i, a)); i += 1; }
-            "--case" | "--case-a" => { case_a = parse_usize(&need_val(args, i, a), a); i += 1; }
-            "--case-b" => { case_b = Some(parse_usize(&need_val(args, i, a), a)); i += 1; }
-            "--frame" => { frame = Some(parse_usize(&need_val(args, i, a), a)); i += 1; }
-            "--expr" => { expr_str = Some(need_val(args, i, a)); i += 1; }
-            "--stackup" => { stackup = need_val(args, i, a); i += 1; }
-            "--ply-t" => { ply_t = parse_f64(&need_val(args, i, a), a); i += 1; }
-            "--material" => { material = need_val(args, i, a); i += 1; }
-            "--criterion" => { criterion = need_val(args, i, a); i += 1; }
-            "--nx" => { n_force[0] = parse_f64(&need_val(args, i, a), a); i += 1; }
-            "--ny" => { n_force[1] = parse_f64(&need_val(args, i, a), a); i += 1; }
-            "--nxy" => { n_force[2] = parse_f64(&need_val(args, i, a), a); i += 1; }
-            "--mx" => { m_moment[0] = parse_f64(&need_val(args, i, a), a); i += 1; }
-            "--my" => { m_moment[1] = parse_f64(&need_val(args, i, a), a); i += 1; }
-            "--mxy" => { m_moment[2] = parse_f64(&need_val(args, i, a), a); i += 1; }
+            "--mode" | "-m" => {
+                mode = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--other" => {
+                other_file = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--case" | "--case-a" => {
+                case_a = parse_usize(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--case-b" => {
+                case_b = Some(parse_usize(&need_val(args, i, a), a));
+                i += 1;
+            }
+            "--frame" => {
+                frame = Some(parse_usize(&need_val(args, i, a), a));
+                i += 1;
+            }
+            "--expr" => {
+                expr_str = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--stackup" => {
+                stackup = need_val(args, i, a);
+                i += 1;
+            }
+            "--ply-t" => {
+                ply_t = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--material" => {
+                material = need_val(args, i, a);
+                i += 1;
+            }
+            "--criterion" => {
+                criterion = need_val(args, i, a);
+                i += 1;
+            }
+            "--nx" => {
+                n_force[0] = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--ny" => {
+                n_force[1] = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--nxy" => {
+                n_force[2] = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--mx" => {
+                m_moment[0] = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--my" => {
+                m_moment[1] = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
+            "--mxy" => {
+                m_moment[2] = parse_f64(&need_val(args, i, a), a);
+                i += 1;
+            }
             "--json" => json_out = true,
             x if x.starts_with('-') => {
                 eprintln!("error: unknown option '{x}' for `post`\n\n{}", post_usage());
@@ -2552,7 +2982,9 @@ fn run_post_cli(args: &[String]) {
         }
         "clt" => {
             let mat = match material.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-                "carbon_epoxy" | "carbon" | "cfrp" | "as4_3501_6" => crate::comp::PlyMaterial::carbon_epoxy_as4_3501_6(),
+                "carbon_epoxy" | "carbon" | "cfrp" | "as4_3501_6" => {
+                    crate::comp::PlyMaterial::carbon_epoxy_as4_3501_6()
+                }
                 "e_glass" | "eglass" | "glass" | "gfrp" => crate::comp::PlyMaterial::e_glass_epoxy(),
                 "nafems_r0031" | "nafems" => crate::comp::PlyMaterial::nafems_r0031(),
                 other => {
@@ -2567,7 +2999,9 @@ fn run_post_cli(args: &[String]) {
                 "max_stress" | "maxstress" => crate::comp::FailureCriterion::MaxStress,
                 "max_strain" | "maxstrain" => crate::comp::FailureCriterion::MaxStrain,
                 other => {
-                    eprintln!("error: unknown --criterion '{other}' (use tsai_wu, hashin, puck, max_stress, or max_strain)");
+                    eprintln!(
+                        "error: unknown --criterion '{other}' (use tsai_wu, hashin, puck, max_stress, or max_strain)"
+                    );
                     std::process::exit(1);
                 }
             };
@@ -2654,26 +3088,31 @@ fn run_post_cli(args: &[String]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             });
-            let frames = if !r.frames.is_empty() {
-                &r.frames
-            } else if let Some(m) = r.modes.first() {
-                &m.frames
+            let (snap_ref, ref_snap_ref) = if r.frame_count() > 0 {
+                let nf = r.frame_count();
+                let fi = frame.unwrap_or(nf - 1).min(nf - 1);
+                (r.frame_at(fi).unwrap(), r.frame_at(0).unwrap())
+            } else if let Some(m) = r.modes.first()
+                && !m.frames.is_empty()
+            {
+                let fi = frame.unwrap_or(m.frames.len() - 1).min(m.frames.len() - 1);
+                (crate::run::FrameRef::Borrowed(&m.frames[fi]), crate::run::FrameRef::Borrowed(&m.frames[0]))
             } else {
                 eprintln!("error: case {} contains no mesh frames", r.case);
                 std::process::exit(1);
             };
-            let fi = frame.unwrap_or(frames.len() - 1).min(frames.len() - 1);
-            let snap = &frames[fi];
-            let ref_snap = &frames[0];
+            let (snap, ref_snap) = (&*snap_ref, &*ref_snap_ref);
             let mut fields = std::collections::BTreeMap::<String, Vec<f64>>::new();
             let n = snap.nodes.len();
             if n > 0 {
                 let (mut xs, mut ys, mut zs) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-                let (mut ux, mut uy, mut uz, mut umag) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                let (mut ux, mut uy, mut uz, mut umag) =
+                    (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
                 for k in 0..n {
                     let pt = snap.nodes[k];
                     let p0 = ref_snap.nodes.get(k).copied().unwrap_or(pt);
-                    let (dx, dy, dz) = (pt[0] as f64 - p0[0] as f64, pt[1] as f64 - p0[1] as f64, pt[2] as f64 - p0[2] as f64);
+                    let (dx, dy, dz) =
+                        (pt[0] as f64 - p0[0] as f64, pt[1] as f64 - p0[1] as f64, pt[2] as f64 - p0[2] as f64);
                     xs.push(pt[0] as f64);
                     ys.push(pt[1] as f64);
                     zs.push(pt[2] as f64);
@@ -2697,7 +3136,7 @@ fn run_post_cli(args: &[String]) {
             {
                 fields.insert("vm_stress".into(), st0.iter().map(|&v| v as f64).collect());
             } else {
-                eprintln!("error: frame {fi} has neither FE nodes nor elemental stress values");
+                eprintln!("error: frame {i} has neither FE nodes nor elemental stress values");
                 std::process::exit(1);
             }
             let res = crate::post::eval_mesh_field_expr(&ex, &fields).unwrap_or_else(|e| {
@@ -2708,7 +3147,7 @@ fn run_post_cli(args: &[String]) {
                 let out = serde_json::json!({
                     "mode": "expr",
                     "expression": res.expression,
-                    "frame": fi,
+                    "frame": i,
                     "count": res.count,
                     "min": res.min,
                     "max": res.max,
@@ -2719,7 +3158,7 @@ fn run_post_cli(args: &[String]) {
             } else {
                 println!(
                     "Mesh expression '{}' (frame {}, {} entities): min = {:.6e}, max = {:.6e}, mean = {:.6e}, rms = {:.6e}",
-                    res.expression, fi, res.count, res.min, res.max, res.mean, res.rms
+                    res.expression, i, res.count, res.min, res.max, res.mean, res.rms
                 );
             }
         }
@@ -2774,8 +3213,14 @@ fn run_psycho_cli(args: &[String]) {
                 }));
                 i += 1;
             }
-            "--channel" => { channel = Some(need_val(args, i, a)); i += 1; }
-            "--field" => { field_s = need_val(args, i, a); i += 1; }
+            "--channel" => {
+                channel = Some(need_val(args, i, a));
+                i += 1;
+            }
+            "--field" => {
+                field_s = need_val(args, i, a);
+                i += 1;
+            }
             "--tv" => tv = true,
             "--epnl" => epnl = true,
             "--json" => json_out = true,
@@ -2845,11 +3290,12 @@ fn run_psycho_cli(args: &[String]) {
             format!("{} | {} (audio track)", tr.comp, tr.name),
         )
     } else {
-        if r.time.len() < 4 {
+        let n_t = r.sample_count();
+        if n_t < 4 {
             eprintln!("error: case {} has no audio tracks and fewer than 4 time samples", r.case);
             std::process::exit(1);
         }
-        let dt_avg = (r.time[r.time.len() - 1] - r.time[0]) / (r.time.len() - 1) as f64;
+        let dt_avg = (r.time_at(n_t - 1).unwrap_or(0.0) - r.time_at(0).unwrap_or(0.0)) / (n_t - 1) as f64;
         if !(dt_avg > 0.0 && dt_avg.is_finite()) {
             eprintln!("error: non-positive time step in case {}", r.case);
             std::process::exit(1);
@@ -2857,9 +3303,9 @@ fn run_psycho_cli(args: &[String]) {
         let pick = if let Some(ref f) = q {
             r.channels.iter().enumerate().find_map(|(idx, ch)| {
                 let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
-                (r.data.get(idx).is_some_and(|d| d.len() >= 4)
+                (r.channel_len(idx) >= 4
                     && (full.contains(f) || ch.comp.to_lowercase().contains(f) || ch.name.to_lowercase().contains(f)))
-                    .then_some(idx)
+                .then_some(idx)
             })
         } else {
             r.channels
@@ -2867,17 +3313,17 @@ fn run_psycho_cli(args: &[String]) {
                 .enumerate()
                 .find_map(|(idx, ch)| {
                     let nl = ch.name.to_lowercase();
-                    (r.data.get(idx).is_some_and(|d| d.len() >= 4)
+                    (r.channel_len(idx) >= 4
                         && (ch.unit == "Pa" || nl.contains("pressure") || nl.contains("sound") || nl.contains("mic")))
-                        .then_some(idx)
+                    .then_some(idx)
                 })
-                .or_else(|| r.channels.iter().enumerate().find_map(|(idx, _)| r.data.get(idx).is_some_and(|d| d.len() >= 4).then_some(idx)))
+                .or_else(|| r.channels.iter().enumerate().find_map(|(idx, _)| (r.channel_len(idx) >= 4).then_some(idx)))
         };
         let Some(ci) = pick else {
             eprintln!("error: no matching acoustic channel in case {}", r.case);
             std::process::exit(1);
         };
-        let raw = &r.data[ci];
+        let raw = r.channel_cow(ci);
         let mean = raw.iter().sum::<f64>() / raw.len() as f64;
         let ch = &r.channels[ci];
         (
@@ -2920,7 +3366,10 @@ fn run_psycho_cli(args: &[String]) {
         map.insert("din_kt_db".into(), serde_json::json!(ton.din_kt_db));
         map.insert("aures_tu".into(), serde_json::json!(ton.aures_tu));
         if let Some(ref t) = tv_res {
-            map.insert("time_varying".into(), serde_json::json!({"n5_sone": t.n5, "n50_sone": t.n50, "n_max_sone": t.n_max}));
+            map.insert(
+                "time_varying".into(),
+                serde_json::json!({"n5_sone": t.n5, "n50_sone": t.n50, "n_max_sone": t.n_max}),
+            );
         }
         if let Some(ref e) = ep_res {
             map.insert("epnl_epndb".into(), serde_json::json!(e.epnl_epndb));
@@ -2929,7 +3378,11 @@ fn run_psycho_cli(args: &[String]) {
     } else {
         println!(
             "Psychoacoustics — {} (case {}, {:.1} Hz, {} samples, {:?} field):",
-            label, r.case, fs, samples.len(), field
+            label,
+            r.case,
+            fs,
+            samples.len(),
+            field
         );
         println!("  SPL:         LAeq = {:.2} dBA, LCeq = {:.2} dBC, LZeq = {:.2} dB", laeq, lceq, lzeq);
         println!("  Loudness:    {:.2} sone ({:.2} phon)", loud.loudness_sone, loud.loudness_phon);
@@ -2941,10 +3394,16 @@ fn run_psycho_cli(args: &[String]) {
             ton.tnr_db, ton.pr_db, ton.prominent, ton.tone_freq_hz, ton.din_kt_db, ton.aures_tu
         );
         if let Some(ref t) = tv_res {
-            println!("  Time-varying loudness: N5 = {:.2} sone, N50 = {:.2} sone, N_max = {:.2} sone", t.n5, t.n50, t.n_max);
+            println!(
+                "  Time-varying loudness: N5 = {:.2} sone, N50 = {:.2} sone, N_max = {:.2} sone",
+                t.n5, t.n50, t.n_max
+            );
         }
         if let Some(ref e) = ep_res {
-            println!("  EPNL:        {:.2} EPNdB (PNLTM = {:.2} PNdB, D = {:.2} dB)", e.epnl_epndb, e.pnltm, e.duration_corr_d);
+            println!(
+                "  EPNL:        {:.2} EPNdB (PNLTM = {:.2} PNdB, D = {:.2} dB)",
+                e.epnl_epndb, e.pnltm, e.duration_corr_d
+            );
         }
     }
 }
@@ -3071,7 +3530,15 @@ fn run_export_fmu_cli(args: &[String]) {
         std::process::exit(1);
     };
     let project = load_or_exit(Some(&inp));
-    let out_path = output.unwrap_or_else(|| format!("{}.fmu", opts.model_identifier.clone().map(|s| crate::fmu_export::sanitize_identifier(&s)).unwrap_or_else(|| crate::fmu_export::sanitize_identifier(&project.name))));
+    let out_path = output.unwrap_or_else(|| {
+        format!(
+            "{}.fmu",
+            opts.model_identifier
+                .clone()
+                .map(|s| crate::fmu_export::sanitize_identifier(&s))
+                .unwrap_or_else(|| crate::fmu_export::sanitize_identifier(&project.name))
+        )
+    });
     match crate::fmu_export::write_fmu(&project, &opts, Path::new(&out_path)) {
         Ok(out) => {
             println!(
@@ -3142,7 +3609,9 @@ fn run_e5_cli(args: &[String]) {
         i += 1;
     }
     let json_out = opts.contains_key("json");
-    let num = |k: &str| -> Option<f64> { opts.get(k).map(|v| v.parse::<f64>().unwrap_or_else(|_| die(format!("--{k} expects a number (got '{v}')")))) };
+    let num = |k: &str| -> Option<f64> {
+        opts.get(k).map(|v| v.parse::<f64>().unwrap_or_else(|_| die(format!("--{k} expects a number (got '{v}')"))))
+    };
     let first = pos.first().cloned().unwrap_or_else(|| die(format!("`{cmd}` needs an argument\n\n{}", e5_usage())));
     match cmd {
         "daq" => {
@@ -3165,7 +3634,8 @@ fn run_e5_cli(args: &[String]) {
                 if let Some(e) = &first_run.error {
                     die(format!("the model does not run: {e}"));
                 }
-                let (s, log) = cal::guide_setup(&project, &data, &first_run, num("span").unwrap_or(10.0)).unwrap_or_else(|e| die(e));
+                let (s, log) = cal::guide_setup(&project, &data, &first_run, num("span").unwrap_or(10.0))
+                    .unwrap_or_else(|e| die(e));
                 for l in log {
                     eprintln!("{l}");
                 }
@@ -3188,7 +3658,11 @@ fn run_e5_cli(args: &[String]) {
             }
             if !setup.luts.is_empty() {
                 let tables = cal::export_luts(&setup, &res).unwrap_or_else(|e| die(e));
-                eprintln!("exported {} lookup table(s): {}", tables.len(), tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>().join(", "));
+                eprintln!(
+                    "exported {} lookup table(s): {}",
+                    tables.len(),
+                    tables.iter().map(|t| t.name.clone()).collect::<Vec<_>>().join(", ")
+                );
                 cal::install_tables(&mut project, tables);
             }
             if let Some(out) = opts.get("apply") {
@@ -3216,12 +3690,18 @@ fn run_e5_cli(args: &[String]) {
                     for t in &tables {
                         let mut csv = String::new();
                         if t.axes.len() == 1 {
-                            csv.push_str(&format!("{} [{}],{} [{}]\n", t.axes[0].name, t.axes[0].unit, t.name, t.value_unit));
+                            csv.push_str(&format!(
+                                "{} [{}],{} [{}]\n",
+                                t.axes[0].name, t.axes[0].unit, t.name, t.value_unit
+                            ));
                             for (x, v) in t.axes[0].coords.iter().zip(&t.values) {
                                 csv.push_str(&format!("{x},{v}\n"));
                             }
                         } else {
-                            csv.push_str(&format!("{} [{}] \\ {} [{}]", t.axes[0].name, t.axes[0].unit, t.axes[1].name, t.axes[1].unit));
+                            csv.push_str(&format!(
+                                "{} [{}] \\ {} [{}]",
+                                t.axes[0].name, t.axes[0].unit, t.axes[1].name, t.axes[1].unit
+                            ));
                             for y in &t.axes[1].coords {
                                 csv.push_str(&format!(",{y}"));
                             }
@@ -3236,18 +3716,23 @@ fn run_e5_cli(args: &[String]) {
                             }
                         }
                         let path = Path::new(dir).join(format!("{}.csv", t.name));
-                        std::fs::write(&path, csv).unwrap_or_else(|e| die(format!("cannot write '{}': {e}", path.display())));
+                        std::fs::write(&path, csv)
+                            .unwrap_or_else(|e| die(format!("cannot write '{}': {e}", path.display())));
                     }
                     eprintln!("wrote {} CSV file(s) to {dir}", tables.len());
                 }
             } else {
                 let cname = opts.get("cycle").map(|s| s.as_str()).unwrap_or("wltp");
-                let cycle = dcy::DriveCycle::by_name(cname).unwrap_or_else(|| die(format!("unknown --cycle '{cname}' (wltp, ftp75, us06, nedc)")));
+                let cycle = dcy::DriveCycle::by_name(cname)
+                    .unwrap_or_else(|| die(format!("unknown --cycle '{cname}' (wltp, ftp75, us06, nedc)")));
                 let mut car = dcy::VehicleSpec::default();
                 if let Some(kv) = opts.get("vehicle") {
                     for item in kv.split(',').filter(|s| !s.trim().is_empty()) {
-                        let (k, v) = item.split_once('=').unwrap_or_else(|| die(format!("--vehicle expects key=value pairs (got '{item}')")));
-                        let v: f64 = v.trim().parse().unwrap_or_else(|_| die(format!("--vehicle {k}: '{v}' is not a number")));
+                        let (k, v) = item
+                            .split_once('=')
+                            .unwrap_or_else(|| die(format!("--vehicle expects key=value pairs (got '{item}')")));
+                        let v: f64 =
+                            v.trim().parse().unwrap_or_else(|_| die(format!("--vehicle {k}: '{v}' is not a number")));
                         car.set(k.trim(), v).unwrap_or_else(|e| die(e));
                     }
                 }
@@ -3261,19 +3746,32 @@ fn run_e5_cli(args: &[String]) {
             }
         }
         "report" => {
-            let template = std::fs::read_to_string(&first).unwrap_or_else(|e| die(format!("cannot read '{first}': {e}")));
+            let template =
+                std::fs::read_to_string(&first).unwrap_or_else(|e| die(format!("cannot read '{first}': {e}")));
             let mut scalars = std::collections::BTreeMap::new();
             let (project, result) = if let Some(cname) = opts.get("cycle") {
-                let m = opts.get("model").cloned().unwrap_or_else(|| die("--cycle needs --model (the model with the el_pmsm)".into()));
+                let m = opts
+                    .get("model")
+                    .cloned()
+                    .unwrap_or_else(|| die("--cycle needs --model (the model with the el_pmsm)".into()));
                 let p = load_or_exit(Some(&m));
                 let (_, spec, lim) = eff::drive_from_project(&p).unwrap_or_else(|e| die(e));
-                let map = eff::compute_map(&eff::MotorDrive::new(spec, lim), &eff::EffMapSettings { speed_max_rpm: 12000.0, n_speed: 33, n_torque: 31 }).unwrap_or_else(|e| die(e));
-                let cycle = dcy::DriveCycle::by_name(cname).unwrap_or_else(|| die(format!("unknown --cycle '{cname}'")));
-                let r = dcy::simulate_drive_cycle(&cycle, &dcy::VehicleSpec::default(), &map).unwrap_or_else(|e| die(e));
+                let map = eff::compute_map(
+                    &eff::MotorDrive::new(spec, lim),
+                    &eff::EffMapSettings { speed_max_rpm: 12000.0, n_speed: 33, n_torque: 31 },
+                )
+                .unwrap_or_else(|e| die(e));
+                let cycle =
+                    dcy::DriveCycle::by_name(cname).unwrap_or_else(|| die(format!("unknown --cycle '{cname}'")));
+                let r =
+                    dcy::simulate_drive_cycle(&cycle, &dcy::VehicleSpec::default(), &map).unwrap_or_else(|e| die(e));
                 scalars = r.scalars();
                 (p, r.to_case_result())
             } else {
-                let m = opts.get("model").cloned().unwrap_or_else(|| die("give --model <model|results> (or --cycle)".into()));
+                let m = opts
+                    .get("model")
+                    .cloned()
+                    .unwrap_or_else(|| die("give --model <model|results> (or --cycle)".into()));
                 let loaded = load_full_or_exit(Some(&m));
                 let case = num("case").map(|v| v as usize);
                 let mut results = loaded.results;
@@ -3289,20 +3787,18 @@ fn run_e5_cli(args: &[String]) {
                 let r = export::select_case(&results, case).unwrap_or_else(|e| die(e)).clone();
                 (loaded.project, r)
             };
-            let ctx = crate::report::ReportContext { project: Some(&project), result: Some(&result), named: Vec::new(), scalars };
+            let ctx = crate::report::ReportContext {
+                project: Some(&project),
+                result: Some(&result),
+                named: Vec::new(),
+                scalars,
+            };
             let report_quantities: Option<Vec<String>> = opts
                 .get("quantities")
                 .or_else(|| opts.get("channels"))
-                .map(|v| {
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                });
-            let rep_opts = crate::report::ReportOptions {
-                strict: opts.contains_key("strict"),
-                quantities: report_quantities,
-            };
+                .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+            let rep_opts =
+                crate::report::ReportOptions { strict: opts.contains_key("strict"), quantities: report_quantities };
             let rep = crate::report::render_report_with(&template, &ctx, &rep_opts).unwrap_or_else(|e| die(e));
             for w in &rep.warnings {
                 eprintln!("warning: {w}");
@@ -3360,7 +3856,10 @@ fn run_cad_cli(args: &[String]) {
         match a {
             "--migrate" => do_migrate = true,
             "--interference" => do_interference = true,
-            "--convert-out" | "-o" => { convert_out = Some(need_val(args, i, a)); i += 1; }
+            "--convert-out" | "-o" => {
+                convert_out = Some(need_val(args, i, a));
+                i += 1;
+            }
             "--density" => {
                 let v = need_val(args, i, a);
                 density = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).unwrap_or_else(|| {
@@ -3396,11 +3895,7 @@ fn run_cad_cli(args: &[String]) {
         std::process::exit(1);
     }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
 
     let wrap_solid = |solid: omp_cad::EvaluatedSolid, tag: &str| -> omp_cad::AssemblyAsset {
         let mut asm = omp_cad::AssemblyAsset::new(stem);
@@ -3551,16 +4046,28 @@ fn run_cad_cli(args: &[String]) {
         map.insert("joints".into(), serde_json::json!(asm.joints.len()));
         map.insert("bbox".into(), serde_json::json!({"min": bmin, "max": bmax}));
         if let Some(ref m) = mig_opt {
-            map.insert("migration".into(), serde_json::to_value(m).unwrap());
+            let val = serde_json::to_value(m).unwrap_or_else(|e| {
+                eprintln!("error: cannot serialize migration summary: {e}");
+                std::process::exit(1);
+            });
+            map.insert("migration".into(), val);
         }
         if let Some(ref pairs) = int_opt {
-            map.insert("interference".into(), serde_json::to_value(pairs).unwrap());
+            let val = serde_json::to_value(pairs).unwrap_or_else(|e| {
+                eprintln!("error: cannot serialize interference pairs: {e}");
+                std::process::exit(1);
+            });
+            map.insert("interference".into(), val);
         }
         if let Some((ref path_s, ref sum)) = conv_opt {
             map.insert("converted_file".into(), serde_json::json!(path_s));
             map.insert("conversion".into(), sum.clone());
         }
-        println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap());
+        let text = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|e| {
+            eprintln!("error: cannot serialize CAD report: {e}");
+            std::process::exit(1);
+        });
+        println!("{text}");
     } else {
         println!(
             "CAD Assembly '{}' ({}): {} part(s), {} instance(s), {} joint(s)",
@@ -3591,11 +4098,7 @@ fn run_cad_cli(args: &[String]) {
         }
         if let Some(ref pairs) = int_opt {
             let hits: Vec<_> = pairs.iter().filter(|pr| pr.intersects).collect();
-            println!(
-                "  Interference: {} pair(s) checked, {} intersecting",
-                pairs.len(),
-                hits.len()
-            );
+            println!("  Interference: {} pair(s) checked, {} intersecting", pairs.len(), hits.len());
             for pr in hits {
                 println!(
                     "    CLASH {} <-> {}: penetration = {:.4e} m, intersecting_tri_pairs = {}",

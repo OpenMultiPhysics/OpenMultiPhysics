@@ -19,7 +19,7 @@ use super::icons::{self, ui as ui_icons};
 use super::render_panel::{self, MediaInput, VolumeUi};
 use super::theme;
 use super::view3d::{BodyPaint, LiquidSurfaceSet, NodeValues};
-use super::viewkit::{fmt2, FieldVis, Severity, UnitSel};
+use super::viewkit::{FieldVis, Severity, UnitSel, fmt2};
 use eframe::egui::{self, Color32, RichText};
 use omp::assemble::{Anchor, Visual};
 use omp::cfd::scene::{box_edges, box_rgba, disk_lines, disk_rgba, disk_rim, disk_rim_rgba, hub_surf, obj_rgb};
@@ -68,10 +68,23 @@ fn extra_index(f: VField, d: &DomainViz, extras: &[ExtraMeta]) -> Option<usize> 
 }
 
 impl VField {
-    pub const ALL: [VField; 8] = [VField::Speed, VField::Ux, VField::Uy, VField::Uz, VField::Pressure, VField::Vorticity, VField::QCriterion, VField::Temperature];
+    pub const ALL: [VField; 8] = [
+        VField::Speed,
+        VField::Ux,
+        VField::Uy,
+        VField::Uz,
+        VField::Pressure,
+        VField::Vorticity,
+        VField::QCriterion,
+        VField::Temperature,
+    ];
     /// The flow quantities and the extra fields of the shown result.
     fn fields(extras: &[ExtraMeta]) -> Vec<VField> {
-        VField::ALL.iter().copied().chain((0..extras.len().min(u16::MAX as usize)).map(|i| VField::Extra(i as u16))).collect()
+        VField::ALL
+            .iter()
+            .copied()
+            .chain((0..extras.len().min(u16::MAX as usize)).map(|i| VField::Extra(i as u16)))
+            .collect()
     }
     pub fn name(self, extras: &[ExtraMeta]) -> String {
         match self {
@@ -83,7 +96,9 @@ impl VField {
             VField::Vorticity => "vorticity |ω|".into(),
             VField::QCriterion => "Q-criterion".into(),
             VField::Temperature => "temperature".into(),
-            VField::Extra(i) => extras.get(i as usize).map(|m| m.name.clone()).unwrap_or_else(|| "(not in this result)".into()),
+            VField::Extra(i) => {
+                extras.get(i as usize).map(|m| m.name.clone()).unwrap_or_else(|| "(not in this result)".into())
+            }
         }
     }
     pub fn unit(self, extras: &[ExtraMeta]) -> String {
@@ -363,14 +378,39 @@ struct Loc {
 }
 
 impl Grid {
-    fn new(n: [usize; 3], lo: [f64; 3], size: [f64; 3], u: [Vec<f32>; 3], p: Vec<f32>, t: Vec<f32>, solid: Vec<f32>) -> Grid {
+    fn new(
+        n: [usize; 3],
+        lo: [f64; 3],
+        size: [f64; 3],
+        u: [Vec<f32>; 3],
+        p: Vec<f32>,
+        t: Vec<f32>,
+        solid: Vec<f32>,
+    ) -> Grid {
         let h = [0, 1, 2].map(|k| size[k] / n[k].max(1) as f64);
-        Grid { n, lo, h, u, p, t, solid, speed: OnceLock::new(), vort: OnceLock::new(), qcrit: OnceLock::new(), zeros: OnceLock::new(), filled: Default::default(), extra: vec![] }
+        Grid {
+            n,
+            lo,
+            h,
+            u,
+            p,
+            t,
+            solid,
+            speed: OnceLock::new(),
+            vort: OnceLock::new(),
+            qcrit: OnceLock::new(),
+            zeros: OnceLock::new(),
+            filled: Default::default(),
+            extra: vec![],
+        }
     }
 
     fn from_vol(v: &VolFrame, lo: [f64; 3], size: [f64; 3], extras: &[ExtraMeta]) -> Grid {
         // the quantities decoded side by side
-        let ((ux, uy), (uz, (p, t))) = rayon::join(|| rayon::join(|| v.ux.decode(), || v.uy.decode()), || rayon::join(|| v.uz.decode(), || rayon::join(|| v.p.decode(), || v.temp.decode())));
+        let ((ux, uy), (uz, (p, t))) = rayon::join(
+            || rayon::join(|| v.ux.decode(), || v.uy.decode()),
+            || rayon::join(|| v.uz.decode(), || rayon::join(|| v.p.decode(), || v.temp.decode())),
+        );
         let mut g = Grid::new(v.n, lo, size, [ux, uy, uz], p, t, v.solid.iter().map(|s| *s as f32 / 255.0).collect());
         g.extra = extras.iter().zip(&v.extra).map(|(m, q)| (m.name.clone(), q.decode())).collect();
         g
@@ -384,7 +424,15 @@ impl Grid {
         }
         let v = fr.vol.as_ref()?;
         let ((ux, uy), uz) = rayon::join(|| rayon::join(|| v.ux.decode(), || v.uy.decode()), || v.uz.decode());
-        Some(Grid::new(v.n, fr.lo(d.axes), d.size, [ux, uy, uz], vec![], vec![], v.solid.iter().map(|s| *s as f32 / 255.0).collect()))
+        Some(Grid::new(
+            v.n,
+            fr.lo(d.axes),
+            d.size,
+            [ux, uy, uz],
+            vec![],
+            vec![],
+            v.solid.iter().map(|s| *s as f32 / 255.0).collect(),
+        ))
     }
 
     /// A 2D domain: its plane (x, y) is the whole lattice.
@@ -393,7 +441,15 @@ impl Grid {
         let lo = fr.lo(d.axes);
         let size = [d.extent[0], d.extent[1], d.size[2].max(1e-9)];
         let temp = if fr.temp.len() == np { fr.temp.clone() } else { vec![] };
-        let mut g = Grid::new([fr.w, fr.h, 1], lo, size, [fr.ua.clone(), fr.ub.clone(), vec![0.0; np]], fr.p.clone(), temp, fr.solid.iter().map(|s| *s as f32 / 255.0).collect());
+        let mut g = Grid::new(
+            [fr.w, fr.h, 1],
+            lo,
+            size,
+            [fr.ua.clone(), fr.ub.clone(), vec![0.0; np]],
+            fr.p.clone(),
+            temp,
+            fr.solid.iter().map(|s| *s as f32 / 255.0).collect(),
+        );
         g.extra = d.extras.iter().zip(&fr.extra).map(|(m, e)| (m.name.clone(), e.v.clone())).collect();
         g
     }
@@ -408,7 +464,11 @@ impl Grid {
     }
 
     fn node(&self, i: usize, j: usize, k: usize) -> [f64; 3] {
-        [self.lo[0] + (i as f64 + 0.5) * self.h[0], self.lo[1] + (j as f64 + 0.5) * self.h[1], self.lo[2] + (k as f64 + 0.5) * self.h[2]]
+        [
+            self.lo[0] + (i as f64 + 0.5) * self.h[0],
+            self.lo[1] + (j as f64 + 0.5) * self.h[1],
+            self.lo[2] + (k as f64 + 0.5) * self.h[2],
+        ]
     }
 
     fn center(&self) -> [f64; 3] {
@@ -442,7 +502,11 @@ impl Grid {
             VField::Pressure => &self.p,
             VField::Temperature if self.t.len() == self.len() => &self.t,
             VField::Temperature => self.zeros.get_or_init(|| vec![0.0; self.len()]),
-            VField::Speed => self.speed.get_or_init(|| (0..self.len()).map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt()).collect()),
+            VField::Speed => self.speed.get_or_init(|| {
+                (0..self.len())
+                    .map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt())
+                    .collect()
+            }),
             VField::Vorticity => self.vort.get_or_init(|| self.vorticity()),
             VField::QCriterion => self.qcrit.get_or_init(|| self.q_criterion()),
             VField::Extra(i) => {
@@ -467,7 +531,10 @@ impl Grid {
 
     /// Largest speed in the fluid, without keeping the speed field.
     fn umax_flow(&self) -> f32 {
-        (0..self.len()).filter(|i| self.solid[*i] < 0.5).map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt()).fold(1e-12, f32::max)
+        (0..self.len())
+            .filter(|i| self.solid[*i] < 0.5)
+            .map(|i| (self.u[0][i].powi(2) + self.u[1][i].powi(2) + self.u[2][i].powi(2)).sqrt())
+            .fold(1e-12, f32::max)
     }
 
     /// |ω| by central differences (one-sided at the border; a one-layer axis has no derivative).
@@ -587,7 +654,12 @@ impl Grid {
     }
 
     fn umax(&self) -> f32 {
-        self.values(VField::Speed, &[]).iter().zip(&self.solid).filter(|(_, s)| **s < 0.5).map(|(v, _)| *v).fold(1e-12, f32::max)
+        self.values(VField::Speed, &[])
+            .iter()
+            .zip(&self.solid)
+            .filter(|(_, s)| **s < 0.5)
+            .map(|(v, _)| *v)
+            .fold(1e-12, f32::max)
     }
 }
 
@@ -642,7 +714,13 @@ impl WallField {
         let off = if off.is_finite() { off } else { 0.0 };
         let at = |s: f64| locate(self.n, self.lo, self.h, [0, 1, 2].map(|k| p[k] + s * off * nrm[k]));
         let l = match (at(1.0), at(-1.0)) {
-            (Some(a), Some(b)) => if interp(self.n, &self.solid, a) <= interp(self.n, &self.solid, b) { a } else { b },
+            (Some(a), Some(b)) => {
+                if interp(self.n, &self.solid, a) <= interp(self.n, &self.solid, b) {
+                    a
+                } else {
+                    b
+                }
+            }
             (a, b) => a.or(b).or_else(|| at(0.0))?,
         };
         Some(interp(self.n, &self.v, l))
@@ -656,7 +734,15 @@ impl WallField {
 
 /// Values of a quantity on the output plane of a frame (world components).
 fn plane_values(f: VField, fr: &FieldFrame, d: &DomainViz, extras: &[ExtraMeta]) -> Vec<f32> {
-    let comp = |c: usize| if d.axes[0] == c { fr.ua.clone() } else if d.axes[1] == c { fr.ub.clone() } else { fr.normal() };
+    let comp = |c: usize| {
+        if d.axes[0] == c {
+            fr.ua.clone()
+        } else if d.axes[1] == c {
+            fr.ub.clone()
+        } else {
+            fr.normal()
+        }
+    };
     match f {
         VField::Speed => fr.speed(),
         VField::Ux => comp(0),
@@ -666,7 +752,13 @@ fn plane_values(f: VField, fr: &FieldFrame, d: &DomainViz, extras: &[ExtraMeta])
         // the plane has the in-plane derivatives only: its normal component
         VField::Vorticity => fr.vorticity(d.extent).into_iter().map(f32::abs).collect(),
         VField::QCriterion => cfd_view::q_criterion_2d(fr, d.extent),
-        VField::Temperature => if fr.temp.is_empty() { vec![0.0; fr.w * fr.h] } else { fr.temp.clone() },
+        VField::Temperature => {
+            if fr.temp.is_empty() {
+                vec![0.0; fr.w * fr.h]
+            } else {
+                fr.temp.clone()
+            }
+        }
         VField::Extra(_) => match extra_index(f, d, extras).and_then(|k| fr.extra.get(k)) {
             Some(e) if e.v.len() == fr.w * fr.h => e.v.clone(),
             _ => vec![0.0; fr.w * fr.h],
@@ -719,9 +811,10 @@ fn seed_point(g: &Grid, seed: Seed, face: Option<(usize, bool)>, rng: &mut Rng) 
             p[k] = if low { g.lo[k] + inset } else { hi[k] - inset };
         }
         if let Some(l) = g.locate(p)
-            && g.at(&g.solid, l) < 0.5 {
-                return p;
-            }
+            && g.at(&g.solid, l) < 0.5
+        {
+            return p;
+        }
     }
     g.center()
 }
@@ -793,7 +886,14 @@ fn away_from_walls(g: &Grid, v: &[f32], fill: f32) -> Vec<f32> {
                     for dj in -1i64..=1 {
                         for di in -1i64..=1 {
                             let (a, b, c) = (i as i64 + di, j as i64 + dj, k as i64 + dk);
-                            if a >= 0 && b >= 0 && c >= 0 && (a as usize) < n[0] && (b as usize) < n[1] && (c as usize) < n[2] && prev[g.id(a as usize, b as usize, c as usize)] {
+                            if a >= 0
+                                && b >= 0
+                                && c >= 0
+                                && (a as usize) < n[0]
+                                && (b as usize) < n[1]
+                                && (c as usize) < n[2]
+                                && prev[g.id(a as usize, b as usize, c as usize)]
+                            {
                                 return true;
                             }
                         }
@@ -819,7 +919,10 @@ fn isosurface(g: &Grid, v: &[f32], level: f32) -> Mesh {
     let per = nk.div_ceil(slabs);
     // a slab stops at its share of the cap (with margin; the merge truncates to the cap)
     let cap = (MAX_TRIS.div_ceil(slabs) * 2).min(MAX_TRIS);
-    let parts: Vec<Mesh> = (0..slabs).into_par_iter().map(|s| isosurface_slab_cap(g, v, level, (s * per).min(nk)..((s + 1) * per).min(nk), cap)).collect();
+    let parts: Vec<Mesh> = (0..slabs)
+        .into_par_iter()
+        .map(|s| isosurface_slab_cap(g, v, level, (s * per).min(nk)..((s + 1) * per).min(nk), cap))
+        .collect();
     let (mut verts, mut tris, mut nrm): Mesh = (vec![], vec![], vec![]);
     for (pv, pt, pn) in parts {
         let off = verts.len() as u32;
@@ -854,24 +957,26 @@ fn isosurface_slab_cap(g: &Grid, v: &[f32], level: f32, ks: std::ops::Range<usiz
             let (mut lo, mut hi) = (c, c);
             lo[a] = c[a].saturating_sub(1);
             hi[a] = (c[a] + 1).min(n[a] - 1);
-            (v[g.id(hi[0], hi[1], hi[2])] - v[g.id(lo[0], lo[1], lo[2])]) as f64 / ((hi[a] - lo[a]).max(1) as f64 * g.h[a])
+            (v[g.id(hi[0], hi[1], hi[2])] - v[g.id(lo[0], lo[1], lo[2])]) as f64
+                / ((hi[a] - lo[a]).max(1) as f64 * g.h[a])
         })
     };
     let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
-    let mut vertex = |a: (usize, [usize; 3]), b: (usize, [usize; 3]), verts: &mut Vec<[f64; 3]>, nrm: &mut Vec<[f64; 3]>| -> u32 {
-        // canonical orientation: the same edge gives the same bits from either side (slab borders)
-        let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-        let key = (a.0, b.0);
-        *edges.entry(key).or_insert_with(|| {
-            let (va, vb) = (v[a.0], v[b.0]);
-            let t = if (vb - va).abs() > 1e-30 { ((level - va) / (vb - va)).clamp(0.0, 1.0) as f64 } else { 0.5 };
-            let (pa, pb) = (g.node(a.1[0], a.1[1], a.1[2]), g.node(b.1[0], b.1[1], b.1[2]));
-            let (ga, gb) = (grad(a.1[0], a.1[1], a.1[2]), grad(b.1[0], b.1[1], b.1[2]));
-            verts.push([0, 1, 2].map(|k| pa[k] + t * (pb[k] - pa[k])));
-            nrm.push([0, 1, 2].map(|k| ga[k] + t * (gb[k] - ga[k])));
-            verts.len() as u32 - 1
-        })
-    };
+    let mut vertex =
+        |a: (usize, [usize; 3]), b: (usize, [usize; 3]), verts: &mut Vec<[f64; 3]>, nrm: &mut Vec<[f64; 3]>| -> u32 {
+            // canonical orientation: the same edge gives the same bits from either side (slab borders)
+            let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+            let key = (a.0, b.0);
+            *edges.entry(key).or_insert_with(|| {
+                let (va, vb) = (v[a.0], v[b.0]);
+                let t = if (vb - va).abs() > 1e-30 { ((level - va) / (vb - va)).clamp(0.0, 1.0) as f64 } else { 0.5 };
+                let (pa, pb) = (g.node(a.1[0], a.1[1], a.1[2]), g.node(b.1[0], b.1[1], b.1[2]));
+                let (ga, gb) = (grad(a.1[0], a.1[1], a.1[2]), grad(b.1[0], b.1[1], b.1[2]));
+                verts.push([0, 1, 2].map(|k| pa[k] + t * (pb[k] - pa[k])));
+                nrm.push([0, 1, 2].map(|k| ga[k] + t * (gb[k] - ga[k])));
+                verts.len() as u32 - 1
+            })
+        };
     for k in ks {
         for j in 0..n[1] - 1 {
             for i in 0..n[0] - 1 {
@@ -892,7 +997,8 @@ fn isosurface_slab_cap(g: &Grid, v: &[f32], level: f32, ks: std::ops::Range<usiz
                     match ins.len() {
                         1 | 3 => {
                             let (lone, rest) = if ins.len() == 1 { (ins[0], out) } else { (out[0], ins) };
-                            let p = rest.iter().map(|r| vertex(c[lone], c[*r], &mut verts, &mut nrm)).collect::<Vec<u32>>();
+                            let p =
+                                rest.iter().map(|r| vertex(c[lone], c[*r], &mut verts, &mut nrm)).collect::<Vec<u32>>();
                             tris.push([p[0], p[1], p[2]]);
                         }
                         2 => {
@@ -948,11 +1054,14 @@ impl Tracers {
     fn new(key: (usize, usize, Seed), d: &DomainViz) -> Tracers {
         let (n, seed) = (key.1, key.2);
         let nf = d.frames.len();
-        let mut tr = Tracers { key, face: None, release: vec![], pos: vec![], rng: vec![], out: vec![], g0: None, done: true };
+        let mut tr =
+            Tracers { key, face: None, release: vec![], pos: vec![], rng: vec![], out: vec![], g0: None, done: true };
         let Some(g0) = Grid::flow(d, 0) else { return tr };
         let face = Grid::flow(d, nf - 1).and_then(|g| upstream_face(&g));
         // released over the first half of the run (from the upstream face), all at once in the volume
-        tr.release = (0..n).map(|i| if seed == Seed::Upstream && face.is_some() { i * (nf / 2).max(1) / n.max(1) } else { 0 }).collect();
+        tr.release = (0..n)
+            .map(|i| if seed == Seed::Upstream && face.is_some() { i * (nf / 2).max(1) / n.max(1) } else { 0 })
+            .collect();
         tr.rng = (0..n).map(particle_rng).collect();
         tr.pos = tr.rng.par_iter_mut().map(|r| seed_point(&g0, seed, face, r)).collect();
         tr.face = face;
@@ -963,7 +1072,11 @@ impl Tracers {
     }
 
     fn pack(&self, fi: usize) -> Vec<f32> {
-        self.pos.iter().zip(&self.release).flat_map(|(p, r)| if *r <= fi { [p[0] as f32, p[1] as f32, p[2] as f32] } else { [f32::NAN; 3] }).collect()
+        self.pos
+            .iter()
+            .zip(&self.release)
+            .flat_map(|(p, r)| if *r <= fi { [p[0] as f32, p[1] as f32, p[2] as f32] } else { [f32::NAN; 3] })
+            .collect()
     }
 
     /// Traces further frames until `until` (at least one).
@@ -1056,7 +1169,8 @@ type CmProbe = [[u8; 4]; 3];
 type IsoColKey = ((usize, usize, VField, u32), Option<VField>, (u32, u32), CmProbe);
 type LiquidMeshKey = (usize, usize, usize, LiquidAppearance, u32);
 type LiquidColKey = (LiquidMeshKey, VField, (u32, u32), CmProbe);
-type SphSphereKey = (usize, usize, SphVizMode, bool, LiquidAppearance, Option<VField>, (u32, u32), u32, u32, u32, CmProbe);
+type SphSphereKey =
+    (usize, usize, SphVizMode, bool, LiquidAppearance, Option<VField>, (u32, u32), u32, u32, u32, CmProbe);
 type StreamSegKey = ((usize, usize, usize, Seed), Option<VField>, (u32, u32), [u8; 4], CmProbe);
 
 /// Reference-counted liquid mesh buffers shared between raster (`LiquidSurfaceSet`) and path-traced (`SceneMedia`)
@@ -1308,7 +1422,13 @@ fn tf_shape(q: &CfdQuantity, d: &DomainViz) -> TfShape {
     }
 }
 
-fn combo_live_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut VField, ds: &[DomainViz], extras: &[ExtraMeta]) {
+fn combo_live_field(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut VField,
+    ds: &[DomainViz],
+    extras: &[ExtraMeta],
+) {
     let ctx = ui.ctx().clone();
     egui::ComboBox::from_id_salt(id).selected_text(v.name(extras)).width(114.0).show_ui(ui, |ui| {
         for f in live_fields(extras) {
@@ -1319,7 +1439,13 @@ fn combo_live_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debu
     });
 }
 
-fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut VField, ds: &[DomainViz], extras: &[ExtraMeta]) {
+fn combo_field(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut VField,
+    ds: &[DomainViz],
+    extras: &[ExtraMeta],
+) {
     let ctx = ui.ctx().clone();
     egui::ComboBox::from_id_salt(id).selected_text(v.name(extras)).width(108.0).show_ui(ui, |ui| {
         let mut group = String::new();
@@ -1339,24 +1465,34 @@ fn combo_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v:
     });
 }
 
-fn combo_opt_field(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut Option<VField>, ds: &[DomainViz], extras: &[ExtraMeta], none: &str) {
+fn combo_opt_field(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut Option<VField>,
+    ds: &[DomainViz],
+    extras: &[ExtraMeta],
+    none: &str,
+) {
     let ctx = ui.ctx().clone();
-    egui::ComboBox::from_id_salt(id).selected_text(v.map(|f| f.name(extras)).unwrap_or_else(|| none.to_string())).width(114.0).show_ui(ui, |ui| {
-        ui.selectable_value(v, None, none);
-        let mut group = String::new();
-        for f in VField::fields(extras) {
-            if ds.iter().any(|d| f.available(d, extras)) {
-                if let VField::Extra(i) = f
-                    && let Some(m) = extras.get(i as usize)
-                    && m.group != group
-                {
-                    group = m.group.clone();
-                    ui.label(RichText::new(&group).size(theme::FONT_MIN).strong());
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(v.map(|f| f.name(extras)).unwrap_or_else(|| none.to_string()))
+        .width(114.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(v, None, none);
+            let mut group = String::new();
+            for f in VField::fields(extras) {
+                if ds.iter().any(|d| f.available(d, extras)) {
+                    if let VField::Extra(i) = f
+                        && let Some(m) = extras.get(i as usize)
+                        && m.group != group
+                    {
+                        group = m.group.clone();
+                        ui.label(RichText::new(&group).size(theme::FONT_MIN).strong());
+                    }
+                    ui.selectable_value(v, Some(f), f.label_ui(&ctx, extras));
                 }
-                ui.selectable_value(v, Some(f), f.label_ui(&ctx, extras));
             }
-        }
-    });
+        });
 }
 
 impl Cfd3d {
@@ -1388,11 +1524,8 @@ impl Cfd3d {
         let u = self.unit_sel(native_unit);
         let lo_u = u.v(lo as f64) as f32;
         let hi_u = u.v(hi as f64) as f32;
-        let title = if u.shown.is_empty() || u.shown == "-" {
-            name.to_string()
-        } else {
-            format!("{name} [{}]", u.shown)
-        };
+        let title =
+            if u.shown.is_empty() || u.shown == "-" { name.to_string() } else { format!("{name} [{}]", u.shown) };
         (title, lo_u, hi_u)
     }
 
@@ -1479,9 +1612,11 @@ impl Cfd3d {
         let live_on = self.last_live_on;
         let c = &mut self.cfg;
         // ---- top Display section (shared across all 3D CFD visuals)
-        ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes").on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
+        ui.checkbox(&mut c.show, "boxes, bodies, rotors and probes")
+            .on_hover_text("Outline of every fluid domain with its immersed bodies, rotors and probes");
         if ds.iter().any(|d| !d.subdomains.is_empty()) {
-            ui.checkbox(&mut c.subdomains, "sub-domain partitions").on_hover_text("Wireframe bounding boxes of the multi-GPU / intra-GPU sub-domains");
+            ui.checkbox(&mut c.subdomains, "sub-domain partitions")
+                .on_hover_text("Wireframe bounding boxes of the multi-GPU / intra-GPU sub-domains");
         }
         ui.checkbox(&mut c.fixed, "one color scale for the whole run")
             .on_hover_text("Share one run-wide color scale across Slices, Volume, Flow lines and Body surfaces; off rescales per frame");
@@ -1499,7 +1634,11 @@ impl Cfd3d {
                  pressure the fluid exerts on them (shells: the difference across them).",
             );
             if c.surf_field.is_some() && ds.iter().any(|d| d.dim3 && !has_volume(d)) {
-                ui.label(RichText::new("Bodies in 3D domains without volume output ('vol_cells') keep their colors").size(theme::FONT_MIN).weak());
+                ui.label(
+                    RichText::new("Bodies in 3D domains without volume output ('vol_cells') keep their colors")
+                        .size(theme::FONT_MIN)
+                        .weak(),
+                );
             }
         }
         if any_liquid {
@@ -1883,12 +2022,30 @@ impl Cfd3d {
                     _ => (s.surf.clone(), obj_rgb(s.kind)),
                 };
                 let Some(surf) = surf else { continue };
-                let reach = surf.verts.iter().map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt()).fold(s.radius, f64::max);
-                vis.push(Visual::Body { id: (base + slots.len()) as i32, comp: s.id, shape: 4, dims: [reach; 3], offset: [0.0; 3], color, name: s.comp.clone(), surf: Some(Arc::new(surf)) });
+                let reach = surf
+                    .verts
+                    .iter()
+                    .map(|p| ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) as f64).sqrt())
+                    .fold(s.radius, f64::max);
+                vis.push(Visual::Body {
+                    id: (base + slots.len()) as i32,
+                    comp: s.id,
+                    shape: 4,
+                    dims: [reach; 3],
+                    offset: [0.0; 3],
+                    color,
+                    name: s.comp.clone(),
+                    surf: Some(Arc::new(surf)),
+                });
                 slots.push(Slot::Shape(di, si));
             }
             for (pi, p) in d.probes3.iter().enumerate() {
-                vis.push(Visual::Marker { at: Anchor { body: (base + slots.len()) as i32, local: [0.0; 3] }, comp: p.id, name: p.comp.clone(), kind: '⌖' });
+                vis.push(Visual::Marker {
+                    at: Anchor { body: (base + slots.len()) as i32, local: [0.0; 3] },
+                    comp: p.id,
+                    name: p.comp.clone(),
+                    kind: '⌖',
+                });
                 slots.push(Slot::Probe(di, pi));
             }
         }
@@ -1919,7 +2076,11 @@ impl Cfd3d {
             return Some(g.clone());
         }
         let fr = &d.frames[fi];
-        let g = Rc::new(if d.dim3 { Grid::from_vol(fr.vol.as_ref()?, fr.lo(d.axes), d.size, &d.extras) } else { Grid::from_plane(fr, d) });
+        let g = Rc::new(if d.dim3 {
+            Grid::from_vol(fr.vol.as_ref()?, fr.lo(d.axes), d.size, &d.extras)
+        } else {
+            Grid::from_plane(fr, d)
+        });
         self.cache.grids.push(((di, fi), g.clone()));
         if self.cache.grids.len() > 6 {
             self.cache.grids.remove(0);
@@ -2015,10 +2176,17 @@ impl Cfd3d {
             return rg;
         }
         let mut acc = (f32::INFINITY, f32::NEG_INFINITY);
-        for p in ds.iter().flat_map(|d| &d.frames).flat_map(|f| &f.surf_p).flat_map(|s| &s.p).filter(|p| p.is_finite()) {
+        for p in ds.iter().flat_map(|d| &d.frames).flat_map(|f| &f.surf_p).flat_map(|s| &s.p).filter(|p| p.is_finite())
+        {
             acc = (acc.0.min(*p), acc.1.max(*p));
         }
-        let rg = if acc.0.is_finite() && acc.1 > acc.0 { acc } else if acc.0.is_finite() { (acc.0 - 0.5, acc.0 + 0.5) } else { (0.0, 1.0) };
+        let rg = if acc.0.is_finite() && acc.1 > acc.0 {
+            acc
+        } else if acc.0.is_finite() {
+            (acc.0 - 0.5, acc.0 + 0.5)
+        } else {
+            (0.0, 1.0)
+        };
         self.cache.surf_range = Some(rg);
         rg
     }
@@ -2098,7 +2266,14 @@ impl Cfd3d {
 
     /// Cached free-surface liquid mesh shared between raster and live path-traced paths.
     /// Reuses an existing cached mesh whenever it was built with at least `max_tris` budget (or did not hit its cap).
-    fn get_liquid_mesh(&mut self, d: &DomainViz, di: usize, fi: usize, liq_style: LiquidAppearance, max_tris: usize) -> Arc<CachedLiquidMesh> {
+    fn get_liquid_mesh(
+        &mut self,
+        d: &DomainViz,
+        di: usize,
+        fi: usize,
+        liq_style: LiquidAppearance,
+        max_tris: usize,
+    ) -> Arc<CachedLiquidMesh> {
         let sph_res = if is_sph_domain(d) { self.cfg.sph_surface_res } else { 0 };
         let lkey: LiquidMeshKey = (di, fi, self.cfg.liquid_smooth, liq_style, sph_res);
         if let Some(existing) = self.cache.liquids.get(&lkey)
@@ -2143,8 +2318,16 @@ impl Cfd3d {
     /// Coloring of the bodies, rotors and flexible FE parts immersed in the shown frames by quantity `f` of the fluid on
     /// their surface: the rigid bodies point by point while they are drawn, the FE parts by node (the pressure on the
     /// FE surfaces of the detailed coupling as the fluid exerts it). Adds the legend.
-    #[allow(clippy::too_many_arguments)]
-    fn surface_colors(&mut self, r: &CaseResult, f: VField, shown: &[(usize, usize)], snap: &Snapshot, cm: &dyn Fn(f32) -> Color32, legends: &mut Vec<(String, f32, f32)>, out: &mut Frame) {
+    fn surface_colors(
+        &mut self,
+        r: &CaseResult,
+        f: VField,
+        shown: &[(usize, usize)],
+        snap: &Snapshot,
+        cm: &dyn Fn(f32) -> Color32,
+        legends: &mut Vec<(String, f32, f32)>,
+        out: &mut Frame,
+    ) {
         let ds = domains(r);
         let walls = self.walls(ds, f, shown);
         let ibm_p = f == VField::Pressure && shown.iter().any(|(di, _)| !ds[*di].surfs.is_empty());
@@ -2167,7 +2350,18 @@ impl Cfd3d {
             rg = (-m, m);
         }
         // flexible FE parts: the fluid at their nodes, the pressure of the detailed coupling where there is
-        let max_id = shown.iter().flat_map(|(di, _)| ds[*di].shapes.iter().flat_map(|s| s.nodes.iter()).chain(ds[*di].surfs.iter().flat_map(|s| s.nodes.iter()))).copied().max().unwrap_or(-1);
+        let max_id = shown
+            .iter()
+            .flat_map(|(di, _)| {
+                ds[*di]
+                    .shapes
+                    .iter()
+                    .flat_map(|s| s.nodes.iter())
+                    .chain(ds[*di].surfs.iter().flat_map(|s| s.nodes.iter()))
+            })
+            .copied()
+            .max()
+            .unwrap_or(-1);
         if max_id >= 0 {
             let mut global = vec![f32::NAN; max_id as usize + 1];
             let mut any = false;
@@ -2216,7 +2410,8 @@ impl Cfd3d {
         }
         if !bodies.is_empty() {
             use std::hash::{Hash, Hasher};
-            let step = walls.iter().flat_map(|w| (0..3).filter(|k| w.n[*k] > 1).map(|k| w.h[k])).fold(f64::INFINITY, f64::min);
+            let step =
+                walls.iter().flat_map(|w| (0..3).filter(|k| w.n[*k] > 1).map(|k| w.h[k])).fold(f64::INFINITY, f64::min);
             let lut: Vec<Color32> = (0..256).map(|i| cm(i as f32 / 255.0)).collect();
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (f, shown, rg.0.to_bits(), rg.1.to_bits(), step.to_bits()).hash(&mut h);
@@ -2230,12 +2425,22 @@ impl Cfd3d {
             out.paint = Some(BodyPaint {
                 bodies,
                 step: if step.is_finite() { step } else { 1.0 },
-                color: Box::new(move |p, n| ws.iter().find_map(|w| w.at(p, n)).filter(|v| v.is_finite()).map(|v| lut[(norm_in(v, rg) * 255.0).round() as usize])),
+                color: Box::new(move |p, n| {
+                    ws.iter()
+                        .find_map(|w| w.at(p, n))
+                        .filter(|v| v.is_finite())
+                        .map(|v| lut[(norm_in(v, rg) * 255.0).round() as usize])
+                }),
                 key: h.finish(),
             });
         }
         if out.values.is_some() || out.paint.is_some() {
-            legends.push(self.legend_entry(&format!("surface {}", f.name(&self.extras)), &f.unit(&self.extras), rg.0, rg.1));
+            legends.push(self.legend_entry(
+                &format!("surface {}", f.name(&self.extras)),
+                &f.unit(&self.extras),
+                rg.0,
+                rg.1,
+            ));
             out.walls = Some((f, walls));
         }
     }
@@ -2243,7 +2448,14 @@ impl Cfd3d {
     /// The CFD part of the frame at the snapshot's time: object poses, domain outlines, slices, the volume, flow
     /// lines and particles. When `live_on` is true (Enhanced / Path traced presets), skips raster liquid extraction
     /// and shares the liquid mesh cache with `volume_media`.
-    pub fn frame(&mut self, r: &CaseResult, snap: &Snapshot, cm: &dyn Fn(f32) -> Color32, dark: bool, live_on: bool) -> Frame {
+    pub fn frame(
+        &mut self,
+        r: &CaseResult,
+        snap: &Snapshot,
+        cm: &dyn Fn(f32) -> Color32,
+        dark: bool,
+        live_on: bool,
+    ) -> Frame {
         self.last_live_on = live_on;
         let mut out = Frame::default();
         if !has_data(r) {
@@ -2254,7 +2466,12 @@ impl Cfd3d {
         out.extras = self.extras.clone();
         let extras = self.extras.clone();
         let t = snap.t;
-        let shown: Vec<(usize, usize)> = ds.iter().enumerate().filter(|(_, d)| d.size[0] > 0.0 && !d.frames.is_empty()).map(|(i, d)| (i, cfd_view::frame_at(d, t))).collect();
+        let shown: Vec<(usize, usize)> = ds
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.size[0] > 0.0 && !d.frames.is_empty())
+            .map(|(i, d)| (i, cfd_view::frame_at(d, t)))
+            .collect();
         // extent of all boxes over the run (camera fit, ground grid)
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
@@ -2340,7 +2557,8 @@ impl Cfd3d {
             for (di, fi) in &shown {
                 let d = &ds[*di];
                 for pf in &d.frames[*fi].particles {
-                    let is_liq_set = d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid) || d.is_sph;
+                    let is_liq_set =
+                        d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid) || d.is_sph;
                     if is_liq_set {
                         continue;
                     }
@@ -2365,7 +2583,8 @@ impl Cfd3d {
                 let rg_opt = *self.cache.sph_part_ranges.entry((di, fi, cf)).or_insert_with(|| {
                     let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
                     for pf in &d.frames[fi].particles {
-                        let is_liq_set = d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid) || d.is_sph;
+                        let is_liq_set =
+                            d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid) || d.is_sph;
                         if !is_liq_set {
                             continue;
                         }
@@ -2444,12 +2663,15 @@ impl Cfd3d {
                     let mesh = self.get_liquid_mesh(d, di, fi, liq_style, 400_000);
                     if !mesh.tris.is_empty() {
                         has_liq_mesh = true;
-                        let (field_colors, field_blend) = if let Some(cf) = self.cfg.liquid_color_by.filter(|f| f.available(d, &extras))
+                        let (field_colors, field_blend) = if let Some(cf) =
+                            self.cfg.liquid_color_by.filter(|f| f.available(d, &extras))
                             && let Some(rg) = ranges
                                 .get(&cf)
                                 .copied()
                                 .or_else(|| sph_part_range.filter(|r| r.0 == cf).map(|r| (r.1, r.2)))
-                            && (!d.dim3 || grid.is_some() || (cf == VField::Speed && mesh.speed.len() == mesh.verts.len()))
+                            && (!d.dim3
+                                || grid.is_some()
+                                || (cf == VField::Speed && mesh.speed.len() == mesh.verts.len()))
                         {
                             let probe: CmProbe = [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array());
                             let ckey: LiquidColKey = (lkey, cf, (rg.0.to_bits(), rg.1.to_bits()), probe);
@@ -2466,7 +2688,11 @@ impl Cfd3d {
                                         Arc::new(
                                             mesh.verts
                                                 .iter()
-                                                .map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(&vals, l), rg))).unwrap_or(fallback_c))
+                                                .map(|p| {
+                                                    g.locate(*p)
+                                                        .map(|l| cm(norm_in(g.at(&vals, l), rg)))
+                                                        .unwrap_or(fallback_c)
+                                                })
                                                 .collect(),
                                         )
                                     } else if d.dim3 && cf == VField::Speed && mesh.speed.len() == mesh.verts.len() {
@@ -2474,7 +2700,11 @@ impl Cfd3d {
                                     } else if !d.dim3 && fr.w >= 2 && fr.h >= 2 {
                                         let vals = plane_values(cf, fr, d, &extras);
                                         let solid: Vec<f32> = fr.solid.iter().map(|x| *x as f32 / 255.0).collect();
-                                        let fluid = if solid.len() == vals.len() { fill_solids(&vals, &solid, fr.w, fr.h) } else { vals };
+                                        let fluid = if solid.len() == vals.len() {
+                                            fill_solids(&vals, &solid, fr.w, fr.h)
+                                        } else {
+                                            vals
+                                        };
                                         let lo_p = fr.lo(d.axes);
                                         let [a0, a1, _] = d.axes;
                                         let (e0, e1) = (d.extent[0].max(1e-12), d.extent[1].max(1e-12));
@@ -2522,11 +2752,14 @@ impl Cfd3d {
             // ---- Lagrangian particles & SPH glossy liquid / splash droplets
             if !fr.particles.is_empty() {
                 let vmax = lag_vmax.unwrap_or(1.0).max(1e-6);
-                let box_max = d.size.iter().cloned().fold(0.0_f64, f64::max).max(d.extent[0].max(d.extent[1])).max(1e-6);
+                let box_max =
+                    d.size.iter().cloned().fold(0.0_f64, f64::max).max(d.extent[0].max(d.extent[1])).max(1e-6);
                 // Cached SPH liquid droplet batch: zero particle re-scan & zero clone on frozen frames
                 let has_liq_pf = self.cfg.liquid_show
                     && self.cfg.sph_mode != SphVizMode::SurfaceOnly
-                    && fr.particles.iter().any(|pf| d.is_sph || d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid));
+                    && fr.particles.iter().any(|pf| {
+                        d.is_sph || d.part_sets.iter().find(|s| s.id == pf.set_id).is_some_and(|s| s.is_liquid)
+                    });
                 if has_liq_pf {
                     let draw_mode = matches!(self.cfg.sph_mode, SphVizMode::SurfaceAndSplash if has_liq_mesh);
                     let cf = self.cfg.liquid_color_by;
@@ -2549,7 +2782,8 @@ impl Cfd3d {
                         Some(other) => ranges.get(&other).copied().unwrap_or((0.0, 1.0)),
                         None => (0.0, 1.0),
                     };
-                    let probe: CmProbe = if cf.is_some() { [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array()) } else { [[0; 4]; 3] };
+                    let probe: CmProbe =
+                        if cf.is_some() { [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array()) } else { [[0; 4]; 3] };
                     let skey: SphSphereKey = (
                         di,
                         fi,
@@ -2587,7 +2821,8 @@ impl Cfd3d {
                                         .unwrap_or(0.014 * box_max)
                                 };
                                 let rad_scale = if draw_mode { 0.42 } else { 0.50 };
-                                let rad = ((rad_scale * base_d * self.cfg.lag_size_scale as f64).max(0.002 * box_max)) as f32;
+                                let rad =
+                                    ((rad_scale * base_d * self.cfg.lag_size_scale as f64).max(0.002 * box_max)) as f32;
                                 if !draw_mode {
                                     sphs.reserve(pf.pos.len());
                                 }
@@ -2602,7 +2837,11 @@ impl Cfd3d {
                                     let p = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
                                     let col = match cf {
                                         Some(VField::Speed) => {
-                                            let sp = pf.vel.get(k).map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).unwrap_or(0.0);
+                                            let sp = pf
+                                                .vel
+                                                .get(k)
+                                                .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                                                .unwrap_or(0.0);
                                             cm(norm_in(sp, sph_rg))
                                         }
                                         Some(VField::Pressure) if !pf.pressure.is_empty() => {
@@ -2620,14 +2859,24 @@ impl Cfd3d {
                                                 cm(norm_in(g.at(g.values(other, &extras), l), rg))
                                             } else {
                                                 let t = (splash * self.cfg.liquid_foam).clamp(0.0, 1.0);
-                                                let rgb = [0, 1, 2].map(|c| ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8);
+                                                let rgb = [0, 1, 2].map(|c| {
+                                                    ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round()
+                                                        as u8
+                                                });
                                                 Color32::from_rgb(rgb[0], rgb[1], rgb[2])
                                             }
                                         }
                                         None => {
                                             // Glossy optical liquid droplet tint: bulk shallow tint shifting to frothy whitewater foam on spray crests
-                                            let t = if draw_mode { (0.35 + 0.65 * splash) * self.cfg.liquid_foam } else { splash * self.cfg.liquid_foam }.clamp(0.0, 1.0);
-                                            let rgb = [0, 1, 2].map(|c| ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8);
+                                            let t = if draw_mode {
+                                                (0.35 + 0.65 * splash) * self.cfg.liquid_foam
+                                            } else {
+                                                splash * self.cfg.liquid_foam
+                                            }
+                                            .clamp(0.0, 1.0);
+                                            let rgb = [0, 1, 2].map(|c| {
+                                                ((sh[c] * (1.0 - t) + fm[c] * t).clamp(0.0, 1.0) * 255.0).round() as u8
+                                            });
                                             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
                                         }
                                     };
@@ -2655,15 +2904,19 @@ impl Cfd3d {
                     }
                     let set_col = match set_meta {
                         Some(s) if d.part_sets.len() <= 2 => {
-                            if s.coupled { theme::warn(dark) } else { theme::success(dark) }
+                            if s.coupled {
+                                theme::warn(dark)
+                            } else {
+                                theme::success(dark)
+                            }
                         }
                         _ => super::viewkit::pal_for(idx, dark),
                     };
                     // radius in world units: the physical radius (scaled), at least ~0.15 % of the box so that
                     // particles far smaller than the box stay visible
-                    let world_r = set_meta.filter(|s| self.cfg.lag_true_size && s.diameter > 0.0).map(|s| {
-                        ((0.5 * s.diameter * self.cfg.lag_size_scale as f64).max(0.0015 * box_max)) as f32
-                    });
+                    let world_r = set_meta
+                        .filter(|s| self.cfg.lag_true_size && s.diameter > 0.0)
+                        .map(|s| ((0.5 * s.diameter * self.cfg.lag_size_scale as f64).max(0.0015 * box_max)) as f32);
                     for (k, pos) in pf.pos.iter().enumerate() {
                         if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
                             continue;
@@ -2705,7 +2958,10 @@ impl Cfd3d {
                     let mut cols = Vec::with_capacity(nx * ny);
                     for j in 0..ny {
                         for i in 0..nx {
-                            let (x, y) = (i as f32 / (nx - 1) as f32 * w as f32 - 0.5, j as f32 / (ny - 1) as f32 * h as f32 - 0.5);
+                            let (x, y) = (
+                                i as f32 / (nx - 1) as f32 * w as f32 - 0.5,
+                                j as f32 / (ny - 1) as f32 * h as f32 - 0.5,
+                            );
                             let v = bilinear(&fluid, w, h, x, y);
                             let sf = bilinear(&solid, w, h, x, y);
                             verts.push(world(x, y));
@@ -2727,7 +2983,11 @@ impl Cfd3d {
                     let ghi = g.hi();
                     let c = g.lo[a] + s.pos.clamp(0.0, 1.0) * (ghi[a] - g.lo[a]);
                     let (e0, e1) = (ghi[b0] - g.lo[b0], ghi[b1] - g.lo[b1]);
-                    let (nx, ny) = if e0 >= e1 { (res, ((res as f64 * e1 / e0) as usize).max(2)) } else { (((res as f64 * e0 / e1) as usize).max(2), res) };
+                    let (nx, ny) = if e0 >= e1 {
+                        (res, ((res as f64 * e1 / e0) as usize).max(2))
+                    } else {
+                        (((res as f64 * e0 / e1) as usize).max(2), res)
+                    };
                     let fluid = g.fluid(s.field, &extras);
                     let mut verts = Vec::with_capacity(nx * ny);
                     let mut cols = Vec::with_capacity(nx * ny);
@@ -2759,19 +3019,28 @@ impl Cfd3d {
                     VolMode::Iso => {
                         let is_phi = matches!(vf, VField::Extra(i) if extras.get(i as usize).is_some_and(|m| m.name == "fill fraction φ"));
                         let rg = ranges[&vf];
-                        let level = if is_phi { self.cfg.iso_level.clamp(0.0, 1.0) } else { rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0) };
+                        let level = if is_phi {
+                            self.cfg.iso_level.clamp(0.0, 1.0)
+                        } else {
+                            rg.0 + self.cfg.iso_level.clamp(0.0, 1.0) * (rg.1 - rg.0)
+                        };
                         let key = (di, fi, vf, level.to_bits());
-                        let mesh = self.cache.iso.entry(key).or_insert_with(|| {
-                            // no surface in the layers next to the bodies and the box faces: there the boundary layers
-                            // (the highest vorticity) would hide the wake as shells and sheets; keep full volume for VOF φ
-                            let vals = g.values(vf, &extras);
-                            if is_phi {
-                                Rc::new(isosurface(&g, vals, level))
-                            } else {
-                                let v = away_from_walls(&g, vals, if vf.signed(&extras) { 0.0 } else { rg.0 });
-                                Rc::new(isosurface(&g, &v, level))
-                            }
-                        }).clone();
+                        let mesh = self
+                            .cache
+                            .iso
+                            .entry(key)
+                            .or_insert_with(|| {
+                                // no surface in the layers next to the bodies and the box faces: there the boundary layers
+                                // (the highest vorticity) would hide the wake as shells and sheets; keep full volume for VOF φ
+                                let vals = g.values(vf, &extras);
+                                if is_phi {
+                                    Rc::new(isosurface(&g, vals, level))
+                                } else {
+                                    let v = away_from_walls(&g, vals, if vf.signed(&extras) { 0.0 } else { rg.0 });
+                                    Rc::new(isosurface(&g, &v, level))
+                                }
+                            })
+                            .clone();
                         if self.cache.iso.len() > 8 {
                             self.cache.iso.retain(|k, _| k.1 == fi);
                         }
@@ -2784,7 +3053,12 @@ impl Cfd3d {
                         } else {
                             0
                         };
-                        let ckey: IsoColKey = (key, icf, icf.map_or((level_bits, 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())), probe);
+                        let ckey: IsoColKey = (
+                            key,
+                            icf,
+                            icf.map_or((level_bits, 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())),
+                            probe,
+                        );
                         let iso_fallback = super::viewkit::theme(dark).2;
                         let cols = self
                             .cache
@@ -2795,7 +3069,14 @@ impl Cfd3d {
                                     Some(cf) => {
                                         let crg = ranges[&cf];
                                         let v = g.values(cf, &extras);
-                                        verts.iter().map(|p| g.locate(*p).map(|l| cm(norm_in(g.at(v, l), crg))).unwrap_or(iso_fallback)).collect()
+                                        verts
+                                            .iter()
+                                            .map(|p| {
+                                                g.locate(*p)
+                                                    .map(|l| cm(norm_in(g.at(v, l), crg)))
+                                                    .unwrap_or(iso_fallback)
+                                            })
+                                            .collect()
                                     }
                                     None => {
                                         let c = if is_phi { theme::info(dark) } else { cm(self.cfg.iso_level) };
@@ -2826,9 +3107,20 @@ impl Cfd3d {
                                     if x < self.cfg.cloud_min {
                                         continue;
                                     }
-                                    let a = self.cfg.cloud_alpha * (0.25 + 0.75 * (x - self.cfg.cloud_min) / (1.0 - self.cfg.cloud_min).max(1e-3));
+                                    let a = self.cfg.cloud_alpha
+                                        * (0.25
+                                            + 0.75 * (x - self.cfg.cloud_min) / (1.0 - self.cfg.cloud_min).max(1e-3));
                                     let c = cm(norm_in(v[id], rg));
-                                    out.dots.push((g.node(i, j, k), Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8), self.cfg.cloud_size));
+                                    out.dots.push((
+                                        g.node(i, j, k),
+                                        Color32::from_rgba_unmultiplied(
+                                            c.r(),
+                                            c.g(),
+                                            c.b(),
+                                            (a.clamp(0.0, 1.0) * 255.0) as u8,
+                                        ),
+                                        self.cfg.cloud_size,
+                                    ));
                                 }
                             }
                         }
@@ -2858,18 +3150,33 @@ impl Cfd3d {
                         let face = upstream_face(&g);
                         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
                         // seeds in a fixed order (one random stream), the lines traced in parallel
-                        let seeds: Vec<[f64; 3]> = (0..self.cfg.stream_n).map(|_| seed_point(&g, self.cfg.stream_seed, face, &mut rng)).collect();
+                        let seeds: Vec<[f64; 3]> = (0..self.cfg.stream_n)
+                            .map(|_| seed_point(&g, self.cfg.stream_seed, face, &mut rng))
+                            .collect();
                         let gr: &Grid = &g;
-                        let lines: Vec<(Vec<[f64; 3]>, Vec<f32>)> = seeds.into_par_iter().map(|s| streamline(gr, s, umax)).filter(|(p, _)| p.len() > 4).collect();
+                        let lines: Vec<(Vec<[f64; 3]>, Vec<f32>)> = seeds
+                            .into_par_iter()
+                            .map(|s| streamline(gr, s, umax))
+                            .filter(|(p, _)| p.len() > 4)
+                            .collect();
                         Rc::new(lines)
                     })
                     .clone();
-                if self.cache.streams.len() > 48 || self.cache.streams.values().map(|l| l.iter().map(|(p, _)| p.len()).sum::<usize>()).sum::<usize>() > 5_000_000 {
+                if self.cache.streams.len() > 48
+                    || self.cache.streams.values().map(|l| l.iter().map(|(p, _)| p.len()).sum::<usize>()).sum::<usize>()
+                        > 5_000_000
+                {
                     self.cache.streams.retain(|k, _| k.1 == fi);
                 }
                 // colored segments between every third point, cached with the lines and the coloring they depend on
                 let probe: CmProbe = [cm(0.0), cm(0.5), cm(1.0)].map(|c| c.to_array());
-                let skey: StreamSegKey = (key, fcol, fcol.map_or((0, 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())), line_c.to_array(), probe);
+                let skey: StreamSegKey = (
+                    key,
+                    fcol,
+                    fcol.map_or((0, 0), |f| (ranges[&f].0.to_bits(), ranges[&f].1.to_bits())),
+                    line_c.to_array(),
+                    probe,
+                );
                 let segs = self
                     .cache
                     .stream_segs
@@ -2888,7 +3195,9 @@ impl Cfd3d {
                         Rc::new(v)
                     })
                     .clone();
-                if self.cache.stream_segs.len() > 48 || self.cache.stream_segs.values().map(|l| l.len()).sum::<usize>() > 5_000_000 {
+                if self.cache.stream_segs.len() > 48
+                    || self.cache.stream_segs.values().map(|l| l.len()).sum::<usize>() > 5_000_000
+                {
                     self.cache.stream_segs.retain(|k, _| k.0.1 == fi);
                 }
                 out.lines.extend(segs.iter().copied());
@@ -2896,12 +3205,19 @@ impl Cfd3d {
             if self.cfg.arrows {
                 let longest = (0..3).filter(|k| g.n[*k] > 1).map(|k| g.n[k] as f64 * g.h[k]).fold(0.0, f64::max);
                 let sp = longest / self.cfg.arrows_n.max(2) as f64;
-                let counts = [0, 1, 2].map(|k| if g.n[k] > 1 { ((g.n[k] as f64 * g.h[k] / sp).round() as usize).max(1) } else { 1 });
+                let counts = [0, 1, 2]
+                    .map(|k| if g.n[k] > 1 { ((g.n[k] as f64 * g.h[k] / sp).round() as usize).max(1) } else { 1 });
                 for k in 0..counts[2] {
                     for j in 0..counts[1] {
                         for i in 0..counts[0] {
                             let idx = [i, j, k];
-                            let p = [0, 1, 2].map(|a| if g.n[a] > 1 { g.lo[a] + (idx[a] as f64 + 0.5) * g.n[a] as f64 * g.h[a] / counts[a] as f64 } else { g.center()[a] });
+                            let p = [0, 1, 2].map(|a| {
+                                if g.n[a] > 1 {
+                                    g.lo[a] + (idx[a] as f64 + 0.5) * g.n[a] as f64 * g.h[a] / counts[a] as f64
+                                } else {
+                                    g.center()[a]
+                                }
+                            });
                             let Some(l) = g.locate(p) else { continue };
                             if g.at(&g.solid, l) > 0.5 {
                                 continue;
@@ -2924,7 +3240,11 @@ impl Cfd3d {
                             let hl = 0.3 * len;
                             for nn in [n1, n2] {
                                 for sg in [-1.0, 1.0] {
-                                    out.lines.push((a1, [0, 1, 2].map(|q| a1[q] - hl * e[q] + sg * 0.4 * hl * nn[q]), col));
+                                    out.lines.push((
+                                        a1,
+                                        [0, 1, 2].map(|q| a1[q] - hl * e[q] + sg * 0.4 * hl * nn[q]),
+                                        col,
+                                    ));
                                 }
                             }
                         }
@@ -2988,12 +3308,19 @@ impl Cfd3d {
     /// quantity or the transfer function change). Shares `self.cache.liquids` with the raster path.
     fn volume_media(&mut self, ds: &[DomainViz], shown: &[(usize, usize)]) -> Option<MediaInput> {
         use std::hash::{Hash, Hasher};
-        let cands: Vec<(usize, usize)> = shown.iter().copied().filter(|&(di, fi)| ds[di].dim3 && ds[di].frames.get(fi).is_some_and(|f| f.vol.is_some())).collect();
+        let cands: Vec<(usize, usize)> = shown
+            .iter()
+            .copied()
+            .filter(|&(di, fi)| ds[di].dim3 && ds[di].frames.get(fi).is_some_and(|f| f.vol.is_some()))
+            .collect();
         let liq_cands: Vec<(usize, usize)> = if self.cfg.liquid_show {
             shown
                 .iter()
                 .copied()
-                .filter(|&(di, _)| is_liquid_domain(&ds[di]) && (!is_sph_domain(&ds[di]) || self.cfg.sph_mode != SphVizMode::GlossyParticles))
+                .filter(|&(di, _)| {
+                    is_liquid_domain(&ds[di])
+                        && (!is_sph_domain(&ds[di]) || self.cfg.sph_mode != SphVizMode::GlossyParticles)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -3137,7 +3464,8 @@ impl Cfd3d {
                         if a.hypot(b) < 0.15 {
                             continue;
                         }
-                        let (x0, y0, x1, y1) = (i as f32 - 0.5 * a, j as f32 - 0.5 * b, i as f32 + 0.5 * a, j as f32 + 0.5 * b);
+                        let (x0, y0, x1, y1) =
+                            (i as f32 - 0.5 * a, j as f32 - 0.5 * b, i as f32 + 0.5 * a, j as f32 + 0.5 * b);
                         out.lines.push((world(x0, y0), world(x1, y1), line_c));
                         let (ux, uy) = (a / a.hypot(b), b / a.hypot(b));
                         let hl = (0.3 * a.hypot(b)).min(0.35 * step as f32);
@@ -3194,7 +3522,8 @@ impl Cfd3d {
                     if xa < -tol || xb < -tol || xa > d.extent[0] + tol || xb > d.extent[1] + tol {
                         continue;
                     }
-                    let (x, y) = ((xa / d.extent[0] * fr.w as f64 - 0.5) as f32, (xb / d.extent[1] * fr.h as f64 - 0.5) as f32);
+                    let (x, y) =
+                        ((xa / d.extent[0] * fr.w as f64 - 0.5) as f32, (xb / d.extent[1] * fr.h as f64 - 0.5) as f32);
                     let v = plane_values(s.field, fr, d, extras);
                     let b = |v: &[f32]| bilinear(v, fr.w, fr.h, x, y) as f64;
                     let native_u = s.field.unit(extras);
@@ -3223,7 +3552,8 @@ impl Cfd3d {
                     if !fr.temp.is_empty() {
                         text += &format!(", T = {} {}", fmt2(u_t.v(b(&fr.temp))), u_t.shown);
                     }
-                    let (i, j) = ((x.round().max(0.0) as usize).min(fr.w - 1), (y.round().max(0.0) as usize).min(fr.h - 1));
+                    let (i, j) =
+                        ((x.round().max(0.0) as usize).min(fr.w - 1), (y.round().max(0.0) as usize).min(fr.h - 1));
                     if fr.solid[j * fr.w + i] > 127 {
                         text += "\n(solid)";
                     }
@@ -3442,7 +3772,13 @@ fn vol_vel_invariant_at(v: &VolFrame, h: [f64; 3], i: usize, j: usize, m: usize,
 
 /// Finite `(min, max)` of quantity `f` over non-solid cells of a quantized 3D `VolFrame`, decoding only the field(s)
 /// required by `f` with zero temporary volume allocations.
-fn vol_field_minmax(v: &VolFrame, size: [f64; 3], f: VField, d: &DomainViz, extras: &[ExtraMeta]) -> Option<(f32, f32)> {
+fn vol_field_minmax(
+    v: &VolFrame,
+    size: [f64; 3],
+    f: VField,
+    d: &DomainViz,
+    extras: &[ExtraMeta],
+) -> Option<(f32, f32)> {
     let n = v.n;
     let nn = n[0] * n[1] * n[2];
     if nn == 0 {
@@ -3536,7 +3872,11 @@ fn vol_wall_minmax(v: &VolFrame, size: [f64; 3], f: VField, d: &DomainViz, extra
         VField::Pressure if v.p.len() != nn => return None,
         VField::Temperature if v.temp.len() != nn => return None,
         VField::Extra(_) if extra_qf.is_none_or(|q| q.len() != nn) => return None,
-        VField::Speed | VField::Vorticity | VField::QCriterion if v.ux.len() != nn || v.uy.len() != nn || v.uz.len() != nn => return None,
+        VField::Speed | VField::Vorticity | VField::QCriterion
+            if v.ux.len() != nn || v.uy.len() != nn || v.uz.len() != nn =>
+        {
+            return None;
+        }
         _ => {}
     }
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -3749,16 +4089,10 @@ pub fn build_export_slice_provider(
         let ranges_ref: &HashMap<VField, (f32, f32)>;
         let frame_ranges: HashMap<VField, (f32, f32)>;
         if fixed {
-            ranges_ref = fixed_ranges.get_or_init(|| {
-                used.iter()
-                    .map(|&f| (f, slice_field_range(ds, &extras, f, true, &[])))
-                    .collect()
-            });
+            ranges_ref = fixed_ranges
+                .get_or_init(|| used.iter().map(|&f| (f, slice_field_range(ds, &extras, f, true, &[]))).collect());
         } else {
-            frame_ranges = used
-                .iter()
-                .map(|&f| (f, slice_field_range(ds, &extras, f, false, &shown)))
-                .collect();
+            frame_ranges = used.iter().map(|&f| (f, slice_field_range(ds, &extras, f, false, &shown))).collect();
             ranges_ref = &frame_ranges;
         }
         let solid_c = if dark { [70.0f32, 72.0, 78.0] } else { [150.0, 152.0, 158.0] };
@@ -3790,7 +4124,10 @@ pub fn build_export_slice_provider(
                     let mut cols = Vec::with_capacity(nx * ny);
                     for j in 0..ny {
                         for i in 0..nx {
-                            let (x, y) = (i as f32 / (nx - 1) as f32 * w as f32 - 0.5, j as f32 / (ny - 1) as f32 * h as f32 - 0.5);
+                            let (x, y) = (
+                                i as f32 / (nx - 1) as f32 * w as f32 - 0.5,
+                                j as f32 / (ny - 1) as f32 * h as f32 - 0.5,
+                            );
                             let v = bilinear(&fluid, w, h, x, y);
                             let sf = bilinear(&solid, w, h, x, y);
                             verts.push(world(x, y));
@@ -3918,7 +4255,10 @@ mod tests {
         let m = isosurface(&g, &v, 3.2);
         assert!(!m.1.is_empty());
         assert_eq!(m.0.len(), m.2.len(), "a normal per vertex");
-        assert!(m.1.iter().all(|t| t.iter().all(|i| (*i as usize) < m.0.len())), "triangle indices inside the vertex list");
+        assert!(
+            m.1.iter().all(|t| t.iter().all(|i| (*i as usize) < m.0.len())),
+            "triangle indices inside the vertex list"
+        );
         for p in &m.0 {
             assert!((p[2] - 3.2).abs() < 1e-6, "vertex off the plane: {p:?}");
             assert!(p[0] >= 0.5 - 1e-9 && p[0] <= 15.5 + 1e-9 && p[1] >= 0.5 - 1e-9 && p[1] <= 15.5 + 1e-9);
@@ -3939,7 +4279,9 @@ mod tests {
     fn isosurface_of_the_distance_field_lies_on_the_sphere() {
         let r0 = 8.0;
         let c = [12.0, 12.0, 12.0];
-        let (g, v) = scalar_grid([24, 24, 24], |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt());
+        let (g, v) = scalar_grid([24, 24, 24], |p| {
+            ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt()
+        });
         let m = isosurface(&g, &v, r0 as f32);
         assert!(m.1.len() > 500, "{} triangles", m.1.len());
         assert!(m.1.iter().all(|t| t.iter().all(|i| (*i as usize) < m.0.len())));
@@ -3964,12 +4306,17 @@ mod tests {
     #[test]
     fn parallel_isosurface_equals_the_serial_surface() {
         fn max_diff(a: &[[[f64; 3]; 3]], b: &[[[f64; 3]; 3]]) -> f64 {
-            a.iter().zip(b).flat_map(|(x, y)| (0..3).flat_map(move |i| (0..3).map(move |k| (x[i][k] - y[i][k]).abs()))).fold(0.0, f64::max)
+            a.iter()
+                .zip(b)
+                .flat_map(|(x, y)| (0..3).flat_map(move |i| (0..3).map(move |k| (x[i][k] - y[i][k]).abs())))
+                .fold(0.0, f64::max)
         }
         for n in [[20, 22, 19], [18, 18, 2], [14, 15, 3], [12, 12, 7]] {
             // an ellipsoid inside or crossing the grid
             let c = [0.52 * n[0] as f64, 0.5 * n[1] as f64, 0.47 * n[2] as f64];
-            let (g, v) = scalar_grid(n, |p| ((p[0] - c[0]).powi(2) + 1.5 * (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt());
+            let (g, v) = scalar_grid(n, |p| {
+                ((p[0] - c[0]).powi(2) + 1.5 * (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt()
+            });
             for level in [3.0f32, 5.5] {
                 let par = isosurface(&g, &v, level);
                 let ser = serial_isosurface(&g, &v, level);
@@ -4008,7 +4355,9 @@ mod tests {
     #[test]
     fn isosurface_skips_cells_touching_solids() {
         let c = [12.0, 12.0, 12.0];
-        let (mut g, v) = scalar_grid([24, 24, 24], |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt());
+        let (mut g, v) = scalar_grid([24, 24, 24], |p| {
+            ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt()
+        });
         let free = isosurface(&g, &v, 8.0);
         for k in 0..24 {
             for j in 0..24 {
@@ -4039,7 +4388,8 @@ mod tests {
             for j in 0..16usize {
                 for i in 0..16usize {
                     let near_face = [i, j, k].iter().any(|c| *c < 2 || *c >= 14);
-                    let near_solid = (i as i64 - 8).abs() <= 2 && (j as i64 - 8).abs() <= 2 && (k as i64 - 8).abs() <= 2;
+                    let near_solid =
+                        (i as i64 - 8).abs() <= 2 && (j as i64 - 8).abs() <= 2 && (k as i64 - 8).abs() <= 2;
                     let at = g.id(i, j, k);
                     let want = if near_face || near_solid { -1.0 } else { v[at] };
                     assert_eq!(w[at], want, "block ({i}, {j}, {k})");
@@ -4079,7 +4429,10 @@ mod tests {
         for w in pts.windows(2) {
             assert!((w[1][0] - w[0][0] - 0.5).abs() < 1e-9, "half-block steps along +x: {:?} -> {:?}", w[0], w[1]);
         }
-        assert!(pts.first().unwrap()[0] <= 0.5 + 1e-9 && pts.last().unwrap()[0] >= 15.5 - 1e-9, "the line reaches both walls");
+        assert!(
+            pts.first().unwrap()[0] <= 0.5 + 1e-9 && pts.last().unwrap()[0] >= 15.5 - 1e-9,
+            "the line reaches both walls"
+        );
         assert!(sp.iter().all(|s| (s - 1.0).abs() < 1e-6));
     }
 
@@ -4130,7 +4483,8 @@ mod tests {
     /// serial trace of the same seeds, line by line.
     #[test]
     fn parallel_streamlines_are_deterministic_and_in_seed_order() {
-        let g = flow_grid([16, 16, 16], |p| [-(p[1] - 8.0) as f32 + 0.3, (p[0] - 8.0) as f32, 0.1 * (p[2] - 8.0) as f32]);
+        let g =
+            flow_grid([16, 16, 16], |p| [-(p[1] - 8.0) as f32 + 0.3, (p[0] - 8.0) as f32, 0.1 * (p[2] - 8.0) as f32]);
         let umax = g.umax();
         let draw = || {
             let mut rng = Rng(0x2545_F491_4F6C_DD1D);
@@ -4141,7 +4495,8 @@ mod tests {
         let serial: Vec<(Vec<[f64; 3]>, Vec<f32>)> = seeds.iter().map(|s| streamline(&g, *s, umax)).collect();
         let gr: &Grid = &g;
         for _ in 0..3 {
-            let par: Vec<(Vec<[f64; 3]>, Vec<f32>)> = seeds.clone().into_par_iter().map(|s| streamline(gr, s, umax)).collect();
+            let par: Vec<(Vec<[f64; 3]>, Vec<f32>)> =
+                seeds.clone().into_par_iter().map(|s| streamline(gr, s, umax)).collect();
             assert_eq!(par, serial);
         }
     }
@@ -4234,7 +4589,13 @@ mod tests {
     /// the same inputs are the same key.
     #[test]
     fn coloring_cache_keys_distinguish_range_and_colormap() {
-        let base: StreamSegKey = ((0, 3, 100, Seed::Upstream), Some(VField::Speed), (0.0f32.to_bits(), 2.0f32.to_bits()), [1, 2, 3, 255], [[0, 0, 0, 255], [128, 128, 128, 255], [255, 255, 255, 255]]);
+        let base: StreamSegKey = (
+            (0, 3, 100, Seed::Upstream),
+            Some(VField::Speed),
+            (0.0f32.to_bits(), 2.0f32.to_bits()),
+            [1, 2, 3, 255],
+            [[0, 0, 0, 255], [128, 128, 128, 255], [255, 255, 255, 255]],
+        );
         let mut m: HashMap<StreamSegKey, u32> = HashMap::new();
         m.insert(base, 1);
         assert_eq!(m.get(&base), Some(&1));

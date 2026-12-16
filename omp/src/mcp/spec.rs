@@ -14,14 +14,30 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// Physics areas a spec may name in `physics_scope` (others are accepted with a warning).
 pub const KNOWN_SCOPES: &[&str] = &[
-    "mechanics", "multibody", "structural", "thermal", "electrical", "circuit", "magnetics", "gas", "refrigeration", "cfd", "acoustics", "chemistry",
-    "control", "vehicle", "hydraulics", "fatigue", "cad",
+    "mechanics",
+    "multibody",
+    "structural",
+    "thermal",
+    "electrical",
+    "circuit",
+    "magnetics",
+    "gas",
+    "refrigeration",
+    "cfd",
+    "acoustics",
+    "chemistry",
+    "control",
+    "vehicle",
+    "hydraulics",
+    "fatigue",
+    "cad",
 ];
 
 const GOALS_TARGET: &[&str] = &["minimize", "maximize", "equal", "at_most", "at_least", "within"];
 const GOALS_CONSTRAINT: &[&str] = &["equal", "at_most", "at_least", "within"];
 const STUDY_KINDS: &[&str] = &["transient", "static", "modal", "frequency", "dc_sweep"];
-const METHODS: &[&str] = &["auto", "bayesian_opt", "cma_es", "nsga2", "bobyqa", "nelder_mead", "lbfgsb", "multi_fidelity"];
+const METHODS: &[&str] =
+    &["auto", "bayesian_opt", "cma_es", "nsga2", "bobyqa", "nelder_mead", "lbfgsb", "multi_fidelity"];
 
 /// Absolute and / or relative tolerance of a criterion; the band is the larger of the two.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -236,7 +252,13 @@ fn num_field(o: &Map<String, Json>, path: &str, key: &str, errors: &mut Vec<Stri
     }
 }
 
-fn str_field<'a>(o: &'a Map<String, Json>, path: &str, key: &str, required: bool, errors: &mut Vec<String>) -> Option<&'a str> {
+fn str_field<'a>(
+    o: &'a Map<String, Json>,
+    path: &str,
+    key: &str,
+    required: bool,
+    errors: &mut Vec<String>,
+) -> Option<&'a str> {
     match o.get(key) {
         None | Some(Json::Null) => {
             if required {
@@ -278,12 +300,24 @@ fn check_tolerance(o: &Map<String, Json>, path: &str, errors: &mut Vec<String>) 
     }
 }
 
-fn check_criterion(v: &Json, path: &str, is_target: bool, ids: &mut Vec<String>, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+fn check_criterion(
+    v: &Json,
+    path: &str,
+    is_target: bool,
+    ids: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
     let Some(o) = v.as_object() else {
         errors.push(format!("{path} must be an object"));
         return;
     };
-    check_keys(o, path, &["id", "description", "expr", "unit", "goal", "value", "lower", "upper", "tolerance", "weight"], errors);
+    check_keys(
+        o,
+        path,
+        &["id", "description", "expr", "unit", "goal", "value", "lower", "upper", "tolerance", "weight"],
+        errors,
+    );
     if let Some(id) = str_field(o, path, "id", true, errors) {
         if ids.iter().any(|i| i == id) {
             errors.push(format!("{path}.id '{id}' is used twice; ids are unique across targets and constraints"));
@@ -337,15 +371,40 @@ fn check_criterion(v: &Json, path: &str, is_target: bool, ids: &mut Vec<String>,
     }
 }
 
-fn check_design_var(v: &Json, path: &str, names: &mut Vec<String>, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+fn check_design_var(
+    v: &Json,
+    path: &str,
+    names: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
     let Some(o) = v.as_object() else {
         errors.push(format!("{path} must be an object"));
         return;
     };
-    check_keys(o, path, &["name", "description", "component", "attribute", "unit", "kind", "min", "max", "initial", "values", "log_scale"], errors);
+    check_keys(
+        o,
+        path,
+        &[
+            "name",
+            "description",
+            "component",
+            "attribute",
+            "unit",
+            "kind",
+            "min",
+            "max",
+            "initial",
+            "values",
+            "log_scale",
+        ],
+        errors,
+    );
     if let Some(n) = str_field(o, path, "name", true, errors) {
         if !n.chars().all(|c| c.is_alphanumeric() || c == '_') || n.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            errors.push(format!("{path}.name '{n}': a case parameter name has letters, digits and '_' and does not start with a digit"));
+            errors.push(format!(
+                "{path}.name '{n}': a case parameter name has letters, digits and '_' and does not start with a digit"
+            ));
         }
         if names.iter().any(|x| x == n) {
             errors.push(format!("{path}.name '{n}' is used twice"));
@@ -358,9 +417,12 @@ fn check_design_var(v: &Json, path: &str, names: &mut Vec<String>, errors: &mut 
     let comp = str_field(o, path, "component", false, errors).is_some();
     let attr = str_field(o, path, "attribute", false, errors).is_some();
     if comp != attr {
-        errors.push(format!("{path}: give 'component' and 'attribute' together (or neither, then bind \"[name]\" by hand)"));
+        errors.push(format!(
+            "{path}: give 'component' and 'attribute' together (or neither, then bind \"[name]\" by hand)"
+        ));
     }
-    let (min, max, init) = (num_field(o, path, "min", errors), num_field(o, path, "max", errors), num_field(o, path, "initial", errors));
+    let (min, max, init) =
+        (num_field(o, path, "min", errors), num_field(o, path, "max", errors), num_field(o, path, "initial", errors));
     let kind = str_field(o, path, "kind", false, errors).map(norm).unwrap_or_else(|| "continuous".into());
     let log = o.get("log_scale").is_some_and(|b| b.as_bool().unwrap_or(false));
     match kind.as_str() {
@@ -402,17 +464,37 @@ fn check_design_var(v: &Json, path: &str, names: &mut Vec<String>, errors: &mut 
 pub fn validate(v: &Json) -> SpecReport {
     let (mut errors, mut warnings) = (vec![], vec![]);
     let Some(o) = v.as_object() else {
-        return SpecReport { spec: None, errors: vec!["a spec is a JSON object (see omp/examples/requirements/requirements_schema.json)".into()], warnings };
+        return SpecReport {
+            spec: None,
+            errors: vec!["a spec is a JSON object (see omp/examples/requirements/requirements_schema.json)".into()],
+            warnings,
+        };
     };
     check_keys(
         o,
         "spec",
-        &["$schema", "schema_version", "name", "description", "physics_scope", "study", "design_variables", "targets", "constraints", "budget", "verification", "geometry", "build_hints"],
+        &[
+            "$schema",
+            "schema_version",
+            "name",
+            "description",
+            "physics_scope",
+            "study",
+            "design_variables",
+            "targets",
+            "constraints",
+            "budget",
+            "verification",
+            "geometry",
+            "build_hints",
+        ],
         &mut errors,
     );
     str_field(o, "spec", "name", true, &mut errors);
     match num_field(o, "spec", "schema_version", &mut errors) {
-        Some(x) if x as u32 != SCHEMA_VERSION => errors.push(format!("spec.schema_version {x}: this build reads version {SCHEMA_VERSION}")),
+        Some(x) if x as u32 != SCHEMA_VERSION => {
+            errors.push(format!("spec.schema_version {x}: this build reads version {SCHEMA_VERSION}"))
+        }
         _ => {}
     }
     match o.get("physics_scope") {
@@ -420,7 +502,10 @@ pub fn validate(v: &Json) -> SpecReport {
             for (i, s) in a.iter().enumerate() {
                 match s.as_str() {
                     Some(t) if KNOWN_SCOPES.contains(&norm(t).as_str()) => {}
-                    Some(t) => warnings.push(format!("spec.physics_scope[{i}] '{t}' is not a known scope ({}); it is passed to the builder as text", KNOWN_SCOPES.join(", "))),
+                    Some(t) => warnings.push(format!(
+                        "spec.physics_scope[{i}] '{t}' is not a known scope ({}); it is passed to the builder as text",
+                        KNOWN_SCOPES.join(", ")
+                    )),
                     None => errors.push(format!("spec.physics_scope[{i}] must be a string")),
                 }
             }
@@ -443,7 +528,8 @@ pub fn validate(v: &Json) -> SpecReport {
                         errors.push(format!("spec.study.{k} must be positive"));
                     }
                 }
-                if let (Some(t), Some(dt)) = (so.get("t_end").and_then(|x| x.as_f64()), so.get("dt").and_then(|x| x.as_f64()))
+                if let (Some(t), Some(dt)) =
+                    (so.get("t_end").and_then(|x| x.as_f64()), so.get("dt").and_then(|x| x.as_f64()))
                     && dt > t
                 {
                     errors.push("spec.study.dt must not exceed t_end".into());
@@ -469,7 +555,10 @@ pub fn validate(v: &Json) -> SpecReport {
                 check_criterion(t, &format!("spec.targets[{i}]"), true, &mut ids, &mut errors, &mut warnings);
             }
         }
-        _ => errors.push("spec.targets must be a non-empty list: what the model has to achieve (goal, expr, unit, value, tolerance)".into()),
+        _ => errors.push(
+            "spec.targets must be a non-empty list: what the model has to achieve (goal, expr, unit, value, tolerance)"
+                .into(),
+        ),
     }
     match o.get("constraints") {
         None | Some(Json::Null) => {}
@@ -483,7 +572,12 @@ pub fn validate(v: &Json) -> SpecReport {
     if let Some(b) = o.get("budget").filter(|b| !b.is_null()) {
         match b.as_object() {
             Some(bo) => {
-                check_keys(bo, "spec.budget", &["method", "max_evals", "max_wall_s", "doe_samples", "seed"], &mut errors);
+                check_keys(
+                    bo,
+                    "spec.budget",
+                    &["method", "max_evals", "max_wall_s", "doe_samples", "seed"],
+                    &mut errors,
+                );
                 if let Some(m) = str_field(bo, "spec.budget", "method", false, &mut errors)
                     && !METHODS.contains(&norm(m).as_str())
                 {
@@ -506,17 +600,28 @@ pub fn validate(v: &Json) -> SpecReport {
     if let Some(vv) = o.get("verification").filter(|b| !b.is_null()) {
         match vv.as_object() {
             Some(vo) => {
-                check_keys(vo, "spec.verification", &["audit_max_status", "attest", "certify", "check_set"], &mut errors);
+                check_keys(
+                    vo,
+                    "spec.verification",
+                    &["audit_max_status", "attest", "certify", "check_set"],
+                    &mut errors,
+                );
                 if let Some(s) = str_field(vo, "spec.verification", "audit_max_status", false, &mut errors)
                     && !matches!(norm(s).as_str(), "pass" | "warn")
                 {
-                    errors.push("spec.verification.audit_max_status must be 'pass' or 'warn' (a FAIL audit never passes)".into());
+                    errors.push(
+                        "spec.verification.audit_max_status must be 'pass' or 'warn' (a FAIL audit never passes)"
+                            .into(),
+                    );
                 }
                 if let Some(cs) = str_field(vo, "spec.verification", "check_set", false, &mut errors) {
                     let known = crate::attest::checks::check_sets();
                     for id in cs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         if id != "all" && !known.iter().any(|k| k.0 == id) {
-                            errors.push(format!("spec.verification.check_set '{id}' is not a check set (known: all, {})", known.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ")));
+                            errors.push(format!(
+                                "spec.verification.check_set '{id}' is not a check set (known: all, {})",
+                                known.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", ")
+                            ));
                         }
                     }
                 }
@@ -540,15 +645,23 @@ pub fn validate(v: &Json) -> SpecReport {
                 for d in &mut sp.design_variables {
                     d.kind = Some(norm(d.kind.as_deref().unwrap_or("continuous")));
                 }
-                let objective_goals = sp.targets.iter().any(|t| matches!(t.goal.as_str(), "minimize" | "maximize" | "equal" | "within"));
+                let objective_goals =
+                    sp.targets.iter().any(|t| matches!(t.goal.as_str(), "minimize" | "maximize" | "equal" | "within"));
                 if !sp.design_variables.is_empty() && !objective_goals {
                     warnings.push("design variables are given but no target to minimize, maximize or hit: the first at_most / at_least target is optimized as the objective".into());
                 }
-                if sp.design_variables.is_empty() && sp.targets.iter().any(|t| matches!(t.goal.as_str(), "minimize" | "maximize")) {
+                if sp.design_variables.is_empty()
+                    && sp.targets.iter().any(|t| matches!(t.goal.as_str(), "minimize" | "maximize"))
+                {
                     warnings.push("a target asks to minimize / maximize but there are no design variables: it is only reported, nothing is optimized".into());
                 }
-                if sp.geometry.as_ref().is_some_and(|g| g.needs_cad) && !sp.physics_scope.iter().any(|s| norm(s) == "cad") {
-                    warnings.push("geometry.needs_cad is set: add \"cad\" to physics_scope so the builder plans the cad_* tools".into());
+                if sp.geometry.as_ref().is_some_and(|g| g.needs_cad)
+                    && !sp.physics_scope.iter().any(|s| norm(s) == "cad")
+                {
+                    warnings.push(
+                        "geometry.needs_cad is set: add \"cad\" to physics_scope so the builder plans the cad_* tools"
+                            .into(),
+                    );
                 }
                 return SpecReport { spec: Some(sp), errors, warnings };
             }
@@ -571,7 +684,11 @@ fn diff_si(v: f64, unit: &str) -> f64 {
 impl Criterion {
     /// Half width of the accepted band at `reference`; an `equal` goal without tolerance gets 1 % relative.
     fn band(&self, reference: f64) -> f64 {
-        if self.tolerance.is_empty() && self.goal == "equal" { 0.01 * reference.abs() } else { self.tolerance.band(reference) }
+        if self.tolerance.is_empty() && self.goal == "equal" {
+            0.01 * reference.abs()
+        } else {
+            self.tolerance.band(reference)
+        }
     }
 
     /// Checks a measured value (in `self.unit`). Returns pass / fail and a one-line statement of the requirement.
@@ -625,14 +742,14 @@ impl Spec {
 
     /// Everything a model builder needs, as text for the assistant.
     pub fn brief(&self) -> String {
-        let mut s = format!("Build a model for '{}'. {}\nphysics scope: {}\n", self.name, self.description, self.physics_scope.join(", "));
+        let mut s = format!(
+            "Build a model for '{}'. {}\nphysics scope: {}\n",
+            self.name,
+            self.description,
+            self.physics_scope.join(", ")
+        );
         if let Some(st) = &self.study {
-            s += &format!(
-                "study: {} t_end={:?} dt={:?}\n",
-                st.kind.as_deref().unwrap_or("transient"),
-                st.t_end,
-                st.dt
-            );
+            s += &format!("study: {} t_end={:?} dt={:?}\n", st.kind.as_deref().unwrap_or("transient"), st.t_end, st.dt);
         }
         s += "outputs the model must expose (measured by these expressions):\n";
         for t in self.targets.iter().chain(self.constraints.iter()) {
@@ -654,7 +771,10 @@ impl Spec {
         if let Some(g) = &self.geometry
             && g.needs_cad
         {
-            s += &format!("geometry: author it with the cad_* tools (cad_create_sketch, cad_add_feature, cad_convert_to_model). {}\n", g.notes);
+            s += &format!(
+                "geometry: author it with the cad_* tools (cad_create_sketch, cad_add_feature, cad_convert_to_model). {}\n",
+                g.notes
+            );
         }
         s
     }
@@ -686,7 +806,8 @@ impl Spec {
         let mut objectives: Vec<Json> = vec![];
         let mut constraints: Vec<Json> = vec![];
         // constraints take their limit in SI (the tool compares the expression's SI value)
-        let push_constraint = |t: &Criterion, constraints: &mut Vec<Json>| match t.goal.as_str() {
+        let push_constraint = |t: &Criterion, constraints: &mut Vec<Json>| {
+            match t.goal.as_str() {
             "at_most" => constraints.push(json!({"name": t.id, "expr": t.expr, "op": "le", "limit": to_si(t.value.unwrap_or(0.0), &t.unit), "tol": diff_si(t.band(t.value.unwrap_or(0.0)), &t.unit)})),
             "at_least" => constraints.push(json!({"name": t.id, "expr": t.expr, "op": "ge", "limit": to_si(t.value.unwrap_or(0.0), &t.unit), "tol": diff_si(t.band(t.value.unwrap_or(0.0)), &t.unit)})),
             "equal" => constraints.push(json!({"name": t.id, "expr": t.expr, "op": "eq", "limit": to_si(t.value.unwrap_or(0.0), &t.unit), "tol": diff_si(t.band(t.value.unwrap_or(0.0)), &t.unit)})),
@@ -697,6 +818,7 @@ impl Spec {
                 constraints.push(json!({"name": format!("{}_hi", t.id), "expr": t.expr, "op": "le", "limit": to_si(h, &t.unit), "tol": b}));
             }
             _ => {}
+        }
         };
         for t in &self.targets {
             let w = t.weight.unwrap_or(1.0);
@@ -718,7 +840,10 @@ impl Spec {
             && let Some(t) = self.targets.iter().find(|t| matches!(t.goal.as_str(), "at_most" | "at_least"))
         {
             let goal = if t.goal == "at_most" { "minimize" } else { "maximize" };
-            notes.push(format!("no objective in the spec: '{}' is {goal}d as the objective so the search maximizes its margin", t.id));
+            notes.push(format!(
+                "no objective in the spec: '{}' is {goal}d as the objective so the search maximizes its margin",
+                t.id
+            ));
             objectives.push(json!({"name": format!("{}_margin", t.id), "expr": t.expr, "goal": goal, "weight": 1.0, "unit": t.unit}));
         }
         let b = self.budget.clone().unwrap_or_default();
@@ -771,7 +896,14 @@ impl Spec {
                     let (passed, requirement) = c.check(v);
                     CriterionOutcome { id: c.id.clone(), role, measured: Some(v), passed, requirement, error: None }
                 }
-                Err(e) => CriterionOutcome { id: c.id.clone(), role, measured: None, passed: false, requirement: String::new(), error: Some(e) },
+                Err(e) => CriterionOutcome {
+                    id: c.id.clone(),
+                    role,
+                    measured: None,
+                    passed: false,
+                    requirement: String::new(),
+                    error: Some(e),
+                },
             })
             .collect()
     }

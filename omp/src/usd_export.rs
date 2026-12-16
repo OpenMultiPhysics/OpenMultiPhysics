@@ -72,12 +72,14 @@
 //! Limits: CFD volumes, liquid surfaces and the magnetics field display of the source are not part of the scene the exporter
 //! sees (they are drawn by the path tracer only) and are reported as a warning.
 
+use crate::assemble::Visual;
 use crate::gltf_export::{load_glb_image, srgb_to_linear};
 use crate::materials::{MaterialAppearance, UvMode, resolve_texture, resolve_texture_within};
-use crate::render::export::{BackendImage, FrameSel, StillBackend, StillExtra, StillOutputs, StillRequest, StillSource, render_still_with};
+use crate::render::export::{
+    BackendImage, FrameSel, StillBackend, StillExtra, StillOutputs, StillRequest, StillSource, render_still_with,
+};
 use crate::render::project::Cam;
 use crate::render::scene::RenderScene;
-use crate::assemble::Visual;
 use ecolor::Color32;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,10 +102,7 @@ pub fn register() {
             let scratch = std::env::temp_dir().join(format!(
                 "omp_usdz_stage_{}_{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
             ));
             let _ = std::fs::create_dir_all(&scratch);
             let usda_path = scratch.join("scene.usda");
@@ -111,8 +110,8 @@ pub fn register() {
             let mut prim_count = 0usize;
             let mut warnings: Vec<String> = Vec::new();
             let build_res = (|| -> Result<(), String> {
-                let src = crate::render::export::StillSource::from_result(&project.name, res)?
-                    .with_materials(project, None);
+                let src =
+                    crate::render::export::StillSource::from_result(&project.name, res)?.with_materials(project, None);
                 let req = crate::render::export::StillRequest { width: 640, height: 480, ..Default::default() };
                 let opts = UsdOptions {
                     appearances: crate::materials::component_appearances(project),
@@ -129,8 +128,8 @@ pub fn register() {
                 )?;
                 prim_count = rep.prims;
                 warnings.extend(rep.warnings);
-                let usda_bytes = std::fs::read(&usda_path)
-                    .map_err(|e| format!("cannot read staged scene.usda: {e}"))?;
+                let usda_bytes =
+                    std::fs::read(&usda_path).map_err(|e| format!("cannot read staged scene.usda: {e}"))?;
                 archive_entries.push(("scene.usda".to_string(), usda_bytes));
                 for extra in rep.files.into_iter().skip(1) {
                     if let Ok(rel) = extra.strip_prefix(&scratch)
@@ -185,7 +184,15 @@ pub struct UsdOptions {
 
 impl Default for UsdOptions {
     fn default() -> Self {
-        UsdOptions { fps: None, appearances: HashMap::new(), texture_dir: None, confine_textures: false, lights: true, max_bytes: MAX_BYTES, physics_project: None }
+        UsdOptions {
+            fps: None,
+            appearances: HashMap::new(),
+            texture_dir: None,
+            confine_textures: false,
+            lights: true,
+            max_bytes: MAX_BYTES,
+            physics_project: None,
+        }
     }
 }
 
@@ -480,7 +487,9 @@ struct FrameData {
 
 impl FrameData {
     fn bytes(&self) -> usize {
-        self.tris.values().map(|t| t.c.pos.len() * 32).sum::<usize>() + self.spheres.values().map(|s| s.len() * 48).sum::<usize>() + self.segs.values().map(|s| s.len() * 48).sum::<usize>()
+        self.tris.values().map(|t| t.c.pos.len() * 32).sum::<usize>()
+            + self.spheres.values().map(|s| s.len() * 48).sum::<usize>()
+            + self.segs.values().map(|s| s.len() * 48).sum::<usize>()
     }
 }
 
@@ -492,14 +501,20 @@ fn norm3(v: [f32; 3]) -> Option<[f32; 3]> {
 fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    norm3([e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]).unwrap_or([0.0, 0.0, 1.0])
+    norm3([e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]])
+        .unwrap_or([0.0, 0.0, 1.0])
 }
 
 /// Camera and light of a frame.
 fn cam_data(cam: &Cam, light: [f64; 3]) -> CamD {
     let b = [-cam.f[0], -cam.f[1], -cam.f[2]];
     CamD {
-        m: [[cam.r[0], cam.r[1], cam.r[2], 0.0], [cam.u[0], cam.u[1], cam.u[2], 0.0], [b[0], b[1], b[2], 0.0], [cam.eye[0], cam.eye[1], cam.eye[2], 1.0]],
+        m: [
+            [cam.r[0], cam.r[1], cam.r[2], 0.0],
+            [cam.u[0], cam.u[1], cam.u[2], 0.0],
+            [b[0], b[1], b[2], 0.0],
+            [cam.eye[0], cam.eye[1], cam.eye[2], 1.0],
+        ],
         eye: cam.eye,
         fwd: cam.f,
         ortho: cam.ortho,
@@ -527,7 +542,14 @@ impl StillBackend for Capture {
         "usd_capture"
     }
 
-    fn render_with(&self, scene: &RenderScene, cam: &Cam, _bg: Color32, _req: &StillRequest, _want: &StillOutputs) -> Result<BackendImage, String> {
+    fn render_with(
+        &self,
+        scene: &RenderScene,
+        cam: &Cam,
+        _bg: Color32,
+        _req: &StillRequest,
+        _want: &StillOutputs,
+    ) -> Result<BackendImage, String> {
         let mut tris: BTreeMap<GKey, TriSet> = BTreeMap::new();
         for t in &scene.tris {
             let key = GKey { comp: t.comp, flags: (t.blend as u8) | (u8::from(!t.shade) << 1) };
@@ -536,7 +558,11 @@ impl StillBackend for Capture {
             let fnrm = face_normal(p[0], p[1], p[2]);
             for k in 0..3 {
                 set.c.pos.push(p[k]);
-                let n = if t.shade { norm3([t.n[k][0] as f32, t.n[k][1] as f32, t.n[k][2] as f32]).unwrap_or(fnrm) } else { fnrm };
+                let n = if t.shade {
+                    norm3([t.n[k][0] as f32, t.n[k][1] as f32, t.n[k][2] as f32]).unwrap_or(fnrm)
+                } else {
+                    fnrm
+                };
                 set.c.nrm.push(n);
                 set.c.col.push(t.col[k].to_srgba_unmultiplied());
                 set.c.val.push(t.val[k]);
@@ -544,16 +570,32 @@ impl StillBackend for Capture {
         }
         let mut spheres: BTreeMap<u32, Vec<SphereD>> = BTreeMap::new();
         for s in &scene.spheres {
-            spheres.entry(s.comp).or_default().push(SphereD { c: s.center, r: s.radius, col: s.colors[0].to_srgba_unmultiplied() });
+            spheres.entry(s.comp).or_default().push(SphereD {
+                c: s.center,
+                r: s.radius,
+                col: s.colors[0].to_srgba_unmultiplied(),
+            });
         }
         let skip = scene.segs.iter().take_while(|s| is_ground_seg(s)).count();
         let mut segs: BTreeMap<u32, Vec<SegD>> = BTreeMap::new();
         for s in scene.segs.iter().skip(skip) {
-            segs.entry(s.id).or_default().push(SegD { a: [s.a[0] as f32, s.a[1] as f32, s.a[2] as f32], b: [s.b[0] as f32, s.b[1] as f32, s.b[2] as f32], half: s.half, rgba: s.rgba });
+            segs.entry(s.id).or_default().push(SegD {
+                a: [s.a[0] as f32, s.a[1] as f32, s.a[2] as f32],
+                b: [s.b[0] as f32, s.b[1] as f32, s.b[2] as f32],
+                half: s.half,
+                rgba: s.rgba,
+            });
         }
         let legend = scene.legend.map(|(l, a, b)| (l.to_string(), a, b));
         *self.out.borrow_mut() = Some(FrameData { cam: cam_data(cam, scene.light), tris, spheres, segs, legend });
-        Ok(BackendImage { rgba: Vec::new(), project_ms: 0.0, raster_ms: 0.0, spp: 1, info: None, extra: StillExtra::default() })
+        Ok(BackendImage {
+            rgba: Vec::new(),
+            project_ms: 0.0,
+            raster_ms: 0.0,
+            spp: 1,
+            info: None,
+            extra: StillExtra::default(),
+        })
     }
 }
 
@@ -604,7 +646,18 @@ impl Plan {
             })
             .collect();
         let n_classes = ids.len();
-        Plan { n_corners: c.pos.len(), class, n_classes, dynamic: false, present: 0, col_uniform: true, alpha_uniform: true, any_alpha: false, has_field: false, first_col: c.col.first().copied().unwrap_or([200, 200, 200, 255]) }
+        Plan {
+            n_corners: c.pos.len(),
+            class,
+            n_classes,
+            dynamic: false,
+            present: 0,
+            col_uniform: true,
+            alpha_uniform: true,
+            any_alpha: false,
+            has_field: false,
+            first_col: c.col.first().copied().unwrap_or([200, 200, 200, 255]),
+        }
     }
 
     /// Splits the vertices whose corners moved apart in this frame.
@@ -612,7 +665,8 @@ impl Plan {
         if self.n_classes >= self.class.len() {
             return;
         }
-        let mut ids: HashMap<(u32, [u32; 3]), u32> = HashMap::with_capacity(self.n_classes.max(self.class.len() / 2) + 1);
+        let mut ids: HashMap<(u32, [u32; 3]), u32> =
+            HashMap::with_capacity(self.n_classes.max(self.class.len() / 2) + 1);
         for (i, cl) in self.class.iter_mut().enumerate() {
             let next = ids.len() as u32;
             *cl = *ids.entry((*cl, pos_bits(c.pos[i]))).or_insert(next);
@@ -714,9 +768,17 @@ impl Drop for TexCopier {
 impl TexCopier {
     /// The path (relative to the `.usda`) of the texture file `path` of a material, copied into `textures/`.
     fn copy(&mut self, path: &str) -> Option<String> {
-        let found = if self.confine { resolve_texture_within(path, self.base_dir.as_deref()) } else { resolve_texture(path, self.base_dir.as_deref()) };
+        let found = if self.confine {
+            resolve_texture_within(path, self.base_dir.as_deref())
+        } else {
+            resolve_texture(path, self.base_dir.as_deref())
+        };
         let Some(file) = found else {
-            let hint = if self.confine { "textures must lie inside the model folder" } else { "relative paths are taken from the model folder" };
+            let hint = if self.confine {
+                "textures must lie inside the model folder"
+            } else {
+                "relative paths are taken from the model folder"
+            };
             let msg = format!("texture '{path}' not found ({hint}): material exported without it");
             if !self.warnings.contains(&msg) {
                 self.warnings.push(msg);
@@ -729,7 +791,8 @@ impl TexCopier {
         let res = (|| -> Result<String, String> {
             let img = load_glb_image(&file)?;
             let ext = if img.mime == "image/jpeg" { "jpg" } else { "png" };
-            let stem = ident(&file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "texture".into()));
+            let stem =
+                ident(&file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "texture".into()));
             let mut name = format!("{stem}.{ext}");
             let mut k = 2;
             while !self.used.insert(name.clone()) {
@@ -765,8 +828,16 @@ impl TexCopier {
 }
 
 /// The material of a group: what the renderer drew with, overridden by the component's appearance.
-#[allow(clippy::too_many_arguments)]
-fn material_for(name: &str, comp: u32, first_col: [u8; 4], vertex_color: bool, alpha_from_primvar: bool, tri_mat: Option<(f32, f32)>, opts: &UsdOptions, tex: &mut TexCopier) -> MatDesc {
+fn material_for(
+    name: &str,
+    comp: u32,
+    first_col: [u8; 4],
+    vertex_color: bool,
+    alpha_from_primvar: bool,
+    tri_mat: Option<(f32, f32)>,
+    opts: &UsdOptions,
+    tex: &mut TexCopier,
+) -> MatDesc {
     let (metallic, roughness) = tri_mat.unwrap_or((0.0, 0.7));
     let mut m = MatDesc {
         name: name.to_string(),
@@ -807,7 +878,10 @@ fn material_for(name: &str, comp: u32, first_col: [u8; 4], vertex_color: bool, a
 
 impl MatDesc {
     fn textured(&self) -> bool {
-        self.tex.base.is_some() || self.tex.normal.is_some() || self.tex.rough_metal.is_some() || self.tex.opacity.is_some()
+        self.tex.base.is_some()
+            || self.tex.normal.is_some()
+            || self.tex.rough_metal.is_some()
+            || self.tex.opacity.is_some()
     }
 
     fn write(&self, out: &mut String, prims: &mut usize) {
@@ -819,7 +893,10 @@ impl MatDesc {
             push_f32(&mut t, self.transmission);
             let mut i = String::new();
             push_f32(&mut i, self.ior);
-            let _ = writeln!(out, "        (\n            customData = {{\n                double transmission = {t}\n                double ior = {i}\n            }}\n        )");
+            let _ = writeln!(
+                out,
+                "        (\n            customData = {{\n                double transmission = {t}\n                double ior = {i}\n            }}\n        )"
+            );
         }
         out.push_str("        {\n");
         let _ = writeln!(out, "            token outputs:surface.connect = <{p}/Surface.outputs:surface>");
@@ -867,24 +944,42 @@ impl MatDesc {
         let _ = writeln!(out, "{ind}}}");
         if self.vertex_color && self.tex.base.is_none() {
             let _ = writeln!(out, "{ind}def Shader \"ColorReader\"\n{ind}{{");
-            let _ = writeln!(out, "{i2}uniform token info:id = \"UsdPrimvarReader_float3\"\n{i2}string inputs:varname = \"displayColor\"\n{i2}float3 inputs:fallback = (0.8, 0.8, 0.8)\n{i2}float3 outputs:result\n{ind}}}");
+            let _ = writeln!(
+                out,
+                "{i2}uniform token info:id = \"UsdPrimvarReader_float3\"\n{i2}string inputs:varname = \"displayColor\"\n{i2}float3 inputs:fallback = (0.8, 0.8, 0.8)\n{i2}float3 outputs:result\n{ind}}}"
+            );
             *prims += 1;
         }
         if self.opacity_from_primvar && self.tex.opacity.is_none() {
             let _ = writeln!(out, "{ind}def Shader \"OpacityReader\"\n{ind}{{");
-            let _ = writeln!(out, "{i2}uniform token info:id = \"UsdPrimvarReader_float\"\n{i2}string inputs:varname = \"displayOpacity\"\n{i2}float inputs:fallback = 1\n{i2}float outputs:result\n{ind}}}");
+            let _ = writeln!(
+                out,
+                "{i2}uniform token info:id = \"UsdPrimvarReader_float\"\n{i2}string inputs:varname = \"displayOpacity\"\n{i2}float inputs:fallback = 1\n{i2}float outputs:result\n{ind}}}"
+            );
             *prims += 1;
         }
         if uv_reader {
             let _ = writeln!(out, "{ind}def Shader \"StReader\"\n{ind}{{");
-            let _ = writeln!(out, "{i2}uniform token info:id = \"UsdPrimvarReader_float2\"\n{i2}string inputs:varname = \"st\"\n{i2}float2 inputs:fallback = (0, 0)\n{i2}float2 outputs:result\n{ind}}}");
+            let _ = writeln!(
+                out,
+                "{i2}uniform token info:id = \"UsdPrimvarReader_float2\"\n{i2}string inputs:varname = \"st\"\n{i2}float2 inputs:fallback = (0, 0)\n{i2}float2 outputs:result\n{ind}}}"
+            );
             *prims += 1;
         }
-        let tex_shader = |out: &mut String, prims: &mut usize, name: &str, file: &str, space: &str, extra: &str, outs: &str| {
+        let tex_shader = |out: &mut String,
+                          prims: &mut usize,
+                          name: &str,
+                          file: &str,
+                          space: &str,
+                          extra: &str,
+                          outs: &str| {
             let _ = writeln!(out, "{ind}def Shader \"{name}\"\n{ind}{{");
             let _ = writeln!(out, "{i2}uniform token info:id = \"UsdUVTexture\"\n{i2}asset inputs:file = @{file}@");
             let _ = writeln!(out, "{i2}float2 inputs:st.connect = <{p}/StReader.outputs:result>");
-            let _ = writeln!(out, "{i2}token inputs:sourceColorSpace = \"{space}\"\n{i2}token inputs:wrapS = \"repeat\"\n{i2}token inputs:wrapT = \"repeat\"");
+            let _ = writeln!(
+                out,
+                "{i2}token inputs:sourceColorSpace = \"{space}\"\n{i2}token inputs:wrapS = \"repeat\"\n{i2}token inputs:wrapT = \"repeat\""
+            );
             out.push_str(extra);
             out.push_str(outs);
             let _ = writeln!(out, "{ind}}}");
@@ -894,7 +989,15 @@ impl MatDesc {
             tex_shader(out, prims, "BaseColorTex", f, "sRGB", "", &format!("{i2}float3 outputs:rgb\n"));
         }
         if let Some(f) = &self.tex.rough_metal {
-            tex_shader(out, prims, "RoughMetalTex", f, "raw", "", &format!("{i2}float outputs:g\n{i2}float outputs:b\n"));
+            tex_shader(
+                out,
+                prims,
+                "RoughMetalTex",
+                f,
+                "raw",
+                "",
+                &format!("{i2}float outputs:g\n{i2}float outputs:b\n"),
+            );
         }
         if let Some(f) = &self.tex.normal {
             let extra = format!("{i2}float4 inputs:scale = (2, 2, 2, 1)\n{i2}float4 inputs:bias = (-1, -1, -1, 0)\n");
@@ -1008,7 +1111,11 @@ fn gather<T: Copy>(v: &[T], rep: &[u32]) -> Vec<T> {
 
 /// A readable group name: the component of the visual with that id, else `comp<id>`.
 fn group_name(comps: &HashMap<u32, String>, key: GKey, suffix: &str) -> String {
-    let base = if key.comp == u32::MAX { "Overlay".to_string() } else { comps.get(&key.comp).cloned().unwrap_or_else(|| format!("comp{}", key.comp)) };
+    let base = if key.comp == u32::MAX {
+        "Overlay".to_string()
+    } else {
+        comps.get(&key.comp).cloned().unwrap_or_else(|| format!("comp{}", key.comp))
+    };
     let mut n = base;
     if key.flags & 1 != 0 {
         n.push_str("_blend");
@@ -1040,12 +1147,25 @@ fn comp_names(src: &StillSource) -> HashMap<u32, String> {
 /// Writes the frames `frames` of `src` as an animated `.usda` scene (see the module documentation), with the default options.
 /// `progress(done, total)` returns false to cancel. The request supplies the camera and the image size (aspect) and what the
 /// extraction needs (`mag3d`).
-pub fn export_usda(src: &StillSource, frames: &FrameSel, req: &StillRequest, out: &Path, progress: &mut dyn FnMut(usize, usize) -> bool) -> Result<UsdReport, String> {
+pub fn export_usda(
+    src: &StillSource,
+    frames: &FrameSel,
+    req: &StillRequest,
+    out: &Path,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<UsdReport, String> {
     export_usda_with(src, frames, req, out, &UsdOptions::default(), progress)
 }
 
 /// As [`export_usda`] with options (frame rate, appearances, textures, lights).
-pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest, out: &Path, opts: &UsdOptions, progress: &mut dyn FnMut(usize, usize) -> bool) -> Result<UsdReport, String> {
+pub fn export_usda_with(
+    src: &StillSource,
+    frames: &FrameSel,
+    req: &StillRequest,
+    out: &Path,
+    opts: &UsdOptions,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<UsdReport, String> {
     let sel = frames.resolve(src.frame_count())?;
     let nf = sel.len();
     if req.width == 0 || req.height == 0 {
@@ -1054,7 +1174,11 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
     if out.as_os_str().is_empty() {
         return Err("no output file".to_string());
     }
-    let out_dir: PathBuf = out.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let out_dir: PathBuf = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let total = 2 * nf + 1;
     let cancelled = || "export cancelled".to_string();
@@ -1063,10 +1187,14 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
         report.warnings.push(w.clone());
     }
     if src.has_cfd() {
-        report.warnings.push("CFD volumes, liquid surfaces and domain outlines drawn by the path tracer are not exported".to_string());
+        report.warnings.push(
+            "CFD volumes, liquid surfaces and domain outlines drawn by the path tracer are not exported".to_string(),
+        );
     }
     if src.mag_3d.is_some() {
-        report.warnings.push("3D magnetics field displays are exported only as far as the raster scene draws them".to_string());
+        report
+            .warnings
+            .push("3D magnetics field displays are exported only as far as the raster scene draws them".to_string());
     }
 
     // Components with `Visual::Particles` are exported directly from `Snapshot.particles` as
@@ -1165,7 +1293,17 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
     let comps = comp_names(src);
     let mut geo_names = Names::default();
     let mut mat_names = Names::default();
-    let mut tex = TexCopier { dir: out_dir.clone(), base_dir: opts.texture_dir.clone(), confine: opts.confine_textures, done: HashMap::new(), used: HashSet::new(), files: Vec::new(), created: Vec::new(), warnings: Vec::new(), keep: false };
+    let mut tex = TexCopier {
+        dir: out_dir.clone(),
+        base_dir: opts.texture_dir.clone(),
+        confine: opts.confine_textures,
+        done: HashMap::new(),
+        used: HashSet::new(),
+        files: Vec::new(),
+        created: Vec::new(),
+        warnings: Vec::new(),
+        keep: false,
+    };
     let mut est_bytes = 0.0f64;
     let mut meshes: Vec<MeshState> = Vec::new();
     for (key, mut plan) in plans {
@@ -1218,11 +1356,7 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
     let mut particles: Vec<ParticleState> = Vec::new();
     for v in &src.visuals {
         let Visual::Particles { comp, cloud, radius, color, name } = v else { continue };
-        let base = if name.trim().is_empty() {
-            format!("comp{comp}_particles")
-        } else {
-            name.clone()
-        };
+        let base = if name.trim().is_empty() { format!("comp{comp}_particles") } else { name.clone() };
         let pname = geo_names.unique(&base);
         let total_pts: usize = sel.iter().map(|&fi| src.frames[fi].particles.get(*cloud).map_or(0, Vec::len)).sum();
         est_bytes += total_pts as f64 * 48.0;
@@ -1242,13 +1376,27 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
     for id in seg_ids.keys() {
         let key = GKey { comp: *id, flags: 0 };
         let name = geo_names.unique(&format!("{}_lines", group_name(&comps, key, "")));
-        segs.push(SegState { id: *id, name, points: Series::new(), counts: Series::new(), width: None, col: [60, 60, 60, 255] });
+        segs.push(SegState {
+            id: *id,
+            name,
+            points: Series::new(),
+            counts: Series::new(),
+            width: None,
+            col: [60, 60, 60, 255],
+        });
     }
     if est_bytes > opts.max_bytes {
-        return Err(format!("the estimated size of the .usda is {:.1} GB, above the limit of {:.1} GB: export fewer frames (--frames first:last:step) or a smaller model", est_bytes / 1e9, opts.max_bytes / 1e9));
+        return Err(format!(
+            "the estimated size of the .usda is {:.1} GB, above the limit of {:.1} GB: export fewer frames (--frames first:last:step) or a smaller model",
+            est_bytes / 1e9,
+            opts.max_bytes / 1e9
+        ));
     }
     if est_bytes > WARN_BYTES {
-        report.warnings.push(format!("the .usda will be about {:.1} GB: consider fewer frames (--frames first:last:step)", est_bytes / 1e9));
+        report.warnings.push(format!(
+            "the .usda will be about {:.1} GB: consider fewer frames (--frames first:last:step)",
+            est_bytes / 1e9
+        ));
     }
 
     // ---- pass 2: the values of every attribute of every frame
@@ -1267,15 +1415,31 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
             let c = ts.map_or(&empty, |t| &t.c);
             let n_corner = c.pos.len();
             if ms.welded.is_some() && n_corner != ms.plan.n_corners {
-                return Err("the scene changed between the two passes of the export (a non-deterministic extraction)".to_string());
+                return Err("the scene changed between the two passes of the export (a non-deterministic extraction)"
+                    .to_string());
             }
             if ms.mat.is_none()
                 && let Some(t) = ts
             {
                 let vertex_color = !ms.plan.col_uniform || ms.plan.has_field;
                 let alpha_primvar = !ms.plan.alpha_uniform;
-                ms.mat = Some(material_for(&mat_names.unique(&ms.name), ms.key.comp, ms.plan.first_col, vertex_color, alpha_primvar, t.mat, opts, &mut tex));
-                ms.field_label = fd.legend.as_ref().filter(|_| ms.plan.has_field).map(|l| if l.0 == "\u{1}field" { if src.field_name.is_empty() { "field".to_string() } else { src.field_name.clone() } } else { l.0.clone() });
+                ms.mat = Some(material_for(
+                    &mat_names.unique(&ms.name),
+                    ms.key.comp,
+                    ms.plan.first_col,
+                    vertex_color,
+                    alpha_primvar,
+                    t.mat,
+                    opts,
+                    &mut tex,
+                ));
+                ms.field_label = fd.legend.as_ref().filter(|_| ms.plan.has_field).map(|l| {
+                    if l.0 == "\u{1}field" {
+                        if src.field_name.is_empty() { "field".to_string() } else { src.field_name.clone() }
+                    } else {
+                        l.0.clone()
+                    }
+                });
             }
             let (lo, hi) = fd.legend.as_ref().map_or((0.0, 1.0), |l| (l.1, l.2));
             let rep: Option<&[u32]> = ms.welded.as_ref().map(|w| w.rep.as_slice());
@@ -1317,9 +1481,13 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
             if ms.uv.is_none() && k == 0 && ms.welded.is_some() {
                 let mat_has_tex = ms.mat.as_ref().is_some_and(|m| m.textured());
                 if mat_has_tex {
-                    let (mode, scale) = opts.appearances.get(&ms.key.comp).map_or((UvMode::Auto, 0.1), |a| (a.uv_mode, a.uv_scale));
+                    let (mode, scale) =
+                        opts.appearances.get(&ms.key.comp).map_or((UvMode::Auto, 0.1), |a| (a.uv_mode, a.uv_scale));
                     if mode == UvMode::Uv {
-                        report.warnings.push(format!("'{}': uv_mode is Uv but the scene has no texture coordinates: the textures are not mapped", ms.name));
+                        report.warnings.push(format!(
+                            "'{}': uv_mode is Uv but the scene has no texture coordinates: the textures are not mapped",
+                            ms.name
+                        ));
                     } else {
                         let scale = if scale.is_finite() && scale > 1e-6 { scale } else { 0.1 };
                         let mut uv: Vec<[f32; 2]> = Vec::with_capacity(n_corner);
@@ -1349,7 +1517,16 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
                 && let Some(s0) = l.first()
             {
                 ss.col = s0.col;
-                ss.mat = Some(material_for(&mat_names.unique(&ss.name), ss.comp, s0.col, false, false, None, opts, &mut tex));
+                ss.mat = Some(material_for(
+                    &mat_names.unique(&ss.name),
+                    ss.comp,
+                    s0.col,
+                    false,
+                    false,
+                    None,
+                    opts,
+                    &mut tex,
+                ));
             }
             if ss.as_prims {
                 for (i, (ps, rs)) in ss.positions.iter_mut().zip(ss.radii.iter_mut()).enumerate() {
@@ -1360,7 +1537,9 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
                     rs.push(r);
                 }
             } else {
-                let pts: Vec<[f32; 3]> = list.map_or_else(Vec::new, |l| l.iter().map(|s| [s.c[0] as f32, s.c[1] as f32, s.c[2] as f32]).collect());
+                let pts: Vec<[f32; 3]> = list.map_or_else(Vec::new, |l| {
+                    l.iter().map(|s| [s.c[0] as f32, s.c[1] as f32, s.c[2] as f32]).collect()
+                });
                 let w: Vec<f32> = list.map_or_else(Vec::new, |l| l.iter().map(|s| 2.0 * s.r as f32).collect());
                 let max_r = list.map_or(0.0f32, |l| l.iter().map(|s| s.r as f32).fold(0.0f32, f32::max));
                 ss.points.push(v3_list(&pts));
@@ -1390,11 +1569,27 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
                 // the stroke width of the viewer (points) at the depth of the first segments, in meters
                 let cam = &fd.cam;
                 let mean_half = list.iter().map(|s| s.half as f64).sum::<f64>() / list.len() as f64;
-                let depth = list.iter().take(64).map(|s| {
-                    let m = [(s.a[0] + s.b[0]) as f64 * 0.5, (s.a[1] + s.b[1]) as f64 * 0.5, (s.a[2] + s.b[2]) as f64 * 0.5];
-                    ((m[0] - cam.eye[0]) * cam.fwd[0] + (m[1] - cam.eye[1]) * cam.fwd[1] + (m[2] - cam.eye[2]) * cam.fwd[2]).max(1e-6)
-                }).sum::<f64>() / list.len().min(64) as f64;
-                let w = if cam.ortho { 2.0 * mean_half / cam.ortho_scale.max(1e-9) } else { 2.0 * mean_half * depth / cam.focal.max(1e-9) };
+                let depth = list
+                    .iter()
+                    .take(64)
+                    .map(|s| {
+                        let m = [
+                            (s.a[0] + s.b[0]) as f64 * 0.5,
+                            (s.a[1] + s.b[1]) as f64 * 0.5,
+                            (s.a[2] + s.b[2]) as f64 * 0.5,
+                        ];
+                        ((m[0] - cam.eye[0]) * cam.fwd[0]
+                            + (m[1] - cam.eye[1]) * cam.fwd[1]
+                            + (m[2] - cam.eye[2]) * cam.fwd[2])
+                            .max(1e-6)
+                    })
+                    .sum::<f64>()
+                    / list.len().min(64) as f64;
+                let w = if cam.ortho {
+                    2.0 * mean_half / cam.ortho_scale.max(1e-9)
+                } else {
+                    2.0 * mean_half * depth / cam.focal.max(1e-9)
+                };
                 sg.width = Some(w.max(1e-6) as f32);
             }
         }
@@ -1479,16 +1674,21 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
             if ms.plan.alpha_uniform {
                 let mut a = String::new();
                 push_f32(&mut a, ms.plan.first_col[3] as f32 / 255.0);
-                let _ = writeln!(text, "{i2}float[] primvars:displayOpacity = [{a}] (\n{i2}    interpolation = \"constant\"\n{i2})");
+                let _ = writeln!(
+                    text,
+                    "{i2}float[] primvars:displayOpacity = [{a}] (\n{i2}    interpolation = \"constant\"\n{i2})"
+                );
             } else {
-                samples += ms.opacity.emit(&mut text, i2, "float[] primvars:displayOpacity", &["interpolation = \"vertex\""]);
+                samples +=
+                    ms.opacity.emit(&mut text, i2, "float[] primvars:displayOpacity", &["interpolation = \"vertex\""]);
             }
         }
         if ms.plan.has_field {
             samples += ms.field.emit(&mut text, i2, "float[] primvars:field", &["interpolation = \"vertex\""]);
         }
         if let Some(uv) = &ms.uv {
-            let _ = writeln!(text, "{i2}texCoord2f[] primvars:st = {uv} (\n{i2}    interpolation = \"faceVarying\"\n{i2})");
+            let _ =
+                writeln!(text, "{i2}texCoord2f[] primvars:st = {uv} (\n{i2}    interpolation = \"faceVarying\"\n{i2})");
         }
         let _ = writeln!(text, "{i2}uniform token subdivisionScheme = \"none\"\n{i2}uniform bool doubleSided = true");
         let _ = writeln!(text, "{i2}rel material:binding = </World/Looks/{}>", mat.name);
@@ -1499,7 +1699,11 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
         let col = c3(lin3(ss.col));
         if ss.as_prims {
             for i in 0..ss.count {
-                let _ = writeln!(text, "{i1}def Sphere \"{}_{}\" (\n{i2}prepend apiSchemas = [\"MaterialBindingAPI\"]\n{i1})\n{i1}{{", ss.name, i);
+                let _ = writeln!(
+                    text,
+                    "{i1}def Sphere \"{}_{}\" (\n{i2}prepend apiSchemas = [\"MaterialBindingAPI\"]\n{i1})\n{i1}{{",
+                    ss.name, i
+                );
                 prims += 1;
                 samples += ss.radii[i].emit(&mut text, i2, "double radius", &[]);
                 samples += ss.positions[i].emit(&mut text, i2, "double3 xformOp:translate", &[]);
@@ -1509,12 +1713,19 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
                 let _ = writeln!(text, "{i1}}}");
             }
         } else {
-            let _ = writeln!(text, "{i1}def Points \"{}\" (\n{i2}prepend apiSchemas = [\"MaterialBindingAPI\"]\n{i1})\n{i1}{{", ss.name);
+            let _ = writeln!(
+                text,
+                "{i1}def Points \"{}\" (\n{i2}prepend apiSchemas = [\"MaterialBindingAPI\"]\n{i1})\n{i1}{{",
+                ss.name
+            );
             prims += 1;
             samples += ss.points.emit(&mut text, i2, "point3f[] points", &[]);
             samples += ss.extent.emit(&mut text, i2, "float3[] extent", &[]);
             samples += ss.widths.emit(&mut text, i2, "float[] widths", &[]);
-            let _ = writeln!(text, "{i2}color3f[] primvars:displayColor = [{col}] (\n{i2}    interpolation = \"constant\"\n{i2})");
+            let _ = writeln!(
+                text,
+                "{i2}color3f[] primvars:displayColor = [{col}] (\n{i2}    interpolation = \"constant\"\n{i2})"
+            );
             let _ = writeln!(text, "{i2}rel material:binding = </World/Looks/{}>", mat.name);
             let _ = writeln!(text, "{i1}}}");
         }
@@ -1522,14 +1733,21 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
     for ps in &particles {
         let Some(mat) = &ps.mat else { continue };
         let col = c3(lin3(ps.col));
-        let _ = writeln!(text, "{i1}def Points \"{}\" (\n{i2}prepend apiSchemas = [\"MaterialBindingAPI\"]\n{i1})\n{i1}{{", ps.name);
+        let _ = writeln!(
+            text,
+            "{i1}def Points \"{}\" (\n{i2}prepend apiSchemas = [\"MaterialBindingAPI\"]\n{i1})\n{i1}{{",
+            ps.name
+        );
         prims += 1;
         samples += ps.points.emit(&mut text, i2, "point3f[] points", &[]);
         samples += ps.extent.emit(&mut text, i2, "float3[] extent", &[]);
         let mut w = String::new();
         push_f32(&mut w, 2.0 * ps.radius);
         let _ = writeln!(text, "{i2}float[] widths = [{w}] (\n{i2}    interpolation = \"constant\"\n{i2})");
-        let _ = writeln!(text, "{i2}color3f[] primvars:displayColor = [{col}] (\n{i2}    interpolation = \"constant\"\n{i2})");
+        let _ = writeln!(
+            text,
+            "{i2}color3f[] primvars:displayColor = [{col}] (\n{i2}    interpolation = \"constant\"\n{i2})"
+        );
         let _ = writeln!(text, "{i2}rel material:binding = </World/Looks/{}>", mat.name);
         let _ = writeln!(text, "{i1}}}");
     }
@@ -1542,7 +1760,11 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
         let mut w = String::new();
         push_f32(&mut w, sg.width.unwrap_or(0.002));
         let _ = writeln!(text, "{i2}float[] widths = [{w}] (\n{i2}    interpolation = \"constant\"\n{i2})");
-        let _ = writeln!(text, "{i2}color3f[] primvars:displayColor = [{}] (\n{i2}    interpolation = \"constant\"\n{i2})", c3(lin3(sg.col)));
+        let _ = writeln!(
+            text,
+            "{i2}color3f[] primvars:displayColor = [{}] (\n{i2}    interpolation = \"constant\"\n{i2})",
+            c3(lin3(sg.col))
+        );
         let _ = writeln!(text, "{i1}}}");
     }
     text.push_str("    }\n\n");
@@ -1563,7 +1785,10 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
             push_f64(&mut a, c0.w / scale * 10.0);
             let mut b = String::new();
             push_f64(&mut b, c0.h / scale * 10.0);
-            let _ = writeln!(text, "{i1}token projection = \"orthographic\"\n{i1}float horizontalAperture = {a}\n{i1}float verticalAperture = {b}");
+            let _ = writeln!(
+                text,
+                "{i1}token projection = \"orthographic\"\n{i1}float horizontalAperture = {a}\n{i1}float verticalAperture = {b}"
+            );
         } else {
             // the sensor ratio gives the field of view: aperture / focal length = view size / focal length in pixels
             let focal = 50.0;
@@ -1571,7 +1796,10 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
             push_f64(&mut a, focal * c0.w / c0.focal.max(1e-9));
             let mut b = String::new();
             push_f64(&mut b, focal * c0.h / c0.focal.max(1e-9));
-            let _ = writeln!(text, "{i1}token projection = \"perspective\"\n{i1}float focalLength = {focal}\n{i1}float horizontalAperture = {a}\n{i1}float verticalAperture = {b}");
+            let _ = writeln!(
+                text,
+                "{i1}token projection = \"perspective\"\n{i1}float focalLength = {focal}\n{i1}float horizontalAperture = {a}\n{i1}float verticalAperture = {b}"
+            );
         }
         let far = cam_far(&cam0, &meshes).max(100.0);
         let mut fz = String::new();
@@ -1595,8 +1823,15 @@ pub fn export_usda_with(src: &StillSource, frames: &FrameSel, req: &StillRequest
         let m = [[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [0.0, 0.0, 0.0, 1.0]];
         let _ = writeln!(text, "\n    def Xform \"Lights\"\n    {{");
         prims += 1;
-        let _ = writeln!(text, "{i1}def DomeLight \"Dome\"\n{i1}{{\n{i2}float inputs:intensity = 0.6\n{i2}color3f inputs:color = (1, 1, 1)\n{i1}}}");
-        let _ = writeln!(text, "{i1}def DistantLight \"Sun\"\n{i1}{{\n{i2}float inputs:intensity = 3\n{i2}float inputs:angle = 0.53\n{i2}color3f inputs:color = (1, 0.98, 0.95)\n{i2}matrix4d xformOp:transform = {}\n{i2}uniform token[] xformOpOrder = [\"xformOp:transform\"]\n{i1}}}", matrix_text(&m));
+        let _ = writeln!(
+            text,
+            "{i1}def DomeLight \"Dome\"\n{i1}{{\n{i2}float inputs:intensity = 0.6\n{i2}color3f inputs:color = (1, 1, 1)\n{i1}}}"
+        );
+        let _ = writeln!(
+            text,
+            "{i1}def DistantLight \"Sun\"\n{i1}{{\n{i2}float inputs:intensity = 3\n{i2}float inputs:angle = 0.53\n{i2}color3f inputs:color = (1, 0.98, 0.95)\n{i2}matrix4d xformOp:transform = {}\n{i2}uniform token[] xformOpOrder = [\"xformOp:transform\"]\n{i1}}}",
+            matrix_text(&m)
+        );
         prims += 2;
         text.push_str("    }\n");
     }
@@ -1637,11 +1872,19 @@ fn cam_far(cam: &CamD, meshes: &[MeshState]) -> f64 {
     for ms in meshes {
         // the first sample of the points: the bounding box corners of its extent are enough
         let ext = ms.extent.frames.first().unwrap_or(&ms.extent.first);
-        let nums: Vec<f64> = ext.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E')).filter_map(|t| t.parse::<f64>().ok()).collect();
+        let nums: Vec<f64> = ext
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E'))
+            .filter_map(|t| t.parse::<f64>().ok())
+            .collect();
         if nums.len() == 6 {
             for corner in 0..8 {
-                let p = [nums[if corner & 1 == 0 { 0 } else { 3 }], nums[if corner & 2 == 0 { 1 } else { 4 }], nums[if corner & 4 == 0 { 2 } else { 5 }]];
-                let d = ((p[0] - cam.eye[0]).powi(2) + (p[1] - cam.eye[1]).powi(2) + (p[2] - cam.eye[2]).powi(2)).sqrt();
+                let p = [
+                    nums[if corner & 1 == 0 { 0 } else { 3 }],
+                    nums[if corner & 2 == 0 { 1 } else { 4 }],
+                    nums[if corner & 4 == 0 { 2 } else { 5 }],
+                ];
+                let d =
+                    ((p[0] - cam.eye[0]).powi(2) + (p[1] - cam.eye[1]).powi(2) + (p[2] - cam.eye[2]).powi(2)).sqrt();
                 far = far.max(d);
             }
         }
@@ -1662,12 +1905,15 @@ pub struct UsdCheck {
 
 fn valid_ident(s: &str) -> bool {
     let mut ch = s.chars();
-    matches!(ch.next(), Some(c) if c.is_ascii_alphabetic() || c == '_') && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    matches!(ch.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The numbers of the text inside the first `[ ... ]` of `s` (no nesting needed: tuples are flattened).
 fn nums_in(s: &str) -> Vec<f64> {
-    s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')).filter_map(|t| t.parse::<f64>().ok()).collect()
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'))
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect()
 }
 
 /// Array values of an attribute as the writer lays them out: either `decl = [..]` on one line or `decl.timeSamples = {` and one
@@ -1863,7 +2109,9 @@ pub fn check_usda(text: &str, frames: usize) -> UsdCheck {
 
 fn check_mesh(path: &str, a: &BTreeMap<String, AttrVals>, frames: usize, errors: &mut Vec<String>) {
     let get = |n: &str| a.get(n);
-    let (Some(counts), Some(indices), Some(points)) = (get("faceVertexCounts"), get("faceVertexIndices"), get("points")) else {
+    let (Some(counts), Some(indices), Some(points)) =
+        (get("faceVertexCounts"), get("faceVertexIndices"), get("points"))
+    else {
         errors.push(format!("{path}: a Mesh needs faceVertexCounts, faceVertexIndices and points"));
         return;
     };
@@ -1970,8 +2218,26 @@ pub fn check(out_dir: &Path) -> serde_json::Value {
         }
     }
     let visuals = vec![
-        Visual::Body { id: 0, comp: 1, shape: 0, dims: [0.2, 0.1, 0.05], offset: [0.0; 3], color: [200, 120, 60], name: "box".into(), surf: None },
-        Visual::Body { id: 1, comp: 2, shape: 1, dims: [0.05, 0.0, 0.0], offset: [0.0; 3], color: [60, 120, 200], name: "ball".into(), surf: None },
+        Visual::Body {
+            id: 0,
+            comp: 1,
+            shape: 0,
+            dims: [0.2, 0.1, 0.05],
+            offset: [0.0; 3],
+            color: [200, 120, 60],
+            name: "box".into(),
+            surf: None,
+        },
+        Visual::Body {
+            id: 1,
+            comp: 2,
+            shape: 1,
+            dims: [0.05, 0.0, 0.0],
+            offset: [0.0; 3],
+            color: [60, 120, 200],
+            name: "ball".into(),
+            surf: None,
+        },
         Visual::Body {
             id: 2,
             comp: 4,
@@ -1980,7 +2246,10 @@ pub fn check(out_dir: &Path) -> serde_json::Value {
             offset: [0.0; 3],
             color: [120, 200, 120],
             name: "wedge".into(),
-            surf: Some(Arc::new(TriSurf { verts: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]], tris: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]] })),
+            surf: Some(Arc::new(TriSurf {
+                verts: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+                tris: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            })),
         },
         Visual::Mesh {
             comp: 3,
@@ -2003,13 +2272,29 @@ pub fn check(out_dir: &Path) -> serde_json::Value {
             let s = 0.05 * k as f32;
             Snapshot {
                 t,
-                bodies: vec![[0.3 * t, 0.0, 0.05, 1.0, 0.0, 0.0, 0.0], [0.0, 0.4, 0.05 + 0.2 * t, 1.0, 0.0, 0.0, 0.0], [-0.3, 0.0, 0.0, (0.2 * k as f64).cos(), 0.0, 0.0, (0.2 * k as f64).sin()]],
+                bodies: vec![
+                    [0.3 * t, 0.0, 0.05, 1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.4, 0.05 + 0.2 * t, 1.0, 0.0, 0.0, 0.0],
+                    [-0.3, 0.0, 0.0, (0.2 * k as f64).cos(), 0.0, 0.0, (0.2 * k as f64).sin()],
+                ],
                 nodes: vec![[0.5, -0.2, 0.0], [0.8, -0.2, 0.0], [0.8, 0.1, s], [0.5, 0.1, s]],
                 ..Default::default()
             }
         })
         .collect();
-    let src = StillSource { name: "usd-check".into(), visuals, frames, field_name: String::new(), has_results: true, mag_3d: None, cfd: None, warnings: vec![], appearances: Default::default(), base_dir: None, extra_surfaces: None };
+    let src = StillSource {
+        name: "usd-check".into(),
+        visuals,
+        frames,
+        field_name: String::new(),
+        has_results: true,
+        mag_3d: None,
+        cfd: None,
+        warnings: vec![],
+        appearances: Default::default(),
+        base_dir: None,
+        extra_surfaces: None,
+    };
     let mut appearances = HashMap::new();
     appearances.insert(
         1,
@@ -2021,7 +2306,20 @@ pub fn check(out_dir: &Path) -> serde_json::Value {
             ..Default::default()
         },
     );
-    appearances.insert(2, MaterialAppearance { color: [180, 220, 240, 255], metallic: 0.0, roughness: 0.02, transmission: 1.0, ior: 1.5, opacity: 0.45, emissive: [10, 20, 30], emissive_strength: 2.0, ..Default::default() });
+    appearances.insert(
+        2,
+        MaterialAppearance {
+            color: [180, 220, 240, 255],
+            metallic: 0.0,
+            roughness: 0.02,
+            transmission: 1.0,
+            ior: 1.5,
+            opacity: 0.45,
+            emissive: [10, 20, 30],
+            emissive_strength: 2.0,
+            ..Default::default()
+        },
+    );
     let opts = UsdOptions { appearances, texture_dir: Some(out_dir.to_path_buf()), ..Default::default() };
     let out = out_dir.join("check.usda");
     let req = StillRequest { width: 640, height: 360, ..Default::default() };
@@ -2110,7 +2408,11 @@ pub fn export_usd_physics_project(project: &crate::model::Project, out: &Path) -
     if out.as_os_str().is_empty() {
         return Err("no output file".to_string());
     }
-    let out_dir: PathBuf = out.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let out_dir: PathBuf = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let (text, mut report) = build_usd_physics_usda(project)?;
     crate::gltf_export::write_atomic(out, text.as_bytes())?;
@@ -2225,13 +2527,15 @@ fn diagonalize_inertia(diag: [f64; 3], off: [f64; 3]) -> ([f64; 3], [f64; 4]) {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..32 {
         let pairs = [(0, 1), (0, 2), (1, 2)];
-        let (p, q) = pairs.into_iter().max_by(|&(i, j), &(k, l)| a[i][j].abs().total_cmp(&a[k][l].abs())).unwrap_or((0, 1));
+        let (p, q) =
+            pairs.into_iter().max_by(|&(i, j), &(k, l)| a[i][j].abs().total_cmp(&a[k][l].abs())).unwrap_or((0, 1));
         let apq = a[p][q];
         if apq.abs() < 1e-14 {
             break;
         }
         let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
-        let t = if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
+        let t =
+            if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = t * c;
         let app = a[p][p];
@@ -2258,8 +2562,7 @@ fn diagonalize_inertia(diag: [f64; 3], off: [f64; 3]) -> ([f64; 3], [f64; 4]) {
         }
     }
     // Enforce det(V) = +1 so V is a proper rotation matrix
-    let det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1])
-        - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0])
+    let det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1]) - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0])
         + v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
     if det < 0.0 {
         for row in &mut v {
@@ -2270,17 +2573,27 @@ fn diagonalize_inertia(diag: [f64; 3], off: [f64; 3]) -> ([f64; 3], [f64; 4]) {
 }
 
 fn eval_param_num(proj: &crate::model::Project, comp: &crate::model::Component, key: &str) -> f64 {
-    let val = comp.params.get(key).cloned().or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
+    let val = comp
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
     match val {
         Some(crate::model::Value::Num(v)) => v,
         Some(crate::model::Value::Int(i)) => i as f64,
-        Some(crate::model::Value::Param(s)) => proj.eval_attr_with_assets(&s, 0, &crate::model::attr_unit(&comp.kind, key)).unwrap_or(0.0),
+        Some(crate::model::Value::Param(s)) => {
+            proj.eval_attr_with_assets(&s, 0, &crate::model::attr_unit(&comp.kind, key)).unwrap_or(0.0)
+        }
         _ => 0.0,
     }
 }
 
 fn eval_param_vec3(proj: &crate::model::Project, comp: &crate::model::Component, key: &str) -> [f64; 3] {
-    let val = comp.params.get(key).cloned().or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
+    let val = comp
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
     match val {
         Some(crate::model::Value::Vec3(v)) => v,
         Some(crate::model::Value::Param(s)) => {
@@ -2301,12 +2614,20 @@ fn eval_param_vec3(proj: &crate::model::Project, comp: &crate::model::Component,
 }
 
 fn eval_param_bool(comp: &crate::model::Component, key: &str) -> bool {
-    let val = comp.params.get(key).cloned().or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
+    let val = comp
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
     matches!(val, Some(crate::model::Value::Bool(true)))
 }
 
 fn eval_param_choice(comp: &crate::model::Component, key: &str) -> String {
-    let val = comp.params.get(key).cloned().or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
+    let val = comp
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
     match val {
         Some(crate::model::Value::Choice(s)) | Some(crate::model::Value::Text(s)) => s,
         _ => String::new(),
@@ -2314,7 +2635,11 @@ fn eval_param_choice(comp: &crate::model::Component, key: &str) -> String {
 }
 
 fn eval_param_fn(proj: &crate::model::Project, comp: &crate::model::Component, key: &str) -> crate::model::FnSpec {
-    let val = comp.params.get(key).cloned().or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
+    let val = comp
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| crate::library::def(&comp.kind).and_then(|d| d.param(key)).map(|p| p.default.clone()));
     match val {
         Some(crate::model::Value::Func(f)) => proj.resolve_fn_fields(comp, key, &f, 0).unwrap_or(f),
         _ => crate::model::FnSpec::Const { v: 0.0 },
@@ -2394,7 +2719,13 @@ struct PhysicsBodyExport {
     hi: [f64; 3],
 }
 
-fn world_aabb(pos: [f64; 3], quat: [f64; 4], local_center: [f64; 3], local_rot: [f64; 4], half: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+fn world_aabb(
+    pos: [f64; 3],
+    quat: [f64; 4],
+    local_center: [f64; 3],
+    local_rot: [f64; 4],
+    half: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
     let c_w = v3_add(pos, crate::assemble::qrot(quat, local_center));
     let q_tot = qnorm(crate::assemble::qmul(quat, local_rot));
     let mut lo = [f64::INFINITY; 3];
@@ -2621,7 +2952,9 @@ fn resolve_joint_pose(
             }
         },
     };
-    let axis = if comp.params.contains_key("axis") || crate::library::def(&comp.kind).and_then(|d| d.param("axis")).is_some() {
+    let axis = if comp.params.contains_key("axis")
+        || crate::library::def(&comp.kind).and_then(|d| d.param("axis")).is_some()
+    {
         let ax = eval_param_vec3(project, comp, "axis");
         let v = match eval_param_choice(comp, "axis_mode").as_str() {
             "In A frame" => crate::assemble::qrot(q0, ax),
@@ -2690,16 +3023,31 @@ fn append_usd_physics_prims(
                 let path = format!("/World/Physics/Bodies/{pname}");
                 let _ = writeln!(out, "            def Xform \"{pname}\" (");
                 let _ = writeln!(out, "                prepend apiSchemas = [\"PhysicsRigidBodyAPI\"]");
-                let _ = writeln!(out, "                customData = {{\n                    string omp:kind = \"ground\"\n                }}");
+                let _ = writeln!(
+                    out,
+                    "                customData = {{\n                    string omp:kind = \"ground\"\n                }}"
+                );
                 let _ = writeln!(out, "            )\n            {{");
                 let _ = writeln!(out, "                double3 xformOp:translate = (0, 0, 0)");
                 let _ = writeln!(out, "                quatf xformOp:orient = (1, 0, 0, 0)");
-                let _ = writeln!(out, "                uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]");
+                let _ = writeln!(
+                    out,
+                    "                uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]"
+                );
                 let _ = writeln!(out, "                bool physics:rigidBodyEnabled = true");
                 let _ = writeln!(out, "                bool physics:kinematicEnabled = true");
                 let _ = writeln!(out, "            }}");
                 *prims += 1;
-                body_map.insert(comp.id, PhysicsBodyExport { prim_path: path, pos: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0], lo: [0.0; 3], hi: [0.0; 3] });
+                body_map.insert(
+                    comp.id,
+                    PhysicsBodyExport {
+                        prim_path: path,
+                        pos: [0.0; 3],
+                        quat: [1.0, 0.0, 0.0, 0.0],
+                        lo: [0.0; 3],
+                        hi: [0.0; 3],
+                    },
+                );
             }
             "floor" => {
                 let pname = body_names.unique(&comp.name);
@@ -2709,7 +3057,8 @@ fn append_usd_physics_prims(
                 let (mut center, mut size, mut rot_deg) = ([0.0, 0.0, -0.1], [10.0, 10.0, 0.2], [0.0; 3]);
                 if let Some(gr) = &comp.geom
                     && let Some(asset) = proj.geometry(gr.asset_id)
-                    && let Ok(Some(crate::geom::eval::EvaluatedPrimitive::Box { center: c, size: sz, rot_deg: r })) = asset.single_primitive(&env)
+                    && let Ok(Some(crate::geom::eval::EvaluatedPrimitive::Box { center: c, size: sz, rot_deg: r })) =
+                        asset.single_primitive(&env)
                 {
                     center = c;
                     size = sz;
@@ -2718,11 +3067,17 @@ fn append_usd_physics_prims(
                 let quat = crate::assemble::euler_quat(rot_deg);
                 let _ = writeln!(out, "            def Xform \"{pname}\" (");
                 let _ = writeln!(out, "                prepend apiSchemas = [\"PhysicsRigidBodyAPI\"]");
-                let _ = writeln!(out, "                customData = {{\n                    string omp:kind = \"floor\"\n                }}");
+                let _ = writeln!(
+                    out,
+                    "                customData = {{\n                    string omp:kind = \"floor\"\n                }}"
+                );
                 let _ = writeln!(out, "            )\n            {{");
                 let _ = writeln!(out, "                double3 xformOp:translate = {}", d3(center));
                 let _ = writeln!(out, "                quatf xformOp:orient = {}", q4_text(quat));
-                let _ = writeln!(out, "                uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]");
+                let _ = writeln!(
+                    out,
+                    "                uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]"
+                );
                 let _ = writeln!(out, "                bool physics:rigidBodyEnabled = true");
                 let _ = writeln!(out, "                bool physics:kinematicEnabled = true");
                 let shape = ColliderShape::Cube { center: [0.0; 3], size, rot: [1.0, 0.0, 0.0, 0.0] };
@@ -2759,7 +3114,8 @@ fn append_usd_physics_prims(
                         if let Ok(Some(prim)) = asset.single_primitive(&env) {
                             match prim {
                                 crate::geom::eval::EvaluatedPrimitive::Box { center, size, rot_deg: r } => {
-                                    collider = Some(ColliderShape::Cube { center, size, rot: crate::assemble::euler_quat(r) });
+                                    collider =
+                                        Some(ColliderShape::Cube { center, size, rot: crate::assemble::euler_quat(r) });
                                 }
                                 crate::geom::eval::EvaluatedPrimitive::Sphere { center, radius } => {
                                     collider = Some(ColliderShape::Sphere { center, radius });
@@ -2771,25 +3127,40 @@ fn append_usd_physics_prims(
                                     if h > 1e-12 {
                                         let u = v3_scale(d, 1.0 / h);
                                         let (axis, rot) = joint_axis_frame(u);
-                                        collider = Some(ColliderShape::Cylinder { center: mid, radius, height: h, axis, rot });
+                                        collider =
+                                            Some(ColliderShape::Cylinder { center: mid, radius, height: h, axis, rot });
                                     }
                                 }
                                 crate::geom::eval::EvaluatedPrimitive::Ellipsoid { center, semi, rot_deg: r } => {
-                                    collider = Some(ColliderShape::Ellipsoid { center, semi, rot: crate::assemble::euler_quat(r) });
+                                    collider = Some(ColliderShape::Ellipsoid {
+                                        center,
+                                        semi,
+                                        rot: crate::assemble::euler_quat(r),
+                                    });
                                 }
                                 _ => {}
                             }
                         }
                         if collider.is_none() {
                             match crate::geom::eval::eval_asset_cached(asset, &env, Some(&proj.geometries)) {
-                                Ok(outcome) if !outcome.preview.verts.is_empty() && !outcome.preview.tris.is_empty() => {
+                                Ok(outcome)
+                                    if !outcome.preview.verts.is_empty() && !outcome.preview.tris.is_empty() =>
+                                {
                                     if let Some(mp) = crate::geom::sync::derive_mass_props(&outcome.preview, 1.0) {
                                         mesh_unit_props = Some((mp.volume, mp.inertia, mp.centroid));
                                     }
-                                    let verts = outcome.preview.verts.iter().map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+                                    let verts = outcome
+                                        .preview
+                                        .verts
+                                        .iter()
+                                        .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                                        .collect();
                                     collider = Some(ColliderShape::Mesh { verts, tris: outcome.preview.tris.clone() });
                                 }
-                                Ok(_) => warnings.push(format!("'{}': geometry produced no mesh for UsdPhysics collider", comp.name)),
+                                Ok(_) => warnings.push(format!(
+                                    "'{}': geometry produced no mesh for UsdPhysics collider",
+                                    comp.name
+                                )),
                                 Err(e) => warnings.push(format!("'{}': geometry evaluation failed ({e})", comp.name)),
                             }
                         }
@@ -2808,7 +3179,10 @@ fn append_usd_physics_prims(
                             (rho * vol, v3_scale(i_u, rho), q)
                         } else if let Some((vol, i6, c)) = mesh_unit_props {
                             com = c;
-                            let (d, q) = diagonalize_inertia([i6[0] * rho, i6[1] * rho, i6[2] * rho], [i6[3] * rho, i6[4] * rho, i6[5] * rho]);
+                            let (d, q) = diagonalize_inertia(
+                                [i6[0] * rho, i6[1] * rho, i6[2] * rho],
+                                [i6[3] * rho, i6[4] * rho, i6[5] * rho],
+                            );
                             (rho * vol, d, q)
                         } else {
                             let m = eval_param_num(&proj, comp, "mass").max(1e-9);
@@ -2823,7 +3197,10 @@ fn append_usd_physics_prims(
                         } else if let Some((vol, i6, c)) = mesh_unit_props {
                             com = c;
                             let sc = m / vol;
-                            let (d, q) = diagonalize_inertia([i6[0] * sc, i6[1] * sc, i6[2] * sc], [i6[3] * sc, i6[4] * sc, i6[5] * sc]);
+                            let (d, q) = diagonalize_inertia(
+                                [i6[0] * sc, i6[1] * sc, i6[2] * sc],
+                                [i6[3] * sc, i6[4] * sc, i6[5] * sc],
+                            );
                             (m, d, q)
                         } else {
                             (m, [1e-2, 1e-2, 1e-2], [1.0, 0.0, 0.0, 0.0])
@@ -2852,13 +3229,21 @@ fn append_usd_physics_prims(
                 };
 
                 let _ = writeln!(out, "            def Xform \"{pname}\" (");
-                let _ = writeln!(out, "                prepend apiSchemas = [\"PhysicsRigidBodyAPI\", \"PhysicsMassAPI\"]");
+                let _ =
+                    writeln!(out, "                prepend apiSchemas = [\"PhysicsRigidBodyAPI\", \"PhysicsMassAPI\"]");
                 let _ = writeln!(out, "            )\n            {{");
                 let _ = writeln!(out, "                double3 xformOp:translate = {}", d3(pos));
                 let _ = writeln!(out, "                quatf xformOp:orient = {}", q4_text(quat));
-                let _ = writeln!(out, "                uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]");
+                let _ = writeln!(
+                    out,
+                    "                uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:orient\"]"
+                );
                 let _ = writeln!(out, "                bool physics:rigidBodyEnabled = true");
-                let _ = writeln!(out, "                bool physics:kinematicEnabled = {}", if fixed { "true" } else { "false" });
+                let _ = writeln!(
+                    out,
+                    "                bool physics:kinematicEnabled = {}",
+                    if fixed { "true" } else { "false" }
+                );
                 let _ = writeln!(out, "                vector3f physics:velocity = {}", d3(vel));
                 let _ = writeln!(out, "                vector3f physics:angularVelocity = {}", d3(angvel_deg));
                 let mut m_s = String::new();
@@ -2948,7 +3333,8 @@ fn append_usd_physics_prims(
                     let lo = eval_param_num(&proj, comp, "lim_min");
                     let hi = eval_param_num(&proj, comp, "lim_max");
                     // UsdPhysics revolute limits are in degrees; prismatic limits are in meters
-                    let (lo_u, hi_u) = if comp.kind == "revolute" { (lo.to_degrees(), hi.to_degrees()) } else { (lo, hi) };
+                    let (lo_u, hi_u) =
+                        if comp.kind == "revolute" { (lo.to_degrees(), hi.to_degrees()) } else { (lo, hi) };
                     let mut lo_s = String::new();
                     push_f64(&mut lo_s, lo_u);
                     let mut hi_s = String::new();
@@ -3000,7 +3386,8 @@ fn append_usd_physics_prims(
             }
             "motor_rot" | "motor_lin" => {
                 let is_rot = comp.kind == "motor_rot";
-                let (if_a, if_b, def_ax) = if is_rot { ("rotor", "stator", [0.0, 0.0, 1.0]) } else { ("slider", "guide", [1.0, 0.0, 0.0]) };
+                let (if_a, if_b, def_ax) =
+                    if is_rot { ("rotor", "stator", [0.0, 0.0, 1.0]) } else { ("slider", "guide", [1.0, 0.0, 0.0]) };
                 let ba_id = find_connected_body(&proj, &body_map, comp.id, if_a);
                 let bb_id = find_connected_body(&proj, &body_map, comp.id, if_b);
                 let ba = ba_id.and_then(|id| body_map.get(&id));
@@ -3019,7 +3406,10 @@ fn append_usd_physics_prims(
                 let mode = eval_param_choice(comp, "mode");
                 let fspec = eval_param_fn(&proj, comp, "fn");
                 if !matches!(fspec, crate::model::FnSpec::Const { .. }) {
-                    warnings.push(format!("'{}': time-varying motor setpoint exported as initial t = 0 target in PhysicsDriveAPI", comp.name));
+                    warnings.push(format!(
+                        "'{}': time-varying motor setpoint exported as initial t = 0 target in PhysicsDriveAPI",
+                        comp.name
+                    ));
                 }
                 let v0 = fspec.eval(0.0);
                 // UsdPhysics angular drive targetPosition/targetVelocity are in deg / deg/s; linear in m / m/s
@@ -3031,14 +3421,19 @@ fn append_usd_physics_prims(
                     (false, "Speed") => (0.0, 1e4, 0.0, v0, 1e6),
                     (false, _) => (0.0, 0.0, 0.0, 0.0, v0.abs()),
                 };
-                let (usd_ty, drive_ns) = if is_rot { ("PhysicsRevoluteJoint", "angular") } else { ("PhysicsPrismaticJoint", "linear") };
+                let (usd_ty, drive_ns) =
+                    if is_rot { ("PhysicsRevoluteJoint", "angular") } else { ("PhysicsPrismaticJoint", "linear") };
                 let jname = joint_names.unique(&comp.name);
                 let _ = writeln!(out, "{i1}def {usd_ty} \"{jname}\" (");
                 let _ = writeln!(out, "{i2}prepend apiSchemas = [\"PhysicsDriveAPI:{drive_ns}\"]");
                 if matches!(mode.as_str(), "Torque" | "Force") {
                     let mut v0_s = String::new();
                     push_f64(&mut v0_s, v0);
-                    let _ = writeln!(out, "{i2}customData = {{\n{i2}    string omp:motorMode = {}\n{i2}    double omp:motorValue = {v0_s}\n{i2}}}", usd_str(&mode));
+                    let _ = writeln!(
+                        out,
+                        "{i2}customData = {{\n{i2}    string omp:motorMode = {}\n{i2}    double omp:motorValue = {v0_s}\n{i2}}}",
+                        usd_str(&mode)
+                    );
                 }
                 let _ = writeln!(out, "{i1})\n{i1}{{");
                 *prims += 1;
@@ -3220,8 +3615,360 @@ mod tests {
         assert_eq!(report.prims, chk.prims, "reported prim count must match checker");
         assert!(text.contains("def Points \"SandCloud\""), "missing Points prim:\n{text}");
         assert!(text.contains("point3f[] points.timeSamples = {"), "missing animated points.timeSamples:\n{text}");
-        assert!(text.contains("float[] widths = [0.03] (\n                interpolation = \"constant\""), "missing constant widths:\n{text}");
+        assert!(
+            text.contains("float[] widths = [0.03] (\n                interpolation = \"constant\""),
+            "missing constant widths:\n{text}"
+        );
         assert!(text.contains("float3[] extent.timeSamples = {"), "missing animated extent:\n{text}");
         assert!(text.contains("color3f[] primvars:displayColor"), "missing displayColor:\n{text}");
+    }
+
+    #[test]
+    fn roundtrip_pendulum_preserves_bodies_joints_limits_and_gravity() {
+        use crate::geom::convert::sphere;
+        use crate::geom::eval::{EvaluatedPrimitive, case_env};
+        use crate::model::{Project, Value};
+        use crate::usd_import::import_usd_physics_str;
+
+        let get_num = |p: &Project, name: &str, key: &str| -> f64 {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Num(v)) => *v,
+                other => panic!("{name}.{key} expected Num, got {other:?}"),
+            }
+        };
+        let get_vec3 = |p: &Project, name: &str, key: &str| -> [f64; 3] {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Vec3(v)) => *v,
+                other => panic!("{name}.{key} expected Vec3, got {other:?}"),
+            }
+        };
+        let get_bool = |p: &Project, name: &str, key: &str| -> bool {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Bool(b)) => *b,
+                other => panic!("{name}.{key} expected Bool, got {other:?}"),
+            }
+        };
+        let assert_v3_close = |a: [f64; 3], b: [f64; 3], tol: f64, label: &str| {
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() <= tol, "{label}[{i}]: got {}, expected {}", a[i], b[i]);
+            }
+        };
+
+        let mut proj = Project::default();
+        proj.name = "Pendulum".into();
+        proj.study.gravity = [0.0, 0.0, -9.80665];
+
+        let floor = proj.add("floor", [0.0, 0.0]);
+        proj.rename(floor, "Floor");
+        proj.set(floor, "friction", Value::Num(0.6));
+        proj.set(floor, "restitution", Value::Num(0.25));
+
+        let bob = proj.add("body", [180.0, 0.0]);
+        proj.rename(bob, "Bob");
+        let sph = sphere("BobSphere", [0.0; 3], 0.12);
+        let old_gid = proj.comp(bob).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
+        let aid = proj.add_geometry(sph);
+        proj.bind_geometry(bob, aid, None, None);
+        if let Some(old) = old_gid {
+            proj.geometries.retain(|g| g.id != old);
+        }
+        proj.set(bob, "mass_mode", Value::Choice("Given mass, COM and inertia".into()));
+        proj.set(bob, "mass", Value::Num(3.2));
+        proj.set(bob, "com", Value::Vec3([0.0, 0.0, -0.02]));
+        proj.set(bob, "inertia", Value::Vec3([0.04, 0.05, 0.03]));
+        proj.set(bob, "inertia_xy", Value::Vec3([0.002, -0.001, 0.003]));
+        proj.set(bob, "pos", Value::Vec3([0.5, 0.0, 0.8]));
+        proj.set(bob, "rot", Value::Vec3([10.0, -15.0, 25.0]));
+        proj.set(bob, "vel", Value::Vec3([0.2, -0.1, 0.0]));
+        proj.set(bob, "angvel", Value::Vec3([0.0, 1.25, 0.0]));
+        proj.set(bob, "collide", Value::Bool(true));
+        proj.set(bob, "friction", Value::Num(0.35));
+        proj.set(bob, "restitution", Value::Num(0.7));
+
+        let pivot = proj.add("revolute", [180.0, 160.0]);
+        proj.rename(pivot, "Pivot");
+        proj.set(pivot, "loc_mode", Value::Choice("Absolute".into()));
+        proj.set(pivot, "pos", Value::Vec3([0.0, 0.0, 0.8]));
+        proj.set(pivot, "axis", Value::Vec3([0.0, 1.0, 0.0]));
+        proj.set(pivot, "limits", Value::Bool(true));
+        proj.set(pivot, "lim_min", Value::Num(-1.0472));
+        proj.set(pivot, "lim_max", Value::Num(1.0472));
+        proj.connect((pivot, "A"), (bob, "frame"));
+
+        let usda = write_usd_physics_usda(&proj).expect("export pendulum");
+        let rt = import_usd_physics_str(&usda).expect("import pendulum");
+
+        assert_eq!(rt.name, "Pendulum");
+        assert_v3_close(rt.study.gravity, [0.0, 0.0, -9.80665], 1e-6, "gravity");
+
+        let f_comp = rt.components.iter().find(|c| c.name == "Floor").expect("Floor");
+        assert_eq!(f_comp.kind, "floor");
+        assert!((get_num(&rt, "Floor", "friction") - 0.6).abs() < 1e-6);
+        assert!((get_num(&rt, "Floor", "restitution") - 0.25).abs() < 1e-6);
+
+        assert!((get_num(&rt, "Bob", "mass") - 3.2).abs() < 1e-6);
+        assert_v3_close(get_vec3(&rt, "Bob", "com"), [0.0, 0.0, -0.02], 1e-6, "Bob.com");
+        assert_v3_close(get_vec3(&rt, "Bob", "inertia"), [0.04, 0.05, 0.03], 1e-5, "Bob.inertia");
+        assert_v3_close(get_vec3(&rt, "Bob", "inertia_xy"), [0.002, -0.001, 0.003], 1e-5, "Bob.inertia_xy");
+        assert_v3_close(get_vec3(&rt, "Bob", "pos"), [0.5, 0.0, 0.8], 1e-6, "Bob.pos");
+        assert_v3_close(get_vec3(&rt, "Bob", "rot"), [10.0, -15.0, 25.0], 1e-4, "Bob.rot");
+        assert_v3_close(get_vec3(&rt, "Bob", "vel"), [0.2, -0.1, 0.0], 1e-6, "Bob.vel");
+        assert_v3_close(get_vec3(&rt, "Bob", "angvel"), [0.0, 1.25, 0.0], 1e-6, "Bob.angvel");
+        assert!(get_bool(&rt, "Bob", "collide"));
+        assert!((get_num(&rt, "Bob", "friction") - 0.35).abs() < 1e-6);
+        assert!((get_num(&rt, "Bob", "restitution") - 0.7).abs() < 1e-6);
+
+        let bob_c = rt.components.iter().find(|c| c.name == "Bob").unwrap();
+        let asset = rt.geometry(bob_c.geom.as_ref().unwrap().asset_id).unwrap();
+        let env = case_env(&rt.cases, 0);
+        match asset.single_primitive(&env).unwrap() {
+            Some(EvaluatedPrimitive::Sphere { radius, .. }) => assert!((radius - 0.12).abs() < 1e-6),
+            other => panic!("expected Sphere primitive, got {other:?}"),
+        }
+
+        let piv = rt.components.iter().find(|c| c.name == "Pivot").expect("Pivot");
+        assert_eq!(piv.kind, "revolute");
+        assert_v3_close(get_vec3(&rt, "Pivot", "pos"), [0.0, 0.0, 0.8], 1e-6, "Pivot.pos");
+        assert_v3_close(get_vec3(&rt, "Pivot", "axis"), [0.0, 1.0, 0.0], 1e-6, "Pivot.axis");
+        assert!(get_bool(&rt, "Pivot", "limits"));
+        assert!((get_num(&rt, "Pivot", "lim_min") - (-1.0472)).abs() < 1e-5);
+        assert!((get_num(&rt, "Pivot", "lim_max") - 1.0472).abs() < 1e-5);
+        assert!(
+            rt.connections
+                .iter()
+                .any(|cn| (cn.a.comp == piv.id && cn.b.comp == bob_c.id)
+                    || (cn.b.comp == piv.id && cn.a.comp == bob_c.id))
+        );
+    }
+
+    #[test]
+    fn roundtrip_two_link_robot_arm_with_drives_and_joints() {
+        use crate::geom::convert::cylinder;
+        use crate::model::{FnSpec, Project, Value};
+        use crate::usd_import::import_usd_physics_str;
+
+        let get_num = |p: &Project, name: &str, key: &str| -> f64 {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Num(v)) => *v,
+                other => panic!("{name}.{key} expected Num, got {other:?}"),
+            }
+        };
+        let get_vec3 = |p: &Project, name: &str, key: &str| -> [f64; 3] {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Vec3(v)) => *v,
+                other => panic!("{name}.{key} expected Vec3, got {other:?}"),
+            }
+        };
+        let get_bool = |p: &Project, name: &str, key: &str| -> bool {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Bool(b)) => *b,
+                other => panic!("{name}.{key} expected Bool, got {other:?}"),
+            }
+        };
+        let get_choice = |p: &Project, name: &str, key: &str| -> String {
+            let c = p.components.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing comp '{name}'"));
+            match c.params.get(key) {
+                Some(Value::Choice(s)) => s.clone(),
+                other => panic!("{name}.{key} expected Choice, got {other:?}"),
+            }
+        };
+        let assert_v3_close = |a: [f64; 3], b: [f64; 3], tol: f64, label: &str| {
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() <= tol, "{label}[{i}]: got {}, expected {}", a[i], b[i]);
+            }
+        };
+
+        let mut proj = Project::default();
+        proj.name = "TwoLinkArm".into();
+        proj.study.gravity = [0.0, 0.0, -9.81];
+
+        let base = proj.add("body", [0.0, 0.0]);
+        proj.rename(base, "Base");
+        proj.set(base, "fixed", Value::Bool(true));
+        proj.set(base, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(base, "mass", Value::Num(10.0));
+        proj.set(base, "inertia", Value::Vec3([0.2, 0.2, 0.2]));
+        proj.set(base, "pos", Value::Vec3([0.0, 0.0, 0.05]));
+
+        let l1 = proj.add("body", [180.0, 0.0]);
+        proj.rename(l1, "Link1");
+        let cyl = cylinder("Link1Cyl", [-0.25, 0.0, 0.0], [0.25, 0.0, 0.0], 0.03);
+        let old1 = proj.comp(l1).and_then(|c| c.geom.as_ref().map(|g| g.asset_id));
+        let aid1 = proj.add_geometry(cyl);
+        proj.bind_geometry(l1, aid1, None, None);
+        if let Some(old) = old1 {
+            proj.geometries.retain(|g| g.id != old);
+        }
+        proj.set(l1, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(l1, "mass", Value::Num(1.5));
+        proj.set(l1, "inertia", Value::Vec3([0.01, 0.035, 0.035]));
+        proj.set(l1, "pos", Value::Vec3([0.25, 0.0, 0.1]));
+
+        let l2 = proj.add("body", [360.0, 0.0]);
+        proj.rename(l2, "Link2");
+        proj.set(l2, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(l2, "mass", Value::Num(1.0));
+        proj.set(l2, "inertia", Value::Vec3([0.008, 0.02, 0.02]));
+        proj.set(l2, "pos", Value::Vec3([0.75, 0.0, 0.1]));
+
+        let ee = proj.add("body", [540.0, 0.0]);
+        proj.rename(ee, "EndEffector");
+        proj.set(ee, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(ee, "mass", Value::Num(0.4));
+        proj.set(ee, "inertia", Value::Vec3([0.002, 0.002, 0.002]));
+        proj.set(ee, "pos", Value::Vec3([1.0, 0.0, 0.1]));
+
+        let finger = proj.add("body", [720.0, 0.0]);
+        proj.rename(finger, "GripperFinger");
+        proj.set(finger, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(finger, "mass", Value::Num(0.15));
+        proj.set(finger, "inertia", Value::Vec3([0.001, 0.001, 0.001]));
+        proj.set(finger, "pos", Value::Vec3([1.0, 0.05, 0.1]));
+
+        let j1 = proj.add("motor_rot", [90.0, 180.0]);
+        proj.rename(j1, "ShoulderDrive");
+        proj.set(j1, "loc_mode", Value::Choice("Absolute".into()));
+        proj.set(j1, "pos", Value::Vec3([0.0, 0.0, 0.1]));
+        proj.set(j1, "axis", Value::Vec3([0.0, 0.0, 1.0]));
+        proj.set(j1, "mode", Value::Choice("Angle".into()));
+        proj.set(j1, "fn", Value::Func(FnSpec::Const { v: 0.75 }));
+        proj.connect((j1, "rotor"), (l1, "frame"));
+        proj.connect((j1, "stator"), (base, "frame"));
+
+        let j2 = proj.add("motor_rot", [270.0, 180.0]);
+        proj.rename(j2, "ElbowDrive");
+        proj.set(j2, "loc_mode", Value::Choice("Absolute".into()));
+        proj.set(j2, "pos", Value::Vec3([0.5, 0.0, 0.1]));
+        proj.set(j2, "axis", Value::Vec3([0.0, 0.0, 1.0]));
+        proj.set(j2, "mode", Value::Choice("Speed".into()));
+        proj.set(j2, "fn", Value::Func(FnSpec::Const { v: -1.2 }));
+        proj.connect((j2, "rotor"), (l2, "frame"));
+        proj.connect((j2, "stator"), (l1, "frame"));
+
+        let j3 = proj.add("fixed_joint", [450.0, 180.0]);
+        proj.rename(j3, "WristWeld");
+        proj.set(j3, "loc_mode", Value::Choice("Absolute".into()));
+        proj.set(j3, "pos", Value::Vec3([0.95, 0.0, 0.1]));
+        proj.connect((j3, "A"), (ee, "frame"));
+        proj.connect((j3, "B"), (l2, "frame"));
+
+        let j4 = proj.add("motor_lin", [630.0, 180.0]);
+        proj.rename(j4, "GripperDrive");
+        proj.set(j4, "loc_mode", Value::Choice("Absolute".into()));
+        proj.set(j4, "pos", Value::Vec3([1.0, 0.0, 0.1]));
+        proj.set(j4, "axis", Value::Vec3([0.0, 1.0, 0.0]));
+        proj.set(j4, "mode", Value::Choice("Position".into()));
+        proj.set(j4, "fn", Value::Func(FnSpec::Const { v: 0.03 }));
+        proj.connect((j4, "slider"), (finger, "frame"));
+        proj.connect((j4, "guide"), (ee, "frame"));
+
+        let tie = proj.add("distance", [270.0, 320.0]);
+        proj.rename(tie, "TieRod");
+        proj.set(tie, "pt_mode", Value::Choice("Absolute".into()));
+        proj.set(tie, "pa", Value::Vec3([0.0, 0.1, 0.05]));
+        proj.set(tie, "pb", Value::Vec3([0.75, 0.1, 0.1]));
+        proj.connect((tie, "A"), (base, "frame"));
+        proj.connect((tie, "B"), (l2, "frame"));
+
+        let usda = write_usd_physics_usda(&proj).expect("export 2-link arm");
+        let rt = import_usd_physics_str(&usda).expect("import 2-link arm");
+
+        assert!(get_bool(&rt, "Base", "fixed"));
+        assert!(!get_bool(&rt, "Link1", "fixed"));
+        assert!((get_num(&rt, "Link1", "mass") - 1.5).abs() < 1e-6);
+        assert!((get_num(&rt, "Link2", "mass") - 1.0).abs() < 1e-6);
+        assert_v3_close(get_vec3(&rt, "Link1", "pos"), [0.25, 0.0, 0.1], 1e-6, "Link1.pos");
+        assert_v3_close(get_vec3(&rt, "Link2", "pos"), [0.75, 0.0, 0.1], 1e-6, "Link2.pos");
+
+        let s_comp = rt.components.iter().find(|c| c.name == "ShoulderDrive").expect("ShoulderDrive");
+        let base_c = rt.components.iter().find(|c| c.name == "Base").expect("Base");
+        let l1_c = rt.components.iter().find(|c| c.name == "Link1").expect("Link1");
+        assert!(
+            rt.connections
+                .iter()
+                .any(|cn| (cn.a.comp == s_comp.id && cn.a.interface == "rotor" && cn.b.comp == l1_c.id)
+                    || (cn.b.comp == s_comp.id && cn.b.interface == "rotor" && cn.a.comp == l1_c.id))
+        );
+        assert!(
+            rt.connections
+                .iter()
+                .any(|cn| (cn.a.comp == s_comp.id && cn.a.interface == "stator" && cn.b.comp == base_c.id)
+                    || (cn.b.comp == s_comp.id && cn.b.interface == "stator" && cn.a.comp == base_c.id))
+        );
+        assert_eq!(s_comp.kind, "motor_rot");
+        assert_eq!(get_choice(&rt, "ShoulderDrive", "mode"), "Angle");
+        assert_v3_close(get_vec3(&rt, "ShoulderDrive", "pos"), [0.0, 0.0, 0.1], 1e-6, "Shoulder.pos");
+        assert_v3_close(get_vec3(&rt, "ShoulderDrive", "axis"), [0.0, 0.0, 1.0], 1e-6, "Shoulder.axis");
+        if let Some(Value::Func(f)) = s_comp.params.get("fn") {
+            assert!((f.eval(0.0) - 0.75).abs() < 1e-5, "got {}", f.eval(0.0));
+        } else {
+            panic!("missing fn on ShoulderDrive");
+        }
+
+        let e_comp = rt.components.iter().find(|c| c.name == "ElbowDrive").expect("ElbowDrive");
+        assert_eq!(e_comp.kind, "motor_rot");
+        assert_eq!(get_choice(&rt, "ElbowDrive", "mode"), "Speed");
+        if let Some(Value::Func(f)) = e_comp.params.get("fn") {
+            assert!((f.eval(0.0) - (-1.2)).abs() < 1e-5, "got {}", f.eval(0.0));
+        } else {
+            panic!("missing fn on ElbowDrive");
+        }
+
+        let w_comp = rt.components.iter().find(|c| c.name == "WristWeld").expect("WristWeld");
+        assert_eq!(w_comp.kind, "fixed_joint");
+        assert_v3_close(get_vec3(&rt, "WristWeld", "pos"), [0.95, 0.0, 0.1], 1e-6, "Wrist.pos");
+
+        let g_comp = rt.components.iter().find(|c| c.name == "GripperDrive").expect("GripperDrive");
+        assert_eq!(g_comp.kind, "motor_lin");
+        assert_eq!(get_choice(&rt, "GripperDrive", "mode"), "Position");
+        assert_v3_close(get_vec3(&rt, "GripperDrive", "axis"), [0.0, 1.0, 0.0], 1e-6, "Gripper.axis");
+        if let Some(Value::Func(f)) = g_comp.params.get("fn") {
+            assert!((f.eval(0.0) - 0.03).abs() < 1e-5);
+        } else {
+            panic!("missing fn on GripperDrive");
+        }
+
+        let t_comp = rt.components.iter().find(|c| c.name == "TieRod").expect("TieRod");
+        assert_eq!(t_comp.kind, "distance");
+        assert_v3_close(get_vec3(&rt, "TieRod", "pa"), [0.0, 0.1, 0.05], 1e-6, "TieRod.pa");
+        assert_v3_close(get_vec3(&rt, "TieRod", "pb"), [0.75, 0.1, 0.1], 1e-6, "TieRod.pb");
+    }
+
+    #[test]
+    fn usdz_export_is_64_byte_aligned_and_roundtrips_through_importer() {
+        use crate::model::{Project, Value};
+        crate::init_runtime();
+
+        let mut proj = Project::default();
+        proj.name = "UsdzExportBox".into();
+        let b = proj.add("body", [0.0, 0.0]);
+        proj.rename(b, "AlloyBlock");
+        proj.set(b, "pos", Value::Vec3([0.1, 0.2, 0.3]));
+        proj.set(b, "mass_mode", Value::Choice("Given mass and inertia".into()));
+        proj.set(b, "mass", Value::Num(3.5));
+        proj.set(b, "inertia", Value::Vec3([0.02, 0.03, 0.04]));
+        proj.comp_mut(b).unwrap().material = Some("steel_s355".into());
+
+        let (bytes, rep) = crate::export::export_usdz_bytes(&proj, None).expect("export usdz bytes");
+        assert!(rep.bytes > 128);
+        assert_eq!(rep.entries, 1);
+
+        assert_eq!(&bytes[0..4], &[0x50, 0x4b, 0x03, 0x04]);
+        let method = u16::from_le_bytes([bytes[8], bytes[9]]);
+        assert_eq!(method, 0, "USDZ entries must be uncompressed Stored (method 0)");
+        let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+        assert_eq!((30 + name_len + extra_len) % 64, 0, "USDZ payload must be 64-byte aligned");
+
+        let rt = crate::usd_import::import_usdz_bytes(&bytes).expect("import exported usdz");
+        let blk = rt.components.iter().find(|c| c.name == "AlloyBlock").expect("AlloyBlock");
+        assert_eq!(blk.params.get("mass"), Some(&Value::Num(3.5)));
+        assert!(blk.material.is_some(), "expected UsdPreviewSurface material round-trip");
     }
 }

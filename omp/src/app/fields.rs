@@ -12,7 +12,7 @@
 use super::icons::{self, ui, views};
 use super::theme;
 use super::view3d::{DrawOpts, View3D};
-use super::viewkit::{fmt2, FieldVis, UnitSel};
+use super::viewkit::{FieldVis, UnitSel, fmt2};
 use eframe::egui::{self, Color32, RichText};
 use omp::run::{CaseResult, Snapshot};
 use omp::wbm_link::FieldResult;
@@ -30,7 +30,8 @@ pub enum Quantity {
 }
 
 impl Quantity {
-    pub const ALL: [Quantity; 5] = [Quantity::Real, Quantity::Imag, Quantity::Magnitude, Quantity::Spl, Quantity::Phase];
+    pub const ALL: [Quantity; 5] =
+        [Quantity::Real, Quantity::Imag, Quantity::Magnitude, Quantity::Spl, Quantity::Phase];
     pub fn name(self, unit: &str) -> String {
         match self {
             Quantity::Real => format!("Re (instantaneous) [{unit}]"),
@@ -162,7 +163,8 @@ fn slice_geometry(slices: &[Slice], ext: [f64; 3], n: usize) -> SliceGeo {
                 }
             }
             for i in 0..ns {
-                let (t0, t1) = (std::f64::consts::TAU * i as f64 / ns as f64, std::f64::consts::TAU * (i + 1) as f64 / ns as f64);
+                let (t0, t1) =
+                    (std::f64::consts::TAU * i as f64 / ns as f64, std::f64::consts::TAU * (i + 1) as f64 / ns as f64);
                 g.lines.push((at(h * t0.cos(), h * t0.sin()), at(h * t1.cos(), h * t1.sin())));
             }
         }
@@ -247,14 +249,25 @@ fn is_pressure(f: &FieldResult) -> bool {
 }
 
 fn case_fields(results: &[CaseResult], case: usize) -> Vec<(usize, &FieldResult)> {
-    results.iter().enumerate().filter(|(i, _)| *i == case || results.len() == 1).flat_map(|(i, r)| r.fields.iter().map(move |f| (i, f))).collect()
+    results
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i == case || results.len() == 1)
+        .flat_map(|(i, r)| r.fields.iter().map(move |f| (i, f)))
+        .collect()
 }
 
 /// View box of a field: bounding box of its stored cut planes (all vertices if none).
 fn field_bounds(f: &FieldResult) -> ([f64; 3], [f64; 3]) {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    let planes: Vec<usize> = f.tris.iter().zip(&f.kinds).filter(|(_, k)| **k == 0).flat_map(|(t, _)| t.iter().map(|i| *i as usize)).collect();
+    let planes: Vec<usize> = f
+        .tris
+        .iter()
+        .zip(&f.kinds)
+        .filter(|(_, k)| **k == 0)
+        .flat_map(|(t, _)| t.iter().map(|i| *i as usize))
+        .collect();
     let mut add = |p: [f32; 3]| {
         for k in 0..3 {
             lo[k] = lo[k].min(p[k] as f64);
@@ -356,24 +369,41 @@ impl FieldView {
                 }
             });
         });
-        ui.checkbox(&mut self.auto_range, "auto range").on_hover_text("Robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating");
+        ui.checkbox(&mut self.auto_range, "auto range").on_hover_text(
+            "Robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating",
+        );
         if !self.auto_range {
             let span = (self.range.1 - self.range.0).abs().max(1e-6);
-            super::numfield::bounded_range_pair(ui, &mut self.range.0, &mut self.range.1, f64::NEG_INFINITY, f64::INFINITY, span * 0.01);
+            super::numfield::bounded_range_pair(
+                ui,
+                &mut self.range.0,
+                &mut self.range.1,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                span * 0.01,
+            );
         }
         ui.checkbox(&mut self.planes, "slices / cut planes");
         self.vis.controls(ui, "primary field (boundary surfaces)", self.planes);
         ui.checkbox(&mut self.outlines, "outlines");
         ui.separator();
-        egui::CollapsingHeader::new(RichText::new(format!("Slices ({})", self.slices.iter().filter(|s| s.on).count())).strong()).id_salt("field_slices").default_open(true).show(ui, |ui| self.slice_editor(ui, f));
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Slices ({})", self.slices.iter().filter(|s| s.on).count())).strong(),
+        )
+        .id_salt("field_slices")
+        .default_open(true)
+        .show(ui, |ui| self.slice_editor(ui, f));
         ui.separator();
-        egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", f.freqs.len())).strong()).id_salt("field_freqs").default_open(false).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("field_freq_list").max_height(220.0).show(ui, |ui| {
-                for (k, fr) in f.freqs.iter().enumerate() {
-                    ui.selectable_value(&mut self.freq, k, format!("{} {}", fmt2(hz.v(*fr)), hz.shown));
-                }
+        egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", f.freqs.len())).strong())
+            .id_salt("field_freqs")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("field_freq_list").max_height(220.0).show(ui, |ui| {
+                    for (k, fr) in f.freqs.iter().enumerate() {
+                        ui.selectable_value(&mut self.freq, k, format!("{} {}", fmt2(hz.v(*fr)), hz.shown));
+                    }
+                });
             });
-        });
     }
 
     fn slice_editor(&mut self, ui: &mut egui::Ui, f: &FieldResult) {
@@ -391,26 +421,47 @@ impl FieldView {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut s.on, format!("#{}", i + 1));
-                    egui::ComboBox::from_id_salt(("slice_ax", i)).width(54.0).selected_text(format!("⊥ {}", AXES[s.axis])).show_ui(ui, |ui| {
-                        for (k, n) in AXES.iter().enumerate() {
-                            ui.selectable_value(&mut s.axis, k, format!("normal to {n}"));
-                        }
-                    });
-                    ui.selectable_value(&mut s.circle, false, icons::atom(views::SLICE_SQUARE)).on_hover_text("Square slice");
-                    ui.selectable_value(&mut s.circle, true, icons::atom(views::SLICE_CIRCLE)).on_hover_text("Circular slice");
-                    if ui.add(egui::Button::new(icons::atom_sized(ui::CLOSE, 12.0)).small()).on_hover_text("Remove this slice").clicked() {
+                    egui::ComboBox::from_id_salt(("slice_ax", i))
+                        .width(54.0)
+                        .selected_text(format!("⊥ {}", AXES[s.axis]))
+                        .show_ui(ui, |ui| {
+                            for (k, n) in AXES.iter().enumerate() {
+                                ui.selectable_value(&mut s.axis, k, format!("normal to {n}"));
+                            }
+                        });
+                    ui.selectable_value(&mut s.circle, false, icons::atom(views::SLICE_SQUARE))
+                        .on_hover_text("Square slice");
+                    ui.selectable_value(&mut s.circle, true, icons::atom(views::SLICE_CIRCLE))
+                        .on_hover_text("Circular slice");
+                    if ui
+                        .add(egui::Button::new(icons::atom_sized(ui::CLOSE, 12.0)).small())
+                        .on_hover_text("Remove this slice")
+                        .clicked()
+                    {
                         remove = Some(i);
                     }
                 });
                 let ax = s.axis;
                 let pad = 0.25 * (hi[ax] - lo[ax]);
-                ui.add(egui::Slider::new(&mut s.center[ax], lo[ax] - pad..=hi[ax] + pad).text(format!("{} [m]", AXES[ax])).max_decimals(4));
-                ui.add(egui::Slider::new(&mut s.size, 0.05..=3.0).text(if s.circle { "diameter ×" } else { "side ×" }).max_decimals(3))
-                    .on_hover_text("Relative to the largest in-plane extent of the model's view box");
+                ui.add(
+                    egui::Slider::new(&mut s.center[ax], lo[ax] - pad..=hi[ax] + pad)
+                        .text(format!("{} [m]", AXES[ax]))
+                        .max_decimals(4),
+                );
+                ui.add(
+                    egui::Slider::new(&mut s.size, 0.05..=3.0)
+                        .text(if s.circle { "diameter ×" } else { "side ×" })
+                        .max_decimals(3),
+                )
+                .on_hover_text("Relative to the largest in-plane extent of the model's view box");
                 egui::CollapsingHeader::new("in-plane center").id_salt(("slice_c", i)).show(ui, |ui| {
                     for k in [(ax + 1) % 3, (ax + 2) % 3] {
                         let pad = 0.5 * (hi[k] - lo[k]);
-                        ui.add(egui::Slider::new(&mut s.center[k], lo[k] - pad..=hi[k] + pad).text(format!("{} [m]", AXES[k])).max_decimals(4));
+                        ui.add(
+                            egui::Slider::new(&mut s.center[k], lo[k] - pad..=hi[k] + pad)
+                                .text(format!("{} [m]", AXES[k]))
+                                .max_decimals(4),
+                        );
                     }
                 });
             });
@@ -419,7 +470,11 @@ impl FieldView {
             self.slices.remove(i);
         }
         ui.horizontal(|ui| {
-            if ui.add(icons::button(ui::PLUS, "slice")).on_hover_text("Add a slice normal to z through the model center").clicked() {
+            if ui
+                .add(icons::button(ui::PLUS, "slice"))
+                .on_hover_text("Add a slice normal to z through the model center")
+                .clicked()
+            {
                 let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
                 self.slices.push(Slice { on: true, axis: 2, center: c, circle: false, size: 1.0 });
             }
@@ -427,7 +482,9 @@ impl FieldView {
                 self.slices = self.default_slices();
             }
         });
-        ui.add(egui::Slider::new(&mut self.slice_res, 10..=400).text("points per side")).on_hover_text("Grid resolution of every slice (circular slices: half as many rings, twice as many sectors)");
+        ui.add(egui::Slider::new(&mut self.slice_res, 10..=400).text("points per side")).on_hover_text(
+            "Grid resolution of every slice (circular slices: half as many rings, twice as many sectors)",
+        );
     }
 
     /// Polls the running slice evaluation and starts the one needed for frequency `k`.
@@ -475,7 +532,13 @@ impl FieldView {
         true
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], case: usize, export: &mut super::results::anim_export::State) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        results: &[CaseResult],
+        case: usize,
+        export: &mut super::results::anim_export::State,
+    ) {
         let fields = case_fields(results, case);
         if fields.is_empty() {
             ui.label(RichText::new("No field results: the Acoustics (WBM) component stores pressure fields when 'Store pressure fields' is on.").weak());
@@ -569,7 +632,10 @@ impl FieldView {
         // values and range
         let q = self.quantity;
         let scale = if matches!(q, Quantity::Real | Quantity::Imag | Quantity::Magnitude) { us.a } else { 1.0 };
-        let sv: Vec<f64> = vals.iter().map(|v| if v[0].is_finite() { q.value(*v, self.phase, anim_val) * scale } else { f64::NAN }).collect();
+        let sv: Vec<f64> = vals
+            .iter()
+            .map(|v| if v[0].is_finite() { q.value(*v, self.phase, anim_val) * scale } else { f64::NAN })
+            .collect();
         if self.auto_range {
             let mut used = vec![false; verts.len()];
             for t in plane_t.iter().chain(&surf_t) {
@@ -582,7 +648,12 @@ impl FieldView {
             let mut v: Vec<f64> = sv.iter().zip(&used).filter(|(x, u)| **u && x.is_finite()).map(|(x, _)| *x).collect();
             if anim_val {
                 // range fixed over the whole cycle, from the amplitudes (robust 1st–99th percentile)
-                let mut amp: Vec<f64> = vals.iter().zip(&used).filter(|(x, u)| **u && x[0].is_finite()).map(|(x, _)| ((x[0] as f64).powi(2) + (x[1] as f64).powi(2)).sqrt()).collect();
+                let mut amp: Vec<f64> = vals
+                    .iter()
+                    .zip(&used)
+                    .filter(|(x, u)| **u && x[0].is_finite())
+                    .map(|(x, _)| ((x[0] as f64).powi(2) + (x[1] as f64).powi(2)).sqrt())
+                    .collect();
                 if !amp.is_empty() {
                     amp.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     let a_hi = amp[(amp.len() * 99 / 100).min(amp.len() - 1)].max(1e-30);
@@ -628,7 +699,11 @@ impl FieldView {
         self.view.cmap = Some(self.cmap);
         let dark = ui.visuals().dark_mode;
         let lc = if dark { Color32::from_white_alpha(170) } else { Color32::from_black_alpha(170) };
-        let mut lines3d: Vec<([f64; 3], [f64; 3], Color32)> = if self.outlines { f.lines.iter().map(|l| (l[0].map(|x| x as f64), l[1].map(|x| x as f64), lc)).collect() } else { vec![] };
+        let mut lines3d: Vec<([f64; 3], [f64; 3], Color32)> = if self.outlines {
+            f.lines.iter().map(|l| (l[0].map(|x| x as f64), l[1].map(|x| x as f64), lc)).collect()
+        } else {
+            vec![]
+        };
         if self.outlines {
             let sc = if dark { Color32::from_white_alpha(60) } else { Color32::from_black_alpha(60) };
             lines3d.extend(slice_lines.iter().map(|(a, b)| (*a, *b, sc)));
@@ -636,7 +711,14 @@ impl FieldView {
         let probe_col = theme::vp_select(dark);
         let points = f.points.iter().map(|p| (p.map(|x| x as f64), probe_col, 4.0)).collect();
         let mut overlay = if animate || self.phase != 0.0 {
-            format!("{}: {} · {} {} · ωt = {}", f.comp, f.name, fmt2(hz.v(f.freqs[self.freq])), hz.shown, super::viewkit::fmt_deg(self.phase.to_degrees()))
+            format!(
+                "{}: {} · {} {} · ωt = {}",
+                f.comp,
+                f.name,
+                fmt2(hz.v(f.freqs[self.freq])),
+                hz.shown,
+                super::viewkit::fmt_deg(self.phase.to_degrees())
+            )
         } else {
             format!("{}: {} · {} {}", f.comp, f.name, fmt2(hz.v(f.freqs[self.freq])), hz.shown)
         };
@@ -663,7 +745,13 @@ impl FieldView {
             let h_plane = self.view.pick_surface_mesh(ptr, &verts, &plane_t).map(|h| (true, h));
             let h_surf = self.view.pick_surface_mesh(ptr, &verts, &surf_t).map(|h| (false, h));
             let best = match (h_plane, h_surf) {
-                (Some(a), Some(b)) => if a.1.3 <= b.1.3 { Some(a) } else { Some(b) },
+                (Some(a), Some(b)) => {
+                    if a.1.3 <= b.1.3 {
+                        Some(a)
+                    } else {
+                        Some(b)
+                    }
+                }
                 (a, b) => a.or(b),
             };
             if let Some((is_slice, (ti, hit, bary, _))) = best {

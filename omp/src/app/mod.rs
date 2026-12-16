@@ -8,11 +8,12 @@ mod audio;
 mod auto_hint;
 mod cal_window;
 mod canvas;
+mod cfd3d;
+mod cfd_view;
 mod chem_view;
-mod comp_library;
-mod geom2d_editor;
 mod circuit_view;
 mod code_editor;
+mod comp_library;
 mod curves;
 mod detach;
 mod doc;
@@ -20,53 +21,53 @@ mod engine_view;
 mod export_menu;
 mod fatigue_window;
 mod fields;
+mod flow;
+mod geom2d_editor;
 mod geom_cmd_form;
 mod geom_editor;
 mod geom_nav;
-mod cfd_view;
-mod nozzle_view;
-mod pde_view;
-mod numfield;
-mod cfd3d;
-mod flow;
 mod harmonic;
-mod icons;
 mod home;
+mod icons;
 mod mag3d;
 mod mag_view;
 mod markdown;
+mod materials_editor;
 mod mech_view;
 mod model_info;
-mod materials_editor;
 mod model_tree;
 mod motor_view;
+mod nozzle_view;
+mod numfield;
 mod opt_view;
+mod pde_view;
 #[cfg(feature = "gui")]
 mod plc_view;
-mod thermal_view;
-mod vehicle_view;
 mod props;
 mod realtime_view;
+mod reliability_window;
 mod render_export;
 mod render_panel;
-mod reliability_window;
-mod solidcraft_ui;
-mod subasm;
 mod results;
 mod robotics_viz;
 mod rom_explorer;
 mod scene_baseline;
 mod sensor_view;
+mod solidcraft_ui;
+mod subasm;
 mod tables_window;
 mod theme;
+mod thermal_view;
 mod timing_view;
 mod titlebar;
 mod topopt_view;
+mod vehicle_view;
 mod view3d;
 mod view3d_gpu;
 mod viewkit;
 mod worker_status;
 
+use canvas::Canvas;
 use canvas::Selection;
 use doc::Doc;
 use eframe::egui::{self, Color32, RichText};
@@ -78,7 +79,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use view3d::DrawOpts;
-use canvas::Canvas;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -166,7 +166,11 @@ fn sketch_of(p: &Project) -> Sketch {
     }
     for c in &p.connections {
         if let (Some(a), Some(b)) = (p.comp(c.a.comp), p.comp(c.b.comp)) {
-            let dom = library::interfaces_of(a).iter().find(|x| x.name == c.a.interface).map(|x| x.domain.color()).unwrap_or([120, 160, 230]);
+            let dom = library::interfaces_of(a)
+                .iter()
+                .find(|x| x.name == c.a.interface)
+                .map(|x| x.domain.color())
+                .unwrap_or([120, 160, 230]);
             sk.lines.push((a.pos, b.pos, dom));
         }
     }
@@ -205,7 +209,14 @@ fn draw_sketch(ui: &egui::Ui, sk: &Sketch, rect: egui::Rect) {
 /// Directory for cached example thumbnails.
 fn thumb_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let base = if cfg!(target_os = "macos") { PathBuf::from(&home).join("Library/Caches/omp") } else { std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".cache")).join("omp") };
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from(&home).join("Library/Caches/omp")
+    } else {
+        std::env::var("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(&home).join(".cache"))
+            .join("omp")
+    };
     base.join("thumbs")
 }
 
@@ -394,66 +405,63 @@ impl ThumbWorker {
         let st_bg = state.clone();
         let hp_bg = has_pending.clone();
         let busy_bg = busy.clone();
-        let _ = std::thread::Builder::new()
-            .name("omp-thumbs".into())
-            .stack_size(64 << 20)
-            .spawn(move || {
-                set_background_thread_priority();
-                // Scope all nested Rayon calls (scene extraction, projection, CPU rasterization)
-                // to a single background-priority thread so thumbnail caching never pegs all cores.
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .stack_size(64 << 20)
-                    .thread_name(|_| "omp-thumb-rayon".into())
-                    .start_handler(|_| set_background_thread_priority())
-                    .build()
-                    .ok();
-                let dir = thumb_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let mut existing = index_existing_thumbs(&dir);
-                let demos = omp::demos::demos();
-                loop {
-                    let (idx, dark) = {
-                        let (lock, cv) = &*st_bg;
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if q.stop {
-                                q.in_flight = None;
-                                hp_bg.store(false, std::sync::atomic::Ordering::Release);
-                                return;
-                            }
-                            if !q.pending.is_empty() {
-                                let i = q.pending.remove(0);
-                                let d = q.dark;
-                                q.in_flight = Some((i, d));
-                                hp_bg.store(!q.pending.is_empty(), std::sync::atomic::Ordering::Release);
-                                break (i, d);
-                            }
+        let _ = std::thread::Builder::new().name("omp-thumbs".into()).stack_size(64 << 20).spawn(move || {
+            set_background_thread_priority();
+            // Scope all nested Rayon calls (scene extraction, projection, CPU rasterization)
+            // to a single background-priority thread so thumbnail caching never pegs all cores.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .stack_size(64 << 20)
+                .thread_name(|_| "omp-thumb-rayon".into())
+                .start_handler(|_| set_background_thread_priority())
+                .build()
+                .ok();
+            let dir = thumb_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let mut existing = index_existing_thumbs(&dir);
+            let demos = omp::demos::demos();
+            loop {
+                let (idx, dark) = {
+                    let (lock, cv) = &*st_bg;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if q.stop {
                             q.in_flight = None;
                             hp_bg.store(false, std::sync::atomic::Ordering::Release);
-                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            return;
                         }
-                    };
-                    busy_bg.store(true, std::sync::atomic::Ordering::Release);
-                    let (img, sk, rendered_miss) = match &pool {
-                        Some(p) => p.install(|| build_one_thumb(&demos, idx, dark, &dir, &mut existing)),
-                        None => build_one_thumb(&demos, idx, dark, &dir, &mut existing),
-                    };
-                    {
-                        let (lock, _) = &*st_bg;
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !q.pending.is_empty() {
+                            let i = q.pending.remove(0);
+                            let d = q.dark;
+                            q.in_flight = Some((i, d));
+                            hp_bg.store(!q.pending.is_empty(), std::sync::atomic::Ordering::Release);
+                            break (i, d);
+                        }
                         q.in_flight = None;
+                        hp_bg.store(false, std::sync::atomic::Ordering::Release);
+                        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
-                    busy_bg.store(false, std::sync::atomic::Ordering::Release);
-                    if tx.send((idx, dark, img, sk)).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
-                    if rendered_miss {
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
+                };
+                busy_bg.store(true, std::sync::atomic::Ordering::Release);
+                let (img, sk, rendered_miss) = match &pool {
+                    Some(p) => p.install(|| build_one_thumb(&demos, idx, dark, &dir, &mut existing)),
+                    None => build_one_thumb(&demos, idx, dark, &dir, &mut existing),
+                };
+                {
+                    let (lock, _) = &*st_bg;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    q.in_flight = None;
                 }
-            });
+                busy_bg.store(false, std::sync::atomic::Ordering::Release);
+                if tx.send((idx, dark, img, sk)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+                if rendered_miss {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
+        });
         Self { state, has_pending, busy, rx }
     }
 
@@ -483,7 +491,9 @@ impl ThumbWorker {
         self.has_pending.store(false, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn try_recv(&self) -> Result<(usize, bool, Option<egui::ColorImage>, Option<Sketch>), std::sync::mpsc::TryRecvError> {
+    pub(super) fn try_recv(
+        &self,
+    ) -> Result<(usize, bool, Option<egui::ColorImage>, Option<Sketch>), std::sync::mpsc::TryRecvError> {
         self.rx.try_recv()
     }
 
@@ -599,7 +609,9 @@ fn recent_file() -> PathBuf {
 const MAX_RECENT: usize = 30;
 
 fn load_recent() -> Vec<PathBuf> {
-    std::fs::read_to_string(recent_file()).map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(MAX_RECENT).collect()).unwrap_or_default()
+    std::fs::read_to_string(recent_file())
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(MAX_RECENT).collect())
+        .unwrap_or_default()
 }
 
 /// Scripted check of the 3D scene without a window (`OMP_SCENE_BASELINE=<dir>`, see `scene_baseline.rs`).
@@ -710,6 +722,11 @@ fn active_gpu_line(cc: &eframe::CreationContext<'_>) -> Option<String> {
 impl OmpApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        // Share the GUI's single wgpu adapter/device/queue with omp-render (pde_gpu, sph_gpu,
+        // export, material previews) so background compute/render work never creates a competing device.
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            omp::render::device::seed_shared_device(&rs.adapter, &rs.device, &rs.queue);
+        }
         // the 3D views render on the GPU through wgpu (software rasterizer otherwise)
         view3d_gpu::init(cc.wgpu_render_state.as_ref());
         let demos = omp::demos::demos();
@@ -807,34 +824,35 @@ impl OmpApp {
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
         if let Ok(path) = std::env::var("OMP_OPEN")
-            && let Ok((p, results, opt_res, mc_res)) = run::load_file_full(Path::new(&path)) {
-                let mut d = Doc::loaded(p, Some(PathBuf::from(&path)));
-                let has_res = !results.is_empty();
-                let has_opt_mc = opt_res.is_some() || mc_res.is_some();
-                if has_res {
-                    d.set_loaded_results(results);
-                    // OMP_FRAME=<n>: result frame shown at start-up (scripted checks)
-                    if let Some(f) = std::env::var("OMP_FRAME").ok().and_then(|v| v.parse::<usize>().ok()) {
-                        d.rview.frame = f;
-                    }
+            && let Ok((p, results, opt_res, mc_res)) = run::load_file_full(Path::new(&path))
+        {
+            let mut d = Doc::loaded(p, Some(PathBuf::from(&path)));
+            let has_res = !results.is_empty();
+            let has_opt_mc = opt_res.is_some() || mc_res.is_some();
+            if has_res {
+                d.set_loaded_results(results);
+                // OMP_FRAME=<n>: result frame shown at start-up (scripted checks)
+                if let Some(f) = std::env::var("OMP_FRAME").ok().and_then(|v| v.parse::<usize>().ok()) {
+                    d.rview.frame = f;
                 }
-                if has_opt_mc {
-                    d.set_loaded_opt_mc(opt_res, mc_res);
-                    if !has_res {
-                        d.rview.tab = results::RTab::DesignSpace;
-                    }
-                }
-                if has_res || has_opt_mc {
-                    // OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|thermal|spectra|design_space|…>: tab shown at start-up
-                    if let Ok(t) = std::env::var("OMP_RESULTS_TAB") {
-                        d.rview.set_tab_named(&t);
-                    }
-                    if std::env::var("OMP_VIEW").as_deref() == Ok("results") {
-                        d.view = View::Results;
-                    }
-                }
-                app.docs[0] = d;
             }
+            if has_opt_mc {
+                d.set_loaded_opt_mc(opt_res, mc_res);
+                if !has_res {
+                    d.rview.tab = results::RTab::DesignSpace;
+                }
+            }
+            if has_res || has_opt_mc {
+                // OMP_RESULTS_TAB=<plots|animation|flow|circuit|motor|mechanics|thermal|spectra|design_space|…>: tab shown at start-up
+                if let Ok(t) = std::env::var("OMP_RESULTS_TAB") {
+                    d.rview.set_tab_named(&t);
+                }
+                if std::env::var("OMP_VIEW").as_deref() == Ok("results") {
+                    d.view = View::Results;
+                }
+            }
+            app.docs[0] = d;
+        }
         if let Ok(id) = std::env::var("OMP_GEOM_EDITOR").or_else(|_| std::env::var("OMP_FE_EDITOR")) {
             let d = &mut app.docs[0];
             if let Some(c) = d.project.components.iter().find(|c| c.name == id) {
@@ -923,11 +941,7 @@ impl OmpApp {
             .add_filter("Robot models (MJCF, URDF, UsdPhysics)", &["xml", "mjcf", "urdf", "usda"])
             .pick_file()
         {
-            let default_name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Imported Robot")
-                .to_string();
+            let default_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported Robot").to_string();
             self.robot_import = Some(RobotImportDialog {
                 path,
                 controller: omp::robotics::RobotControllerKind::None,
@@ -961,7 +975,11 @@ impl OmpApp {
 
             egui::Grid::new("robot_import_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label("Model name");
-                ui.add(egui::TextEdit::singleline(&mut dlg.model_name).hint_text("Leave blank to use file name").desired_width(260.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut dlg.model_name)
+                        .hint_text("Leave blank to use file name")
+                        .desired_width(260.0),
+                );
                 ui.end_row();
 
                 ui.label("Controller scaffold");
@@ -973,19 +991,35 @@ impl OmpApp {
                     })
                     .width(260.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut dlg.controller, omp::robotics::RobotControllerKind::None, "None (mechanism only)")
-                            .on_hover_text("Import bodies, joints, actuators, and tendons without adding a control loop");
-                        ui.selectable_value(&mut dlg.controller, omp::robotics::RobotControllerKind::Ik, "Inverse Kinematics (ctl_ik + servos)")
-                            .on_hover_text("Auto-wire a serial-chain IK solver and joint velocity servos (up to 8 DOF)");
-                        ui.selectable_value(&mut dlg.controller, omp::robotics::RobotControllerKind::Onnx, "ONNX Policy Placeholder (ctl_onnx)")
-                            .on_hover_text("Auto-wire joint sensors and a placeholder MLP policy block driving joint actuators");
+                        ui.selectable_value(
+                            &mut dlg.controller,
+                            omp::robotics::RobotControllerKind::None,
+                            "None (mechanism only)",
+                        )
+                        .on_hover_text("Import bodies, joints, actuators, and tendons without adding a control loop");
+                        ui.selectable_value(
+                            &mut dlg.controller,
+                            omp::robotics::RobotControllerKind::Ik,
+                            "Inverse Kinematics (ctl_ik + servos)",
+                        )
+                        .on_hover_text("Auto-wire a serial-chain IK solver and joint velocity servos (up to 8 DOF)");
+                        ui.selectable_value(
+                            &mut dlg.controller,
+                            omp::robotics::RobotControllerKind::Onnx,
+                            "ONNX Policy Placeholder (ctl_onnx)",
+                        )
+                        .on_hover_text(
+                            "Auto-wire joint sensors and a placeholder MLP policy block driving joint actuators",
+                        );
                     });
                 ui.end_row();
             });
 
             ui.add_space(theme::SP_XS);
             ui.checkbox(&mut dlg.add_contact_sensors, "Attach contact sensors to leaf links (end-effectors / feet)")
-                .on_hover_text("Enables collision on discovered end-effector/foot rigid bodies and wires sensor_contact blocks");
+                .on_hover_text(
+                    "Enables collision on discovered end-effector/foot rigid bodies and wires sensor_contact blocks",
+                );
             ui.add_space(theme::SP_MD);
 
             ui.horizontal(|ui| {
@@ -1191,7 +1225,12 @@ impl OmpApp {
             let has_res = d.has_saveable_results();
             let why = if d.running() {
                 "Not available while the run is in progress."
-            } else if d.results.is_empty() && d.opt_results.is_empty() && d.mc_results.is_empty() && d.opt_result.is_none() && d.mc_result.is_none() {
+            } else if d.results.is_empty()
+                && d.opt_results.is_empty()
+                && d.mc_results.is_empty()
+                && d.opt_result.is_none()
+                && d.mc_result.is_none()
+            {
                 "Not available: run the model first."
             } else {
                 "Not available: the results belong to another model."
@@ -1200,7 +1239,15 @@ impl OmpApp {
             if ui.add_enabled(has_res, egui::Button::new("Save with results (.ompr)").min_size(size)).clicked() {
                 choice = Some(Some(true));
             }
-            ui.label(RichText::new(if has_res { "The model and its simulation results in one compressed file." } else { why }).small().weak());
+            ui.label(
+                RichText::new(if has_res {
+                    "The model and its simulation results in one compressed file."
+                } else {
+                    why
+                })
+                .small()
+                .weak(),
+            );
             ui.add_space(6.0);
             if ui.add(egui::Button::new("Save without results (.omp.json)").min_size(size)).clicked() {
                 choice = Some(Some(false));
@@ -1247,11 +1294,7 @@ impl OmpApp {
                     }
                 })
                 .unwrap_or(1),
-            doc::RunKind::Doe => project
-                .opt
-                .as_ref()
-                .map(|o| o.settings.doe_samples.max(1))
-                .unwrap_or(1),
+            doc::RunKind::Doe => project.opt.as_ref().map(|o| o.settings.doe_samples.max(1)).unwrap_or(1),
             doc::RunKind::MonteCarlo => project
                 .mc
                 .as_ref()
@@ -1293,12 +1336,7 @@ impl OmpApp {
         if matches!(assessment.severity, omp::preflight::PreflightSeverity::Ok) {
             self.launch_run_cases(doc_idx, kind, cases);
         } else {
-            self.pending = Some(Pending::ResourceWarning {
-                doc_id,
-                kind,
-                cases,
-                assessment,
-            });
+            self.pending = Some(Pending::ResourceWarning { doc_id, kind, cases, assessment });
         }
     }
 
@@ -1333,7 +1371,10 @@ impl OmpApp {
         d.issues = omp::subassembly::validate(&d.project);
         let errors: Vec<String> = d.issues.iter().filter(|i| i.error).map(|i| i.text(&d.project)).collect();
         if !errors.is_empty() {
-            d.messages.push((true, format!("cannot start real-time mode: {} error(s) in the model — see Model check", errors.len())));
+            d.messages.push((
+                true,
+                format!("cannot start real-time mode: {} error(s) in the model — see Model check", errors.len()),
+            ));
             for e in errors {
                 d.messages.push((true, format!("  • {e}")));
             }
@@ -1505,22 +1546,16 @@ impl OmpApp {
             if copy && let Some(clip) = self.docs[self.active].copy_selected() {
                 let n = clip.components.len();
                 self.clipboard = Some(clip);
-                self.docs[self.active].canvas.info = Some(if n == 1 {
-                    "Copied 1 component".into()
-                } else {
-                    format!("Copied {n} components")
-                });
+                self.docs[self.active].canvas.info =
+                    Some(if n == 1 { "Copied 1 component".into() } else { format!("Copied {n} components") });
             }
             if paste
                 && let Some(clip) = self.clipboard.as_mut()
                 && self.docs[self.active].paste_clipboard(clip, None)
             {
                 let n = clip.components.len();
-                self.docs[self.active].canvas.info = Some(if n == 1 {
-                    "Pasted 1 component".into()
-                } else {
-                    format!("Pasted {n} components")
-                });
+                self.docs[self.active].canvas.info =
+                    Some(if n == 1 { "Pasted 1 component".into() } else { format!("Pasted {n} components") });
             }
             if dup {
                 self.docs[self.active].duplicate_selected();
@@ -1575,7 +1610,9 @@ impl OmpApp {
                         } else {
                             match self.save_doc(i, false, false) {
                                 doc::SaveOutcome::Saved(_) => self.close_doc(i),
-                                doc::SaveOutcome::StartedAsync => self.pending_after_save = Some((id, AfterSave::CloseTab)),
+                                doc::SaveOutcome::StartedAsync => {
+                                    self.pending_after_save = Some((id, AfterSave::CloseTab))
+                                }
                                 doc::SaveOutcome::CancelledOrFailed => {}
                             }
                         }
@@ -1588,8 +1625,13 @@ impl OmpApp {
                 }
             }
             Pending::Quit => {
-                let names: Vec<String> = self.docs.iter().filter(|d| d.dirty()).map(|d| format!("'{}'", d.title())).collect();
-                let text = format!("{} {} unsaved changes. Save before quitting?", names.join(", "), if names.len() == 1 { "has" } else { "have" });
+                let names: Vec<String> =
+                    self.docs.iter().filter(|d| d.dirty()).map(|d| format!("'{}'", d.title())).collect();
+                let text = format!(
+                    "{} {} unsaved changes. Save before quitting?",
+                    names.join(", "),
+                    if names.len() == 1 { "has" } else { "have" }
+                );
                 match Self::modal_choice(ctx, "Unsaved changes", &text, &["Save all", "Don't save", "Cancel"]) {
                     Some(0) => self.save_all_and_quit(ctx),
                     Some(1) => {
@@ -1947,12 +1989,7 @@ impl OmpApp {
                     }
                     Some(ResourceChoice::Cancel) => {}
                     None => {
-                        self.pending = Some(Pending::ResourceWarning {
-                            doc_id,
-                            kind,
-                            cases,
-                            assessment,
-                        });
+                        self.pending = Some(Pending::ResourceWarning { doc_id, kind, cases, assessment });
                     }
                 }
             }
@@ -1968,7 +2005,9 @@ impl OmpApp {
                     ui.add_space(6.0);
                     ui.label(&msg);
                     ui.add_space(12.0);
-                    if ui.button(RichText::new("OK").strong()).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if ui.button(RichText::new("OK").strong()).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
                         close = true;
                     }
                 });
@@ -1988,7 +2027,11 @@ impl OmpApp {
                     let col = if is_high { theme::error(dark) } else { theme::warn(dark) };
                     ui.horizontal(|ui| {
                         icons::show(ui, ic::WARNING, 20.0, col);
-                        ui.heading(if is_high { "High Complexity — Real-Time May Lag" } else { "Moderate Complexity — Real-Time Notice" });
+                        ui.heading(if is_high {
+                            "High Complexity — Real-Time May Lag"
+                        } else {
+                            "Moderate Complexity — Real-Time Notice"
+                        });
                     });
                     ui.add_space(4.0);
                     ui.label(&assessment.summary);
@@ -1997,7 +2040,9 @@ impl OmpApp {
                         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                             for w in &assessment.warnings {
                                 let wc = match w.level {
-                                    omp::realtime::RtRisk::High | omp::realtime::RtRisk::Unsupported => theme::error(dark),
+                                    omp::realtime::RtRisk::High | omp::realtime::RtRisk::Unsupported => {
+                                        theme::error(dark)
+                                    }
                                     omp::realtime::RtRisk::Moderate => theme::warn(dark),
                                     omp::realtime::RtRisk::Low => ui.visuals().text_color(),
                                 };
@@ -2013,7 +2058,10 @@ impl OmpApp {
                     ui.horizontal(|ui| {
                         let bg = theme::solid_accent_bg(dark);
                         let ink = theme::on_solid(bg);
-                        if ui.add(egui::Button::new(RichText::new("Launch Anyway").color(ink).strong()).fill(bg)).clicked() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Launch Anyway").color(ink).strong()).fill(bg))
+                            .clicked()
+                        {
                             choice = Some(true);
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2107,7 +2155,14 @@ impl OmpApp {
         }
     }
 
-    fn props_panel(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<&'static str>, show_geom_editor: &mut bool, bottom: &mut BottomTab, msgs_open: &mut bool) {
+    fn props_panel(
+        ui: &mut egui::Ui,
+        d: &mut Doc,
+        doc_kind: &mut Option<&'static str>,
+        show_geom_editor: &mut bool,
+        bottom: &mut BottomTab,
+        msgs_open: &mut bool,
+    ) {
         let dark = ui.visuals().dark_mode;
         let resolved = d.preview.as_ref().map(|p| p.resolved.clone()).unwrap_or_default();
         let issues = d.issues.clone();
@@ -2119,11 +2174,17 @@ impl OmpApp {
             Some(Selection::Comp(id)) => match d.project.comp(id) {
                 Some(c) if c.sub.is_some() => {
                     let sub_def = c.sub.as_ref().map(|s| s.def.as_str()).unwrap_or("");
-                    let title = if sub_def.is_empty() { "Subassembly".to_string() } else { format!("Subassembly · {sub_def}") };
+                    let title = if sub_def.is_empty() {
+                        "Subassembly".to_string()
+                    } else {
+                        format!("Subassembly · {sub_def}")
+                    };
                     (title, None, None)
                 }
                 Some(c) => match library::def(&c.kind) {
-                    Some(def) => (def.name.to_string(), Some((def.dim.short(), theme::dim_color(def.dim, dark))), Some(def.kind)),
+                    Some(def) => {
+                        (def.name.to_string(), Some((def.dim.short(), theme::dim_color(def.dim, dark))), Some(def.kind))
+                    }
                     None => ("Component".to_string(), None, None),
                 },
                 None => ("Component".to_string(), None, None),
@@ -2135,19 +2196,32 @@ impl OmpApp {
         let mut close = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Dismiss panel (click a component to reopen)").clicked();
+                close = ui
+                    .add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false))
+                    .on_hover_text("Dismiss panel (click a component to reopen)")
+                    .clicked();
                 if sel.is_some() {
                     let pin_tip = if d.canvas.props_pinned {
                         "Pinned: panel stays open when clicking empty canvas (click to unpin)"
                     } else {
                         "Pin panel open when clicking empty canvas"
                     };
-                    if ui.add(egui::Button::selectable(d.canvas.props_pinned, icons::atom_sized(ic::PIN, 14.0)).frame_when_inactive(false)).on_hover_text(pin_tip).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::selectable(d.canvas.props_pinned, icons::atom_sized(ic::PIN, 14.0))
+                                .frame_when_inactive(false),
+                        )
+                        .on_hover_text(pin_tip)
+                        .clicked()
+                    {
                         d.canvas.props_pinned = !d.canvas.props_pinned;
                     }
                 }
                 if let Some(kind) = doc_of
-                    && ui.add(egui::Button::new(icons::atom(ic::BOOK)).frame_when_inactive(false)).on_hover_text("Component documentation: interfaces, attributes and modelling notes").clicked()
+                    && ui
+                        .add(egui::Button::new(icons::atom(ic::BOOK)).frame_when_inactive(false))
+                        .on_hover_text("Component documentation: interfaces, attributes and modelling notes")
+                        .clicked()
                 {
                     *doc_kind = Some(kind);
                 }
@@ -2260,7 +2334,8 @@ impl OmpApp {
             ui.checkbox(&mut d.preview_view.show_names, "Labels");
             ui.checkbox(&mut d.preview_view.show_ground, "Ground");
             ui.checkbox(&mut d.preview_view.show_axes, "Joint axes").on_hover_text("Show each joint's axis direction");
-            ui.checkbox(&mut d.preview_view.show_glyphs, "Joint / drive glyphs").on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts");
+            ui.checkbox(&mut d.preview_view.show_glyphs, "Joint / drive glyphs")
+                .on_hover_text("Revolute, prismatic and spherical joints, motors, gears and belts drawn as parts");
             if let Some(p) = &d.preview {
                 d.preview_view.follow_menu(ui, "preview_follow", &p.visuals);
             }
@@ -2291,10 +2366,25 @@ impl OmpApp {
         // CFD domains: box outlines and flow arrows, inlet openings and actuator disks, shaded wall faces
         let c4 = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
         let box_c = c4(omp::cfd::scene::box_rgba(ui.visuals().dark_mode));
-        let mut lines3d: Vec<([f64; 3], [f64; 3], Color32)> = p.cfd.edges.iter().map(|(a, b)| (*a, *b, box_c)).collect();
+        let mut lines3d: Vec<([f64; 3], [f64; 3], Color32)> =
+            p.cfd.edges.iter().map(|(a, b)| (*a, *b, box_c)).collect();
         lines3d.extend(p.cfd.lines.iter().map(|(a, b, c)| (*a, *b, c4(*c))));
-        let surfaces = p.cfd.faces.iter().map(|(v, t, c)| (v.clone(), t.clone(), c.iter().map(|x| c4(*x)).collect())).map(|(v, t, c): (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>)| (v, t, c, false)).collect();
-        let o = DrawOpts { highlight: hl, overlay: String::new(), hint: Some("click a part to select it · drag: orbit · scroll: zoom".into()), lines3d, surfaces, bounds: p.cfd.bounds, ..Default::default() };
+        let surfaces = p
+            .cfd
+            .faces
+            .iter()
+            .map(|(v, t, c)| (v.clone(), t.clone(), c.iter().map(|x| c4(*x)).collect()))
+            .map(|(v, t, c): (Vec<[f64; 3]>, Vec<[u32; 3]>, Vec<Color32>)| (v, t, c, false))
+            .collect();
+        let o = DrawOpts {
+            highlight: hl,
+            overlay: String::new(),
+            hint: Some("click a part to select it · drag: orbit · scroll: zoom".into()),
+            lines3d,
+            surfaces,
+            bounds: p.cfd.bounds,
+            ..Default::default()
+        };
         let ev = d.preview_view.show(ui, &p.visuals, &p.snap, &o);
         if let Some(c) = ev.clicked {
             d.canvas.selected = Some(Selection::Comp(c));
@@ -2303,7 +2393,11 @@ impl OmpApp {
 
     /// Reference page of one component: headered sections (overview, interfaces, attributes, notes,
     /// and examples using this component). Returns the link the user clicked in the text.
-    fn doc_page(ui: &mut egui::Ui, d: &omp::library::CompDef, action: &mut Option<CompDocAction>) -> Option<markdown::DocLink> {
+    fn doc_page(
+        ui: &mut egui::Ui,
+        d: &omp::library::CompDef,
+        action: &mut Option<CompDocAction>,
+    ) -> Option<markdown::DocLink> {
         let mut none = markdown::SearchHighlight::none();
         Self::doc_page_search(ui, d, &mut none, action)
     }
@@ -2406,7 +2500,9 @@ impl OmpApp {
                     ui.horizontal_wrapped(|ui| {
                         let lib_btn = egui::Button::new((
                             icons::atom_colored(ic::LIBRARY, 14.0, accent),
-                            RichText::new(format!("Show all {} in Example Library", matches.len())).color(accent).strong(),
+                            RichText::new(format!("Show all {} in Example Library", matches.len()))
+                                .color(accent)
+                                .strong(),
                         ));
                         if ui
                             .add(lib_btn)
@@ -2421,7 +2517,8 @@ impl OmpApp {
                     const INLINE_LIMIT: usize = 24;
                     let expand_id = egui::Id::unique(("comp_doc_expand_examples", d.kind));
                     let mut expanded = ui.data(|m| m.get_temp::<bool>(expand_id)).unwrap_or(false);
-                    let shown = if expanded || matches.len() <= INLINE_LIMIT { matches } else { &matches[..INLINE_LIMIT] };
+                    let shown =
+                        if expanded || matches.len() <= INLINE_LIMIT { matches } else { &matches[..INLINE_LIMIT] };
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         for &demo_idx in shown {
@@ -2450,7 +2547,13 @@ impl OmpApp {
                         } else {
                             format!("Show {} more…", matches.len() - INLINE_LIMIT)
                         };
-                        if ui.add(egui::Button::new(RichText::new(toggle_lbl).small().color(accent)).frame_when_inactive(false)).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(toggle_lbl).small().color(accent))
+                                    .frame_when_inactive(false),
+                            )
+                            .clicked()
+                        {
                             expanded = !expanded;
                             ui.data_mut(|m| m.insert_temp(expand_id, expanded));
                         }
@@ -2533,7 +2636,9 @@ impl OmpApp {
         let mut comp_act = None;
         egui::Modal::new(egui::Id::unique("comp_doc")).show(ctx, |ui| {
             ui.set_width(620.0);
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.75).show(ui, |ui| nav = Self::doc_page(ui, d, &mut comp_act));
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.75)
+                .show(ui, |ui| nav = Self::doc_page(ui, d, &mut comp_act));
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2563,7 +2668,13 @@ impl OmpApp {
         }
         let ci = d.rview.anim_case.min(d.results.len() - 1);
         let r = &d.results[ci];
-        let key = egui::Id::unique(("omp_3d_exportable", std::sync::Arc::as_ptr(&d.results) as usize, ci, r.frames.len(), r.modes.len()));
+        let key = egui::Id::unique((
+            "omp_3d_exportable",
+            std::sync::Arc::as_ptr(&d.results) as usize,
+            ci,
+            r.frames.len(),
+            r.modes.len(),
+        ));
         if let Some(ok) = ctx.data(|m| m.get_temp::<bool>(key)) {
             return ok.then_some(ci);
         }
@@ -2577,30 +2688,48 @@ impl OmpApp {
     fn opt_live_banner(ui: &mut egui::Ui, d: &Doc) {
         let (done, total, stage) = d.opt_progress.clone().unwrap_or((0, 0, String::new()));
         let live = d.opt_live.result.as_deref();
-        egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label(RichText::new(format!("{stage} running")).strong());
-                ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(160.0).text(format!("{done} / {total} evaluations")));
-                let failed = d.opt_live.cands.iter().filter(|c| matches!(c.status, omp::opt::schema::EvalStatus::Failed(_))).count();
-                if failed > 0 {
-                    ui.label(RichText::new(format!("{failed} failed")).color(theme::warn(ui.visuals().dark_mode)));
-                }
-                if let Some(o) = live
-                    && let Some(c) = o.best_index.and_then(|i| o.candidates.get(i))
-                {
-                    ui.separator();
-                    let objs: Vec<String> = o
-                        .obj_names
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("{stage} running")).strong());
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                            .desired_width(160.0)
+                            .text(format!("{done} / {total} evaluations")),
+                    );
+                    let failed = d
+                        .opt_live
+                        .cands
                         .iter()
-                        .zip(&c.objectives)
-                        .enumerate()
-                        .map(|(k, (n, v))| format!("{n} = {}", viewkit::fmt_unit(*v, o.obj_units.get(k).map(|u| u.as_str()).unwrap_or(""))))
-                        .collect();
-                    ui.label(RichText::new(format!("best so far (#{}): {}", c.id, objs.join(", "))).weak());
-                }
+                        .filter(|c| matches!(c.status, omp::opt::schema::EvalStatus::Failed(_)))
+                        .count();
+                    if failed > 0 {
+                        ui.label(RichText::new(format!("{failed} failed")).color(theme::warn(ui.visuals().dark_mode)));
+                    }
+                    if let Some(o) = live
+                        && let Some(c) = o.best_index.and_then(|i| o.candidates.get(i))
+                    {
+                        ui.separator();
+                        let objs: Vec<String> = o
+                            .obj_names
+                            .iter()
+                            .zip(&c.objectives)
+                            .enumerate()
+                            .map(|(k, (n, v))| {
+                                format!(
+                                    "{n} = {}",
+                                    viewkit::fmt_unit(*v, o.obj_units.get(k).map(|u| u.as_str()).unwrap_or(""))
+                                )
+                            })
+                            .collect();
+                        ui.label(RichText::new(format!("best so far (#{}): {}", c.id, objs.join(", "))).weak());
+                    }
+                });
             });
-        });
         ui.add_space(4.0);
     }
 
@@ -2643,7 +2772,9 @@ impl OmpApp {
         }
         if ui
             .button("Export HTML 3D…")
-            .on_hover_text("Open Export Center to choose result quantities and export an interactive HTML 3D viewer (.html)")
+            .on_hover_text(
+                "Open Export Center to choose result quantities and export an interactive HTML 3D viewer (.html)",
+            )
             .clicked()
         {
             export_menu::open_for_case(ui.ctx(), export_menu::ExportKind::Html3d, ci);
@@ -2659,72 +2790,77 @@ impl OmpApp {
         let mut open = self.show_script_window;
         let d = &mut self.docs[self.active];
 
-        detach::native_window(ctx, "script_recorder", "Action Recorder — pyomp Script", [700.0, 480.0], &mut open, |ui| {
-            let dark = ui.visuals().dark_mode;
-            ui.horizontal_wrapped(|ui| {
-                if d.recorder.recording {
-                    let err_bg = theme::solid_error_bg(dark);
-                    let err_ink = theme::on_solid(err_bg);
-                    if ui
-                        .add(egui::Button::new((icons::atom_colored(ic::STOP, 13.0, err_ink), RichText::new("Stop").color(err_ink).strong())).fill(err_bg))
-                        .clicked()
-                    {
-                        d.recorder.stop();
+        detach::native_window(
+            ctx,
+            "script_recorder",
+            "Action Recorder — pyomp Script",
+            [700.0, 480.0],
+            &mut open,
+            |ui| {
+                let dark = ui.visuals().dark_mode;
+                ui.horizontal_wrapped(|ui| {
+                    if d.recorder.recording {
+                        let err_bg = theme::solid_error_bg(dark);
+                        let err_ink = theme::on_solid(err_bg);
+                        if ui
+                            .add(
+                                egui::Button::new((
+                                    icons::atom_colored(ic::STOP, 13.0, err_ink),
+                                    RichText::new("Stop").color(err_ink).strong(),
+                                ))
+                                .fill(err_bg),
+                            )
+                            .clicked()
+                        {
+                            d.recorder.stop();
+                        }
+                    } else if ui.button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record")).clicked() {
+                        d.recorder.start();
                     }
-                } else if ui.button((icons::atom_colored(ic::DOT, 12.0, theme::error(dark)), "Record")).clicked() {
-                    d.recorder.start();
-                }
-                ui.label(RichText::new(format!("{} action(s)", d.recorder.actions.len())).small().weak());
-                if ui.button("Clear").clicked() {
-                    d.recorder.clear();
-                    self.script_status = "Cleared recorded actions".into();
-                }
+                    ui.label(RichText::new(format!("{} action(s)", d.recorder.actions.len())).small().weak());
+                    if ui.button("Clear").clicked() {
+                        d.recorder.clear();
+                        self.script_status = "Cleared recorded actions".into();
+                    }
+                    ui.separator();
+                    ui.selectable_value(&mut self.script_cli_mode, false, "pyomp Python");
+                    ui.selectable_value(&mut self.script_cli_mode, true, "omp-cli Commands");
+                });
                 ui.separator();
-                ui.selectable_value(&mut self.script_cli_mode, false, "pyomp Python");
-                ui.selectable_value(&mut self.script_cli_mode, true, "omp-cli Commands");
-            });
-            ui.separator();
 
-            let script = if self.script_cli_mode {
-                d.recorder.to_cli_commands()
-            } else {
-                d.recorder.to_pyomp_script()
-            };
+                let script =
+                    if self.script_cli_mode { d.recorder.to_cli_commands() } else { d.recorder.to_pyomp_script() };
 
-            ui.horizontal_wrapped(|ui| {
-                if ui.add(icons::button(ic::COPY, "Copy")).on_hover_text("Copy script to clipboard").clicked() {
-                    ui.ctx().copy_text(script.clone());
-                    self.script_status = "Copied to clipboard".into();
-                }
-                let ext = if self.script_cli_mode { "sh" } else { "py" };
-                if ui
-                    .add(icons::button(ic::SAVE, format!("Save .{ext}…")))
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter(if self.script_cli_mode { "Shell script" } else { "Python script" }, &[ext])
-                        .set_file_name(format!("{}_recorded.{ext}", d.title().replace(' ', "_")))
-                        .save_file()
-                {
-                    match std::fs::write(&path, script.as_bytes()) {
-                        Ok(()) => self.script_status = format!("Saved {}", path.display()),
-                        Err(e) => self.script_status = format!("Save failed: {e}"),
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(icons::button(ic::COPY, "Copy")).on_hover_text("Copy script to clipboard").clicked() {
+                        ui.ctx().copy_text(script.clone());
+                        self.script_status = "Copied to clipboard".into();
                     }
-                }
-                if !self.script_status.is_empty() {
-                    ui.label(RichText::new(&self.script_status).small().weak());
-                }
-            });
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt("m3_script_scroll").show(ui, |ui| {
-                let mut buf = script;
-                ui.add(
-                    egui::TextEdit::multiline(&mut buf)
-                        .code_editor()
-                        .desired_rows(20)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        });
+                    let ext = if self.script_cli_mode { "sh" } else { "py" };
+                    if ui.add(icons::button(ic::SAVE, format!("Save .{ext}…"))).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter(if self.script_cli_mode { "Shell script" } else { "Python script" }, &[ext])
+                            .set_file_name(format!("{}_recorded.{ext}", d.title().replace(' ', "_")))
+                            .save_file()
+                    {
+                        match std::fs::write(&path, script.as_bytes()) {
+                            Ok(()) => self.script_status = format!("Saved {}", path.display()),
+                            Err(e) => self.script_status = format!("Save failed: {e}"),
+                        }
+                    }
+                    if !self.script_status.is_empty() {
+                        ui.label(RichText::new(&self.script_status).small().weak());
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("m3_script_scroll").show(ui, |ui| {
+                    let mut buf = script;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut buf).code_editor().desired_rows(20).desired_width(f32::INFINITY),
+                    );
+                });
+            },
+        );
 
         self.show_script_window = open;
     }
@@ -2738,119 +2874,133 @@ impl OmpApp {
         let mut open = self.show_prefs;
         detach::native_window(ctx, "preferences", "Preferences", [680.0, 500.0], &mut open, |ui| {
             let m = if titlebar::MAC { "⌘" } else { "Ctrl+" };
-            egui::Panel::left("prefs_nav")
-                .exact_size(164.0)
-                .resizable(false)
-                .show(ui, |ui| {
-                    ui.add_space(theme::SP_XS);
-                    for (tab, icon, label) in [
-                        (PrefsTab::Appearance, ic::SUN, "Appearance"),
-                        (PrefsTab::Canvas, ic::MAP, "Canvas"),
-                        (PrefsTab::Shortcuts, ic::HELP, "Shortcuts"),
-                        (PrefsTab::RemoteWorkers, ic::SLIDERS, "Remote workers"),
-                    ] {
-                        if ui
-                            .add(icons::selectable(self.prefs_tab == tab, icon, label).min_size(egui::vec2(ui.available_width(), 28.0)))
-                            .clicked()
-                        {
-                            self.prefs_tab = tab;
-                        }
+            egui::Panel::left("prefs_nav").exact_size(164.0).resizable(false).show(ui, |ui| {
+                ui.add_space(theme::SP_XS);
+                for (tab, icon, label) in [
+                    (PrefsTab::Appearance, ic::SUN, "Appearance"),
+                    (PrefsTab::Canvas, ic::MAP, "Canvas"),
+                    (PrefsTab::Shortcuts, ic::HELP, "Shortcuts"),
+                    (PrefsTab::RemoteWorkers, ic::SLIDERS, "Remote workers"),
+                ] {
+                    if ui
+                        .add(
+                            icons::selectable(self.prefs_tab == tab, icon, label)
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.prefs_tab = tab;
                     }
-                });
-
-            egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 4, top: 2, bottom: 2 }).show(ui, |ui| match self.prefs_tab {
-                PrefsTab::Appearance => {
-                    egui::ScrollArea::vertical().id_salt("prefs_appearance").show(ui, |ui| {
-                        ui.heading("Appearance & Zoom");
-                        ui.add_space(theme::SP_SM);
-                        ui.label(RichText::new("Theme").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            theme::picker(ui);
-                        });
-                        ui.add_space(theme::SP_MD);
-                        ui.separator();
-                        ui.add_space(theme::SP_SM);
-                        ui.label(RichText::new("Interface scale").strong());
-                        ui.label(RichText::new(format!("Current zoom: {:.0}%", ui.ctx().zoom_factor() * 100.0)).small().weak());
-                        ui.add_space(theme::SP_XS);
-                        ui.horizontal_wrapped(|ui| {
-                            egui::gui_zoom::zoom_menu_buttons(ui);
-                        });
-                    });
                 }
-                PrefsTab::Canvas => {
-                    egui::ScrollArea::vertical().id_salt("prefs_canvas").show(ui, |ui| {
-                        ui.heading("Model Map & Canvas");
-                        ui.add_space(theme::SP_SM);
-                        let d = &mut self.docs[self.active];
-                        let mut tidy = d.canvas.tidy_lines;
-                        if ui
-                            .checkbox(&mut tidy, "Tidy lines (automatically attach wires to facing box sides)")
-                            .changed()
-                            && d.canvas.set_tidy_lines(&mut d.project, tidy)
-                        {
-                            d.touch();
-                        }
-                        ui.checkbox(&mut d.canvas.snap, "Snap component edges and centers to alignment guides");
-                        ui.checkbox(&mut d.canvas.props_pinned, "Pin Properties panel open when clicking empty canvas");
-                        ui.checkbox(&mut self.show_preview, "Show 3D model preview window");
-                        ui.add_space(theme::SP_SM);
-                        ui.horizontal(|ui| {
-                            ui.label("Component color mode:");
-                            egui::ComboBox::from_id_salt("prefs_color_mode")
-                                .selected_text(d.canvas.color_mode.name())
-                                .show_ui(ui, |ui| {
-                                    for mode in canvas::MapColorMode::ALL {
-                                        ui.selectable_value(&mut d.canvas.color_mode, mode, mode.name()).on_hover_text(mode.tip());
+            });
+
+            egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+                match self.prefs_tab {
+                    PrefsTab::Appearance => {
+                        egui::ScrollArea::vertical().id_salt("prefs_appearance").show(ui, |ui| {
+                            ui.heading("Appearance & Zoom");
+                            ui.add_space(theme::SP_SM);
+                            ui.label(RichText::new("Theme").strong());
+                            ui.horizontal_wrapped(|ui| {
+                                theme::picker(ui);
+                            });
+                            ui.add_space(theme::SP_MD);
+                            ui.separator();
+                            ui.add_space(theme::SP_SM);
+                            ui.label(RichText::new("Interface scale").strong());
+                            ui.label(
+                                RichText::new(format!("Current zoom: {:.0}%", ui.ctx().zoom_factor() * 100.0))
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.add_space(theme::SP_XS);
+                            ui.horizontal_wrapped(|ui| {
+                                egui::gui_zoom::zoom_menu_buttons(ui);
+                            });
+                        });
+                    }
+                    PrefsTab::Canvas => {
+                        egui::ScrollArea::vertical().id_salt("prefs_canvas").show(ui, |ui| {
+                            ui.heading("Model Map & Canvas");
+                            ui.add_space(theme::SP_SM);
+                            let d = &mut self.docs[self.active];
+                            let mut tidy = d.canvas.tidy_lines;
+                            if ui
+                                .checkbox(&mut tidy, "Tidy lines (automatically attach wires to facing box sides)")
+                                .changed()
+                                && d.canvas.set_tidy_lines(&mut d.project, tidy)
+                            {
+                                d.touch();
+                            }
+                            ui.checkbox(&mut d.canvas.snap, "Snap component edges and centers to alignment guides");
+                            ui.checkbox(
+                                &mut d.canvas.props_pinned,
+                                "Pin Properties panel open when clicking empty canvas",
+                            );
+                            ui.checkbox(&mut self.show_preview, "Show 3D model preview window");
+                            ui.add_space(theme::SP_SM);
+                            ui.horizontal(|ui| {
+                                ui.label("Component color mode:");
+                                egui::ComboBox::from_id_salt("prefs_color_mode")
+                                    .selected_text(d.canvas.color_mode.name())
+                                    .show_ui(ui, |ui| {
+                                        for mode in canvas::MapColorMode::ALL {
+                                            ui.selectable_value(&mut d.canvas.color_mode, mode, mode.name())
+                                                .on_hover_text(mode.tip());
+                                        }
+                                    });
+                            });
+                            ui.add_space(theme::SP_SM);
+                            if ui.add(icons::button(ic::FIT, "Fit model map to view")).clicked() {
+                                d.canvas.fit_request = true;
+                            }
+                        });
+                    }
+                    PrefsTab::Shortcuts => {
+                        egui::ScrollArea::vertical().id_salt("prefs_shortcuts").show(ui, |ui| {
+                            ui.heading("Keyboard Shortcuts");
+                            ui.add_space(theme::SP_SM);
+                            let rows: [(&str, String); 20] = [
+                                ("Command Palette / Quick Insert", format!("{m}K")),
+                                ("New model tab", format!("{m}N")),
+                                ("Open model…", format!("{m}O")),
+                                ("Save", format!("{m}S")),
+                                ("Save as…", format!("{m}⇧S")),
+                                ("Close tab", format!("{m}W")),
+                                ("Next / Previous tab", "Ctrl+Tab / Ctrl+⇧Tab".into()),
+                                ("Undo / Redo", format!("{m}Z / {m}⇧Z or {m}Y")),
+                                ("Run active study", "F5".into()),
+                                ("Switch view (Map / Cases / Run / Results)", format!("{m}1 … {m}4")),
+                                ("Search Model Tree", format!("{m}F")),
+                                ("Fit Model Map to view", "F".into()),
+                                ("Copy selected component(s)", format!("{m}C")),
+                                ("Paste copied component(s)", format!("{m}V")),
+                                ("Duplicate selected component(s)", format!("{m}D")),
+                                ("Group selection into subassembly", format!("{m}G")),
+                                ("Select all components on map", format!("{m}A")),
+                                ("Delete selected item(s)", "Delete / Backspace".into()),
+                                ("Cancel placement / clear selection", "Esc".into()),
+                                ("Bypass snap while dragging", "Hold Alt".into()),
+                            ];
+                            egui::Grid::new("prefs_shortcuts_grid")
+                                .num_columns(2)
+                                .striped(true)
+                                .spacing([24.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Action").strong());
+                                    ui.label(RichText::new("Shortcut").strong());
+                                    ui.end_row();
+                                    for (act, key) in rows {
+                                        ui.label(act);
+                                        ui.label(RichText::new(key).monospace());
+                                        ui.end_row();
                                     }
                                 });
                         });
-                        ui.add_space(theme::SP_SM);
-                        if ui.add(icons::button(ic::FIT, "Fit model map to view")).clicked() {
-                            d.canvas.fit_request = true;
-                        }
-                    });
-                }
-                PrefsTab::Shortcuts => {
-                    egui::ScrollArea::vertical().id_salt("prefs_shortcuts").show(ui, |ui| {
-                        ui.heading("Keyboard Shortcuts");
-                        ui.add_space(theme::SP_SM);
-                        let rows: [(&str, String); 20] = [
-                            ("Command Palette / Quick Insert", format!("{m}K")),
-                            ("New model tab", format!("{m}N")),
-                            ("Open model…", format!("{m}O")),
-                            ("Save", format!("{m}S")),
-                            ("Save as…", format!("{m}⇧S")),
-                            ("Close tab", format!("{m}W")),
-                            ("Next / Previous tab", "Ctrl+Tab / Ctrl+⇧Tab".into()),
-                            ("Undo / Redo", format!("{m}Z / {m}⇧Z or {m}Y")),
-                            ("Run active study", "F5".into()),
-                            ("Switch view (Map / Cases / Run / Results)", format!("{m}1 … {m}4")),
-                            ("Search Model Tree", format!("{m}F")),
-                            ("Fit Model Map to view", "F".into()),
-                            ("Copy selected component(s)", format!("{m}C")),
-                            ("Paste copied component(s)", format!("{m}V")),
-                            ("Duplicate selected component(s)", format!("{m}D")),
-                            ("Group selection into subassembly", format!("{m}G")),
-                            ("Select all components on map", format!("{m}A")),
-                            ("Delete selected item(s)", "Delete / Backspace".into()),
-                            ("Cancel placement / clear selection", "Esc".into()),
-                            ("Bypass snap while dragging", "Hold Alt".into()),
-                        ];
-                        egui::Grid::new("prefs_shortcuts_grid").num_columns(2).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Action").strong());
-                            ui.label(RichText::new("Shortcut").strong());
-                            ui.end_row();
-                            for (act, key) in rows {
-                                ui.label(act);
-                                ui.label(RichText::new(key).monospace());
-                                ui.end_row();
-                            }
-                        });
-                    });
-                }
-                PrefsTab::RemoteWorkers => {
-                    worker_status::show_contents(ui);
+                    }
+                    PrefsTab::RemoteWorkers => {
+                        worker_status::show_contents(ui);
+                    }
                 }
             });
         });
@@ -2920,13 +3070,43 @@ impl OmpApp {
             ("Tool", ic::SLIDERS, "Materials Editor", "Window".into(), Cmd::ToggleMaterials),
             ("Tool", ic::CASES, "Tables Window", "Window".into(), Cmd::ToggleTables),
             ("Tool", ic::EDIT, "PLC / Code Editor", "Window".into(), Cmd::ToggleCodeEditor),
-            ("Tool", ic::EXPORT, "Export Center (VTU / Touchstone / SPICE / FMU / glTF / HTML 3D)", "Window".into(), Cmd::OpenExport),
+            (
+                "Tool",
+                ic::EXPORT,
+                "Export Center (VTU / Touchstone / SPICE / FMU / glTF / HTML 3D)",
+                "Window".into(),
+                Cmd::OpenExport,
+            ),
             ("Tool", ic::DOT, "Action Recorder (pyomp / CLI Script)", "Window".into(), Cmd::OpenRecorder),
             ("Tool", ic::ERROR, "Diagnostics: Model Check", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::Checks)),
-            ("Tool", icons::views::LOG, "Diagnostics: Run Log", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::Messages)),
-            ("Tool", ic::CASES, "Diagnostics: All Models", "Drawer".into(), Cmd::ToggleDiagnostics(BottomTab::AllModels)),
-            ("Tool", ic::SETTINGS, "Preferences & Keyboard Shortcuts", "Window".into(), Cmd::OpenPrefs(PrefsTab::Appearance)),
-            ("Tool", ic::SLIDERS, "Remote Workers Configuration", "Preferences".into(), Cmd::OpenPrefs(PrefsTab::RemoteWorkers)),
+            (
+                "Tool",
+                icons::views::LOG,
+                "Diagnostics: Run Log",
+                "Drawer".into(),
+                Cmd::ToggleDiagnostics(BottomTab::Messages),
+            ),
+            (
+                "Tool",
+                ic::CASES,
+                "Diagnostics: All Models",
+                "Drawer".into(),
+                Cmd::ToggleDiagnostics(BottomTab::AllModels),
+            ),
+            (
+                "Tool",
+                ic::SETTINGS,
+                "Preferences & Keyboard Shortcuts",
+                "Window".into(),
+                Cmd::OpenPrefs(PrefsTab::Appearance),
+            ),
+            (
+                "Tool",
+                ic::SLIDERS,
+                "Remote Workers Configuration",
+                "Preferences".into(),
+                Cmd::OpenPrefs(PrefsTab::RemoteWorkers),
+            ),
             ("Tool", ic::ASSISTANT, "Toggle AI Assistant", "Window".into(), Cmd::ToggleAssistant),
             ("Tool", ic::BOOK, "Open Documentation", "Window".into(), Cmd::OpenManual),
             ("File", ic::PLUS, "New Model", format!("{m}N"), Cmd::NewModel),
@@ -2935,8 +3115,18 @@ impl OmpApp {
             ("File", ic::SAVE, "Save As…", format!("{m}⇧S"), Cmd::SaveAs),
         ];
         for (grp, icon, lbl, det, cmd) in builtin {
-            if q.is_empty() || lbl.to_lowercase().contains(&q) || grp.to_lowercase().contains(&q) || det.to_lowercase().contains(&q) {
-                entries.push(Entry { group: grp, icon: *icon, label: (*lbl).into(), detail: det.clone(), cmd: cmd.clone() });
+            if q.is_empty()
+                || lbl.to_lowercase().contains(&q)
+                || grp.to_lowercase().contains(&q)
+                || det.to_lowercase().contains(&q)
+            {
+                entries.push(Entry {
+                    group: grp,
+                    icon: *icon,
+                    label: (*lbl).into(),
+                    detail: det.clone(),
+                    cmd: cmd.clone(),
+                });
             }
         }
 
@@ -3045,8 +3235,11 @@ impl OmpApp {
                         let bg = if sel { Some(theme::tree_sel_bg_for(dark)) } else { None };
                         let fg = if sel { theme::tree_sel_fg(dark) } else { ui.visuals().text_color() };
                         let r = ui.add(
-                            egui::Button::selectable(sel, (icons::atom_colored(e.icon, 15.0, fg), RichText::new(&e.label).color(fg)))
-                                .fill(bg.unwrap_or(Color32::TRANSPARENT)),
+                            egui::Button::selectable(
+                                sel,
+                                (icons::atom_colored(e.icon, 15.0, fg), RichText::new(&e.label).color(fg)),
+                            )
+                            .fill(bg.unwrap_or(Color32::TRANSPARENT)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new(&e.detail).small().weak());
@@ -3087,11 +3280,8 @@ impl OmpApp {
                     if let Some(clip) = self.docs[self.active].copy_selected() {
                         let n = clip.components.len();
                         self.clipboard = Some(clip);
-                        self.docs[self.active].canvas.info = Some(if n == 1 {
-                            "Copied 1 component".into()
-                        } else {
-                            format!("Copied {n} components")
-                        });
+                        self.docs[self.active].canvas.info =
+                            Some(if n == 1 { "Copied 1 component".into() } else { format!("Copied {n} components") });
                     }
                 }
                 Cmd::PasteClipboard => {
@@ -3101,11 +3291,8 @@ impl OmpApp {
                         && self.docs[self.active].paste_clipboard(clip, None)
                     {
                         let n = clip.components.len();
-                        self.docs[self.active].canvas.info = Some(if n == 1 {
-                            "Pasted 1 component".into()
-                        } else {
-                            format!("Pasted {n} components")
-                        });
+                        self.docs[self.active].canvas.info =
+                            Some(if n == 1 { "Pasted 1 component".into() } else { format!("Pasted {n} components") });
                     }
                 }
                 Cmd::DuplicateSelected => {
@@ -3320,9 +3507,7 @@ impl OmpApp {
                 );
                 if !self.manual_filter.is_empty() {
                     let esc_clear = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    if esc_clear
-                        || icons::tool_button(ui, ic::CLOSE, 13.0, "Clear search (Esc)").clicked()
-                    {
+                    if esc_clear || icons::tool_button(ui, ic::CLOSE, 13.0, "Clear search (Esc)").clicked() {
                         self.manual_filter.clear();
                         self.manual_match = 0;
                         self.manual_page_matches = 0;
@@ -3396,14 +3581,20 @@ impl OmpApp {
                     }
                     let has_any = !matching_pages.is_empty();
                     if ui
-                        .add_enabled(has_any, egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false))
+                        .add_enabled(
+                            has_any,
+                            egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false),
+                        )
                         .on_hover_text("Previous match (Shift+Enter)")
                         .clicked()
                     {
                         step_prev = true;
                     }
                     if ui
-                        .add_enabled(has_any, egui::Button::new(icons::atom_sized(ic::CHEVRON_RIGHT, 13.0)).frame_when_inactive(false))
+                        .add_enabled(
+                            has_any,
+                            egui::Button::new(icons::atom_sized(ic::CHEVRON_RIGHT, 13.0)).frame_when_inactive(false),
+                        )
                         .on_hover_text("Next match (Enter)")
                         .clicked()
                     {
@@ -3464,7 +3655,11 @@ impl OmpApp {
                         "No matches".to_string()
                     } else if self.manual_page_matches > 0 {
                         let cur_m = self.manual_match.min(self.manual_page_matches - 1) + 1;
-                        format!("{cur_m}/{} on page · {n_pages} matching {}", self.manual_page_matches, if n_pages == 1 { "page" } else { "pages" })
+                        format!(
+                            "{cur_m}/{} on page · {n_pages} matching {}",
+                            self.manual_page_matches,
+                            if n_pages == 1 { "page" } else { "pages" }
+                        )
                     } else {
                         format!("{n_pages} matching {}", if n_pages == 1 { "page" } else { "pages" })
                     };
@@ -3479,11 +3674,8 @@ impl OmpApp {
                         ui.label(RichText::new("Manual").strong());
                         for &(i, hits) in &matching_sections {
                             let title = sections[i].0;
-                            let label = if !q.is_empty() && hits > 0 {
-                                format!("{title} ({hits})")
-                            } else {
-                                title.to_string()
-                            };
+                            let label =
+                                if !q.is_empty() && hits > 0 { format!("{title} ({hits})") } else { title.to_string() };
                             if ui.selectable_label(comp.is_none() && sec == i, label).clicked() {
                                 sec = i;
                                 comp = None;
@@ -3500,15 +3692,26 @@ impl OmpApp {
                         for (gname, shown) in &matching_groups {
                             let id = egui::Id::unique(("man_phys_group", *gname));
                             // `reveal` is taken once, so a link unfolds the group in one frame and the user can fold it again
-                            let revealed = reveal.as_ref().is_some_and(|k| shown.iter().any(|i| lib[*i].kind == k.as_str()));
-                            let mut h = egui::CollapsingHeader::new(RichText::new(format!("{gname} ({})", shown.len())).strong()).id_salt(id).default_open(false);
+                            let revealed =
+                                reveal.as_ref().is_some_and(|k| shown.iter().any(|i| lib[*i].kind == k.as_str()));
+                            let mut h = egui::CollapsingHeader::new(
+                                RichText::new(format!("{gname} ({})", shown.len())).strong(),
+                            )
+                            .id_salt(id)
+                            .default_open(false);
                             if !q.is_empty() || revealed {
                                 h = h.open(Some(true));
                             }
                             h.show(ui, |ui| {
                                 for i in shown {
                                     let d = &lib[*i];
-                                    if ui.selectable_label(comp == Some(d.kind), (icons::atom(icons::kind(d.kind)), d.name)).clicked() {
+                                    if ui
+                                        .selectable_label(
+                                            comp == Some(d.kind),
+                                            (icons::atom(icons::kind(d.kind)), d.name),
+                                        )
+                                        .clicked()
+                                    {
                                         comp = Some(d.kind);
                                         self.manual_match = 0;
                                         self.manual_scroll_to_match = !q.is_empty();
@@ -3564,7 +3767,8 @@ impl OmpApp {
     }
 
     fn screenshot_step(&mut self, ctx: &egui::Context) {
-        let running = self.docs.iter().any(|d| d.running() || d.rt_running() || d.saving() || d.preview_rx.is_some()) || self.autorun;
+        let running = self.docs.iter().any(|d| d.running() || d.rt_running() || d.saving() || d.preview_rx.is_some())
+            || self.autorun;
         let Some((path, frames)) = &mut self.shot else { return };
         if *frames == u32::MAX {
             if !std::path::Path::new(path.as_str()).exists() {
@@ -3690,9 +3894,20 @@ impl eframe::App for OmpApp {
             let df = d.dirty();
             d.dirty_flag = df;
         }
-        if !self.home && self.docs[self.active].view == View::Realtime && self.docs[self.active].rt_running() && !self.docs[self.active].rt.paused {
+        if !self.home
+            && self.docs[self.active].view == View::Realtime
+            && self.docs[self.active].rt_running()
+            && !self.docs[self.active].rt.paused
+        {
             ctx.request_repaint();
-        } else if self.docs.iter().enumerate().any(|(i, d)| d.running() || d.rt_running() || d.saving() || d.preview_rx.is_some() || (i == self.active && (d.changed_at.is_some() || (self.show_geom_editor && d.geom_editor.has_active_job())))) {
+        } else if self.docs.iter().enumerate().any(|(i, d)| {
+            d.running()
+                || d.rt_running()
+                || d.saving()
+                || d.preview_rx.is_some()
+                || (i == self.active
+                    && (d.changed_at.is_some() || (self.show_geom_editor && d.geom_editor.has_active_job())))
+        }) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.handle_keys(&ctx);
@@ -3726,17 +3941,36 @@ impl eframe::App for OmpApp {
                 } else {
                     self.unseen_err_msgs = 0;
                 }
-                if (self.msgs_open && matches!(self.bottom, BottomTab::Messages | BottomTab::AllModels)) || nerr_msgs == 0 {
+                if (self.msgs_open && matches!(self.bottom, BottomTab::Messages | BottomTab::AllModels))
+                    || nerr_msgs == 0
+                {
                     self.unseen_err_msgs = 0;
                 }
                 d.canvas.props_decided = false;
                 self.msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
             }
             self.view_bar(ui);
-            let modal_open = self.pending.is_some() || self.doc_kind.is_some() || self.cmd_palette_open || self.robot_import.is_some();
+            let modal_open = self.pending.is_some()
+                || self.doc_kind.is_some()
+                || self.cmd_palette_open
+                || self.robot_import.is_some();
             let mut rt_launch = false;
             let mut req_run: Option<doc::RunKind> = None;
-            let OmpApp { docs, active, lib_filter, lib_open, lib_physics, bottom, doc_kind, new_param, msgs_open, unseen_err_msgs, show_geom_editor, clipboard, .. } = self;
+            let OmpApp {
+                docs,
+                active,
+                lib_filter,
+                lib_open,
+                lib_physics,
+                bottom,
+                doc_kind,
+                new_param,
+                msgs_open,
+                unseen_err_msgs,
+                show_geom_editor,
+                clipboard,
+                ..
+            } = self;
             // Persistent collapsible bottom Diagnostics & Console drawer (minimized to a slim bar by default)
             if *msgs_open {
                 let max_h = (ctx.content_rect().height() * 0.45).max(160.0);
@@ -3952,14 +4186,12 @@ impl eframe::App for OmpApp {
                         }
                     });
                 }
-                View::Realtime => {
-                    match d.rt.show(ui, modal_open) {
-                        realtime_view::RtUiAction::None => {}
-                        realtime_view::RtUiAction::LaunchRequested => rt_launch = true,
-                        realtime_view::RtUiAction::StopRequested { save } => d.stop_realtime(save),
-                        realtime_view::RtUiAction::SaveResults => d.save_realtime_results(),
-                    }
-                }
+                View::Realtime => match d.rt.show(ui, modal_open) {
+                    realtime_view::RtUiAction::None => {}
+                    realtime_view::RtUiAction::LaunchRequested => rt_launch = true,
+                    realtime_view::RtUiAction::StopRequested { save } => d.stop_realtime(save),
+                    realtime_view::RtUiAction::SaveResults => d.save_realtime_results(),
+                },
             }
             d.track_history(&ctx);
             if rt_launch {
@@ -3972,14 +4204,15 @@ impl eframe::App for OmpApp {
         // Windows of their own (native OS windows where the backend allows, or embedded windows)
         // and modals: called after main panels + map overlays so embedded windows open cleanly on top.
         if !self.home {
-            if !self.show_geom_editor
-                && geom_editor::poll_background_watch(&ctx, &mut self.docs[self.active])
-            {
+            if !self.show_geom_editor && geom_editor::poll_background_watch(&ctx, &mut self.docs[self.active]) {
                 self.docs[self.active].commit();
             }
             geom_editor::geom_editor_window(&ctx, &mut self.docs[self.active], &mut self.show_geom_editor);
             Self::preview_window(&ctx, &mut self.docs[self.active], &mut self.show_preview);
-            materials_editor::set_model_dir(&ctx, self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+            materials_editor::set_model_dir(
+                &ctx,
+                self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()),
+            );
             let (mat_changed, tbl_changed, code_changed) = {
                 let project = &mut self.docs[self.active].project;
                 (
@@ -3993,7 +4226,8 @@ impl eframe::App for OmpApp {
             }
             {
                 let d = &mut self.docs[self.active];
-                let open_rec = export_menu::show(&ctx, &d.project, &d.results, d.path.as_deref(), d.recorder.actions.len());
+                let open_rec =
+                    export_menu::show(&ctx, &d.project, &d.results, d.path.as_deref(), d.recorder.actions.len());
                 if open_rec {
                     self.show_script_window = true;
                 }
@@ -4047,29 +4281,42 @@ impl eframe::App for OmpApp {
 fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas: &mut Canvas) -> bool {
     let mut changed = false;
     let Some(c) = project.connections.get(i).cloned() else { return false };
-    let (name_a, name_b) = (project.comp(c.a.comp).map(|c| c.name.clone()).unwrap_or_default(), project.comp(c.b.comp).map(|c| c.name.clone()).unwrap_or_default());
+    let (name_a, name_b) = (
+        project.comp(c.a.comp).map(|c| c.name.clone()).unwrap_or_default(),
+        project.comp(c.b.comp).map(|c| c.name.clone()).unwrap_or_default(),
+    );
     ui.label(RichText::new(format!("{name_a} ↔ {name_b}")).weak());
     ui.add_space(6.0);
     // candidate interfaces for each end, with the other end fixed (excluding this connection)
     let mut others = project.clone();
     others.connections.remove(i);
-    let opts_a: Vec<String> = omp::validate::interface_pairs(&others, c.a.comp, None, c.b.comp, Some(&c.b.interface)).into_iter().map(|x| x.0).collect();
-    let opts_b: Vec<String> = omp::validate::interface_pairs(&others, c.a.comp, Some(&c.a.interface), c.b.comp, None).into_iter().map(|x| x.1).collect();
+    let opts_a: Vec<String> = omp::validate::interface_pairs(&others, c.a.comp, None, c.b.comp, Some(&c.b.interface))
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
+    let opts_b: Vec<String> = omp::validate::interface_pairs(&others, c.a.comp, Some(&c.a.interface), c.b.comp, None)
+        .into_iter()
+        .map(|x| x.1)
+        .collect();
     egui::Grid::new("conn_interfaces").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        for (end, cname, interface, opts) in [(0, &name_a, c.a.interface.clone(), opts_a), (1, &name_b, c.b.interface.clone(), opts_b)] {
+        for (end, cname, interface, opts) in
+            [(0, &name_a, c.a.interface.clone(), opts_a), (1, &name_b, c.b.interface.clone(), opts_b)]
+        {
             ui.label(format!("{cname} interface"));
             let mut sel = interface.clone();
-            egui::ComboBox::from_id_salt(("conn_interface", end)).selected_text(sel.clone()).show_ui(ui, |ui| {
-                let mut all = opts.clone();
-                if !all.contains(&interface) {
-                    all.insert(0, interface.clone());
-                }
-                for o in all {
-                    ui.selectable_value(&mut sel, o.clone(), o);
-                }
-            })
-            .response
-            .on_hover_text("Only interfaces that can be wired to the other end are listed");
+            egui::ComboBox::from_id_salt(("conn_interface", end))
+                .selected_text(sel.clone())
+                .show_ui(ui, |ui| {
+                    let mut all = opts.clone();
+                    if !all.contains(&interface) {
+                        all.insert(0, interface.clone());
+                    }
+                    for o in all {
+                        ui.selectable_value(&mut sel, o.clone(), o);
+                    }
+                })
+                .response
+                .on_hover_text("Only interfaces that can be wired to the other end are listed");
             if sel != interface {
                 let cn = &mut project.connections[i];
                 if end == 0 {
@@ -4093,14 +4340,23 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
     if !cn.auto_sides {
         let mut at_interfaces = cn.ends.is_none();
         if ui.checkbox(&mut at_interfaces, "Attach at the interfaces").changed() {
-            cn.ends = if at_interfaces { None } else { Some([omp::model::InterfacePlace { side: Side::Right, order: 0.5 }, omp::model::InterfacePlace { side: Side::Left, order: 0.5 }]) };
+            cn.ends = if at_interfaces {
+                None
+            } else {
+                Some([
+                    omp::model::InterfacePlace { side: Side::Right, order: 0.5 },
+                    omp::model::InterfacePlace { side: Side::Left, order: 0.5 },
+                ])
+            };
             changed = true;
         }
         if let Some(ends) = cn.ends.as_mut() {
             for (k, e) in ends.iter_mut().enumerate() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if k == 0 { "Side at A" } else { "Side at B" });
-                    for (sd, lbl) in [(Side::Left, "Left"), (Side::Right, "Right"), (Side::Top, "Top"), (Side::Bottom, "Bottom")] {
+                    for (sd, lbl) in
+                        [(Side::Left, "Left"), (Side::Right, "Right"), (Side::Top, "Top"), (Side::Bottom, "Bottom")]
+                    {
                         if ui.selectable_label(e.side == sd, lbl).clicked() {
                             e.side = sd;
                             e.order = 0.5;
@@ -4111,11 +4367,8 @@ fn connection_editor(ui: &mut egui::Ui, project: &mut Project, i: usize, canvas:
             }
         }
     }
-    let free_note = if cn.free_segs.is_empty() {
-        String::new()
-    } else {
-        format!(", {} free-angle segment(s)", cn.free_segs.len())
-    };
+    let free_note =
+        if cn.free_segs.is_empty() { String::new() } else { format!(", {} free-angle segment(s)", cn.free_segs.len()) };
     ui.label(RichText::new(format!("{} bend point(s){free_note} — drag H/V segments in default mode, or use Edit connections to add/move points and toggle free angles", cn.pts.len())).small().weak());
     let mut delete = false;
     ui.horizontal_wrapped(|ui| {
@@ -4148,11 +4401,7 @@ fn sanitize_export_slug(name: &str) -> String {
     while slug.ends_with('_') {
         slug.pop();
     }
-    if slug.is_empty() {
-        "topopt".to_string()
-    } else {
-        slug
-    }
+    if slug.is_empty() { "topopt".to_string() } else { slug }
 }
 
 fn snapshot_bbox_2d(snap: &omp::topopt::TopologySnapshot) -> ([f64; 2], [f64; 2]) {
@@ -4164,10 +4413,7 @@ fn snapshot_bbox_2d(snap: &omp::topopt::TopologySnapshot) -> ([f64; 2], [f64; 2]
         && (b[0] - a[0]).abs() > 1e-12
         && (b[1] - a[1]).abs() > 1e-12
     {
-        (
-            [a[0].min(b[0]), a[1].min(b[1])],
-            [a[0].max(b[0]), a[1].max(b[1])],
-        )
+        ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])])
     } else {
         ([0.0, 0.0], [1.0, 1.0])
     }
@@ -4184,21 +4430,11 @@ fn snapshot_extract_2d_layers(
     if !snap.contours.is_empty() {
         for poly in &snap.contours {
             if poly.pts.len() >= 2 {
-                let key = if poly.region.trim().is_empty() {
-                    "contour".to_string()
-                } else {
-                    poly.region.clone()
-                };
-                layers.entry(key).or_default().push(Contour2D {
-                    points: poly.pts.clone(),
-                    closed: poly.closed,
-                });
+                let key = if poly.region.trim().is_empty() { "contour".to_string() } else { poly.region.clone() };
+                layers.entry(key).or_default().push(Contour2D { points: poly.pts.clone(), closed: poly.closed });
             }
         }
-    } else if snap.grid_nx >= 2
-        && snap.grid_ny >= 2
-        && snap.primary_field.len() == snap.grid_nx * snap.grid_ny
-    {
+    } else if snap.grid_nx >= 2 && snap.grid_ny >= 2 && snap.primary_field.len() == snap.grid_nx * snap.grid_ny {
         let nx = snap.grid_nx;
         let ny = snap.grid_ny;
         let (bmin, bmax) = snapshot_bbox_2d(snap);
@@ -4223,15 +4459,7 @@ fn snapshot_extract_2d_layers(
         } else {
             0.5 * (lo + hi)
         };
-        let grid_sdf = Implicit2D::DensityGrid2D {
-            origin: bmin,
-            dx,
-            dy,
-            nx,
-            ny,
-            rho: rho_col,
-            iso,
-        };
+        let grid_sdf = Implicit2D::DensityGrid2D { origin: bmin, dx, dy, nx, ny, rho: rho_col, iso };
         let extracted = extract_contours_2d(
             &grid_sdf,
             [bmin, bmax],
@@ -4260,14 +4488,14 @@ fn handle_topopt_action(
     action: topopt_view::TopOptViewAction,
 ) -> (bool, String, bool) {
     use omp::geom::export_implicit::{
-        Contour2D, ThreeMfUnit, export_3mf_zip_bytes, export_dxf_multi_2d, export_glb_3d,
-        export_stl_binary_3d, export_vtu_scalar_field_2d,
+        Contour2D, ThreeMfUnit, export_3mf_zip_bytes, export_dxf_multi_2d, export_glb_3d, export_stl_binary_3d,
+        export_vtu_scalar_field_2d,
     };
     use omp::geom::implicit::Implicit2D;
     use omp::topopt::{
-        CachedStatorMotorHarness, GearboxHousingTopOpt, MotorHarnessOptions, MotorParamMode,
-        MotorTopOptSpec, export_contours_2d_to_step, gearbox_params_to_solidcraft_host,
-        promote_snapshot_to_assembly, snapshot_to_surface_mesh_3d,
+        CachedStatorMotorHarness, GearboxHousingTopOpt, MotorHarnessOptions, MotorParamMode, MotorTopOptSpec,
+        export_contours_2d_to_step, gearbox_params_to_solidcraft_host, promote_snapshot_to_assembly,
+        snapshot_to_surface_mesh_3d,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -4276,36 +4504,19 @@ fn handle_topopt_action(
         .and_then(|r| r.topopt.as_ref())
         .or_else(|| results.iter().find_map(|r| r.topopt.as_ref()))
     else {
-        return (
-            true,
-            "No topology optimization study is active.".to_string(),
-            false,
-        );
+        return (true, "No topology optimization study is active.".to_string(), false);
     };
 
-    let out_dir = model_path
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(std::env::temp_dir);
+    let out_dir = model_path.and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
     let slug = sanitize_export_slug(&study.problem_name);
 
     match action {
         topopt_view::TopOptViewAction::ExportStep(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("STEP export failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("STEP export failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "STEP export failed: Candidate #{} has no geometry snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("STEP export failed: Candidate #{} has no geometry snapshot.", cand.id), false);
             };
             let part_name = format!("{slug}_cand{}", cand.id);
             let path = out_dir.join(format!("{part_name}.step"));
@@ -4320,19 +4531,12 @@ fn handle_topopt_action(
                         Ok(_) => {
                             return (
                                 false,
-                                format!(
-                                    "Exported parametric 3D B-Rep STEP ('{part_name}') to {}",
-                                    path.display()
-                                ),
+                                format!("Exported parametric 3D B-Rep STEP ('{part_name}') to {}", path.display()),
                                 false,
                             );
                         }
                         Err(e) => {
-                            return (
-                                true,
-                                format!("STEP export failed ({}): {e}", path.display()),
-                                false,
-                            );
+                            return (true, format!("STEP export failed ({}): {e}", path.display()), false);
                         }
                     },
                     Err(e) => {
@@ -4374,10 +4578,7 @@ fn handle_topopt_action(
                 (layers.into_values().flatten().collect::<Vec<Contour2D>>(), "")
             };
             if !export_contours.is_empty() {
-                let thickness_m = snap
-                    .extrusion_thickness_m
-                    .filter(|t| t.is_finite() && *t > 1e-6)
-                    .unwrap_or(0.010);
+                let thickness_m = snap.extrusion_thickness_m.filter(|t| t.is_finite() && *t > 1e-6).unwrap_or(0.010);
                 match export_contours_2d_to_step(&export_contours, thickness_m, &part_name, &path) {
                     Ok(saved_path) => (
                         false,
@@ -4388,11 +4589,7 @@ fn handle_topopt_action(
                         ),
                         false,
                     ),
-                    Err(e) => (
-                        true,
-                        format!("STEP export failed ({}): {e}", path.display()),
-                        false,
-                    ),
+                    Err(e) => (true, format!("STEP export failed ({}): {e}", path.display()), false),
                 }
             } else {
                 (
@@ -4407,21 +4604,10 @@ fn handle_topopt_action(
         }
         topopt_view::TopOptViewAction::ExportDxf(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("DXF export failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("DXF export failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "DXF export failed: Candidate #{} has no geometry snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("DXF export failed: Candidate #{} has no geometry snapshot.", cand.id), false);
             };
 
             let layers = snapshot_extract_2d_layers(snap);
@@ -4436,10 +4622,8 @@ fn handle_topopt_action(
                 );
             }
 
-            let layer_refs: Vec<(&str, &[Contour2D])> = layers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_slice()))
-                .collect();
+            let layer_refs: Vec<(&str, &[Contour2D])> =
+                layers.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
             let n_polys: usize = layers.values().map(Vec::len).sum();
             // Export in millimeters ($INSUNITS = 4, scale = 1000.0) for standard CAD/CAM import.
             let dxf = export_dxf_multi_2d(&layer_refs, 1000.0, 4);
@@ -4454,30 +4638,15 @@ fn handle_topopt_action(
                     ),
                     false,
                 ),
-                Err(e) => (
-                    true,
-                    format!("DXF export failed ({}): {e}", path.display()),
-                    false,
-                ),
+                Err(e) => (true, format!("DXF export failed ({}): {e}", path.display()), false),
             }
         }
         topopt_view::TopOptViewAction::ExportStl(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("STL export failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("STL export failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "STL export failed: Candidate #{} has no geometry snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("STL export failed: Candidate #{} has no geometry snapshot.", cand.id), false);
             };
             let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) else {
                 return (
@@ -4491,11 +4660,7 @@ fn handle_topopt_action(
             };
             let header = format!("OpenMultiPhysics {slug} cand{}", cand.id);
             let stl_bytes = export_stl_binary_3d(&mesh3d, &header);
-            let wt = if mesh3d.is_watertight_manifold() {
-                "watertight"
-            } else {
-                "open"
-            };
+            let wt = if mesh3d.is_watertight_manifold() { "watertight" } else { "open" };
             let path = out_dir.join(format!("{slug}_cand{}.stl", cand.id));
             match std::fs::write(&path, stl_bytes) {
                 Ok(()) => (
@@ -4508,30 +4673,15 @@ fn handle_topopt_action(
                     ),
                     false,
                 ),
-                Err(e) => (
-                    true,
-                    format!("STL export failed ({}): {e}", path.display()),
-                    false,
-                ),
+                Err(e) => (true, format!("STL export failed ({}): {e}", path.display()), false),
             }
         }
         topopt_view::TopOptViewAction::Export3mf(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("3MF export failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("3MF export failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "3MF export failed: Candidate #{} has no geometry snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("3MF export failed: Candidate #{} has no geometry snapshot.", cand.id), false);
             };
             let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) else {
                 return (
@@ -4558,30 +4708,15 @@ fn handle_topopt_action(
                     ),
                     false,
                 ),
-                Err(e) => (
-                    true,
-                    format!("3MF export failed ({}): {e}", path.display()),
-                    false,
-                ),
+                Err(e) => (true, format!("3MF export failed ({}): {e}", path.display()), false),
             }
         }
         topopt_view::TopOptViewAction::ExportGlb(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("GLB export failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("GLB export failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "GLB export failed: Candidate #{} has no geometry snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("GLB export failed: Candidate #{} has no geometry snapshot.", cand.id), false);
             };
             let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) else {
                 return (
@@ -4594,23 +4729,14 @@ fn handle_topopt_action(
                 );
             };
             let part_name = format!("{slug}_cand{}", cand.id);
-            let color = snap
-                .mesh_3d
-                .as_ref()
-                .map(|m| m.color)
-                .filter(|c| c[3] > 0)
-                .unwrap_or([160, 180, 200, 255]);
+            let color = snap.mesh_3d.as_ref().map(|m| m.color).filter(|c| c[3] > 0).unwrap_or([160, 180, 200, 255]);
             let vertex_scalars = snap
                 .mesh_3d
                 .as_ref()
                 .map(|m| m.vertex_scalars.as_slice())
                 .filter(|s| !s.is_empty() && s.len() == mesh3d.verts.len());
             let glb_bytes = export_glb_3d(&mesh3d, color, vertex_scalars, &part_name);
-            let scalar_note = if vertex_scalars.is_some() {
-                ", Turbo vertex scalars"
-            } else {
-                ""
-            };
+            let scalar_note = if vertex_scalars.is_some() { ", Turbo vertex scalars" } else { "" };
             let path = out_dir.join(format!("{part_name}.glb"));
             match std::fs::write(&path, &glb_bytes) {
                 Ok(()) => (
@@ -4624,40 +4750,22 @@ fn handle_topopt_action(
                     ),
                     false,
                 ),
-                Err(e) => (
-                    true,
-                    format!("GLB export failed ({}): {e}", path.display()),
-                    false,
-                ),
+                Err(e) => (true, format!("GLB export failed ({}): {e}", path.display()), false),
             }
         }
         topopt_view::TopOptViewAction::ExportVtu(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("VTU export failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("VTU export failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "VTU export failed: Candidate #{} has no field snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("VTU export failed: Candidate #{} has no field snapshot.", cand.id), false);
             };
             let nx = snap.grid_nx;
             let ny = snap.grid_ny;
             if nx < 2 || ny < 2 || snap.primary_field.len() != nx * ny {
                 return (
                     true,
-                    format!(
-                        "VTU export failed: Candidate #{} has no 2D scalar field grid.",
-                        cand.id
-                    ),
+                    format!("VTU export failed: Candidate #{} has no 2D scalar field grid.", cand.id),
                     false,
                 );
             }
@@ -4673,62 +4781,26 @@ fn handle_topopt_action(
                     rho_neg[i * ny + j] = if v.is_finite() { -v } else { 0.0 };
                 }
             }
-            let field_sdf = Implicit2D::DensityGrid2D {
-                origin: bmin,
-                dx,
-                dy,
-                nx,
-                ny,
-                rho: rho_neg,
-                iso: 0.0,
-            };
-            let field_name = if snap.primary_label.trim().is_empty() {
-                "primary_field"
-            } else {
-                snap.primary_label.trim()
-            };
-            let vtu = export_vtu_scalar_field_2d(
-                &field_sdf,
-                [bmin, bmax],
-                nx - 1,
-                ny - 1,
-                field_name,
-            );
+            let field_sdf = Implicit2D::DensityGrid2D { origin: bmin, dx, dy, nx, ny, rho: rho_neg, iso: 0.0 };
+            let field_name =
+                if snap.primary_label.trim().is_empty() { "primary_field" } else { snap.primary_label.trim() };
+            let vtu = export_vtu_scalar_field_2d(&field_sdf, [bmin, bmax], nx - 1, ny - 1, field_name);
             let path = out_dir.join(format!("{slug}_cand{}.vtu", cand.id));
             match std::fs::write(&path, vtu) {
                 Ok(()) => (
                     false,
-                    format!(
-                        "Exported VTU scalar field '{}' ({nx}x{ny}) to {}",
-                        field_name,
-                        path.display()
-                    ),
+                    format!("Exported VTU scalar field '{}' ({nx}x{ny}) to {}", field_name, path.display()),
                     false,
                 ),
-                Err(e) => (
-                    true,
-                    format!("VTU export failed ({}): {e}", path.display()),
-                    false,
-                ),
+                Err(e) => (true, format!("VTU export failed ({}): {e}", path.display()), false),
             }
         }
         topopt_view::TopOptViewAction::PromoteToCad(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("Send to CAD failed: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("Send to CAD failed: candidate index {cand_idx} out of range."), false);
             };
             let Some(snap) = cand.snapshot.as_ref() else {
-                return (
-                    true,
-                    format!(
-                        "Send to CAD failed: Candidate #{} has no geometry snapshot.",
-                        cand.id
-                    ),
-                    false,
-                );
+                return (true, format!("Send to CAD failed: Candidate #{} has no geometry snapshot.", cand.id), false);
             };
             let base_name = format!("{slug}_cand{}", cand.id);
             let mut asm_name = base_name.clone();
@@ -4745,11 +4817,8 @@ fn handle_topopt_action(
                     let vol_note = snapshot_to_surface_mesh_3d(snap)
                         .map(|m| format!(", V = {} cm³", viewkit::fmt2(m.volume().abs() * 1e6)))
                         .unwrap_or_default();
-                    let brep_note = if has_brep {
-                        "exact parametric B-Rep attached"
-                    } else {
-                        "watertight mesh solid attached"
-                    };
+                    let brep_note =
+                        if has_brep { "exact parametric B-Rep attached" } else { "watertight mesh solid attached" };
                     project.assemblies.push(asm);
                     (
                         false,
@@ -4763,21 +4832,14 @@ fn handle_topopt_action(
                 }
                 Err(e) => (
                     true,
-                    format!(
-                        "Send to CAD failed for '{}' Candidate #{}: {e}",
-                        study.problem_name, cand.id
-                    ),
+                    format!("Send to CAD failed for '{}' Candidate #{}: {e}", study.problem_name, cand.id),
                     false,
                 ),
             }
         }
         topopt_view::TopOptViewAction::RunHighFidelity(cand_idx) => {
             let Some(cand) = study.candidates.get(cand_idx) else {
-                return (
-                    true,
-                    format!("High-fidelity verification: candidate index {cand_idx} out of range."),
-                    false,
-                );
+                return (true, format!("High-fidelity verification: candidate index {cand_idx} out of range."), false);
             };
             let feas = if cand.feasible {
                 "meets optimization criteria".to_string()
@@ -4811,27 +4873,17 @@ fn handle_topopt_action(
                     )
                 });
 
-            let mut parts = vec![format!(
-                "Verified '{}' Candidate #{} ({feas})",
-                study.problem_name, cand.id
-            )];
+            let mut parts = vec![format!("Verified '{}' Candidate #{} ({feas})", study.problem_name, cand.id)];
 
             if let Some(snap) = cand.snapshot.as_ref() {
                 if let Some(mesh3d) = snapshot_to_surface_mesh_3d(snap) {
-                    let wt = if mesh3d.is_watertight_manifold() {
-                        "watertight"
-                    } else {
-                        "open"
-                    };
+                    let wt = if mesh3d.is_watertight_manifold() { "watertight" } else { "open" };
                     let vol_cm3 = mesh3d.volume().abs() * 1e6;
                     let area_cm2 = mesh3d.surface_area() * 1e4;
-                    let wall_str = omp::opt::kpi::estimate_mesh_min_wall_thickness(
-                        &mesh3d.verts,
-                        &mesh3d.tris,
-                    )
-                    .filter(|w| w.is_finite() && *w > 0.0)
-                    .map(|w| format!(", min wall = {} mm", viewkit::fmt2(w * 1e3)))
-                    .unwrap_or_default();
+                    let wall_str = omp::opt::kpi::estimate_mesh_min_wall_thickness(&mesh3d.verts, &mesh3d.tris)
+                        .filter(|w| w.is_finite() && *w > 0.0)
+                        .map(|w| format!(", min wall = {} mm", viewkit::fmt2(w * 1e3)))
+                        .unwrap_or_default();
                     parts.push(format!(
                         "3D geometry: {wt} ({} tris, V = {} cm³, A = {} cm²{wall_str})",
                         mesh3d.tris.len(),
@@ -4843,11 +4895,8 @@ fn handle_topopt_action(
                 let check_name = format!("{slug}_cand{}_verify", cand.id);
                 if let Ok((asm, meta)) = promote_snapshot_to_assembly(snap, &check_name, None) {
                     let report = omp_cad::verify_asset_physics_report(&asm, &meta);
-                    let crit = if report.meets_criteria {
-                        "meets geometry criteria"
-                    } else {
-                        "review geometry criteria"
-                    };
+                    let crit =
+                        if report.meets_criteria { "meets geometry criteria" } else { "review geometry criteria" };
                     parts.push(format!(
                         "CAD physics: mass = {} kg, interferences = {} ({crit})",
                         viewkit::fmt2(report.total_mass_kg),
@@ -4865,11 +4914,7 @@ fn handle_topopt_action(
                     MotorTopOptSpec::ev_150kw_hairpin_ipm()
                 };
                 let mode = if cand.theta.len() == 17 {
-                    MotorParamMode::BSplineVShape {
-                        nu: 4,
-                        nv: 3,
-                        theta_margin_rad: 0.04,
-                    }
+                    MotorParamMode::BSplineVShape { nu: 4, nv: 3, theta_margin_rad: 0.04 }
                 } else {
                     let n_layers = (cand.theta.len() / 11).clamp(1, 3);
                     MotorParamMode::MmvVShape { n_layers }

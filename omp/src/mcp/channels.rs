@@ -13,192 +13,310 @@ use std::sync::{Mutex, OnceLock};
 fn skipped(kind: &str) -> Option<&'static str> {
     const FE: &[&str] = &["fe_line", "fe_shell", "fe_solid", "peri_solid"];
     if kind == "cfd_domain" {
-        return Some("channels depend on enabled features (with free_surface = true: liquid mass [kg], liquid volume [m³], interface cells [-], plus extra scalar field 'fill fraction φ'; with thermal: heat content of the fluid [J], heat into the fluid [W]; with reactions: heat release rate [W], <fuel> burned [kg/s], <fuel> conversion [-], chemistry substeps; with multiple rotors: combined rotor acoustics); see component notes");
+        return Some(
+            "channels depend on enabled features (with free_surface = true: liquid mass [kg], liquid volume [m³], interface cells [-], plus extra scalar field 'fill fraction φ'; with thermal: heat content of the fluid [J], heat into the fluid [W]; with reactions: heat release rate [W], <fuel> burned [kg/s], <fuel> conversion [-], chemistry substeps; with multiple rotors: combined rotor acoustics); see component notes",
+        );
     }
     if kind == "cfd_liquid" {
-        return Some("initial VOF liquid fill region (φ = 1); produces no result channels of its own (liquid mass [kg], liquid volume [m³], interface cells [-], and fill fraction φ appear on the wired cfd_domain)");
+        return Some(
+            "initial VOF liquid fill region (φ = 1); produces no result channels of its own (liquid mass [kg], liquid volume [m³], interface cells [-], and fill fraction φ appear on the wired cfd_domain)",
+        );
     }
     if kind == "cfd_particles" {
-        return Some("channels exist after a run: active count [-], mean x/y/z [m], mean speed [m/s], mean vx/vy/vz [m/s], max speed [m/s], kinetic energy [J]");
+        return Some(
+            "channels exist after a run: active count [-], mean x/y/z [m], mean speed [m/s], mean vx/vy/vz [m/s], max speed [m/s], kinetic energy [J]",
+        );
     }
     if kind == "hyd_plunger" {
-        return Some("channels exist after a run: cam angle [deg], lift [mm], plunger speed [m/s], chamber pressure [Pa], chamber volume [mm³], port area [mm²], port flow, delivery flow, leakage [L/min], delivery per stroke [mm³], torque [N·m], hydraulic power [W]; metric: delivery per stroke");
+        return Some(
+            "channels exist after a run: cam angle [deg], lift [mm], plunger speed [m/s], chamber pressure [Pa], chamber volume [mm³], port area [mm²], port flow, delivery flow, leakage [L/min], delivery per stroke [mm³], torque [N·m], hydraulic power [W]; metric: delivery per stroke",
+        );
     }
     if kind == "hyd_injector" {
-        return Some("channels exist after a run: needle lift [µm], injection rate [mg/ms], injected mass [mg], inlet pressure, back pressure [Pa], effective flow area [mm²], stack stroke [µm], needle force on the stack [N]; metric: injected mass");
+        return Some(
+            "channels exist after a run: needle lift [µm], injection rate [mg/ms], injected mass [mg], inlet pressure, back pressure [Pa], effective flow area [mm²], stack stroke [µm], needle force on the stack [N]; metric: injected mass",
+        );
     }
     if kind == "pde_field_2d" {
-        return Some("channels exist after a run, named after the physics (Poisson / generic u, Heat T [K], Electrostatics V [V], Acoustics p [Pa]): '<sym> probe', '<sym> min', '<sym> max', '<sym> mean' (field value at the probe point and over the nodes), one flux channel per boundary group with a condition ('heat inflow <group>' [W], 'charge <group>' [C], 'inflow <group>'; integrated over the boundary and times the depth), and for Transient 'heat content (rel. 0 K)' [J] (Heat) or '∫ d_a u'; Static / Transient runs give a single sample / time series, Modal runs give metrics 'f <n>' [Hz] / 'lambda <n>' / 'decay rate <n>' [1/s] / 'time constant <n>' [s], Frequency runs 'peak response frequency' [Hz]; metrics also 'balance error (relative)' and 'DOFs'. The node field itself is not a channel (train_field_rom learns it from several cases)");
+        return Some(
+            "channels exist after a run, named after the physics (Poisson / generic u, Heat T [K], Electrostatics V [V], Acoustics p [Pa]): '<sym> probe', '<sym> min', '<sym> max', '<sym> mean' (field value at the probe point and over the nodes), one flux channel per boundary group with a condition ('heat inflow <group>' [W], 'charge <group>' [C], 'inflow <group>'; integrated over the boundary and times the depth), and for Transient 'heat content (rel. 0 K)' [J] (Heat) or '∫ d_a u'; Static / Transient runs give a single sample / time series, Modal runs give metrics 'f <n>' [Hz] / 'lambda <n>' / 'decay rate <n>' [1/s] / 'time constant <n>' [s], Frequency runs 'peak response frequency' [Hz]; metrics also 'balance error (relative)' and 'DOFs'. The node field itself is not a channel (train_field_rom learns it from several cases)",
+        );
     }
     if kind == "fvm_flow_2d" {
-        return Some("channels exist after a run (one sample for the steady SIMPLEC solve, a time series for PISO): 'u probe', 'v probe' [m/s], 'p probe' [Pa], 'speed max' [m/s], 'mass imbalance (max cell, relative)' [-]; with a turbulence model 'k probe' [m²/s²]; with energy 'T probe' [K], 'wall heat flow into the fluid' [W]; with DO radiation also 'wall radiative heat flow into the domain', 'total wall heat flow (conduction + radiation)', 'radiative heat flow in through inlets and outlets', 'net radiative emission of the medium', 'radiation power balance error' [W]; with inlet components 'inlet volume flow' [m³/s], 'inlet mass flow' [kg/s]; with inlets and outlets 'pressure drop inlet-outlet' [Pa]; with walls 'wall shear force x' / 'wall shear force y' [N]; transient also 'Courant number max' [-]. describe_component and the model decide which exist");
+        return Some(
+            "channels exist after a run (one sample for the steady SIMPLEC solve, a time series for PISO): 'u probe', 'v probe' [m/s], 'p probe' [Pa], 'speed max' [m/s], 'mass imbalance (max cell, relative)' [-]; with a turbulence model 'k probe' [m²/s²]; with energy 'T probe' [K], 'wall heat flow into the fluid' [W]; with DO radiation also 'wall radiative heat flow into the domain', 'total wall heat flow (conduction + radiation)', 'radiative heat flow in through inlets and outlets', 'net radiative emission of the medium', 'radiation power balance error' [W]; with inlet components 'inlet volume flow' [m³/s], 'inlet mass flow' [kg/s]; with inlets and outlets 'pressure drop inlet-outlet' [Pa]; with walls 'wall shear force x' / 'wall shear force y' [N]; transient also 'Courant number max' [-]. describe_component and the model decide which exist",
+        );
     }
     if kind == "fvm_twofluid_2d" {
-        return Some("channels exist after a run (time series, last value also a metric): 'dispersed volume fraction mean' / 'max' / 'at the outlet' [-], 'gas hold-up (upper half)' [-], 'dispersed outflow' [m³/s], 'liquid outflow' [m³/s], 'max |α_c + α_d − 1|' [-], 'Courant number' [-]; with wall boiling also 'wall heat' [W], 'liquid enthalpy outflow' [W], 'vapour enthalpy outflow' [W], 'energy balance residual' [W], 'outlet liquid temperature' [K], 'max wall temperature' [K], 'vapour mass outflow' [kg/s]; metrics 'cells', and for a single bubble 'terminal slip (single bubble)' [m/s], 'drift-flux hold-up (analytic)' [-], 'hold-up / drift-flux hold-up'; with boiling 'single-phase heat transfer coefficient h_c' [W/(m²·K)], 'energy balance residual max (relative to the wall heat)', 'thermodynamic equilibrium quality at the outlet', 'flow quality at the outlet', 'length to saturation (energy balance)' [m], 'onset of significant void (α > 0.01)' [m]");
+        return Some(
+            "channels exist after a run (time series, last value also a metric): 'dispersed volume fraction mean' / 'max' / 'at the outlet' [-], 'gas hold-up (upper half)' [-], 'dispersed outflow' [m³/s], 'liquid outflow' [m³/s], 'max |α_c + α_d − 1|' [-], 'Courant number' [-]; with wall boiling also 'wall heat' [W], 'liquid enthalpy outflow' [W], 'vapour enthalpy outflow' [W], 'energy balance residual' [W], 'outlet liquid temperature' [K], 'max wall temperature' [K], 'vapour mass outflow' [kg/s]; metrics 'cells', and for a single bubble 'terminal slip (single bubble)' [m/s], 'drift-flux hold-up (analytic)' [-], 'hold-up / drift-flux hold-up'; with boiling 'single-phase heat transfer coefficient h_c' [W/(m²·K)], 'energy balance residual max (relative to the wall heat)', 'thermodynamic equilibrium quality at the outlet', 'flow quality at the outlet', 'length to saturation (energy balance)' [m], 'onset of significant void (α > 0.01)' [m]",
+        );
     }
     if kind == "vibroacoustic_cavity" {
-        return Some("Modal study (on the wired FE shell / solid part): metrics 'coupled f <n>' [Hz], 'structural fraction <n>' [-], 'in vacuo f <n>' [Hz], 'cavity f <n> (rigid walls)' [Hz], 'interface coverage' [-]; curves 'coupled natural frequency' and 'in vacuo natural frequency' over the mode number. With a frequency response (probes / drive) spectra over frequency: 'SPL at probe <n>' [dB], 'pressure amplitude at probe <n>' [Pa], 'drive-point velocity amplitude' [m/s], 'power input (force)' / 'power lost in the structure' [W] (or 'source power' [W] with an acoustic source), 'power into the fluid (interface)' [W], 'power absorbed by the walls' [W] (with wall damping); metrics 'power balance error (relative)', 'peak SPL at probe 1' [dB], 'peak SPL frequency' [Hz]. No time channels");
+        return Some(
+            "Modal study (on the wired FE shell / solid part): metrics 'coupled f <n>' [Hz], 'structural fraction <n>' [-], 'in vacuo f <n>' [Hz], 'cavity f <n> (rigid walls)' [Hz], 'interface coverage' [-]; curves 'coupled natural frequency' and 'in vacuo natural frequency' over the mode number. With a frequency response (probes / drive) spectra over frequency: 'SPL at probe <n>' [dB], 'pressure amplitude at probe <n>' [Pa], 'drive-point velocity amplitude' [m/s], 'power input (force)' / 'power lost in the structure' [W] (or 'source power' [W] with an acoustic source), 'power into the fluid (interface)' [W], 'power absorbed by the walls' [W] (with wall damping); metrics 'power balance error (relative)', 'peak SPL at probe 1' [dB], 'peak SPL frequency' [Hz]. No time channels",
+        );
     }
     if kind == "solid_elastic_2d" {
-        return Some("Static study: channels (one sample) and metrics 'peak stress σ_xx (global)' [Pa], 'K_t (global)' [-], 'strain energy (quarter)' [J], with a submodel also '... (submodel)'; metrics 'K_t Heywood (finite width)', 'K_t deviation from Heywood (global)', curves of the stress around the hole. Modal study (ring sector, cyclic symmetry): metrics 'f k=<k> mode <m>' [Hz], 'thin-ring bending f k=<k>', 'deviation from ring theory k=<k>', curves 'frequency of mode <m> per harmonic index'. Node fields (displacement, stress, von Mises) are in the field viewer, not channels. Self-contained: needs no other component and no Chrono system");
+        return Some(
+            "Static study: channels (one sample) and metrics 'peak stress σ_xx (global)' [Pa], 'K_t (global)' [-], 'strain energy (quarter)' [J], with a submodel also '... (submodel)'; metrics 'K_t Heywood (finite width)', 'K_t deviation from Heywood (global)', curves of the stress around the hole. Modal study (ring sector, cyclic symmetry): metrics 'f k=<k> mode <m>' [Hz], 'thin-ring bending f k=<k>', 'deviation from ring theory k=<k>', curves 'frequency of mode <m> per harmonic index'. Node fields (displacement, stress, von Mises) are in the field viewer, not channels. Self-contained: needs no other component and no Chrono system",
+        );
     }
     if kind == "solid_contact_2d" {
-        return Some("Static study, channels (one sample, also metrics): Hertz cylinder 'contact force' [N], 'peak contact pressure' [Pa], 'contact half-width (last active node)' [m]; frictional contact 'normal contact force N' [N], 'tangential contact force T' [N], 'T / N' [-], 'slipping nodes' [-]; with the thermal option 'frictional power Q' [W], 'heat out through the block top' / 'heat out through the base bottom' [W], 'max interface temperature (body 1)' / '(body 2)' [K]. Node fields (pressure, temperature) are field-viewer data. Self-contained");
+        return Some(
+            "Static study, channels (one sample, also metrics): Hertz cylinder 'contact force' [N], 'peak contact pressure' [Pa], 'contact half-width (last active node)' [m]; frictional contact 'normal contact force N' [N], 'tangential contact force T' [N], 'T / N' [-], 'slipping nodes' [-]; with the thermal option 'frictional power Q' [W], 'heat out through the block top' / 'heat out through the base bottom' [W], 'max interface temperature (body 1)' / '(body 2)' [K]. Node fields (pressure, temperature) are field-viewer data. Self-contained",
+        );
     }
     if kind == "solid_crack_2d" {
-        return Some("Static study, channels (one sample, also metrics): 'K_I (interaction integral)', 'K_II (interaction integral)', 'K from J' [Pa·√m], 'J integral' [J/m²]; metrics 'K_I domain <n>', 'J domain <n>', 'K_I Tada handbook', 'K_I deviation from Tada', 'K_J deviation from Tada', 'domain dependence of K_I (max − min) / mean'; curve 'crack opening 2v'. Self-contained");
+        return Some(
+            "Static study, channels (one sample, also metrics): 'K_I (interaction integral)', 'K_II (interaction integral)', 'K from J' [Pa·√m], 'J integral' [J/m²]; metrics 'K_I domain <n>', 'J domain <n>', 'K_I Tada handbook', 'K_I deviation from Tada', 'K_J deviation from Tada', 'domain dependence of K_I (max − min) / mean'; curve 'crack opening 2v'. Self-contained",
+        );
     }
     if kind == "solid_cohesive_2d" {
-        return Some("Static study (displacement-controlled crack growth), channels (one sample, also metrics): 'peak load' [N], 'initial compliance' [m/N], 'final crack length' [m], 'dissipated energy' [J]; metrics 'LEFM peak load (beam theory)', 'peak load deviation from LEFM', 'beam-theory compliance', 'G_c b Δa', 'snap-back depth ...', 'converged steps', 'Newton iterations'; curves 'load-displacement (<label>)', 'crack length', 'dissipated energy', 'LEFM beam theory', 'interface damage (final)'. Self-contained");
+        return Some(
+            "Static study (displacement-controlled crack growth), channels (one sample, also metrics): 'peak load' [N], 'initial compliance' [m/N], 'final crack length' [m], 'dissipated energy' [J]; metrics 'LEFM peak load (beam theory)', 'peak load deviation from LEFM', 'beam-theory compliance', 'G_c b Δa', 'snap-back depth ...', 'converged steps', 'Newton iterations'; curves 'load-displacement (<label>)', 'crack length', 'dissipated energy', 'LEFM beam theory', 'interface damage (final)'. Self-contained",
+        );
     }
     if kind == "solid_rve" {
-        return Some("Static study, homogenization: channels (one sample, also metrics) 'E1' / 'E2' / 'E3', 'G23' / 'G13' / 'G12' [Pa], 'ν12' / 'ν13' / 'ν23' [-], 'volume fraction (voxels)' [-]; the phase mid-section is a field. Self-contained");
+        return Some(
+            "Static study, homogenization: channels (one sample, also metrics) 'E1' / 'E2' / 'E3', 'G23' / 'G13' / 'G12' [Pa], 'ν12' / 'ν13' / 'ν23' [-], 'volume fraction (voxels)' [-]; the phase mid-section is a field. Self-contained",
+        );
     }
     if kind == "solid_drape" {
-        return Some("Static study, channels (one sample, also metrics): 'draped nodes' [-], 'covered surface fraction' [-]; node fields 'shear angle γ' [deg], 'warp angle' [deg], 'ply thickness factor' [-], 'A11 of the draped layup' [N/m] are in the field viewer. Self-contained");
+        return Some(
+            "Static study, channels (one sample, also metrics): 'draped nodes' [-], 'covered surface fraction' [-]; node fields 'shear angle γ' [deg], 'warp angle' [deg], 'ply thickness factor' [-], 'A11 of the draped layup' [N/m] are in the field viewer. Self-contained",
+        );
     }
     if kind == "solid_cure" {
-        return Some("Transient study (cure cycle), channels [unit]: 'degree of cure α' [-], 'cure rate dα/dt' [1/s], 'temperature' [K], 'glass transition Tg' [K], 'resin modulus (CHILE)' [Pa], 'chemical shrinkage strain' [-]; metrics 'final degree of cure', 'final Tg', 'final resin modulus', 'final shrinkage strain', 'peak cure rate', 'time of the peak cure rate', 'gel time (α = α_gel)', 'vitrification time (Tg = T)', 'adiabatic temperature rise' and checks against closed forms; curves 'Tg versus degree of cure', 'cure rate versus degree of cure'. Self-contained");
+        return Some(
+            "Transient study (cure cycle), channels [unit]: 'degree of cure α' [-], 'cure rate dα/dt' [1/s], 'temperature' [K], 'glass transition Tg' [K], 'resin modulus (CHILE)' [Pa], 'chemical shrinkage strain' [-]; metrics 'final degree of cure', 'final Tg', 'final resin modulus', 'final shrinkage strain', 'peak cure rate', 'time of the peak cure rate', 'gel time (α = α_gel)', 'vitrification time (Tg = T)', 'adiabatic temperature rise' and checks against closed forms; curves 'Tg versus degree of cure', 'cure rate versus degree of cure'. Self-contained",
+        );
     }
     if kind == "rf_waveguide_2d" {
-        return Some("Frequency / Static study (2D rectangular waveguide Helmholtz FEM), channels (one sample): '|S11| mid-band' [dB], '|S21| mid-band' [dB], 'passivity mid-band' [-]; curves over frequency [Hz]: '|S11| (dB)' [dB], '|S21| (dB)' [dB], '|S11|^2 + |S21|^2' [-], 'arg(S21)' [deg]; metrics: 'cutoff frequency' [Hz], 'mid-band |S11|' [dB], 'mid-band |S21|' [dB], 'mid-band passivity |S11|^2+|S21|^2' [-], 'max passivity |S11|^2+|S21|^2' [-], 'analytic |S21| error (mid-band)' [-]; 2D field 'electric field E_z' [V/m] (TE) or 'magnetic field H_z' [A/m] (TM). Self-contained");
+        return Some(
+            "Frequency / Static study (2D rectangular waveguide Helmholtz FEM), channels (one sample): '|S11| mid-band' [dB], '|S21| mid-band' [dB], 'passivity mid-band' [-]; curves over frequency [Hz]: '|S11| (dB)' [dB], '|S21| (dB)' [dB], '|S11|^2 + |S21|^2' [-], 'arg(S21)' [deg]; metrics: 'cutoff frequency' [Hz], 'mid-band |S11|' [dB], 'mid-band |S21|' [dB], 'mid-band passivity |S11|^2+|S21|^2' [-], 'max passivity |S11|^2+|S21|^2' [-], 'analytic |S21| error (mid-band)' [-]; 2D field 'electric field E_z' [V/m] (TE) or 'magnetic field H_z' [A/m] (TM). Self-contained",
+        );
     }
     if kind == "topopt_simp_2d" {
-        return Some("Static study (2D plane-stress SIMP topology optimization), channels (one sample): 'final compliance' [J], 'volume fraction' [-]; curves over iteration [-]: 'compliance' [J], 'max density change' [-]; metrics: 'initial compliance' [J], 'final compliance' [J], 'compliance reduction ratio' [-], 'volume fraction' [-], 'iterations' [-], 'final max change' [-]; 2D field '2D density field' [-]");
+        return Some(
+            "Static study (2D plane-stress SIMP topology optimization), channels (one sample): 'final compliance' [J], 'volume fraction' [-]; curves over iteration [-]: 'compliance' [J], 'max density change' [-]; metrics: 'initial compliance' [J], 'final compliance' [J], 'compliance reduction ratio' [-], 'volume fraction' [-], 'iterations' [-], 'final max change' [-]; 2D field '2D density field' [-]",
+        );
     }
     if kind == "topopt_ipm_motor" {
-        return Some("Static study (cascaded 4-stage IPM rotor topology optimization): channels and metrics for magnet mass [kg], magnet reduction [%], WLTC efficiency [%], overspeed peak von Mises stress [Pa], hot demagnetization margin [-], Pareto front curves, and 2D rotor field");
+        return Some(
+            "Static study (cascaded 4-stage IPM rotor topology optimization): channels and metrics for magnet mass [kg], magnet reduction [%], WLTC efficiency [%], overspeed peak von Mises stress [Pa], hot demagnetization margin [-], Pareto front curves, and 2D rotor field",
+        );
     }
     if kind == "topopt_implicit_housing" {
-        return Some("Static study (3D implicit ribbed housing or graded TPMS panel topology optimization): channels and metrics for mass [kg], static compliance [J], peak von Mises stress [Pa], watertightness and rebuild telemetry, convergence curves, and 2D mid-plane field");
+        return Some(
+            "Static study (3D implicit ribbed housing or graded TPMS panel topology optimization): channels and metrics for mass [kg], static compliance [J], peak von Mises stress [Pa], watertightness and rebuild telemetry, convergence curves, and 2D mid-plane field",
+        );
     }
     if kind == "topopt_fluid_cht" {
-        return Some("Static study (2D Darcy-Brinkman fluid & conjugate heat transfer topology optimization): channels and metrics for pressure drop [Pa], peak heated temperature [K], dissipation reduction ratio [-], convergence curves, and 2D density/temperature/velocity fields");
+        return Some(
+            "Static study (2D Darcy-Brinkman fluid & conjugate heat transfer topology optimization): channels and metrics for pressure drop [Pa], peak heated temperature [K], dissipation reduction ratio [-], convergence curves, and 2D density/temperature/velocity fields",
+        );
     }
     if kind == "topopt_solid_adv" {
-        return Some("Static study (unstructured 2D continuum MMA structural/thermal/modal/AM-overhang topology optimization): channels and metrics for initial/final objective, volume/stress/eigenvalue constraints, convergence curves, and 2D physical density and physics fields");
+        return Some(
+            "Static study (unstructured 2D continuum MMA structural/thermal/modal/AM-overhang topology optimization): channels and metrics for initial/final objective, volume/stress/eigenvalue constraints, convergence curves, and 2D physical density and physics fields",
+        );
     }
     if kind == "topopt_solid_3d" {
-        return Some("Static study (3D continuum Hex8/Tet4/Tet10 SIMP/MMA structural, thermal, modal, buckling, and 3D AM-overhang topology optimization with SA-AMG-PCG and AP242 STEP / 3MF / VTU export): channels and metrics for initial/final compliance [J], volume fraction [-], peak von Mises stress [Pa], critical buckling load factor [-], convergence curves, and 3D density/stress fields");
+        return Some(
+            "Static study (3D continuum Hex8/Tet4/Tet10 SIMP/MMA structural, thermal, modal, buckling, and 3D AM-overhang topology optimization with SA-AMG-PCG and AP242 STEP / 3MF / VTU export): channels and metrics for initial/final compliance [J], volume fraction [-], peak von Mises stress [Pa], critical buckling load factor [-], convergence curves, and 3D density/stress fields",
+        );
     }
     if kind == "topopt_wave" {
-        return Some("Frequency / Static study (2D complex-Helmholtz UPML RF & acoustic inverse design): channels and metrics for initial/final |S21|^2, |S11|^2, acoustic transmission loss / attenuation [dB], convergence curves, and 2D permittivity/density field");
+        return Some(
+            "Frequency / Static study (2D complex-Helmholtz UPML RF & acoustic inverse design): channels and metrics for initial/final |S21|^2, |S11|^2, acoustic transmission loss / attenuation [dB], convergence curves, and 2D permittivity/density field",
+        );
     }
     if kind == "weld_process" {
-        return Some("Transient / Static study (element-birth welding thermo-mechanical solver), channels [unit]: 'T_max' [K], 'T_weld' [K], 'max_distortion' [m], 'max_vm_stress' [Pa], 'active_power' [W], plus scalar metrics 'T_max_peak' [K], 'melt_length' [m], 'path_length' [m], 'unmelted_gap' [m], 't_85' [s], 'fusion_depth' [m], 'fusion_width' [m], 'max_plastic_strain' [-], 'energy_balance_rel_err' [-], and 3D FE temperature/distortion/stress fields");
+        return Some(
+            "Transient / Static study (element-birth welding thermo-mechanical solver), channels [unit]: 'T_max' [K], 'T_weld' [K], 'max_distortion' [m], 'max_vm_stress' [Pa], 'active_power' [W], plus scalar metrics 'T_max_peak' [K], 'melt_length' [m], 'path_length' [m], 'unmelted_gap' [m], 't_85' [s], 'fusion_depth' [m], 'fusion_width' [m], 'max_plastic_strain' [-], 'energy_balance_rel_err' [-], and 3D FE temperature/distortion/stress fields",
+        );
     }
     if kind == "am_lpbf" {
-        return Some("Static study (LPBF layer-by-layer inherent-strain distortion & recoater clearance), channels and metrics: 'max_displacement' [m], 'max_vm_stress' [Pa], 'recoater_max_upward' [m], 'recoater_min_clearance' [m], 'recoater_collision_risk' [-], optional pre-distortion 'compensated_max_error' / 'compensated_rms_error' [m], curves over layer/iteration, and 3D displacement/stress fields");
+        return Some(
+            "Static study (LPBF layer-by-layer inherent-strain distortion & recoater clearance), channels and metrics: 'max_displacement' [m], 'max_vm_stress' [Pa], 'recoater_max_upward' [m], 'recoater_min_clearance' [m], 'recoater_collision_risk' [-], optional pre-distortion 'compensated_max_error' / 'compensated_rms_error' [m], curves over layer/iteration, and 3D displacement/stress fields",
+        );
     }
     if kind == "am_quench" {
-        return Some("Transient study (induction heating & martensitic quench hardening), channels [unit]: 'T_surface' [K], 'T_core' [K], 'skin_depth' [m], 'martensite_surface' [-]; scalar metrics 'delta_cold' [m], 'delta_hot' [m], 'case_depth_fM50' [m], 'case_depth_hrc50' [m], 'surface_martensite' [-], 'surface_hardness_hrc' [HRC], 'surface_hardness_hv' [HV], 'peak_surface_temp' [K], 'energy_balance_rel_err' [-]");
+        return Some(
+            "Transient study (induction heating & martensitic quench hardening), channels [unit]: 'T_surface' [K], 'T_core' [K], 'skin_depth' [m], 'martensite_surface' [-]; scalar metrics 'delta_cold' [m], 'delta_hot' [m], 'case_depth_fM50' [m], 'case_depth_hrc50' [m], 'surface_martensite' [-], 'surface_hardness_hrc' [HRC], 'surface_hardness_hv' [HV], 'peak_surface_temp' [K], 'energy_balance_rel_err' [-]",
+        );
     }
     if kind == "heat_source_moving" {
-        return Some("Transient / Static study (Goldak / Gaussian moving weld/laser heat source), channels [unit]: 'active_power' [W], 'torch_x' / 'torch_y' / 'torch_z' [m]; scalar metrics 'active_path_length' [m], 'rosenthal_t85' [s], 'eagar_tsai_melt_depth' [m], 'eagar_tsai_melt_width' [m]");
+        return Some(
+            "Transient / Static study (Goldak / Gaussian moving weld/laser heat source), channels [unit]: 'active_power' [W], 'torch_x' / 'torch_y' / 'torch_z' [m]; scalar metrics 'active_path_length' [m], 'rosenthal_t85' [s], 'eagar_tsai_melt_depth' [m], 'eagar_tsai_melt_width' [m]",
+        );
     }
     if kind == "ctl_onnx" {
-        return Some("Control signal block (ONNX / inline JSON MLP policy): channels 'out1' ... 'out8' [-] (action outputs matching configured outputs), evaluated inside the control signal graph during Transient runs");
+        return Some(
+            "Control signal block (ONNX / inline JSON MLP policy): channels 'out1' ... 'out8' [-] (action outputs matching configured outputs), evaluated inside the control signal graph during Transient runs",
+        );
     }
     if kind == "ctl_vision_measure" {
-        return Some("Calibrated camera weld & quality vision measurement block, channels [unit]: 'measured_length_mm' [mm], 'measured_width_mm' [mm], 'blob_count' [-], 'gap_count' [-], 'area_mm2' [mm²], 'pass' [-]");
+        return Some(
+            "Calibrated camera weld & quality vision measurement block, channels [unit]: 'measured_length_mm' [mm], 'measured_width_mm' [mm], 'blob_count' [-], 'gap_count' [-], 'area_mm2' [mm²], 'pass' [-]",
+        );
     }
     if kind == "ctl_lidar_localize" {
-        return Some("2D LiDAR scan-matching & EKF/odometry AMR localization block, channels [unit]: 'x_true' / 'y_true' [m], 'x_est' / 'y_est' [m], 'x_odom' / 'y_odom' [m], 'pos_err_m' [m], 'odom_err_m' [m], 'heading_err_deg' [deg], 'scan_match_rms_m' [m]; metrics 'rms_pos_err_m' [m], 'max_pos_err_m' [m]");
+        return Some(
+            "2D LiDAR scan-matching & EKF/odometry AMR localization block, channels [unit]: 'x_true' / 'y_true' [m], 'x_est' / 'y_est' [m], 'x_odom' / 'y_odom' [m], 'pos_err_m' [m], 'odom_err_m' [m], 'heading_err_deg' [deg], 'scan_match_rms_m' [m]; metrics 'rms_pos_err_m' [m], 'max_pos_err_m' [m]",
+        );
     }
     if kind == "sph_liquid" {
-        return Some("Initial SPH liquid fill region; produces no result channels of its own (active particles, liquid mass [kg], kinetic energy [J], and fluid fields appear on the wired sph_domain)");
+        return Some(
+            "Initial SPH liquid fill region; produces no result channels of its own (active particles, liquid mass [kg], kinetic energy [J], and fluid fields appear on the wired sph_domain)",
+        );
     }
     if kind == "sph_body" {
-        return Some("SPH FSI & wall heat-transfer coupling object, channels [unit]: 'fluid force x/y/z' [N], 'fluid torque x/y/z' [N·m], 'heat transfer to fluid' [W], 'wetted particles' [-]; metric 'final fluid force |F|' [N]");
+        return Some(
+            "SPH FSI & wall heat-transfer coupling object, channels [unit]: 'fluid force x/y/z' [N], 'fluid torque x/y/z' [N·m], 'heat transfer to fluid' [W], 'wetted particles' [-]; metric 'final fluid force |F|' [N]",
+        );
     }
     if kind == "sph_inlet" {
-        return Some("Continuous SPH liquid inflow emitter; produces no result channels of its own (emitted mass and active particle count appear on the wired sph_domain)");
+        return Some(
+            "Continuous SPH liquid inflow emitter; produces no result channels of its own (emitted mass and active particle count appear on the wired sph_domain)",
+        );
     }
     if kind == "sph_probe" {
-        return Some("SPH Eulerian flow probe, channels [unit]: 'velocity x/y/z' [m/s], 'speed' [m/s], 'pressure' [Pa], 'fill fraction φ' [-], and when thermal is enabled on the domain, 'temperature' [K]");
+        return Some(
+            "SPH Eulerian flow probe, channels [unit]: 'velocity x/y/z' [m/s], 'speed' [m/s], 'pressure' [Pa], 'fill fraction φ' [-], and when thermal is enabled on the domain, 'temperature' [K]",
+        );
     }
     if kind == "echem_p2d_cell" {
-        return Some("Transient study (pseudo-2D Doyle-Fuller-Newman Li-ion cell), channels (time series): 'voltage' [V], 'SOC' [-], 'heat generation' [W/m^2], 'overpotential' [V], 'cell temperature' [K], 'current density' [A/m^2]; curves: 'voltage', 'SOC', 'heat generation', 'overpotential' vs time [s] and 'voltage vs SOC' [V]; metrics: 'initial voltage' [V], 'final voltage' [V], 'final SOC' [-], 'mean heat generation' [W/m^2], 'peak overpotential' [V], 'final temperature' [K], 'applied current density' [A/m^2], 'solid lithium balance error' [-]. Self-contained");
+        return Some(
+            "Transient study (pseudo-2D Doyle-Fuller-Newman Li-ion cell), channels (time series): 'voltage' [V], 'SOC' [-], 'heat generation' [W/m^2], 'overpotential' [V], 'cell temperature' [K], 'current density' [A/m^2]; curves: 'voltage', 'SOC', 'heat generation', 'overpotential' vs time [s] and 'voltage vs SOC' [V]; metrics: 'initial voltage' [V], 'final voltage' [V], 'final SOC' [-], 'mean heat generation' [W/m^2], 'peak overpotential' [V], 'final temperature' [K], 'applied current density' [A/m^2], 'solid lithium balance error' [-]. Self-contained",
+        );
     }
     if kind == "echem_fuel_cell" {
-        return Some("Static / Sweep study (PEMFC / SOFC / PEMWE stack polarization and optional 1D flow channel), channels (one sample): 'Nernst voltage' [V], 'peak power density' [W/m^2], 'rated H2 flow' [kg/s], 'rated efficiency' [-]; curves over current density [A/m^2]: 'cell voltage' [V], 'power density' [W/m^2], 'H2 flow' [kg/s], 'stack efficiency' [-], 'stack heat generation' [W], plus '1D local current density' [A/m^2] vs axial position x/L when run_1d_channel is true; metrics: 'Nernst reversible voltage' [V], 'OCV (at j_min)' [V], 'peak power density' [W/m^2], 'peak stack power' [W], 'rated H2 flow' [kg/s], 'rated stack efficiency' [-], 'rated BoP efficiency' [-], 'rated heat generation' [W], 'electrolyte conductivity' [S/m] (plus '1D equipotential cell voltage' [V] and 'specific energy' [kWh/kg] when applicable). Self-contained");
+        return Some(
+            "Static / Sweep study (PEMFC / SOFC / PEMWE stack polarization and optional 1D flow channel), channels (one sample): 'Nernst voltage' [V], 'peak power density' [W/m^2], 'rated H2 flow' [kg/s], 'rated efficiency' [-]; curves over current density [A/m^2]: 'cell voltage' [V], 'power density' [W/m^2], 'H2 flow' [kg/s], 'stack efficiency' [-], 'stack heat generation' [W], plus '1D local current density' [A/m^2] vs axial position x/L when run_1d_channel is true; metrics: 'Nernst reversible voltage' [V], 'OCV (at j_min)' [V], 'peak power density' [W/m^2], 'peak stack power' [W], 'rated H2 flow' [kg/s], 'rated stack efficiency' [-], 'rated BoP efficiency' [-], 'rated heat generation' [W], 'electrolyte conductivity' [S/m] (plus '1D equipotential cell voltage' [V] and 'specific energy' [kWh/kg] when applicable). Self-contained",
+        );
     }
     if kind == "echem_catalyst_brick" {
-        return Some("Static / Sweep study (monolith TWC/DOC/SCR light-off and optional wall-flow DPF), channels (one sample): 'max CO conversion' [-], 'max NOx conversion' [-], 'DPF pressure drop' [Pa]; curves over inlet temperature [K]: 'CO conversion' [-], 'NOx conversion' [-], 'DPF pressure drop' [Pa], 'outlet gas temperature' [K]; metrics: 'max CO conversion' [-], 'max NOx conversion' [-], 'DPF pressure drop at T_max' [Pa], 'monolith pressure drop at T_max' [Pa], optional 'CO light-off T50' / 'NOx light-off T50' [K], and with DPF 'DPF filtration area' [m^2], 'DPF soot cake thickness' [m]. Self-contained");
+        return Some(
+            "Static / Sweep study (monolith TWC/DOC/SCR light-off and optional wall-flow DPF), channels (one sample): 'max CO conversion' [-], 'max NOx conversion' [-], 'DPF pressure drop' [Pa]; curves over inlet temperature [K]: 'CO conversion' [-], 'NOx conversion' [-], 'DPF pressure drop' [Pa], 'outlet gas temperature' [K]; metrics: 'max CO conversion' [-], 'max NOx conversion' [-], 'DPF pressure drop at T_max' [Pa], 'monolith pressure drop at T_max' [Pa], optional 'CO light-off T50' / 'NOx light-off T50' [K], and with DPF 'DPF filtration area' [m^2], 'DPF soot cake thickness' [m]. Self-contained",
+        );
     }
     if kind == "echem_dac_sorbent" {
-        return Some("Transient study (direct air capture temperature-vacuum swing adsorption), channels (time series): 'CO2 loading' [mol/kg], 'bed temperature' [K], 'outlet CO2' [ppm]; curves: 'CO2 loading', 'bed temperature', 'outlet CO2' vs time [s] and 'adsorption isotherm (T_ads)' [mol/kg] vs CO2 partial pressure [Pa]; metrics: 'specific thermal energy' [GJ/tCO2], 'CO2 desorbed' [kg], 'CO2 captured fraction' [-], 'peak CO2 loading' [mol/kg], 'equilibrium loading at feed' [mol/kg], 'mass balance relative error' [-]. Self-contained");
+        return Some(
+            "Transient study (direct air capture temperature-vacuum swing adsorption), channels (time series): 'CO2 loading' [mol/kg], 'bed temperature' [K], 'outlet CO2' [ppm]; curves: 'CO2 loading', 'bed temperature', 'outlet CO2' vs time [s] and 'adsorption isotherm (T_ads)' [mol/kg] vs CO2 partial pressure [Pa]; metrics: 'specific thermal energy' [GJ/tCO2], 'CO2 desorbed' [kg], 'CO2 captured fraction' [-], 'peak CO2 loading' [mol/kg], 'equilibrium loading at feed' [mol/kg], 'mass balance relative error' [-]. Self-contained",
+        );
     }
     if kind == "mhd_blanket_duct" {
-        return Some("Static study (Hartmann / Shercliff liquid-metal MHD blanket duct), channels (one sample): 'Hartmann number' [-], 'pressure drop' [Pa], 'outlet bulk T' [K], 'peak wall T' [K]; curves: 'T_bulk(x)' [K] and 'T_wall(x)' [K] vs axial position x [m], 'Hartmann velocity u(y/a)' [m/s] vs y/a [-]; metrics: 'Hartmann number' [-], 'Stuart number' [-], 'magnetic Reynolds number' [-], 'pressure drop' [Pa], 'pumping power' [W], 'heat removed' [W], 'outlet bulk temperature' [K], 'peak wall temperature' [K] (with solve_2d_profile = true also '2D peak-to-mean velocity' [-], '2D pressure gradient' [Pa/m], and 2D field 'axial velocity u(z, y)' [m/s]). Self-contained");
+        return Some(
+            "Static study (Hartmann / Shercliff liquid-metal MHD blanket duct), channels (one sample): 'Hartmann number' [-], 'pressure drop' [Pa], 'outlet bulk T' [K], 'peak wall T' [K]; curves: 'T_bulk(x)' [K] and 'T_wall(x)' [K] vs axial position x [m], 'Hartmann velocity u(y/a)' [m/s] vs y/a [-]; metrics: 'Hartmann number' [-], 'Stuart number' [-], 'magnetic Reynolds number' [-], 'pressure drop' [Pa], 'pumping power' [W], 'heat removed' [W], 'outlet bulk temperature' [K], 'peak wall temperature' [K] (with solve_2d_profile = true also '2D peak-to-mean velocity' [-], '2D pressure gradient' [Pa/m], and 2D field 'axial velocity u(z, y)' [m/s]). Self-contained",
+        );
     }
     if kind == "th_point_kinetics" {
-        return Some("Transient study (6-group point kinetics with lumped thermal feedback and natural-circulation loop), channels (time series): 'normalized power' [-], 'thermal power' [W], 'coolant T' [K], 'fuel T' [K], 'natural circulation flow' [kg/s], 'reactivity' [$]; curves vs time [s]: 'normalized power' [-], 'coolant T' [K], 'natural circulation flow' [kg/s]; metrics: 'final normalized power' [-], 'peak normalized power' [-], 'final coolant T' [K], 'final natural circulation flow' [kg/s], 'analytical steady-state flow' [kg/s] (plus 'prompt jump ratio' [-] and 'Inhour asymptotic rate' [1/s] in reactivity-step mode). Self-contained");
+        return Some(
+            "Transient study (6-group point kinetics with lumped thermal feedback and natural-circulation loop), channels (time series): 'normalized power' [-], 'thermal power' [W], 'coolant T' [K], 'fuel T' [K], 'natural circulation flow' [kg/s], 'reactivity' [$]; curves vs time [s]: 'normalized power' [-], 'coolant T' [K], 'natural circulation flow' [kg/s]; metrics: 'final normalized power' [-], 'peak normalized power' [-], 'final coolant T' [K], 'final natural circulation flow' [kg/s], 'analytical steady-state flow' [kg/s] (plus 'prompt jump ratio' [-] and 'Inhour asymptotic rate' [1/s] in reactivity-step mode). Self-contained",
+        );
     }
     if kind == "soft_pneumatic_actuator" {
-        return Some("Transient or pressure-sweep study (pneumatic soft bending actuator with cavity gas coupling): in transient mode time-series channels 'gauge pressure' [Pa], 'curvature' [1/m], 'tip angle' [rad], 'cavity volume' [m^3], 'gas mass' [kg], 'blocked force' [N], curves vs time [s], and metrics 'final gauge pressure', 'final curvature', 'final tip angle', 'final cavity volume', 'final gas mass', 'final blocked force', 'boundary PV work' [J], 'ideal gas law residual' [-]; in pressure-sweep mode scalar channels 'final curvature' [1/m], 'final tip angle' [rad], 'final blocked force' [N], curves vs gauge pressure [Pa], and the corresponding final metrics. Self-contained");
+        return Some(
+            "Transient or pressure-sweep study (pneumatic soft bending actuator with cavity gas coupling): in transient mode time-series channels 'gauge pressure' [Pa], 'curvature' [1/m], 'tip angle' [rad], 'cavity volume' [m^3], 'gas mass' [kg], 'blocked force' [N], curves vs time [s], and metrics 'final gauge pressure', 'final curvature', 'final tip angle', 'final cavity volume', 'final gas mass', 'final blocked force', 'boundary PV work' [J], 'ideal gas law residual' [-]; in pressure-sweep mode scalar channels 'final curvature' [1/m], 'final tip angle' [rad], 'final blocked force' [N], curves vs gauge pressure [Pa], and the corresponding final metrics. Self-contained",
+        );
     }
     if kind == "soft_nitinol_stent" {
-        return Some("Static / Sweep study (superelastic NiTi stent crimping and deployment), channels (one sample): 'peak RRF' [N], 'COF mid-diameter' [N], 'peak martensite fraction' [-]; curves: 'RRF radial force (crimp)' [N], 'COF radial force (deploy)' [N], 'COF radial pressure (deploy)' [Pa], 'outer fiber martensite fraction' [-] vs diameter [m], and 'uniaxial stress-strain loop' [Pa] vs strain [-]; metrics: 'peak RRF (crimped)' [N], 'RRF at mid-diameter' [N], 'COF at mid-diameter' [N], 'hysteresis ratio COF/RRF (mid)' [-], 'peak hinge strain' [-], 'peak martensite fraction' [-], 'forward plateau stress' [Pa], 'reverse plateau stress' [Pa], 'superelastic loop dissipation' [J/m^3]. Self-contained");
+        return Some(
+            "Static / Sweep study (superelastic NiTi stent crimping and deployment), channels (one sample): 'peak RRF' [N], 'COF mid-diameter' [N], 'peak martensite fraction' [-]; curves: 'RRF radial force (crimp)' [N], 'COF radial force (deploy)' [N], 'COF radial pressure (deploy)' [Pa], 'outer fiber martensite fraction' [-] vs diameter [m], and 'uniaxial stress-strain loop' [Pa] vs strain [-]; metrics: 'peak RRF (crimped)' [N], 'RRF at mid-diameter' [N], 'COF at mid-diameter' [N], 'hysteresis ratio COF/RRF (mid)' [-], 'peak hinge strain' [-], 'peak martensite fraction' [-], 'forward plateau stress' [Pa], 'reverse plateau stress' [Pa], 'superelastic loop dissipation' [J/m^3]. Self-contained",
+        );
     }
     if kind == "rom_thermal" {
-        return Some("channels exist once a .omprom ROM is loaded (the count follows the ROM): 'heat flow <k>' [W] and 'temperature <k>' [K] per wired heat interface k = 1 … m, 'heat absorbed' [J], 'net heat flow' [W], 'coupling residual' [W], and one monitor channel per further ROM output (name and unit from the ROM)");
+        return Some(
+            "channels exist once a .omprom ROM is loaded (the count follows the ROM): 'heat flow <k>' [W] and 'temperature <k>' [K] per wired heat interface k = 1 … m, 'heat absorbed' [J], 'net heat flow' [W], 'coupling residual' [W], and one monitor channel per further ROM output (name and unit from the ROM)",
+        );
     }
     if kind == "rom_shaft" {
-        return Some("channels exist once a .omprom ROM is loaded: 'speed' [rad/s], 'load torque' [N·m], 'power' [W], 'energy absorbed' [J], 'coupling residual' [N·m], and one monitor channel per further ROM output (name and unit from the ROM)");
+        return Some(
+            "channels exist once a .omprom ROM is loaded: 'speed' [rad/s], 'load torque' [N·m], 'power' [W], 'energy absorbed' [J], 'coupling residual' [N·m], and one monitor channel per further ROM output (name and unit from the ROM)",
+        );
     }
     if matches!(kind, "fe_rbe2" | "fe_rbe3") {
-        return Some("channels exist after a run: 'reaction Fx' / 'Fy' / 'Fz' [N] and 'reaction Tx' / 'Ty' / 'Tz' [N·m] on the reference body, 'reaction |F|' [N], 'reaction |T|' [N·m], 'constraint violation' [m]");
+        return Some(
+            "channels exist after a run: 'reaction Fx' / 'Fy' / 'Fz' [N] and 'reaction Tx' / 'Ty' / 'Tz' [N·m] on the reference body, 'reaction |F|' [N], 'reaction |T|' [N·m], 'constraint violation' [m]",
+        );
     }
     if kind == "bolt_pretension" {
         return Some("channels exist after a Transient run: 'section closure' [m], 'bolt force' [N]");
     }
     if kind == "ctl_life_battery" {
-        return Some("post-processing monitor, results exist after the run: channel 'capacity loss' [%] (history); metrics 'capacity loss' [%], 'cycle loss' [%], 'calendar loss' [%], 'charge throughput' [Ah], 'remaining capacity' [Ah], 'damage' [-] (loss / end-of-life loss), 'repeats to end of life' [-], 'life' [h]");
+        return Some(
+            "post-processing monitor, results exist after the run: channel 'capacity loss' [%] (history); metrics 'capacity loss' [%], 'cycle loss' [%], 'calendar loss' [%], 'charge throughput' [Ah], 'remaining capacity' [Ah], 'damage' [-] (loss / end-of-life loss), 'repeats to end of life' [-], 'life' [h]",
+        );
     }
-    if kind.starts_with("ctl_life_") {
-        return Some("post-processing monitor of other channels, results exist after the run: history channel 'damage' [-] (cumulative; ctl_life_fatigue with a spectral method has a ramp), metrics 'damage' [-], 'life' [h], 'life (repeats of this run)' [-] and per kind: fatigue 'cycles counted', 'max stress range' / 'max stress amplitude' [Pa], 'cycles to failure at the largest cycle', spectral 'stress rms' [Pa], 'zero crossing rate E[0]', 'peak rate E[P]' [Hz], 'damage (narrow band)' / '(Dirlik)' / '(Tovo-Benasciutti)'; solder 'largest temperature swing' [K], 'cycles to failure at the largest swing', 'cycle frequency' [1/day]; bondwire 'largest junction temperature swing' [K], 'mean junction temperature of it' [K]; aging 'mean aging acceleration', 'peak temperature' [K]; bearing 'equivalent load' [N], 'mean speed' [rpm], 'revolutions in the run', 'L10' / 'L10m' [Mrev], 'L10h' / 'L10mh' [h], 'a1', 'a_life'");
+    if library::is_kind_family(kind, "life") {
+        return Some(
+            "post-processing monitor of other channels, results exist after the run: history channel 'damage' [-] (cumulative; ctl_life_fatigue with a spectral method has a ramp), metrics 'damage' [-], 'life' [h], 'life (repeats of this run)' [-] and per kind: fatigue 'cycles counted', 'max stress range' / 'max stress amplitude' [Pa], 'cycles to failure at the largest cycle', spectral 'stress rms' [Pa], 'zero crossing rate E[0]', 'peak rate E[P]' [Hz], 'damage (narrow band)' / '(Dirlik)' / '(Tovo-Benasciutti)'; solder 'largest temperature swing' [K], 'cycles to failure at the largest swing', 'cycle frequency' [1/day]; bondwire 'largest junction temperature swing' [K], 'mean junction temperature of it' [K]; aging 'mean aging acceleration', 'peak temperature' [K]; bearing 'equivalent load' [N], 'mean speed' [rpm], 'revolutions in the run', 'L10' / 'L10m' [Mrev], 'L10h' / 'L10mh' [h], 'a1', 'a_life'",
+        );
     }
     if matches!(kind, "th_pcm" | "th_pcm_slab") {
-        return Some("channels exist after a run: th_pcm 'temperature' [K], 'temperature (°C)' [°C]; th_pcm_slab 'temperature (mean)' / 'temperature a-side' / 'temperature b-side' [K], 'heat flow a' / 'heat flow b' [W] into the slab; both 'liquid fraction' [-] (the molten thickness of a slab is φ·thickness), 'stored energy' [J] (sensible and latent, relative to the start), 'latent energy stored' [J]");
+        return Some(
+            "channels exist after a run: th_pcm 'temperature' [K], 'temperature (°C)' [°C]; th_pcm_slab 'temperature (mean)' / 'temperature a-side' / 'temperature b-side' [K], 'heat flow a' / 'heat flow b' [W] into the slab; both 'liquid fraction' [-] (the molten thickness of a slab is φ·thickness), 'stored energy' [J] (sensible and latent, relative to the start), 'latent energy stored' [J]",
+        );
     }
     if kind == "sens_radar" {
-        return Some("radar returns are not stored in the results: the sensor logs summary channels while it renders (needs Chrono::Sensor and a ray tracing backend): 'detections' [-], 'mean range' / 'nearest range' / 'farthest range' [m], 'mean relative speed' [m/s] (magnitude of target minus sensor velocity), 'mean amplitude' [-], 'scans' [-]");
+        return Some(
+            "radar returns are not stored in the results: the sensor logs summary channels while it renders (needs Chrono::Sensor and a ray tracing backend): 'detections' [-], 'mean range' / 'nearest range' / 'farthest range' [m], 'mean relative speed' [m/s] (magnitude of target minus sensor velocity), 'mean amplitude' [-], 'scans' [-]",
+        );
     }
     if matches!(kind, "sens_camera" | "sens_lidar") {
-        return Some("summary channels logged while rendering (needs Chrono::Sensor and a ray tracing backend; set store_raw=true to also retain raw RGBA8/depth buffers or XYZI point clouds in CaseResult::sensor_raw): camera Color 'mean red' / 'mean green' / 'mean blue' [-], 'darkest luminance' / 'brightest luminance' [-], 'frames' [-]; camera Depth 'mean depth' / 'nearest depth' / 'farthest depth' [m], 'valid pixel fraction' [-], 'frames' [-]; lidar 'returns' [-], 'mean range' / 'nearest range' / 'farthest range' [m], 'mean intensity' [-], 'scans' [-]");
+        return Some(
+            "summary channels logged while rendering (needs Chrono::Sensor and a ray tracing backend; set store_raw=true to also retain raw RGBA8/depth buffers or XYZI point clouds in CaseResult::sensor_raw): camera Color 'mean red' / 'mean green' / 'mean blue' [-], 'darkest luminance' / 'brightest luminance' [-], 'frames' [-]; camera Depth 'mean depth' / 'nearest depth' / 'farthest depth' [m], 'valid pixel fraction' [-], 'frames' [-]; lidar 'returns' [-], 'mean range' / 'nearest range' / 'farthest range' [m], 'mean intensity' [-], 'scans' [-]",
+        );
     }
     if kind.starts_with("duct_") {
-        return Some("a duct chain (duct_source ... duct_end) is a frequency-domain study (Frequency study with f_min / f_max / n_freq) with no time channels: curves on the chain's source 'transmission loss' [dB], 'insertion loss' [dB], 'noise reduction' [dB], 'input impedance' [Pa·s/m³] over frequency, and metrics 'mean transmission loss', 'peak transmission loss', 'frequency of peak transmission loss', 'mean insertion loss'");
+        return Some(
+            "a duct chain (duct_source ... duct_end) is a frequency-domain study (Frequency study with f_min / f_max / n_freq) with no time channels: curves on the chain's source 'transmission loss' [dB], 'insertion loss' [dB], 'noise reduction' [dB], 'input impedance' [Pa·s/m³] over frequency, and metrics 'mean transmission loss', 'peak transmission loss', 'frequency of peak transmission loss', 'mean insertion loss'",
+        );
     }
     if kind == "rayl_radiator" {
-        return Some("results are spectra over frequency (Frequency study), not time channels: 'radiated power' [W], 'sound power level' [dB], 'radiation efficiency' [-], 'surface velocity (rms)' [m/s], 'SPL at point <n>' [dB] and 'pressure amplitude at point <n>' [Pa] for every observation point 'obs', and for the analytic piston the closed forms 'on-axis SPL (closed form) at point <n>' and 'radiation efficiency (closed form)'; with fluid loading on an FE part also metrics 'dry f <n>', 'wet f <n>' [Hz], 'added mass ratio <n>' and 'power balance error (relative)'");
+        return Some(
+            "results are spectra over frequency (Frequency study), not time channels: 'radiated power' [W], 'sound power level' [dB], 'radiation efficiency' [-], 'surface velocity (rms)' [m/s], 'SPL at point <n>' [dB] and 'pressure amplitude at point <n>' [Pa] for every observation point 'obs', and for the analytic piston the closed forms 'on-axis SPL (closed form) at point <n>' and 'radiation efficiency (closed form)'; with fluid loading on an FE part also metrics 'dry f <n>', 'wet f <n>' [Hz], 'added mass ratio <n>' and 'power balance error (relative)'",
+        );
     }
     if kind == "th_s2s_enclosure" {
-        return Some("channels exist after a run: 'Name [surface]' temperature of every surface node [K] (surface names s1, s2, ... or the plate / face names), 'Name [i-j]' radiation heat flow between two surfaces and 'Name [i-env]' to the environment [W], and with solar on 'Name [surface] solar' [W]");
+        return Some(
+            "channels exist after a run: 'Name [surface]' temperature of every surface node [K] (surface names s1, s2, ... or the plate / face names), 'Name [i-j]' radiation heat flow between two surfaces and 'Name [i-env]' to the environment [W], and with solar on 'Name [surface] solar' [W]",
+        );
     }
-    if kind.starts_with("cfd_") {
-        return Some("channels are created per domain and object when the run starts (forces, torques, loads, heat flow, rotor thrust/torque/noise, inlet mass/enthalpy, probe values); see the manual");
+    if library::is_kind_family(kind, "cfd") {
+        return Some(
+            "channels are created per domain and object when the run starts (forces, torques, loads, heat flow, rotor thrust/torque/noise, inlet mass/enthalpy, probe values); see the manual",
+        );
     }
     if FE.contains(&kind) {
-        return Some("channels (displacements, stresses, temperatures per geometry interface) exist after a run and depend on the mesh");
+        return Some(
+            "channels (displacements, stresses, temperatures per geometry interface) exist after a run and depend on the mesh",
+        );
     }
-    if kind.starts_with("vehicle_") || kind.starts_with("veh_") {
-        return Some("channels exist after a run: chassis motion (also roll / pitch rate and, with Cd > 0, the aerodynamic drag force), engine, transmission (also the torque converter: slippage, torques, output speed), driver inputs, per wheel tire forces, slip, camber angle, tire deflection and suspension values, tracked vehicles: sprocket and maximum track shoe tension; a vehicle terrain on SCM soil adds the soil sinkage under each wheel");
+    if library::is_kind_family(kind, "vehicle") {
+        return Some(
+            "channels exist after a run: chassis motion (also roll / pitch rate and, with Cd > 0, the aerodynamic drag force), engine, transmission (also the torque converter: slippage, torques, output speed), driver inputs, per wheel tire forces, slip, camber angle, tire deflection and suspension values, tracked vehicles: sprocket and maximum track shoe tension; a vehicle terrain on SCM soil adds the soil sinkage under each wheel",
+        );
     }
-    if kind.starts_with("ac_") || kind.starts_with("wbm_") {
+    if library::is_kind_family(kind, "wbm") {
         return Some("results are spectra (sound pressure levels), not time channels");
     }
     if kind == "chem_reactor" {
         return None;
     }
     if kind == "mag_ground" {
-        return Some("magnetic scalar potential reference node (U = 0 A·turns); produces no result channels of its own");
+        return Some(
+            "magnetic scalar potential reference node (U = 0 A·turns); produces no result channels of its own",
+        );
     }
     if matches!(kind, "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d") {
-        return Some("channels (stored energy, co-energy, max |B|, total eddy loss, total core loss) exist after a run and depend on the bound geometry / regions and mesh");
+        return Some(
+            "channels (stored energy, co-energy, max |B|, total eddy loss, total core loss) exist after a run and depend on the bound geometry / regions and mesh",
+        );
     }
-    if kind.starts_with("chem_") {
+    if library::is_kind_family(kind, "chem") {
         return Some("results are curves and metrics of the study, not time channels");
     }
     None
@@ -208,12 +326,27 @@ type ChannelMap = HashMap<String, Option<Vec<(String, String)>>>;
 
 fn fixed_channels(kind: &str) -> Option<Vec<(String, String)>> {
     match kind {
-        "hydro_body" => Some(collapse(crate::hydro::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
-        "sens_imu" | "sens_gps" | "sensor_contact" => Some(collapse(crate::sensors::link::channel_names(kind, false).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
-        "spatial_tendon" | "mimic_joint" => Some(collapse(crate::tendon::channel_names(kind).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
-        "hydroelastic_contact" => Some(collapse(crate::hydroelastic::channel_names(kind).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
-        "mpm_domain" => Some(collapse(crate::mpm::channel_names(kind).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
-        "vbd_body" => Some(collapse(crate::vbd::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
+        "hydro_body" => {
+            Some(collapse(crate::hydro::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect()))
+        }
+        "sens_imu" | "sens_gps" | "sensor_contact" => Some(collapse(
+            crate::sensors::link::channel_names(kind, false)
+                .iter()
+                .map(|(n, u)| (n.to_string(), u.to_string()))
+                .collect(),
+        )),
+        "spatial_tendon" | "mimic_joint" => Some(collapse(
+            crate::tendon::channel_names(kind).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect(),
+        )),
+        "hydroelastic_contact" => Some(collapse(
+            crate::hydroelastic::channel_names(kind).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect(),
+        )),
+        "mpm_domain" => Some(collapse(
+            crate::mpm::channel_names(kind).iter().map(|(n, u)| (n.to_string(), u.to_string())).collect(),
+        )),
+        "vbd_body" => {
+            Some(collapse(crate::vbd::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect()))
+        }
         "cfd_particles" => Some(collapse(vec![
             ("active count".into(), "-".into()),
             ("mean x".into(), "m".into()),
@@ -226,8 +359,12 @@ fn fixed_channels(kind: &str) -> Option<Vec<(String, String)>> {
             ("max speed".into(), "m/s".into()),
             ("kinetic energy".into(), "J".into()),
         ])),
-        "bearing_rolling" => Some(collapse(crate::bearing::rolling::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
-        "bearing_journal" => Some(collapse(crate::bearing::journal::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect())),
+        "bearing_rolling" => Some(collapse(
+            crate::bearing::rolling::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect(),
+        )),
+        "bearing_journal" => Some(collapse(
+            crate::bearing::journal::CHANNELS.iter().map(|(n, u)| (n.to_string(), u.to_string())).collect(),
+        )),
         _ => None,
     }
 }
@@ -254,7 +391,9 @@ pub fn channels_of(kind: &str) -> Option<Vec<(String, String)>> {
 
 /// Why no channel list is available for `kind` (a hint to read channels after a run).
 pub fn note(kind: &str) -> &'static str {
-    skipped(kind).unwrap_or("channels appear after the first run (this component needs other components around it to be assembled alone)")
+    skipped(kind).unwrap_or(
+        "channels appear after the first run (this component needs other components around it to be assembled alone)",
+    )
 }
 
 fn probe(kind: &str) -> Option<Vec<(String, String)>> {
@@ -262,21 +401,15 @@ fn probe(kind: &str) -> Option<Vec<(String, String)>> {
     p.components.clear();
     p.geometries.clear();
     let id = p.add(kind, [0.0, 0.0]);
-    if kind.starts_with("el_") && kind != "el_ground" {
+    if library::is_kind_family(kind, "circuit") && kind != "el_ground" {
         let g = p.add("el_ground", [150.0, 0.0]);
         if let Some(def) = library::def(kind) {
-            let pins: Vec<&str> = def
-                .interfaces
-                .iter()
-                .filter(|x| x.domain == Domain::Electric)
-                .map(|x| x.name.as_str())
-                .collect();
+            let pins: Vec<&str> =
+                def.interfaces.iter().filter(|x| x.domain == Domain::Electric).map(|x| x.name.as_str()).collect();
             let mut has_ref = false;
             for (idx, pin) in pins.iter().enumerate() {
-                let is_ref = matches!(
-                    *pin,
-                    "s" | "b" | "e" | "vss" | "vref_n" | "inm" | "n" | "n1" | "n2" | "cn" | "dcn"
-                );
+                let is_ref =
+                    matches!(*pin, "s" | "b" | "e" | "vss" | "vref_n" | "inm" | "n" | "n1" | "n2" | "cn" | "dcn");
                 if is_ref || (!has_ref && idx + 1 == pins.len()) {
                     has_ref = true;
                     p.connect((id, *pin), (g, "p"));
@@ -289,7 +422,7 @@ fn probe(kind: &str) -> Option<Vec<(String, String)>> {
             }
         }
     }
-    if kind.starts_with("mag_") && kind != "mag_ground" {
+    if library::is_kind_family(kind, "mag") && kind != "mag_ground" {
         if matches!(kind, "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe") {
             let mg = p.add("mag_ground", [150.0, 0.0]);
             p.connect((id, "a"), (mg, "m"));
@@ -307,7 +440,9 @@ fn probe(kind: &str) -> Option<Vec<(String, String)>> {
     }
     if matches!(kind, "ref_compressor" | "ref_condenser" | "ref_evaporator" | "ref_valve") {
         let mut ids = vec![];
-        for (k, x) in [("ref_compressor", 0.0), ("ref_condenser", 150.0), ("ref_valve", 300.0), ("ref_evaporator", 450.0)] {
+        for (k, x) in
+            [("ref_compressor", 0.0), ("ref_condenser", 150.0), ("ref_valve", 300.0), ("ref_evaporator", 450.0)]
+        {
             ids.push(if k == kind { id } else { p.add(k, [x, 0.0]) });
         }
         for w in 0..4 {
@@ -318,7 +453,13 @@ fn probe(kind: &str) -> Option<Vec<(String, String)>> {
     let built = crate::assemble::assemble(&p, 0).ok()?;
     let name = p.comp(id)?.name.clone();
     let mut seen = std::collections::HashSet::new();
-    let own: Vec<(String, String)> = built.channels.iter().filter(|c| c.comp == name).map(|c| (c.name.clone(), c.unit.clone())).filter(|c| seen.insert(c.clone())).collect();
+    let own: Vec<(String, String)> = built
+        .channels
+        .iter()
+        .filter(|c| c.comp == name)
+        .map(|c| (c.name.clone(), c.unit.clone()))
+        .filter(|c| seen.insert(c.clone()))
+        .collect();
     if own.is_empty() {
         return None;
     }
@@ -342,7 +483,9 @@ fn collapse(v: Vec<(String, String)>) -> Vec<(String, String)> {
             continue;
         }
         match n.rsplit_once(' ') {
-            Some((head, last)) if matches!(last, "x" | "y" | "z") && !head.is_empty() => rows.push((head.to_string(), last.to_string(), u)),
+            Some((head, last)) if matches!(last, "x" | "y" | "z") && !head.is_empty() => {
+                rows.push((head.to_string(), last.to_string(), u))
+            }
             _ => rows.push((n, String::new(), u)),
         }
     }

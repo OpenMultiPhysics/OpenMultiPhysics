@@ -3,4 +3,19 @@ name = "omp-shim"
 version = "0.6.3"
 edition.workspace = true
 license.workspace = true
-description = "Tiny zero-dependency multi-call launcher shim for OpenMultiPhysics console tools (Windows)"
+description = "Tiny zero-dependency multi-call launcher shims for OpenMultiPhysics on Windows (CLI tools and GUI)"
+build = "build.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[[bin]]
+name = "omp-shim"
+path = "src/main.rs"
+
+[[bin]]
+name = "omp-gui-shim"
+path = "src/gui_shim.rs"
+
+[lints]
+workspace = true

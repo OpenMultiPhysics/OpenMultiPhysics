@@ -5,7 +5,7 @@
 
 use super::icons;
 use super::theme;
-use super::viewkit::{self, fmt2, Cam};
+use super::viewkit::{self, Cam, fmt2};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::pde::field2d::PdeFieldViz;
 use omp::run::CaseResult;
@@ -18,7 +18,10 @@ pub fn has_data(r: &CaseResult) -> bool {
 }
 
 fn usable(f: &PdeFieldViz) -> bool {
-    !f.frames.is_empty() && f.nodes.len() >= 3 && !f.tris.is_empty() && f.frames.iter().all(|fr| fr.values.len() == f.nodes.len())
+    !f.frames.is_empty()
+        && f.nodes.len() >= 3
+        && !f.tris.is_empty()
+        && f.frames.iter().all(|fr| fr.values.len() == f.nodes.len())
 }
 
 /// Frame axis of a field: "t", "mode", "f" or "" (static).
@@ -67,7 +70,13 @@ impl PdeView {
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         ui.label(RichText::new("PDE Field").strong());
-        let mut names: Vec<(usize, String)> = r.pde_fields.iter().enumerate().filter(|(_, f)| usable(f)).map(|(i, f)| (i, format!("{} — {} [{}]", f.comp, f.field, f.unit))).collect();
+        let mut names: Vec<(usize, String)> = r
+            .pde_fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| usable(f))
+            .map(|(i, f)| (i, format!("{} — {} [{}]", f.comp, f.field, f.unit)))
+            .collect();
         names.sort_by(|a, b| a.1.cmp(&b.1));
         let total = names.len();
         if total > 1 {
@@ -78,7 +87,13 @@ impl PdeView {
                 names.iter().filter(|(_, n)| n.to_ascii_lowercase().contains(&q)).count()
             };
             let badge = (!q.is_empty()).then(|| format!("{matched}/{total}"));
-            viewkit::search_box(ui, ui.make_persistent_id("pde_field_search"), &mut self.search, "Filter fields…", badge.as_deref());
+            viewkit::search_box(
+                ui,
+                ui.make_persistent_id("pde_field_search"),
+                &mut self.search,
+                "Filter fields…",
+                badge.as_deref(),
+            );
             ui.add_space(theme::SP_XS);
         }
         let q = self.search.trim().to_ascii_lowercase();
@@ -114,10 +129,15 @@ impl PdeView {
 
     fn range(&mut self, case: usize, f: &PdeFieldViz, fi: usize) -> (f32, f32) {
         let key = (case, self.comp);
-        let minmax = |it: &mut dyn Iterator<Item = f32>| it.filter(|v| v.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)));
+        let minmax = |it: &mut dyn Iterator<Item = f32>| {
+            it.filter(|v| v.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |a, v| (a.0.min(v), a.1.max(v)))
+        };
         let (mut lo, mut hi) = if self.fixed {
             *self.ranges.entry(key).or_insert_with(|| {
-                f.frames.iter().map(|fr| minmax(&mut fr.values.iter().copied())).fold((f32::INFINITY, f32::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)))
+                f.frames
+                    .iter()
+                    .map(|fr| minmax(&mut fr.values.iter().copied()))
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)))
             })
         } else {
             minmax(&mut f.frames[fi].values.iter().copied())
@@ -185,11 +205,28 @@ impl PdeView {
             if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
                 self.cam.fitted = false;
             }
-            ui.label(RichText::new(format!("{} — {} [{}], {} ({} {} of {}), {} nodes", f.comp, f.field, f.unit, caption, axis_name(&f.axis), fi + 1, f.frames.len(), f.nodes.len())).small().weak());
+            ui.label(
+                RichText::new(format!(
+                    "{} — {} [{}], {} ({} {} of {}), {} nodes",
+                    f.comp,
+                    f.field,
+                    f.unit,
+                    caption,
+                    axis_name(&f.axis),
+                    fi + 1,
+                    f.frames.len(),
+                    f.nodes.len()
+                ))
+                .small()
+                .weak(),
+            );
         });
         let dark = ui.visuals().dark_mode;
         let (bg, tc, border) = viewkit::theme(dark);
-        let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), ui.available_height().max(200.0)), Sense::click_and_drag());
+        let (resp, painter) = ui.allocate_painter(
+            Vec2::new(ui.available_width(), ui.available_height().max(200.0)),
+            Sense::click_and_drag(),
+        );
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, bg);
         let (w, h) = ((b_hi[0] - b_lo[0]).max(1e-12), (b_hi[1] - b_lo[1]).max(1e-12));
@@ -217,10 +254,34 @@ impl PdeView {
             cp.line_segment([to_screen(s[0]), to_screen(s[1])], Stroke::new(1.6, edge));
         }
         let lbl_font = FontId::proportional(theme::FONT_MIN);
-        cp.text(plane.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("x = {} m", fmt2(b_lo[0] as f64)), lbl_font.clone(), tc);
-        cp.text(plane.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("{} m", fmt2(b_hi[0] as f64)), lbl_font.clone(), tc);
-        cp.text(plane.left_top() + Vec2::new(-4.0, 0.0), Align2::RIGHT_TOP, format!("y = {} m", fmt2(b_hi[1] as f64)), lbl_font.clone(), tc);
-        cp.text(plane.left_bottom() + Vec2::new(-4.0, 0.0), Align2::RIGHT_BOTTOM, format!("y = {} m", fmt2(b_lo[1] as f64)), lbl_font.clone(), tc);
+        cp.text(
+            plane.left_bottom() + Vec2::new(0.0, 4.0),
+            Align2::LEFT_TOP,
+            format!("x = {} m", fmt2(b_lo[0] as f64)),
+            lbl_font.clone(),
+            tc,
+        );
+        cp.text(
+            plane.right_bottom() + Vec2::new(0.0, 4.0),
+            Align2::RIGHT_TOP,
+            format!("{} m", fmt2(b_hi[0] as f64)),
+            lbl_font.clone(),
+            tc,
+        );
+        cp.text(
+            plane.left_top() + Vec2::new(-4.0, 0.0),
+            Align2::RIGHT_TOP,
+            format!("y = {} m", fmt2(b_hi[1] as f64)),
+            lbl_font.clone(),
+            tc,
+        );
+        cp.text(
+            plane.left_bottom() + Vec2::new(-4.0, 0.0),
+            Align2::RIGHT_BOTTOM,
+            format!("y = {} m", fmt2(b_lo[1] as f64)),
+            lbl_font.clone(),
+            tc,
+        );
         // Scale bar at bottom-left of viewport
         let px_per_m = (k * z) as f64;
         if px_per_m.is_finite() && px_per_m > 1e-9 {
@@ -234,9 +295,17 @@ impl PdeView {
                 let pad_y = 5.0;
                 let pill_w = bar_px.max(g.size().x) + 2.0 * pad_x;
                 let pill_h = g.size().y + 10.0 + 2.0 * pad_y;
-                let pill = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0 - pill_h), Vec2::new(pill_w, pill_h));
+                let pill = Rect::from_min_size(
+                    Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0 - pill_h),
+                    Vec2::new(pill_w, pill_h),
+                );
                 painter.rect_filled(pill, egui::CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-                painter.rect_stroke(pill, egui::CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+                painter.rect_stroke(
+                    pill,
+                    egui::CornerRadius::same(theme::R_SM),
+                    Stroke::new(1.0, theme::popover_stroke(dark)),
+                    StrokeKind::Inside,
+                );
                 let bx0 = pill.left() + pad_x;
                 let bx1 = bx0 + bar_px;
                 let by = pill.bottom() - pad_y - 3.0;
@@ -251,9 +320,22 @@ impl PdeView {
         if let Some(p) = resp.hover_pos().filter(|p| plane.contains(*p)) {
             let wx = b_lo[0] + (p.x - org.x) / (k * z);
             let wy = b_hi[1] - (p.y - org.y) / (k * z);
-            if let Some((i, _)) = f.nodes.iter().enumerate().map(|(i, q)| (i, (q[0] - wx).powi(2) + (q[1] - wy).powi(2))).min_by(|a, b| a.1.total_cmp(&b.1)) {
+            if let Some((i, _)) = f
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, q)| (i, (q[0] - wx).powi(2) + (q[1] - wy).powi(2)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
                 let q = f.nodes[i];
-                let text = format!("x = {} m, y = {} m (node {i})\n{} = {} {}", fmt2(q[0] as f64), fmt2(q[1] as f64), f.field, fmt2(fr.values[i] as f64), f.unit);
+                let text = format!(
+                    "x = {} m, y = {} m (node {i})\n{} = {} {}",
+                    fmt2(q[0] as f64),
+                    fmt2(q[1] as f64),
+                    f.field,
+                    fmt2(fr.values[i] as f64),
+                    f.unit
+                );
                 viewkit::tip(&painter, rect, p, &text, dark);
             }
         }

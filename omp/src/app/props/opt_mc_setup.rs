@@ -2,18 +2,15 @@
 
 use super::super::{numfield, theme};
 use super::case_setup::{
-    col_resize_handle, expression_overview, load_col_widths, table_cell, table_row_h,
-    CaseSetupAction,
+    CaseSetupAction, col_resize_handle, expression_overview, load_col_widths, table_cell, table_row_h,
 };
-use super::expr_editor::{
-    num_edit, num_edit_range, open_expr_modal, show_meas_expr_modal, unit_edit_w,
-};
+use super::expr_editor::{num_edit, num_edit_range, open_expr_modal, show_meas_expr_modal, unit_edit_w};
 use eframe::egui::{self, Color32, RichText};
 use omp::model::Project;
 use omp::opt::kpi::check_measurement_expr;
 use omp::opt::schema::{
-    CmpOp, Constraint, DesignVar, Distribution, DoeSampler, GradMode, McOutputSpec, McSampler,
-    Objective, OptGoal, OptMethod, SurrogateKind, UncertainVar, VarKind,
+    CmpOp, Constraint, DesignVar, Distribution, DoeSampler, GradMode, McOutputSpec, McSampler, Objective, OptGoal,
+    OptMethod, SurrogateKind, UncertainVar, VarKind,
 };
 
 fn doc_key(project: &Project) -> String {
@@ -91,11 +88,7 @@ fn section(ui: &mut egui::Ui, title: &str, hint: &str, body: impl FnOnce(&mut eg
 }
 
 fn project_channel_hints(project: &Project) -> Vec<String> {
-    let mut out: Vec<String> = project
-        .components
-        .iter()
-        .map(|c| format!("{}.x", c.name))
-        .collect();
+    let mut out: Vec<String> = project.components.iter().map(|c| format!("{}.x", c.name)).collect();
     if let Some(mc) = &project.mc {
         for ch in &mc.settings.tracked_channels {
             if !out.contains(ch) {
@@ -108,7 +101,6 @@ fn project_channel_hints(project: &Project) -> Vec<String> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn meas_expr_edit(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -140,7 +132,8 @@ fn meas_expr_edit(
             open_expr_modal(ui.ctx(), modal_key.to_string());
         }
         if expr.trim().is_empty() {
-            ui.label(RichText::new("○").weak()).on_hover_text("Enter a measurement expression, e.g. max(\"Body.z\") or metric(\"Comp\", \"peak\")");
+            ui.label(RichText::new("○").weak())
+                .on_hover_text("Enter a measurement expression, e.g. max(\"Body.z\") or metric(\"Comp\", \"peak\")");
         } else {
             match check_measurement_expr(expr) {
                 Ok(()) => {
@@ -207,7 +200,6 @@ fn quick_insert_chips(ui: &mut egui::Ui, project: &Project, insert_out: &mut Opt
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn constraint_table_ui(
     ui: &mut egui::Ui,
     salt: &str,
@@ -233,22 +225,19 @@ fn constraint_table_ui(
 
         egui::ScrollArea::horizontal().id_salt((salt, "con_scroll")).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::Frame::new()
-                .fill(header_bg)
-                .inner_margin(egui::Margin::symmetric(4, 3))
-                .show(ui, |ui| {
-                    ui.set_min_width(total_w);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (ci, title) in ["Name", "Expression", "Op", "Limit", "Tol"].iter().enumerate() {
-                            table_cell(ui, widths[ci], row_h, |ui| {
-                                ui.label(RichText::new(*title).strong());
-                            });
-                            col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
-                        }
-                        table_cell(ui, del_w, row_h, |_| {});
-                    });
+            egui::Frame::new().fill(header_bg).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+                ui.set_min_width(total_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (ci, title) in ["Name", "Expression", "Op", "Limit", "Tol"].iter().enumerate() {
+                        table_cell(ui, widths[ci], row_h, |ui| {
+                            ui.label(RichText::new(*title).strong());
+                        });
+                        col_resize_handle(ui, &mut widths[ci], mins[ci], defaults[ci], row_h, true);
+                    }
+                    table_cell(ui, del_w, row_h, |_| {});
                 });
+            });
             let (sep_r, _) = ui.allocate_exact_size(egui::Vec2::new(total_w, 1.0), egui::Sense::hover());
             ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], sep_stroke);
 
@@ -256,71 +245,77 @@ fn constraint_table_ui(
                 let fill = if i % 2 == 1 { stripe_bg } else { Color32::TRANSPARENT };
                 let mkey = format!("{salt}_con_{i}_{}", con.name);
                 let mtitle = format!("Constraint {}", con.name);
-                egui::Frame::new()
-                    .fill(fill)
-                    .inner_margin(egui::Margin::symmetric(4, 2))
-                    .show(ui, |ui| {
-                        ui.set_min_width(total_w);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let w0 = widths[0];
-                            table_cell(ui, w0, row_h, |ui| {
-                                changed |= ui.add(egui::TextEdit::singleline(&mut con.name).desired_width((w0 - 6.0).max(40.0)).hint_text("name")).changed();
-                            });
-                            col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
+                egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
+                    ui.set_min_width(total_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let w0 = widths[0];
+                        table_cell(ui, w0, row_h, |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut con.name)
+                                        .desired_width((w0 - 6.0).max(40.0))
+                                        .hint_text("name"),
+                                )
+                                .changed();
+                        });
+                        col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
 
-                            let w1 = widths[1];
-                            table_cell(ui, w1, row_h, |ui| {
-                                changed |= meas_expr_edit(
-                                    ui,
-                                    (salt, "con_expr", i),
-                                    &mkey,
-                                    &mtitle,
-                                    &mut con.expr,
-                                    (w1 - 24.0).max(80.0),
-                                    "measurement expr",
-                                    last_target,
-                                    target_offset + i,
-                                    channels,
-                                    params,
-                                );
-                            });
-                            col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
+                        let w1 = widths[1];
+                        table_cell(ui, w1, row_h, |ui| {
+                            changed |= meas_expr_edit(
+                                ui,
+                                (salt, "con_expr", i),
+                                &mkey,
+                                &mtitle,
+                                &mut con.expr,
+                                (w1 - 24.0).max(80.0),
+                                "measurement expr",
+                                last_target,
+                                target_offset + i,
+                                channels,
+                                params,
+                            );
+                        });
+                        col_resize_handle(ui, &mut widths[1], mins[1], defaults[1], row_h, false);
 
-                            let w2 = widths[2];
-                            table_cell(ui, w2, row_h, |ui| {
-                                let op_lbl = |op: CmpOp| match op {
-                                    CmpOp::Le => "<=",
-                                    CmpOp::Ge => ">=",
-                                    CmpOp::Eq => "==",
-                                };
-                                egui::ComboBox::from_id_salt((salt, "con_op", i)).selected_text(op_lbl(con.op)).width((w2 - 8.0).max(42.0)).show_ui(ui, |ui| {
+                        let w2 = widths[2];
+                        table_cell(ui, w2, row_h, |ui| {
+                            let op_lbl = |op: CmpOp| match op {
+                                CmpOp::Le => "<=",
+                                CmpOp::Ge => ">=",
+                                CmpOp::Eq => "==",
+                            };
+                            egui::ComboBox::from_id_salt((salt, "con_op", i))
+                                .selected_text(op_lbl(con.op))
+                                .width((w2 - 8.0).max(42.0))
+                                .show_ui(ui, |ui| {
                                     for op in [CmpOp::Le, CmpOp::Ge, CmpOp::Eq] {
                                         changed |= ui.selectable_value(&mut con.op, op, op_lbl(op)).changed();
                                     }
                                 });
-                            });
-                            col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
+                        });
+                        col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
 
-                            let w3 = widths[3];
-                            table_cell(ui, w3, row_h, |ui| {
-                                changed |= num_edit(ui, &mut con.limit);
-                            });
-                            col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
+                        let w3 = widths[3];
+                        table_cell(ui, w3, row_h, |ui| {
+                            changed |= num_edit(ui, &mut con.limit);
+                        });
+                        col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
 
-                            let w4 = widths[4];
-                            table_cell(ui, w4, row_h, |ui| {
-                                changed |= num_edit_range(ui, &mut con.tol, 0.0, 1e9);
-                            });
-                            col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
+                        let w4 = widths[4];
+                        table_cell(ui, w4, row_h, |ui| {
+                            changed |= num_edit_range(ui, &mut con.tol, 0.0, 1e9);
+                        });
+                        col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
 
-                            table_cell(ui, del_w, row_h, |ui| {
-                                if ui.small_button("×").on_hover_text("Remove constraint").clicked() {
-                                    remove_idx = Some(i);
-                                }
-                            });
+                        table_cell(ui, del_w, row_h, |ui| {
+                            if ui.small_button("×").on_hover_text("Remove constraint").clicked() {
+                                remove_idx = Some(i);
+                            }
                         });
                     });
+                });
             }
         });
         ui.data_mut(|d| d.insert_temp(widths_id, widths));
@@ -365,9 +360,7 @@ fn synced_f64_list_edit(
     non_negative: bool,
 ) -> bool {
     let canonical = vals.iter().map(|v| omp::model::fmt_sci(*v)).collect::<Vec<_>>().join(", ");
-    let mut txt = ui
-        .data(|d| d.get_temp::<String>(buf_id))
-        .unwrap_or_else(|| canonical.clone());
+    let mut txt = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| canonical.clone());
     let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(width).hint_text(hint));
     let mut changed = false;
     if r.changed() {

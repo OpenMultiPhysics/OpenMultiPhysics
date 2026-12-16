@@ -20,7 +20,7 @@
 use super::config;
 use super::params::show;
 use super::summary::clip;
-use super::tools::{Access, Effect, ToolDef, arg, b_arg, bo, int, obj, s_arg, st, u_arg};
+use super::tools::{Access, Effect, ToolEntry, arg, b_arg, bo, int, obj, s_arg, st, u_arg};
 use crate::attest::utc_string;
 use crate::hash::sha256_hex;
 use crate::model::{Project, StudyKind, fmt_num};
@@ -378,7 +378,17 @@ impl ModelSnapshot {
             .map(|g| (g.id, g.name.as_str(), g.features.len(), g.regions.len(), g.interfaces.len(), g.next_feature_id))
             .collect();
         let asms: Vec<&str> = p.assemblies.iter().map(|a| a.name.as_str()).collect();
-        let fp_bytes = serde_json::to_vec(&(&p.name, &study_kind, &study_summary, &components, &conns, &case_params, &geoms, &asms)).unwrap_or_default();
+        let fp_bytes = serde_json::to_vec(&(
+            &p.name,
+            &study_kind,
+            &study_summary,
+            &components,
+            &conns,
+            &case_params,
+            &geoms,
+            &asms,
+        ))
+        .unwrap_or_default();
         let sha256 = sha256_hex(&fp_bytes);
 
         ModelSnapshot {
@@ -414,7 +424,9 @@ fn format_study_summary(p: &Project) -> String {
             s.static_continuation.name(),
             s.effective_solver().label(),
         ),
-        StudyKind::Modal => format!("Modal n_modes={} damped={} preload={} {g}", s.n_modes, s.damped_modal, s.modal_preload),
+        StudyKind::Modal => {
+            format!("Modal n_modes={} damped={} preload={} {g}", s.n_modes, s.damped_modal, s.modal_preload)
+        }
         StudyKind::Frequency => format!(
             "Frequency {}..{}Hz n={} log={} eta={}",
             fmt_num(s.f_min),
@@ -437,27 +449,36 @@ fn format_study_summary(p: &Project) -> String {
 }
 
 fn physics_tag_for_kind(kind: &str) -> Option<&'static str> {
-    if kind.starts_with("cfd_") || kind.starts_with("fvm_") {
+    use crate::library::is_kind_family;
+    if is_kind_family(kind, "cfd") || kind.starts_with("fvm_") {
         Some("cfd")
     } else if kind.starts_with("th_") || kind.starts_with("dc_") {
         Some("thermal")
-    } else if kind.starts_with("el_") {
+    } else if is_kind_family(kind, "circuit") {
         Some("circuit")
-    } else if kind.starts_with("mag_") {
+    } else if is_kind_family(kind, "mag") {
         Some("magnetics")
-    } else if kind.starts_with("gas_") || kind.starts_with("chem_") {
+    } else if is_kind_family(kind, "gas") || is_kind_family(kind, "chem") {
         Some("gas")
-    } else if kind.starts_with("ref_") {
+    } else if is_kind_family(kind, "refrig") {
         Some("refrigeration")
-    } else if kind.starts_with("fe_") || kind.starts_with("bolt_") || kind.starts_with("solid_") || kind.starts_with("peri_") {
+    } else if is_kind_family(kind, "fe")
+        || kind.starts_with("bolt_")
+        || kind.starts_with("solid_")
+        || kind.starts_with("peri_")
+    {
         Some("fea")
-    } else if kind.starts_with("ac_") || kind.starts_with("duct_") || kind.starts_with("rayl_") || kind.starts_with("vibroacoustic_") {
+    } else if kind.starts_with("ac_")
+        || kind.starts_with("duct_")
+        || kind.starts_with("rayl_")
+        || kind.starts_with("vibroacoustic_")
+    {
         Some("acoustics")
-    } else if kind.starts_with("hyd_") {
+    } else if is_kind_family(kind, "hyd") {
         Some("hydraulics")
-    } else if kind.starts_with("ctl_") || kind.starts_with("sens_") || kind.starts_with("rom_") {
+    } else if kind.starts_with("ctl_") || kind.starts_with("sens_") || is_kind_family(kind, "rom") {
         Some("control")
-    } else if kind.starts_with("pde_") {
+    } else if is_kind_family(kind, "pde") {
         Some("pde")
     } else if kind.starts_with("geom") || kind.starts_with("assembly") {
         Some("cad")
@@ -492,7 +513,7 @@ fn physics_tag_for_kind(kind: &str) -> Option<&'static str> {
             | "torque_source"
     ) || kind.starts_with("shaft_")
         || kind.starts_with("motor_")
-        || kind.starts_with("bearing_")
+        || is_kind_family(kind, "bearing")
         || kind.starts_with("applied_")
         || kind.starts_with("hydro_")
         || kind.starts_with("vehicle")
@@ -538,7 +559,9 @@ pub fn diff_snapshots(before: &ModelSnapshot, after: &ModelSnapshot) -> Vec<Stri
         keys.extend(ac.params.keys().cloned());
         for k in keys {
             match (bc.params.get(&k), ac.params.get(&k)) {
-                (Some(bv), Some(av)) if bv != av => lines.push(format!("~ {}.{k}: {} -> {}", ac.name, clip(bv, 60), clip(av, 60))),
+                (Some(bv), Some(av)) if bv != av => {
+                    lines.push(format!("~ {}.{k}: {} -> {}", ac.name, clip(bv, 60), clip(av, 60)))
+                }
                 (None, Some(av)) => lines.push(format!("~ {}.{k}: set to {}", ac.name, clip(av, 60))),
                 (Some(bv), None) => lines.push(format!("~ {}.{k}: cleared (was {})", ac.name, clip(bv, 60))),
                 _ => {}
@@ -700,7 +723,6 @@ impl AgentTrace {
         trace
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn add_step(
         &mut self,
         kind: TraceStepKind,
@@ -918,7 +940,8 @@ impl AgentTrace {
                 return true;
             }
             if let Some(nq) = &name_q
-                && (m.model_name.to_ascii_lowercase().contains(nq) || m.model_path.as_deref().is_some_and(|mp| mp.to_ascii_lowercase().contains(nq)))
+                && (m.model_name.to_ascii_lowercase().contains(nq)
+                    || m.model_path.as_deref().is_some_and(|mp| mp.to_ascii_lowercase().contains(nq)))
             {
                 return true;
             }
@@ -1110,7 +1133,8 @@ pub fn save_trace(dir: &Path, trace: &AgentTrace) -> Result<PathBuf, String> {
 /// Loads a saved trace by ID from `dir`.
 pub fn load_trace(dir: &Path, id: &str) -> Result<AgentTrace, String> {
     let path = trace_file_path(dir, id)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("trace '{id}' not found ({}): {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("trace '{id}' not found ({}): {e}", path.display()))?;
     let mut t: AgentTrace = serde_json::from_str(&text).map_err(|e| format!("trace '{id}' JSON error: {e}"))?;
     if t.id.is_empty() {
         t.id = id.to_string();
@@ -1132,7 +1156,8 @@ pub fn delete_trace(dir: &Path, id: &str) -> Result<(), String> {
 /// Imports an exported trace JSON file into `dir`, ensuring a valid format tag and unique ID.
 pub fn import_trace(dir: &Path, file: &Path) -> Result<AgentTrace, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut trace: AgentTrace = serde_json::from_str(&text).map_err(|e| format!("{}: invalid trace JSON: {e}", file.display()))?;
+    let mut trace: AgentTrace =
+        serde_json::from_str(&text).map_err(|e| format!("{}: invalid trace JSON: {e}", file.display()))?;
     if trace.format != FORMAT {
         return Err(format!("{}: expected trace format '{}', got '{}'", file.display(), FORMAT, trace.format));
     }
@@ -1254,7 +1279,13 @@ pub fn search_traces(dir: &Path, q: &TraceQuery) -> Vec<TraceHit> {
                 }
             }
             for d in &t.decisions {
-                let text = format!("{} | chosen: {} | alternatives: {} | {}", d.title, d.chosen, d.alternatives.join(", "), d.rationale);
+                let text = format!(
+                    "{} | chosen: {} | alternatives: {} | {}",
+                    d.title,
+                    d.chosen,
+                    d.alternatives.join(", "),
+                    d.rationale
+                );
                 let c = record_matches(&text, &mut matched_tokens);
                 if c > 0 {
                     score += c * 9;
@@ -1503,7 +1534,14 @@ pub fn render_markdown(trace: &AgentTrace) -> String {
                 None => "",
             };
             let dur = step.duration_ms.map(|d| format!(" ({:.2}s)", d as f64 / 1000.0)).unwrap_or_default();
-            s += &format!("{}. `{}` **{}**{} — {}{dur}\n", step.seq, step.timestamp, step.kind.label(), status, step.title);
+            s += &format!(
+                "{}. `{}` **{}**{} — {}{dur}\n",
+                step.seq,
+                step.timestamp,
+                step.kind.label(),
+                status,
+                step.title
+            );
             if let Some(args) = &step.args_preview
                 && !args.is_empty()
             {
@@ -1549,7 +1587,11 @@ pub fn context_brief(trace: &AgentTrace) -> String {
     if !trace.decisions.is_empty() {
         s += "Key decisions:\n";
         for d in trace.decisions.iter().take(6) {
-            let alts = if d.alternatives.is_empty() { String::new() } else { format!(" (alternatives: {})", d.alternatives.join(", ")) };
+            let alts = if d.alternatives.is_empty() {
+                String::new()
+            } else {
+                format!(" (alternatives: {})", d.alternatives.join(", "))
+            };
             let why = if d.rationale.is_empty() { String::new() } else { format!(" — {}", clip(&d.rationale, 120)) };
             s += &format!("- {}: chose {}{alts}{why}\n", d.title, d.chosen);
         }
@@ -1557,7 +1599,11 @@ pub fn context_brief(trace: &AgentTrace) -> String {
     if !trace.problems.is_empty() {
         s += "Problems & resolutions:\n";
         for p in trace.problems.iter().take(6) {
-            let res = p.resolution.as_deref().map(|r| format!(" -> resolved: {}", clip(r, 120))).unwrap_or_else(|| " (unresolved)".into());
+            let res = p
+                .resolution
+                .as_deref()
+                .map(|r| format!(" -> resolved: {}", clip(r, 120)))
+                .unwrap_or_else(|| " (unresolved)".into());
             s += &format!("- {}{res}\n", clip(&p.summary, 120));
         }
     }
@@ -1878,7 +1924,12 @@ pub fn record_tool_call_on(
                         .map(str::trim)
                         .find(|l| l.starts_with("ERROR"))
                         .unwrap_or_else(|| text.lines().next().unwrap_or("validation error"));
-                    trace.record_problem("validation", Some("validate_model".into()), clip(err_line, 160), clip(text, 600));
+                    trace.record_problem(
+                        "validation",
+                        Some("validate_model".into()),
+                        clip(err_line, 160),
+                        clip(text, 600),
+                    );
                 } else if trace.problems.iter().any(|p| !p.resolved && p.source == "validation") {
                     trace.resolve_problem(Some("validation"), "Model validation passed with 0 errors");
                 }
@@ -1892,11 +1943,10 @@ pub fn record_tool_call_on(
 // MCP tool definitions & handlers
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn defs() -> Vec<ToolDef> {
+pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     vec![
-        t(
+        ToolEntry::direct_access(
             "trace_plan",
             ReadOnly,
             "Post or update the live step-by-step execution plan for the active agent trace (shown in the assistant UI and saved with the trace). Use on multi-step engineering tasks and keep step statuses updated as work progresses.",
@@ -1920,8 +1970,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["steps"],
             ),
+            tool_trace_plan,
         ),
-        t(
+        ToolEntry::direct_access(
             "trace_log",
             ReadOnly,
             "Record a structured engineering entry in the active agent trace: a design decision/option with alternatives considered and rationale, a problem encountered and its resolution, an engineer correction, or a note. Automatically links the current model SHA-256 fingerprint.",
@@ -1950,8 +2001,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["kind", "title"],
             ),
+            tool_trace_log,
         ),
-        t(
+        ToolEntry::direct_access(
             "trace_search",
             ReadOnly,
             "Search saved agent traces across projects by keywords, current model, model name, tag, problems, engineer corrections, or simulation runs. Use before repeating a difficult setup, convergence fix, or recurring design.",
@@ -1968,8 +2020,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_trace_search,
         ),
-        t(
+        ToolEntry::direct_args(
             "trace_get",
             ReadOnly,
             "Retrieve full details of a saved agent trace by ID (or 'current' for the active trace): linked designs, runs, plan, decisions with alternatives & rationale, problems & resolutions, engineer corrections, and timeline.",
@@ -1981,8 +2034,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_trace_get,
         ),
-        t(
+        ToolEntry::direct_args(
             "trace_export",
             Files,
             "Export an agent trace as a Markdown engineering record or raw JSON, either returning the text directly or writing it to a file path.",
@@ -1998,19 +2052,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            tool_trace_export,
         ),
     ]
-}
-
-pub(super) fn call(acc: &dyn Access, name: &str, args: &Json) -> Option<Result<String, String>> {
-    match name {
-        "trace_plan" => Some(tool_trace_plan(acc, args)),
-        "trace_log" => Some(tool_trace_log(acc, args)),
-        "trace_search" => Some(tool_trace_search(acc, args)),
-        "trace_get" => Some(tool_trace_get(args)),
-        "trace_export" => Some(tool_trace_export(args)),
-        _ => None,
-    }
 }
 
 fn resolve_or_create_active_trace(acc: &dyn Access, snap: Option<&ModelSnapshot>) -> String {
@@ -2037,20 +2081,27 @@ fn resolve_or_create_active_trace(acc: &dyn Access, snap: Option<&ModelSnapshot>
 fn resolve_read_trace_id(args: &Json) -> Result<String, String> {
     let raw = s_arg(args, "id").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("current");
     if raw.eq_ignore_ascii_case("current") {
-        active_trace_id().ok_or_else(|| "no active trace; call trace_search to list saved traces and pass an explicit id".into())
+        active_trace_id()
+            .ok_or_else(|| "no active trace; call trace_search to list saved traces and pass an explicit id".into())
     } else {
         Ok(raw.to_string())
     }
 }
 
 fn tool_trace_plan(acc: &dyn Access, args: &Json) -> Result<String, String> {
-    let arr = arg(args, "steps").and_then(|v| v.as_array()).ok_or("trace_plan: 'steps' must be an array of {title, status?, note?}")?;
+    let arr = arg(args, "steps")
+        .and_then(|v| v.as_array())
+        .ok_or("trace_plan: 'steps' must be an array of {title, status?, note?}")?;
     if arr.is_empty() {
         return Err("trace_plan: 'steps' must contain at least one step".into());
     }
     let mut steps = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        let title = item["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| format!("trace_plan: steps[{i}] needs a non-empty 'title'"))?;
+        let title = item["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("trace_plan: steps[{i}] needs a non-empty 'title'"))?;
         let status = item["status"].as_str().map(PlanStatus::parse).unwrap_or(PlanStatus::Pending);
         let note = item["note"].as_str().map(str::trim).unwrap_or("").to_string();
         steps.push(PlanStep { title: title.to_string(), status, note });
@@ -2085,9 +2136,12 @@ fn string_list_arg(args: &Json, key: &str) -> Vec<String> {
 fn tool_trace_log(acc: &dyn Access, args: &Json) -> Result<String, String> {
     let kind = s_arg(args, "kind").unwrap_or("").trim().to_ascii_lowercase();
     if !matches!(kind.as_str(), "decision" | "option" | "problem" | "correction" | "note") {
-        return Err(format!("trace_log: 'kind' must be one of decision, option, problem, correction, note (got '{kind}')"));
+        return Err(format!(
+            "trace_log: 'kind' must be one of decision, option, problem, correction, note (got '{kind}')"
+        ));
     }
-    let title = s_arg(args, "title").map(str::trim).filter(|s| !s.is_empty()).ok_or("trace_log: 'title' must be non-empty")?;
+    let title =
+        s_arg(args, "title").map(str::trim).filter(|s| !s.is_empty()).ok_or("trace_log: 'title' must be non-empty")?;
     let chosen = s_arg(args, "chosen").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let alternatives = string_list_arg(args, "alternatives");
     let rationale = s_arg(args, "rationale").map(str::trim).unwrap_or("").to_string();
@@ -2117,7 +2171,8 @@ fn tool_trace_log(acc: &dyn Access, args: &Json) -> Result<String, String> {
             "problem" => {
                 let is_resolved = resolved_arg.unwrap_or_else(|| resolution.is_some());
                 if is_resolved {
-                    let res_text = resolution.unwrap_or_else(|| if rationale.is_empty() { "resolved".into() } else { rationale.clone() });
+                    let res_text = resolution
+                        .unwrap_or_else(|| if rationale.is_empty() { "resolved".into() } else { rationale.clone() });
                     t.resolve_problem(Some(title), res_text);
                 } else {
                     t.record_problem("agent", None, title, rationale);
@@ -2158,9 +2213,7 @@ fn tool_trace_search(acc: &dyn Access, args: &Json) -> Result<String, String> {
         limit,
     };
 
-    if this_model
-        && let Some(snap) = capture_snapshot(acc)
-    {
+    if this_model && let Some(snap) = capture_snapshot(acc) {
         if q.model_name.is_none() && !snap.model_name.is_empty() {
             q.model_name = Some(snap.model_name);
         }
@@ -2224,13 +2277,27 @@ fn tool_trace_get(args: &Json) -> Result<String, String> {
         for m in &t.model_links {
             let sha = short_sha(&m.model_sha256);
             let path = m.model_path.as_deref().map(|p| format!(" ({p})")).unwrap_or_default();
-            out += &format!("  - [{}] {} ({}, {} comps, sha256:{sha}){path}\n", m.role.label(), m.model_name, m.study_kind, m.component_count);
+            out += &format!(
+                "  - [{}] {} ({}, {} comps, sha256:{sha}){path}\n",
+                m.role.label(),
+                m.model_name,
+                m.study_kind,
+                m.component_count
+            );
         }
     }
     if !t.run_links.is_empty() {
         out += "linked runs:\n";
         for r in &t.run_links {
-            out += &format!("  - {} ({}, {} case(s), {}, {:.2}s): {}\n", r.tool_name, r.study_kind, r.case_count, r.status, r.duration_ms as f64 / 1000.0, clip(&r.summary, 160));
+            out += &format!(
+                "  - {} ({}, {} case(s), {}, {:.2}s): {}\n",
+                r.tool_name,
+                r.study_kind,
+                r.case_count,
+                r.status,
+                r.duration_ms as f64 / 1000.0,
+                clip(&r.summary, 160)
+            );
         }
     }
     if !t.plan.is_empty() {
@@ -2330,7 +2397,13 @@ fn tool_trace_export(args: &Json) -> Result<String, String> {
             return Err(format!("trace_export: destination directory '{}' does not exist", parent.display()));
         }
         std::fs::write(&path, rendered.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(format!("exported trace {} as {} to {} ({} bytes)", trace.id, if fmt == "json" { "json" } else { "markdown" }, path.display(), rendered.len()))
+        Ok(format!(
+            "exported trace {} as {} to {} ({} bytes)",
+            trace.id,
+            if fmt == "json" { "json" } else { "markdown" },
+            path.display(),
+            rendered.len()
+        ))
     } else {
         Ok(rendered)
     }
@@ -2439,7 +2512,11 @@ mod tests {
     fn trace_lifecycle_markdown_and_brief() {
         let p = sample_project();
         let snap = ModelSnapshot::from_project(&p, Some(Path::new("/work/hs.json")));
-        let mut t = AgentTrace::new("Size heatsink mass to stay under 340 K at 50 W", "Anthropic (claude-sonnet-4-6)", Some(&snap));
+        let mut t = AgentTrace::new(
+            "Size heatsink mass to stay under 340 K at 50 W",
+            "Anthropic (claude-sonnet-4-6)",
+            Some(&snap),
+        );
         assert_eq!(t.format, FORMAT);
         assert_eq!(t.status, TraceStatus::Active);
         assert_eq!(t.model_links.len(), 1);
@@ -2452,7 +2529,11 @@ mod tests {
         assert_eq!(t.model_links.len(), 1);
 
         t.set_plan(vec![
-            PlanStep { title: "Check baseline thermal balance".into(), status: PlanStatus::Done, note: "T_max = 352 K".into() },
+            PlanStep {
+                title: "Check baseline thermal balance".into(),
+                status: PlanStatus::Done,
+                note: "T_max = 352 K".into(),
+            },
             PlanStep { title: "Increase thermal mass".into(), status: PlanStatus::InProgress, note: String::new() },
         ]);
         t.record_decision(
@@ -2462,7 +2543,12 @@ mod tests {
             "Balances thermal capacity and mass budget",
             Some(snap.sha256.clone()),
         );
-        t.record_problem("validation", Some("validate_model".into()), "Missing fixed temperature boundary", "Static thermal network requires a fixed reference");
+        t.record_problem(
+            "validation",
+            Some("validate_model".into()),
+            "Missing fixed temperature boundary",
+            "Static thermal network requires a fixed reference",
+        );
         assert_eq!(t.summary().open_problem_count, 1);
         t.resolve_problem(Some("temperature"), "Added th_temperature at 298.15 K");
         assert_eq!(t.summary().open_problem_count, 0);
@@ -2500,7 +2586,10 @@ mod tests {
         assert!(md.contains("## Linked Simulation Runs"), "{md}");
 
         let brief = context_brief(&t);
-        assert!(brief.contains("Al 6061-T6") && brief.contains("Added th_temperature") && brief.contains("Block.mass"), "{brief}");
+        assert!(
+            brief.contains("Al 6061-T6") && brief.contains("Added th_temperature") && brief.contains("Block.mass"),
+            "{brief}"
+        );
     }
 
     #[test]
@@ -2517,8 +2606,21 @@ mod tests {
         save_trace(&dir, &t1).unwrap();
 
         let mut t2 = AgentTrace::new("Optimize heatsink mass", "Anthropic", Some(&snap));
-        t2.record_decision("Solver", "SparseQR", vec!["SparseLU".into()], "Handles redundant constraints cleanly", Some(snap.sha256.clone()));
-        t2.record_correction(CorrectionSource::EngineerNote, "Lowered ambient to 293 K", "Lab spec", vec![], None, None);
+        t2.record_decision(
+            "Solver",
+            "SparseQR",
+            vec!["SparseLU".into()],
+            "Handles redundant constraints cleanly",
+            Some(snap.sha256.clone()),
+        );
+        t2.record_correction(
+            CorrectionSource::EngineerNote,
+            "Lowered ambient to 293 K",
+            "Lab spec",
+            vec![],
+            None,
+            None,
+        );
         save_trace(&dir, &t2).unwrap();
 
         // Corrupt file tolerated gracefully
@@ -2540,7 +2642,11 @@ mod tests {
         // Search by model + corrections filter
         let hits = search_traces(
             &dir,
-            &TraceQuery { model_name: Some("ThermalHeatsink".into()), only_with_corrections: true, ..Default::default() },
+            &TraceQuery {
+                model_name: Some("ThermalHeatsink".into()),
+                only_with_corrections: true,
+                ..Default::default()
+            },
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].summary.id, t2.id);

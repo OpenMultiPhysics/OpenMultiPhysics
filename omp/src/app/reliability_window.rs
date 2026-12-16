@@ -75,7 +75,9 @@ fn doc_key(project: &Project) -> String {
 
 fn fmt_dist(d: &Distribution) -> String {
     match d {
-        Distribution::Normal { mean, std } => format!("Normal(μ = {}, σ = {})", viewkit::fmt2(*mean), viewkit::fmt2(*std)),
+        Distribution::Normal { mean, std } => {
+            format!("Normal(μ = {}, σ = {})", viewkit::fmt2(*mean), viewkit::fmt2(*std))
+        }
         Distribution::TruncatedNormal { mean, std, lo, hi } => format!(
             "Truncated Normal(μ = {}, σ = {}, [{}, {}])",
             viewkit::fmt2(*mean),
@@ -83,10 +85,16 @@ fn fmt_dist(d: &Distribution) -> String {
             viewkit::fmt2(*lo),
             viewkit::fmt2(*hi)
         ),
-        Distribution::LogNormal { mu_ln, sigma_ln } => format!("Log-normal(μ_ln = {}, σ_ln = {})", viewkit::fmt2(*mu_ln), viewkit::fmt2(*sigma_ln)),
+        Distribution::LogNormal { mu_ln, sigma_ln } => {
+            format!("Log-normal(μ_ln = {}, σ_ln = {})", viewkit::fmt2(*mu_ln), viewkit::fmt2(*sigma_ln))
+        }
         Distribution::Uniform { lo, hi } => format!("Uniform([{}, {}])", viewkit::fmt2(*lo), viewkit::fmt2(*hi)),
-        Distribution::Triangular { lo, mode, hi } => format!("Triangular([{}, mode {}, {}])", viewkit::fmt2(*lo), viewkit::fmt2(*mode), viewkit::fmt2(*hi)),
-        Distribution::Weibull { shape, scale } => format!("Weibull(k = {}, λ = {})", viewkit::fmt2(*shape), viewkit::fmt2(*scale)),
+        Distribution::Triangular { lo, mode, hi } => {
+            format!("Triangular([{}, mode {}, {}])", viewkit::fmt2(*lo), viewkit::fmt2(*mode), viewkit::fmt2(*hi))
+        }
+        Distribution::Weibull { shape, scale } => {
+            format!("Weibull(k = {}, λ = {})", viewkit::fmt2(*shape), viewkit::fmt2(*scale))
+        }
         Distribution::Beta { alpha, beta, lo, hi } => format!(
             "Beta(α = {}, β = {}, [{}, {}])",
             viewkit::fmt2(*alpha),
@@ -121,7 +129,14 @@ pub fn show(ctx: &egui::Context, project: &Project) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.entry(key).or_insert_with(new_state);
-        detach::native_window(ctx, "reliability_window", "Reliability and surrogates", [700.0, 640.0], &mut open, |ui| body(ui, st, project));
+        detach::native_window(
+            ctx,
+            "reliability_window",
+            "Reliability and surrogates",
+            [700.0, 640.0],
+            &mut open,
+            |ui| body(ui, st, project),
+        );
     });
     if !open {
         set_open(ctx, false);
@@ -265,7 +280,11 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
 
 fn run_row(ui: &mut egui::Ui, st: &mut St, running: bool, ok: bool, project: &Project) {
     ui.horizontal(|ui| {
-        if ui.add_enabled(ok && !running, egui::Button::new(RichText::new("Run").strong())).on_hover_text("Every limit-state / sample evaluation is a model run").clicked() {
+        if ui
+            .add_enabled(ok && !running, egui::Button::new(RichText::new("Run").strong()))
+            .on_hover_text("Every limit-state / sample evaluation is a model run")
+            .clicked()
+        {
             start(ui.ctx(), st, project);
         }
         if running {
@@ -294,12 +313,18 @@ fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let r = (|| -> Result<Out, String> {
-            let errs: Vec<String> = omp::subassembly::validate(&project).iter().filter(|i| i.error).map(|i| i.text(&project)).collect();
+            let errs: Vec<String> =
+                omp::subassembly::validate(&project).iter().filter(|i| i.error).map(|i| i.text(&project)).collect();
             if !errs.is_empty() {
-                return Err(format!("cannot run: {} model error(s):\n{}", errs.len(), errs.iter().take(10).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")));
+                return Err(format!(
+                    "cannot run: {} model error(s):\n{}",
+                    errs.len(),
+                    errs.iter().take(10).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
+                ));
             }
             match tab {
-                Tab::Reliability => reliability::run_reliability_with_setup(&project, &setup, &rel, &cancel).map(|x| Out::Rel(Box::new(x))),
+                Tab::Reliability => reliability::run_reliability_with_setup(&project, &setup, &rel, &cancel)
+                    .map(|x| Out::Rel(Box::new(x))),
                 Tab::Mop => mop::run_mop_with_setup(&project, &setup, &mset, n, &cancel).map(|x| Out::Mop(Box::new(x))),
             }
         })();
@@ -310,7 +335,10 @@ fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
 
 fn show_reliability(ui: &mut egui::Ui, r: &ReliabilityResult) {
     ui.separator();
-    ui.label(RichText::new(format!("{} on '{}': {} model run(s), {:.1} s", r.method, r.constraint, r.n_evals, r.wall_time)).strong());
+    ui.label(
+        RichText::new(format!("{} on '{}': {} model run(s), {:.1} s", r.method, r.constraint, r.n_evals, r.wall_time))
+            .strong(),
+    );
     egui::Grid::new("rel_res").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
         let l = |ui: &mut egui::Ui, k: &str, v: String| {
             ui.label(k);
@@ -349,8 +377,21 @@ fn show_mop(ui: &mut egui::Ui, r: &MopStudyResult) {
     ui.separator();
     ui.label(RichText::new(format!("{} sample(s), {} failed, {:.1} s", r.n_samples, r.n_failed, r.wall_time)).strong());
     for (name, o) in r.output_names.iter().zip(&r.outputs) {
-        egui::CollapsingHeader::new(RichText::new(format!("{name}: {} (CV R² {:.1} %)", o.best_model_label, 100.0 * o.cop)).strong()).id_salt(name).default_open(true).show(ui, |ui| {
-            ui.label(RichText::new(format!("{} training point(s), {} fold(s); inputs kept: {}", o.n_train, o.folds, o.selected_names.join(", "))).small());
+        egui::CollapsingHeader::new(
+            RichText::new(format!("{name}: {} (CV R² {:.1} %)", o.best_model_label, 100.0 * o.cop)).strong(),
+        )
+        .id_salt(name)
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} training point(s), {} fold(s); inputs kept: {}",
+                    o.n_train,
+                    o.folds,
+                    o.selected_names.join(", ")
+                ))
+                .small(),
+            );
             if let Some(a) = o.cop_all_inputs {
                 ui.label(RichText::new(format!("CV R² with all inputs: {:.1} %", 100.0 * a)).small());
             }
@@ -360,7 +401,17 @@ fn show_mop(ui: &mut egui::Ui, r: &MopStudyResult) {
             }
             ui.label(RichText::new("Tournament").small().strong());
             for t in &o.tournament {
-                ui.label(RichText::new(format!("{:<34} CV R² {:>6.1} %  Q2 {:>7.3}  RMSE {:.3e}", t.label, 100.0 * t.cop, t.q2, t.rmse)).small().monospace());
+                ui.label(
+                    RichText::new(format!(
+                        "{:<34} CV R² {:>6.1} %  Q2 {:>7.3}  RMSE {:.3e}",
+                        t.label,
+                        100.0 * t.cop,
+                        t.q2,
+                        t.rmse
+                    ))
+                    .small()
+                    .monospace(),
+                );
             }
             for w in &o.warnings {
                 ui.label(RichText::new(w).small().weak());

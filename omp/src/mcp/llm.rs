@@ -10,9 +10,9 @@ use super::tools::{self, Access};
 use super::trace::{self, AgentTrace, ModelLinkRole, PlanStep, TraceStatus, TraceStepKind};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -26,11 +26,23 @@ pub struct ToolCall {
 #[derive(Clone, Debug)]
 pub enum Turn {
     /// the user's message with what is attached to it (pasted screenshots, files)
-    User { text: String, attachments: Vec<Attachment> },
+    User {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// `blocks`: the reply's content as the Anthropic API sent it, kept when it has thinking
     /// blocks, which go back unchanged while the tool-use loop runs; empty otherwise
-    Assistant { text: String, calls: Vec<ToolCall>, blocks: Vec<Json> },
-    Tool { id: String, name: String, content: String, is_error: bool },
+    Assistant {
+        text: String,
+        calls: Vec<ToolCall>,
+        blocks: Vec<Json>,
+    },
+    Tool {
+        id: String,
+        name: String,
+        content: String,
+        is_error: bool,
+    },
     /// shown to the user only (errors, "stopped")
     Note(String),
 }
@@ -97,7 +109,8 @@ fn sanitize(h: &[Turn]) -> Vec<Turn> {
 /// short note in that message's text, so that a long conversation (and every step of the
 /// tool-use loop) does not send them all again and run into the request size limit.
 fn compact(mut h: Vec<Turn>) -> Vec<Turn> {
-    let payload = |a: &Attachment| matches!(a, Attachment::Image(_) | Attachment::File(File { kind: FileKind::Pdf, .. }));
+    let payload =
+        |a: &Attachment| matches!(a, Attachment::Image(_) | Attachment::File(File { kind: FileKind::Pdf, .. }));
     let last = h.iter().rposition(|t| matches!(t, Turn::User { attachments, .. } if attachments.iter().any(payload)));
     for (i, t) in h.iter_mut().enumerate() {
         let Turn::User { text, attachments } = t else { continue };
@@ -122,7 +135,11 @@ fn compact(mut h: Vec<Turn>) -> Vec<Turn> {
 }
 
 fn post_json(url: &str, headers: &[(&str, String)], body: &Json) -> Result<(u16, Json), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(300))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(300)))
+        .http_status_as_error(false)
+        .build()
+        .into();
     let mut req = agent.post(url);
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
@@ -135,7 +152,12 @@ fn post_json(url: &str, headers: &[(&str, String)], body: &Json) -> Result<(u16,
 }
 
 fn http_error(status: u16, v: &Json, key_hint: &str) -> String {
-    let msg = v["error"]["message"].as_str().or_else(|| v["error"].as_str()).or_else(|| v["message"].as_str()).or_else(|| v["raw"].as_str()).unwrap_or("(no message)");
+    let msg = v["error"]["message"]
+        .as_str()
+        .or_else(|| v["error"].as_str())
+        .or_else(|| v["message"].as_str())
+        .or_else(|| v["raw"].as_str())
+        .unwrap_or("(no message)");
     let hint = match status {
         401 | 403 => format!(" — check the API key ({key_hint})"),
         404 => " — check the model name and the base URL".into(),
@@ -172,7 +194,9 @@ fn anthropic_messages(h: &[Turn]) -> Vec<Json> {
                     out.push(json!({"role": "user", "content": c}));
                 }
             }
-            Turn::Assistant { blocks, .. } if !blocks.is_empty() && Some(i) > last_user => out.push(json!({"role": "assistant", "content": blocks})),
+            Turn::Assistant { blocks, .. } if !blocks.is_empty() && Some(i) > last_user => {
+                out.push(json!({"role": "assistant", "content": blocks}))
+            }
             Turn::Assistant { text, calls, .. } => {
                 let mut c: Vec<Json> = vec![];
                 if !text.is_empty() {
@@ -206,7 +230,10 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
     let key = s.api_key().ok_or_else(|| format!("no API key: {}", s.key_source()))?;
     let base = s.anthropic.base_url.trim_end_matches('/');
     let url = if base.ends_with("/v1") { format!("{base}/messages") } else { format!("{base}/v1/messages") };
-    let tools: Vec<Json> = tools::tool_defs().iter().map(|d| json!({"name": d.name, "description": d.description, "input_schema": d.schema})).collect();
+    let tools: Vec<Json> = tools::tool_defs()
+        .iter()
+        .map(|d| json!({"name": d.name, "description": d.description, "input_schema": d.schema}))
+        .collect();
     let mut body = json!({
         "model": s.anthropic.model,
         "max_tokens": s.max_tokens,
@@ -222,7 +249,11 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
             body["thinking"] = json!({"type": "adaptive"});
         }
     }
-    let (status, v) = post_json(&url, &[("x-api-key", key), ("anthropic-version", "2023-06-01".into()), ("content-type", "application/json".into())], &body)?;
+    let (status, v) = post_json(
+        &url,
+        &[("x-api-key", key), ("anthropic-version", "2023-06-01".into()), ("content-type", "application/json".into())],
+        &body,
+    )?;
     if status >= 400 {
         return Err(http_error(status, &v, "ANTHROPIC_API_KEY"));
     }
@@ -248,7 +279,11 @@ fn anthropic(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
                     r.thinking += th;
                 }
             }
-            Some("tool_use") => r.calls.push(ToolCall { id: b["id"].as_str().unwrap_or("").into(), name: b["name"].as_str().unwrap_or("").into(), args: b["input"].clone() }),
+            Some("tool_use") => r.calls.push(ToolCall {
+                id: b["id"].as_str().unwrap_or("").into(),
+                name: b["name"].as_str().unwrap_or("").into(),
+                args: b["input"].clone(),
+            }),
             _ => {}
         }
     }
@@ -353,7 +388,8 @@ fn parse_openai(v: &Json) -> Result<Reply, String> {
         return Err(format!("unexpected reply: {}", clip(&v.to_string(), 300)));
     }
     let thinking = m["reasoning_content"].as_str().or_else(|| m["reasoning"].as_str()).unwrap_or("").to_string();
-    let mut r = Reply { text: m["content"].as_str().unwrap_or("").to_string(), thinking, calls: vec![], blocks: vec![] };
+    let mut r =
+        Reply { text: m["content"].as_str().unwrap_or("").to_string(), thinking, calls: vec![], blocks: vec![] };
     for (i, c) in m["tool_calls"].as_array().into_iter().flatten().enumerate() {
         let args = match &c["function"]["arguments"] {
             Json::Object(_) => c["function"]["arguments"].clone(),
@@ -393,7 +429,6 @@ fn complete(s: &Settings, h: &[Turn]) -> Result<Reply, String> {
 /// `history` ends with the user's message; everything new is reported through `tx` and `wake`.
 /// `agent` holds the ACP agent process between messages. `trace_id`, when given, resumes recording
 /// into an existing durable agent trace instead of creating a new one.
-#[allow(clippy::too_many_arguments)]
 pub fn run_agent(
     settings: Settings,
     mut history: Vec<Turn>,
@@ -437,8 +472,11 @@ pub fn run_agent(
                     t.link_model(role, s);
                 }
                 let clipped_prompt = clip(prompt_owned.trim(), 2000);
-                let has_activity = t.steps.iter().any(|s| matches!(s.kind, TraceStepKind::AssistantReply | TraceStepKind::ToolCall | TraceStepKind::Run));
-                let has_other_prompt = t.steps.iter().any(|s| s.kind == TraceStepKind::Prompt && s.detail != clipped_prompt);
+                let has_activity = t.steps.iter().any(|s| {
+                    matches!(s.kind, TraceStepKind::AssistantReply | TraceStepKind::ToolCall | TraceStepKind::Run)
+                });
+                let has_other_prompt =
+                    t.steps.iter().any(|s| s.kind == TraceStepKind::Prompt && s.detail != clipped_prompt);
                 if !clipped_prompt.is_empty() && (has_activity || has_other_prompt) {
                     let sha = snap_clone.as_ref().map(|s| s.sha256.clone());
                     t.add_step(TraceStepKind::Prompt, "Follow-up prompt", clipped_prompt, None, None, None, None, sha);
@@ -516,7 +554,16 @@ pub fn run_agent(
         if calls.is_empty() {
             let _ = trace::update_trace(&tid, |t| {
                 if !text_trimmed.is_empty() {
-                    t.add_step(TraceStepKind::AssistantReply, "Assistant reply", clip(&text_trimmed, 2000), None, None, Some(true), None, None);
+                    t.add_step(
+                        TraceStepKind::AssistantReply,
+                        "Assistant reply",
+                        clip(&text_trimmed, 2000),
+                        None,
+                        None,
+                        Some(true),
+                        None,
+                        None,
+                    );
                 }
                 t.finish(TraceStatus::Completed, Some(&text_trimmed));
             });
@@ -538,7 +585,10 @@ pub fn run_agent(
             send(Event::Turn(turn));
         }
     }
-    let msg = format!("stopped after {} steps without a final answer (raise the step limit in Settings, or ask it to continue)", settings.max_steps);
+    let msg = format!(
+        "stopped after {} steps without a final answer (raise the step limit in Settings, or ask it to continue)",
+        settings.max_steps
+    );
     let _ = trace::update_trace(&tid, |t| {
         t.record_problem("step_limit", None, clip(&msg, 160), msg.clone());
         t.finish(TraceStatus::Failed, Some(&msg));
@@ -558,7 +608,10 @@ mod tests {
 
     fn with_files() -> Vec<Turn> {
         let f = |n: &str, d: &[u8]| Attachment::File(File::new(n, d.to_vec()).unwrap());
-        vec![Turn::User { text: "summarize".into(), attachments: vec![f("t.csv", b"a,b\n1,2\n"), f("p.pdf", b"%PDF-1.4 x"), f("b.bin", &[0, 1, 2])] }]
+        vec![Turn::User {
+            text: "summarize".into(),
+            attachments: vec![f("t.csv", b"a,b\n1,2\n"), f("p.pdf", b"%PDF-1.4 x"), f("b.bin", &[0, 1, 2])],
+        }]
     }
 
     #[test]
@@ -603,7 +656,10 @@ mod tests {
         h.extend(with_image());
         let m = anthropic_messages(&h);
         let c = m[2]["content"].as_array().unwrap();
-        assert!(c.iter().all(|b| b["type"] != "document") && c.iter().any(|b| b["type"] == "text" && b["text"].as_str().unwrap().starts_with("<file name=")));
+        assert!(
+            c.iter().all(|b| b["type"] != "document")
+                && c.iter().any(|b| b["type"] == "text" && b["text"].as_str().unwrap().starts_with("<file name="))
+        );
         assert!(m[4]["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"));
     }
 

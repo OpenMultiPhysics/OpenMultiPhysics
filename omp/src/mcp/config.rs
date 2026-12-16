@@ -169,7 +169,14 @@ pub struct AcpOption {
 
 impl Default for AcpCfg {
     fn default() -> Self {
-        AcpCfg { agent: AcpAgent::Claude, command: String::new(), account_only: true, thinking_tokens: Some(CLAUDE_THINKING_MEDIUM), offered: BTreeMap::new(), chosen: BTreeMap::new() }
+        AcpCfg {
+            agent: AcpAgent::Claude,
+            command: String::new(),
+            account_only: true,
+            thinking_tokens: Some(CLAUDE_THINKING_MEDIUM),
+            offered: BTreeMap::new(),
+            chosen: BTreeMap::new(),
+        }
     }
 }
 
@@ -184,10 +191,13 @@ impl AcpCfg {
         if self.agent != AcpAgent::Claude {
             return None;
         }
-        let find = |want: &dyn Fn(&str) -> bool| o.values.iter().find(|v| want(&v.0.to_lowercase())).map(|v| v.0.clone());
+        let find =
+            |want: &dyn Fn(&str) -> bool| o.values.iter().find(|v| want(&v.0.to_lowercase())).map(|v| v.0.clone());
         match o.category.as_str() {
             // the plain Sonnet before variants of it, such as the long-context one
-            "model" => find(&|v| v == "sonnet").or_else(|| find(&|v| v.contains("sonnet") && !v.contains("1m"))).or_else(|| find(&|v| v.contains("sonnet"))),
+            "model" => find(&|v| v == "sonnet")
+                .or_else(|| find(&|v| v.contains("sonnet") && !v.contains("1m")))
+                .or_else(|| find(&|v| v.contains("sonnet"))),
             "thought_level" => find(&|v| v == "medium"),
             _ => None,
         }
@@ -319,7 +329,8 @@ pub fn extra_bin_dirs() -> Vec<PathBuf> {
         if let Some(nvm) = std::env::var_os("NVM_HOME")
             && let Ok(rd) = std::fs::read_dir(nvm)
         {
-            let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("node.exe").is_file()).collect();
+            let mut vers: Vec<PathBuf> =
+                rd.flatten().map(|e| e.path()).filter(|p| p.join("node.exe").is_file()).collect();
             vers.sort();
             v.extend(vers.into_iter().rev());
         }
@@ -333,7 +344,8 @@ pub fn extra_bin_dirs() -> Vec<PathBuf> {
 
 /// PATH for child processes: the app's own, then the extra folders.
 pub fn child_path() -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> =
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     dirs.extend(extra_bin_dirs());
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
@@ -346,19 +358,31 @@ pub fn child_path() -> std::ffi::OsString {
 /// it limits the list.
 pub fn windows_exts(pathext: Option<&str>) -> Vec<&'static str> {
     const ORDER: [&str; 4] = [".exe", ".com", ".cmd", ".bat"];
-    let listed: Vec<String> = pathext.unwrap_or("").split(';').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
-    let v: Vec<&'static str> = ORDER.iter().copied().filter(|e| listed.is_empty() || listed.iter().any(|l| l == e)).collect();
+    let listed: Vec<String> =
+        pathext.unwrap_or("").split(';').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    let v: Vec<&'static str> =
+        ORDER.iter().copied().filter(|e| listed.is_empty() || listed.iter().any(|l| l == e)).collect();
     if v.is_empty() { ORDER.to_vec() } else { v }
 }
 
 /// Looks `name` up: as a path when it has a folder part, else in `dirs` in order. With `windows`
 /// the name gets the extensions of [`windows_exts`] (a name that already ends in one is used as
 /// is), never the bare name, so `npx` finds `npx.cmd` and not the shell script `npx`.
-pub fn resolve_program(name: &str, dirs: &[PathBuf], windows: bool, pathext: Option<&str>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+pub fn resolve_program(
+    name: &str,
+    dirs: &[PathBuf],
+    windows: bool,
+    pathext: Option<&str>,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let names: Vec<String> = if windows {
         let exts = windows_exts(pathext);
         let lower = name.to_ascii_lowercase();
-        if exts.iter().any(|e| lower.ends_with(e)) { vec![name.to_string()] } else { exts.iter().map(|e| format!("{name}{e}")).collect() }
+        if exts.iter().any(|e| lower.ends_with(e)) {
+            vec![name.to_string()]
+        } else {
+            exts.iter().map(|e| format!("{name}{e}")).collect()
+        }
     } else {
         vec![name.to_string()]
     };
@@ -396,7 +420,10 @@ pub fn is_batch(exe: &str) -> bool {
 /// line breaks) are refused, as the standard library does (CVE-2024-24576).
 pub fn quote_cmd_arg(a: &str, always: bool) -> Result<String, String> {
     if let Some(c) = a.chars().find(|c| matches!(c, '"' | '%' | '\r' | '\n' | '\0')) {
-        return Err(format!("`{}` cannot be passed to a .cmd/.bat program because of the character {c:?}", a.escape_debug()));
+        return Err(format!(
+            "`{}` cannot be passed to a .cmd/.bat program because of the character {c:?}",
+            a.escape_debug()
+        ));
     }
     let special = a.is_empty() || a.chars().any(|c| c.is_whitespace() || "&|<>^(),;=".contains(c));
     if !(always || special) {
@@ -436,7 +463,15 @@ pub fn command(exe: &Path, args: &[String]) -> Result<std::process::Command, Str
                 c
             }
             Launch::Batch(line) => {
-                let shell = std::env::var_os("COMSPEC").map(PathBuf::from).filter(|p| p.is_file()).or_else(|| std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("cmd.exe")).filter(|p| p.is_file())).unwrap_or_else(|| PathBuf::from("cmd.exe"));
+                let shell = std::env::var_os("COMSPEC")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        std::env::var_os("SystemRoot")
+                            .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
+                            .filter(|p| p.is_file())
+                    })
+                    .unwrap_or_else(|| PathBuf::from("cmd.exe"));
                 let mut c = std::process::Command::new(shell);
                 c.raw_arg(line);
                 c
@@ -496,7 +531,15 @@ pub const OPENAI_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// The effort levels an Anthropic model accepts (none: the model has no effort setting).
 pub fn anthropic_efforts(model: &str) -> &'static [&'static str] {
     let is = |p: &[&str]| p.iter().any(|p| model.starts_with(p));
-    if is(&["claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-opus-4-7", "claude-opus-4-8"]) {
+    if is(&[
+        "claude-fable-5",
+        "claude-mythos-5",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+    ]) {
         &["low", "medium", "high", "xhigh", "max"]
     } else if is(&["claude-opus-4-6", "claude-sonnet-4-6"]) {
         &["low", "medium", "high", "max"]
@@ -510,15 +553,24 @@ pub fn anthropic_efforts(model: &str) -> &'static [&'static str] {
 pub const CLAUDE_THINKING_MEDIUM: u32 = 10_000;
 pub const DEFAULT_MCP_PORT: u16 = 27879;
 
-
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             provider: Provider::Acp,
             provider_chosen: false,
             api_provider: Provider::Anthropic,
-            anthropic: ProviderCfg { model: "claude-sonnet-5-5".into(), base_url: "https://api.anthropic.com".into(), api_key: String::new(), ..Default::default() },
-            openai: ProviderCfg { model: "gpt-4.1".into(), base_url: "https://api.openai.com/v1".into(), api_key: String::new(), ..Default::default() },
+            anthropic: ProviderCfg {
+                model: "claude-sonnet-5-5".into(),
+                base_url: "https://api.anthropic.com".into(),
+                api_key: String::new(),
+                ..Default::default()
+            },
+            openai: ProviderCfg {
+                model: "gpt-4.1".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+                ..Default::default()
+            },
             acp: AcpCfg::default(),
             max_tokens: 8192,
             max_steps: 30,
@@ -534,7 +586,8 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let mut s: Settings = std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut s: Settings =
+            std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let d = Settings::default();
         if s.api_provider == Provider::Acp {
             s.api_provider = Provider::Anthropic;
@@ -543,7 +596,8 @@ impl Settings {
         // Anthropic without any key was never usable, so it can only be the old default: move it
         // to ACP. Any other provider (or Anthropic with a key) was set up by the user.
         if !s.provider_chosen {
-            let has_key = !s.anthropic.api_key.trim().is_empty() || std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+            let has_key = !s.anthropic.api_key.trim().is_empty()
+                || std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
             if s.provider == Provider::Anthropic && !has_key {
                 s.provider = Provider::Acp;
             } else if s.provider != Provider::Acp {
@@ -633,7 +687,9 @@ impl Settings {
         if !k.is_empty() {
             return Some(k.to_string());
         }
-        self.key_env_vars().iter().find_map(|v| std::env::var(v).ok().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()))
+        self.key_env_vars()
+            .iter()
+            .find_map(|v| std::env::var(v).ok().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()))
     }
 
     /// Whether the assistant can be used now: a key (or local server), or the agent's program found.
@@ -648,7 +704,9 @@ impl Settings {
     /// Whether the base URL is a machine-local server (no key needed).
     pub fn is_local(&self) -> bool {
         let u = self.active().base_url.to_lowercase();
-        ["://localhost", "://127.0.0.1", "://[::1]", "://0.0.0.0", "://host.docker.internal"].iter().any(|p| u.contains(p))
+        ["://localhost", "://127.0.0.1", "://[::1]", "://0.0.0.0", "://host.docker.internal"]
+            .iter()
+            .any(|p| u.contains(p))
     }
 
     /// Where the key comes from, for the settings page.
@@ -658,7 +716,9 @@ impl Settings {
         }
         if !self.active().api_key.trim().is_empty() {
             "saved key".into()
-        } else if let Some(v) = self.key_env_vars().iter().find(|v| std::env::var(v).ok().is_some_and(|x| !x.trim().is_empty())) {
+        } else if let Some(v) =
+            self.key_env_vars().iter().find(|v| std::env::var(v).ok().is_some_and(|x| !x.trim().is_empty()))
+        {
             format!("environment variable {v}")
         } else if self.is_local() {
             "none needed (local server)".into()
@@ -694,23 +754,38 @@ mod tests {
         assert_eq!(resolve_program("npx", &dirs, true, None, &has).map(|p| norm(&p)), Some("C:/Node/npx.cmd".into()));
         // .exe beats .cmd within one folder
         let both = |p: &Path| ["C:/Node/tool.cmd", "C:/Node/tool.exe"].contains(&norm(p).as_str());
-        assert_eq!(resolve_program("tool", &dirs, true, None, &both).map(|p| norm(&p)), Some("C:/Node/tool.exe".into()));
+        assert_eq!(
+            resolve_program("tool", &dirs, true, None, &both).map(|p| norm(&p)),
+            Some("C:/Node/tool.exe".into())
+        );
         // the bare script alone is not a program on Windows
         let only_script = |p: &Path| norm(p) == "C:/Node/npx";
         assert_eq!(resolve_program("npx", &dirs, true, None, &only_script), None);
         // but it is where there are no extensions
-        assert_eq!(resolve_program("npx", &dirs, false, None, &only_script).map(|p| norm(&p)), Some("C:/Node/npx".into()));
+        assert_eq!(
+            resolve_program("npx", &dirs, false, None, &only_script).map(|p| norm(&p)),
+            Some("C:/Node/npx".into())
+        );
         // a name with a runnable extension is used as is
         let cmd = |p: &Path| norm(p) == "C:/Node/npx.cmd";
-        assert_eq!(resolve_program("npx.cmd", &dirs, true, None, &cmd).map(|p| norm(&p)), Some("C:/Node/npx.cmd".into()));
+        assert_eq!(
+            resolve_program("npx.cmd", &dirs, true, None, &cmd).map(|p| norm(&p)),
+            Some("C:/Node/npx.cmd".into())
+        );
         // PATHEXT limits the choice
-        assert_eq!(resolve_program("npx", &dirs, true, Some(".EXE"), &has).map(|p| norm(&p)), Some("C:/Other/npx.exe".into()));
+        assert_eq!(
+            resolve_program("npx", &dirs, true, Some(".EXE"), &has).map(|p| norm(&p)),
+            Some("C:/Other/npx.exe".into())
+        );
     }
 
     #[test]
     fn explicit_paths_are_not_searched() {
         let has = |p: &Path| norm(p) == "D:/tools/agent.cmd";
-        assert_eq!(resolve_program("D:\\tools\\agent", &[PathBuf::from("C:/x")], true, None, &has).map(|p| norm(&p)), Some("D:/tools/agent.cmd".into()));
+        assert_eq!(
+            resolve_program("D:\\tools\\agent", &[PathBuf::from("C:/x")], true, None, &has).map(|p| norm(&p)),
+            Some("D:/tools/agent.cmd".into())
+        );
         assert_eq!(resolve_program("D:\\tools\\other", &[], true, None, &has), None);
     }
 
@@ -726,8 +801,17 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let dirs: Vec<String> = windows_node_dirs(&|k| env.get(k).map(|v| v.to_string())).iter().map(|p| norm(p)).collect();
-        for want in ["C:/Program Files/nodejs", "C:/Users/me/AppData/Roaming/npm", "C:/nvm4w/nodejs", "D:/Volta/bin", "C:/Users/me/AppData/Local/Volta/bin", "D:/fnm/aliases/default", "C:/Users/me/AppData/Roaming/fnm/aliases/default"] {
+        let dirs: Vec<String> =
+            windows_node_dirs(&|k| env.get(k).map(|v| v.to_string())).iter().map(|p| norm(p)).collect();
+        for want in [
+            "C:/Program Files/nodejs",
+            "C:/Users/me/AppData/Roaming/npm",
+            "C:/nvm4w/nodejs",
+            "D:/Volta/bin",
+            "C:/Users/me/AppData/Local/Volta/bin",
+            "D:/fnm/aliases/default",
+            "C:/Users/me/AppData/Roaming/fnm/aliases/default",
+        ] {
             assert!(dirs.iter().any(|d| d == want), "missing {want} in {dirs:?}");
         }
         // no duplicates even though ProgramFiles and the fallback name the same folder
@@ -738,7 +822,10 @@ mod tests {
     #[test]
     fn cmd_quoting() {
         assert_eq!(quote_cmd_arg("-y", false).unwrap(), "-y");
-        assert_eq!(quote_cmd_arg("@zed-industries/claude-agent-acp", false).unwrap(), "@zed-industries/claude-agent-acp");
+        assert_eq!(
+            quote_cmd_arg("@zed-industries/claude-agent-acp", false).unwrap(),
+            "@zed-industries/claude-agent-acp"
+        );
         assert_eq!(quote_cmd_arg("a b", false).unwrap(), "\"a b\"");
         assert_eq!(quote_cmd_arg("a&b", false).unwrap(), "\"a&b\"");
         assert_eq!(quote_cmd_arg("", false).unwrap(), "\"\"");
@@ -754,7 +841,10 @@ mod tests {
         let args = vec!["-y".to_string(), "@zed-industries/claude-agent-acp".to_string()];
         let line = batch_command_line("C:\\Program Files\\nodejs\\npx.cmd", &args).unwrap();
         assert_eq!(line, "/d /s /c \"\"C:\\Program Files\\nodejs\\npx.cmd\" -y @zed-industries/claude-agent-acp\"");
-        assert_eq!(plan_launch("C:\\x\\NPX.CMD", &args).unwrap(), Launch::Batch("/d /s /c \"\"C:\\x\\NPX.CMD\" -y @zed-industries/claude-agent-acp\"".into()));
+        assert_eq!(
+            plan_launch("C:\\x\\NPX.CMD", &args).unwrap(),
+            Launch::Batch("/d /s /c \"\"C:\\x\\NPX.CMD\" -y @zed-industries/claude-agent-acp\"".into())
+        );
         assert_eq!(plan_launch("C:\\x\\a.bat", &[]).unwrap(), Launch::Batch("/d /s /c \"\"C:\\x\\a.bat\"\"".into()));
         assert_eq!(plan_launch("C:\\x\\agy.exe", &args).unwrap(), Launch::Direct);
         assert!(batch_command_line("C:\\x\\a.cmd", &["a\"&calc".to_string()]).is_err());

@@ -8,7 +8,9 @@ use super::numfield;
 use super::theme;
 use super::viewkit::{self, Severity};
 use eframe::egui::{self, RichText};
-use omp::export::{self, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit, TouchstoneOptions, TouchstoneParam, VtkOptions, VtkSource};
+use omp::export::{
+    self, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit, TouchstoneOptions, TouchstoneParam, VtkOptions, VtkSource,
+};
 use omp::fmu_export::{self, FmiVersion, FmuOptions};
 use omp::model::Project;
 use omp::run::CaseResult;
@@ -351,7 +353,9 @@ fn body(
     st.case = st.case.min(n_cases - 1);
 
     let mut ready = !st.kind.needs_results() || !usable.is_empty();
-    if st.kind == ExportKind::Spice && !project.components.iter().any(|c| c.kind.starts_with("el_")) {
+    if st.kind == ExportKind::Spice
+        && !project.components.iter().any(|c| omp::library::is_kind_family(&c.kind, "circuit"))
+    {
         ready = false;
     }
     if st.kind == ExportKind::Fmu && !matches!(project.study.kind, omp::model::StudyKind::Transient) {
@@ -383,7 +387,13 @@ fn body(
                     let accent_bg = theme::solid_accent_bg(dark);
                     let ink = theme::on_solid(accent_bg);
                     if ui
-                        .add(egui::Button::new((icons::atom_colored(ic::POP_OUT, 14.0, ink), RichText::new("Open Action Recorder Window…").color(ink).strong())).fill(accent_bg))
+                        .add(
+                            egui::Button::new((
+                                icons::atom_colored(ic::POP_OUT, 14.0, ink),
+                                RichText::new("Open Action Recorder Window…").color(ink).strong(),
+                            ))
+                            .fill(accent_bg),
+                        )
                         .clicked()
                     {
                         open_recorder = true;
@@ -392,7 +402,11 @@ fn body(
                     let accent_bg = theme::solid_accent_bg(dark);
                     let ink = theme::on_solid(accent_bg);
                     let btn = if ready && !busy {
-                        egui::Button::new((icons::atom_colored(ic::EXPORT, 14.0, ink), RichText::new("Export…").color(ink).strong())).fill(accent_bg)
+                        egui::Button::new((
+                            icons::atom_colored(ic::EXPORT, 14.0, ink),
+                            RichText::new("Export…").color(ink).strong(),
+                        ))
+                        .fill(accent_bg)
                     } else {
                         egui::Button::new((icons::atom(ic::EXPORT), RichText::new("Export…").strong()))
                     };
@@ -593,7 +607,7 @@ fn body(
                 });
                 ui.checkbox(&mut st.include_analysis, "Analysis directives (.OP, .TRAN, .AC, .DC)");
                 ui.checkbox(&mut st.include_node_map, "Node map comment (SPICE node → component pin)");
-                if !project.components.iter().any(|c| c.kind.starts_with("el_")) {
+                if !project.components.iter().any(|c| omp::library::is_kind_family(&c.kind, "circuit")) {
                     ui.add_space(theme::SP_XS);
                     viewkit::status_banner(ui, Severity::Warn, "The model has no electrical (el_*) components.");
                 }
@@ -834,7 +848,11 @@ fn start(
     };
     let (filter_name, exts, suffix): (&str, &[&str], &str) = match st.kind {
         ExportKind::Vtu => ("VTK unstructured grid", &["vtu"], ".vtu"),
-        ExportKind::Touchstone => ("Touchstone", if st.ts_ports == 2 { &["s2p"] } else { &["s1p", "s2p"] }, if st.ts_ports == 2 { ".s2p" } else { ".s1p" }),
+        ExportKind::Touchstone => (
+            "Touchstone",
+            if st.ts_ports == 2 { &["s2p"] } else { &["s1p", "s2p"] },
+            if st.ts_ports == 2 { ".s2p" } else { ".s1p" },
+        ),
         ExportKind::Spice => ("SPICE netlist", &["cir"], ".cir"),
         ExportKind::Fmu => ("FMU", &["fmu"], ".fmu"),
         ExportKind::Gltf => ("glTF 2.0 Binary", &["glb"], ".glb"),
@@ -872,7 +890,8 @@ fn start(
     ts.port2_probe = opt(&st.ts_probe2);
     ts.s21_channel = opt(&st.ts_s21);
     ts.ref_channel = opt(&st.ts_ref);
-    let spice = SpiceOptions { case: st.case, include_analysis: st.include_analysis, include_node_map: st.include_node_map };
+    let spice =
+        SpiceOptions { case: st.case, include_analysis: st.include_analysis, include_node_map: st.include_node_map };
     let fmu = FmuOptions {
         version: st.fmu_version,
         case: st.case,
@@ -899,14 +918,20 @@ fn start(
 
     std::thread::spawn(move || {
         let r: Result<String, String> = match kind {
-            ExportKind::Vtu => results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
-                if vtu_mode == VtuFrameMode::Range {
-                    export_vtu_range(&path, res, vtk_source, vtk_domain.as_deref(), vtu_range.0, vtu_range.1)
-                } else {
-                    export::export_vtk(&path, res, &vtk).map(summary)
-                }
-            }),
-            ExportKind::Touchstone => results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| export::export_touchstone(&path, res, &ts)).map(summary),
+            ExportKind::Vtu => {
+                results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
+                    if vtu_mode == VtuFrameMode::Range {
+                        export_vtu_range(&path, res, vtk_source, vtk_domain.as_deref(), vtu_range.0, vtu_range.1)
+                    } else {
+                        export::export_vtk(&path, res, &vtk).map(summary)
+                    }
+                })
+            }
+            ExportKind::Touchstone => results
+                .get(ix)
+                .ok_or_else(|| "No simulation result selected.".to_string())
+                .and_then(|res| export::export_touchstone(&path, res, &ts))
+                .map(summary),
             ExportKind::Spice => export::export_spice(&path, &project, &spice).map(summary),
             ExportKind::Fmu => fmu_export::write_fmu(&project, &fmu, &path).map(|o| {
                 let mut s = format!(
@@ -917,35 +942,50 @@ fn start(
                     o.spec.inputs.len(),
                     o.spec.outputs.len(),
                     o.spec.params.len(),
-                    if o.has_binary { format!(", binary for {}", o.platform) } else { ", no binary (description only)".into() }
+                    if o.has_binary {
+                        format!(", binary for {}", o.platform)
+                    } else {
+                        ", no binary (description only)".into()
+                    }
                 );
                 for n in &o.notes {
                     s.push_str(&format!("\n{n}"));
                 }
                 s
             }),
-            ExportKind::Gltf => results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
-                let opts = omp::gltf_export::GlbOptions {
-                    animate: gltf_animate && res.frames.len() > 1,
-                    appearances,
-                    texture_dir,
-                    ..Default::default()
-                };
-                omp::gltf_export::export_glb_file(&path, res, &opts).map(|bytes| format!("Wrote glTF 2.0 ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()))
-            }),
-            ExportKind::Html3d => results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
-                let opts = omp::html3d::Html3dOptions {
-                    mode: omp::html3d::HtmlViewerMode::Interactive,
-                    animate: html_animate && res.frames.len() > 1,
-                    dark: html_dark,
-                    include_quantities: html_include_quantities,
-                    appearances,
-                    texture_dir,
-                    ..Default::default()
-                };
-                let title = if res.case_name.is_empty() { project.name.clone() } else { format!("{} — {}", project.name, res.case_name) };
-                omp::html3d::export_html3d_file(&path, &title, res, &opts).map(|bytes| format!("Wrote HTML 3D viewer ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()))
-            }),
+            ExportKind::Gltf => {
+                results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
+                    let opts = omp::gltf_export::GlbOptions {
+                        animate: gltf_animate && res.frames.len() > 1,
+                        appearances,
+                        texture_dir,
+                        ..Default::default()
+                    };
+                    omp::gltf_export::export_glb_file(&path, res, &opts)
+                        .map(|bytes| format!("Wrote glTF 2.0 ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display()))
+                })
+            }
+            ExportKind::Html3d => {
+                results.get(ix).ok_or_else(|| "No simulation result selected.".to_string()).and_then(|res| {
+                    let opts = omp::html3d::Html3dOptions {
+                        mode: omp::html3d::HtmlViewerMode::Interactive,
+                        animate: html_animate && res.frames.len() > 1,
+                        dark: html_dark,
+                        include_quantities: html_include_quantities,
+                        appearances,
+                        texture_dir,
+                        ..Default::default()
+                    };
+                    let title = if res.case_name.is_empty() {
+                        project.name.clone()
+                    } else {
+                        format!("{} — {}", project.name, res.case_name)
+                    };
+                    omp::html3d::export_html3d_file(&path, &title, res, &opts).map(|bytes| {
+                        format!("Wrote HTML 3D viewer ({:.1} KB) to {}", bytes as f64 / 1024.0, path.display())
+                    })
+                })
+            }
             ExportKind::Pyomp => Ok(String::new()),
         };
         *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -969,19 +1009,16 @@ fn export_vtu_range(
     for f in start..=hi {
         let fname = format!("{stem}_{f:04}.vtu");
         let fpath = dir.join(&fname);
-        let opts = VtkOptions {
-            source,
-            frame: Some(f),
-            domain: domain.map(|s| s.to_string()),
-            all_frames: false,
-        };
+        let opts = VtkOptions { source, frame: Some(f), domain: domain.map(|s| s.to_string()), all_frames: false };
         let s = export::export_vtk(&fpath, res, &opts)?;
         total_bytes += s.bytes;
         let t = res.time.get(f).copied().unwrap_or(f as f64);
         datasets.push((t, fname));
     }
     let pvd_path = dir.join(format!("{stem}.pvd"));
-    let mut pvd = String::from("<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <Collection>\n");
+    let mut pvd = String::from(
+        "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <Collection>\n",
+    );
     for (t, fname) in &datasets {
         pvd.push_str(&format!("    <DataSet timestep=\"{t}\" group=\"\" part=\"0\" file=\"{fname}\"/>\n"));
     }

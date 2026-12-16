@@ -2,10 +2,10 @@
 //! "auto" / "automatic" (or `0`, `< 0`, `-1`, or empty text meaning automatic), so the
 //! properties panel can display it inline right next to the input box.
 
+use super::props::ExprCtx;
+use super::viewkit::{fmt_unit, fmt2};
 use omp::library::ParamDef;
 use omp::model::{Component, Project, Value};
-use super::props::ExprCtx;
-use super::viewkit::{fmt2, fmt_unit};
 
 /// Evaluates a numeric attribute on `c` using the active case `ex`, falling back to `default`.
 fn eval_num(c: &Component, key: &str, ex: &ExprCtx, default: f64) -> f64 {
@@ -132,7 +132,10 @@ pub fn resolve(
                 let tip = format!("Resolved joint location: {s}\n({desc})");
                 return Some((s, tip));
             }
-            return Some(("between parts".into(), "Resolved automatically from connected part bounds at assembly.".into()));
+            return Some((
+                "between parts".into(),
+                "Resolved automatically from connected part bounds at assembly.".into(),
+            ));
         }
     }
 
@@ -152,7 +155,10 @@ pub fn resolve(
         if let Value::Vec3(v) = val {
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             if len <= 1e-12 {
-                return Some(("⊥ axis A".into(), "Automatic: cross arms oriented perpendicular to shaft axis A.".into()));
+                return Some((
+                    "⊥ axis A".into(),
+                    "Automatic: cross arms oriented perpendicular to shaft axis A.".into(),
+                ));
             }
         }
     }
@@ -161,7 +167,10 @@ pub fn resolve(
         let r = eval_num(comp, "r", ex, 0.02).max(1e-6);
         let sz = eval_vec3(comp, "size", ex, [0.4, 0.4, 0.4]);
         let nz = ((sz[2] - 2.0 * r) / (2.02 * r)).floor().max(0.0) as i64 + 1;
-        return Some((format!("{nz} layers"), format!("Uncapped: fills box height ({} m) → {nz} layers.", fmt2(sz[2]))));
+        return Some((
+            format!("{nz} layers"),
+            format!("Uncapped: fills box height ({} m) → {nz} layers.", fmt2(sz[2])),
+        ));
     }
 
     if kind == "fe_line" && matches!(key, "stress_c" | "stress_area" | "stress_inertia") {
@@ -234,7 +243,10 @@ pub fn resolve(
 
     if kind == "el_resistor" && key == "ntc_b" && num_v.is_some_and(|v| v <= 0.0) {
         let a = eval_num(comp, "alpha_r", ex, 0.0);
-        return Some((format!("linear α={}", fmt2(a)), "0 uses the linear temperature coefficient α instead of NTC B-equation.".into()));
+        return Some((
+            format!("linear α={}", fmt2(a)),
+            "0 uses the linear temperature coefficient α instead of NTC B-equation.".into(),
+        ));
     }
 
     if matches!(kind, "el_vsource" | "el_isource") && key == "period" && num_v.is_some_and(|v| v <= 0.0) {
@@ -242,7 +254,10 @@ pub fn resolve(
     }
 
     if kind == "el_solenoid" && key == "force_lut" && text_v.is_some_and(|s| s.trim().is_empty()) {
-        return Some(("co-energy ∂ψ/∂x".into(), "Automatic: computes force from the co-energy derivative of the flux LUT.".into()));
+        return Some((
+            "co-energy ∂ψ/∂x".into(),
+            "Automatic: computes force from the co-energy derivative of the flux LUT.".into(),
+        ));
     }
 
     if kind == "el_vhz" && key == "ramp" && num_v.is_some_and(|v| v <= 0.0) {
@@ -269,7 +284,10 @@ pub fn resolve(
         let l = eval_num(comp, "length", ex, 1.0).max(1e-6);
         let dx = eval_num(comp, "dx", ex, 0.02).max(1e-4);
         let n = (l / dx).ceil().max(2.0) as usize;
-        return Some((format!("{n} cells"), format!("Automatic: ceil(L / dx) = ceil({} / {}) = {n} cells.", fmt2(l), fmt2(dx))));
+        return Some((
+            format!("{n} cells"),
+            format!("Automatic: ceil(L / dx) = ceil({} / {}) = {n} cells.", fmt2(l), fmt2(dx)),
+        ));
     }
 
     if kind == "gas_source" && key == "area" && num_v.is_some_and(|v| v <= 0.0) {
@@ -279,15 +297,24 @@ pub fn resolve(
                 if d > 0.0 {
                     let a = std::f64::consts::FRAC_PI_4 * d * d;
                     let s = fmt_val(a, "m²", disp_unit);
-                    return Some((s.clone(), format!("Automatic: cross-section of connected pipe '{}' (d = {} m) = {s}", oc.name, fmt2(d))));
+                    return Some((
+                        s.clone(),
+                        format!("Automatic: cross-section of connected pipe '{}' (d = {} m) = {s}", oc.name, fmt2(d)),
+                    ));
                 }
             }
         }
         return Some(("pipe area".into(), "Automatic: uses the connected pipe's cross-sectional area.".into()));
     }
 
-    if (kind == "gas_setup" || kind.starts_with("chem_")) && key == "phase" && text_v.is_some_and(|s| s.trim().is_empty()) {
-        return Some(("first phase".into(), "Automatic: selects the first phase defined in the mechanism file.".into()));
+    if (kind == "gas_setup" || omp::library::is_kind_family(kind, "chem"))
+        && key == "phase"
+        && text_v.is_some_and(|s| s.trim().is_empty())
+    {
+        return Some((
+            "first phase".into(),
+            "Automatic: selects the first phase defined in the mechanism file.".into(),
+        ));
     }
 
     // ------------------------------------------------------------------ 5. CFD (omp-lbm)
@@ -315,14 +342,13 @@ pub fn resolve(
                     }
                 }
                 let floor = if unknown || dt_max <= 0.0 { 50.0 } else { 0.0 };
-                let ts = if dt_max > 0.0 {
-                    (if dim3 { dt_max / 3.0 } else { dt_max }).max(floor)
-                } else {
-                    50.0
-                }
-                .max(1e-3);
+                let ts =
+                    if dt_max > 0.0 { (if dim3 { dt_max / 3.0 } else { dt_max }).max(floor) } else { 50.0 }.max(1e-3);
                 let s = fmt_val(ts, "K", disp_unit);
-                return Some((s.clone(), format!("Automatic temperature scale estimated from domain/body temperatures: {s}")));
+                return Some((
+                    s.clone(),
+                    format!("Automatic temperature scale estimated from domain/body temperatures: {s}"),
+                ));
             }
             "u_ref" if num_v.is_some_and(|v| v <= 0.0) => {
                 let u_inf = eval_vec3(comp, "u_inf", ex, [0.0; 3]);
@@ -341,7 +367,10 @@ pub fn resolve(
                 }
                 let u = if u_max > 0.0 { u_max } else { 1.0 };
                 let s = fmt_val(u, "m/s", disp_unit);
-                return Some((s.clone(), format!("Automatic reference speed (from U∞, rotors, bodies; fallback 1 m/s): {s}")));
+                return Some((
+                    s.clone(),
+                    format!("Automatic reference speed (from U∞, rotors, bodies; fallback 1 m/s): {s}"),
+                ));
             }
             "device" if int_v.is_some_and(|i| i < 0) => {
                 return Some(("fastest GPU".into(), "Automatic: omp-lbm selects the fastest available compute device (preferring CUDA when present, else wgpu).".into()));
@@ -352,9 +381,15 @@ pub fn resolve(
                     _ => -1,
                 };
                 if dev < 0 {
-                    return Some(("single (fastest GPU)".into(), "Empty: runs on a single device using the 'Compute device' setting (fastest GPU).".into()));
+                    return Some((
+                        "single (fastest GPU)".into(),
+                        "Empty: runs on a single device using the 'Compute device' setting (fastest GPU).".into(),
+                    ));
                 }
-                return Some((format!("single (device #{dev})"), format!("Empty: runs on a single device using 'Compute device' = {dev}.")));
+                return Some((
+                    format!("single (device #{dev})"),
+                    format!("Empty: runs on a single device using 'Compute device' = {dev}."),
+                ));
             }
             "precision" if text_v.is_some_and(|s| s.starts_with("Automatic")) => {
                 let dim3 = choice_str(comp, "dim").contains("3D") || eval_num(comp, "nz", ex, 1.0) > 1.0;
@@ -362,7 +397,10 @@ pub fn resolve(
                 return Some((prec.into(), format!("Automatic: selects {prec} based on domain dimension.")));
             }
             "vol_cells" if int_v.is_some_and(|i| i <= 0) => {
-                return Some(("plane only".into(), "0 disables volume output; only the stored output plane is saved.".into()));
+                return Some((
+                    "plane only".into(),
+                    "0 disables volume output; only the stored output plane is saved.".into(),
+                ));
             }
             "y_amb" if text_v.is_some_and(|s| s.trim().is_empty()) => {
                 let ox = project
@@ -375,10 +413,16 @@ pub fn resolve(
                 return Some((ox.to_string(), format!("Automatic: uses oxidizer composition '{ox}'.")));
             }
             "r_fuels" if text_v.is_some_and(|s| s.trim().is_empty()) => {
-                return Some(("all fuel species".into(), "Automatic: reacts every fuel species present in the transported species list.".into()));
+                return Some((
+                    "all fuel species".into(),
+                    "Automatic: reacts every fuel species present in the transported species list.".into(),
+                ));
             }
             "r_ea" if num_v.is_some_and(|v| v <= 0.0) => {
-                return Some(("Westbrook–Dryer".into(), "Automatic: uses tabulated Westbrook–Dryer (1981) activation energy for each fuel.".into()));
+                return Some((
+                    "Westbrook–Dryer".into(),
+                    "Automatic: uses tabulated Westbrook–Dryer (1981) activation energy for each fuel.".into(),
+                ));
             }
             _ => {}
         }
@@ -386,15 +430,33 @@ pub fn resolve(
 
     if kind == "cfd_body" && num_v.is_some_and(|v| v <= 0.0) {
         match key {
-            "a_ref" => return Some(("frontal area".into(), "Automatic: projected frontal area of the body geometry along the flow direction.".into())),
-            "l_char" => return Some(("flow length".into(), "Automatic: diameter for spheres/cylinders, or streamwise length of the body geometry.".into())),
-            "area" => return Some(("surface area".into(), "Automatic: total wetted surface area of the body geometry.".into())),
+            "a_ref" => {
+                return Some((
+                    "frontal area".into(),
+                    "Automatic: projected frontal area of the body geometry along the flow direction.".into(),
+                ));
+            }
+            "l_char" => {
+                return Some((
+                    "flow length".into(),
+                    "Automatic: diameter for spheres/cylinders, or streamwise length of the body geometry.".into(),
+                ));
+            }
+            "area" => {
+                return Some((
+                    "surface area".into(),
+                    "Automatic: total wetted surface area of the body geometry.".into(),
+                ));
+            }
             _ => {}
         }
     }
 
     if kind == "cfd_inlet" && key == "x_in" && text_v.is_some_and(|s| s.trim().is_empty()) {
-        return Some(("ambient y_amb".into(), "Automatic: uses the ambient composition of the connected CFD domain.".into()));
+        return Some((
+            "ambient y_amb".into(),
+            "Automatic: uses the ambient composition of the connected CFD domain.".into(),
+        ));
     }
 
     // ------------------------------------------------------------------ 5b. SPH (per-component particle detail)
@@ -424,7 +486,11 @@ pub fn resolve(
                 }
                 omp::geom::eval::EvaluatedPrimitive::Sphere { center, radius } => {
                     let r = radius.abs();
-                    return Some(([center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + r], false));
+                    return Some((
+                        [center[0] - r, center[1] - r, center[2] - r],
+                        [center[0] + r, center[1] + r, center[2] + r],
+                        false,
+                    ));
                 }
                 omp::geom::eval::EvaluatedPrimitive::Cylinder { a, b, radius } => {
                     let r = radius.abs();
@@ -442,7 +508,11 @@ pub fn resolve(
                 }
                 omp::geom::eval::EvaluatedPrimitive::Ellipsoid { center, semi, .. } => {
                     let s = [semi[0].abs(), semi[1].abs(), semi[2].abs()];
-                    return Some(([center[0] - s[0], center[1] - s[1], center[2] - s[2]], [center[0] + s[0], center[1] + s[1], center[2] + s[2]], false));
+                    return Some((
+                        [center[0] - s[0], center[1] - s[1], center[2] - s[2]],
+                        [center[0] + s[0], center[1] + s[1], center[2] + s[2]],
+                        false,
+                    ));
                 }
                 omp::geom::eval::EvaluatedPrimitive::Rect { center, size, angle_deg } => {
                     let rad = angle_deg.to_radians();
@@ -540,11 +610,7 @@ pub fn resolve(
         } else {
             choice_str(dom, "detail")
         };
-        let size_plane = if dim3 {
-            size
-        } else {
-            [size[axes[0]], size[axes[1]], size[axes[2]]]
-        };
+        let size_plane = if dim3 { size } else { [size[axes[0]], size[axes[1]], size[axes[2]]] };
         let dx_dom = omp::sph::defs::resolve_dx(detail, dim3, size_plane, particles_across, explicit_dx);
         let h_ratio = eval_num(dom, "h_ratio", ex, 1.3).clamp(1.05, 2.0);
         (dim3, axes, size, dx_dom, h_ratio)
@@ -638,7 +704,9 @@ pub fn resolve(
     };
 
     let sph_parent_dom = |c: &Component| -> Option<&Component> {
-        connected_comps(project, c.id, Some("domain")).into_iter().find(|oc| oc.kind == "sph_domain")
+        connected_comps(project, c.id, Some("domain"))
+            .into_iter()
+            .find(|oc| oc.kind == "sph_domain")
             .or_else(|| connected_comps(project, c.id, None).into_iter().find(|oc| oc.kind == "sph_domain"))
     };
 
@@ -657,7 +725,9 @@ pub fn resolve(
                 };
                 return Some((
                     format!("Δx = {s_dx}"),
-                    format!("Resolved effective domain spacing Δx = {s_dx}{extra} (smoothing length h = {s_h}, kernel support 2h = {s_r}). Child regions/emitters set to 'Inherit from domain' use base Δx."),
+                    format!(
+                        "Resolved effective domain spacing Δx = {s_dx}{extra} (smoothing length h = {s_h}, kernel support 2h = {s_r}). Child regions/emitters set to 'Inherit from domain' use base Δx."
+                    ),
                 ));
             }
             "h_ratio" => {
@@ -665,49 +735,55 @@ pub fn resolve(
                 let s_r = fmt_val(2.0 * h, "m", "");
                 return Some((
                     format!("h = {s_h}"),
-                    format!("Smoothing length h = {s_h} and compact kernel support radius 2h = {s_r} for effective spacing Δx = {}.", fmt_val(dx_eff, "m", "")),
+                    format!(
+                        "Smoothing length h = {s_h} and compact kernel support radius 2h = {s_r} for effective spacing Δx = {}.",
+                        fmt_val(dx_eff, "m", "")
+                    ),
                 ));
             }
             "output_detail" if choice_str(comp, "output_detail").starts_with("Auto") => {
                 let ext = [size[axes[0]], size[axes[1]]];
-                let (fpx, vc) = omp::sph::defs::resolve_output_grid("Auto (match particles)", dim3, ext, size, dx_eff, 120, 48);
+                let (fpx, vc) =
+                    omp::sph::defs::resolve_output_grid("Auto (match particles)", dim3, ext, size, dx_eff, 120, 48);
                 if dim3 {
                     return Some((
                         format!("{fpx} px · {vc}³"),
-                        format!("Automatic field & surface grid matching particle spacing Δx: {fpx} px 2D slice and up to {vc} voxels along the longest 3D axis."),
+                        format!(
+                            "Automatic field & surface grid matching particle spacing Δx: {fpx} px 2D slice and up to {vc} voxels along the longest 3D axis."
+                        ),
                     ));
                 }
                 return Some((
                     format!("{fpx} px"),
-                    format!("Automatic 2D slice resolution matching particle spacing Δx: {fpx} px along the longest axis."),
+                    format!(
+                        "Automatic 2D slice resolution matching particle spacing Δx: {fpx} px along the longest axis."
+                    ),
                 ));
             }
             "c0" if num_v.is_some_and(|v| v <= 0.0) => {
                 let use_grav = bool_val(comp, "gravity", true);
                 let g = if use_grav { project.study.gravity } else { [0.0; 3] };
-                let g_mag = if dim3 {
-                    (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt()
-                } else {
-                    g[axes[0]].hypot(g[axes[1]])
-                };
-                let l_max = if dim3 {
-                    size[0].max(size[1]).max(size[2])
-                } else {
-                    size[axes[0]].max(size[axes[1]])
-                };
+                let g_mag =
+                    if dim3 { (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt() } else { g[axes[0]].hypot(g[axes[1]]) };
+                let l_max = if dim3 { size[0].max(size[1]).max(size[2]) } else { size[axes[0]].max(size[axes[1]]) };
                 let c0 = (15.0 * (g_mag * l_max.max(dx_eff)).sqrt()).clamp(10.0, 1500.0);
                 let s = fmt_val(c0, "m/s", disp_unit);
-                return Some((s.clone(), format!("Automatic artificial sound speed 15·√(g·L) clamped to [10, 1500] m/s: {s}.")));
+                return Some((
+                    s.clone(),
+                    format!("Automatic artificial sound speed 15·√(g·L) clamped to [10, 1500] m/s: {s}."),
+                ));
             }
             _ => {}
         }
     }
 
     if kind == "sph_liquid" && matches!(key, "detail" | "particles_across" | "dx") {
-        let (dim3, axes, dx_dom, dx_eff) = sph_parent_dom(comp).map(|d| {
-            let (d3, ax, _, d_dom, d_eff, _) = sph_dom_resolved(d);
-            (d3, ax, d_dom, d_eff)
-        }).unwrap_or((false, [0, 1, 2], 0.025, 0.025));
+        let (dim3, axes, dx_dom, dx_eff) = sph_parent_dom(comp)
+            .map(|d| {
+                let (d3, ax, _, d_dom, d_eff, _) = sph_dom_resolved(d);
+                (d3, ax, d_dom, d_eff)
+            })
+            .unwrap_or((false, [0, 1, 2], 0.025, 0.025));
         let src = choice_str(comp, "source");
         let sz = eval_vec3(comp, "size", ex, [0.35, 0.55, 0.55]).map(|v| v.abs());
         let rad = eval_num(comp, "radius", ex, 0.15).abs();
@@ -721,7 +797,11 @@ pub fn resolve(
             let nz = if dim3 { (sz[axes[2]] / dx_l).round().max(1.0) as usize } else { 1 };
             Some(nx.saturating_mul(ny).saturating_mul(nz))
         } else if src.starts_with("Sphere") {
-            let vol = if dim3 { (4.0 / 3.0) * std::f64::consts::PI * rad.powi(3) } else { std::f64::consts::PI * rad.powi(2) };
+            let vol = if dim3 {
+                (4.0 / 3.0) * std::f64::consts::PI * rad.powi(3)
+            } else {
+                std::f64::consts::PI * rad.powi(2)
+            };
             let cell = if dim3 { dx_l.powi(3) } else { dx_l.powi(2) };
             Some((vol / cell).round().max(1.0) as usize)
         } else if src.starts_with("Cylinder") {
@@ -762,22 +842,34 @@ pub fn resolve(
         let ratio = dx_eff / dx_b.max(1e-9);
         return Some((
             format!("Δx_b = {s_dx}"),
-            format!("Immersed body boundary particle spacing Δx_b = {s_dx} ({ratio:.2}× effective domain resolution; multi-layer shells use exact geometric volume mass, single-layer shells apply Akinci normalization)."),
+            format!(
+                "Immersed body boundary particle spacing Δx_b = {s_dx} ({ratio:.2}× effective domain resolution; multi-layer shells use exact geometric volume mass, single-layer shells apply Akinci normalization)."
+            ),
         ));
     }
 
     if kind == "sph_inlet" && matches!(key, "detail" | "particles_across" | "dx") {
-        let (dim3, dx_dom, dx_eff) = sph_parent_dom(comp).map(|d| {
-            let (d3, _, _, d_dom, d_eff, _) = sph_dom_resolved(d);
-            (d3, d_dom, d_eff)
-        }).unwrap_or((false, 0.025, 0.025));
+        let (dim3, dx_dom, dx_eff) = sph_parent_dom(comp)
+            .map(|d| {
+                let (d3, _, _, d_dom, d_eff, _) = sph_dom_resolved(d);
+                (d3, d_dom, d_eff)
+            })
+            .unwrap_or((false, 0.025, 0.025));
         let opening = choice_str(comp, "opening");
-        let (sa, sb, r) = (eval_num(comp, "size_a", ex, 0.06).abs(), eval_num(comp, "size_b", ex, 0.06).abs(), eval_num(comp, "radius", ex, 0.04).abs());
+        let (sa, sb, r) = (
+            eval_num(comp, "size_a", ex, 0.06).abs(),
+            eval_num(comp, "size_b", ex, 0.06).abs(),
+            eval_num(comp, "radius", ex, 0.04).abs(),
+        );
         let raw_dx_e = sph_inlet_raw_dx(comp, dim3, dx_dom);
         let min_mixed_dx = (0.4 * dx_eff).max(1e-5);
         let dx_e = raw_dx_e.clamp(min_mixed_dx, dx_eff);
         let per_layer = if opening.starts_with("Circle") {
-            if dim3 { (std::f64::consts::PI * r * r / (dx_e * dx_e)).round().max(1.0) as usize } else { (2.0 * r / dx_e).round().max(1.0) as usize }
+            if dim3 {
+                (std::f64::consts::PI * r * r / (dx_e * dx_e)).round().max(1.0) as usize
+            } else {
+                (2.0 * r / dx_e).round().max(1.0) as usize
+            }
         } else {
             let na = (sa / dx_e).floor().max(1.0) as usize;
             let nb = if dim3 { (sb / dx_e).floor().max(1.0) as usize } else { 1 };
@@ -786,29 +878,41 @@ pub fn resolve(
         let s_dx = fmt_val(dx_e, "m", if key == "dx" { disp_unit } else { "" });
         return Some((
             format!("Δx = {s_dx} · ~{per_layer}/layer"),
-            format!("Nozzle emits particles at spacing Δx = {s_dx} (~{per_layer} particles per emitted layer, clamped to [0.4, 1.0]× effective domain Δx = {}).", fmt_val(dx_eff, "m", "")),
+            format!(
+                "Nozzle emits particles at spacing Δx = {s_dx} (~{per_layer} particles per emitted layer, clamped to [0.4, 1.0]× effective domain Δx = {}).",
+                fmt_val(dx_eff, "m", "")
+            ),
         ));
     }
 
     if kind == "sph_probe" && key == "radius_scale" {
-        let (_, _, _, _, dx_eff, h_ratio) = sph_parent_dom(comp).map(sph_dom_resolved).unwrap_or((false, [0, 1, 2], [1.0; 3], 0.025, 0.025, 1.3));
+        let (_, _, _, _, dx_eff, h_ratio) =
+            sph_parent_dom(comp).map(sph_dom_resolved).unwrap_or((false, [0, 1, 2], [1.0; 3], 0.025, 0.025, 1.3));
         let scale = eval_num(comp, "radius_scale", ex, 1.0).clamp(0.5, 3.0);
         let r_sup = 2.0 * h_ratio * dx_eff * scale;
         let s_r = fmt_val(r_sup, "m", "");
         return Some((
             format!("R = {s_r}"),
-            format!("Shepard interpolation support radius R = 2·h·scale = {s_r} (effective domain h = {}).", fmt_val(h_ratio * dx_eff, "m", "")),
+            format!(
+                "Shepard interpolation support radius R = 2·h·scale = {s_r} (effective domain h = {}).",
+                fmt_val(h_ratio * dx_eff, "m", "")
+            ),
         ));
     }
 
     // ------------------------------------------------------------------ 6. Magnetics
     if kind == "mag_winding" && key == "r_dc" && num_v.is_some_and(|v| v <= 0.0) {
-        let solid = choice_str(comp, "winding_type").to_lowercase().contains("solid")
-            || bool_val(comp, "solid", false);
+        let solid = choice_str(comp, "winding_type").to_lowercase().contains("solid") || bool_val(comp, "solid", false);
         if solid {
-            return Some(("from σ (FEA)".into(), "Solid conductor: resistance is computed from material conductivity σ in FEA.".into()));
+            return Some((
+                "from σ (FEA)".into(),
+                "Solid conductor: resistance is computed from material conductivity σ in FEA.".into(),
+            ));
         }
-        return Some(("0 Ω (none)".into(), "0 adds no lumped DC winding resistance (only end-turn resistance if set).".into()));
+        return Some((
+            "0 Ω (none)".into(),
+            "0 adds no lumped DC winding resistance (only end-turn resistance if set).".into(),
+        ));
     }
 
     if kind == "mag_motion_link" && key == "air_regions" && text_v.is_some_and(|s| s.trim().is_empty()) {
@@ -825,20 +929,32 @@ pub fn resolve(
             return Some(("design ṁ".into(), "Automatic: uses the steady design-cycle mass flow rate.".into()));
         }
         if key == "dp_rho" && num_v.is_some_and(|v| v <= 0.0) {
-            return Some(("design ρ".into(), "Automatic: uses the element's mean density in the steady design cycle.".into()));
+            return Some((
+                "design ρ".into(),
+                "Automatic: uses the element's mean density in the steady design cycle.".into(),
+            ));
         }
     }
 
     // ------------------------------------------------------------------ 8. Acoustics / WBM
     if kind == "ac_domain" {
         if key == "radius" && num_v.is_some_and(|v| v <= 0.0) {
-            return Some(("1.2× reach".into(), "Automatic: 1.2× the farthest obstacle extent from domain center (min 0.2 m).".into()));
+            return Some((
+                "1.2× reach".into(),
+                "Automatic: 1.2× the farthest obstacle extent from domain center (min 0.2 m).".into(),
+            ));
         }
         if key == "partition" && text_v.is_some_and(|s| s.starts_with("Automatic")) {
-            return Some(("convex pieces".into(), "Automatic: ear-clipping triangulation merged into convex sub-domains.".into()));
+            return Some((
+                "convex pieces".into(),
+                "Automatic: ear-clipping triangulation merged into convex sub-domains.".into(),
+            ));
         }
         if key == "levels" && text_v.is_some_and(|s| s == "Automatic") {
-            return Some(("by geometry".into(), "Automatic: separate levels for 3D spheres or ac_level components, else single truncation.".into()));
+            return Some((
+                "by geometry".into(),
+                "Automatic: separate levels for 3D spheres or ac_level components, else single truncation.".into(),
+            ));
         }
     }
 
@@ -870,7 +986,13 @@ pub fn resolve(
             let need = vmax * project.study.t_end + 30.0;
             if given < need - 1e-6 {
                 let s = fmt_val(need, "m", disp_unit);
-                return Some((format!("{s} (extended)"), format!("Auto-extended for study duration ({} s): vmax·t_end + 30 m = {s}", fmt2(project.study.t_end))));
+                return Some((
+                    format!("{s} (extended)"),
+                    format!(
+                        "Auto-extended for study duration ({} s): vmax·t_end + 30 m = {s}",
+                        fmt2(project.study.t_end)
+                    ),
+                ));
             }
         }
     }
@@ -879,9 +1001,12 @@ pub fn resolve(
     if matches!(kind, "th_convection" | "th_radiation") && key == "area" {
         let fe_wired = connected_comps(project, comp.id, Some("surface"))
             .iter()
-            .any(|oc| oc.kind.starts_with("fe_"));
+            .any(|oc| omp::library::is_kind_family(&oc.kind, "fe"));
         if fe_wired {
-            return Some(("FE surface area".into(), "Surface interface is wired to an FE part: actual mesh surface area is used automatically.".into()));
+            return Some((
+                "FE surface area".into(),
+                "Surface interface is wired to an FE part: actual mesh surface area is used automatically.".into(),
+            ));
         }
     }
 

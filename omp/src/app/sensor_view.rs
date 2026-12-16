@@ -17,15 +17,12 @@
 use super::icons;
 use super::theme;
 use super::view3d;
-use super::viewkit::{self, fmt2, fmt_time, fmt_unit, ColorScaleCfg, PlaybackState, Severity, UnitSel};
+use super::viewkit::{self, ColorScaleCfg, PlaybackState, Severity, UnitSel, fmt_time, fmt_unit, fmt2};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use omp::run::CaseResult;
-use omp::sensors::{
-    CameraDepthFrame, CameraRgbaFrame, LidarPointCloud, SensorRawCapture, SensorRawData,
-};
+use omp::sensors::{CameraDepthFrame, CameraRgbaFrame, LidarPointCloud, SensorRawCapture, SensorRawData};
 use wbm::render::Colormap;
 
 /// Colorbar legend tuple `(label, min, max)`, matching `super::view3d::DrawOpts::legend`.
@@ -246,16 +243,8 @@ impl Default for SensorView {
             lidar_color: LidarColorMode::HeightZ,
             lidar_point_size: 2.8,
             lidar_budget: CANVAS_LIDAR_MAX_PTS,
-            depth_scale: ColorScaleCfg {
-                cmap: Colormap::Turbo,
-                auto_cmap: true,
-                ..ColorScaleCfg::default()
-            },
-            lidar_scale: ColorScaleCfg {
-                cmap: Colormap::Turbo,
-                auto_cmap: true,
-                ..ColorScaleCfg::default()
-            },
+            depth_scale: ColorScaleCfg { cmap: Colormap::Turbo, auto_cmap: true, ..ColorScaleCfg::default() },
+            lidar_scale: ColorScaleCfg { cmap: Colormap::Turbo, auto_cmap: true, ..ColorScaleCfg::default() },
             yaw: -0.85,
             pitch: 0.42,
             zoom: 1.0,
@@ -343,11 +332,7 @@ impl SensorView {
             let cap = &r.sensor_raw[idx];
             let selected = self.sensor_idx == idx;
             let (badge, badge_col) = capture_badge(&cap.data, dark);
-            let unit = if matches!(cap.data, SensorRawData::Lidar(_)) {
-                "scans"
-            } else {
-                "frames"
-            };
+            let unit = if matches!(cap.data, SensorRawData::Lidar(_)) { "scans" } else { "frames" };
             ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(selected, &cap.comp).clicked() && !selected {
                     self.sensor_idx = idx;
@@ -583,7 +568,10 @@ impl SensorView {
             );
             ui.separator();
             if self.img_zoom > 1.01
-                && ui.add(icons::button(icons::ui::FIT, "Fit")).on_hover_text("Reset image zoom & pan (or double-click)").clicked()
+                && ui
+                    .add(icons::button(icons::ui::FIT, "Fit"))
+                    .on_hover_text("Reset image zoom & pan (or double-click)")
+                    .clicked()
             {
                 self.reset_img_cam();
             }
@@ -625,19 +613,10 @@ impl SensorView {
         let base_rect = fit_aspect_rect(img_area, w as f32, h as f32);
         let img_rect = self.handle_img_zoom_pan(ui, &resp, base_rect);
         let img_painter = painter.with_clip_rect(img_area);
-        img_painter.image(
-            tex_id,
-            img_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        img_painter.rect_stroke(
-            img_rect,
-            0.0,
-            Stroke::new(1.0, wall.gamma_multiply(0.7)),
-            StrokeKind::Outside,
-        );
-        let zoom_note = if self.img_zoom > 1.01 { format!(" · {}×", fmt2(self.img_zoom as f64)) } else { String::new() };
+        img_painter.image(tex_id, img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        img_painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0, wall.gamma_multiply(0.7)), StrokeKind::Outside);
+        let zoom_note =
+            if self.img_zoom > 1.01 { format!(" · {}×", fmt2(self.img_zoom as f64)) } else { String::new() };
         painter.text(
             rect.left_top() + Vec2::new(10.0, 6.0),
             Align2::LEFT_TOP,
@@ -650,22 +629,17 @@ impl SensorView {
             && img_area.contains(hp)
             && img_rect.contains(hp)
         {
-            let px = (((hp.x - img_rect.left()) / img_rect.width()) * w as f32)
-                .floor()
-                .clamp(0.0, (w - 1) as f32) as usize;
-            let py = (((hp.y - img_rect.top()) / img_rect.height()) * h as f32)
-                .floor()
-                .clamp(0.0, (h - 1) as f32) as usize;
+            let px =
+                (((hp.x - img_rect.left()) / img_rect.width()) * w as f32).floor().clamp(0.0, (w - 1) as f32) as usize;
+            let py =
+                (((hp.y - img_rect.top()) / img_rect.height()) * h as f32).floor().clamp(0.0, (h - 1) as f32) as usize;
             let off = (py * w + px) * 4;
             let r8 = frame.rgba[off];
             let g8 = frame.rgba[off + 1];
             let b8 = frame.rgba[off + 2];
             let a8 = frame.rgba[off + 3];
             let luma = 0.2126 * r8 as f64 + 0.7152 * g8 as f64 + 0.0722 * b8 as f64;
-            let text = format!(
-                "px ({px}, {py})\nRGBA ({r8}, {g8}, {b8}, {a8})\nY = {}",
-                fmt2(luma)
-            );
+            let text = format!("px ({px}, {py})\nRGBA ({r8}, {g8}, {b8}, {a8})\nY = {}", fmt2(luma));
             viewkit::tip(&painter, rect, hp, &text, dark);
         }
     }
@@ -701,7 +675,11 @@ impl SensorView {
         let ctx = ui.ctx().clone();
         let u_m = UnitSel::get(&ctx, "m");
 
-        let (d_lo, d_hi) = if self.depth_scale.manual && self.depth_scale.min < self.depth_scale.max && self.depth_scale.min.is_finite() && self.depth_scale.max.is_finite() {
+        let (d_lo, d_hi) = if self.depth_scale.manual
+            && self.depth_scale.min < self.depth_scale.max
+            && self.depth_scale.min.is_finite()
+            && self.depth_scale.max.is_finite()
+        {
             (self.depth_scale.min as f32, self.depth_scale.max as f32)
         } else {
             safe_range(stats.min, stats.max)
@@ -739,13 +717,20 @@ impl SensorView {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Colormap:");
-                        let name = if self.depth_scale.auto_cmap { "Turbo (default)" } else { self.depth_scale.cmap.name() };
+                        let name =
+                            if self.depth_scale.auto_cmap { "Turbo (default)" } else { self.depth_scale.cmap.name() };
                         egui::ComboBox::from_id_salt("depth_cmap_pop").selected_text(name).show_ui(ui, |ui| {
                             if ui.selectable_label(self.depth_scale.auto_cmap, "Turbo (default)").clicked() {
                                 self.depth_scale.auto_cmap = true;
                             }
                             for c in Colormap::ALL {
-                                if ui.selectable_label(!self.depth_scale.auto_cmap && self.depth_scale.cmap == c, c.name()).clicked() {
+                                if ui
+                                    .selectable_label(
+                                        !self.depth_scale.auto_cmap && self.depth_scale.cmap == c,
+                                        c.name(),
+                                    )
+                                    .clicked()
+                                {
                                     self.depth_scale.auto_cmap = false;
                                     self.depth_scale.cmap = c;
                                 }
@@ -754,16 +739,29 @@ impl SensorView {
                     });
                     ui.checkbox(&mut self.depth_scale.manual, "Manual depth clamp [m]");
                     if self.depth_scale.manual {
-                        if !(self.depth_scale.min < self.depth_scale.max && self.depth_scale.min.is_finite() && self.depth_scale.max.is_finite()) {
+                        if !(self.depth_scale.min < self.depth_scale.max
+                            && self.depth_scale.min.is_finite()
+                            && self.depth_scale.max.is_finite())
+                        {
                             self.depth_scale.min = stats.min as f64;
                             self.depth_scale.max = stats.max.max(stats.min + 0.1) as f64;
                         }
-                        super::numfield::bounded_range_pair(ui, &mut self.depth_scale.min, &mut self.depth_scale.max, 0.0, 1e6, 0.05);
+                        super::numfield::bounded_range_pair(
+                            ui,
+                            &mut self.depth_scale.min,
+                            &mut self.depth_scale.max,
+                            0.0,
+                            1e6,
+                            0.05,
+                        );
                     }
                     ui.checkbox(&mut self.depth_scale.log_scale, "Log depth scale");
                 });
             if self.img_zoom > 1.01
-                && ui.add(icons::button(icons::ui::FIT, "Fit")).on_hover_text("Reset image zoom & pan (or double-click)").clicked()
+                && ui
+                    .add(icons::button(icons::ui::FIT, "Fit"))
+                    .on_hover_text("Reset image zoom & pan (or double-click)")
+                    .clicked()
             {
                 self.reset_img_cam();
             }
@@ -809,19 +807,10 @@ impl SensorView {
         let base_rect = fit_aspect_rect(img_area, w as f32, h as f32);
         let img_rect = self.handle_img_zoom_pan(ui, &resp, base_rect);
         let img_painter = painter.with_clip_rect(img_area);
-        img_painter.image(
-            tex_id,
-            img_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        img_painter.rect_stroke(
-            img_rect,
-            0.0,
-            Stroke::new(1.0, wall.gamma_multiply(0.7)),
-            StrokeKind::Outside,
-        );
-        let zoom_note = if self.img_zoom > 1.01 { format!(" · {}×", fmt2(self.img_zoom as f64)) } else { String::new() };
+        img_painter.image(tex_id, img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        img_painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0, wall.gamma_multiply(0.7)), StrokeKind::Outside);
+        let zoom_note =
+            if self.img_zoom > 1.01 { format!(" · {}×", fmt2(self.img_zoom as f64)) } else { String::new() };
         painter.text(
             rect.left_top() + Vec2::new(10.0, 6.0),
             Align2::LEFT_TOP,
@@ -855,12 +844,10 @@ impl SensorView {
             && img_area.contains(hp)
             && img_rect.contains(hp)
         {
-            let px = (((hp.x - img_rect.left()) / img_rect.width()) * w as f32)
-                .floor()
-                .clamp(0.0, (w - 1) as f32) as usize;
-            let py = (((hp.y - img_rect.top()) / img_rect.height()) * h as f32)
-                .floor()
-                .clamp(0.0, (h - 1) as f32) as usize;
+            let px =
+                (((hp.x - img_rect.left()) / img_rect.width()) * w as f32).floor().clamp(0.0, (w - 1) as f32) as usize;
+            let py =
+                (((hp.y - img_rect.top()) / img_rect.height()) * h as f32).floor().clamp(0.0, (h - 1) as f32) as usize;
             let d = frame.depth[py * w + px];
             let text = if d.is_finite() && d >= 0.0 {
                 format!("px ({px}, {py})\ndepth = {}", fmt_unit(u_m.v(d as f64), &u_m.shown))
@@ -922,21 +909,18 @@ impl SensorView {
                             ui.selectable_value(&mut self.lidar_color, c, c.label());
                         }
                     });
-                    ui.add(
-                        egui::Slider::new(&mut self.lidar_point_size, 1.0..=8.0)
-                            .text("pt px")
-                            .max_decimals(1),
-                    );
+                    ui.add(egui::Slider::new(&mut self.lidar_point_size, 1.0..=8.0).text("pt px").max_decimals(1));
                     let mut budget_k = (self.lidar_budget / 1000).clamp(5, 100);
-                    if ui
-                        .add(egui::Slider::new(&mut budget_k, 5..=100).suffix("k pts").text("budget"))
-                        .changed()
-                    {
+                    if ui.add(egui::Slider::new(&mut budget_k, 5..=100).suffix("k pts").text("budget")).changed() {
                         self.lidar_budget = budget_k * 1000;
                     }
                     ui.checkbox(&mut self.lidar_scale.log_scale, "Log color scale");
                 });
-            if ui.add(icons::button(icons::ui::RESET, "Reset")).on_hover_text("Reset LiDAR camera (or double-click)").clicked() {
+            if ui
+                .add(icons::button(icons::ui::RESET, "Reset"))
+                .on_hover_text("Reset LiDAR camera (or double-click)")
+                .clicked()
+            {
                 self.reset_lidar_cam();
             }
             ui.separator();
@@ -1005,28 +989,20 @@ impl SensorView {
             } else {
                 self.pan += d;
             }
-        } else if resp.dragged_by(egui::PointerButton::Secondary)
-            || resp.dragged_by(egui::PointerButton::Middle)
-        {
+        } else if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
             self.pan += resp.drag_delta();
         }
         if resp.hovered() {
             let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
-            let factor = if (zd - 1.0).abs() > 1e-4 {
-                zd
-            } else {
-                (scroll.y * 0.003).exp()
-            };
+            let factor = if (zd - 1.0).abs() > 1e-4 { zd } else { (scroll.y * 0.003).exp() };
             if (factor - 1.0).abs() > 1e-4 {
                 self.zoom = (self.zoom * factor).clamp(0.1, 40.0);
             }
         }
 
         let legend_reserve = if rect.width() > 260.0 { 104.0 } else { 0.0 };
-        let plot_center = Pos2::new(
-            rect.left() + (rect.width() - legend_reserve) * 0.5 + self.pan.x,
-            rect.center().y + self.pan.y,
-        );
+        let plot_center =
+            Pos2::new(rect.left() + (rect.width() - legend_reserve) * 0.5 + self.pan.x, rect.center().y + self.pan.y);
         let radius = stats.radius.max(0.5);
         let fit_px = ((rect.width() - legend_reserve - 48.0).min(rect.height() - 48.0)).max(60.0);
         let base_scale = (fit_px * 0.42) / radius;
@@ -1059,7 +1035,11 @@ impl SensorView {
             LidarColorMode::Range => safe_range(stats.min_range, stats.max_range),
             LidarColorMode::Intensity => safe_range(stats.min_intensity, stats.max_intensity),
         };
-        let (c_lo, c_hi) = if self.lidar_scale.manual && self.lidar_scale.min < self.lidar_scale.max && self.lidar_scale.min.is_finite() && self.lidar_scale.max.is_finite() {
+        let (c_lo, c_hi) = if self.lidar_scale.manual
+            && self.lidar_scale.min < self.lidar_scale.max
+            && self.lidar_scale.min.is_finite()
+            && self.lidar_scale.max.is_finite()
+        {
             (self.lidar_scale.min as f32, self.lidar_scale.max as f32)
         } else {
             auto_range
@@ -1073,11 +1053,7 @@ impl SensorView {
         let mut best_hover: Option<(f32, Pos2, [f32; 4])> = None;
 
         for i in 0..draw_n {
-            let idx = if draw_n == n_pts {
-                i
-            } else {
-                (i * n_pts) / draw_n
-            };
+            let idx = if draw_n == n_pts { i } else { (i * n_pts) / draw_n };
             let p = &scan.points[idx];
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
                 continue;
@@ -1105,12 +1081,7 @@ impl SensorView {
         }
 
         // Corner tri-axis orientation gizmo moved up to bottom - 66 so it never collides with hint pill
-        draw_axes_triad(
-            &painter,
-            Pos2::new(rect.left() + 42.0, rect.bottom() - 66.0),
-            &proj,
-            dark,
-        );
+        draw_axes_triad(&painter, Pos2::new(rect.left() + 42.0, rect.bottom() - 66.0), &proj, dark);
 
         // Interactive colorbar legend on right edge.
         if legend_reserve > 0.0 && stats.count > 0 {
@@ -1141,19 +1112,11 @@ impl SensorView {
         }
 
         // Top-left title & bottom-left scrim hint pill.
-        let shown_note = if draw_n < n_pts {
-            format!(" (showing {draw_n}/{n_pts})")
-        } else {
-            String::new()
-        };
+        let shown_note = if draw_n < n_pts { format!(" (showing {draw_n}/{n_pts})") } else { String::new() };
         painter.text(
             rect.left_top() + Vec2::new(10.0, 8.0),
             Align2::LEFT_TOP,
-            format!(
-                "{comp} · {} · t = {}{shown_note}",
-                self.lidar_mode.label(),
-                fmt_time(scan.t)
-            ),
+            format!("{comp} · {} · t = {}{shown_note}", self.lidar_mode.label(), fmt_time(scan.t)),
             FontId::monospace(12.0),
             tc.gamma_multiply(0.85),
         );
@@ -1168,7 +1131,12 @@ impl SensorView {
             hint_g.size() + Vec2::new(10.0, 4.0),
         );
         painter.rect_filled(hint_pill, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
-        painter.rect_stroke(hint_pill, CornerRadius::same(theme::R_SM), Stroke::new(1.0, theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            hint_pill,
+            CornerRadius::same(theme::R_SM),
+            Stroke::new(1.0, theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         painter.galley(hint_pill.min + Vec2::new(5.0, 2.0), hint_g, weak);
 
         // LiDAR hover point readout
@@ -1194,10 +1162,7 @@ impl SensorView {
         if !has_data(r) {
             return;
         }
-        let has_lidar = r
-            .sensor_raw
-            .iter()
-            .any(|c| matches!(c.data, SensorRawData::Lidar(ref s) if !s.is_empty()));
+        let has_lidar = r.sensor_raw.iter().any(|c| matches!(c.data, SensorRawData::Lidar(ref s) if !s.is_empty()));
         let cameras: Vec<(usize, &str)> = sorted_capture_indices(r)
             .into_iter()
             .filter_map(|i| {
@@ -1227,18 +1192,12 @@ impl SensorView {
                     if self.show_lidar_in_3d {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Color");
-                            for c in [
-                                LidarColorMode::HeightZ,
-                                LidarColorMode::Range,
-                                LidarColorMode::Intensity,
-                            ] {
+                            for c in [LidarColorMode::HeightZ, LidarColorMode::Range, LidarColorMode::Intensity] {
                                 ui.selectable_value(&mut self.anim_lidar_color, c, c.label());
                             }
                         });
                         ui.add(
-                            egui::Slider::new(&mut self.anim_lidar_dot_size, 1.0..=6.0)
-                                .text("dot px")
-                                .max_decimals(1),
+                            egui::Slider::new(&mut self.anim_lidar_dot_size, 1.0..=6.0).text("dot px").max_decimals(1),
                         );
                     }
                 }
@@ -1273,9 +1232,7 @@ impl SensorView {
                                             });
                                     });
                                     ui.add(
-                                        egui::Slider::new(&mut self.pip_scale, 0.6..=1.5)
-                                            .text("size")
-                                            .max_decimals(2),
+                                        egui::Slider::new(&mut self.pip_scale, 0.6..=1.5).text("size").max_decimals(2),
                                     );
                                 });
                         }
@@ -1285,11 +1242,7 @@ impl SensorView {
                             .pip_sensor_idx
                             .filter(|i| cameras.iter().any(|(ci, _)| ci == i))
                             .unwrap_or(cameras[0].0);
-                        let cur_name = r
-                            .sensor_raw
-                            .get(cur_idx)
-                            .map(|c| c.comp.as_str())
-                            .unwrap_or("Camera");
+                        let cur_name = r.sensor_raw.get(cur_idx).map(|c| c.comp.as_str()).unwrap_or("Camera");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("PiP");
                             egui::ComboBox::from_id_salt("anim_sensor_pip")
@@ -1312,12 +1265,7 @@ impl SensorView {
     ///
     /// Picks the nearest-in-time scan from each LiDAR capture, downsamples deterministically if the
     /// combined count exceeds 25,000 points, and colors returns through `cm`.
-    pub fn anim_overlay(
-        &mut self,
-        r: &CaseResult,
-        t_now: f64,
-        cm: &dyn Fn(f32) -> Color32,
-    ) -> SensorAnimOverlay {
+    pub fn anim_overlay(&mut self, r: &CaseResult, t_now: f64, cm: &dyn Fn(f32) -> Color32) -> SensorAnimOverlay {
         self.sync_anim_time(t_now);
         if !self.show_lidar_in_3d || r.sensor_raw.is_empty() {
             return SensorAnimOverlay::default();
@@ -1394,38 +1342,19 @@ impl SensorView {
         let dots = sampled
             .into_iter()
             .map(|(pos, val)| {
-                let t = if val.is_finite() {
-                    ((val - lo) / span).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let t = if val.is_finite() { ((val - lo) / span).clamp(0.0, 1.0) } else { 0.0 };
                 (pos, cm(t), dot_size)
             })
             .collect();
 
-        let bounds = if b_lo[0].is_finite() {
-            Some((b_lo, b_hi))
-        } else {
-            None
-        };
+        let bounds = if b_lo[0].is_finite() { Some((b_lo, b_hi)) } else { None };
         let legend = Some((color_mode.legend_label("LiDAR "), lo, hi));
-        SensorAnimOverlay {
-            dots,
-            bounds,
-            legend,
-        }
+        SensorAnimOverlay { dots, bounds, legend }
     }
 
     /// Draws a translucent bottom-right Picture-in-Picture camera thumbnail inside `rect` in the
     /// Animation Viewer when `show_camera_pip` is enabled.
-    pub fn draw_camera_pip(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        r: &CaseResult,
-        case_idx: usize,
-        t_now: f64,
-    ) {
+    pub fn draw_camera_pip(&mut self, ui: &mut egui::Ui, rect: Rect, r: &CaseResult, case_idx: usize, t_now: f64) {
         self.sync_anim_time(t_now);
         if !self.show_camera_pip || rect.width() < 180.0 || rect.height() < 140.0 {
             return;
@@ -1501,7 +1430,10 @@ impl SensorView {
         painter.rect_filled(card, CornerRadius::same(theme::R_MD), theme::scrim_fill(dark));
         painter.rect_stroke(card, CornerRadius::same(theme::R_MD), Stroke::new(1.0, border), StrokeKind::Inside);
 
-        let hdr_rect = Rect::from_min_size(Pos2::new(card.left() + pad, card.top() + pad), Vec2::new((box_w - 2.0 * pad).max(16.0), hdr_h));
+        let hdr_rect = Rect::from_min_size(
+            Pos2::new(card.left() + pad, card.top() + pad),
+            Vec2::new((box_w - 2.0 * pad).max(16.0), hdr_h),
+        );
         let hdr_painter = painter.with_clip_rect(hdr_rect);
         let title_font = FontId::proportional(theme::FONT_MIN);
         let mut title = format!("{} · {tag} · {}", cap.comp, fmt_time(frame_t));
@@ -1518,16 +1450,9 @@ impl SensorView {
         }
         hdr_painter.galley(Pos2::new(hdr_rect.left(), hdr_rect.center().y - 0.5 * g.size().y), g, fg);
 
-        let img_rect = Rect::from_min_size(
-            Pos2::new(card.left() + pad, card.top() + pad + hdr_h),
-            Vec2::new(img_w, img_h),
-        );
-        painter.image(
-            tex_id,
-            img_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        let img_rect =
+            Rect::from_min_size(Pos2::new(card.left() + pad, card.top() + pad + hdr_h), Vec2::new(img_w, img_h));
+        painter.image(tex_id, img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         painter.rect_stroke(
             img_rect,
             CornerRadius::same(2),
@@ -1551,9 +1476,7 @@ impl SensorView {
         {
             return Some(i);
         }
-        sorted_capture_indices(r)
-            .into_iter()
-            .find(|&i| is_nonempty_cam(i))
+        sorted_capture_indices(r).into_iter().find(|&i| is_nonempty_cam(i))
     }
 
     fn ensure_rgba_texture(
@@ -1572,16 +1495,9 @@ impl SensorView {
         let w = frame.width as usize;
         let h = frame.height as usize;
         let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
-        let opts = if !pip && w <= 128 && h <= 128 {
-            egui::TextureOptions::NEAREST
-        } else {
-            egui::TextureOptions::LINEAR
-        };
-        let name = if pip {
-            "omp_sensor_camera_pip"
-        } else {
-            "omp_sensor_camera_main"
-        };
+        let opts =
+            if !pip && w <= 128 && h <= 128 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+        let name = if pip { "omp_sensor_camera_pip" } else { "omp_sensor_camera_main" };
         let handle = ctx.load_texture(name, img, opts);
         let id = handle.id();
         *slot = Some((key, handle));
@@ -1609,11 +1525,7 @@ impl SensorView {
             let h = frame.height as usize;
             let rgba = build_depth_rgba_cfg(frame, d_min, d_max, cfg);
             let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-            let opts = if w <= 128 && h <= 128 {
-                egui::TextureOptions::NEAREST
-            } else {
-                egui::TextureOptions::LINEAR
-            };
+            let opts = if w <= 128 && h <= 128 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
             let handle = ctx.load_texture("omp_sensor_depth_main", img, opts);
             let id = handle.id();
             self.tex = Some((key, handle));
@@ -1642,16 +1554,9 @@ impl SensorView {
         let h = frame.height as usize;
         let rgba = build_depth_rgba(frame, d_min, d_max);
         let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-        let opts = if !pip && w <= 128 && h <= 128 {
-            egui::TextureOptions::NEAREST
-        } else {
-            egui::TextureOptions::LINEAR
-        };
-        let name = if pip {
-            "omp_sensor_depth_pip"
-        } else {
-            "omp_sensor_depth_main"
-        };
+        let opts =
+            if !pip && w <= 128 && h <= 128 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+        let name = if pip { "omp_sensor_depth_pip" } else { "omp_sensor_depth_main" };
         let handle = ctx.load_texture(name, img, opts);
         let id = handle.id();
         *slot = Some((key, handle));
@@ -1659,25 +1564,15 @@ impl SensorView {
     }
 
     fn save_rgba_png(&mut self, comp: &str, frame_idx: usize, width: u32, height: u32, rgba: &[u8]) {
-        let safe_name: String = comp
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect();
+        let safe_name: String =
+            comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let default_file = format!("{safe_name}_frame_{frame_idx:04}.png");
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PNG image", &["png"])
-            .set_file_name(&default_file)
-            .save_file()
+        let Some(path) =
+            rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name(&default_file).save_file()
         else {
             return;
         };
-        match image::save_buffer(
-            &path,
-            rgba,
-            width,
-            height,
-            image::ExtendedColorType::Rgba8,
-        ) {
+        match image::save_buffer(&path, rgba, width, height, image::ExtendedColorType::Rgba8) {
             Ok(()) => {
                 self.status_msg = Some((true, format!("Saved {}", path.display())));
             }
@@ -1688,15 +1583,11 @@ impl SensorView {
     }
 
     fn save_lidar_csv(&mut self, comp: &str, scan_idx: usize, scan: &LidarPointCloud) {
-        let safe_name: String = comp
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect();
+        let safe_name: String =
+            comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let default_file = format!("{safe_name}_scan_{scan_idx:04}.csv");
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("CSV point cloud", &["csv"])
-            .set_file_name(&default_file)
-            .save_file()
+        let Some(path) =
+            rfd::FileDialog::new().add_filter("CSV point cloud", &["csv"]).set_file_name(&default_file).save_file()
         else {
             return;
         };
@@ -1715,23 +1606,16 @@ impl SensorView {
     }
 
     fn save_lidar_ply(&mut self, comp: &str, scan_idx: usize, scan: &LidarPointCloud) {
-        let safe_name: String = comp
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect();
+        let safe_name: String =
+            comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let default_file = format!("{safe_name}_scan_{scan_idx:04}.ply");
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PLY point cloud", &["ply"])
-            .set_file_name(&default_file)
-            .save_file()
+        let Some(path) =
+            rfd::FileDialog::new().add_filter("PLY point cloud", &["ply"]).set_file_name(&default_file).save_file()
         else {
             return;
         };
-        let valid: Vec<&[f32; 4]> = scan
-            .points
-            .iter()
-            .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
-            .collect();
+        let valid: Vec<&[f32; 4]> =
+            scan.points.iter().filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite()).collect();
         let mut out = format!(
             "ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty float intensity\nend_header\n",
             valid.len()
@@ -1751,12 +1635,7 @@ impl SensorView {
 
 fn sorted_capture_indices(r: &CaseResult) -> Vec<usize> {
     let mut order: Vec<usize> = (0..r.sensor_raw.len()).collect();
-    order.sort_by(|&a, &b| {
-        r.sensor_raw[a]
-            .comp
-            .cmp(&r.sensor_raw[b].comp)
-            .then_with(|| a.cmp(&b))
-    });
+    order.sort_by(|&a, &b| r.sensor_raw[a].comp.cmp(&r.sensor_raw[b].comp).then_with(|| a.cmp(&b)));
     order
 }
 
@@ -1829,14 +1708,7 @@ fn nearest_capture_frame(cap: &SensorRawCapture, t_now: f64) -> Option<usize> {
 fn compute_rgba_stats(frame: &CameraRgbaFrame) -> RgbaStats {
     let n = frame.rgba.len() / 4;
     if n == 0 {
-        return RgbaStats {
-            mean_r: 0.0,
-            mean_g: 0.0,
-            mean_b: 0.0,
-            mean_luma: 0.0,
-            min_luma: 0.0,
-            max_luma: 0.0,
-        };
+        return RgbaStats { mean_r: 0.0, mean_g: 0.0, mean_b: 0.0, mean_luma: 0.0, min_luma: 0.0, max_luma: 0.0 };
     }
     let (mut sr, mut sg, mut sb, mut sy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut lo_y, mut hi_y) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -1869,30 +1741,15 @@ fn depth_min_max(depth: &[f32]) -> (f32, f32) {
             hi = hi.max(d);
         }
     }
-    if lo.is_finite() {
-        (lo, hi)
-    } else {
-        (0.0, 1.0)
-    }
+    if lo.is_finite() { (lo, hi) } else { (0.0, 1.0) }
 }
 
 fn compute_depth_stats(frame: &CameraDepthFrame) -> DepthStats {
     let total = frame.depth.len();
-    let mut finite: Vec<f32> = frame
-        .depth
-        .iter()
-        .copied()
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .collect();
+    let mut finite: Vec<f32> = frame.depth.iter().copied().filter(|d| d.is_finite() && *d >= 0.0).collect();
     let valid = finite.len();
     if valid == 0 {
-        return DepthStats {
-            min: 0.0,
-            median: 0.0,
-            max: 1.0,
-            valid: 0,
-            total,
-        };
+        return DepthStats { min: 0.0, median: 0.0, max: 1.0, valid: 0, total };
     }
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for &d in &finite {
@@ -1902,13 +1759,7 @@ fn compute_depth_stats(frame: &CameraDepthFrame) -> DepthStats {
     let mid = valid / 2;
     let (_, med_ref, _) = finite.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
     let median = *med_ref;
-    DepthStats {
-        min: lo,
-        median,
-        max: hi,
-        valid,
-        total,
-    }
+    DepthStats { min: lo, median, max: hi, valid, total }
 }
 
 fn eval_sensor_color(val: f32, lo: f32, hi: f32, cfg: ColorScaleCfg) -> Color32 {
@@ -1937,12 +1788,7 @@ fn build_depth_rgba_cfg(frame: &CameraDepthFrame, d_min: f32, d_max: f32, cfg: C
             let c = eval_sensor_color(d, lo, hi, cfg);
             out.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
         } else {
-            out.extend_from_slice(&[
-                INVALID_DEPTH_RGB[0],
-                INVALID_DEPTH_RGB[1],
-                INVALID_DEPTH_RGB[2],
-                255,
-            ]);
+            out.extend_from_slice(&[INVALID_DEPTH_RGB[0], INVALID_DEPTH_RGB[1], INVALID_DEPTH_RGB[2], 255]);
         }
     }
     out
@@ -1991,11 +1837,7 @@ fn compute_lidar_stats(scan: &LidarPointCloud) -> LidarStats {
             radius: 5.0,
         };
     }
-    let center = [
-        0.5 * (min_xyz[0] + max_xyz[0]),
-        0.5 * (min_xyz[1] + max_xyz[1]),
-        0.5 * (min_xyz[2] + max_xyz[2]),
-    ];
+    let center = [0.5 * (min_xyz[0] + max_xyz[0]), 0.5 * (min_xyz[1] + max_xyz[1]), 0.5 * (min_xyz[2] + max_xyz[2])];
     let dx = 0.5 * (max_xyz[0] - min_xyz[0]);
     let dy = 0.5 * (max_xyz[1] - min_xyz[1]);
     let dz = 0.5 * (max_xyz[2] - min_xyz[2]);
@@ -2006,16 +1848,8 @@ fn compute_lidar_stats(scan: &LidarPointCloud) -> LidarStats {
         max_xyz,
         min_range,
         max_range,
-        min_intensity: if min_intensity.is_finite() {
-            min_intensity
-        } else {
-            0.0
-        },
-        max_intensity: if max_intensity.is_finite() {
-            max_intensity
-        } else {
-            1.0
-        },
+        min_intensity: if min_intensity.is_finite() { min_intensity } else { 0.0 },
+        max_intensity: if max_intensity.is_finite() { max_intensity } else { 1.0 },
         center,
         radius,
     }
@@ -2029,7 +1863,6 @@ struct LidarProj {
 }
 
 impl LidarProj {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         mode: LidarViewMode,
         yaw: f32,
@@ -2044,15 +1877,7 @@ impl LidarProj {
         let inner = match mode {
             LidarViewMode::Orbit3D => {
                 let cam_dist = (radius * 3.4).max(1.5);
-                viewkit::OrbitProjection::perspective(
-                    yaw,
-                    pitch,
-                    center,
-                    1.0,
-                    cam_dist,
-                    scale,
-                    screen_center,
-                )
+                viewkit::OrbitProjection::perspective(yaw, pitch, center, 1.0, cam_dist, scale, screen_center)
             }
             LidarViewMode::TopXY => viewkit::OrbitProjection::ortho(
                 [1.0, 0.0, 0.0],
@@ -2101,13 +1926,7 @@ fn nice_grid_step(radius: f32) -> f32 {
     m * exp
 }
 
-fn draw_lidar_grid(
-    painter: &egui::Painter,
-    proj: &LidarProj,
-    center: [f32; 3],
-    radius: f32,
-    dark: bool,
-) {
+fn draw_lidar_grid(painter: &egui::Painter, proj: &LidarProj, center: [f32; 3], radius: f32, dark: bool) {
     let step = nice_grid_step(radius);
     let half = 6_i32;
     let grid_col = if dark {
@@ -2133,16 +1952,10 @@ fn draw_lidar_grid(
                 let y = cy + i as f32 * step;
                 let stroke_x = Stroke::new(1.0, if x.abs() < step * 0.25 { axis_col } else { grid_col });
                 let stroke_y = Stroke::new(1.0, if y.abs() < step * 0.25 { axis_col } else { grid_col });
-                if let (Some(a), Some(b)) = (
-                    proj.project([x, cy - extent, 0.0]),
-                    proj.project([x, cy + extent, 0.0]),
-                ) {
+                if let (Some(a), Some(b)) = (proj.project([x, cy - extent, 0.0]), proj.project([x, cy + extent, 0.0])) {
                     painter.line_segment([a, b], stroke_x);
                 }
-                if let (Some(a), Some(b)) = (
-                    proj.project([cx - extent, y, 0.0]),
-                    proj.project([cx + extent, y, 0.0]),
-                ) {
+                if let (Some(a), Some(b)) = (proj.project([cx - extent, y, 0.0]), proj.project([cx + extent, y, 0.0])) {
                     painter.line_segment([a, b], stroke_y);
                 }
             }
@@ -2153,16 +1966,10 @@ fn draw_lidar_grid(
                 let z = cz + i as f32 * step;
                 let stroke_x = Stroke::new(1.0, if x.abs() < step * 0.25 { axis_col } else { grid_col });
                 let stroke_z = Stroke::new(1.0, if z.abs() < step * 0.25 { axis_col } else { grid_col });
-                if let (Some(a), Some(b)) = (
-                    proj.project([x, 0.0, cz - extent]),
-                    proj.project([x, 0.0, cz + extent]),
-                ) {
+                if let (Some(a), Some(b)) = (proj.project([x, 0.0, cz - extent]), proj.project([x, 0.0, cz + extent])) {
                     painter.line_segment([a, b], stroke_x);
                 }
-                if let (Some(a), Some(b)) = (
-                    proj.project([cx - extent, 0.0, z]),
-                    proj.project([cx + extent, 0.0, z]),
-                ) {
+                if let (Some(a), Some(b)) = (proj.project([cx - extent, 0.0, z]), proj.project([cx + extent, 0.0, z])) {
                     painter.line_segment([a, b], stroke_z);
                 }
             }
@@ -2184,21 +1991,7 @@ fn draw_axes_triad(painter: &egui::Painter, origin: Pos2, proj: &LidarProj, dark
         }
         let tip = origin + v;
         painter.line_segment([origin, tip], Stroke::new(1.8, col));
-        painter.text(
-            tip + v.normalized() * 8.0,
-            Align2::CENTER_CENTER,
-            label,
-            FontId::monospace(theme::FONT_MIN),
-            col,
-        );
+        painter.text(tip + v.normalized() * 8.0, Align2::CENTER_CENTER, label, FontId::monospace(theme::FONT_MIN), col);
     }
-    painter.circle_filled(
-        origin,
-        2.0,
-        if dark {
-            Color32::from_gray(200)
-        } else {
-            Color32::from_gray(70)
-        },
-    );
+    painter.circle_filled(origin, 2.0, if dark { Color32::from_gray(200) } else { Color32::from_gray(70) });
 }

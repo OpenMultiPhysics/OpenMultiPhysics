@@ -18,20 +18,20 @@
 use super::render_panel::{self, MediaInput, VolumeUi};
 use super::theme;
 use super::view3d::{Mag3dField, Mag3dOpts};
-use super::viewkit::{fmt2, fmt_unit, FieldVis, UnitSel};
+use super::viewkit::{FieldVis, UnitSel, fmt_unit, fmt2};
 use eframe::egui::{self, Color32, RichText};
-use std::sync::Mutex;
 use omp::assemble::Visual;
 use omp::cfd::viz::QField;
 use omp::mag::viz::{
-    Mag3dDomainViz, Mag3dFrame, Mag3dViz, MagCoil3dViz, MagDevice3dMeta, MagDeviceFrame,
-    MagDeviceViz, MagDomainViz, MagFrame, MagRegionKind, MagViz,
+    Mag3dDomainViz, Mag3dFrame, Mag3dViz, MagCoil3dViz, MagDevice3dMeta, MagDeviceFrame, MagDeviceViz, MagDomainViz,
+    MagFrame, MagRegionKind, MagViz,
 };
 use omp::render::export::VolumeChoice;
 use omp::render::volume::{self, MagQuantity, TfShape};
 use omp::run::Snapshot;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
+use std::sync::Mutex;
 
 /// Geometry and overlays contributed by magnetics to `View3D::DrawOpts`.
 #[derive(Default)]
@@ -82,13 +82,49 @@ impl Mag2dField3d {
     pub fn name(self, axi: bool) -> &'static str {
         match self {
             Mag2dField3d::BMag => "flux density |B|",
-            Mag2dField3d::Bx => if axi { "radial B_r" } else { "flux density B_x" },
-            Mag2dField3d::By => if axi { "axial B_z" } else { "flux density B_y" },
+            Mag2dField3d::Bx => {
+                if axi {
+                    "radial B_r"
+                } else {
+                    "flux density B_x"
+                }
+            }
+            Mag2dField3d::By => {
+                if axi {
+                    "axial B_z"
+                } else {
+                    "flux density B_y"
+                }
+            }
             Mag2dField3d::HMag => "magnetic field |H|",
-            Mag2dField3d::Hx => if axi { "radial H_r" } else { "magnetic field H_x" },
-            Mag2dField3d::Hy => if axi { "axial H_z" } else { "magnetic field H_y" },
-            Mag2dField3d::Az => if axi { "flux function r·A_φ" } else { "vector potential A_z" },
-            Mag2dField3d::JMag => if axi { "current density |J_φ|" } else { "current density |J_z|" },
+            Mag2dField3d::Hx => {
+                if axi {
+                    "radial H_r"
+                } else {
+                    "magnetic field H_x"
+                }
+            }
+            Mag2dField3d::Hy => {
+                if axi {
+                    "axial H_z"
+                } else {
+                    "magnetic field H_y"
+                }
+            }
+            Mag2dField3d::Az => {
+                if axi {
+                    "flux function r·A_φ"
+                } else {
+                    "vector potential A_z"
+                }
+            }
+            Mag2dField3d::JMag => {
+                if axi {
+                    "current density |J_φ|"
+                } else {
+                    "current density |J_z|"
+                }
+            }
             Mag2dField3d::Loss => "loss density",
             Mag2dField3d::Energy => "energy density",
         }
@@ -98,7 +134,13 @@ impl Mag2dField3d {
         match self {
             Mag2dField3d::BMag | Mag2dField3d::Bx | Mag2dField3d::By => "T",
             Mag2dField3d::HMag | Mag2dField3d::Hx | Mag2dField3d::Hy => "A/m",
-            Mag2dField3d::Az => if axi { "Wb/(2π)" } else { "Wb/m" },
+            Mag2dField3d::Az => {
+                if axi {
+                    "Wb/(2π)"
+                } else {
+                    "Wb/m"
+                }
+            }
             Mag2dField3d::JMag => "A/m²",
             Mag2dField3d::Loss => "W/m³",
             Mag2dField3d::Energy => "J/m³",
@@ -110,10 +152,7 @@ impl Mag2dField3d {
     }
 
     pub fn signed(self) -> bool {
-        matches!(
-            self,
-            Mag2dField3d::Bx | Mag2dField3d::By | Mag2dField3d::Hx | Mag2dField3d::Hy | Mag2dField3d::Az
-        )
+        matches!(self, Mag2dField3d::Bx | Mag2dField3d::By | Mag2dField3d::Hx | Mag2dField3d::Hy | Mag2dField3d::Az)
     }
 
     pub fn tol(self) -> f64 {
@@ -203,21 +242,12 @@ impl MagDeviceQty3d {
     }
 
     pub fn signed(self) -> bool {
-        matches!(
-            self,
-            MagDeviceQty3d::Flux
-                | MagDeviceQty3d::Current
-                | MagDeviceQty3d::Force
-                | MagDeviceQty3d::Torque
-        )
+        matches!(self, MagDeviceQty3d::Flux | MagDeviceQty3d::Current | MagDeviceQty3d::Force | MagDeviceQty3d::Torque)
     }
 
     pub fn tol(self) -> f64 {
         match self {
-            MagDeviceQty3d::BMag
-            | MagDeviceQty3d::Flux
-            | MagDeviceQty3d::Inductance
-            | MagDeviceQty3d::Energy => 1e-12,
+            MagDeviceQty3d::BMag | MagDeviceQty3d::Flux | MagDeviceQty3d::Inductance | MagDeviceQty3d::Energy => 1e-12,
             MagDeviceQty3d::HMag
             | MagDeviceQty3d::Current
             | MagDeviceQty3d::Force
@@ -425,21 +455,15 @@ impl MagOverlay3d {
     }
 
     /// Ensures the nonzero component/quantity catalog is up to date and reconciles `self.selection`.
-    fn sync_catalog(
-        &mut self,
-        mag: Option<&MagViz>,
-        mag_3d: Option<&Mag3dViz>,
-        mut m3d_opts: Option<&mut Mag3dOpts>,
-    ) {
+    fn sync_catalog(&mut self, mag: Option<&MagViz>, mag_3d: Option<&Mag3dViz>, mut m3d_opts: Option<&mut Mag3dOpts>) {
         let key = catalog_key(mag, mag_3d);
         if self.catalog_cache.as_ref().is_none_or(|c| c.key != key) {
             let comps = build_catalog(mag, mag_3d);
             self.catalog_cache = Some(MagCatalogCache { key, comps });
         }
         let comps = &self.catalog_cache.as_ref().unwrap().comps;
-        let valid = self.selection.as_ref().is_some_and(|sel| {
-            comps.iter().any(|c| c.items.iter().any(|it| &it.sel == sel))
-        });
+        let valid =
+            self.selection.as_ref().is_some_and(|sel| comps.iter().any(|c| c.items.iter().any(|it| &it.sel == sel)));
         if !valid {
             // Prefer |B| on the first available component, else the first nonzero quantity
             let pick = comps
@@ -509,11 +533,7 @@ impl MagOverlay3d {
         }
 
         // Nested dropdown menu: Component -> nonzero magnetic quantities
-        let comps = self
-            .catalog_cache
-            .as_ref()
-            .map(|c| c.comps.clone())
-            .unwrap_or_default();
+        let comps = self.catalog_cache.as_ref().map(|c| c.comps.clone()).unwrap_or_default();
         if !comps.is_empty() {
             let btn_text = self
                 .selection
@@ -697,10 +717,9 @@ impl MagOverlay3d {
         let has_coils = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.coils.is_empty()));
         let has_probes = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.probes.is_empty()));
         if has_coils || has_probes || has_devs {
-            egui::CollapsingHeader::new("Coils, probes & actuators")
-                .id_salt("mag3d_hdr_devs")
-                .default_open(true)
-                .show(ui, |ui| {
+            egui::CollapsingHeader::new("Coils, probes & actuators").id_salt("mag3d_hdr_devs").default_open(true).show(
+                ui,
+                |ui| {
                     if has_coils {
                         ui.checkbox(&mut self.show_3d_coils, "show 3D coils");
                     }
@@ -710,20 +729,16 @@ impl MagOverlay3d {
                     if has_devs {
                         ui.checkbox(&mut self.show_devices, "show magnetic actuators (coil / flux / force)");
                     }
-                });
+                },
+            );
         }
 
         // Section 4: Rendered Volume (Enhanced / Path-traced presets)
         if has_3d {
-            egui::CollapsingHeader::new("Rendered volume")
-                .id_salt("mag3d_hdr_vol")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Translucent volume for Enhanced / Path traced presets.")
-                            .small()
-                            .weak(),
-                    );
+            egui::CollapsingHeader::new("Rendered volume").id_salt("mag3d_hdr_vol").default_open(false).show(
+                ui,
+                |ui| {
+                    ui.label(RichText::new("Translucent volume for Enhanced / Path traced presets.").small().weak());
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Volume field");
                         egui::ComboBox::from_id_salt("mag3d_live_q")
@@ -742,7 +757,8 @@ impl MagOverlay3d {
                         .map(|(_, u)| u.trim_end_matches(']').to_string())
                         .unwrap_or_default();
                     self.volume.ui(ui, "mag3d_tf", TfShape::Magnitude, &unit);
-                });
+                },
+            );
         }
     }
 
@@ -755,7 +771,6 @@ impl MagOverlay3d {
 
     /// Generates all 3D magnetics surfaces, revolved meshes, contours, vectors, coils, probes,
     /// actuator overlays, legend, and scene bounds for `frame_idx`.
-    #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
         mag: Option<&MagViz>,
@@ -775,9 +790,7 @@ impl MagOverlay3d {
         let prefer_3d_legend = self.prefers_3d_legend();
         let prefer_dev_legend = matches!(self.selection, Some(Mag3dSelection::Device { .. }));
 
-        let has_chrono_visuals = visuals
-            .iter()
-            .any(|v| matches!(v, Visual::Body { .. } | Visual::Mesh { .. }));
+        let has_chrono_visuals = visuals.iter().any(|v| matches!(v, Visual::Body { .. } | Visual::Mesh { .. }));
 
         // 1 & 2. 2D planar and 2D axisymmetric FE domains
         if let Some(m) = mag
@@ -807,18 +820,7 @@ impl MagOverlay3d {
                 }
                 let gc = self.geom_cache.as_ref().and_then(|(_, v)| v.get(di));
                 if d.axisymmetric {
-                    self.emit_axi_domain(
-                        &mut out,
-                        d,
-                        fr,
-                        gc,
-                        active_field,
-                        (lo, hi),
-                        (p_lo, p_hi),
-                        phase,
-                        cm,
-                        dark,
-                    );
+                    self.emit_axi_domain(&mut out, d, fr, gc, active_field, (lo, hi), (p_lo, p_hi), phase, cm, dark);
                 } else {
                     self.emit_planar_domain(
                         &mut out,
@@ -836,7 +838,8 @@ impl MagOverlay3d {
                 }
             }
 
-            if !prefer_3d_legend && !prefer_dev_legend && out.legend.is_none() && (self.show_plane || self.show_3d_geom) {
+            if !prefer_3d_legend && !prefer_dev_legend && out.legend.is_none() && (self.show_plane || self.show_3d_geom)
+            {
                 let lbl = if let Some(Mag3dSelection::Domain2d { comp, axi, field }) = &self.selection {
                     format!("{comp} · {}", field.label(*axi))
                 } else {
@@ -872,7 +875,9 @@ impl MagOverlay3d {
         }
 
         // 4. 3D-anchored lumped magnetic actuators (solenoids, voice coils)
-        if self.show_devices && let Some(m) = mag {
+        if self.show_devices
+            && let Some(m) = mag
+        {
             let has_anchored = m.devices.iter().any(|d| d.anchor_3d.is_some() && !d.frames.is_empty());
             if has_anchored {
                 self.ensure_device_peaks(m);
@@ -887,25 +892,13 @@ impl MagOverlay3d {
                     let Some(fr) = dev.frames.get(frame_idx).or_else(|| dev.frames.last()) else {
                         continue;
                     };
-                    let peaks = self
-                        .device_peak_cache
-                        .as_ref()
-                        .and_then(|(_, v)| v.get(di).copied())
-                        .unwrap_or((fr.b_t.abs(), fr.current_a.abs(), fr.force_n.abs()));
+                    let peaks = self.device_peak_cache.as_ref().and_then(|(_, v)| v.get(di).copied()).unwrap_or((
+                        fr.b_t.abs(),
+                        fr.current_a.abs(),
+                        fr.force_n.abs(),
+                    ));
                     let (q_lo, q_hi) = device_qty_range(dev, qty);
-                    emit_anchored_device(
-                        &mut out,
-                        dev,
-                        meta,
-                        fr,
-                        peaks,
-                        qty,
-                        (q_lo, q_hi),
-                        visuals,
-                        snap,
-                        cm,
-                        dark,
-                    );
+                    emit_anchored_device(&mut out, dev, meta, fr, peaks, qty, (q_lo, q_hi), visuals, snap, cm, dark);
                     if (active_dev_idx == Some(di) || (active_dev_idx.is_none() && legend_dev.is_none()))
                         && (q_hi - q_lo) > 1e-12
                     {
@@ -934,7 +927,8 @@ impl MagOverlay3d {
         self.volume.follow(shape);
         let key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (viz.domains.as_ptr() as usize, viz.domains.len(), frame_idx, self.live_q as u8, self.volume.key(shape)).hash(&mut h);
+            (viz.domains.as_ptr() as usize, viz.domains.len(), frame_idx, self.live_q as u8, self.volume.key(shape))
+                .hash(&mut h);
             h.finish()
         };
         if let Some((k, m)) = &self.media_cache
@@ -943,7 +937,8 @@ impl MagOverlay3d {
             return m.clone();
         }
         let setting = self.volume.setting(VolumeChoice::Mag(self.live_q), shape);
-        let media = volume::mag_volume(viz, frame_idx, self.live_q, 128).and_then(|g| render_panel::media_from_grid(g, shape, &setting).ok());
+        let media = volume::mag_volume(viz, frame_idx, self.live_q, 128)
+            .and_then(|g| render_panel::media_from_grid(g, shape, &setting).ok());
         let out = media.map(|m| MediaInput { media: std::sync::Arc::new(m), setting, key });
         self.media_cache = Some((key, out.clone()));
         out
@@ -972,7 +967,9 @@ impl MagOverlay3d {
                 }
                 if let Some(cache) = guard.as_ref() {
                     for (dom, accel) in m3.domains.iter().zip(&cache.domains) {
-                        if let Some(text) = readout_3d_domain(dom, accel, frame_idx, world_pt, self.animate_harmonic, ui_time) {
+                        if let Some(text) =
+                            readout_3d_domain(dom, accel, frame_idx, world_pt, self.animate_harmonic, ui_time)
+                        {
                             return Some(text);
                         }
                     }
@@ -1106,7 +1103,6 @@ impl MagOverlay3d {
 
     // ---- 2D Planar domain -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_planar_domain(
         &self,
         out: &mut Mag3dOutput,
@@ -1179,7 +1175,8 @@ impl MagOverlay3d {
                 }
                 let moving = has_motion && is_moving_elem(d, ei);
                 let base = verts.len() as u32;
-                let c_elem = if nodal_az { Color32::TRANSPARENT } else { cm_a(elem_val(field, fr, ei, phase), alpha_u8) };
+                let c_elem =
+                    if nodal_az { Color32::TRANSPARENT } else { cm_a(elem_val(field, fr, ei, phase), alpha_u8) };
                 for &ni in &n {
                     let p2 = transform_pt_2d(d.nodes[ni], fr, moving, mdir);
                     verts.push(map_p(p2, 0.0));
@@ -1220,7 +1217,9 @@ impl MagOverlay3d {
 
         // 3. Subsampled B / H vector arrows
         if self.show_vectors {
-            emit_2d_vectors_planar(out, d, fr, mdir, (dlo, dhi), self.vector_h, self.hide_air, phase, dark, &|p| map_p(p, line_z));
+            emit_2d_vectors_planar(out, d, fr, mdir, (dlo, dhi), self.vector_h, self.hide_air, phase, dark, &|p| {
+                map_p(p, line_z)
+            });
         }
 
         // 4. Region boundary outlines on the mid-plane
@@ -1256,7 +1255,11 @@ impl MagOverlay3d {
         }
 
         // 6. 3D extruded region geometry along [-depth/2, +depth/2]
-        if self.show_3d_geom && d.depth > 1e-6 && let Some(g) = gc && !g.non_air_edges.is_empty() {
+        if self.show_3d_geom
+            && d.depth > 1e-6
+            && let Some(g) = gc
+            && !g.non_air_edges.is_empty()
+        {
             let mut wall_v: Vec<[f64; 3]> = Vec::new();
             let mut wall_t: Vec<[u32; 3]> = Vec::new();
             let mut wall_c: Vec<Color32> = Vec::new();
@@ -1303,7 +1306,6 @@ impl MagOverlay3d {
 
     // ---- 2D Axisymmetric domain -----------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_axi_domain(
         &self,
         out: &mut Mag3dOutput,
@@ -1321,11 +1323,7 @@ impl MagOverlay3d {
         let origin = d.origin;
         let map_plane = |r: f64, z: f64, sgn: f64| -> [f64; 3] {
             let sr = sgn * r;
-            [
-                origin[0] + sr * u[0] + z * w[0],
-                origin[1] + sr * u[1] + z * w[1],
-                origin[2] + sr * u[2] + z * w[2],
-            ]
+            [origin[0] + sr * u[0] + z * w[0], origin[1] + sr * u[1] + z * w[1], origin[2] + sr * u[2] + z * w[2]]
         };
         let map_rev = |r: f64, z: f64, cs: f64, sn: f64| -> [f64; 3] {
             let rc = r * cs;
@@ -1381,7 +1379,8 @@ impl MagOverlay3d {
                 if n.iter().any(|&i| i >= d.nodes.len()) {
                     continue;
                 }
-                let c_elem = if nodal_az { Color32::TRANSPARENT } else { cm_a(elem_val(field, fr, ei, phase), alpha_u8) };
+                let c_elem =
+                    if nodal_az { Color32::TRANSPARENT } else { cm_a(elem_val(field, fr, ei, phase), alpha_u8) };
                 let c_nodes = if nodal_az {
                     [
                         cm_a(phasor_eval(&fr.potential, &fr.potential_im, n[0], phase), alpha_u8),
@@ -1424,10 +1423,7 @@ impl MagOverlay3d {
             for ch in chains {
                 if ch.len() >= 2 {
                     for sgn in [1.0f64, -1.0f64] {
-                        let pts: Vec<[f64; 3]> = ch
-                            .iter()
-                            .map(|p| map_plane(p[0] as f64, p[1] as f64, sgn))
-                            .collect();
+                        let pts: Vec<[f64; 3]> = ch.iter().map(|p| map_plane(p[0] as f64, p[1] as f64, sgn)).collect();
                         out.polylines.push((pts, col, 1.3));
                     }
                 }
@@ -1472,7 +1468,10 @@ impl MagOverlay3d {
         }
 
         // 6. 270° cutaway surface of revolution (45°..315°) for non-air regions into `out.meshes`
-        if self.show_3d_geom && let Some(g) = gc && !g.non_air_edges.is_empty() {
+        if self.show_3d_geom
+            && let Some(g) = gc
+            && !g.non_air_edges.is_empty()
+        {
             const N_SEG: usize = 36;
             const TH_START: f64 = FRAC_PI_4;
             const TH_SPAN: f64 = 1.5 * PI; // 270° (45°..315°)
@@ -1607,16 +1606,8 @@ impl MagOverlay3d {
 // ---- 3D Coil visualization ----------------------------------------------------------------------
 
 fn emit_3d_coil(out: &mut Mag3dOutput, coil: &MagCoil3dViz, dark: bool) {
-    let copper = if dark {
-        Color32::from_rgb(235, 152, 82)
-    } else {
-        Color32::from_rgb(192, 108, 42)
-    };
-    let arrow_col = if dark {
-        Color32::from_rgb(255, 214, 128)
-    } else {
-        Color32::from_rgb(142, 68, 16)
-    };
+    let copper = if dark { Color32::from_rgb(235, 152, 82) } else { Color32::from_rgb(192, 108, 42) };
+    let arrow_col = if dark { Color32::from_rgb(255, 214, 128) } else { Color32::from_rgb(142, 68, 16) };
     let cage_col = with_alpha(copper, 145);
 
     let (u, v, w) = ortho_basis(coil.axis);
@@ -1661,10 +1652,7 @@ fn emit_3d_coil(out: &mut Mag3dOutput, coil: &MagCoil3dViz, dark: bool) {
             let z = (s - 0.5) * len;
             let (sn, cs) = th.sin_cos();
             let pos = pt_cyl(r_mid, th, z);
-            let tan = norm_or(
-                add(scale(u, -sn), scale(v, cs)),
-                v,
-            );
+            let tan = norm_or(add(scale(u, -sn), scale(v, cs)), v);
             let rad_dir = norm_or(add(scale(u, cs), scale(v, sn)), u);
             emit_chevron(out, pos, tan, rad_dir, ah, arrow_col);
         }
@@ -1683,21 +1671,14 @@ fn emit_3d_coil(out: &mut Mag3dOutput, coil: &MagCoil3dViz, dark: bool) {
             }
             for k in 0..4 {
                 let th = TAU * (k as f64 / 4.0);
-                out.lines3d.push((
-                    pt_cyl(r_out, th, -0.5 * len),
-                    pt_cyl(r_out, th, 0.5 * len),
-                    cage_col,
-                ));
+                out.lines3d.push((pt_cyl(r_out, th, -0.5 * len), pt_cyl(r_out, th, 0.5 * len), cage_col));
             }
         }
     } else if shape.contains("rect") {
         let hw = r;
         let hh = if coil.r_outer > 1e-5 { coil.r_outer } else { r };
-        let z_vals: &[f64] = if coil.length.abs() > 1e-5 {
-            &[-0.5 * coil.length.abs(), 0.5 * coil.length.abs()]
-        } else {
-            &[0.0]
-        };
+        let z_vals: &[f64] =
+            if coil.length.abs() > 1e-5 { &[-0.5 * coil.length.abs(), 0.5 * coil.length.abs()] } else { &[0.0] };
         let corners_2d = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
         let ah = (0.14 * hw.min(hh)).clamp(1e-4, 0.06);
         for &z in z_vals {
@@ -1764,14 +1745,7 @@ fn emit_3d_coil(out: &mut Mag3dOutput, coil: &MagCoil3dViz, dark: bool) {
 }
 
 /// Emits a small 3D arrowhead chevron centered at `pos` pointing along unit `tan` with wings in `±side`.
-fn emit_chevron(
-    out: &mut Mag3dOutput,
-    pos: [f64; 3],
-    tan: [f64; 3],
-    side: [f64; 3],
-    size: f64,
-    col: Color32,
-) {
+fn emit_chevron(out: &mut Mag3dOutput, pos: [f64; 3], tan: [f64; 3], side: [f64; 3], size: f64, col: Color32) {
     let tip = add(pos, scale(tan, 0.5 * size));
     let back = sub(pos, scale(tan, 0.5 * size));
     let w1 = add(back, scale(side, 0.42 * size));
@@ -1782,7 +1756,6 @@ fn emit_chevron(
 
 // ---- 3D-anchored magnetic actuators (el_solenoid, el_voice_coil) --------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn emit_anchored_device(
     out: &mut Mag3dOutput,
     _dev: &MagDeviceViz,
@@ -1806,8 +1779,8 @@ fn emit_anchored_device(
 
     // Locate live plunger/body world position from Chrono visuals + Snapshot, else meta.origin + axis * pos
     let pos_m = if fr.position_m.is_finite() { fr.position_m } else { 0.0 };
-    let plunger = find_body_pos(meta.body_comp.as_deref(), visuals, snap)
-        .unwrap_or_else(|| add(housing, scale(w, pos_m)));
+    let plunger =
+        find_body_pos(meta.body_comp.as_deref(), visuals, snap).unwrap_or_else(|| add(housing, scale(w, pos_m)));
 
     let pt_housing = |rad: f64, th: f64, z: f64| -> [f64; 3] {
         let (sn, cs) = th.sin_cos();
@@ -1821,23 +1794,11 @@ fn emit_anchored_device(
     };
 
     // Normalized excitation level [0, 1] for warm coil glow
-    let b_norm = if max_b > 1e-9 {
-        (fr.b_t.abs() / max_b).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let i_norm = if max_i > 1e-9 {
-        (fr.current_a.abs() / max_i).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
+    let b_norm = if max_b > 1e-9 { (fr.b_t.abs() / max_b).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let i_norm = if max_i > 1e-9 { (fr.current_a.abs() / max_i).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let ex = b_norm.max(i_norm);
 
-    let copper_idle = if dark {
-        Color32::from_rgb(190, 118, 62)
-    } else {
-        Color32::from_rgb(168, 96, 40)
-    };
+    let copper_idle = if dark { Color32::from_rgb(190, 118, 62) } else { Color32::from_rgb(168, 96, 40) };
     let copper_hot = theme::iface_active(dark);
     let ring_col = mix_rgb(copper_idle, copper_hot, 0.65 * ex, (185.0 + 65.0 * ex) as u8);
 
@@ -1946,18 +1907,10 @@ fn emit_anchored_device(
 
     // 3. Electromagnetic force vector arrow at the plunger along meta.axis * sign(force_n)
     if fr.force_n.abs() > 1e-6 && fr.force_n.is_finite() {
-        let f_norm = if max_f > 1e-9 {
-            (fr.force_n.abs() / max_f).clamp(0.15, 1.0)
-        } else {
-            0.5
-        };
+        let f_norm = if max_f > 1e-9 { (fr.force_n.abs() / max_f).clamp(0.15, 1.0) } else { 0.5 };
         let arrow_len = coil_len * (0.45 + 0.75 * f_norm);
         let f_vec = scale(w, fr.force_n.signum() * arrow_len);
-        let f_col = if dark {
-            Color32::from_rgb(255, 96, 58)
-        } else {
-            Color32::from_rgb(220, 48, 24)
-        };
+        let f_col = if dark { Color32::from_rgb(255, 96, 58) } else { Color32::from_rgb(220, 48, 24) };
         out.arrows.push((plunger, f_vec, f_col, false));
         expand_bounds(&mut out.bounds, plunger);
         expand_bounds(&mut out.bounds, add(plunger, f_vec));
@@ -1989,27 +1942,24 @@ fn build_tet_accel(dom: &Mag3dDomainViz) -> TetAccel {
         }
     }
     if !dlo[0].is_finite() {
-        return TetAccel {
-            dlo: [0.0; 3],
-            dhi: [0.0; 3],
-            diag: 0.0,
-            tet_aabb: vec![],
-            cells: vec![],
-        };
+        return TetAccel { dlo: [0.0; 3], dhi: [0.0; 3], diag: 0.0, tet_aabb: vec![], cells: vec![] };
     }
     let diag = len(sub(dhi, dlo)).max(1e-4);
-    let span = [
-        (dhi[0] - dlo[0]).max(1e-9),
-        (dhi[1] - dlo[1]).max(1e-9),
-        (dhi[2] - dlo[2]).max(1e-9),
-    ];
+    let span = [(dhi[0] - dlo[0]).max(1e-9), (dhi[1] - dlo[1]).max(1e-9), (dhi[2] - dlo[2]).max(1e-9)];
     let n_grid = TET_GRID_N;
     let mut cells: Vec<Vec<u32>> = vec![Vec::new(); n_grid * n_grid * n_grid];
     let mut tet_aabb = Vec::with_capacity(dom.tets.len());
     for (ti, t) in dom.tets.iter().enumerate() {
         let idx = [t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize];
         if idx.iter().any(|&i| i >= dom.verts.len()) {
-            tet_aabb.push([f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            tet_aabb.push([
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ]);
             continue;
         }
         let mut mn = [f32::INFINITY; 3];
@@ -2112,7 +2062,9 @@ fn readout_3d_domain(
     let bx = qf_phasor(&fr.bx, &fr.bx_im, ti, phase);
     let by = qf_phasor(&fr.by, &fr.by_im, ti, phase);
     let bz = qf_phasor(&fr.bz, &fr.bz_im, ti, phase);
-    let b_mag = if phase.is_none() && let Some(bm) = qf_get(&fr.b_mag, ti) {
+    let b_mag = if phase.is_none()
+        && let Some(bm) = qf_get(&fr.b_mag, ti)
+    {
         bm as f64
     } else {
         (bx * bx + by * by + bz * bz).sqrt()
@@ -2120,19 +2072,8 @@ fn readout_3d_domain(
 
     let mut lines = vec![
         format!("{} · {}", dom.comp, region),
-        format!(
-            "({}, {}, {}) m",
-            fmt2(world_pt[0]),
-            fmt2(world_pt[1]),
-            fmt2(world_pt[2])
-        ),
-        format!(
-            "|B| = {} T  (Bx = {}, By = {}, Bz = {} T)",
-            fmt2(b_mag),
-            fmt2(bx),
-            fmt2(by),
-            fmt2(bz)
-        ),
+        format!("({}, {}, {}) m", fmt2(world_pt[0]), fmt2(world_pt[1]), fmt2(world_pt[2])),
+        format!("|B| = {} T  (Bx = {}, By = {}, Bz = {} T)", fmt2(b_mag), fmt2(bx), fmt2(by), fmt2(bz)),
     ];
 
     if let Some(hm) = qf_get(&fr.h_mag, ti)
@@ -2201,11 +2142,7 @@ fn readout_2d_domain(
 
     let mdir = motion_dir_2d(d);
     let has_motion = !d.axisymmetric && (fr.rotor_angle.abs() > 1e-12 || fr.translation.abs() > 1e-12);
-    let q_moved = if has_motion {
-        inv_transform_pt_2d(q2d, fr, true, mdir)
-    } else {
-        q2d
-    };
+    let q_moved = if has_motion { inv_transform_pt_2d(q2d, fr, true, mdir) } else { q2d };
 
     let phase = harmonic_phase(fr, animate_harmonic, ui_time);
     for (ei, tri) in d.tris.iter().enumerate() {
@@ -2227,10 +2164,7 @@ fn readout_2d_domain(
             let rid = d.elem_region.get(ei).copied().unwrap_or(0) as usize;
             let region = d.region_names.get(rid).map(|s| s.as_str()).unwrap_or("region");
             let bv = transform_vec_2d(
-                [
-                    phasor_eval(&fr.bx, &fr.bx_im, ei, phase),
-                    phasor_eval(&fr.by, &fr.by_im, ei, phase),
-                ],
+                [phasor_eval(&fr.bx, &fr.bx_im, ei, phase), phasor_eval(&fr.by, &fr.by_im, ei, phase)],
                 fr,
                 moving,
             );
@@ -2262,10 +2196,7 @@ fn readout_2d_domain(
 
             if !fr.hx.is_empty() && !fr.hy.is_empty() {
                 let hv = transform_vec_2d(
-                    [
-                        phasor_eval(&fr.hx, &fr.hx_im, ei, phase),
-                        phasor_eval(&fr.hy, &fr.hy_im, ei, phase),
-                    ],
+                    [phasor_eval(&fr.hx, &fr.hx_im, ei, phase), phasor_eval(&fr.hy, &fr.hy_im, ei, phase)],
                     fr,
                     moving,
                 );
@@ -2490,11 +2421,7 @@ fn qfield_of_3d(fr: &Mag3dFrame, f: Mag3dField) -> &QField {
 
 fn mag3d_field_tol(f: Mag3dField) -> f64 {
     match f {
-        Mag3dField::BMag
-        | Mag3dField::Bx
-        | Mag3dField::By
-        | Mag3dField::Bz
-        | Mag3dField::EnergyDensity => 1e-12,
+        Mag3dField::BMag | Mag3dField::Bx | Mag3dField::By | Mag3dField::Bz | Mag3dField::EnergyDensity => 1e-12,
         Mag3dField::HMag
         | Mag3dField::Hx
         | Mag3dField::Hy
@@ -2634,11 +2561,7 @@ fn build_catalog(mag: Option<&MagViz>, mag_3d: Option<&Mag3dViz>) -> Vec<Catalog
                 }
             }
             if !items.is_empty() {
-                out.push(CatalogComp {
-                    name: base,
-                    tag: if axi { "2D axi" } else { "2D FE" },
-                    items,
-                });
+                out.push(CatalogComp { name: base, tag: if axi { "2D axi" } else { "2D FE" }, items });
             }
         }
 
@@ -2812,10 +2735,7 @@ fn iso_contour_segments(
                     if denom.abs() > 1e-30 {
                         let t = ((lv - v[a]) / denom).clamp(0.0, 1.0);
                         if nh < 2 {
-                            hits[nh] = [
-                                p[a][0] + t * (p[b][0] - p[a][0]),
-                                p[a][1] + t * (p[b][1] - p[a][1]),
-                            ];
+                            hits[nh] = [p[a][0] + t * (p[b][0] - p[a][0]), p[a][1] + t * (p[b][1] - p[a][1])];
                             nh += 1;
                         }
                     }
@@ -2835,9 +2755,7 @@ fn chain_segments_2d(segs: &[[[f32; 2]; 2]], tol: f32) -> Vec<Vec<[f32; 2]>> {
         return Vec::new();
     }
     let inv_tol = 1.0 / tol.max(1e-7);
-    let qkey = |p: [f32; 2]| -> (i64, i64) {
-        ((p[0] * inv_tol).round() as i64, (p[1] * inv_tol).round() as i64)
-    };
+    let qkey = |p: [f32; 2]| -> (i64, i64) { ((p[0] * inv_tol).round() as i64, (p[1] * inv_tol).round() as i64) };
     let mut adj: HashMap<(i64, i64), Vec<(usize, u8)>> = HashMap::with_capacity(segs.len());
     for (si, s) in segs.iter().enumerate() {
         adj.entry(qkey(s[0])).or_default().push((si, 0));
@@ -2856,9 +2774,7 @@ fn chain_segments_2d(segs: &[[[f32; 2]; 2]], tol: f32) -> Vec<Vec<[f32; 2]>> {
         // Extend forward from pts.last()
         loop {
             let cur = *pts.last().unwrap();
-            let next = adj.get(&qkey(cur)).and_then(|list| {
-                list.iter().copied().find(|&(si, _)| !used[si])
-            });
+            let next = adj.get(&qkey(cur)).and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
             let Some((si, end_idx)) = next else { break };
             used[si] = true;
             let other = segs[si][if end_idx == 0 { 1 } else { 0 }];
@@ -2869,9 +2785,7 @@ fn chain_segments_2d(segs: &[[[f32; 2]; 2]], tol: f32) -> Vec<Vec<[f32; 2]>> {
         let mut prefix = Vec::new();
         let mut head = pts[0];
         loop {
-            let next = adj.get(&qkey(head)).and_then(|list| {
-                list.iter().copied().find(|&(si, _)| !used[si])
-            });
+            let next = adj.get(&qkey(head)).and_then(|list| list.iter().copied().find(|&(si, _)| !used[si]));
             let Some((si, end_idx)) = next else { break };
             used[si] = true;
             let other = segs[si][if end_idx == 0 { 1 } else { 0 }];
@@ -2888,7 +2802,6 @@ fn chain_segments_2d(segs: &[[[f32; 2]; 2]], tol: f32) -> Vec<Vec<[f32; 2]>> {
     chains
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_2d_vectors_planar(
     out: &mut Mag3dOutput,
     d: &MagDomainViz,
@@ -2901,11 +2814,8 @@ fn emit_2d_vectors_planar(
     dark: bool,
     map_p: &dyn Fn([f32; 2]) -> [f64; 3],
 ) {
-    let (vx_re, vx_im, vy_re, vy_im) = if use_h {
-        (&fr.hx, &fr.hx_im, &fr.hy, &fr.hy_im)
-    } else {
-        (&fr.bx, &fr.bx_im, &fr.by, &fr.by_im)
-    };
+    let (vx_re, vx_im, vy_re, vy_im) =
+        if use_h { (&fr.hx, &fr.hx_im, &fr.hy, &fr.hy_im) } else { (&fr.bx, &fr.bx_im, &fr.by, &fr.by_im) };
     if vx_re.is_empty() || vy_re.is_empty() {
         return;
     }
@@ -2943,14 +2853,8 @@ fn emit_2d_vectors_planar(
         let gx = dlo[0] + (ix as f32 + 0.5) * (w / nx as f32);
         let gy = dlo[1] + (iy as f32 + 0.5) * (h / ny as f32);
         let d2 = (c[0] - gx).powi(2) + (c[1] - gy).powi(2);
-        let vec = transform_vec_2d(
-            [
-                phasor_eval(vx_re, vx_im, ei, phase),
-                phasor_eval(vy_re, vy_im, ei, phase),
-            ],
-            fr,
-            moving,
-        );
+        let vec =
+            transform_vec_2d([phasor_eval(vx_re, vx_im, ei, phase), phasor_eval(vy_re, vy_im, ei, phase)], fr, moving);
         let vm = vec[0].hypot(vec[1]);
         if vm.is_finite() {
             v_max = v_max.max(vm);
@@ -2993,7 +2897,6 @@ fn emit_2d_vectors_planar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_2d_vectors_axi(
     out: &mut Mag3dOutput,
     d: &MagDomainViz,
@@ -3005,11 +2908,8 @@ fn emit_2d_vectors_axi(
     dark: bool,
     map_plane: &dyn Fn(f64, f64, f64) -> [f64; 3],
 ) {
-    let (vx_re, vx_im, vy_re, vy_im) = if use_h {
-        (&fr.hx, &fr.hx_im, &fr.hy, &fr.hy_im)
-    } else {
-        (&fr.bx, &fr.bx_im, &fr.by, &fr.by_im)
-    };
+    let (vx_re, vx_im, vy_re, vy_im) =
+        if use_h { (&fr.hx, &fr.hx_im, &fr.hy, &fr.hy_im) } else { (&fr.bx, &fr.bx_im, &fr.by, &fr.by_im) };
     if vx_re.is_empty() || vy_re.is_empty() {
         return;
     }
@@ -3043,10 +2943,7 @@ fn emit_2d_vectors_axi(
         let gr = dlo[0] + (ir as f32 + 0.5) * (w / nr as f32);
         let gz = dlo[1] + (iz as f32 + 0.5) * (h / nz as f32);
         let d2 = (c[0] - gr).powi(2) + (c[1] - gz).powi(2);
-        let vec = [
-            phasor_eval(vx_re, vx_im, ei, phase),
-            phasor_eval(vy_re, vy_im, ei, phase),
-        ];
+        let vec = [phasor_eval(vx_re, vx_im, ei, phase), phasor_eval(vy_re, vy_im, ei, phase)];
         let vm = vec[0].hypot(vec[1]);
         if vm.is_finite() {
             v_max = v_max.max(vm);
@@ -3116,11 +3013,7 @@ fn build_domain_geom_cache(d: &MagDomainViz) -> DomainGeomCache {
             all_boundary_edges.push((n0, n1, ei0));
         }
         for &(ei, rid) in &adj {
-            let kind = d
-                .region_kinds
-                .get(rid as usize)
-                .copied()
-                .unwrap_or(MagRegionKind::Air);
+            let kind = d.region_kinds.get(rid as usize).copied().unwrap_or(MagRegionKind::Air);
             if kind == MagRegionKind::Air {
                 continue;
             }
@@ -3129,22 +3022,11 @@ fn build_domain_geom_cache(d: &MagDomainViz) -> DomainGeomCache {
             let p1 = d.nodes.get(tri[1] as usize).copied().unwrap_or([0.0; 2]);
             let p2 = d.nodes.get(tri[2] as usize).copied().unwrap_or([0.0; 2]);
             let centroid = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0];
-            non_air_edges.push(NonAirEdge {
-                n0,
-                n1,
-                elem: ei,
-                kind,
-                centroid,
-            });
+            non_air_edges.push(NonAirEdge { n0, n1, elem: ei, kind, centroid });
         }
     }
 
-    DomainGeomCache {
-        non_air_edges,
-        all_boundary_edges,
-        lo,
-        hi,
-    }
+    DomainGeomCache { non_air_edges, all_boundary_edges, lo, hi }
 }
 
 // ---- Coloring & material tints ------------------------------------------------------------------
@@ -3152,19 +3034,39 @@ fn build_domain_geom_cache(d: &MagDomainViz) -> DomainGeomCache {
 fn region_edge_color(kind: MagRegionKind, dark: bool) -> Color32 {
     match kind {
         MagRegionKind::Winding => {
-            if dark { Color32::from_rgb(236, 156, 86) } else { Color32::from_rgb(185, 102, 38) }
+            if dark {
+                Color32::from_rgb(236, 156, 86)
+            } else {
+                Color32::from_rgb(185, 102, 38)
+            }
         }
         MagRegionKind::Core => {
-            if dark { Color32::from_rgb(175, 192, 214) } else { Color32::from_rgb(78, 92, 112) }
+            if dark {
+                Color32::from_rgb(175, 192, 214)
+            } else {
+                Color32::from_rgb(78, 92, 112)
+            }
         }
         MagRegionKind::Magnet => {
-            if dark { Color32::from_rgb(235, 108, 96) } else { Color32::from_rgb(188, 56, 48) }
+            if dark {
+                Color32::from_rgb(235, 108, 96)
+            } else {
+                Color32::from_rgb(188, 56, 48)
+            }
         }
         MagRegionKind::Conductor => {
-            if dark { Color32::from_rgb(196, 184, 134) } else { Color32::from_rgb(126, 114, 68) }
+            if dark {
+                Color32::from_rgb(196, 184, 134)
+            } else {
+                Color32::from_rgb(126, 114, 68)
+            }
         }
         MagRegionKind::Air => {
-            if dark { Color32::from_gray(150) } else { Color32::from_gray(90) }
+            if dark {
+                Color32::from_gray(150)
+            } else {
+                Color32::from_gray(90)
+            }
         }
     }
 }
@@ -3184,11 +3086,7 @@ fn region_tint(
         MagRegionKind::Magnet => {
             // Polarity tint: warm crimson for positive axial/vertical flux, steel blue for negative
             let bz = phasor_eval(&fr.by, &fr.by_im, elem, phase);
-            if bz >= 0.0 {
-                Color32::from_rgb(198, 72, 68)
-            } else {
-                Color32::from_rgb(66, 118, 202)
-            }
+            if bz >= 0.0 { Color32::from_rgb(198, 72, 68) } else { Color32::from_rgb(66, 118, 202) }
         }
         MagRegionKind::Air => Color32::from_rgb(150, 160, 175),
     };
@@ -3234,11 +3132,7 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]
@@ -3321,20 +3215,10 @@ fn tri_barycentric(pt: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Optio
     let w2 = (v0x * v2y - v2x * v0y) * inv;
     let w0 = 1.0 - w1 - w2;
     let eps = -1e-4;
-    if w0 >= eps && w1 >= eps && w2 >= eps {
-        Some([w0, w1, w2])
-    } else {
-        None
-    }
+    if w0 >= eps && w1 >= eps && w2 >= eps { Some([w0, w1, w2]) } else { None }
 }
 
-fn tet_barycentric(
-    p: [f64; 3],
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
-    v3: [f64; 3],
-) -> Option<[f64; 4]> {
+fn tet_barycentric(p: [f64; 3], v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], v3: [f64; 3]) -> Option<[f64; 4]> {
     let d0 = sub(v1, v0);
     let d1 = sub(v2, v0);
     let d2 = sub(v3, v0);
@@ -3349,11 +3233,7 @@ fn tet_barycentric(
     let w3 = dot(d0, cross(d1, dp)) * inv;
     let w0 = 1.0 - w1 - w2 - w3;
     let eps = -1e-3;
-    if w0 >= eps && w1 >= eps && w2 >= eps && w3 >= eps {
-        Some([w0, w1, w2, w3])
-    } else {
-        None
-    }
+    if w0 >= eps && w1 >= eps && w2 >= eps && w3 >= eps { Some([w0, w1, w2, w3]) } else { None }
 }
 
 /// Whether the result has 3D magnetics domains with frames (the source of the volume).

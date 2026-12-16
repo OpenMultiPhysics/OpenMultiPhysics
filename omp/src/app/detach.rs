@@ -1,7 +1,9 @@
 //! Windows that can be dragged outside the main window: a native OS window (egui immediate
 //! viewport) where the backend supports it, an embedded `egui::Window` otherwise.
 
-use eframe::egui::{self, Rect, Sense, Stroke, StrokeKind, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, pos2, vec2};
+use eframe::egui::{
+    self, Rect, Sense, Stroke, StrokeKind, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, pos2, vec2,
+};
 
 const NATIVE_CUSTOM_TITLEBAR_KEY: &str = "omp_native_custom_titlebar";
 
@@ -18,24 +20,57 @@ fn custom_titlebar_resize_handles(ctx: &egui::Context, id: &str) {
         return;
     }
     use egui::ResizeDirection as D;
-    let (maximized, fullscreen) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+    let (maximized, fullscreen) =
+        ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
     if maximized || fullscreen {
         return;
     }
     let r = ctx.content_rect();
     let col = ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color;
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("win_outline", id))))
-        .rect_stroke(r, 0.0, Stroke::new(1.0, col), StrokeKind::Inside);
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("win_outline", id)))).rect_stroke(
+        r,
+        0.0,
+        Stroke::new(1.0, col),
+        StrokeKind::Inside,
+    );
     let (e, c) = (5.0, 12.0);
     let zones = [
-        (D::North, Rect::from_min_max(pos2(r.left() + c, r.top()), pos2(r.right() - c, r.top() + e)), egui::CursorIcon::ResizeNorth),
-        (D::South, Rect::from_min_max(pos2(r.left() + c, r.bottom() - e), pos2(r.right() - c, r.bottom())), egui::CursorIcon::ResizeSouth),
-        (D::West, Rect::from_min_max(pos2(r.left(), r.top() + c), pos2(r.left() + e, r.bottom() - c)), egui::CursorIcon::ResizeWest),
-        (D::East, Rect::from_min_max(pos2(r.right() - e, r.top() + c), pos2(r.right(), r.bottom() - c)), egui::CursorIcon::ResizeEast),
+        (
+            D::North,
+            Rect::from_min_max(pos2(r.left() + c, r.top()), pos2(r.right() - c, r.top() + e)),
+            egui::CursorIcon::ResizeNorth,
+        ),
+        (
+            D::South,
+            Rect::from_min_max(pos2(r.left() + c, r.bottom() - e), pos2(r.right() - c, r.bottom())),
+            egui::CursorIcon::ResizeSouth,
+        ),
+        (
+            D::West,
+            Rect::from_min_max(pos2(r.left(), r.top() + c), pos2(r.left() + e, r.bottom() - c)),
+            egui::CursorIcon::ResizeWest,
+        ),
+        (
+            D::East,
+            Rect::from_min_max(pos2(r.right() - e, r.top() + c), pos2(r.right(), r.bottom() - c)),
+            egui::CursorIcon::ResizeEast,
+        ),
         (D::NorthWest, Rect::from_min_size(r.min, vec2(c, c)), egui::CursorIcon::ResizeNorthWest),
-        (D::NorthEast, Rect::from_min_size(pos2(r.right() - c, r.top()), vec2(c, c)), egui::CursorIcon::ResizeNorthEast),
-        (D::SouthWest, Rect::from_min_size(pos2(r.left(), r.bottom() - c), vec2(c, c)), egui::CursorIcon::ResizeSouthWest),
-        (D::SouthEast, Rect::from_min_size(pos2(r.right() - c, r.bottom() - c), vec2(c, c)), egui::CursorIcon::ResizeSouthEast),
+        (
+            D::NorthEast,
+            Rect::from_min_size(pos2(r.right() - c, r.top()), vec2(c, c)),
+            egui::CursorIcon::ResizeNorthEast,
+        ),
+        (
+            D::SouthWest,
+            Rect::from_min_size(pos2(r.left(), r.bottom() - c), vec2(c, c)),
+            egui::CursorIcon::ResizeSouthWest,
+        ),
+        (
+            D::SouthEast,
+            Rect::from_min_size(pos2(r.right() - c, r.bottom() - c), vec2(c, c)),
+            egui::CursorIcon::ResizeSouthEast,
+        ),
     ];
     for (k, (dir, rect, cursor)) in zones.into_iter().enumerate() {
         egui::Area::new(egui::Id::unique(("detached_resize_zone", id, k)))
@@ -61,7 +96,14 @@ fn custom_titlebar_resize_handles(ctx: &egui::Context, id: &str) {
 /// memory); the `title` may change. `size` is the initial inner size in points. Call it every
 /// frame, like `egui::Window::show`. The contents get the window's `Ui` (inside a central panel
 /// for a native window), so use `ui.ctx()` for repaint requests that belong to that window.
-pub fn native_window(ctx: &egui::Context, id: &str, title: &str, size: [f32; 2], open: &mut bool, mut add_contents: impl FnMut(&mut egui::Ui)) {
+pub fn native_window(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    size: [f32; 2],
+    open: &mut bool,
+    mut add_contents: impl FnMut(&mut egui::Ui),
+) {
     if !*open {
         return;
     }
@@ -92,7 +134,8 @@ pub fn native_window(ctx: &egui::Context, id: &str, title: &str, size: [f32; 2],
         *open = o;
         return;
     }
-    let builder = ViewportBuilder::default().with_title(title).with_inner_size(size).with_min_inner_size([320.0, 220.0]);
+    let builder =
+        ViewportBuilder::default().with_title(title).with_inner_size(size).with_min_inner_size([320.0, 220.0]);
     let mut close = false;
     ctx.show_viewport_immediate(ViewportId::from_hash_of(("detached", id)), builder, |ui, class| {
         if class == ViewportClass::EmbeddedWindow {

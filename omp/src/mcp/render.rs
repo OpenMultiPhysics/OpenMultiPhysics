@@ -5,9 +5,12 @@
 //! becomes a [`StillSource`]), and the image work runs outside it, so the live model is not blocked. They need no window or GPU
 //! for `preset = raster` (software z-buffer); the path tracer presets need a compute device and say so when there is none.
 
-use super::tools::{Access, Ctx, Effect, ToolDef, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::model::{Project, Value};
-use crate::render::export::{self, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, FrameSel, ImageFormat, Preset, StillRequest, StillSource, VideoFormat, VolumeSetting};
+use crate::render::export::{
+    self, CameraParams, CameraPath, CameraSpec, ExportJob, ExportProgress, FrameSel, ImageFormat, Preset, StillRequest,
+    StillSource, VideoFormat, VolumeSetting,
+};
 use crate::render::project::Cam;
 use crate::render::pt::ColorMode;
 use serde_json::{Value as Json, json};
@@ -53,8 +56,8 @@ fn common_props() -> serde_json::Map<String, Json> {
     p.as_object().cloned().unwrap_or_default()
 }
 
-/// Tool definitions appended to [`super::tools::tool_defs`].
-pub(super) fn defs() -> Vec<ToolDef> {
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
     let mut view = common_props();
     view.insert("frame".into(), json!({"type": ["integer", "string"], "description": "result frame: an index or 'last' (default; a model without results has one frame)"}));
     view.insert("format".into(), st("png (default, 8 bit) | png16 | exr"));
@@ -73,18 +76,20 @@ pub(super) fn defs() -> Vec<ToolDef> {
     anim.insert("hud".into(), json!({"type": "object", "description": "optional synchronized telemetry HUD configuration (title, show_title_bar, time_series, plc, lidar_map, camera_inset, opacity)"}));
     anim.insert("audio_impact".into(), json!({"type": ["boolean", "object"], "description": "synthesize event-triggered modal impact WAV from contact-force channels and mux into MP4 output (true for defaults, or an ImpactSynthConfig object)"}));
     vec![
-        ToolDef {
-            name: "render_view",
-            effect: Effect::Files,
-            description: "Render the open model, or its stored results (field coloring), to an image file and return its path, so a figure can be put in a report or looked at. The raster preset works headless (no GPU); enhanced / pt / offline are path-traced and need a GPU compute device. Writes the image and <image>.json (preset, backend, size, camera, timings). 3D geometry only: models without visuals or CFD domains give an error.",
-            schema: obj(Json::Object(view), &[]),
-        },
-        ToolDef {
-            name: "render_animation",
-            effect: Effect::Files,
-            description: "Render the frames of the stored results (or a camera orbit around the initial model) to numbered image files and optionally an mp4 / gif video. Bounded: at most 200000 frames x spp and max_seconds of wall time (default 600 s); a job stopped by the limit returns the files written so far. Raster works headless; path-traced presets need a GPU. Returns the first and last files, the video path, time and warnings.",
-            schema: obj(Json::Object(anim), &[]),
-        },
+        ToolEntry::direct(
+            "render_view",
+            Effect::Files,
+            "Render the open model, or its stored results (field coloring), to an image file and return its path, so a figure can be put in a report or looked at. The raster preset works headless (no GPU); enhanced / pt / offline are path-traced and need a GPU compute device. Writes the image and <image>.json (preset, backend, size, camera, timings). 3D geometry only: models without visuals or CFD domains give an error.",
+            obj(Json::Object(view), &[]),
+            render_view,
+        ),
+        ToolEntry::direct(
+            "render_animation",
+            Effect::Files,
+            "Render the frames of the stored results (or a camera orbit around the initial model) to numbered image files and optionally an mp4 / gif video. Bounded: at most 200000 frames x spp and max_seconds of wall time (default 600 s); a job stopped by the limit returns the files written so far. Raster works headless; path-traced presets need a GPU. Returns the first and last files, the video path, time and warnings.",
+            obj(Json::Object(anim), &[]),
+            render_animation,
+        ),
     ]
 }
 
@@ -113,9 +118,13 @@ fn parse_camera(a: &Json) -> Result<CameraSpec, String> {
             "baseline0" | "baseline_0" => Ok(CameraSpec::Baseline(0)),
             "baseline1" | "baseline_1" => Ok(CameraSpec::Baseline(1)),
             _ if s.trim_start().starts_with('{') => Ok(CameraSpec::Custom(CameraParams::parse(s)?)),
-            other => Err(format!("unknown camera '{other}': use 'fit', 'baseline0', 'baseline1' or an object {{eye, target, up, fov}}")),
+            other => Err(format!(
+                "unknown camera '{other}': use 'fit', 'baseline0', 'baseline1' or an object {{eye, target, up, fov}}"
+            )),
         },
-        Some(o @ Json::Object(_)) => serde_json::from_value::<CameraParams>(o.clone()).map(CameraSpec::Custom).map_err(|e| format!("bad 'camera': {e} (keys: eye, target, up, fov, ortho, yaw, pitch, dist)")),
+        Some(o @ Json::Object(_)) => serde_json::from_value::<CameraParams>(o.clone())
+            .map(CameraSpec::Custom)
+            .map_err(|e| format!("bad 'camera': {e} (keys: eye, target, up, fov, ortho, yaw, pitch, dist)")),
         Some(_) => Err("'camera' must be a string or an object".into()),
     }
 }
@@ -141,14 +150,33 @@ fn request(a: &Json) -> Result<StillRequest, String> {
         None => Default::default(),
         Some(Json::String(s)) => crate::render::env::parse_env(s)?,
         Some(o @ Json::Object(_)) => crate::render::env::parse_env(&o.to_string())?,
-        Some(_) => return Err("'env' must be a string ('default', 'studio', 'hdri:<id|path>[,...]') or an object".into()),
+        Some(_) => {
+            return Err("'env' must be a string ('default', 'studio', 'hdri:<id|path>[,...]') or an object".into());
+        }
     };
-    Ok(StillRequest { preset, width, height, spp, camera: parse_camera(a)?, color_mode, volume, env, ..Default::default() })
+    Ok(StillRequest {
+        preset,
+        width,
+        height,
+        spp,
+        camera: parse_camera(a)?,
+        color_mode,
+        volume,
+        env,
+        ..Default::default()
+    })
 }
 
 /// Hint appended to a failure of a path tracer preset.
 fn gpu_hint(preset: Preset, e: String) -> String {
-    if preset == Preset::Raster { e } else { format!("{e}. The {} preset needs a GPU compute device; use preset=raster (software rasterizer, works headless)", preset.name()) }
+    if preset == Preset::Raster {
+        e
+    } else {
+        format!(
+            "{e}. The {} preset needs a GPU compute device; use preset=raster (software rasterizer, works headless)",
+            preset.name()
+        )
+    }
 }
 
 /// A 3D B-rep face centroid + normal queued for optional 2D label projection on `render_view`.
@@ -271,24 +299,49 @@ fn prepare(acc: &dyn Access, label: &str, a: &Json) -> Result<Prepared, String> 
         label,
         Box::new(move |c| {
             let path = c.path.clone();
-            let stem = path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
+            let stem = path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "model".into());
             let dir = match path.as_ref().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) {
                 Some(d) => d.join("renders"),
                 None => std::env::temp_dir().join("omp_renders"),
             };
-            let have = c.results.get(case).is_some_and(|r| !r.frames.is_empty() || r.cfd.is_some() || r.mag_3d.is_some());
+            let have =
+                c.results.get(case).is_some_and(|r| r.frame_count() > 0 || r.cfd.is_some() || r.mag_3d.is_some());
             let model_dir = path.as_ref().and_then(|p| crate::render::export::model_dir(p));
             let r = if source != "model" && have {
                 let root = crate::subassembly::rooted(c.project).into_owned();
                 let face_labels = if annotate_faces { collect_face_labels(&root, false) } else { Vec::new() };
-                StillSource::from_result(&stem, &c.results[case]).map(|src| Prepared { src: src.with_materials(&root, model_dir.as_deref()), stem, dir, from_results: true, face_labels, case_result: Some(c.results[case].clone()) })
+                StillSource::from_result(&stem, &c.results[case]).map(|src| Prepared {
+                    src: src.with_materials(&root, model_dir.as_deref()),
+                    stem,
+                    dir,
+                    from_results: true,
+                    face_labels,
+                    case_result: Some(c.results[case].clone()),
+                })
             } else if source == "results" {
-                Err(if c.results.is_empty() { "no stored results: run_study first, or use source=model".to_string() } else { format!("result {case} has no frames to draw (results: {})", c.results.len()) })
+                Err(if c.results.is_empty() {
+                    "no stored results: run_study first, or use source=model".to_string()
+                } else {
+                    format!("result {case} has no frames to draw (results: {})", c.results.len())
+                })
             } else {
                 let root = crate::subassembly::rooted(c.project).into_owned();
                 let include_assemblies = include_asm_opt.unwrap_or(root.components.is_empty());
-                let face_labels = if annotate_faces { collect_face_labels(&root, include_assemblies) } else { Vec::new() };
-                Ok(Prepared { src: StillSource::from_project_with_cad(&stem, &root, include_assemblies).with_materials(&root, model_dir.as_deref()), stem, dir, from_results: false, face_labels, case_result: None })
+                let face_labels =
+                    if annotate_faces { collect_face_labels(&root, include_assemblies) } else { Vec::new() };
+                Ok(Prepared {
+                    src: StillSource::from_project_with_cad(&stem, &root, include_assemblies)
+                        .with_materials(&root, model_dir.as_deref()),
+                    stem,
+                    dir,
+                    from_results: false,
+                    face_labels,
+                    case_result: None,
+                })
             };
             *put.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             Ok(Json::Null)
@@ -311,7 +364,9 @@ fn out_path(a: &Json, p: &Prepared, suffix: &str, ext: &str) -> Result<PathBuf, 
 
 fn empty_scene(p: &Prepared) -> Result<(), String> {
     if p.src.visuals.is_empty() && !p.src.has_cfd() {
-        return Err("nothing to draw: the model has no 3D geometry (bodies, parts, geometries) and no CFD domain".into());
+        return Err(
+            "nothing to draw: the model has no 3D geometry (bodies, parts, geometries) and no CFD domain".into()
+        );
     }
     Ok(())
 }
@@ -326,12 +381,21 @@ pub(super) fn render_view(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicBool>)
     req.frame = match arg(a, "frame") {
         None => None,
         Some(Json::String(s)) if s.eq_ignore_ascii_case("last") => None,
-        Some(v) => Some(v.as_u64().map(|n| n as usize).or_else(|| v.as_str().and_then(|s| s.parse().ok())).ok_or("'frame' must be an index or 'last'")?),
+        Some(v) => Some(
+            v.as_u64()
+                .map(|n| n as usize)
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .ok_or("'frame' must be an index or 'last'")?,
+        ),
     };
     if let Some(f) = req.frame
         && f >= p.src.frame_count()
     {
-        return Err(format!("frame {f} out of range: the source has {} frame(s) (0..{})", p.src.frame_count(), p.src.frame_count().saturating_sub(1)));
+        return Err(format!(
+            "frame {f} out of range: the source has {} frame(s) (0..{})",
+            p.src.frame_count(),
+            p.src.frame_count().saturating_sub(1)
+        ));
     }
     let ext = match fmt {
         ImageFormat::Exr => "exr",
@@ -340,13 +404,23 @@ pub(super) fn render_view(acc: &dyn Access, a: &Json, _cancel: &Arc<AtomicBool>)
     let out = out_path(a, &p, "view", ext)?;
     let t0 = Instant::now();
     // one frame through the export job, so the format (png16 / exr) and the file naming are those of the animation
-    let job = ExportJob { frames: req.frame.map_or(FrameSel::Last, FrameSel::One), request: req.clone(), format: fmt, aovs: Default::default(), camera_path: CameraPath::Fixed(req.camera.clone()), out: out.clone(), video: VideoFormat::None, oidn: false };
+    let job = ExportJob {
+        frames: req.frame.map_or(FrameSel::Last, FrameSel::One),
+        request: req.clone(),
+        format: fmt,
+        aovs: Default::default(),
+        camera_path: CameraPath::Fixed(req.camera.clone()),
+        out: out.clone(),
+        video: VideoFormat::None,
+        oidn: false,
+    };
     let rep = export::run_export(&p.src, &job, &mut |_| true).map_err(|e| gpu_hint(req.preset, e))?;
     let file = rep.files.first().cloned().ok_or("the renderer wrote no file")?;
     let mut side = file.as_os_str().to_owned();
     side.push(".json");
     let side = PathBuf::from(side);
-    let sc: Json = std::fs::read_to_string(&side).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Json::Null);
+    let sc: Json =
+        std::fs::read_to_string(&side).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Json::Null);
     let mut warnings: Vec<String> = p.src.warnings.clone();
     warnings.extend(rep.warnings.iter().cloned());
     let annotate_faces = b_arg(a, "annotate_faces")?.unwrap_or(false);
@@ -419,13 +493,7 @@ fn blend_px(rgba: &mut [u8], w: usize, h: usize, x: i32, y: i32, col: [u8; 4]) {
 
 /// Projects visible front-facing B-rep face centroids into image pixels, sorts front-to-back with
 /// box-overlap avoidance, and paints high-contrast bitmap badges onto `rgba`.
-fn draw_face_annotations(
-    rgba: &mut [u8],
-    w: usize,
-    h: usize,
-    cam: &Cam,
-    labels: &[FaceLabel3D],
-) -> Vec<Json> {
+fn draw_face_annotations(rgba: &mut [u8], w: usize, h: usize, cam: &Cam, labels: &[FaceLabel3D]) -> Vec<Json> {
     let scale = if w >= 1200 { 2i32 } else { 1i32 };
     let pad_x = 4 * scale;
     let pad_y = 3 * scale;
@@ -523,13 +591,18 @@ fn draw_face_annotations(
 }
 
 fn parse_frames(a: &Json, n: usize) -> Result<FrameSel, String> {
-    let check = |i: usize| if i < n { Ok(i) } else { Err(format!("frame {i} out of range: the source has {n} frame(s)")) };
+    let check =
+        |i: usize| if i < n { Ok(i) } else { Err(format!("frame {i} out of range: the source has {n} frame(s)")) };
     match arg(a, "frames") {
         None => Ok(FrameSel::All),
         Some(Json::String(s)) => match s.to_ascii_lowercase().as_str() {
             "all" => Ok(FrameSel::All),
             "last" => Ok(FrameSel::Last),
-            o => o.parse::<usize>().map_err(|_| format!("bad 'frames' '{s}': use 'all', 'last', an index or {{first, last, step}}")).and_then(check).map(FrameSel::One),
+            o => o
+                .parse::<usize>()
+                .map_err(|_| format!("bad 'frames' '{s}': use 'all', 'last', an index or {{first, last, step}}"))
+                .and_then(check)
+                .map(FrameSel::One),
         },
         Some(v) if v.is_u64() => check(v.as_u64().unwrap_or(0) as usize).map(FrameSel::One),
         Some(o @ Json::Object(_)) => {
@@ -560,7 +633,10 @@ fn parse_path(a: &Json, cam: CameraSpec) -> Result<CameraPath, String> {
         return Err("'orbit' and 'follow' exclude each other".into());
     }
     if let Some(o) = orbit {
-        return Ok(CameraPath::Orbit { turns: f_arg(o, "turns")?.unwrap_or(1.0), elevation_deg: f_arg(o, "elevation_deg")? });
+        return Ok(CameraPath::Orbit {
+            turns: f_arg(o, "turns")?.unwrap_or(1.0),
+            elevation_deg: f_arg(o, "elevation_deg")?,
+        });
     }
     if let Some(f) = follow {
         let body = s_arg(f, "body").ok_or("'follow' needs 'body' (a component name)")?.to_string();
@@ -604,7 +680,11 @@ pub(super) fn render_animation(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBo
     if let Some(o) = arg(a, "orbit")
         && p.src.frames.len() == 1
     {
-        let k = o.get("frames").map_or(Ok(72), |v| v.as_u64().filter(|k| (2..=3600).contains(k)).ok_or_else(|| "'orbit.frames' must be an integer within 2 and 3600".to_string()))? as usize;
+        let k = o.get("frames").map_or(Ok(72), |v| {
+            v.as_u64()
+                .filter(|k| (2..=3600).contains(k))
+                .ok_or_else(|| "'orbit.frames' must be an integer within 2 and 3600".to_string())
+        })? as usize;
         let f = p.src.frames[0].clone();
         p.src.frames = vec![f; k];
     }
@@ -619,10 +699,15 @@ pub(super) fn render_animation(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBo
     }
     let cost = count.saturating_mul(req.spp.max(1) as usize);
     if req.preset != Preset::Raster && cost > MAX_FRAME_SPP {
-        return Err(format!("{count} frames x {} spp = {cost} exceeds the limit {MAX_FRAME_SPP}: lower spp, or pick fewer frames (frames: {{first, last, step}})", req.spp));
+        return Err(format!(
+            "{count} frames x {} spp = {cost} exceeds the limit {MAX_FRAME_SPP}: lower spp, or pick fewer frames (frames: {{first, last, step}})",
+            req.spp
+        ));
     }
     if count > 5000 {
-        return Err(format!("{count} frames is too many for one call (max 5000): use frames: {{first, last, step}} with a step"));
+        return Err(format!(
+            "{count} frames is too many for one call (max 5000): use frames: {{first, last, step}} with a step"
+        ));
     }
     let out = out_path(a, &p, "anim", if fmt == ImageFormat::Exr { "exr" } else { "png" })?;
     let hud: Option<crate::render::hud::HudConfig> = match arg(a, "hud") {
@@ -642,31 +727,62 @@ pub(super) fn render_animation(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBo
         crate::audio::synthesize_case_impact_wav(res, &wav, &cfg)?;
         audio_wav = Some(wav);
     }
-    let job = ExportJob { frames: sel, request: req.clone(), format: fmt, aovs: Default::default(), camera_path, out, video, oidn: false };
+    let job = ExportJob {
+        frames: sel,
+        request: req.clone(),
+        format: fmt,
+        aovs: Default::default(),
+        camera_path,
+        out,
+        video,
+        oidn: false,
+    };
     let anim_opts = export::AnimationOptions { hud, audio_wav, ..Default::default() };
     let t0 = Instant::now();
     let stopped = Arc::new(AtomicBool::new(false));
     let flag = stopped.clone();
-    let rep = export::run_export_with_options(&p.src, &job, &anim_opts, p.case_result.as_ref(), Some(cancel.clone()), &mut |_: &ExportProgress| {
-        if cancel.load(Ordering::Relaxed) {
-            flag.store(true, Ordering::Relaxed);
-            return false;
-        }
-        if t0.elapsed().as_secs_f64() > max_seconds {
-            flag.store(true, Ordering::Relaxed);
-            return false;
-        }
-        true
-    })
+    let rep = export::run_export_with_options(
+        &p.src,
+        &job,
+        &anim_opts,
+        p.case_result.as_ref(),
+        Some(cancel.clone()),
+        &mut |_: &ExportProgress| {
+            if cancel.load(Ordering::Relaxed) {
+                flag.store(true, Ordering::Relaxed);
+                return false;
+            }
+            if t0.elapsed().as_secs_f64() > max_seconds {
+                flag.store(true, Ordering::Relaxed);
+                return false;
+            }
+            true
+        },
+    )
     .map_err(|e| gpu_hint(req.preset, e))?;
     let mut warnings: Vec<String> = p.src.warnings.clone();
     warnings.extend(rep.warnings.iter().cloned());
     if stopped.load(Ordering::Relaxed) {
-        warnings.push(if cancel.load(Ordering::Relaxed) { "cancelled: the files written so far are listed".into() } else { format!("stopped after the {max_seconds:.0} s budget (max_seconds): {} of {count} frames written", rep.files.len()) });
+        warnings.push(if cancel.load(Ordering::Relaxed) {
+            "cancelled: the files written so far are listed".into()
+        } else {
+            format!(
+                "stopped after the {max_seconds:.0} s budget (max_seconds): {} of {count} frames written",
+                rep.files.len()
+            )
+        });
     }
     let total = rep.files.len();
     let list = |f: &[PathBuf]| f.iter().map(|x| Json::String(x.display().to_string())).collect::<Vec<_>>();
-    let files: Vec<Json> = if total <= 2 * LIST_EDGE { list(&rep.files) } else { list(&rep.files[..LIST_EDGE]).into_iter().chain(std::iter::once(json!(format!("... {} more ...", total - 2 * LIST_EDGE)))).chain(list(&rep.files[total - LIST_EDGE..])).collect() };
+    let files: Vec<Json> = if total <= 2 * LIST_EDGE {
+        list(&rep.files)
+    } else {
+        list(&rep.files[..LIST_EDGE])
+            .into_iter()
+            .chain(std::iter::once(json!(format!("... {} more ...", total - 2 * LIST_EDGE))))
+            .chain(list(&rep.files[total - LIST_EDGE..]))
+            .collect()
+    };
     Ok(serde_json::to_string_pretty(&json!({
         "frames_written": total,
         "frames_requested": count,
@@ -689,15 +805,24 @@ pub(super) fn render_animation(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBo
 pub(super) fn export_usda(c: &Ctx, path: &Path, a: &Json) -> Result<String, String> {
     let req = request(a)?;
     let case = u_arg(a, "case")?;
-    let name = c.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| c.project.name.clone());
-    let have = |r: &crate::run::CaseResult| !r.frames.is_empty() || r.cfd.is_some() || r.mag_3d.is_some();
+    let name = c
+        .path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| c.project.name.clone());
+    let have = |r: &crate::run::CaseResult| r.frame_count() > 0 || r.cfd.is_some() || r.mag_3d.is_some();
     let model_dir = c.path.as_ref().and_then(|p| crate::render::export::model_dir(p));
     let mat_root = crate::subassembly::rooted(c.project).into_owned();
     let (src, from_results) = match case {
         Some(i) => match c.results.iter().find(|r| r.case == i) {
             Some(r) if have(r) => (StillSource::from_result(&name, r)?, true),
             Some(_) => return Err(format!("result of case {i} has no frames to draw")),
-            None => return Err(format!("no results for case {i}: run_study first, or leave 'case' out to export the initial state of the model")),
+            None => {
+                return Err(format!(
+                    "no results for case {i}: run_study first, or leave 'case' out to export the initial state of the model"
+                ));
+            }
         },
         None => match c.results.iter().find(|r| have(r)) {
             Some(r) => (StillSource::from_result(&name, r)?, true),
@@ -710,17 +835,26 @@ pub(super) fn export_usda(c: &Ctx, path: &Path, a: &Json) -> Result<String, Stri
     };
     let src = src.with_materials(&mat_root, model_dir.as_deref());
     if src.visuals.is_empty() && !src.has_cfd() {
-        return Err("nothing to export: the model has no 3D geometry (bodies, parts, geometries) and no CFD domain".into());
+        return Err(
+            "nothing to export: the model has no 3D geometry (bodies, parts, geometries) and no CFD domain".into()
+        );
     }
     let sel = parse_frames(a, src.frame_count())?;
     let n = frame_count(&sel, src.frame_count());
     if n > 5000 {
-        return Err(format!("{n} frames is too many for one file (max 5000): use frames: {{first, last, step}} with a step"));
+        return Err(format!(
+            "{n} frames is too many for one file (max 5000): use frames: {{first, last, step}} with a step"
+        ));
     }
     let opts = crate::usd_export::UsdOptions {
         fps: f_arg(a, "fps")?,
         appearances: crate::materials::component_appearances(c.project),
-        texture_dir: c.path.as_ref().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()).map(|d| d.to_path_buf()),
+        texture_dir: c
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_path_buf()),
         confine_textures: true,
         lights: b_arg(a, "lights")?.unwrap_or(true),
         ..Default::default()

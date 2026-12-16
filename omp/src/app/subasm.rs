@@ -207,10 +207,7 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
         .map(|s| (s.name.clone(), omp::subassembly::describe(&d.project, s)))
         .filter(|(n, tip)| matches_sub(n, tip))
         .collect();
-    let lib: Vec<(String, PathBuf)> = user_library(ui)
-        .into_iter()
-        .filter(|(n, _)| matches_sub(n, ""))
-        .collect();
+    let lib: Vec<(String, PathBuf)> = user_library(ui).into_iter().filter(|(n, _)| matches_sub(n, "")).collect();
     if !q.is_empty() && defs.is_empty() && lib.is_empty() && d.canvas.placing_sub.is_none() {
         return;
     }
@@ -237,7 +234,10 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
                 for (name, path) in &lib {
                     if ui
                         .selectable_label(false, (icons::atom_sized(ic::LIBRARY, 14.0), name.as_str()))
-                        .on_hover_text(format!("{}\n\nClick to add it to this model and place an instance.", path.display()))
+                        .on_hover_text(format!(
+                            "{}\n\nClick to add it to this model and place an instance.",
+                            path.display()
+                        ))
                         .clicked()
                     {
                         insert_file(d, path);
@@ -245,7 +245,9 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
                 }
             }
             if defs.is_empty() && lib.is_empty() {
-                ui.label(RichText::new("Group components on the map or insert a saved subassembly file.").small().weak());
+                ui.label(
+                    RichText::new("Group components on the map or insert a saved subassembly file.").small().weak(),
+                );
             }
             if ui.add(icons::button(ic::IMPORT, "Insert from a file…")).clicked()
                 && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).pick_file()
@@ -265,7 +267,11 @@ pub fn multi_panel(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     let mut changed = false;
     ui.label(RichText::new(format!("{n} components selected")).strong());
     ui.label(RichText::new("Drag one of them to move them all.").small().weak());
-    if ui.button("Create subassembly from the selection").on_hover_text("The connections that leave the group become ports of the new block").clicked() {
+    if ui
+        .button("Create subassembly from the selection")
+        .on_hover_text("The connections that leave the group become ports of the new block")
+        .clicked()
+    {
         let ids = d.canvas.multi.clone();
         changed |= d.canvas.group(&mut d.project, &ids);
     }
@@ -304,7 +310,10 @@ pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
         props::SubAct::SaveFile => {
             let def = d.project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
             if let Some(def) = def
-                && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).set_file_name(format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT)).save_file()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Subassembly", &["json"])
+                    .set_file_name(format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT))
+                    .save_file()
             {
                 match omp::subassembly::save_def(&d.project, &def, &path) {
                     Ok(()) => d.canvas.info = Some(format!("Saved {}", path.display())),

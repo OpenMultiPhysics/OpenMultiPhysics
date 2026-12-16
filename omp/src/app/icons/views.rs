@@ -57,8 +57,32 @@ pub const WAVE: Icon = Icon("wave");
 
 /// Every icon of this module (icon gallery and tests).
 pub const ALL: &[Icon] = &[
-    PLOT, ANIMATION, FLOW, MOTOR, ENGINE, MODES, SPECTRUM, CURVES, FIELD, NOZZLE, TIMING, TABLE, LOG, SKIP_START, LOOP, SLICE_SQUARE, SLICE_CIRCLE, VECTOR, MOMENT, DOT_CROSS, TARGET, CONDUCTION, CONVECTION,
-    RADIATION, HEAT_SOURCE, WAVE,
+    PLOT,
+    ANIMATION,
+    FLOW,
+    MOTOR,
+    ENGINE,
+    MODES,
+    SPECTRUM,
+    CURVES,
+    FIELD,
+    NOZZLE,
+    TIMING,
+    TABLE,
+    LOG,
+    SKIP_START,
+    LOOP,
+    SLICE_SQUARE,
+    SLICE_CIRCLE,
+    VECTOR,
+    MOMENT,
+    DOT_CROSS,
+    TARGET,
+    CONDUCTION,
+    CONVECTION,
+    RADIATION,
+    HEAT_SOURCE,
+    WAVE,
 ];
 
 /// Draws icon `name` if this module owns it.
@@ -192,7 +216,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
         }
         // stepped digital timing diagram (logic analyzer)
         "timing" => {
-            p.poly(&[[3.0, 9.0], [6.5, 9.0], [6.5, 4.5], [12.0, 4.5], [12.0, 9.0], [17.5, 9.0], [17.5, 4.5], [21.0, 4.5]]);
+            p.poly(&[
+                [3.0, 9.0],
+                [6.5, 9.0],
+                [6.5, 4.5],
+                [12.0, 4.5],
+                [12.0, 9.0],
+                [17.5, 9.0],
+                [17.5, 4.5],
+                [21.0, 4.5],
+            ]);
             p.poly(&[[3.0, 14.5], [9.0, 14.5], [10.5, 18.5], [15.5, 18.5], [17.0, 14.5], [21.0, 14.5]]);
             p.poly(&[[3.0, 18.5], [9.0, 18.5], [10.5, 14.5], [15.5, 14.5], [17.0, 18.5], [21.0, 18.5]]);
         }

@@ -1,11 +1,14 @@
 //! Measurement import, calibration bench, efficiency maps, drive cycles and report templates.
 //!
-//! `import_daq`, `efficiency_map`, `drive_cycle` and `render_report` run inside `edit_tool`; `calibrate_model` follows the
+//! `import_daq`, `efficiency_map`, `drive_cycle` and `render_report` run inside `acc.edit`; `calibrate_model` follows the
 //! `run_optimization` pattern of `opt.rs` (snapshot inside a brief `acc.edit`, run the model outside it, write back).
 
-use super::tools::{Access, Ctx, Effect, ToolDef, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::model::Project;
-use crate::opt::calibrate::{CalChannel, CalMethod, CalParam, CalSetup, MEASURED_TABLE_PREFIX, calibrate_project, daq_from_tables, export_luts, guide_setup, install_tables};
+use crate::opt::calibrate::{
+    CalChannel, CalMethod, CalParam, CalSetup, MEASURED_TABLE_PREFIX, calibrate_project, daq_from_tables, export_luts,
+    guide_setup, install_tables,
+};
 use crate::report::{ReportContext, render_report_opts};
 use crate::studies::drive_cycle::{DriveCycle, DriveCycleResult, VehicleSpec, simulate_drive_cycle};
 use crate::studies::effmap::{EffMap, EffMapSettings, MotorDrive, compute_map, drive_from_project};
@@ -16,18 +19,18 @@ use std::sync::atomic::AtomicBool;
 
 const HARD_CAP_CAL_EVALS: usize = 2000;
 
-/// Tool definitions appended to [`super::tools::tool_defs`].
-pub(super) fn defs() -> Vec<ToolDef> {
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     vec![
-        t(
+        ToolEntry::edit_args(
             "import_daq",
             Files,
             "Read a measurement file (NI .tdms, ASAM .mf4, HDF5 .h5, oscilloscope / generic .csv; the format is detected from the content) and list its groups and channels with unit, sample count, time span, minimum, maximum and mean. Use it before calibrate_model to see the channel names.",
             obj(json!({"path": st("path of the measurement file")}), &["path"]),
+            import_daq,
         ),
-        t(
+        ToolEntry::direct(
             "calibrate_model",
             Runs,
             "Guided calibration: fit case parameters of the open model to measured channels. Without 'params' / 'channels' the bench maps every measured channel to the result channel of the same name and fits every positive case parameter within a factor 'span' of its current value (log scale); give 'params' / 'channels' (or a full 'setup' object) to choose. The objective is the weighted mean of the squared normalized RMS errors; optimizers: auto (Nelder-Mead then L-BFGS-B), lbfgsb, neldermead, bo, adjoint (exact gradients when the model qualifies), lm. Returns the fitted values with 95 % confidence intervals (Jacobian), the correlation and the fit quality per channel. The model is run once per evaluation, so keep max_evals small for slow models.",
@@ -45,8 +48,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            calibrate_model,
+        )
+        .with_trace_run(),
+        ToolEntry::edit_ctx(
             "efficiency_map",
             ReadOnly,
             "Torque-speed-efficiency map of the first el_pmsm of the model (MTPA below base speed, field weakening above it, MTPV where the voltage ellipse allows it; limits from the inverter dc link and the FOC current limit i_max / k_u; a MachineLut of the machine is used when present). Returns base speed, peak torque, peak power, peak efficiency and an efficiency table. With 'install_prefix' the map is stored as lookup tables <prefix>_eta, _loss_w, _id, _iq, _v_amp, _t_max, _t_min in the model.",
@@ -59,8 +64,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            efficiency_map,
         ),
-        t(
+        ToolEntry::edit_ctx(
             "drive_cycle",
             ReadOnly,
             "Energy consumption of a vehicle on a speed trace (WLTP class 3, FTP-75, US06, NEDC) with a road-load model and the efficiency map of the first el_pmsm of the model: battery energy, Wh/km, regenerated and friction-braked energy, machine losses, time at the torque limit. The 'vehicle' object overrides mass_kg, cd_a_m2, c_rr, rho_air, wheel_radius_m, gear_ratio, gear_eff, rotating_mass_kg, motor_inertia, n_motors, aux_power_w, battery_eff_discharge, battery_eff_charge, regen_share.",
@@ -74,8 +80,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            drive_cycle,
         ),
-        t(
+        ToolEntry::edit_ctx(
             "render_report",
             Files,
             "Render a report template into Markdown, HTML and plot images. The template is Markdown with pointers {{kpi: max(\"Comp.channel\") | fmt=.2f unit=K}}, {{channel: Comp.channel | stat=final}}, {{metric: Comp.name}}, {{param: name}}, {{value: scalar}}, {{info: name}}, {{check: expr < limit | label=\"...\"}}, {{plot: A.x; B.y | title=...}}, {{table: A.x | times=0,1,2}}, {{channels}}, {{metrics}} and {{# comment}} that are filled from the stored results of the open model (run_study first) or, with 'cycle', from a drive-cycle simulation of the model's machine. Re-render after every run to refresh the report. Every report ends with the statement that it is a verification & validation benchmark report, not a regulatory certification.",
@@ -91,19 +98,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            render_report,
         ),
     ]
-}
-
-/// Dispatch of the tools that run inside `edit_tool`. Returns `None` if `name` is not one of them.
-pub(super) fn call(c: &mut Ctx, name: &str, a: &Json) -> Option<Result<String, String>> {
-    Some(match name {
-        "import_daq" => import_daq(a),
-        "efficiency_map" => efficiency_map(c, a),
-        "drive_cycle" => drive_cycle(c, a),
-        "render_report" => render_report(c, a),
-        _ => return None,
-    })
 }
 
 fn stats(v: &[f64]) -> (f64, f64, f64) {
@@ -224,7 +221,11 @@ fn render_report(c: &mut Ctx, a: &Json) -> Result<String, String> {
         (r.to_case_result(), r.scalars())
     } else {
         let k = u_arg(a, "case")?.unwrap_or(0);
-        let r = c.results.get(k).cloned().ok_or_else(|| format!("no stored result {k}: run the study first (run_study)"))?;
+        let r = c
+            .results
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("no stored result {k}: run the study first (run_study)"))?;
         (r, Default::default())
     };
     let ctx = ReportContext { project: Some(&root), result: Some(&result), named: Vec::new(), scalars };
@@ -232,7 +233,10 @@ fn render_report(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let mut out = rep.markdown.clone();
     if let Some(dir) = s_arg(a, "out_dir") {
         let files = rep.write_to_dir(Path::new(dir), s_arg(a, "name").unwrap_or("report"))?;
-        out.push_str(&format!("\n\nwritten: {}\n", files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+        out.push_str(&format!(
+            "\n\nwritten: {}\n",
+            files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
     }
     for w in &rep.warnings {
         out.push_str(&format!("\nwarning: {w}"));
@@ -274,10 +278,12 @@ pub(super) fn calibrate_model(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
         setup.params = serde_json::from_value::<Vec<CalParam>>(p.clone()).map_err(|e| format!("'params': {e}"))?;
     }
     if let Some(ch) = arg(a, "channels") {
-        setup.channels = serde_json::from_value::<Vec<CalChannel>>(ch.clone()).map_err(|e| format!("'channels': {e}"))?;
+        setup.channels =
+            serde_json::from_value::<Vec<CalChannel>>(ch.clone()).map_err(|e| format!("'channels': {e}"))?;
     }
     if let Some(m) = s_arg(a, "method") {
-        setup.method = CalMethod::parse(m).ok_or_else(|| format!("unknown method '{m}' (auto, lbfgsb, neldermead, bo, adjoint, lm)"))?;
+        setup.method = CalMethod::parse(m)
+            .ok_or_else(|| format!("unknown method '{m}' (auto, lbfgsb, neldermead, bo, adjoint, lm)"))?;
     }
     if let Some(n) = u_arg(a, "max_evals")? {
         if n == 0 || n > HARD_CAP_CAL_EVALS {

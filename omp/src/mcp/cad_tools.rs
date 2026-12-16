@@ -1,25 +1,548 @@
 //! Parametric CAD, 2D sketcher, assemblies, mate migration, and simulation-prep MCP tools.
 
 use super::params::{self, num_of};
-use super::tools::{arg, b_arg, f_arg, norm, s_arg, u_arg};
+use super::tools::{Effect, ToolEntry, arg, b_arg, bo, f_arg, geom_ref, int, norm, nu, obj, s_arg, st, u_arg};
 use crate::geom::cad_bridge::ConvertOptions;
 use crate::model::{CaseParam, Project, Value};
-use serde_json::{Map, Value as Json, json};
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, BoolOp, BooleanTarget, CableRouteSpec, CadEntityId,
-    CadFeatureKind, CadParam, CadPart, DetectedRelation, DimValue, EntityId, EvaluatedSolid,
-    ExposedCadParam, FeatureOp, FluidVolumeMode, JointKind, JointMotorKind, JointMotorSpec,
-    PartInstance, PhysicsRole, PointAnchor, PointRef, RelationKind, Sketch2D, SketchConstraint,
-    SketchPlane, Transform3D, compute_mass_props, defeature_solid, detect_assembly_relations,
-    evaluate_part, export_urdf, extract_beam_centerline, extract_closed_loops,
-    extract_fluid_volume, extract_midsurface, heal_mesh, import_3mf, import_dxf_sketch,
-    import_mjcf_str, import_obj, import_stl, import_urdf, is_mjcf_xml, measure_interference,
-    migrate_joints, mjcf_to_assembly, route_cable_around_assembly, route_to_cad_part,
-    route_to_tendon_waypoints, solve_sketch,
+    AssemblyAsset, AssemblyJoint, BoolOp, BooleanTarget, CableRouteSpec, CadEntityId, CadFeatureKind, CadParam,
+    CadPart, DetectedRelation, DimValue, EntityId, EvaluatedSolid, ExposedCadParam, FeatureOp, FluidVolumeMode,
+    JointKind, JointMotorKind, JointMotorSpec, PartInstance, PhysicsRole, PointAnchor, PointRef, RelationKind,
+    Sketch2D, SketchConstraint, SketchPlane, Transform3D, compute_mass_props, defeature_solid,
+    detect_assembly_relations, evaluate_part, export_urdf, extract_beam_centerline, extract_closed_loops,
+    extract_fluid_volume, extract_midsurface, heal_mesh, import_3mf, import_dxf_sketch, import_mjcf_str, import_obj,
+    import_stl, import_urdf, is_mjcf_xml, measure_interference, migrate_joints, mjcf_to_assembly,
+    route_cable_around_assembly, route_to_cad_part, route_to_tendon_waypoints, solve_sketch,
 };
+use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
+
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
+    use Effect::*;
+    vec![
+        ToolEntry::edit_project(
+            "cad_create_sketch",
+            Edits,
+            "Create a 2D parametric Sketch2D on a CAD part inside a project AssemblyAsset (creating the assembly/part if needed) with initial entities (point, line, circle, arc, rect, polygon, spline) or imported ASCII DXF.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
+                    "part": st("part id or name (optional: defaults to existing single part or creates 'part_1')"),
+                    "name": st("sketch name (default: 'Sketch_<id>')"),
+                    "plane": st("embedding plane: XY | XZ | YZ | Custom (default XY)"),
+                    "offset": nu("plane offset along normal [m] (default 0)"),
+                    "origin": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane origin [x, y, z] [m]"}),
+                    "x_axis": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane local X axis"}),
+                    "y_axis": json!({"type": "array", "items": {"type": "number"}, "description": "Custom plane local Y axis"}),
+                    "params": json!({"type": "object", "description": "optional initial named sketch parameters {name: value}"}),
+                    "entities": json!({"type": "array", "items": {"type": "object"}, "description": "initial 2D entities: {type: 'point'|'line'|'circle'|'arc'|'rect'|'polygon'|'spline', construction?: bool, ...} in meters (arc angles in rad or start_deg/end_deg)"}),
+                    "dxf": st("optional inline ASCII DXF text to import entities from"),
+                    "dxf_path": st("optional path to an ASCII DXF file on disk")
+                }),
+                &[],
+            ),
+            cad_create_sketch,
+        ),
+        ToolEntry::edit_project(
+            "cad_sketch_constraint",
+            Edits,
+            "Add geometric/dimensional constraints (Fixed, Coincident, Horizontal, Vertical, Parallel, Perpendicular, Tangent, Concentric, Equal, Midpoint, Symmetric, Distance, HorizontalDist, VerticalDist, Length, Radius, Diameter, AngleDeg) to a CAD sketch and run the Levenberg-Marquardt solver, returning DOF, status, and residual.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "part": st("part id or name (optional if only one part exists)"),
+                    "sketch_id": int("sketch id (optional if part has only one sketch)"),
+                    "params": json!({"type": "object", "description": "optional named sketch parameter updates {name: value} before solving"}),
+                    "constraints": json!({"type": "array", "items": {"type": "object"}, "description": "constraints to add: [{type: 'Fixed'|'Coincident'|'Horizontal'|'Vertical'|'Parallel'|'Perpendicular'|'Tangent'|'Concentric'|'Equal'|'Midpoint'|'Symmetric'|'Distance'|'HorizontalDist'|'VerticalDist'|'Length'|'Radius'|'Diameter'|'AngleDeg', ...}]"}),
+                    "constraint": json!({"type": "object", "description": "single constraint object (same schema as constraints items)"}),
+                    "max_iters": int("maximum LM solver iterations (default 100)"),
+                    "tol": nu("residual convergence tolerance (default 1e-9)")
+                }),
+                &[],
+            ),
+            cad_sketch_constraint,
+        ),
+        ToolEntry::edit_project(
+            "cad_add_feature",
+            Edits,
+            "Add a 3D parametric CAD feature (Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean) to a part timeline and evaluate persistent topological faces/edges and exact polyhedral mass properties.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
+                    "part": st("part id or name (optional: defaults to existing single part or creates 'part_1')"),
+                    "name": st("optional feature name"),
+                    "kind": st("feature kind: Extrude | Revolve | Sweep | Loft | Box | Cylinder | Sphere | Cone | Shell | Fillet | Chamfer | LinearPattern | CircularPattern | Mirror | Hole | Boolean"),
+                    "op": st("combination op for generative features: Add | Cut | Intersect | NewBody (default Add if solid exists, else NewBody)"),
+                    "params": json!({"type": "object", "description": "feature parameters (SI meters, degrees for angles; DimValue fields accept numbers, parameter names, or arithmetic expressions)"}),
+                    "part_params": json!({"type": "object", "description": "optional part parameter updates {name: value} before evaluating"}),
+                    "density": nu("density [kg/m³] for mass properties when no material is assigned (default 7850)")
+                }),
+                &["kind"],
+            ),
+            cad_add_feature,
+        ),
+        ToolEntry::edit_project(
+            "cad_import_assembly",
+            Files,
+            "Import a URDF, 3MF, STL, or OBJ file from disk into project.assemblies, returning parts, instances, joints, and assembly bounding box.",
+            obj(
+                json!({
+                    "path": st("path to .urdf, .xml, .3mf, .stl, or .obj file on disk"),
+                    "name": st("optional override name for the imported assembly"),
+                    "format": st("optional format override: urdf | 3mf | stl | obj (inferred from file extension)"),
+                    "fixed": bo("for single-part STL/OBJ imports, mark the placed instance fixed in space (default false)")
+                }),
+                &["path"],
+            ),
+            cad_import_assembly,
+        ),
+        ToolEntry::edit_project(
+            "cad_define_joint",
+            Edits,
+            "Add or update a kinematic AssemblyJoint (any of the 17 OMP/Chrono joint families plus optional limits and motor) between two part instances (or ground) in a CAD assembly.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "id": st("optional unique joint id (default: generated)"),
+                    "name": st("optional display name (default: id)"),
+                    "kind": st("joint kind: Fixed | Revolute | Prismatic | Cylindrical | Spherical | Planar | RevPrismatic | PointOnLine | PointOnPlane | Parallel | Orthogonal | Distance | Universal | Screw | Gear | RackPinion | Generic6Dof"),
+                    "part_a": st("parent part instance id (omit or pass 'ground'/'world' to attach to world ground)"),
+                    "part_b": st("child/moving part instance id"),
+                    "frame_origin": json!({"type": "array", "items": {"type": "number"}, "description": "world-space joint origin [x, y, z] [m] (default [0, 0, 0])"}),
+                    "axis": json!({"type": "array", "items": {"type": "number"}, "description": "world-space primary joint axis [x, y, z] (default [0, 0, 1])"}),
+                    "axis_b": json!({"type": "array", "items": {"type": "number"}, "description": "optional secondary axis (Universal shaft B or RackPinion rack direction)"}),
+                    "distance": nu("Distance joint separation along Z [m]"),
+                    "pitch": nu("Screw joint thread pitch [m/rev]"),
+                    "ratio": nu("Gear kinematic ratio omega_A / omega_B"),
+                    "radius_a": nu("Gear primitive radius A [m]"),
+                    "radius_b": nu("Gear primitive radius B [m]"),
+                    "radius": nu("RackPinion pinion pitch radius [m]"),
+                    "lock_t": json!({"type": "array", "items": {"type": "boolean"}, "description": "Generic6Dof translational lock flags [cx, cy, cz]"}),
+                    "lock_r": json!({"type": "array", "items": {"type": "boolean"}, "description": "Generic6Dof rotational lock flags [crx, cry, crz]"}),
+                    "limits": json!({"type": "array", "items": {"type": "number"}, "description": "optional [min, max] limits [rad] (revolute) or [m] (prismatic)"}),
+                    "motor": json!({"type": "object", "description": "optional joint motor: {kind: 'rotational'|'linear', mode: 'Angle'|'Speed'|'Torque'|'Position'|'Force', value: number}"}),
+                    "offset_param": st("optional named parameter driving the joint offset")
+                }),
+                &["kind", "part_b"],
+            ),
+            cad_define_joint,
+        ),
+        ToolEntry::read_project(
+            "cad_migrate_assembly_joints",
+            ReadOnly,
+            "Run the Mate-to-Chrono Migration Wizard on a CAD assembly, returning OMP joint mappings, spatial Grübler-Kutzbach mobility DOF M, over-constraint/free-floating diagnostics, warnings, and auto-fix suggestions.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)")
+                }),
+                &[],
+            ),
+            cad_migrate_assembly_joints,
+        ),
+        ToolEntry::edit_project(
+            "cad_expose_parameter",
+            Edits,
+            "Expose a CAD part or sketch parameter into AssemblyAsset::exposed_params and Project::cases.params (CaseParam) for sweeps, optimization, and UQ.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "part": st("part id or name"),
+                    "param_name": st("parameter name on the CAD part or one of its sketches"),
+                    "exposed_name": st("optional case parameter name (default: param_name)"),
+                    "value": nu("optional parameter value (defaults to existing part/sketch value)"),
+                    "unit": st("unit text (default: existing unit or 'm')"),
+                    "min": nu("optional lower bound"),
+                    "max": nu("optional upper bound")
+                }),
+                &["part", "param_name"],
+            ),
+            cad_expose_parameter,
+        ),
+        ToolEntry::edit_project(
+            "cad_assign_material",
+            Edits,
+            "Assign a MaterialDef (project material or a library material: built-in preset or installed package) to a CAD part and/or instance, and optionally sync resolved properties to matching project components.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "material": st("material id or name (searches project materials, then the library of built-in presets and installed material packages, e.g. 'steel_s355', 'al_6061_t6', 'ti_6al_4v')"),
+                    "part": st("CAD part id or name to assign material_id on"),
+                    "instance": st("optional CAD part instance id to set material_override on"),
+                    "sync_components": bo("also apply resolved material properties to matching components in the project (default true)"),
+                    "temperature_k": nu("evaluation temperature [K] for synced properties (default 293.15)")
+                }),
+                &["material"],
+            ),
+            cad_assign_material,
+        ),
+        ToolEntry::edit_project(
+            "cad_convert_to_model",
+            Edits,
+            "Convert a CAD AssemblyAsset in project.assemblies into live OMP components (body, fe_solid, fe_shell, th_mass, cfd_body + cfd_domain, joints, and motor_* actuators) preserving real CAD meshes, PhysicsRoles, library materials, exposed CaseSetup parameters, and CAD provenance links, then arrange the model map.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "default_density": nu("fallback density [kg/m³] for parts without an assigned material (default 7850)"),
+                    "clear_existing": bo("clear existing project components, connections, and geometries before converting (default false)"),
+                    "arrange": bo("run arrange_layout on the model map after conversion (default true)"),
+                    "use_fe_for_tagged": bo("honor FeSolid and FeShell physics roles instead of falling back to rigid body (default true)"),
+                    "include_ground": bo("emit a ground reference component for ground-attached joints (default true)"),
+                    "expose_case_params": bo("mirror exposed CAD parameters into project.cases.params (default true)")
+                }),
+                &[],
+            ),
+            cad_convert_to_model,
+        ),
+        ToolEntry::read_project(
+            "cad_measure_interference",
+            ReadOnly,
+            "Evaluate all part instances in a CAD assembly and run exact broad-phase AABB + Möller triangle-triangle interference and surface clearance analysis.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "only_intersecting": bo("return only intersecting pairs (default false)")
+                }),
+                &[],
+            ),
+            cad_measure_interference,
+        ),
+        ToolEntry::edit_project(
+            "cad_prep",
+            Edits,
+            "Run CAD simulation-prep operations on a part solid: heal_mesh (vertex welding & watertightness), defeature_solid (small faces/fillets/slivers), extract_midsurface (thin-wall 2D shell), extract_beam_centerline (1D beam PCA + section inertia), or extract_fluid_volume (CFD enclosure / internal cavity). Set apply=true to materialize extracted 2D shell / 1D beam / CFD fluid GeometryAssets into project.geometries (or overwrite healed/defeatured part meshes).",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "part": st("part id or name"),
+                    "op": st("prep operation: heal_mesh | defeature_solid | extract_midsurface | extract_beam_centerline | extract_fluid_volume"),
+                    "weld_tol": nu("heal_mesh: vertex weld tolerance [m] (default 1e-6)"),
+                    "min_face_area": nu("defeature_solid: minimum face area threshold [m²] (default 1e-6)"),
+                    "max_fillet_radius": nu("defeature_solid: maximum fillet radius to remove [m] (default 0.002)"),
+                    "sliver_aspect": nu("defeature_solid: maximum triangle aspect ratio before collapsing (default 20)"),
+                    "max_thickness": nu("extract_midsurface: maximum wall thickness [m] (default 0.02)"),
+                    "fluid_mode": st("extract_fluid_volume: enclosure | internal_cavity (default enclosure)"),
+                    "pad_neg": json!({"type": "array", "items": {"type": "number"}, "description": "extract_fluid_volume (enclosure): negative XYZ padding [m] (default [0.2, 0.2, 0.2])"}),
+                    "pad_pos": json!({"type": "array", "items": {"type": "number"}, "description": "extract_fluid_volume (enclosure): positive XYZ padding [m] (default [0.5, 0.2, 0.2])"}),
+                    "cap_faces": json!({"type": "array", "items": {"description": "extract_fluid_volume (internal_cavity): face IDs [{feature_id, tag}] or 'feature_id:tag'"}}),
+                    "apply": bo("materialize results: writes healed/defeatured mesh back to the part, or adds extracted 2D midsurface / 1D beam / 3D fluid GeometryAsset into project.geometries (default false)")
+                }),
+                &["part", "op"],
+            ),
+            cad_prep,
+        ),
+        ToolEntry::edit_project(
+            "cad_brep_command",
+            Edits,
+            "Execute a single parametric B-rep CAD command (solid.box, solid.cylinder, solid.sphere, sketch.create, sketch.rect, sketch.finish, solid.extrude, solid.fillet, solid.chamfer, solid.shell, parameters.add, parameters.change, file.export_step, etc.) on an assembly's embedded B-rep CAD document. For multi-step modeling, prefer cad_brep_batch.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (created if missing)"),
+                    "command": st("CAD command id (e.g. solid.box, parameters.add, file.export_step)"),
+                    "params": json!({"type": "object", "description": "JSON parameters object passed to the CAD session"})
+                }),
+                &["assembly", "command"],
+            ),
+            cad_brep_command,
+        ),
+        ToolEntry::edit_project(
+            "cad_brep_batch",
+            Edits,
+            "Execute a transactional code-first batch of parametric B-rep CAD steps on an assembly's embedded B-rep document with variables (vars), {{var}}/arithmetic substitution, repeat loops, live $select semantic topology queries, post-batch SI assertions, and automatic rollback on error.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
+                    "steps": json!({"type": "array", "items": {"type": "object"}, "description": "ordered batch steps, e.g. [{cmd: 'solid.box', params: {...}}, {repeat: N, var: 'i', steps: [...]}]"}),
+                    "commands": json!({"type": "array", "items": {"type": "object"}, "description": "alias for 'steps'"}),
+                    "vars": json!({"type": "object", "description": "optional batch variable map available via {{var}} substitution"}),
+                    "assertions": json!({"type": "array", "items": {"type": "object"}, "description": "optional post-batch SI assertions checked against measure_si (volume_m3, area_m2, bbox_m, body_count, etc.)"}),
+                    "rollback_on_error": bo("roll back the document if any step or assertion fails (default true)"),
+                    "dry_run": bo("execute, measure, and check assertions, then roll back without committing (default false)"),
+                    "batch": json!({"type": "object", "description": "optional full raw batch JSON object {steps, vars?, assertions?, rollback_on_error?, dry_run?} (overrides top-level fields)"})
+                }),
+                &[],
+            ),
+            cad_brep_batch,
+        ),
+        ToolEntry::read_project(
+            "cad_brep_measure",
+            ReadOnly,
+            "Compute aggregate SI measurements (volume [m³], surface area [m²], centroid [m], bounding box [m], per-body breakdown, watertightness) on an assembly's embedded B-rep CAD document.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)")
+                }),
+                &[],
+            ),
+            cad_brep_measure,
+        ),
+        ToolEntry::read_project(
+            "cad_brep_topology",
+            ReadOnly,
+            "Inspect per-body SI face and feature-edge topology on an assembly's embedded B-rep CAD document, or run a semantic topology query (top_face, bottom_face, largest_planar_face, coplanar_with, cylindrical_faces, edges_along_axis, nearest_face, nearest_edge).",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "query": json!({"type": "object", "description": "optional semantic topology query {kind: 'top_face'|'bottom_face'|'largest_planar_face'|'coplanar_with'|'cylindrical_faces'|'edges_along_axis'|'nearest_face'|'nearest_edge', body?, axis?, point?, normal?, tol_m?, r_min_m?, r_max_m?}; omit to return full per-body topology"})
+                }),
+                &[],
+            ),
+            cad_brep_topology,
+        ),
+        ToolEntry::edit_args(
+            "cad_brep_help",
+            ReadOnly,
+            "List registered parametric B-rep CAD commands (id, label, tab, panel, and parameter syntax) with an optional case-insensitive substring filter (e.g. 'solid', 'sketch', 'fillet', 'joint', 'sheet').",
+            obj(
+                json!({
+                    "filter": st("optional substring filter across command id, label, tab, panel, and parameter docs")
+                }),
+                &[],
+            ),
+            cad_brep_help,
+        ),
+        ToolEntry::edit_args(
+            "cad_brep_skill",
+            ReadOnly,
+            "Read built-in parametric B-rep CAD modeling guides and reference notes (omit 'name' to list available skill topics such as 'modeling', 'editing', 'checking', 'mechanisms', 'sheetmetal').",
+            obj(
+                json!({
+                    "name": st("optional skill topic name (e.g. 'modeling', 'modeling/reference', 'editing', 'checking', 'mechanisms', 'sheetmetal'); omit to list available topics")
+                }),
+                &[],
+            ),
+            cad_brep_skill,
+        ),
+        ToolEntry::read_project(
+            "cad_list_assemblies",
+            ReadOnly,
+            "List all CAD AssemblyAssets in project.assemblies with part/instance/joint/parameter counts, physics roles, embedded B-rep document status, and overall bounding box [m].",
+            obj(json!({}), &[]),
+            cad_list_assemblies_tool,
+        ),
+        ToolEntry::read_project(
+            "cad_get_assembly",
+            ReadOnly,
+            "Inspect a CAD AssemblyAsset in detail: parts, parameters, sketches (including 2D entity IDs and construction flags), feature tree, placed instances (transforms, fixed flag, PhysicsRole, material overrides), kinematic joints, exposed parameters, and optional mass properties.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "include_sketch_entities": bo("include individual 2D sketch entity IDs and geometry (default true)"),
+                    "include_mass_props": bo("evaluate each part and include polyhedral mass properties, face/edge counts, and bbox (default false)")
+                }),
+                &[],
+            ),
+            cad_get_assembly,
+        ),
+        ToolEntry::edit_project(
+            "cad_edit_feature",
+            Edits,
+            "Edit an existing parametric feature on a CAD part timeline by feature_id (rename, suppress/enable, patch parameter fields, or replace feature kind/params) and re-evaluate mass properties and bounds.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "part": st("part id or name (optional if only one part exists)"),
+                    "feature_id": int("id of the feature to edit (inspect with cad_get_assembly)"),
+                    "name": st("optional new feature name"),
+                    "suppressed": bo("set feature suppression flag (true = suppressed)"),
+                    "enabled": bo("convenience inverse of suppressed (true = active, false = suppressed)"),
+                    "kind": st("optional replacement feature kind (same kinds as cad_add_feature)"),
+                    "op": st("optional replacement combination op when 'kind' is given: Add | Cut | Intersect | NewBody"),
+                    "params": json!({"type": "object", "description": "parameter patch object for existing feature fields, or full parameters when replacing 'kind'"}),
+                    "part_params": json!({"type": "object", "description": "optional part-level parameter updates {name: value} before evaluating"}),
+                    "density": nu("fallback density [kg/m³] for reported mass properties (default 7850)")
+                }),
+                &["feature_id"],
+            ),
+            cad_edit_feature,
+        ),
+        ToolEntry::edit_project(
+            "cad_delete_feature",
+            Edits,
+            "Delete a feature by feature_id from a CAD part timeline and re-evaluate the remaining solid.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "part": st("part id or name (optional if only one part exists)"),
+                    "feature_id": int("id of the feature to delete (inspect with cad_get_assembly)")
+                }),
+                &["feature_id"],
+            ),
+            cad_delete_feature,
+        ),
+        ToolEntry::edit_project(
+            "cad_set_instance_transform",
+            Edits,
+            "Set or compose the 3D rigid transform (position [m], orientation via rot_deg [rx, ry, rz deg] or quat [w, x, y, z]) and optional fixed flag of a placed PartInstance in a CAD assembly.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "instance": st("part instance id or name"),
+                    "pos": json!({"type": "array", "items": {"type": "number"}, "description": "translation [x, y, z] [m]"}),
+                    "rot_deg": json!({"type": "array", "items": {"type": "number"}, "description": "extrinsic XYZ Euler angles [roll, pitch, yaw] [deg]"}),
+                    "rpy_deg": json!({"type": "array", "items": {"type": "number"}, "description": "alias for rot_deg [deg]"}),
+                    "quat": json!({"type": "array", "items": {"type": "number"}, "description": "unit quaternion [w, x, y, z] (overrides rot_deg)"}),
+                    "fixed": bo("optional flag marking the instance grounded/fixed in space"),
+                    "relative": bo("compose pos/rot onto the existing instance transform instead of replacing it (default false)")
+                }),
+                &["instance"],
+            ),
+            cad_set_instance_transform,
+        ),
+        ToolEntry::edit_project(
+            "cad_set_physics_role",
+            Edits,
+            "Assign the target OMP PhysicsRole (RigidBody, FeSolid, FeShell, ThermalSolid, CfdSolid, CfdFluid, Ignore) on one or all ('*') part instances in a CAD assembly before cad_convert_to_model.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "instance": st("part instance id or name, or '*' / 'all' to update every instance in the assembly"),
+                    "role": json!({
+                        "type": "string",
+                        "enum": ["RigidBody", "FeSolid", "FeShell", "ThermalSolid", "CfdSolid", "CfdFluid", "Ignore"],
+                        "description": "target OMP physics role"
+                    })
+                }),
+                &["instance", "role"],
+            ),
+            cad_set_physics_role,
+        ),
+        ToolEntry::read_project(
+            "cad_export",
+            Files,
+            "Export a CAD AssemblyAsset or GeometryAsset to disk in STEP (embedded B-rep assemblies), STL (binary/ASCII), 3MF, OBJ, URDF, or OpenUSD USDA format.",
+            obj(
+                json!({
+                    "path": st("destination file path on disk (parent folder must exist)"),
+                    "format": st("optional format override: step | stl | 3mf | obj | urdf | usda (inferred from file extension when omitted)"),
+                    "assembly": st("assembly name to export (optional if only one assembly exists and 'asset' is omitted)"),
+                    "asset": geom_ref("optional GeometryAsset id or name to export instead of an assembly"),
+                    "part": st("optional part/instance id or name filter when exporting a single part from an assembly"),
+                    "binary": bo("STL: write binary STL (default true; false for ASCII STL)"),
+                    "unit": st("3MF: length unit 'mm' (default) or 'm'")
+                }),
+                &["path"],
+            ),
+            cad_export,
+        ),
+        ToolEntry::edit_project(
+            "cad_detect_contacts_and_mates",
+            Edits,
+            "Automatically detect touching planar contacts (BondedContact, WeldSeam, BoltedFlange) and coaxial cylindrical interfaces (RevoluteJoint, CylindricalJoint) across part instances of a CAD assembly within tolerance [m], and optionally apply deduplicated AssemblyJoints when apply=true.",
+            obj(
+                json!({
+                    "assembly": st("assembly name (optional if only one assembly exists)"),
+                    "tolerance": nu("geometric contact/coaxial detection tolerance [m] (default 1e-3)"),
+                    "apply": bo("create deduplicated AssemblyJoints on the assembly for each detected relation (default false)"),
+                    "contact_joint_kind": st("joint kind created for planar/weld/flange contacts when apply=true: Fixed (default) | Planar"),
+                    "coaxial_joint_kind": st("joint kind created for CylindricalJoint relations when apply=true: Cylindrical (default) | Revolute")
+                }),
+                &[],
+            ),
+            cad_detect_contacts_and_mates,
+        ),
+        ToolEntry::edit_args(
+            "cad_list_kit_assets",
+            ReadOnly,
+            "List available clean-room parametric SimReady & PLC-Ready assemblies in the OMP Industrial & Mechanisms Kit, optionally filtered by category (machine_tools, additive, welding, automation, battery, components) or plc_ready_only.",
+            obj(
+                json!({
+                    "category": st("optional category filter: machine_tools | additive | welding | automation | battery | components"),
+                    "plc_ready_only": bo("return only PLC-ready assets with IEC 61131-3 I/O signal profiles (default false)")
+                }),
+                &[],
+            ),
+            cad_list_kit_assets,
+        ),
+        ToolEntry::edit_project(
+            "cad_insert_parametric_asset",
+            Edits,
+            "Instantiate a parametric SimReady & PLC-Ready asset from the OMP Industrial & Mechanisms Kit into project.assemblies with Small/Default/Large preset, parameter overrides, and 3D pose, returning SimReadyMetadata and an automated physics verification report.",
+            obj(
+                json!({
+                    "asset_id": st("kit asset identifier (discover via cad_list_kit_assets, e.g. 'cnc_vmc_3axis', 'cobot_6axis', 'mdr_accumulation_conveyor')"),
+                    "name": st("optional custom assembly name in project.assemblies"),
+                    "preset": st("optional sizing preset: Small | Default | Large (default Default)"),
+                    "params": json!({"type": "object", "description": "optional parameter overrides {name: value} in SI units (clamped to cited engineering bounds)"}),
+                    "pos": json!({"type": "array", "items": {"type": "number"}, "description": "world placement origin [x, y, z] [m] (default [0, 0, 0])"}),
+                    "rot_deg": json!({"type": "array", "items": {"type": "number"}, "description": "extrinsic XYZ Euler rotation [roll, pitch, yaw] [deg] (default [0, 0, 0])"}),
+                    "verify": bo("run verify_asset_physics_report after insertion (default true)"),
+                    "include_hookup_markdown": bo("include generated engineering & PLC hook-up markdown guide (default false)")
+                }),
+                &["asset_id"],
+            ),
+            cad_insert_parametric_asset,
+        ),
+        ToolEntry::edit_project(
+            "cad_connect_ports",
+            Edits,
+            "Rigidly transform assembly_b so that its named connection port_b mates flush and anti-parallel against port_a on assembly_a with aligned reference up vectors (e.g. conveyor_out -> conveyor_in, payload_mount -> base_mount).",
+            obj(
+                json!({
+                    "assembly_a": st("fixed reference assembly name in project.assemblies"),
+                    "port_a": st("port name on assembly_a (e.g. 'conveyor_out', 'payload_mount')"),
+                    "assembly_b": st("assembly name in project.assemblies to transform into mated alignment"),
+                    "port_b": st("port name on assembly_b (e.g. 'conveyor_in', 'base_mount')"),
+                    "meta_a": json!({"type": "object", "description": "optional SimReadyMetadata JSON for assembly_a (inferred from kit asset_id_a when omitted)"}),
+                    "meta_b": json!({"type": "object", "description": "optional SimReadyMetadata JSON for assembly_b (inferred from kit asset_id_b when omitted)"}),
+                    "asset_id_a": st("optional kit asset id for assembly_a if meta_a is omitted"),
+                    "asset_id_b": st("optional kit asset id for assembly_b if meta_b is omitted"),
+                    "preset_a": st("optional preset for assembly_a when inferring meta_a"),
+                    "preset_b": st("optional preset for assembly_b when inferring meta_b")
+                }),
+                &["assembly_a", "port_a", "assembly_b", "port_b"],
+            ),
+            cad_connect_ports,
+        ),
+        ToolEntry::read_project(
+            "cad_asset_physics_report",
+            ReadOnly,
+            "Evaluate polyhedral mass, center of mass, bounding box, lowest-Z plane, kinematic joint limits, and Moller triangle-triangle solid interference for a SimReady kit asset or project assembly, plus a generated engineering & PLC hook-up markdown guide.",
+            obj(
+                json!({
+                    "asset_id": st("optional kit asset id to build and verify directly"),
+                    "preset": st("optional sizing preset when verifying by asset_id: Small | Default | Large"),
+                    "params": json!({"type": "object", "description": "optional parameter overrides when verifying by asset_id"}),
+                    "assembly": st("existing assembly name in project.assemblies (used when asset_id is omitted)"),
+                    "metadata": json!({"type": "object", "description": "optional SimReadyMetadata JSON matching 'assembly'"}),
+                    "include_hookup_markdown": bo("include generated context.md-style engineering & PLC hook-up guide (default true)")
+                }),
+                &[],
+            ),
+            cad_asset_physics_report,
+        ),
+        ToolEntry::edit_project(
+            "cad_route_cable",
+            Edits,
+            "Auto-route an obstacle-avoiding 3D cable or hose around all solids in a CAD assembly using adaptive 3D grid A*, tangent-matched spline smoothing, minimum bend-radius and clearance verification, and watertight Bishop-frame tube sweeping.",
+            obj(
+                json!({
+                    "assembly": st("target assembly name in project.assemblies (optional when project has one assembly)"),
+                    "name": st("cable or hose identifier (default 'routed_cable')"),
+                    "start_pos": json!({"type": "array", "items": {"type": "number"}, "description": "start anchor position [x, y, z] in m"}),
+                    "start_dir": json!({"type": "array", "items": {"type": "number"}, "description": "outward start port unit normal [dx, dy, dz]"}),
+                    "end_pos": json!({"type": "array", "items": {"type": "number"}, "description": "end anchor position [x, y, z] in m"}),
+                    "end_dir": json!({"type": "array", "items": {"type": "number"}, "description": "outward end port unit normal [dx, dy, dz]"}),
+                    "diameter_m": nu("outer cable/hose diameter [m] (default 0.016)"),
+                    "min_bend_radius_m": nu("minimum permissible bend radius [m] (default 0.060)"),
+                    "clearance_m": nu("minimum surface-to-surface obstacle clearance [m] (default 0.010)"),
+                    "waypoints_hint": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "optional intermediate 3D guide waypoints [[x,y,z], ...] in m"}),
+                    "color_rgba": json!({"type": "array", "items": {"type": "number"}, "description": "optional display color [r, g, b, a] in 0..1"}),
+                    "add_to_assembly": bo("insert swept cable CadPart + instance into the assembly (default true)"),
+                    "max_tendon_waypoints": int("maximum simplified waypoints returned for spatial_tendon binding (default 12)")
+                }),
+                &["start_pos", "end_pos"],
+            ),
+            cad_route_cable,
+        ),
+    ]
+}
+
+fn cad_list_assemblies_tool(p: &Project, _a: &Json) -> Result<String, String> {
+    cad_list_assemblies(p)
+}
 
 fn unique_comp_name(p: &Project, base: &str) -> String {
     let stem = base.trim();
@@ -73,7 +596,10 @@ fn find_assembly_idx(p: &Project, name: Option<&str>) -> Result<usize, String> {
         ));
     }
     match p.assemblies.len() {
-        0 => Err("project has no CAD assemblies; create one with cad_create_sketch, cad_add_feature, or cad_import_assembly".into()),
+        0 => Err(
+            "project has no CAD assemblies; create one with cad_create_sketch, cad_add_feature, or cad_import_assembly"
+                .into(),
+        ),
         1 => Ok(0),
         _ => {
             let avail: Vec<&str> = p.assemblies.iter().map(|a| a.name.as_str()).collect();
@@ -106,10 +632,8 @@ fn find_part_idx(asm: &AssemblyAsset, part_q: Option<&str>) -> Result<usize, Str
         if let Some(i) = asm.parts.iter().position(|pt| pt.id == q || pt.name == q) {
             return Ok(i);
         }
-        if let Some(i) = asm
-            .parts
-            .iter()
-            .position(|pt| pt.id.eq_ignore_ascii_case(q) || pt.name.eq_ignore_ascii_case(q))
+        if let Some(i) =
+            asm.parts.iter().position(|pt| pt.id.eq_ignore_ascii_case(q) || pt.name.eq_ignore_ascii_case(q))
         {
             return Ok(i);
         }
@@ -256,26 +780,14 @@ fn parse_point_ref(v: &Json) -> Result<PointRef, String> {
 
 fn parse_cad_entity_id(v: &Json, default_kind: omp_cad::CadEntityKind) -> Result<CadEntityId, String> {
     if let Some(s) = v.as_str() {
-        let (fid_s, tag) = s
-            .split_once(':')
-            .ok_or_else(|| format!("entity id string '{s}' must be 'feature_id:tag'"))?;
-        let fid = fid_s
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| format!("invalid feature_id in '{s}'"))?;
+        let (fid_s, tag) =
+            s.split_once(':').ok_or_else(|| format!("entity id string '{s}' must be 'feature_id:tag'"))?;
+        let fid = fid_s.trim().parse::<u32>().map_err(|_| format!("invalid feature_id in '{s}'"))?;
         return Ok(CadEntityId { feature_id: fid, kind: default_kind, tag: tag.trim().to_string() });
     }
     let o = v.as_object().ok_or("CadEntityId must be 'feature_id:tag' or {feature_id, tag}")?;
-    let fid = o
-        .get("feature_id")
-        .and_then(num_of)
-        .map(|x| x as u32)
-        .ok_or("CadEntityId missing 'feature_id'")?;
-    let tag = o
-        .get("tag")
-        .and_then(|x| x.as_str())
-        .ok_or("CadEntityId missing 'tag'")?
-        .to_string();
+    let fid = o.get("feature_id").and_then(num_of).map(|x| x as u32).ok_or("CadEntityId missing 'feature_id'")?;
+    let tag = o.get("tag").and_then(|x| x.as_str()).ok_or("CadEntityId missing 'tag'")?.to_string();
     Ok(CadEntityId { feature_id: fid, kind: default_kind, tag })
 }
 
@@ -325,8 +837,7 @@ pub(super) fn cad_create_sketch(p: &mut Project, a: &Json) -> Result<String, Str
         imported.plane = plane;
         imported
     } else if let Some(dxf_path) = s_arg(a, "dxf_path") {
-        let text = std::fs::read_to_string(dxf_path)
-            .map_err(|e| format!("cannot read DXF '{}': {e}", dxf_path))?;
+        let text = std::fs::read_to_string(dxf_path).map_err(|e| format!("cannot read DXF '{}': {e}", dxf_path))?;
         let mut imported = import_dxf_sketch(&text)?;
         imported.id = next_sk_id;
         imported.name = sk_name.clone();
@@ -345,9 +856,7 @@ pub(super) fn cad_create_sketch(p: &mut Project, a: &Json) -> Result<String, Str
 
     if let Some(ents) = arg(a, "entities").and_then(|v| v.as_array()) {
         for (ei, ev) in ents.iter().enumerate() {
-            let o = ev
-                .as_object()
-                .ok_or_else(|| format!("entities[{ei}] must be an object with 'type'"))?;
+            let o = ev.as_object().ok_or_else(|| format!("entities[{ei}] must be an object with 'type'"))?;
             let ty = o
                 .get("type")
                 .or_else(|| o.get("kind"))
@@ -365,13 +874,7 @@ pub(super) fn cad_create_sketch(p: &mut Project, a: &Json) -> Result<String, Str
                     sk.add_point(num_k("x", 0.0)?, num_k("y", 0.0)?, cons);
                 }
                 "line" | "segment" => {
-                    sk.add_line(
-                        num_k("x1", 0.0)?,
-                        num_k("y1", 0.0)?,
-                        num_k("x2", 0.1)?,
-                        num_k("y2", 0.0)?,
-                        cons,
-                    );
+                    sk.add_line(num_k("x1", 0.0)?, num_k("y1", 0.0)?, num_k("x2", 0.1)?, num_k("y2", 0.0)?, cons);
                 }
                 "circle" => {
                     let r = num_k("r", num_k("radius", 0.05)?)?;
@@ -468,7 +971,10 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
             1 => part.sketches[0].id,
             _ => {
                 let ids: Vec<String> = part.sketches.iter().map(|s| s.id.to_string()).collect();
-                return Err(format!("part '{part_id}' has multiple sketches ({}); specify 'sketch_id'", ids.join(", ")));
+                return Err(format!(
+                    "part '{part_id}' has multiple sketches ({}); specify 'sketch_id'",
+                    ids.join(", ")
+                ));
             }
         },
     };
@@ -496,9 +1002,7 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
 
     let mut added = 0usize;
     for (ci, cv) in raw_list.iter().enumerate() {
-        let o = cv
-            .as_object()
-            .ok_or_else(|| format!("constraints[{ci}] must be an object with 'type'"))?;
+        let o = cv.as_object().ok_or_else(|| format!("constraints[{ci}] must be an object with 'type'"))?;
         let ty = o
             .get("type")
             .or_else(|| o.get("kind"))
@@ -512,15 +1016,10 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
                 .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing integer '{k}'"))
         };
         let pt_k = |k: &str| -> Result<PointRef, String> {
-            parse_point_ref(
-                o.get(k)
-                    .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing PointRef '{k}'"))?,
-            )
+            parse_point_ref(o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing PointRef '{k}'"))?)
         };
         let dim_k = |k: &str| -> Result<DimValue, String> {
-            let v = o
-                .get(k)
-                .ok_or_else(|| format!("constraints[{ci}] ({ty}) missing '{k}'"))?;
+            let v = o.get(k).ok_or_else(|| format!("constraints[{ci}] ({ty}) missing '{k}'"))?;
             parse_dim_value(v, &sk.params)
         };
 
@@ -539,11 +1038,7 @@ pub(super) fn cad_sketch_constraint(p: &mut Project, a: &Json) -> Result<String,
             "concentric" => SketchConstraint::Concentric { a: ent_k("a")?, b: ent_k("b")? },
             "equal" => SketchConstraint::Equal { a: ent_k("a")?, b: ent_k("b")? },
             "midpoint" => SketchConstraint::Midpoint { point: pt_k("point")?, line: ent_k("line")? },
-            "symmetric" => SketchConstraint::Symmetric {
-                a: pt_k("a")?,
-                b: pt_k("b")?,
-                axis_line: ent_k("axis_line")?,
-            },
+            "symmetric" => SketchConstraint::Symmetric { a: pt_k("a")?, b: pt_k("b")?, axis_line: ent_k("axis_line")? },
             "distance" => SketchConstraint::Distance { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? },
             "horizontaldist" | "hdist" => {
                 SketchConstraint::HorizontalDist { a: pt_k("a")?, b: pt_k("b")?, value: dim_k("value")? }
@@ -621,14 +1116,9 @@ pub(super) fn cad_add_feature(p: &mut Project, a: &Json) -> Result<String, Strin
         }
     }
 
-    let known_params: BTreeMap<String, f64> =
-        part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
+    let known_params: BTreeMap<String, f64> = part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
 
-    let default_op = if part.features.is_empty() {
-        FeatureOp::NewBody
-    } else {
-        FeatureOp::Add
-    };
+    let default_op = if part.features.is_empty() { FeatureOp::NewBody } else { FeatureOp::Add };
     let op = match s_arg(a, "op") {
         None => default_op,
         Some(s) => match norm(s).as_str() {
@@ -704,12 +1194,7 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
     let ext = s_arg(a, "format")
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-        .unwrap_or_else(|| {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        });
+        .unwrap_or_else(|| path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase());
     let fixed_single = b_arg(a, "fixed")?.unwrap_or(false);
 
     let mut asm = match ext.as_str() {
@@ -723,11 +1208,7 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
         }
         "xml" => {
             let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-            if is_mjcf_xml(&text) {
-                mjcf_to_assembly(&import_mjcf_str(&text)?)
-            } else {
-                import_urdf(&text)?
-            }
+            if is_mjcf_xml(&text) { mjcf_to_assembly(&import_mjcf_str(&text)?) } else { import_urdf(&text)? }
         }
         "3mf" => {
             let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
@@ -738,13 +1219,7 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
             let solid = import_stl(&bytes)?;
             wrap_solid_as_assembly(stem, solid, "stl_mesh", fixed_single)
         }
-        "step" | "stp" => {
-            crate::geom::solidcraft_bridge::import_step_to_assembly(
-                &path.to_string_lossy(),
-                stem,
-                None,
-            )?
-        }
+        "step" | "stp" => crate::geom::solidcraft_bridge::import_step_to_assembly(&path.to_string_lossy(), stem, None)?,
         "obj" => {
             let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
             let solid = import_obj(&text)?;
@@ -761,11 +1236,8 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
     asm.name = unique_asm_name(p, wanted_name);
 
     let (bmin, bmax) = assembly_bbox(&asm);
-    let parts_summary: Vec<Json> = asm
-        .parts
-        .iter()
-        .map(|pt| json!({"id": pt.id, "name": pt.name, "features": pt.features.len()}))
-        .collect();
+    let parts_summary: Vec<Json> =
+        asm.parts.iter().map(|pt| json!({"id": pt.id, "name": pt.name, "features": pt.features.len()})).collect();
     let inst_summary: Vec<Json> = asm
         .instances
         .iter()
@@ -811,12 +1283,7 @@ fn wrap_solid_as_assembly(stem: &str, solid: EvaluatedSolid, tag: &str, fixed: b
     let face_ids = face_ids_of_solid(&solid);
     part.add_feature(
         tag,
-        CadFeatureKind::ImportedMesh {
-            verts: solid.verts,
-            tris: solid.tris,
-            tag: tag.to_string(),
-            face_ids,
-        },
+        CadFeatureKind::ImportedMesh { verts: solid.verts, tris: solid.tris, tag: tag.to_string(), face_ids },
     );
     asm.parts.push(part);
     asm.instances.push(PartInstance {
@@ -889,21 +1356,15 @@ pub(super) fn cad_define_joint(p: &mut Project, a: &Json) -> Result<String, Stri
         "pointonplane" | "pointplane" => JointKind::PointOnPlane,
         "parallel" => JointKind::Parallel,
         "orthogonal" => JointKind::Orthogonal,
-        "distance" | "distancez" => JointKind::Distance {
-            distance: f_arg(a, "distance")?.unwrap_or(0.0),
-        },
+        "distance" | "distancez" => JointKind::Distance { distance: f_arg(a, "distance")?.unwrap_or(0.0) },
         "universal" | "cardan" => JointKind::Universal,
-        "screw" => JointKind::Screw {
-            pitch: f_arg(a, "pitch")?.unwrap_or(0.01),
-        },
+        "screw" => JointKind::Screw { pitch: f_arg(a, "pitch")?.unwrap_or(0.01) },
         "gear" | "gear3d" => JointKind::Gear {
             ratio: f_arg(a, "ratio")?.unwrap_or(1.0),
             radius_a: f_arg(a, "radius_a")?,
             radius_b: f_arg(a, "radius_b")?,
         },
-        "rackpinion" => JointKind::RackPinion {
-            radius: f_arg(a, "radius")?.unwrap_or(0.05),
-        },
+        "rackpinion" => JointKind::RackPinion { radius: f_arg(a, "radius")?.unwrap_or(0.05) },
         "generic6dof" | "generic" | "genericjoint" => {
             let parse_b3 = |k: &str, def: [bool; 3]| -> Result<[bool; 3], String> {
                 match arg(a, k) {
@@ -973,11 +1434,8 @@ pub(super) fn cad_define_joint(p: &mut Project, a: &Json) -> Result<String, Stri
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("joint_{}", asm.joints.len() + 1));
-    let jname = s_arg(a, "name")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| jid.clone());
+    let jname =
+        s_arg(a, "name").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| jid.clone());
 
     let dof_removed = kind.dof_removed();
     let omp_kind = kind.omp_kind();
@@ -1024,11 +1482,8 @@ pub(super) fn cad_expose_parameter(p: &mut Project, a: &Json) -> Result<String, 
     let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let part_idx = find_part_idx(&p.assemblies[asm_idx], s_arg(a, "part"))?;
     let param_name = s_arg(a, "param_name").ok_or("missing 'param_name'")?.trim().to_string();
-    let exposed_name = s_arg(a, "exposed_name")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&param_name)
-        .to_string();
+    let exposed_name =
+        s_arg(a, "exposed_name").map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&param_name).to_string();
 
     let (part_id, val, unit, min_v, max_v) = {
         let part = &mut p.assemblies[asm_idx].parts[part_idx];
@@ -1036,16 +1491,9 @@ pub(super) fn cad_expose_parameter(p: &mut Project, a: &Json) -> Result<String, 
         let sketch_val = part.sketches.iter().find_map(|s| s.params.get(&param_name).copied());
         let val = match f_arg(a, "value")? {
             Some(v) => v,
-            None => existing_p
-                .as_ref()
-                .map(|pr| pr.value)
-                .or(sketch_val)
-                .ok_or_else(|| {
-                    format!(
-                        "parameter '{param_name}' not found on part '{}' or its sketches; pass 'value'",
-                        part.id
-                    )
-                })?,
+            None => existing_p.as_ref().map(|pr| pr.value).or(sketch_val).ok_or_else(|| {
+                format!("parameter '{param_name}' not found on part '{}' or its sketches; pass 'value'", part.id)
+            })?,
         };
         let unit = s_arg(a, "unit")
             .map(str::to_string)
@@ -1120,11 +1568,7 @@ pub(super) fn cad_assign_material(p: &mut Project, a: &Json) -> Result<String, S
     let asm_idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let mat_q = s_arg(a, "material").ok_or("missing 'material'")?;
     let mat = crate::materials::find_material(&p.materials, mat_q).ok_or_else(|| {
-        let sample: Vec<String> = crate::materials::library_materials()
-            .iter()
-            .take(10)
-            .map(|m| m.id.clone())
-            .collect();
+        let sample: Vec<String> = crate::materials::library_materials().iter().take(10).map(|m| m.id.clone()).collect();
         format!("unknown material '{mat_q}'; examples: {}", sample.join(", "))
     })?;
     // Ensure material is registered in Project::materials so project stays self-contained.
@@ -1205,10 +1649,7 @@ fn convert_assembly_to_project_with_opts(
 
     // Honor a non-default fallback density for parts/instances that have no assigned material.
     let def_rho = crate::geom::cad_bridge::DEFAULT_CAD_DENSITY;
-    if default_density.is_finite()
-        && default_density > 0.0
-        && (default_density - def_rho).abs() > 1e-6
-    {
+    if default_density.is_finite() && default_density > 0.0 && (default_density - def_rho).abs() > 1e-6 {
         let ratio = default_density / def_rho;
         let unmarked_inst_tags: Vec<String> = asm
             .instances
@@ -1362,14 +1803,7 @@ pub(super) fn convert_assembly_to_project_inner(
     clear_existing: bool,
     arrange: bool,
 ) -> Result<Json, String> {
-    convert_assembly_to_project_with_opts(
-        asm,
-        p,
-        default_density,
-        clear_existing,
-        arrange,
-        &ConvertOptions::default(),
-    )
+    convert_assembly_to_project_with_opts(asm, p, default_density, clear_existing, arrange, &ConvertOptions::default())
 }
 
 pub(super) fn cad_convert_to_model(p: &mut Project, a: &Json) -> Result<String, String> {
@@ -1400,14 +1834,8 @@ pub(super) fn cad_measure_interference(p: &Project, a: &Json) -> Result<String, 
     }
     let pairs = measure_interference(asm, &solids);
     let intersecting_count = pairs.iter().filter(|pr| pr.intersects).count();
-    let min_clearance = pairs
-        .iter()
-        .map(|pr| pr.min_clearance)
-        .fold(f64::INFINITY, f64::min);
-    let shown: Vec<_> = pairs
-        .into_iter()
-        .filter(|pr| !only_hit || pr.intersects)
-        .collect();
+    let min_clearance = pairs.iter().map(|pr| pr.min_clearance).fold(f64::INFINITY, f64::min);
+    let shown: Vec<_> = pairs.into_iter().filter(|pr| !only_hit || pr.intersects).collect();
 
     let out = json!({
         "assembly": asm.name,
@@ -1519,10 +1947,11 @@ pub(super) fn cad_prep(p: &mut Project, a: &Json) -> Result<String, String> {
             let beam = extract_beam_centerline(&solid)?;
             let mut created_asset_id: Option<u32> = None;
             if apply && beam.centerline.len() >= 2 {
+                let (Some(&p_start), Some(&p_end)) = (beam.centerline.first(), beam.centerline.last()) else {
+                    return Err("extracted beam centerline has fewer than 2 points".into());
+                };
                 let pts: Vec<crate::geom::ParamV3> =
                     beam.centerline.iter().map(|&pt| crate::geom::v3_num(pt)).collect();
-                let p_start = beam.centerline[0];
-                let p_end = *beam.centerline.last().unwrap();
                 let asset_name = format!("{part_id} Beam Centerline");
                 let asset = crate::geom::GeometryAsset {
                     id: 1,
@@ -1660,11 +2089,8 @@ pub(super) fn cad_brep_command(p: &mut Project, a: &Json) -> Result<String, Stri
         p.assemblies.len() - 1
     };
 
-    let (reply, bodies) = crate::geom::solidcraft_bridge::run_solidcraft_command_on_assembly(
-        &mut p.assemblies[idx],
-        command,
-        params,
-    )?;
+    let (reply, bodies) =
+        crate::geom::solidcraft_bridge::run_solidcraft_command_on_assembly(&mut p.assemblies[idx], command, params)?;
     let bodies_json: Vec<Json> = bodies
         .iter()
         .map(|b| {
@@ -1720,10 +2146,8 @@ pub(super) fn cad_brep_batch(p: &mut Project, a: &Json) -> Result<String, String
     let asm_idx = find_or_create_assembly_idx(p, s_arg(a, "assembly"))?;
     let asm_name = p.assemblies[asm_idx].name.clone();
 
-    let report = crate::geom::solidcraft_bridge::run_solidcraft_batch_on_assembly(
-        &mut p.assemblies[asm_idx],
-        &batch_json,
-    )?;
+    let report =
+        crate::geom::solidcraft_bridge::run_solidcraft_batch_on_assembly(&mut p.assemblies[asm_idx], &batch_json)?;
     let out = json!({
         "assembly": asm_name,
         "report": report,
@@ -1988,11 +2412,7 @@ pub(super) fn cad_get_assembly(p: &Project, a: &Json) -> Result<String, String> 
 }
 
 fn check_feature_params(kind: &str, po: &Map<String, Json>, allowed: &[&str]) -> Result<(), String> {
-    let mut unknown: Vec<&str> = po
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !allowed.contains(k))
-        .collect();
+    let mut unknown: Vec<&str> = po.keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
     if !unknown.is_empty() {
         unknown.sort_unstable();
         let plural = if unknown.len() == 1 { "parameter" } else { "parameters" };
@@ -2024,7 +2444,11 @@ fn parse_feature_kind_for_part(
     };
     match norm(kind_str).as_str() {
         "extrude" => {
-            check_feature_params("Extrude", po, &["sketch_id", "profile_sketch_id", "depth", "symmetric", "draft_deg"])?;
+            check_feature_params(
+                "Extrude",
+                po,
+                &["sketch_id", "profile_sketch_id", "depth", "symmetric", "draft_deg"],
+            )?;
             Ok(CadFeatureKind::Extrude {
                 sketch_id: sketch_id_arg()?,
                 depth: parse_dim_opt(po, "depth", 0.05, known_params)?,
@@ -2034,7 +2458,11 @@ fn parse_feature_kind_for_part(
             })
         }
         "revolve" => {
-            check_feature_params("Revolve", po, &["sketch_id", "profile_sketch_id", "axis_origin", "axis_dir", "angle_deg", "segments"])?;
+            check_feature_params(
+                "Revolve",
+                po,
+                &["sketch_id", "profile_sketch_id", "axis_origin", "axis_dir", "angle_deg", "segments"],
+            )?;
             Ok(CadFeatureKind::Revolve {
                 sketch_id: sketch_id_arg()?,
                 axis_origin: parse_vec3_opt(po, "axis_origin", [0.0; 3])?,
@@ -2054,11 +2482,7 @@ fn parse_feature_kind_for_part(
             for pt in pts_arr {
                 path_pts.push(params::vec3_of(pt).ok_or("Sweep path_pts entry must be [x, y, z]")?);
             }
-            Ok(CadFeatureKind::Sweep {
-                profile_sketch_id: sketch_id_arg()?,
-                path_pts,
-                op,
-            })
+            Ok(CadFeatureKind::Sweep { profile_sketch_id: sketch_id_arg()?, path_pts, op })
         }
         "loft" => {
             check_feature_params("Loft", po, &["profiles"])?;
@@ -2099,11 +2523,7 @@ fn parse_feature_kind_for_part(
                 ],
                 _ => return Err("Box params.size must be a 3-element array [sx, sy, sz]".into()),
             };
-            Ok(CadFeatureKind::PrimitiveBox {
-                center: parse_vec3_opt(po, "center", [0.0; 3])?,
-                size,
-                op,
-            })
+            Ok(CadFeatureKind::PrimitiveBox { center: parse_vec3_opt(po, "center", [0.0; 3])?, size, op })
         }
         "cylinder" | "primitivecylinder" => {
             check_feature_params("Cylinder", po, &["center", "axis", "radius", "height", "segments"])?;
@@ -2201,10 +2621,7 @@ fn parse_feature_kind_for_part(
                 _ => return Err(format!("unknown bool_op '{bop_s}'; use Union, Subtract, or Intersect")),
             };
             let target_p = bool_target_part.ok_or("Boolean missing target_part")?;
-            Ok(CadFeatureKind::Boolean {
-                op: bop,
-                target: BooleanTarget::Part(Box::new(target_p)),
-            })
+            Ok(CadFeatureKind::Boolean { op: bop, target: BooleanTarget::Part(Box::new(target_p)) })
         }
         other => Err(format!(
             "unknown CAD feature kind '{other}'; valid: Extrude, Revolve, Sweep, Loft, Box, Cylinder, Sphere, Cone, Shell, Fillet, Chamfer, LinearPattern, CircularPattern, Mirror, Hole, Boolean"
@@ -2249,24 +2666,25 @@ pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, Stri
             part.add_param(CadParam::new(k.clone(), val, "m"));
         }
     }
-    let known_params: BTreeMap<String, f64> =
-        part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
+    let known_params: BTreeMap<String, f64> = part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
 
-    let fidx = part
-        .features
-        .iter()
-        .position(|f| f.id == feat_id)
-        .ok_or_else(|| {
-            let ids: Vec<String> = part.features.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
-            format!(
-                "part '{part_id}' has no feature #{feat_id}; features: {}",
-                if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
-            )
-        })?;
+    let fidx = part.features.iter().position(|f| f.id == feat_id).ok_or_else(|| {
+        let ids: Vec<String> = part.features.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
+        format!(
+            "part '{part_id}' has no feature #{feat_id}; features: {}",
+            if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
+        )
+    })?;
 
     if let Some(kstr) = kind_opt {
         let op = match s_arg(a, "op") {
-            None => if fidx == 0 { FeatureOp::NewBody } else { FeatureOp::Add },
+            None => {
+                if fidx == 0 {
+                    FeatureOp::NewBody
+                } else {
+                    FeatureOp::Add
+                }
+            }
             Some(s) => match norm(s).as_str() {
                 "add" | "union" => FeatureOp::Add,
                 "cut" | "subtract" => FeatureOp::Cut,
@@ -2279,8 +2697,8 @@ pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, Stri
         part.features[fidx].kind = new_kind;
     } else if !po.is_empty() {
         // Patch fields directly onto the existing CadFeatureKind variant JSON representation.
-        let mut kind_val = serde_json::to_value(&part.features[fidx].kind)
-            .map_err(|e| format!("serialize feature kind: {e}"))?;
+        let mut kind_val =
+            serde_json::to_value(&part.features[fidx].kind).map_err(|e| format!("serialize feature kind: {e}"))?;
         if let Some(outer) = kind_val.as_object_mut()
             && let Some((variant_name, inner)) = outer.iter_mut().next()
             && let Some(inner_obj) = inner.as_object_mut()
@@ -2289,7 +2707,12 @@ pub(super) fn cad_edit_feature(p: &mut Project, a: &Json) -> Result<String, Stri
             let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
             check_feature_params(variant_name, po, &allowed_refs)?;
             for (k, v) in po {
-                if inner_obj.get(k).is_some_and(|existing| existing.is_object() && (existing.get("Value").is_some() || existing.get("Param").is_some() || existing.get("Expr").is_some())) {
+                if inner_obj.get(k).is_some_and(|existing| {
+                    existing.is_object()
+                        && (existing.get("Value").is_some()
+                            || existing.get("Param").is_some()
+                            || existing.get("Expr").is_some())
+                }) {
                     let dv = parse_dim_value(v, &known_params)?;
                     inner_obj.insert(k.clone(), serde_json::to_value(dv).unwrap_or_else(|_| v.clone()));
                 } else {
@@ -2339,17 +2762,13 @@ pub(super) fn cad_delete_feature(p: &mut Project, a: &Json) -> Result<String, St
     let part = &mut p.assemblies[asm_idx].parts[part_idx];
     let part_id = part.id.clone();
 
-    let pos = part
-        .features
-        .iter()
-        .position(|f| f.id == feat_id)
-        .ok_or_else(|| {
-            let ids: Vec<String> = part.features.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
-            format!(
-                "part '{part_id}' has no feature #{feat_id}; features: {}",
-                if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
-            )
-        })?;
+    let pos = part.features.iter().position(|f| f.id == feat_id).ok_or_else(|| {
+        let ids: Vec<String> = part.features.iter().map(|f| format!("#{} ({})", f.id, f.name)).collect();
+        format!(
+            "part '{part_id}' has no feature #{feat_id}; features: {}",
+            if ids.is_empty() { "(none)".into() } else { ids.join(", ") }
+        )
+    })?;
     let removed = part.features.remove(pos);
     let eval_ok = evaluate_part(part, &BTreeMap::new()).ok();
     let out = json!({
@@ -2369,11 +2788,8 @@ pub(super) fn cad_set_instance_transform(p: &mut Project, a: &Json) -> Result<St
     let inst_q = s_arg(a, "instance").ok_or("missing 'instance'")?.trim();
     let asm = &mut p.assemblies[asm_idx];
     let asm_name = asm.name.clone();
-    let inst_idx = asm
-        .instances
-        .iter()
-        .position(|i| i.id == inst_q || i.name.eq_ignore_ascii_case(inst_q))
-        .ok_or_else(|| {
+    let inst_idx =
+        asm.instances.iter().position(|i| i.id == inst_q || i.name.eq_ignore_ascii_case(inst_q)).ok_or_else(|| {
             let avail: Vec<&str> = asm.instances.iter().map(|i| i.id.as_str()).collect();
             format!("assembly '{asm_name}' has no instance '{inst_q}' (instances: {})", avail.join(", "))
         })?;
@@ -2408,10 +2824,7 @@ pub(super) fn cad_set_instance_transform(p: &mut Project, a: &Json) -> Result<St
     };
 
     if relative {
-        let delta = Transform3D {
-            pos: pos_opt.unwrap_or([0.0; 3]),
-            quat: quat_opt.unwrap_or([1.0, 0.0, 0.0, 0.0]),
-        };
+        let delta = Transform3D { pos: pos_opt.unwrap_or([0.0; 3]), quat: quat_opt.unwrap_or([1.0, 0.0, 0.0, 0.0]) };
         inst.transform = inst.transform.compose(&delta);
     } else {
         if let Some(pos) = pos_opt {
@@ -2453,14 +2866,13 @@ pub(super) fn cad_set_physics_role(p: &mut Project, a: &Json) -> Result<String, 
             updated.push(inst.id.clone());
         }
     } else {
-        let inst_idx = asm
-            .instances
-            .iter()
-            .position(|i| i.id == inst_q || i.name.eq_ignore_ascii_case(inst_q))
-            .ok_or_else(|| {
-                let avail: Vec<&str> = asm.instances.iter().map(|i| i.id.as_str()).collect();
-                format!("assembly '{asm_name}' has no instance '{inst_q}' (instances: {})", avail.join(", "))
-            })?;
+        let inst_idx =
+            asm.instances.iter().position(|i| i.id == inst_q || i.name.eq_ignore_ascii_case(inst_q)).ok_or_else(
+                || {
+                    let avail: Vec<&str> = asm.instances.iter().map(|i| i.id.as_str()).collect();
+                    format!("assembly '{asm_name}' has no instance '{inst_q}' (instances: {})", avail.join(", "))
+                },
+            )?;
         let inst = &mut asm.instances[inst_idx];
         inst.physics_role = role;
         updated.push(inst.id.clone());
@@ -2552,11 +2964,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
         }
     }
     !crc
@@ -2574,11 +2982,8 @@ fn build_3mf_zip_bytes(model_xml: &[u8]) -> Result<Vec<u8>, String> {
   <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>"#;
 
-    let entries: &[(&str, &[u8])] = &[
-        ("[Content_Types].xml", content_types),
-        ("_rels/.rels", rels),
-        ("3D/3dmodel.model", model_xml),
-    ];
+    let entries: &[(&str, &[u8])] =
+        &[("[Content_Types].xml", content_types), ("_rels/.rels", rels), ("3D/3dmodel.model", model_xml)];
 
     let mut out = Vec::new();
     let mut cd: Vec<(String, u32, u32, u32, u32)> = Vec::new();
@@ -2650,7 +3055,8 @@ fn collect_world_mesh(
     if let Some(av) = asset_arg {
         let aid = super::geom_tools::find_geometry(p, av)?;
         let asset = p.geometry(aid).ok_or_else(|| format!("no geometry asset #{aid}"))?;
-        let prev = crate::geom::eval::eval_preview(asset, &crate::geom::eval::case_env(&p.cases, 0), Some(&p.geometries))?;
+        let prev =
+            crate::geom::eval::eval_preview(asset, &crate::geom::eval::case_env(&p.cases, 0), Some(&p.geometries))?;
         if prev.verts.is_empty() || prev.tris.is_empty() {
             return Err(format!("geometry asset #{} '{}' has no triangles to export", asset.id, asset.name));
         }
@@ -2722,12 +3128,7 @@ pub(super) fn cad_export(p: &Project, a: &Json) -> Result<String, String> {
     }
     let fmt = s_arg(a, "format")
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-        .unwrap_or_else(|| {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        });
+        .unwrap_or_else(|| path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase());
     let asm_opt = s_arg(a, "assembly");
     let asset_opt = arg(a, "asset").or_else(|| arg(a, "asset_id"));
     let part_filter = s_arg(a, "part");
@@ -2853,13 +3254,12 @@ pub(super) fn cad_export(p: &Project, a: &Json) -> Result<String, String> {
             let (src_name, xml) = if let Some(av) = asset_opt {
                 let aid = super::geom_tools::find_geometry(p, av)?;
                 let asset = p.geometry(aid).ok_or_else(|| format!("no geometry asset #{aid}"))?;
-                let prev = crate::geom::eval::eval_preview(asset, &crate::geom::eval::case_env(&p.cases, 0), Some(&p.geometries))?;
-                let solid = omp_cad::build_evaluated_solid(
-                    prev.verts,
-                    prev.tris,
-                    Vec::new(),
-                    0,
-                );
+                let prev = crate::geom::eval::eval_preview(
+                    asset,
+                    &crate::geom::eval::case_env(&p.cases, 0),
+                    Some(&p.geometries),
+                )?;
+                let solid = omp_cad::build_evaluated_solid(prev.verts, prev.tris, Vec::new(), 0);
                 let tmp = wrap_solid_as_assembly(&asset.name, solid, "geometry", true);
                 (asset.name.clone(), export_urdf(&tmp))
             } else {
@@ -2878,14 +3278,8 @@ pub(super) fn cad_export(p: &Project, a: &Json) -> Result<String, String> {
         }
         "usda" | "usd" => {
             let (src_name, parts, _) = collect_world_mesh(p, asm_opt, asset_opt, part_filter)?;
-            const PALETTE: [[u8; 3]; 6] = [
-                [110, 148, 186],
-                [176, 186, 196],
-                [196, 142, 92],
-                [92, 164, 152],
-                [154, 134, 178],
-                [196, 118, 108],
-            ];
+            const PALETTE: [[u8; 3]; 6] =
+                [[110, 148, 186], [176, 186, 196], [196, 142, 92], [92, 164, 152], [154, 134, 178], [196, 118, 108]];
             let colored: Vec<_> = parts
                 .into_iter()
                 .enumerate()
@@ -2912,9 +3306,7 @@ pub(super) fn cad_export(p: &Project, a: &Json) -> Result<String, String> {
             });
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         }
-        other => Err(format!(
-            "unsupported cad_export format '{other}'; valid: step, stl, 3mf, obj, urdf, usda"
-        )),
+        other => Err(format!("unsupported cad_export format '{other}'; valid: step, stl, 3mf, obj, urdf, usda")),
     }
 }
 
@@ -2932,9 +3324,8 @@ pub(super) fn cad_list_kit_assets(a: &Json) -> Result<String, String> {
 }
 
 pub(super) fn cad_insert_parametric_asset(p: &mut Project, a: &Json) -> Result<String, String> {
-    let asset_id = s_arg(a, "asset_id")
-        .or_else(|| s_arg(a, "id"))
-        .ok_or_else(|| "missing required 'asset_id'".to_string())?;
+    let asset_id =
+        s_arg(a, "asset_id").or_else(|| s_arg(a, "id")).ok_or_else(|| "missing required 'asset_id'".to_string())?;
     let preset = match s_arg(a, "preset") {
         Some(s) => omp_cad::SizePreset::parse(s)?,
         None => omp_cad::SizePreset::Default,
@@ -2949,20 +3340,15 @@ pub(super) fn cad_insert_parametric_asset(p: &mut Project, a: &Json) -> Result<S
             }
         }
     }
-    let pos = if let Some(v) = arg(a, "pos") {
-        params::vec3_of(v).ok_or("'pos' must be [x, y, z] [m]")?
-    } else {
-        [0.0; 3]
-    };
+    let pos =
+        if let Some(v) = arg(a, "pos") { params::vec3_of(v).ok_or("'pos' must be [x, y, z] [m]")? } else { [0.0; 3] };
     let rot_deg = if let Some(v) = arg(a, "rot_deg") {
         params::vec3_of(v).ok_or("'rot_deg' must be [rx, ry, rz] [deg]")?
     } else {
         [0.0; 3]
     };
-    let pose = Transform3D::from_pos_rpy(
-        pos,
-        [rot_deg[0].to_radians(), rot_deg[1].to_radians(), rot_deg[2].to_radians()],
-    );
+    let pose =
+        Transform3D::from_pos_rpy(pos, [rot_deg[0].to_radians(), rot_deg[1].to_radians(), rot_deg[2].to_radians()]);
 
     let (mut asm, meta) = crate::geom::asset_kit::build_kit_asset(asset_id, preset, &overrides, pose)?;
     let desired_name = s_arg(a, "name").unwrap_or(&asm.name);
@@ -2970,16 +3356,9 @@ pub(super) fn cad_insert_parametric_asset(p: &mut Project, a: &Json) -> Result<S
 
     let run_verify = b_arg(a, "verify")?.unwrap_or(true);
     let include_md = b_arg(a, "include_hookup_markdown")?.unwrap_or(false);
-    let report = if run_verify || include_md {
-        Some(omp_cad::verify_asset_physics_report(&asm, &meta))
-    } else {
-        None
-    };
-    let hookup_md = if include_md {
-        report.as_ref().map(|r| omp_cad::generate_hookup_markdown(&meta, r))
-    } else {
-        None
-    };
+    let report = if run_verify || include_md { Some(omp_cad::verify_asset_physics_report(&asm, &meta)) } else { None };
+    let hookup_md =
+        if include_md { report.as_ref().map(|r| omp_cad::generate_hookup_markdown(&meta, r)) } else { None };
 
     let asm_name = asm.name.clone();
     let part_count = asm.parts.len();
@@ -3080,18 +3459,20 @@ pub(super) fn cad_asset_physics_report(p: &Project, a: &Json) -> Result<String, 
         let meta: omp_cad::SimReadyMetadata = match arg(a, "metadata") {
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("invalid metadata: {e}"))?,
             None => {
-                crate::geom::asset_kit::build_kit_asset(&asm.name, omp_cad::SizePreset::Default, &BTreeMap::new(), Transform3D::identity())?.1
+                crate::geom::asset_kit::build_kit_asset(
+                    &asm.name,
+                    omp_cad::SizePreset::Default,
+                    &BTreeMap::new(),
+                    Transform3D::identity(),
+                )?
+                .1
             }
         };
         (asm, meta)
     };
 
     let report = omp_cad::verify_asset_physics_report(&asm, &meta);
-    let hookup_md = if include_md {
-        Some(omp_cad::generate_hookup_markdown(&meta, &report))
-    } else {
-        None
-    };
+    let hookup_md = if include_md { Some(omp_cad::generate_hookup_markdown(&meta, &report)) } else { None };
 
     let out = json!({
         "report": report,
@@ -3103,18 +3484,11 @@ pub(super) fn cad_asset_physics_report(p: &Project, a: &Json) -> Result<String, 
 pub(super) fn cad_route_cable(p: &mut Project, a: &Json) -> Result<String, String> {
     let idx = find_assembly_idx(p, s_arg(a, "assembly"))?;
     let name = s_arg(a, "name").unwrap_or("routed_cable").to_string();
-    let start_pos = arg(a, "start_pos")
-        .and_then(params::vec3_of)
-        .ok_or("missing or invalid 'start_pos' [x, y, z] [m]")?;
-    let start_dir = arg(a, "start_dir")
-        .and_then(params::vec3_of)
-        .unwrap_or([1.0, 0.0, 0.0]);
-    let end_pos = arg(a, "end_pos")
-        .and_then(params::vec3_of)
-        .ok_or("missing or invalid 'end_pos' [x, y, z] [m]")?;
-    let end_dir = arg(a, "end_dir")
-        .and_then(params::vec3_of)
-        .unwrap_or([-1.0, 0.0, 0.0]);
+    let start_pos =
+        arg(a, "start_pos").and_then(params::vec3_of).ok_or("missing or invalid 'start_pos' [x, y, z] [m]")?;
+    let start_dir = arg(a, "start_dir").and_then(params::vec3_of).unwrap_or([1.0, 0.0, 0.0]);
+    let end_pos = arg(a, "end_pos").and_then(params::vec3_of).ok_or("missing or invalid 'end_pos' [x, y, z] [m]")?;
+    let end_dir = arg(a, "end_dir").and_then(params::vec3_of).unwrap_or([-1.0, 0.0, 0.0]);
     let diameter_m = f_arg(a, "diameter_m")?.unwrap_or(0.016);
     let min_bend_radius_m = f_arg(a, "min_bend_radius_m")?.unwrap_or(0.060);
     let clearance_m = f_arg(a, "clearance_m")?.unwrap_or(0.010);

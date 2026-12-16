@@ -17,9 +17,9 @@ use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, pos2, vec2};
 use egui::text::{LayoutJob, TextFormat};
 use omp::model::{Component, Project, Value};
 use omp::scripts::{
-    InlineScriptSite, ScriptAsset, ScriptLang, centralize_all_inline_scripts,
-    centralize_inline_script, find_script, inline_script_sites, make_script_ref, rename_script,
-    script_field_lang, script_ref, script_usage, unique_script_name,
+    InlineScriptSite, ScriptAsset, ScriptLang, centralize_all_inline_scripts, centralize_inline_script, find_script,
+    inline_script_sites, make_script_ref, rename_script, script_field_lang, script_ref, script_usage,
+    unique_script_name,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -218,9 +218,7 @@ fn build_usage_map(project: &Project) -> HashMap<String, Vec<String>> {
             if let Value::Text(s) = v
                 && let Some(name) = script_ref(s)
             {
-                map.entry(name.to_ascii_lowercase())
-                    .or_default()
-                    .push(format!("{}.{k}", c.name));
+                map.entry(name.to_ascii_lowercase()).or_default().push(format!("{}.{k}", c.name));
             }
         }
     }
@@ -230,9 +228,7 @@ fn build_usage_map(project: &Project) -> HashMap<String, Vec<String>> {
                 if let Value::Text(s) = v
                     && let Some(name) = script_ref(s)
                 {
-                    map.entry(name.to_ascii_lowercase())
-                        .or_default()
-                        .push(format!("{}/{}.{k}", sub.name, c.name));
+                    map.entry(name.to_ascii_lowercase()).or_default().push(format!("{}/{}.{k}", sub.name, c.name));
                 }
             }
         }
@@ -306,13 +302,9 @@ fn window_body(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) 
         st.selected = Selection::None;
     }
 
-    egui::Panel::left("code_editor_list")
-        .default_size(260.0)
-        .min_size(210.0)
-        .resizable(true)
-        .show(ui, |ui| {
-            changed |= list_panel(ui, st, project);
-        });
+    egui::Panel::left("code_editor_list").default_size(260.0).min_size(210.0).resizable(true).show(ui, |ui| {
+        changed |= list_panel(ui, st, project);
+    });
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 0, top: 0, bottom: 0 }))
@@ -345,18 +337,9 @@ fn lang_badge_colors(lang: ScriptLang, dark: bool) -> (Color32, Color32) {
 
 fn lang_badge(ui: &mut egui::Ui, lang: ScriptLang, dark: bool) {
     let (bg, fg) = lang_badge_colors(lang, dark);
-    egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(theme::R_SM)
-        .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(lang.short())
-                    .font(FontId::monospace(10.5))
-                    .strong()
-                    .color(fg),
-            );
-        });
+    egui::Frame::NONE.fill(bg).corner_radius(theme::R_SM).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
+        ui.label(RichText::new(lang.short()).font(FontId::monospace(10.5)).strong().color(fg));
+    });
 }
 
 // ------------------------------------------------------------------------ left list panel
@@ -386,11 +369,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
             (ScriptLang::StateMachine, "+ FSM"),
             (ScriptLang::PlainText, "+ Text"),
         ] {
-            if ui
-                .small_button(btn_label)
-                .on_hover_text(format!("New {}", lang.label()))
-                .clicked()
-            {
+            if ui.small_button(btn_label).on_hover_text(format!("New {}", lang.label())).clicked() {
                 let name = unique_script_name(&project.scripts, default_stem(lang));
                 project.scripts.push(ScriptAsset::new(name, lang, lang.default_source()));
                 st.selected = Selection::Asset(project.scripts.len() - 1);
@@ -415,13 +394,12 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
                 Ok(text) => {
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     let lang = ScriptLang::from_extension(ext);
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "imported".into());
+                    let stem =
+                        path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
                     let name = unique_script_name(&project.scripts, &stem);
                     let mut asset = ScriptAsset::new(name.clone(), lang, text);
-                    asset.description = format!("Imported from {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+                    asset.description =
+                        format!("Imported from {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
                     project.scripts.push(asset);
                     st.selected = Selection::Asset(project.scripts.len() - 1);
                     st.name_for = None;
@@ -441,10 +419,8 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
     ui.separator();
 
     let q = st.filter.trim().to_lowercase();
-    let usage_counts: HashMap<String, usize> = cached_usage_map(st, project)
-        .iter()
-        .map(|(k, v)| (k.clone(), v.len()))
-        .collect();
+    let usage_counts: HashMap<String, usize> =
+        cached_usage_map(st, project).iter().map(|(k, v)| (k.clone(), v.len())).collect();
     let mut inline_sites = inline_script_sites(project);
     inline_sites.sort_by(|a, b| {
         a.comp_name
@@ -579,19 +555,12 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
             viewkit::status_banner(
                 ui,
                 viewkit::Severity::Warn,
-                &format!(
-                    "'{}' is referenced by {}. Delete anyway?",
-                    project.scripts[ci].name,
-                    refs.join(", ")
-                ),
+                &format!("'{}' is referenced by {}. Delete anyway?", project.scripts[ci].name, refs.join(", ")),
             );
             ui.horizontal_wrapped(|ui| {
                 let err_bg = theme::solid_error_bg(dark);
                 if ui
-                    .add(
-                        egui::Button::new(RichText::new("Confirm delete").color(theme::on_solid(err_bg)))
-                            .fill(err_bg),
-                    )
+                    .add(egui::Button::new(RichText::new("Confirm delete").color(theme::on_solid(err_bg))).fill(err_bg))
                     .clicked()
                 {
                     remove = Some(ci);
@@ -706,18 +675,14 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project)
             false
         }
         Selection::Inline { comp_id, key } => {
-            let site = inline_script_sites(project)
-                .into_iter()
-                .find(|s| s.comp_id == comp_id && s.key == key);
+            let site = inline_script_sites(project).into_iter().find(|s| s.comp_id == comp_id && s.key == key);
             let Some(site) = site else {
                 st.selected = Selection::None;
                 return false;
             };
             inline_preview_panel(ui, st, project, &site, dark)
         }
-        Selection::Asset(si) if si < project.scripts.len() => {
-            asset_editor_panel(ui, st, project, si, dark)
-        }
+        Selection::Asset(si) if si < project.scripts.len() => asset_editor_panel(ui, st, project, si, dark),
         Selection::Asset(_) => {
             st.selected = Selection::None;
             false
@@ -737,28 +702,16 @@ fn inline_preview_panel(
 
     ui.horizontal_wrapped(|ui| {
         lang_badge(ui, site.lang, dark);
-        ui.label(
-            RichText::new(format!("{} · {}", site.comp_name, site.label)).strong(),
-        );
-        ui.label(
-            RichText::new(format!("({}.{})", site.comp_kind, site.key))
-                .small()
-                .monospace()
-                .weak(),
-        );
+        ui.label(RichText::new(format!("{} · {}", site.comp_name, site.label)).strong());
+        ui.label(RichText::new(format!("({}.{})", site.comp_kind, site.key)).small().monospace().weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let accent_bg = theme::solid_accent_bg(dark);
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new("Centralize into PLC/Code…")
-                            .color(theme::on_solid(accent_bg)),
-                    )
-                    .fill(accent_bg),
+                    egui::Button::new(RichText::new("Centralize into PLC/Code…").color(theme::on_solid(accent_bg)))
+                        .fill(accent_bg),
                 )
-                .on_hover_text(
-                    "Create a centralized ScriptAsset from this inline code and link the component",
-                )
+                .on_hover_text("Create a centralized ScriptAsset from this inline code and link the component")
                 .clicked()
             {
                 do_centralize = true;
@@ -808,13 +761,7 @@ fn inline_preview_panel(
     changed
 }
 
-fn asset_editor_panel(
-    ui: &mut egui::Ui,
-    st: &mut CodeEditorUi,
-    project: &mut Project,
-    si: usize,
-    dark: bool,
-) -> bool {
+fn asset_editor_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project, si: usize, dark: bool) -> bool {
     let mut changed = false;
 
     if st.name_for != Some(si) {
@@ -822,10 +769,8 @@ fn asset_editor_panel(
         st.name_for = Some(si);
     }
 
-    let used_by = cached_usage_map(st, project)
-        .get(&project.scripts[si].name.to_ascii_lowercase())
-        .cloned()
-        .unwrap_or_default();
+    let used_by =
+        cached_usage_map(st, project).get(&project.scripts[si].name.to_ascii_lowercase()).cloned().unwrap_or_default();
 
     // Row 1: Name, Language, Copy, Export
     let mut rename: Option<(String, String)> = None;
@@ -836,11 +781,7 @@ fn asset_editor_panel(
         let nb = st.name_buf.trim().to_string();
         let commit = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         if commit && nb != cur {
-            let taken = project
-                .scripts
-                .iter()
-                .enumerate()
-                .any(|(i, s)| i != si && s.name.eq_ignore_ascii_case(&nb));
+            let taken = project.scripts.iter().enumerate().any(|(i, s)| i != si && s.name.eq_ignore_ascii_case(&nb));
             if nb.is_empty() || taken {
                 st.set_err(format!("Name '{nb}' is empty or already used"));
                 st.name_buf = cur;
@@ -974,11 +915,7 @@ fn syntax_status_bar(
         .show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 2.0).max(0.0));
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("{lines} lines · {chars} chars · {}", lang.label()))
-                        .small()
-                        .weak(),
-                );
+                ui.label(RichText::new(format!("{lines} lines · {chars} chars · {}", lang.label())).small().weak());
                 ui.label(RichText::new("│").small().weak());
 
                 let col = match diag.kind {
@@ -1036,11 +973,9 @@ fn code_editor_widget<T: egui::TextBuffer>(
         .corner_radius(theme::R_SM)
         .show(ui, |ui| {
             let min_h = ui.available_height().max(200.0);
-            egui::ScrollArea::vertical()
-                .id_salt(scroll_salt)
-                .auto_shrink([false, false])
-                .max_height(min_h)
-                .show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(scroll_salt).auto_shrink([false, false]).max_height(min_h).show(
+                ui,
+                |ui| {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
 
@@ -1088,12 +1023,7 @@ fn code_editor_widget<T: egui::TextBuffer>(
 
                         let active_line = if out.response.has_focus() {
                             out.cursor_range.map(|cr| {
-                                buf.as_str()
-                                    .chars()
-                                    .take(cr.primary.index.into())
-                                    .filter(|&c| c == '\n')
-                                    .count()
-                                    + 1
+                                buf.as_str().chars().take(cr.primary.index.into()).filter(|&c| c == '\n').count() + 1
                             })
                         } else {
                             None
@@ -1131,7 +1061,8 @@ fn code_editor_widget<T: egui::TextBuffer>(
                             }
                         }
                     });
-                });
+                },
+            );
         });
 
     changed
@@ -1145,7 +1076,6 @@ fn code_editor_widget<T: egui::TextBuffer>(
 /// Otherwise draws a script selector dropdown (`(inline text)`, matching-language scripts, other
 /// scripts, `New script…`, and `Centralize inline text…` when non-empty inline text is present)
 /// paired with an `Edit…` / `PLC/Code…` button and either a linked preview or inline editor.
-#[allow(clippy::too_many_arguments)]
 pub fn script_field(
     ui: &mut egui::Ui,
     id: &str,
@@ -1181,110 +1111,75 @@ pub fn script_field(
                 (None, None) => "(inline text)".to_string(),
             };
             let w = (ui.available_width() - 78.0).clamp(90.0, 200.0);
-            egui::ComboBox::from_id_salt(format!("{id}_script"))
-                .selected_text(shown)
-                .width(w)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(linked.is_none(), "(inline text)")
-                        .on_hover_text("Store editable text directly on this component")
-                        .clicked()
-                        && linked.is_some()
-                    {
-                        let copied = linked_asset.map(|a| a.source.clone()).unwrap_or_default();
-                        *val = Value::Text(copied);
+            egui::ComboBox::from_id_salt(format!("{id}_script")).selected_text(shown).width(w).show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(linked.is_none(), "(inline text)")
+                    .on_hover_text("Store editable text directly on this component")
+                    .clicked()
+                    && linked.is_some()
+                {
+                    let copied = linked_asset.map(|a| a.source.clone()).unwrap_or_default();
+                    *val = Value::Text(copied);
+                    changed = true;
+                }
+
+                let mut matching: Vec<&ScriptAsset> = project.scripts.iter().filter(|s| s.lang == lang).collect();
+                matching.sort_by_key(|s| s.name.to_lowercase());
+
+                let mut others: Vec<&ScriptAsset> = project.scripts.iter().filter(|s| s.lang != lang).collect();
+                others.sort_by_key(|s| s.name.to_lowercase());
+
+                if matching.is_empty() && others.is_empty() {
+                    ui.label(RichText::new("No scripts in PLC/Code yet").small().weak());
+                }
+
+                for s in matching {
+                    let is_sel = linked.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
+                    let item_txt = format!("{}  [{} · {}L]", s.name, s.lang.short(), line_count(&s.source));
+                    if ui.selectable_label(is_sel, item_txt).clicked() {
+                        *val = Value::Text(make_script_ref(&s.name));
                         changed = true;
                     }
+                }
 
-                    let mut matching: Vec<&ScriptAsset> = project
-                        .scripts
-                        .iter()
-                        .filter(|s| s.lang == lang)
-                        .collect();
-                    matching.sort_by_key(|s| s.name.to_lowercase());
-
-                    let mut others: Vec<&ScriptAsset> = project
-                        .scripts
-                        .iter()
-                        .filter(|s| s.lang != lang)
-                        .collect();
-                    others.sort_by_key(|s| s.name.to_lowercase());
-
-                    if matching.is_empty() && others.is_empty() {
-                        ui.label(RichText::new("No scripts in PLC/Code yet").small().weak());
-                    }
-
-                    for s in matching {
-                        let is_sel = linked
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
-                        let item_txt = format!(
-                            "{}  [{} · {}L]",
-                            s.name,
-                            s.lang.short(),
-                            line_count(&s.source)
-                        );
+                if !others.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Other languages").small().weak());
+                    for s in others {
+                        let is_sel = linked.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
+                        let item_txt = format!("{}  [{} · {}L]", s.name, s.lang.short(), line_count(&s.source));
                         if ui.selectable_label(is_sel, item_txt).clicked() {
                             *val = Value::Text(make_script_ref(&s.name));
                             changed = true;
                         }
                     }
+                }
 
-                    if !others.is_empty() {
-                        ui.separator();
-                        ui.label(RichText::new("Other languages").small().weak());
-                        for s in others {
-                            let is_sel = linked
-                                .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&s.name));
-                            let item_txt = format!(
-                                "{}  [{} · {}L]",
-                                s.name,
-                                s.lang.short(),
-                                line_count(&s.source)
-                            );
-                            if ui.selectable_label(is_sel, item_txt).clicked() {
-                                *val = Value::Text(make_script_ref(&s.name));
-                                changed = true;
-                            }
-                        }
-                    }
-
-                    ui.separator();
-                    if ui
-                        .button("New script…")
-                        .on_hover_text("Create a new script in PLC/Code and link this parameter")
-                        .clicked()
-                    {
-                        create_new = Some(None);
-                        ui.close();
-                    }
-                    if inline_non_empty
-                        && ui
-                            .button("Centralize inline text…")
-                            .on_hover_text(
-                                "Move the current inline text into PLC/Code and link this parameter",
-                            )
-                            .clicked()
-                    {
-                        create_new = Some(Some(raw_text.clone()));
-                        ui.close();
-                    }
-                });
-
-            if linked_asset.is_some() {
+                ui.separator();
                 if ui
-                    .small_button("Edit…")
-                    .on_hover_text("Open this script in the PLC / Code editor")
+                    .button("New script…")
+                    .on_hover_text("Create a new script in PLC/Code and link this parameter")
                     .clicked()
                 {
+                    create_new = Some(None);
+                    ui.close();
+                }
+                if inline_non_empty
+                    && ui
+                        .button("Centralize inline text…")
+                        .on_hover_text("Move the current inline text into PLC/Code and link this parameter")
+                        .clicked()
+                {
+                    create_new = Some(Some(raw_text.clone()));
+                    ui.close();
+                }
+            });
+
+            if linked_asset.is_some() {
+                if ui.small_button("Edit…").on_hover_text("Open this script in the PLC / Code editor").clicked() {
                     open_editor = Some(linked.clone());
                 }
-            } else if ui
-                .small_button("PLC/Code…")
-                .on_hover_text("Open the PLC / Code editor window")
-                .clicked()
-            {
+            } else if ui.small_button("PLC/Code…").on_hover_text("Open the PLC / Code editor window").clicked() {
                 open_editor = Some(None);
             }
         });
@@ -1340,10 +1235,7 @@ pub fn script_field(
                 .weak(),
             );
         } else if let Some(ref_name) = &cur_linked {
-            ui.colored_label(
-                theme::warn(dark),
-                format!("script '{ref_name}' not found in PLC/Code"),
-            );
+            ui.colored_label(theme::warn(dark), format!("script '{ref_name}' not found in PLC/Code"));
         } else {
             let use_multiline = match &*val {
                 Value::Text(s) => (comp_kind == "ctl_plc" && key == "program") || s.contains('\n'),
@@ -1352,36 +1244,27 @@ pub fn script_field(
             if use_multiline && let Value::Text(s) = val {
                 let inline_font = FontId::monospace(theme::FONT_MIN);
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                    let job = build_highlight_job(
-                        buf.as_str(),
-                        lang,
-                        wrap,
-                        dark,
-                        &inline_font,
-                        ui.visuals().text_color(),
-                    );
+                    let job =
+                        build_highlight_job(buf.as_str(), lang, wrap, dark, &inline_font, ui.visuals().text_color());
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                egui::ScrollArea::vertical()
-                    .id_salt(format!("{id}_inline_script"))
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        let w = (ui.available_width() - 4.0).max(120.0);
-                        if ui
-                            .add(
-                                egui::TextEdit::multiline(s)
-                                    .code_editor()
-                                    .font(inline_font.clone())
-                                    .desired_rows(4)
-                                    .desired_width(w)
-                                    .lock_focus(true)
-                                    .layouter(&mut layouter),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
+                egui::ScrollArea::vertical().id_salt(format!("{id}_inline_script")).max_height(110.0).show(ui, |ui| {
+                    let w = (ui.available_width() - 4.0).max(120.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(s)
+                                .code_editor()
+                                .font(inline_font.clone())
+                                .desired_rows(4)
+                                .desired_width(w)
+                                .lock_focus(true)
+                                .layouter(&mut layouter),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
             } else {
                 changed |= plain(ui, val);
             }
@@ -1454,12 +1337,7 @@ fn check_syntax(lang: ScriptLang, src: &str) -> SyntaxDiag {
         }
         ScriptLang::Expression | ScriptLang::StateMachine => {
             if trimmed.is_empty() {
-                SyntaxDiag {
-                    kind: DiagKind::Info,
-                    summary: "Empty".into(),
-                    details: vec![],
-                    can_format_json: false,
-                }
+                SyntaxDiag { kind: DiagKind::Info, summary: "Empty".into(), details: vec![], can_format_json: false }
             } else {
                 check_delimiters_only(src, false)
             }
@@ -1485,25 +1363,19 @@ fn check_json_syntax(trimmed: &str) -> SyntaxDiag {
     match serde_json::from_str::<serde_json::Value>(trimmed) {
         Ok(v) => {
             let detail = match &v {
-                serde_json::Value::Array(a) => format!("Valid JSON ({} item{})", a.len(), if a.len() == 1 { "" } else { "s" }),
-                serde_json::Value::Object(m) => format!("Valid JSON ({} key{})", m.len(), if m.len() == 1 { "" } else { "s" }),
+                serde_json::Value::Array(a) => {
+                    format!("Valid JSON ({} item{})", a.len(), if a.len() == 1 { "" } else { "s" })
+                }
+                serde_json::Value::Object(m) => {
+                    format!("Valid JSON ({} key{})", m.len(), if m.len() == 1 { "" } else { "s" })
+                }
                 _ => "Valid JSON".to_string(),
             };
-            SyntaxDiag {
-                kind: DiagKind::Ok,
-                summary: detail,
-                details: vec![],
-                can_format_json: true,
-            }
+            SyntaxDiag { kind: DiagKind::Ok, summary: detail, details: vec![], can_format_json: true }
         }
         Err(e) => {
             let msg = format!("JSON error: {e}");
-            SyntaxDiag {
-                kind: DiagKind::Error,
-                summary: msg.clone(),
-                details: vec![msg],
-                can_format_json: false,
-            }
+            SyntaxDiag { kind: DiagKind::Error, summary: msg.clone(), details: vec![msg], can_format_json: false }
         }
     }
 }
@@ -1577,7 +1449,10 @@ fn check_delimiters_only(src: &str, iec_comments: bool) -> SyntaxDiag {
             match paren_stack.pop() {
                 Some((c, _)) if c == want => {}
                 Some((c, open_line)) => {
-                    warnings.push(format!("Mismatched '{}' on line {line} (expected closing for '{c}' from line {open_line})", b as char));
+                    warnings.push(format!(
+                        "Mismatched '{}' on line {line} (expected closing for '{c}' from line {open_line})",
+                        b as char
+                    ));
                 }
                 None => {
                     warnings.push(format!("Unmatched '{}' on line {line}", b as char));
@@ -1592,24 +1467,14 @@ fn check_delimiters_only(src: &str, iec_comments: bool) -> SyntaxDiag {
     }
 
     if warnings.is_empty() {
-        SyntaxDiag {
-            kind: DiagKind::Ok,
-            summary: "Syntax OK".into(),
-            details: vec![],
-            can_format_json: false,
-        }
+        SyntaxDiag { kind: DiagKind::Ok, summary: "Syntax OK".into(), details: vec![], can_format_json: false }
     } else {
         let summary = if warnings.len() == 1 {
             warnings[0].clone()
         } else {
             format!("{} (+{} more)", warnings[0], warnings.len() - 1)
         };
-        SyntaxDiag {
-            kind: DiagKind::Warn,
-            summary,
-            details: warnings,
-            can_format_json: false,
-        }
+        SyntaxDiag { kind: DiagKind::Warn, summary, details: warnings, can_format_json: false }
     }
 }
 
@@ -1713,10 +1578,8 @@ fn check_st_syntax(src: &str) -> SyntaxDiag {
             match paren_stack.pop() {
                 Some((c, _)) if c == want => {}
                 Some((c, open_line)) => {
-                    warnings.push(format!(
-                        "Mismatched '{}' on line {line} (open '{c}' on line {open_line})",
-                        b as char
-                    ));
+                    warnings
+                        .push(format!("Mismatched '{}' on line {line} (open '{c}' on line {open_line})", b as char));
                 }
                 None => warnings.push(format!("Unmatched '{}' on line {line}", b as char)),
             }
@@ -1753,7 +1616,9 @@ fn check_st_syntax(src: &str) -> SyntaxDiag {
                     "REPEAT" => block_stack.push(("REPEAT", line)),
                     "END_PROGRAM" => pop_st_block(&mut block_stack, "PROGRAM", "END_PROGRAM", line, &mut warnings),
                     "END_FUNCTION" => pop_st_block(&mut block_stack, "FUNCTION", "END_FUNCTION", line, &mut warnings),
-                    "END_FUNCTION_BLOCK" => pop_st_block(&mut block_stack, "FUNCTION_BLOCK", "END_FUNCTION_BLOCK", line, &mut warnings),
+                    "END_FUNCTION_BLOCK" => {
+                        pop_st_block(&mut block_stack, "FUNCTION_BLOCK", "END_FUNCTION_BLOCK", line, &mut warnings)
+                    }
                     "END_VAR" => pop_st_block(&mut block_stack, "VAR", "END_VAR", line, &mut warnings),
                     "END_IF" => pop_st_block(&mut block_stack, "IF", "END_IF", line, &mut warnings),
                     "END_CASE" => pop_st_block(&mut block_stack, "CASE", "END_CASE", line, &mut warnings),
@@ -1782,24 +1647,14 @@ fn check_st_syntax(src: &str) -> SyntaxDiag {
     }
 
     if warnings.is_empty() {
-        SyntaxDiag {
-            kind: DiagKind::Ok,
-            summary: "Syntax OK".into(),
-            details: vec![],
-            can_format_json: false,
-        }
+        SyntaxDiag { kind: DiagKind::Ok, summary: "Syntax OK".into(), details: vec![], can_format_json: false }
     } else {
         let summary = if warnings.len() == 1 {
             warnings[0].clone()
         } else {
             format!("{} (+{} more)", warnings[0], warnings.len() - 1)
         };
-        SyntaxDiag {
-            kind: DiagKind::Warn,
-            summary,
-            details: warnings,
-            can_format_json: false,
-        }
+        SyntaxDiag { kind: DiagKind::Warn, summary, details: warnings, can_format_json: false }
     }
 }
 
@@ -1813,9 +1668,7 @@ fn pop_st_block(
     if let Some(pos) = stack.iter().rposition(|(kw, _)| *kw == expected) {
         if pos + 1 < stack.len() {
             let (inner, inner_line) = stack[pos + 1];
-            warnings.push(format!(
-                "{closer} on line {line} before closing {inner} from line {inner_line}"
-            ));
+            warnings.push(format!("{closer} on line {line} before closing {inner} from line {inner_line}"));
         }
         stack.remove(pos);
     } else {
@@ -1890,12 +1743,7 @@ fn highlight_galley(
         Some(c) if c.lang == lang && c.len == len && c.hash == h => Arc::clone(&c.spans),
         _ => {
             let s = Arc::new(tokenize(src, lang));
-            *tok_cache = Some(TokCache {
-                lang,
-                len,
-                hash: h,
-                spans: Arc::clone(&s),
-            });
+            *tok_cache = Some(TokCache { lang, len, hash: h, spans: Arc::clone(&s) });
             s
         }
     };
@@ -1931,16 +1779,7 @@ fn spans_to_layout_job(
         }
         let color = tok_color(kind, dark, base);
         let italics = kind == TokKind::Comment;
-        job.append(
-            &src[a..b],
-            0.0,
-            TextFormat {
-                font_id: font.clone(),
-                color,
-                italics,
-                ..Default::default()
-            },
-        );
+        job.append(&src[a..b], 0.0, TextFormat { font_id: font.clone(), color, italics, ..Default::default() });
     }
     job
 }
@@ -1965,19 +1804,11 @@ fn tokenize(src: &str, lang: ScriptLang) -> Vec<(usize, usize, TokKind)> {
         ScriptLang::StructuredText => tokenize_st(src),
         ScriptLang::Ladder => {
             let t = src.trim_start();
-            if t.starts_with('{') || t.starts_with('[') {
-                tokenize_json(src)
-            } else {
-                tokenize_ladder(src)
-            }
+            if t.starts_with('{') || t.starts_with('[') { tokenize_json(src) } else { tokenize_ladder(src) }
         }
         ScriptLang::Sfc => {
             let t = src.trim_start();
-            if t.starts_with('{') || t.starts_with('[') {
-                tokenize_json(src)
-            } else {
-                tokenize_sfc(src)
-            }
+            if t.starts_with('{') || t.starts_with('[') { tokenize_json(src) } else { tokenize_sfc(src) }
         }
         ScriptLang::Json => tokenize_json(src),
         ScriptLang::Expression => tokenize_expr(src),
@@ -2069,9 +1900,7 @@ fn scan_time_literal(src: &str, i: usize) -> Option<usize> {
     };
     let bytes = src.as_bytes();
     let mut j = i + prefix_len;
-    while j < bytes.len()
-        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-'))
-    {
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-')) {
         j += 1;
     }
     Some(j)
@@ -2080,11 +1909,7 @@ fn scan_time_literal(src: &str, i: usize) -> Option<usize> {
 #[inline]
 fn next_char_end(src: &str, i: usize) -> usize {
     let b = src.as_bytes()[i];
-    if b < 0x80 {
-        i + 1
-    } else {
-        i + src[i..].chars().next().map_or(1, char::len_utf8)
-    }
+    if b < 0x80 { i + 1 } else { i + src[i..].chars().next().map_or(1, char::len_utf8) }
 }
 
 fn tokenize_st(src: &str) -> Vec<(usize, usize, TokKind)> {
@@ -2121,12 +1946,7 @@ fn tokenize_st(src: &str) -> Vec<(usize, usize, TokKind)> {
             }
             let kind = classify_st_word(&src[start..i]);
             push_span(&mut out, start, i, kind);
-        } else if i + 1 < bytes.len()
-            && matches!(
-                &bytes[i..i + 2],
-                b":=" | b"<=" | b">=" | b"<>" | b"=>" | b"**"
-            )
-        {
+        } else if i + 1 < bytes.len() && matches!(&bytes[i..i + 2], b":=" | b"<=" | b">=" | b"<>" | b"=>" | b"**") {
             push_span(&mut out, i, i + 2, TokKind::Operator);
             i += 2;
         } else if matches!(b, b'=' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/') {
@@ -2147,20 +1967,17 @@ fn tokenize_st(src: &str) -> Vec<(usize, usize, TokKind)> {
 fn classify_st_word(word: &str) -> TokKind {
     let up = word.to_ascii_uppercase();
     match up.as_str() {
-        "PROGRAM" | "END_PROGRAM" | "FUNCTION" | "END_FUNCTION" | "FUNCTION_BLOCK"
-        | "END_FUNCTION_BLOCK" | "VAR" | "VAR_INPUT" | "VAR_OUTPUT" | "VAR_IN_OUT"
-        | "VAR_TEMP" | "VAR_GLOBAL" | "VAR_EXTERNAL" | "CONSTANT" | "RETAIN" | "END_VAR"
-        | "TYPE" | "END_TYPE" | "STRUCT" | "END_STRUCT" | "ARRAY" | "IF" | "THEN" | "ELSIF"
-        | "ELSE" | "END_IF" | "CASE" | "OF" | "END_CASE" | "FOR" | "TO" | "BY" | "DO"
-        | "END_FOR" | "WHILE" | "END_WHILE" | "REPEAT" | "UNTIL" | "END_REPEAT" | "RETURN"
-        | "EXIT" | "CONTINUE" | "AND" | "OR" | "XOR" | "NOT" | "MOD" => TokKind::Keyword,
+        "PROGRAM" | "END_PROGRAM" | "FUNCTION" | "END_FUNCTION" | "FUNCTION_BLOCK" | "END_FUNCTION_BLOCK" | "VAR"
+        | "VAR_INPUT" | "VAR_OUTPUT" | "VAR_IN_OUT" | "VAR_TEMP" | "VAR_GLOBAL" | "VAR_EXTERNAL" | "CONSTANT"
+        | "RETAIN" | "END_VAR" | "TYPE" | "END_TYPE" | "STRUCT" | "END_STRUCT" | "ARRAY" | "IF" | "THEN" | "ELSIF"
+        | "ELSE" | "END_IF" | "CASE" | "OF" | "END_CASE" | "FOR" | "TO" | "BY" | "DO" | "END_FOR" | "WHILE"
+        | "END_WHILE" | "REPEAT" | "UNTIL" | "END_REPEAT" | "RETURN" | "EXIT" | "CONTINUE" | "AND" | "OR" | "XOR"
+        | "NOT" | "MOD" => TokKind::Keyword,
         "TRUE" | "FALSE" => TokKind::Bool,
-        "BOOL" | "SINT" | "USINT" | "INT" | "UINT" | "DINT" | "UDINT" | "LINT" | "ULINT"
-        | "REAL" | "LREAL" | "TIME" | "LTIME" | "DATE" | "STRING" | "WSTRING" | "BYTE"
-        | "WORD" | "DWORD" | "LWORD" => TokKind::Type,
-        "TON" | "TOF" | "TP" | "CTU" | "CTD" | "CTUD" | "R_TRIG" | "F_TRIG" | "SR" | "RS"
-        | "SAFETYRELAY" | "PID" | "RAMP" | "SEL" | "MUX" | "LIMIT" | "MIN" | "MAX" | "ABS"
-        | "SQRT" | "SIN" | "COS" | "TAN" => TokKind::Builtin,
+        "BOOL" | "SINT" | "USINT" | "INT" | "UINT" | "DINT" | "UDINT" | "LINT" | "ULINT" | "REAL" | "LREAL"
+        | "TIME" | "LTIME" | "DATE" | "STRING" | "WSTRING" | "BYTE" | "WORD" | "DWORD" | "LWORD" => TokKind::Type,
+        "TON" | "TOF" | "TP" | "CTU" | "CTD" | "CTUD" | "R_TRIG" | "F_TRIG" | "SR" | "RS" | "SAFETYRELAY" | "PID"
+        | "RAMP" | "SEL" | "MUX" | "LIMIT" | "MIN" | "MAX" | "ABS" | "SQRT" | "SIN" | "COS" | "TAN" => TokKind::Builtin,
         _ => TokKind::Plain,
     }
 }
@@ -2199,10 +2016,11 @@ fn tokenize_ladder(src: &str) -> Vec<(usize, usize, TokKind)> {
             }
             let up = src[start..i].to_ascii_uppercase();
             let kind = match up.as_str() {
-                "RUNG" | "NETWORK" | "END_NETWORK" | "AND" | "OR" | "NOT" | "XOR" | "SET"
-                | "RESET" | "JMP" | "RET" => TokKind::Keyword,
-                "TON" | "TOF" | "TP" | "CTU" | "CTD" | "CTUD" | "SR" | "RS" | "R_TRIG"
-                | "F_TRIG" | "PID" | "SAFETYRELAY" | "RAMP" => TokKind::Builtin,
+                "RUNG" | "NETWORK" | "END_NETWORK" | "AND" | "OR" | "NOT" | "XOR" | "SET" | "RESET" | "JMP" | "RET" => {
+                    TokKind::Keyword
+                }
+                "TON" | "TOF" | "TP" | "CTU" | "CTD" | "CTUD" | "SR" | "RS" | "R_TRIG" | "F_TRIG" | "PID"
+                | "SAFETYRELAY" | "RAMP" => TokKind::Builtin,
                 "TRUE" | "FALSE" => TokKind::Bool,
                 _ => TokKind::Plain,
             };
@@ -2260,9 +2078,9 @@ fn tokenize_sfc(src: &str) -> Vec<(usize, usize, TokKind)> {
             let raw = &src[start..i];
             let up = raw.to_ascii_uppercase();
             let kind = match up.as_str() {
-                "STEP" | "INITIAL" | "INITIAL_STEP" | "END_STEP" | "TRANS" | "TRANSITION"
-                | "FROM" | "TO" | "END_TRANSITION" | "ACTION" | "END_ACTION" | "WHEN" | "DO"
-                | "AND" | "OR" | "NOT" | "SFC" | "END_SFC" => TokKind::Keyword,
+                "STEP" | "INITIAL" | "INITIAL_STEP" | "END_STEP" | "TRANS" | "TRANSITION" | "FROM" | "TO"
+                | "END_TRANSITION" | "ACTION" | "END_ACTION" | "WHEN" | "DO" | "AND" | "OR" | "NOT" | "SFC"
+                | "END_SFC" => TokKind::Keyword,
                 "TRUE" | "FALSE" => TokKind::Bool,
                 "TON" | "TOF" | "TP" | "CTU" | "CTD" => TokKind::Builtin,
                 _ if matches!(raw, "N" | "R" | "S" | "L" | "D" | "P" | "P0" | "P1" | "SD" | "DS" | "SL") => {
@@ -2302,20 +2120,14 @@ fn tokenize_json(src: &str) -> Vec<(usize, usize, TokKind)> {
             while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                 k += 1;
             }
-            let kind = if k < bytes.len() && bytes[k] == b':' {
-                TokKind::Key
-            } else {
-                TokKind::String
-            };
+            let kind = if k < bytes.len() && bytes[k] == b':' { TokKind::Key } else { TokKind::String };
             push_span(&mut out, i, end, kind);
             i = end;
         } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             let end = scan_line_comment(bytes, i);
             push_span(&mut out, i, end, TokKind::Comment);
             i = end;
-        } else if b.is_ascii_digit()
-            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
-        {
+        } else if b.is_ascii_digit() || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) {
             let start = i;
             if b == b'-' {
                 i += 1;
@@ -2365,9 +2177,7 @@ fn tokenize_expr(src: &str) -> Vec<(usize, usize, TokKind)> {
             let end = scan_string(bytes, i, false);
             push_span(&mut out, i, end, TokKind::String);
             i = end;
-        } else if b.is_ascii_digit()
-            || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
-        {
+        } else if b.is_ascii_digit() || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) {
             let start = i;
             if b == b'.' {
                 i += 1;
@@ -2383,22 +2193,19 @@ fn tokenize_expr(src: &str) -> Vec<(usize, usize, TokKind)> {
             }
             let low = src[start..i].to_ascii_lowercase();
             let kind = match low.as_str() {
-                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh"
-                | "tanh" | "exp" | "ln" | "log" | "log10" | "sqrt" | "abs" | "floor" | "ceil"
-                | "round" | "sign" | "min" | "max" | "pow" | "hypot" | "clamp" | "step"
-                | "ramp" | "if" | "eq" | "ne" | "lt" | "gt" | "le" | "ge" | "table" | "mat"
-                | "grad" | "div" | "dot" | "curl" | "dx" | "dy" | "dz" | "dt" => TokKind::Builtin,
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "tanh" | "exp"
+                | "ln" | "log" | "log10" | "sqrt" | "abs" | "floor" | "ceil" | "round" | "sign" | "min" | "max"
+                | "pow" | "hypot" | "clamp" | "step" | "ramp" | "if" | "eq" | "ne" | "lt" | "gt" | "le" | "ge"
+                | "table" | "mat" | "grad" | "div" | "dot" | "curl" | "dx" | "dy" | "dz" | "dt" => TokKind::Builtin,
                 "pi" | "e" | "tau" | "true" | "false" => TokKind::Bool,
-                "x" | "y" | "z" | "t" | "u" | "u1" | "u2" | "u3" | "v" | "ux" | "uy" | "uz"
-                | "vx" | "vy" | "vz" => TokKind::Variable,
+                "x" | "y" | "z" | "t" | "u" | "u1" | "u2" | "u3" | "v" | "ux" | "uy" | "uz" | "vx" | "vy" | "vz" => {
+                    TokKind::Variable
+                }
                 _ => TokKind::Plain,
             };
             push_span(&mut out, start, i, kind);
         } else if i + 1 < bytes.len()
-            && matches!(
-                &bytes[i..i + 2],
-                b"<=" | b">=" | b"==" | b"!=" | b"<>" | b"&&" | b"||" | b":=" | b"**"
-            )
+            && matches!(&bytes[i..i + 2], b"<=" | b">=" | b"==" | b"!=" | b"<>" | b"&&" | b"||" | b":=" | b"**")
         {
             push_span(&mut out, i, i + 2, TokKind::Operator);
             i += 2;
@@ -2487,9 +2294,7 @@ fn tokenize_plain(src: &str) -> Vec<(usize, usize, TokKind)> {
             let end = scan_string(bytes, i, false);
             push_span(&mut out, i, end, TokKind::String);
             i = end;
-        } else if b.is_ascii_digit()
-            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
-        {
+        } else if b.is_ascii_digit() || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) {
             let start = i;
             if b == b'-' {
                 i += 1;

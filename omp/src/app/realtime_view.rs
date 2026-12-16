@@ -6,7 +6,7 @@ use super::icons::{self, ui as ic};
 use super::numfield;
 use super::theme;
 use super::view3d::{DrawOpts, Field, View3D};
-use super::viewkit::{self, fmt2, fmt_unit};
+use super::viewkit::{self, fmt_unit, fmt2};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use egui_plot::LineStyle;
 use omp::model::Project;
@@ -275,7 +275,11 @@ impl RealtimeView {
         self.abort_worker();
         let mut idle = true;
         if let Some(h) = self.handle.take() {
-            idle &= super::wait_worker(&h.rx, |e| matches!(e, RtEvent::Stopped(_) | RtEvent::Error(_)), Duration::from_secs(3));
+            idle &= super::wait_worker(
+                &h.rx,
+                |e| matches!(e, RtEvent::Stopped(_) | RtEvent::Error(_)),
+                Duration::from_secs(3),
+            );
         }
         idle
     }
@@ -477,7 +481,11 @@ impl RealtimeView {
             self.stream_error = Some("no live session to stream".into());
             return;
         };
-        let prefix = if self.stream_prefix.trim().is_empty() { "omp".to_string() } else { self.stream_prefix.trim().to_string() };
+        let prefix = if self.stream_prefix.trim().is_empty() {
+            "omp".to_string()
+        } else {
+            self.stream_prefix.trim().to_string()
+        };
         let topics = Topics::new(&prefix);
         let mut backends: Vec<Box<dyn Transport>> = Vec::new();
         for spec in self.stream_endpoints.lines().map(str::trim).filter(|s| !s.is_empty()) {
@@ -775,13 +783,9 @@ impl RealtimeView {
         if has_3d {
             // 3. Bottom Dynamic Live Outputs Drawer (resizable / collapsible)
             if self.show_plots {
-                egui::Panel::bottom("rt_plots")
-                    .default_size(220.0)
-                    .min_size(120.0)
-                    .resizable(true)
-                    .show(ui, |ui| {
-                        self.live_outputs_panel(ui, false);
-                    });
+                egui::Panel::bottom("rt_plots").default_size(220.0).min_size(120.0).resizable(true).show(ui, |ui| {
+                    self.live_outputs_panel(ui, false);
+                });
             }
 
             // 4. Center 3D Viewport + Game-Style HUD Overlay
@@ -1148,7 +1152,11 @@ impl RealtimeView {
         let is_high = slow || matches!(risk, Some(RtRisk::High | RtRisk::Unsupported));
         let accent = if is_high { theme::error(dark) } else { theme::warn(dark) };
         let bg = if dark {
-            if is_high { Color32::from_rgba_unmultiplied(120, 35, 30, 75) } else { Color32::from_rgba_unmultiplied(120, 85, 25, 75) }
+            if is_high {
+                Color32::from_rgba_unmultiplied(120, 35, 30, 75)
+            } else {
+                Color32::from_rgba_unmultiplied(120, 85, 25, 75)
+            }
         } else if is_high {
             Color32::from_rgba_unmultiplied(240, 195, 190, 140)
         } else {
@@ -1317,14 +1325,24 @@ impl RealtimeView {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("Gear:").small().weak());
                                         for (mode, lbl) in [(0, "D"), (1, "N"), (2, "R")] {
-                                            if ui.selectable_label(st.drive_mode == mode, RichText::new(lbl).strong()).clicked() {
+                                            if ui
+                                                .selectable_label(st.drive_mode == mode, RichText::new(lbl).strong())
+                                                .clicked()
+                                            {
                                                 st.drive_mode = mode;
                                                 send_rt(RtCmd::SetVehicleDriveMode { index: v.index, mode });
                                             }
                                         }
                                         ui.separator();
                                         let following = view3d.follow && view3d.track == Some(v.comp_id);
-                                        if ui.selectable_label(following, if following { "Follow" } else { "Free Orbit" }).on_hover_text("Toggle camera tracking on this vehicle").clicked() {
+                                        if ui
+                                            .selectable_label(
+                                                following,
+                                                if following { "Follow" } else { "Free Orbit" },
+                                            )
+                                            .on_hover_text("Toggle camera tracking on this vehicle")
+                                            .clicked()
+                                        {
                                             if following {
                                                 view3d.follow = false;
                                             } else {
@@ -1337,33 +1355,52 @@ impl RealtimeView {
                                     ui.add_space(4.0);
                                     ui.add_enabled_ui(st.manual, |ui| {
                                         let mut slider_changed = false;
-                                        egui::Grid::new(("rt_veh_sliders", vi)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                                            ui.label(RichText::new("Throttle").small());
-                                            if ui.add(egui::Slider::new(&mut st.throttle, 0.0..=1.0).max_decimals(2)).changed() {
-                                                st.kb_throttle = false;
-                                                slider_changed = true;
-                                            }
-                                            ui.end_row();
-                                            ui.label(RichText::new("Steering").small());
-                                            if ui.add(egui::Slider::new(&mut st.steering, -1.0..=1.0).max_decimals(2)).on_hover_text("+1 = Left, -1 = Right").changed() {
-                                                st.kb_steer = false;
-                                                slider_changed = true;
-                                            }
-                                            ui.end_row();
-                                            ui.label(RichText::new("Brake").small());
-                                            if ui.add(egui::Slider::new(&mut st.braking, 0.0..=1.0).max_decimals(2)).changed() {
-                                                st.kb_brake = false;
-                                                slider_changed = true;
-                                            }
-                                            ui.end_row();
-                                        });
+                                        egui::Grid::new(("rt_veh_sliders", vi))
+                                            .num_columns(2)
+                                            .spacing([8.0, 4.0])
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("Throttle").small());
+                                                if ui
+                                                    .add(egui::Slider::new(&mut st.throttle, 0.0..=1.0).max_decimals(2))
+                                                    .changed()
+                                                {
+                                                    st.kb_throttle = false;
+                                                    slider_changed = true;
+                                                }
+                                                ui.end_row();
+                                                ui.label(RichText::new("Steering").small());
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(&mut st.steering, -1.0..=1.0).max_decimals(2),
+                                                    )
+                                                    .on_hover_text("+1 = Left, -1 = Right")
+                                                    .changed()
+                                                {
+                                                    st.kb_steer = false;
+                                                    slider_changed = true;
+                                                }
+                                                ui.end_row();
+                                                ui.label(RichText::new("Brake").small());
+                                                if ui
+                                                    .add(egui::Slider::new(&mut st.braking, 0.0..=1.0).max_decimals(2))
+                                                    .changed()
+                                                {
+                                                    st.kb_brake = false;
+                                                    slider_changed = true;
+                                                }
+                                                ui.end_row();
+                                            });
                                         ui.horizontal_wrapped(|ui| {
                                             if ui.small_button("Center Steer").clicked() {
                                                 st.steering = 0.0;
                                                 st.kb_steer = false;
                                                 slider_changed = true;
                                             }
-                                            if ui.small_button("Release Pedals").on_hover_text("Release throttle and brake (X)").clicked() {
+                                            if ui
+                                                .small_button("Release Pedals")
+                                                .on_hover_text("Release throttle and brake (X)")
+                                                .clicked()
+                                            {
                                                 st.throttle = 0.0;
                                                 st.braking = 0.0;
                                                 st.kb_throttle = false;
@@ -1387,7 +1424,9 @@ impl RealtimeView {
                             ui.add_space(4.0);
                         }
 
-                        ui.label(RichText::new("WASD / Arrows: Drive · Space: Brake · P: Pause · R: Reset").small().weak());
+                        ui.label(
+                            RichText::new("WASD / Arrows: Drive · Space: Brake · P: Pause · R: Reset").small().weak(),
+                        );
                         if !controls.is_empty() {
                             ui.add_space(8.0);
                             ui.separator();
@@ -1402,7 +1441,9 @@ impl RealtimeView {
                             ui.label(RichText::new("Live Controls").strong());
                         });
                         if vehicles.is_empty() {
-                            ui.label(RichText::new("Use A/D or Left/Right to nudge the selected control.").small().weak());
+                            ui.label(
+                                RichText::new("Use A/D or Left/Right to nudge the selected control.").small().weak(),
+                            );
                         }
                         ui.add_space(4.0);
 
@@ -1417,7 +1458,13 @@ impl RealtimeView {
                                     ui.horizontal_wrapped(|ui| {
                                         if vehicles.is_empty() {
                                             let active = *active_control == ci;
-                                            if ui.selectable_label(active, RichText::new(format!("{}: {}", c.comp_name, c.label)).strong()).clicked() {
+                                            if ui
+                                                .selectable_label(
+                                                    active,
+                                                    RichText::new(format!("{}: {}", c.comp_name, c.label)).strong(),
+                                                )
+                                                .clicked()
+                                            {
                                                 *active_control = ci;
                                             }
                                         } else {
@@ -1425,8 +1472,15 @@ impl RealtimeView {
                                         }
                                         if is_switch {
                                             let on = cst.value >= 0.5;
-                                            let col = if on { theme::success(dark) } else { ui.visuals().weak_text_color() };
-                                            ui.label(RichText::new(if on { "ON" } else { "OFF" }).monospace().small().strong().color(col));
+                                            let col =
+                                                if on { theme::success(dark) } else { ui.visuals().weak_text_color() };
+                                            ui.label(
+                                                RichText::new(if on { "ON" } else { "OFF" })
+                                                    .monospace()
+                                                    .small()
+                                                    .strong()
+                                                    .color(col),
+                                            );
                                         } else {
                                             ui.label(RichText::new(fmt_unit(cst.value, &c.unit)).monospace().small());
                                         }
@@ -1439,7 +1493,11 @@ impl RealtimeView {
                                             }
                                             if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
                                                 cst.manual = false;
-                                                send_rt(RtCmd::SetControl { id: c.id, manual: false, value: cst.value });
+                                                send_rt(RtCmd::SetControl {
+                                                    id: c.id,
+                                                    manual: false,
+                                                    value: cst.value,
+                                                });
                                             }
                                             ui.separator();
                                             let is_on = cst.value >= 0.5;
@@ -1462,32 +1520,57 @@ impl RealtimeView {
                                             }
                                             if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
                                                 cst.manual = false;
-                                                send_rt(RtCmd::SetControl { id: c.id, manual: false, value: cst.value });
+                                                send_rt(RtCmd::SetControl {
+                                                    id: c.id,
+                                                    manual: false,
+                                                    value: cst.value,
+                                                });
                                             }
                                             if ui.small_button("0").on_hover_text("Set to zero").clicked() {
                                                 cst.value = 0.0_f64.clamp(cst.min, cst.max);
                                                 cst.manual = true;
                                                 send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
-                                            if cst.min == 0.0 && cst.max == 1.0 && ui.small_button("1").on_hover_text("Set to 1 (full / enabled)").clicked() {
+                                            if cst.min == 0.0
+                                                && cst.max == 1.0
+                                                && ui
+                                                    .small_button("1")
+                                                    .on_hover_text("Set to 1 (full / enabled)")
+                                                    .clicked()
+                                            {
                                                 cst.value = 1.0;
                                                 cst.manual = true;
                                                 send_rt(RtCmd::SetControl { id: c.id, manual: true, value: 1.0 });
                                             }
-                                            if ui.small_button("Reset").on_hover_text("Reset to initial value").clicked() {
+                                            if ui
+                                                .small_button("Reset")
+                                                .on_hover_text("Reset to initial value")
+                                                .clicked()
+                                            {
                                                 cst.value = c.initial;
                                                 cst.manual = true;
                                                 send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
-                                            ui.toggle_value(&mut cst.show_range, "±").on_hover_text("Edit slider min / max range");
+                                            ui.toggle_value(&mut cst.show_range, "±")
+                                                .on_hover_text("Edit slider min / max range");
                                         });
-                                        if ui.add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3)).changed() {
+                                        if ui
+                                            .add(egui::Slider::new(&mut cst.value, cst.min..=cst.max).max_decimals(3))
+                                            .changed()
+                                        {
                                             cst.manual = true;
                                             send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                         }
                                         if cst.show_range {
                                             let step = ((cst.max - cst.min).abs() * 0.01).max(0.01);
-                                            if numfield::bounded_range_pair(ui, &mut cst.min, &mut cst.max, f64::NEG_INFINITY, f64::INFINITY, step) {
+                                            if numfield::bounded_range_pair(
+                                                ui,
+                                                &mut cst.min,
+                                                &mut cst.max,
+                                                f64::NEG_INFINITY,
+                                                f64::INFINITY,
+                                                step,
+                                            ) {
                                                 cst.value = cst.value.clamp(cst.min, cst.max);
                                             }
                                         }
@@ -1550,7 +1633,8 @@ impl RealtimeView {
                             .show(ui, |ui| {
                                 for (idx, name, unit) in list {
                                     let mut checked = selected_channels.contains(&idx);
-                                    let lbl = if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") };
+                                    let lbl =
+                                        if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") };
                                     if ui.checkbox(&mut checked, lbl).changed() {
                                         if checked {
                                             selected_channels.push(idx);
@@ -1615,7 +1699,9 @@ impl RealtimeView {
                     icons::show(ui, ic::CHART, 16.0, accent);
                     ui.label(RichText::new(dom_lbl).strong().color(accent));
                     ui.separator();
-                    ui.label(RichText::new(format!("dt = {dt_str} · pace = {speed_str}/s · {ctrl_str}")).monospace().small());
+                    ui.label(
+                        RichText::new(format!("dt = {dt_str} · pace = {speed_str}/s · {ctrl_str}")).monospace().small(),
+                    );
                     ui.separator();
                     let tip = if n_ctrl > 0 {
                         "A/D or ←/→: nudge control · P: pause · R: reset"
@@ -1679,7 +1765,10 @@ impl RealtimeView {
                 self.history_cols.clear();
             }
             if interactive_plots
-                && ui.add(icons::button(ic::RESET, "Reset Zoom")).on_hover_text("Fit plot bounds to recorded history").clicked()
+                && ui
+                    .add(icons::button(ic::RESET, "Reset Zoom"))
+                    .on_hover_text("Fit plot bounds to recorded history")
+                    .clicked()
             {
                 reset_now = true;
             }
@@ -1691,7 +1780,11 @@ impl RealtimeView {
             }
             if !expanded {
                 ui.separator();
-                if ui.add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false)).on_hover_text("Hide live plots drawer").clicked() {
+                if ui
+                    .add(egui::Button::new(icons::atom(ic::CLOSE)).frame_when_inactive(false))
+                    .on_hover_text("Hide live plots drawer")
+                    .clicked()
+                {
                     self.show_plots = false;
                 }
             }
@@ -1718,7 +1811,10 @@ impl RealtimeView {
                                 .fill(theme::card_fill(dark, false))
                                 .stroke(Stroke::new(1.0, col.gamma_multiply(0.45)))
                                 .corner_radius(CornerRadius::same(theme::R_SM))
-                                .inner_margin(egui::Margin::symmetric(if expanded { 8 } else { 6 }, if expanded { 4 } else { 2 }))
+                                .inner_margin(egui::Margin::symmetric(
+                                    if expanded { 8 } else { 6 },
+                                    if expanded { 4 } else { 2 },
+                                ))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -1747,7 +1843,9 @@ impl RealtimeView {
                     ui.label(RichText::new(format!("P_loss = {}", fmt_unit(p_loss, "W"))).monospace().small());
                 }
                 if mt.max_em_force_or_torque > 1e-9 {
-                    ui.label(RichText::new(format!("F/T_em = {}", fmt2(mt.max_em_force_or_torque))).monospace().small());
+                    ui.label(
+                        RichText::new(format!("F/T_em = {}", fmt2(mt.max_em_force_or_torque))).monospace().small(),
+                    );
                 }
             });
             ui.add_space(2.0);
@@ -1802,7 +1900,9 @@ impl RealtimeView {
                             let pts = self
                                 .history_cols
                                 .get(&ch_idx)
-                                .map(|col| decimate_minmax_series(&self.history_time, col, t_min_filter, t_scale, plot_w_px))
+                                .map(|col| {
+                                    decimate_minmax_series(&self.history_time, col, t_min_filter, t_scale, plot_w_px)
+                                })
                                 .unwrap_or_default();
                             hv.line(pu, label, viewkit::pal_for(trace_i, dark), 1.8, LineStyle::Solid, unit, pts);
                         }
@@ -1830,11 +1930,8 @@ impl RealtimeView {
                 let mut hv = viewkit::Hover::begin(pu, None);
                 for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
                     let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
-                    let label = if unit.is_empty() {
-                        format!("{comp}: {name}")
-                    } else {
-                        format!("{comp}: {name} [{unit}]")
-                    };
+                    let label =
+                        if unit.is_empty() { format!("{comp}: {name}") } else { format!("{comp}: {name} [{unit}]") };
                     let pts = self
                         .history_cols
                         .get(&ch_idx)
@@ -1845,7 +1942,10 @@ impl RealtimeView {
                 hv
             });
             resp.inner.paint(ui, &resp.transform, "t", x_unit);
-            let single_u = unit_groups.first().filter(|_| unit_groups.len() == 1 && !unit_groups[0].0.is_empty()).map(|(u, _)| (u.as_str(), u.as_str()));
+            let single_u = unit_groups
+                .first()
+                .filter(|_| unit_groups.len() == 1 && !unit_groups[0].0.is_empty())
+                .map(|(u, _)| (u.as_str(), u.as_str()));
             viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("time", x_unit)), single_u);
         }
     }
@@ -1941,13 +2041,16 @@ impl RealtimeView {
         if (has_live_m3d || has_live_mag_ov)
             && let (Some(p), Some(pos)) = (ev.hover_point, ui.input(|i| i.pointer.hover_pos()))
             && vp_rect.contains(pos)
-            && let Some(text) = self.mag3d_overlay.readout(self.live_mag.as_ref(), self.live_mag_3d.as_ref(), 0, p, ui_time)
+            && let Some(text) =
+                self.mag3d_overlay.readout(self.live_mag.as_ref(), self.live_mag_3d.as_ref(), 0, p, ui_time)
         {
             super::viewkit::tip(&ui.painter().with_clip_rect(vp_rect), vp_rect, pos, &text, dark);
         }
         // Clicking the 3D viewport clears keyboard focus from side-panel widgets so driving keys
         // (WASD / Arrows / Space / X) always go straight to the vehicle.
-        if ui.input(|i| i.pointer.primary_pressed()) && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| vp_rect.contains(p))) {
+        if ui.input(|i| i.pointer.primary_pressed())
+            && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| vp_rect.contains(p)))
+        {
             if let Some(id) = ui.ctx().memory(|m| m.focused()) {
                 ui.ctx().memory_mut(|m| m.surrender_focus(id));
             }
@@ -1957,13 +2060,12 @@ impl RealtimeView {
         if self.show_hud && !frame.vehicles.is_empty() {
             let vi = self.active_vehicle.min(frame.vehicles.len() - 1);
             let telem = &frame.vehicles[vi];
-            let (drive_mode, peak_rpm) = self
-                .veh_inputs
-                .get(vi)
-                .map(|s| (s.drive_mode, s.peak_rpm))
-                .unwrap_or((0, 0.0));
+            let (drive_mode, peak_rpm) =
+                self.veh_inputs.get(vi).map(|s| (s.drive_mode, s.peak_rpm)).unwrap_or((0, 0.0));
             paint_vehicle_hud(ui, vp_rect, telem, drive_mode, peak_rpm);
-        } else if self.show_hud && let Some(mt) = &frame.mag_telemetry {
+        } else if self.show_hud
+            && let Some(mt) = &frame.mag_telemetry
+        {
             paint_mag_hud(ui, vp_rect, mt, dark);
         }
     }
@@ -2130,11 +2232,7 @@ fn fmt_speed(sp: f64) -> String {
             format!("{:.1}k×", sp / 1000.0)
         }
     } else if sp >= 10.0 {
-        if (sp - sp.round()).abs() < 1e-3 {
-            format!("{}×", sp.round() as i64)
-        } else {
-            format!("{sp:.1}×")
-        }
+        if (sp - sp.round()).abs() < 1e-3 { format!("{}×", sp.round() as i64) } else { format!("{sp:.1}×") }
     } else if sp >= 0.1 {
         if (sp - sp.round()).abs() < 1e-3 {
             format!("{}×", sp.round() as i64)
@@ -2218,7 +2316,14 @@ fn auto_select_channels(init: &RtInit) -> Vec<usize> {
     };
 
     if !init.vehicles.is_empty() {
-        for n in ["speed", "steering input", "engine speed", "lateral acceleration", "longitudinal acceleration", "throttle input"] {
+        for n in [
+            "speed",
+            "steering input",
+            "engine speed",
+            "lateral acceleration",
+            "longitudinal acceleration",
+            "throttle input",
+        ] {
             pick_matching(n);
         }
     } else {
@@ -2248,9 +2353,7 @@ fn auto_select_channels(init: &RtInit) -> Vec<usize> {
                 "power",
             ] {
                 if let Some(idx) = init.channels.iter().enumerate().position(|(i, (comp, name, _))| {
-                    !picked.contains(&i)
-                        && comp == &ctrl.comp_name
-                        && name.to_lowercase() == kw
+                    !picked.contains(&i) && comp == &ctrl.comp_name && name.to_lowercase() == kw
                 }) {
                     picked.push(idx);
                     seen_comps.insert(init.channels[idx].0.as_str());
@@ -2334,7 +2437,11 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     let border = theme::popover_stroke(dark);
     let tc = ui.visuals().text_color();
     let weak = ui.visuals().weak_text_color();
-    let bar_bg = if dark { Color32::from_rgba_unmultiplied(255, 255, 255, 28) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 22) };
+    let bar_bg = if dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+    };
 
     let pad = 12.0;
     let compact = rect.width() < 420.0;
@@ -2374,18 +2481,25 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     let spd_pos = Pos2::new(bl.left() + 12.0, bl.top() + 9.0);
     let kmh_x = (spd_pos.x + g_spd.size().x + 5.0).min(gear_rect.left() - 36.0);
     painter.galley(spd_pos, g_spd, tc);
-    painter.text(Pos2::new(kmh_x, bl.top() + 18.0), Align2::LEFT_TOP, "km/h", FontId::proportional(theme::FONT_MIN), weak);
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 38.0), Align2::LEFT_TOP, format!("{} m/s", fmt2(t.speed_mps)), FontId::monospace(theme::FONT_MIN), weak);
+    painter.text(
+        Pos2::new(kmh_x, bl.top() + 18.0),
+        Align2::LEFT_TOP,
+        "km/h",
+        FontId::proportional(theme::FONT_MIN),
+        weak,
+    );
+    painter.text(
+        Pos2::new(bl.left() + 12.0, bl.top() + 38.0),
+        Align2::LEFT_TOP,
+        format!("{} m/s", fmt2(t.speed_mps)),
+        FontId::monospace(theme::FONT_MIN),
+        weak,
+    );
 
     // Dynamic RPM redline derived from observed peak engine speed (adapts to diesel, petrol, or EV)
     let cur_rpm = t.engine_rpm.max(0.0);
     let max_obs = peak_rpm.max(cur_rpm);
-    let rpm_redline = if max_obs > 100.0 {
-        ((max_obs * 1.15) / 1000.0).ceil() * 1000.0
-    } else {
-        6000.0
-    }
-    .max(3000.0);
+    let rpm_redline = if max_obs > 100.0 { ((max_obs * 1.15) / 1000.0).ceil() * 1000.0 } else { 6000.0 }.max(3000.0);
     let rpm_frac = (cur_rpm / rpm_redline).clamp(0.0, 1.0) as f32;
     let rpm_bar = Rect::from_min_size(Pos2::new(bl.left() + 12.0, bl.top() + 56.0), Vec2::new(card_w - 24.0, 10.0));
     painter.rect_filled(rpm_bar, CornerRadius::same(3), bar_bg);
@@ -2396,8 +2510,18 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     } else {
         theme::accent(dark)
     };
-    painter.rect_filled(Rect::from_min_size(rpm_bar.min, Vec2::new(rpm_bar.width() * rpm_frac, rpm_bar.height())), CornerRadius::same(3), rpm_col);
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 70.0), Align2::LEFT_TOP, format!("{cur_rpm:.0} rpm"), FontId::monospace(theme::FONT_MIN), tc);
+    painter.rect_filled(
+        Rect::from_min_size(rpm_bar.min, Vec2::new(rpm_bar.width() * rpm_frac, rpm_bar.height())),
+        CornerRadius::same(3),
+        rpm_col,
+    );
+    painter.text(
+        Pos2::new(bl.left() + 12.0, bl.top() + 70.0),
+        Align2::LEFT_TOP,
+        format!("{cur_rpm:.0} rpm"),
+        FontId::monospace(theme::FONT_MIN),
+        tc,
+    );
     painter.text(
         Pos2::new(bl.right() - 12.0, bl.top() + 70.0),
         Align2::RIGHT_TOP,
@@ -2405,7 +2529,13 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
         FontId::monospace(theme::FONT_MIN),
         weak,
     );
-    painter.text(Pos2::new(bl.left() + 12.0, bl.top() + 87.0), Align2::LEFT_TOP, format!("{} N·m", fmt2(t.engine_torque)), FontId::monospace(theme::FONT_MIN), weak);
+    painter.text(
+        Pos2::new(bl.left() + 12.0, bl.top() + 87.0),
+        Align2::LEFT_TOP,
+        format!("{} N·m", fmt2(t.engine_torque)),
+        FontId::monospace(theme::FONT_MIN),
+        weak,
+    );
 
     // ---- Pedals (Throttle / Brake) & Steering bar ----
     // Stack above the speed card when viewport is narrower than 420 px so the two cards never overlap.
@@ -2413,9 +2543,13 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
     let br_h = 88.0;
     let br_opt = if compact {
         let stacked_top = bl.top() - br_h - 8.0;
-        (stacked_top >= rect.top() + pad).then(|| Rect::from_min_size(Pos2::new(bl.left(), stacked_top), Vec2::new(card_w, br_h)))
+        (stacked_top >= rect.top() + pad)
+            .then(|| Rect::from_min_size(Pos2::new(bl.left(), stacked_top), Vec2::new(card_w, br_h)))
     } else {
-        Some(Rect::from_min_size(Pos2::new(rect.right() - br_w - pad, rect.bottom() - br_h - pad), Vec2::new(br_w, br_h)))
+        Some(Rect::from_min_size(
+            Pos2::new(rect.right() - br_w - pad, rect.bottom() - br_h - pad),
+            Vec2::new(br_w, br_h),
+        ))
     };
 
     if let Some(br) = br_opt {
@@ -2428,15 +2562,35 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
         let thr_r = Rect::from_min_size(Pos2::new(br.left() + 16.0, bar_y), Vec2::new(16.0, bar_h));
         let thr_f = t.throttle.clamp(0.0, 1.0) as f32;
         painter.rect_filled(thr_r, CornerRadius::same(3), bar_bg);
-        painter.rect_filled(Rect::from_min_max(Pos2::new(thr_r.left(), thr_r.bottom() - bar_h * thr_f), thr_r.max), CornerRadius::same(3), theme::success(dark));
-        painter.text(Pos2::new(thr_r.center().x, thr_r.bottom() + 4.0), Align2::CENTER_TOP, "THR", FontId::monospace(theme::FONT_MIN), weak);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(thr_r.left(), thr_r.bottom() - bar_h * thr_f), thr_r.max),
+            CornerRadius::same(3),
+            theme::success(dark),
+        );
+        painter.text(
+            Pos2::new(thr_r.center().x, thr_r.bottom() + 4.0),
+            Align2::CENTER_TOP,
+            "THR",
+            FontId::monospace(theme::FONT_MIN),
+            weak,
+        );
 
         // Brake vertical bar
         let brk_r = Rect::from_min_size(Pos2::new(br.left() + 46.0, bar_y), Vec2::new(16.0, bar_h));
         let brk_f = t.braking.clamp(0.0, 1.0) as f32;
         painter.rect_filled(brk_r, CornerRadius::same(3), bar_bg);
-        painter.rect_filled(Rect::from_min_max(Pos2::new(brk_r.left(), brk_r.bottom() - bar_h * brk_f), brk_r.max), CornerRadius::same(3), theme::error(dark));
-        painter.text(Pos2::new(brk_r.center().x, brk_r.bottom() + 4.0), Align2::CENTER_TOP, "BRK", FontId::monospace(theme::FONT_MIN), weak);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(brk_r.left(), brk_r.bottom() - bar_h * brk_f), brk_r.max),
+            CornerRadius::same(3),
+            theme::error(dark),
+        );
+        painter.text(
+            Pos2::new(brk_r.center().x, brk_r.bottom() + 4.0),
+            Align2::CENTER_TOP,
+            "BRK",
+            FontId::monospace(theme::FONT_MIN),
+            weak,
+        );
 
         // Steering horizontal bar (+1 = left, -1 = right)
         let st_left = br.left() + 76.0;
@@ -2446,18 +2600,43 @@ fn paint_vehicle_hud(ui: &egui::Ui, rect: Rect, t: &VehicleTelemetry, drive_mode
         let mid_x = st_r.center().x;
         let st_val = t.steering.clamp(-1.0, 1.0) as f32;
         let ind_x = mid_x - st_val * (st_r.width() * 0.5);
-        let fill_r = Rect::from_min_max(Pos2::new(mid_x.min(ind_x), st_r.top()), Pos2::new(mid_x.max(ind_x), st_r.bottom()));
+        let fill_r =
+            Rect::from_min_max(Pos2::new(mid_x.min(ind_x), st_r.top()), Pos2::new(mid_x.max(ind_x), st_r.bottom()));
         painter.rect_filled(fill_r, CornerRadius::same(2), theme::accent(dark));
-        painter.line_segment([Pos2::new(mid_x, st_r.top() - 2.0), Pos2::new(mid_x, st_r.bottom() + 2.0)], Stroke::new(1.2, weak));
-        painter.text(Pos2::new(st_r.left(), st_r.top() - 3.0), Align2::LEFT_BOTTOM, "L", FontId::monospace(theme::FONT_MIN), weak);
-        painter.text(Pos2::new(st_r.right(), st_r.top() - 3.0), Align2::RIGHT_BOTTOM, "R", FontId::monospace(theme::FONT_MIN), weak);
-        painter.text(Pos2::new(mid_x, st_r.bottom() + 5.0), Align2::CENTER_TOP, format!("STEER {:+.2}", t.steering), FontId::monospace(theme::FONT_MIN), weak);
+        painter.line_segment(
+            [Pos2::new(mid_x, st_r.top() - 2.0), Pos2::new(mid_x, st_r.bottom() + 2.0)],
+            Stroke::new(1.2, weak),
+        );
+        painter.text(
+            Pos2::new(st_r.left(), st_r.top() - 3.0),
+            Align2::LEFT_BOTTOM,
+            "L",
+            FontId::monospace(theme::FONT_MIN),
+            weak,
+        );
+        painter.text(
+            Pos2::new(st_r.right(), st_r.top() - 3.0),
+            Align2::RIGHT_BOTTOM,
+            "R",
+            FontId::monospace(theme::FONT_MIN),
+            weak,
+        );
+        painter.text(
+            Pos2::new(mid_x, st_r.bottom() + 5.0),
+            Align2::CENTER_TOP,
+            format!("STEER {:+.2}", t.steering),
+            FontId::monospace(theme::FONT_MIN),
+            weak,
+        );
 
         // ---- Bottom-center: compact keybind legend pill ----
         if !compact && rect.width() >= 660.0 {
             let legend = "WASD / Arrows: Drive  •  Space: Brake  •  X: Release  •  P: Pause  •  R: Reset";
             let g = painter.layout_no_wrap(legend.to_string(), FontId::proportional(theme::FONT_MIN), weak);
-            let pill = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - pad - 12.0), g.size() + Vec2::new(18.0, 8.0));
+            let pill = Rect::from_center_size(
+                Pos2::new(rect.center().x, rect.bottom() - pad - 12.0),
+                g.size() + Vec2::new(18.0, 8.0),
+            );
             if pill.left() > bl.right() + 8.0 && pill.right() < br.left() - 8.0 {
                 painter.rect_filled(pill, CornerRadius::same(10), bg);
                 painter.rect_stroke(pill, CornerRadius::same(10), Stroke::new(1.0, border), StrokeKind::Inside);
@@ -2479,10 +2658,8 @@ fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, 
     let accent = theme::accent(dark);
 
     let p_loss = mt.core_loss_w + mt.eddy_loss_w + mt.copper_loss_w;
-    let mut lines: Vec<(&str, String)> = vec![
-        ("Peak |B|", fmt_unit(mt.peak_b_t, "T")),
-        ("Energy W_m", fmt_unit(mt.stored_energy_j, "J")),
-    ];
+    let mut lines: Vec<(&str, String)> =
+        vec![("Peak |B|", fmt_unit(mt.peak_b_t, "T")), ("Energy W_m", fmt_unit(mt.stored_energy_j, "J"))];
     if p_loss > 1e-9 {
         lines.push(("Losses", fmt_unit(p_loss, "W")));
     }
@@ -2504,7 +2681,13 @@ fn paint_mag_hud(ui: &egui::Ui, rect: Rect, mt: &omp::realtime::RtMagTelemetry, 
     );
     for (i, (k, v)) in lines.iter().enumerate() {
         let y = box_r.top() + 25.0 + i as f32 * 17.0;
-        painter.text(Pos2::new(box_r.left() + 10.0, y), Align2::LEFT_TOP, *k, FontId::proportional(theme::FONT_MIN), weak);
+        painter.text(
+            Pos2::new(box_r.left() + 10.0, y),
+            Align2::LEFT_TOP,
+            *k,
+            FontId::proportional(theme::FONT_MIN),
+            weak,
+        );
         painter.text(Pos2::new(box_r.right() - 10.0, y), Align2::RIGHT_TOP, v, FontId::monospace(11.5), text);
     }
 }

@@ -11,7 +11,7 @@
 //! small functions of [`ext`], the one place to adapt when those modules change.
 
 use super::spec::{self, Spec};
-use super::tools::{Access, Effect, ToolDef, arg, b_arg, bo, call_tool, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Effect, ToolEntry, arg, b_arg, bo, call_tool, f_arg, int, nu, obj, s_arg, st, u_arg};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,14 @@ mod ext {
 
     /// Trains a reduced-order model on the data.
     pub fn rom_train(data: &RomData) -> Result<Arc<dyn RomHandle>, String> {
-        let rom = crate::rom::train_vector_rom(data.param_names.clone(), data.bounds.clone(), data.output_names.clone(), &data.inputs, &data.outputs, &data.kind)?;
+        let rom = crate::rom::train_vector_rom(
+            data.param_names.clone(),
+            data.bounds.clone(),
+            data.output_names.clone(),
+            &data.inputs,
+            &data.outputs,
+            &data.kind,
+        )?;
         Ok(Arc::new(rom))
     }
 
@@ -92,7 +99,12 @@ mod ext {
     }
 
     /// Runs the cases of a model file on remote workers; returns a short report.
-    pub fn run_on_workers(model: &Path, workers: &[String], cases: Option<&[usize]>, timeout_s: f64) -> Result<String, String> {
+    pub fn run_on_workers(
+        model: &Path,
+        workers: &[String],
+        cases: Option<&[usize]>,
+        timeout_s: f64,
+    ) -> Result<String, String> {
         crate::cloud::run_on_workers(model, workers, cases, timeout_s)
     }
 }
@@ -104,13 +116,12 @@ fn roms() -> &'static RomStore {
     R.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Tool definitions appended to [`super::tools::tool_defs`].
-pub(super) fn defs() -> Vec<ToolDef> {
+/// Tool registrations contributed to [`super::tools::tool_defs`].
+pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let t = |name, effect, description, schema| ToolDef { name, effect, description, schema };
     let spec_arg = || json!({"description": "the requirements spec: a JSON object (or its JSON text); see omp/examples/requirements/requirements_schema.json"});
     vec![
-        t(
+        ToolEntry::direct_access(
             "validate_spec",
             ReadOnly,
             "Check a requirements spec (requirements.json): targets with units and tolerances, constraints, design variables with bounds, physics scope, study and verification settings. Names every offending field, checks units and measurement expressions, and with check_model also that the components of the design variables exist in the open model. Give 'spec' (object or JSON text) or 'path' (a .json file).",
@@ -122,8 +133,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
+            validate_spec,
         ),
-        t(
+        ToolEntry::direct(
             "synthesize_from_spec",
             Runs,
             "Turn a requirements spec into a verified model: validate the spec -> plan -> (build: when the open model is empty this returns a build brief for you to execute with the normal tools, then call this tool again) -> apply (set_study, define_optimization from the design variables / targets, bind \"[name]\" case parameters to the attributes they drive) -> optimize (run_optimization, promote_and_verify, apply_design) -> verify (run_study, every target and constraint evaluated with its tolerance, conservation audit of every case) -> save -> attest (attest_model when the spec asks for it and everything passed). Returns a compact report with a PASS / FAIL result per criterion against the spec, followed by the statement that it is a verification & validation benchmark report and not a regulatory certification. Stages: 'plan' only plans; 'apply', 'optimize', 'verify' run that one step; 'all' (default) runs the rest of the pipeline.",
@@ -139,8 +151,10 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            synthesize_from_spec,
+        )
+        .with_trace_run(),
+        ToolEntry::direct_access(
             "train_rom",
             Runs,
             "Train a reduced-order model (ROM) of a parametric model or field and keep it under a name for predict_rom. Either give samples: 'param_names', 'bounds' ([[lo, hi], ...] in the units of the parameters), 'inputs' (one parameter vector per sample) and 'outputs' (one output vector per sample); or set from_doe to learn the objectives and constraints of the last run_doe / run_optimization.",
@@ -157,8 +171,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["name"],
             ),
+            train_rom,
         ),
-        t(
+        ToolEntry::direct_args(
             "predict_rom",
             ReadOnly,
             "Evaluate a trained ROM at a parameter point (milliseconds, no physics run). Returns the outputs and, when the ROM provides it, their standard deviation; warns when the point is outside the training bounds. ROM predictions are not simulation results: confirm a chosen design with run_study or promote_and_verify.",
@@ -169,8 +184,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["name", "params"],
             ),
+            predict_rom,
         ),
-        t(
+        ToolEntry::direct_access(
             "train_field_rom",
             Runs,
             "Train a parametric reduced-order model of a whole field (POD basis + regression of the coefficients on the case parameters) from the results of the last run_study over several cases, and keep it under a name for predict_rom / save_rom / export_rom. Needs results of at least 2 cases of a case-parametric model (add_case / set_case_param with \"[name]\" attributes, then run_study for all cases) or, for one transient case, time_as_param = true (the ROM then takes t as its only parameter). 'source' selects the field: pde_field (node field of a pde_field_2d component; 'comp' names it, default the first one), node_field (scalar node field of the 3D FE parts), part_temperature ('part' index of a multiphysics part), stress ('part' index of a stress part, von Mises per element) or channels ('channels': result channel names 'Component | channel', a plain vector of values). Predictions are surrogate values, not simulation results.",
@@ -192,14 +208,16 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["name"],
             ),
+            train_field_rom,
         ),
-        t(
+        ToolEntry::direct_args(
             "save_rom",
             Files,
             "Write a ROM trained with train_rom / train_field_rom to a .omprom file (gzip JSON). The file loads in a ctl_rom block (attribute 'file') and in the ROM explorer of the app. Give a path ending in .omprom (a path ending in .json writes plain JSON; without extension .omprom is appended).",
             obj(json!({"name": st("name given to train_rom / train_field_rom"), "path": st("destination file")}), &["name", "path"]),
+            save_rom,
         ),
-        t(
+        ToolEntry::direct_args(
             "export_rom",
             Files,
             "Export the POD decoder of a ROM (field = mean + Φ a, with the POD coefficients a [rank values] as input) as an embeddable model: 'c99' (one self-contained header, static arrays and an allocation-free {prefix}_decode function) or 'onnx' (ONNX graph with one Gemm, input 'a', output 'field'). Only the decoder is exported: the regression from the case parameters to a stays in the .omprom file (save_rom), so a runtime that must map parameters to coefficients keeps the .omprom (ctl_rom) or fits its own map.",
@@ -212,8 +230,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["name", "format", "path"],
             ),
+            export_rom,
         ),
-        t(
+        ToolEntry::direct_access(
             "attest_model",
             Files,
             "Run check sets on a model file and bundle model, results and manifest into a hash-signed evidence pack (what `omp-cli attest run` does; `certify_model` is the former name). Without 'path' the open model is saved first. The pack documents what was computed; it is a verification & validation benchmark report, not a regulatory certification. Returns the pack path.",
@@ -224,20 +243,24 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-        ),
-        t(
+            attest_model,
+        )
+        .with_trace_run(),
+        ToolEntry::direct_args(
             "pkg_search",
             ReadOnly,
             "Search the package index (component libraries, material sets, example models, templates) for packages matching words.",
             obj(json!({"query": st("words to search for"), "limit": int("most results (default 20)")}), &["query"]),
+            pkg_search,
         ),
-        t(
+        ToolEntry::direct_args(
             "pkg_install",
             Files,
             "Install a package found with pkg_search. With dry_run lists what would be installed without changing anything.",
             obj(json!({"id": st("package id from pkg_search"), "version": st("version (default: latest)"), "dry_run": bo("only list what would happen (default false)")}), &["id"]),
+            pkg_install,
         ),
-        t(
+        ToolEntry::direct_args(
             "run_on_workers",
             Runs,
             "Run the cases of a saved model file on remote omp-worker processes (cases are distributed, results come back as one file). Use for long parametric / DOE case lists; save_model first.",
@@ -250,26 +273,9 @@ pub(super) fn defs() -> Vec<ToolDef> {
                 }),
                 &["model_path"],
             ),
+            run_on_workers,
         ),
     ]
-}
-
-/// Dispatches the platform tools that need the whole session (`None` for other tool names).
-pub(super) fn call(acc: &dyn Access, name: &str, a: &Json, cancel: &Arc<AtomicBool>) -> Option<Result<String, String>> {
-    Some(match name {
-        "validate_spec" => validate_spec(acc, a),
-        "synthesize_from_spec" => synthesize_from_spec(acc, a, cancel),
-        "train_rom" => train_rom(acc, a),
-        "predict_rom" => predict_rom(a),
-        "train_field_rom" => train_field_rom(acc, a),
-        "save_rom" => save_rom(a),
-        "export_rom" => export_rom(a),
-        "attest_model" => attest_model(acc, a),
-        "pkg_search" => pkg_search(a),
-        "pkg_install" => pkg_install(a),
-        "run_on_workers" => run_on_workers(a),
-        _ => return None,
-    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -317,13 +323,17 @@ fn validate_spec(acc: &dyn Access, a: &Json) -> Result<String, String> {
     {
         let (n, _, _, names) = model_state(acc)?;
         if n == 0 {
-            rep.warnings.push("check_model: the open model is empty, nothing to check the design variables against".into());
+            rep.warnings
+                .push("check_model: the open model is empty, nothing to check the design variables against".into());
         } else {
             for (i, d) in sp.design_variables.iter().enumerate() {
                 if let Some(c) = &d.component
                     && !names.iter().any(|x| x.eq_ignore_ascii_case(c))
                 {
-                    rep.errors.push(format!("spec.design_variables[{i}].component '{c}' is not in the model; components: {}", names.join(", ")));
+                    rep.errors.push(format!(
+                        "spec.design_variables[{i}].component '{c}' is not in the model; components: {}",
+                        names.join(", ")
+                    ));
                 }
             }
         }
@@ -336,7 +346,14 @@ fn plan_text(sp: &Spec, model_empty: bool, attest: bool) -> String {
     let op = sp.opt_plan();
     let mut s = format!("PLAN for '{}'\n", sp.name);
     s += "  1. validate spec: done\n";
-    s += &format!("  2. build model: {}\n", if model_empty { "needed (the open model is empty): the assistant builds it from the brief below" } else { "the open model is used" });
+    s += &format!(
+        "  2. build model: {}\n",
+        if model_empty {
+            "needed (the open model is empty): the assistant builds it from the brief below"
+        } else {
+            "the open model is used"
+        }
+    );
     s += &format!(
         "  3. apply: set_study{}; {} case-parameter binding(s)\n",
         if sp.needs_optimization() { ", define_optimization" } else { "" },
@@ -353,8 +370,15 @@ fn plan_text(sp: &Spec, model_empty: bool, attest: bool) -> String {
     } else {
         s += "  4. optimize: skipped (no design variables)\n";
     }
-    s += &format!("  5. verify: run_study; {} target(s) and {} constraint(s) with tolerances; conservation audit per case\n", sp.targets.len(), sp.constraints.len());
-    s += &format!("  6. attest: {}\n", if attest { "attest_model on the verified, saved model" } else { "not requested" });
+    s += &format!(
+        "  5. verify: run_study; {} target(s) and {} constraint(s) with tolerances; conservation audit per case\n",
+        sp.targets.len(),
+        sp.constraints.len()
+    );
+    s += &format!(
+        "  6. attest: {}\n",
+        if attest { "attest_model on the verified, saved model" } else { "not requested" }
+    );
     for n in &op.notes {
         s += &format!("  note: {n}\n");
     }
@@ -391,7 +415,9 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
         ));
     }
     let do_apply = matches!(stage.as_str(), "apply" | "all");
-    let do_opt = matches!(stage.as_str(), "optimize" | "all") && !b_arg(a, "skip_optimization")?.unwrap_or(false) && sp.needs_optimization();
+    let do_opt = matches!(stage.as_str(), "optimize" | "all")
+        && !b_arg(a, "skip_optimization")?.unwrap_or(false)
+        && sp.needs_optimization();
     let do_verify = matches!(stage.as_str(), "verify" | "all");
     let plan = sp.opt_plan();
     let mut fail = false;
@@ -420,12 +446,17 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
             }
             for (param, comp, attr) in &plan.bindings {
                 if !names.iter().any(|x| x.eq_ignore_ascii_case(comp)) {
-                    return Ok(format!("{out}  binding {param}: no component '{comp}' in the model; components: {}\nSTATUS: FAILED at apply (rename the component or fix the spec)\n", names.join(", ")));
+                    return Ok(format!(
+                        "{out}  binding {param}: no component '{comp}' in the model; components: {}\nSTATUS: FAILED at apply (rename the component or fix the spec)\n",
+                        names.join(", ")
+                    ));
                 }
                 let args = json!({"component": comp, "key": attr, "value": format!("[{param}]")});
                 match call_tool(acc, "set_param", &args, cancel) {
                     Ok(_) => out += &format!("  bound {comp}.{attr} = [{param}]\n"),
-                    Err(e) => return Ok(format!("{out}  binding {comp}.{attr} failed: {e}\nSTATUS: FAILED at apply\n")),
+                    Err(e) => {
+                        return Ok(format!("{out}  binding {comp}.{attr} failed: {e}\nSTATUS: FAILED at apply\n"));
+                    }
                 }
             }
         }
@@ -462,7 +493,8 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
                 Ok(r) => out += &format!("  promote_and_verify: {}\n", clip_line(&r, 300)),
                 Err(e) => out += &format!("  promote_and_verify failed: {e}\n"),
             }
-            match call_tool(acc, "apply_design", &json!({"candidate_id": id, "mode": "update_case", "case": 0}), cancel) {
+            match call_tool(acc, "apply_design", &json!({"candidate_id": id, "mode": "update_case", "case": 0}), cancel)
+            {
                 Ok(_) => out += "  apply_design: parameters of the best design written to case 0\n",
                 Err(e) => {
                     out += &format!("  apply_design failed: {e}\n");
@@ -529,7 +561,14 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
                     (None, Some(e)) => format!("not evaluated ({})", clip_line(e, 160)),
                     _ => "n/a".into(),
                 };
-                out += &format!("    {} {} {}: measured {} required {}\n", if ok { "PASS" } else { "FAIL" }, o["role"].as_str().unwrap_or(""), o["id"].as_str().unwrap_or(""), m, o["requirement"].as_str().unwrap_or(""));
+                out += &format!(
+                    "    {} {} {}: measured {} required {}\n",
+                    if ok { "PASS" } else { "FAIL" },
+                    o["role"].as_str().unwrap_or(""),
+                    o["id"].as_str().unwrap_or(""),
+                    m,
+                    o["requirement"].as_str().unwrap_or("")
+                );
             }
             match k["audit"].as_object() {
                 Some(au) => {
@@ -538,7 +577,10 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
                     if !ok {
                         verdict_pass = false;
                     }
-                    out += &format!("    audit {status}: {}\n", clip_line(au.get("summary").and_then(|s| s.as_str()).unwrap_or(""), 200));
+                    out += &format!(
+                        "    audit {status}: {}\n",
+                        clip_line(au.get("summary").and_then(|s| s.as_str()).unwrap_or(""), 200)
+                    );
                     for i in au.get("issues").and_then(|i| i.as_array()).into_iter().flatten().take(6) {
                         out += &format!("      {}\n", clip_line(i.as_str().unwrap_or(""), 200));
                     }
@@ -570,7 +612,11 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
             if !verdict_pass {
                 out += "  skipped: not everything passed; fix the failures first\n";
             } else if let Some(p) = &saved {
-                let set = sp.verification.as_ref().and_then(|v| v.check_set.clone()).unwrap_or_else(|| crate::attest::checks::DEFAULT_CHECK_SET.into());
+                let set = sp
+                    .verification
+                    .as_ref()
+                    .and_then(|v| v.check_set.clone())
+                    .unwrap_or_else(|| crate::attest::checks::DEFAULT_CHECK_SET.into());
                 match ext::attest(Path::new(p), &set) {
                     Ok(pack) => out += &format!("  evidence pack: {}\n", pack.display()),
                     Err(e) => {
@@ -585,9 +631,17 @@ fn synthesize_from_spec(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) ->
     }
 
     out += &match (do_verify, verdict_pass) {
-        (true, true) => format!("\nVERDICT: PASS. All targets and constraints are met within tolerance and the conservation audit is clean.\n{}\n", crate::attest::DISCLAIMER),
-        (true, false) => format!("\nVERDICT: FAIL. See the FAIL lines above: change the model, the bounds or the budget, and call synthesize_from_spec with stage 'verify' (or 'all').\n{}\n", crate::attest::DISCLAIMER),
-        (false, _) => format!("\nSTAGE {stage} done. Next: call synthesize_from_spec with the next stage (or 'all').\n"),
+        (true, true) => format!(
+            "\nVERDICT: PASS. All targets and constraints are met within tolerance and the conservation audit is clean.\n{}\n",
+            crate::attest::DISCLAIMER
+        ),
+        (true, false) => format!(
+            "\nVERDICT: FAIL. See the FAIL lines above: change the model, the bounds or the budget, and call synthesize_from_spec with stage 'verify' (or 'all').\n{}\n",
+            crate::attest::DISCLAIMER
+        ),
+        (false, _) => {
+            format!("\nSTAGE {stage} done. Next: call synthesize_from_spec with the next stage (or 'all').\n")
+        }
     };
     Ok(out)
 }
@@ -609,7 +663,11 @@ fn num_matrix(v: &Json, what: &str) -> Result<Vec<Vec<f64>>, String> {
             r.as_array()
                 .ok_or_else(|| format!("{what}[{i}] must be a list of numbers"))?
                 .iter()
-                .map(|x| x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| format!("{what}[{i}] holds a value that is not a finite number")))
+                .map(|x| {
+                    x.as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| format!("{what}[{i}] holds a value that is not a finite number"))
+                })
                 .collect()
         })
         .collect()
@@ -618,7 +676,12 @@ fn num_matrix(v: &Json, what: &str) -> Result<Vec<Vec<f64>>, String> {
 fn str_list(v: Option<&Json>, what: &str) -> Result<Vec<String>, String> {
     match v {
         None => Ok(vec![]),
-        Some(x) => x.as_array().ok_or_else(|| format!("'{what}' must be a list of strings"))?.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(|| format!("'{what}' must hold strings"))).collect(),
+        Some(x) => x
+            .as_array()
+            .ok_or_else(|| format!("'{what}' must be a list of strings"))?
+            .iter()
+            .map(|s| s.as_str().map(str::to_string).ok_or_else(|| format!("'{what}' must hold strings")))
+            .collect(),
     }
 }
 
@@ -648,7 +711,14 @@ fn rom_data_from_args(acc: &dyn Access, a: &Json) -> Result<RomData, String> {
                 (lo, hi)
             })
             .collect();
-        return Ok(RomData { param_names: names, bounds, output_names: str_list(j.get("out_names"), "out_names")?, inputs, outputs, kind });
+        return Ok(RomData {
+            param_names: names,
+            bounds,
+            output_names: str_list(j.get("out_names"), "out_names")?,
+            inputs,
+            outputs,
+            kind,
+        });
     }
     let names = str_list(arg(a, "param_names"), "param_names")?;
     if names.is_empty() {
@@ -660,7 +730,14 @@ fn rom_data_from_args(acc: &dyn Access, a: &Json) -> Result<RomData, String> {
     if b.len() != names.len() || b.iter().any(|p| p.len() != 2 || p[0] >= p[1]) {
         return Err(format!("'bounds' must hold {} pairs [lo, hi] with lo < hi", names.len()));
     }
-    Ok(RomData { param_names: names, bounds: b.iter().map(|p| (p[0], p[1])).collect(), output_names: str_list(arg(a, "output_names"), "output_names")?, inputs, outputs, kind })
+    Ok(RomData {
+        param_names: names,
+        bounds: b.iter().map(|p| (p[0], p[1])).collect(),
+        output_names: str_list(arg(a, "output_names"), "output_names")?,
+        inputs,
+        outputs,
+        kind,
+    })
 }
 
 fn train_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
@@ -671,10 +748,18 @@ fn train_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let mut d = rom_data_from_args(acc, a)?;
     let dim = d.param_names.len();
     if d.inputs.len() != d.outputs.len() {
-        return Err(format!("{} input vectors but {} output vectors; give one of each per sample", d.inputs.len(), d.outputs.len()));
+        return Err(format!(
+            "{} input vectors but {} output vectors; give one of each per sample",
+            d.inputs.len(),
+            d.outputs.len()
+        ));
     }
     if d.inputs.len() < dim + 1 {
-        return Err(format!("{} sample(s) for {dim} parameter(s): need at least {}; run run_doe with more samples", d.inputs.len(), dim + 1));
+        return Err(format!(
+            "{} sample(s) for {dim} parameter(s): need at least {}; run run_doe with more samples",
+            d.inputs.len(),
+            dim + 1
+        ));
     }
     if let Some(i) = d.inputs.iter().position(|r| r.len() != dim) {
         return Err(format!("inputs[{i}] has {} values, expected {dim} (param_names)", d.inputs[i].len()));
@@ -686,10 +771,18 @@ fn train_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
     if d.output_names.is_empty() {
         d.output_names = (1..=n_out).map(|k| format!("y{k}")).collect();
     } else if d.output_names.len() != n_out {
-        return Err(format!("{} 'output_names' for output vectors of {n_out} value(s); give one name per output or none", d.output_names.len()));
+        return Err(format!(
+            "{} 'output_names' for output vectors of {n_out} value(s); give one name per output or none",
+            d.output_names.len()
+        ));
     }
     let rom = ext::rom_train(&d)?;
-    let msg = format!("ROM '{name}' trained on {} sample(s): {dim} parameter(s) [{}] -> {n_out} output(s); bounds {:?}", d.inputs.len(), d.param_names.join(", "), rom.bounds());
+    let msg = format!(
+        "ROM '{name}' trained on {} sample(s): {dim} parameter(s) [{}] -> {n_out} output(s); bounds {:?}",
+        d.inputs.len(),
+        d.param_names.join(", "),
+        rom.bounds()
+    );
     roms().lock().unwrap_or_else(|e| e.into_inner()).insert(name, rom);
     Ok(msg)
 }
@@ -698,25 +791,45 @@ fn predict_rom(a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").ok_or("'name' is required")?;
     let rom = {
         let g = roms().lock().unwrap_or_else(|e| e.into_inner());
-        g.get(name).cloned().ok_or_else(|| format!("no ROM '{name}'; trained ROMs: {}", if g.is_empty() { "(none, call train_rom)".to_string() } else { g.keys().cloned().collect::<Vec<_>>().join(", ") }))?
+        g.get(name).cloned().ok_or_else(|| {
+            format!(
+                "no ROM '{name}'; trained ROMs: {}",
+                if g.is_empty() {
+                    "(none, call train_rom)".to_string()
+                } else {
+                    g.keys().cloned().collect::<Vec<_>>().join(", ")
+                }
+            )
+        })?
     };
     let names = rom.param_names();
     let p = arg(a, "params").ok_or("'params' is required")?;
     let x: Vec<f64> = match p {
         Json::Object(m) => names
             .iter()
-            .map(|n| m.get(n).and_then(|v| v.as_f64()).ok_or_else(|| format!("params lacks a number for '{n}'; parameters: {}", names.join(", "))))
+            .map(|n| {
+                m.get(n)
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| format!("params lacks a number for '{n}'; parameters: {}", names.join(", ")))
+            })
             .collect::<Result<_, _>>()?,
         Json::Array(v) => v.iter().map(|x| x.as_f64().ok_or("params must be numbers")).collect::<Result<_, _>>()?,
         _ => return Err("'params' is an object {name: value} or a list of numbers".into()),
     };
     if x.len() != names.len() {
-        return Err(format!("{} value(s) given, the ROM has {} parameter(s): {}", x.len(), names.len(), names.join(", ")));
+        return Err(format!(
+            "{} value(s) given, the ROM has {} parameter(s): {}",
+            x.len(),
+            names.len(),
+            names.join(", ")
+        ));
     }
     let mut out = String::new();
     for ((n, v), (lo, hi)) in names.iter().zip(&x).zip(rom.bounds()) {
         if v < lo || v > hi {
-            out += &format!("warning: {n} = {v} is outside the training bounds [{lo}, {hi}]; the prediction extrapolates\n");
+            out += &format!(
+                "warning: {n} = {v} is outside the training bounds [{lo}, {hi}]; the prediction extrapolates\n"
+            );
         }
     }
     let (y, sd) = rom.predict(&x);
@@ -739,7 +852,10 @@ fn predict_rom(a: &Json) -> Result<String, String> {
         let (lo, hi, mean) = stats(&y);
         let meta = rom.field().map(|f| f.meta().clone());
         let (fname, unit) = meta.map(|m| (m.name, m.unit)).unwrap_or_default();
-        out += &format!("ROM '{name}' predicted field '{fname}' [{unit}] with {} values: min {lo:.6e}, max {hi:.6e}, mean {mean:.6e}\n", y.len());
+        out += &format!(
+            "ROM '{name}' predicted field '{fname}' [{unit}] with {} values: min {lo:.6e}, max {hi:.6e}, mean {mean:.6e}\n",
+            y.len()
+        );
         if let Some(sd) = sd {
             let (_, smax, smean) = stats(&sd);
             out += &format!("standard deviation: mean {smean:.3e}, max {smax:.3e}\n");
@@ -751,7 +867,10 @@ fn predict_rom(a: &Json) -> Result<String, String> {
 }
 
 fn rom_field_options(a: &Json) -> Result<crate::rom::FieldRomOptions, String> {
-    let mut opts = crate::rom::FieldRomOptions { kind: crate::rom::parse_kind(s_arg(a, "kind").unwrap_or("auto"))?, ..Default::default() };
+    let mut opts = crate::rom::FieldRomOptions {
+        kind: crate::rom::parse_kind(s_arg(a, "kind").unwrap_or("auto"))?,
+        ..Default::default()
+    };
     if let Some(e) = f_arg(a, "energy")? {
         if !(e > 0.0 && e <= 1.0) {
             return Err("'energy' must be in (0, 1]".into());
@@ -783,7 +902,11 @@ fn train_field_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
             }
             FieldSource::Channels { names }
         }
-        other => return Err(format!("unknown source '{other}'; use pde_field, node_field, part_temperature, stress or channels")),
+        other => {
+            return Err(format!(
+                "unknown source '{other}'; use pde_field, node_field, part_temperature, stress or channels"
+            ));
+        }
     };
     let mut copts = CollectOptions::default();
     if let Some(n) = u_arg(a, "every")? {
@@ -838,7 +961,16 @@ fn train_field_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
 
 fn stored_rom(name: &str) -> Result<Arc<dyn RomHandle>, String> {
     let g = roms().lock().unwrap_or_else(|e| e.into_inner());
-    g.get(name).cloned().ok_or_else(|| format!("no ROM '{name}'; trained ROMs: {}", if g.is_empty() { "(none, call train_rom or train_field_rom)".to_string() } else { g.keys().cloned().collect::<Vec<_>>().join(", ") }))
+    g.get(name).cloned().ok_or_else(|| {
+        format!(
+            "no ROM '{name}'; trained ROMs: {}",
+            if g.is_empty() {
+                "(none, call train_rom or train_field_rom)".to_string()
+            } else {
+                g.keys().cloned().collect::<Vec<_>>().join(", ")
+            }
+        )
+    })
 }
 
 fn save_rom(a: &Json) -> Result<String, String> {
@@ -851,7 +983,13 @@ fn save_rom(a: &Json) -> Result<String, String> {
         path.set_extension("omprom");
     }
     f.save(&path)?;
-    Ok(format!("ROM '{name}' written to {} ({} parameter(s), POD rank {}, {} value(s) per field); use it in a ctl_rom block (attribute 'file') or open it in the ROM explorer\n", path.display(), f.param_names().len(), f.rank(), f.n_dof()))
+    Ok(format!(
+        "ROM '{name}' written to {} ({} parameter(s), POD rank {}, {} value(s) per field); use it in a ctl_rom block (attribute 'file') or open it in the ROM explorer\n",
+        path.display(),
+        f.param_names().len(),
+        f.rank(),
+        f.n_dof()
+    ))
 }
 
 fn export_rom(a: &Json) -> Result<String, String> {
@@ -923,7 +1061,13 @@ fn run_on_workers(a: &Json) -> Result<String, String> {
     let workers = str_list(arg(a, "workers"), "workers")?;
     let cases: Option<Vec<usize>> = match arg(a, "cases") {
         None => None,
-        Some(v) => Some(v.as_array().ok_or("'cases' must be a list of case indices")?.iter().map(|x| x.as_u64().map(|n| n as usize).ok_or("'cases' must hold non-negative integers")).collect::<Result<_, _>>()?),
+        Some(v) => Some(
+            v.as_array()
+                .ok_or("'cases' must be a list of case indices")?
+                .iter()
+                .map(|x| x.as_u64().map(|n| n as usize).ok_or("'cases' must hold non-negative integers"))
+                .collect::<Result<_, _>>()?,
+        ),
     };
     let t = super::tools::f_arg(a, "timeout_s")?.unwrap_or(300.0).max(1.0);
     ext::run_on_workers(&model, &workers, cases.as_deref(), t)

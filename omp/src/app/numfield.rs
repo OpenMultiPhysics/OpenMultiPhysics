@@ -48,11 +48,7 @@ pub(super) fn display_range(lo: f64, hi: f64, a: f64, b: f64) -> (f64, f64) {
             f64::NAN
         }
     };
-    if a < 0.0 {
-        (map_bound(hi), map_bound(lo))
-    } else {
-        (map_bound(lo), map_bound(hi))
-    }
+    if a < 0.0 { (map_bound(hi), map_bound(lo)) } else { (map_bound(lo), map_bound(hi)) }
 }
 
 /// A dragged value kept inside the range (dragging never produces a typed value). With `zero_ok`, a value between 0
@@ -79,7 +75,16 @@ pub(super) fn range_text_unit(lo: f64, hi: f64, unit: &str) -> String {
 }
 
 /// Formats the invalid-value hover message for [`checked_aff_unit`] in the displayed unit.
-pub(super) fn invalid_aff_message(val: f64, lo: f64, hi: f64, a: f64, b: f64, zero_ok: bool, unit: &str, kept_previous: bool) -> String {
+pub(super) fn invalid_aff_message(
+    val: f64,
+    lo: f64,
+    hi: f64,
+    a: f64,
+    b: f64,
+    zero_ok: bool,
+    unit: &str,
+    kept_previous: bool,
+) -> String {
     let d_val = if val.is_finite() { to_display(val, a, b) } else { val };
     let (d_lo, d_hi) = display_range(lo, hi, a, b);
     let u = if unit.is_empty() { String::new() } else { format!(" {unit}") };
@@ -173,7 +178,6 @@ pub(super) fn bounded_drag<T: egui::emath::Numeric>(
 /// stored unit, plus exactly 0 when `zero_ok` (e.g. 0 = automatic time step). Validation on lost focus as
 /// in [`bounded_drag`]. `min_speed` is the minimum drag speed in the stored unit. Invalid tooltips report
 /// the entered value and allowed bounds in the displayed unit.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn checked_aff_unit(
     ui: &mut egui::Ui,
     v: &mut f64,
@@ -225,20 +229,38 @@ pub(super) fn checked_aff_unit(
 }
 
 /// [`checked_aff_unit`] without a display unit name in the invalid-value tooltip.
-pub(super) fn checked_aff(ui: &mut egui::Ui, v: &mut f64, a: f64, b: f64, min_speed: f64, lo: f64, hi: f64, zero_ok: bool) -> egui::Response {
+pub(super) fn checked_aff(
+    ui: &mut egui::Ui,
+    v: &mut f64,
+    a: f64,
+    b: f64,
+    min_speed: f64,
+    lo: f64,
+    hi: f64,
+    zero_ok: bool,
+) -> egui::Response {
     checked_aff_unit(ui, v, a, b, min_speed, lo, hi, zero_ok, "")
 }
 
 /// [`bounded_drag`] for a number with the project's scientific-notation formatting / parsing.
 pub(super) fn bounded_sci(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64, speed: f64) -> egui::Response {
-    bounded_drag(ui, v, lo, hi, |dv| dv.speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci))
+    bounded_drag(ui, v, lo, hi, |dv| {
+        dv.speed(speed).custom_formatter(|n, _| omp::model::fmt_sci(n)).custom_parser(omp::model::parse_sci)
+    })
 }
 
 /// Pair of bounded numeric inputs enforcing `min_allowed <= lo < hi <= max_allowed`.
 /// Refuses inverted or out-of-range typed values with an invalid indicator and preserves the previous valid
 /// value. Returns `true` when either bound changed to a new valid value.
 #[allow(dead_code)]
-pub(super) fn bounded_range_pair(ui: &mut egui::Ui, lo: &mut f64, hi: &mut f64, min_allowed: f64, max_allowed: f64, speed: f64) -> bool {
+pub(super) fn bounded_range_pair(
+    ui: &mut egui::Ui,
+    lo: &mut f64,
+    hi: &mut f64,
+    min_allowed: f64,
+    max_allowed: f64,
+    speed: f64,
+) -> bool {
     let mut changed = false;
     let id_lo = ui.next_auto_id();
     let id_hi = id_lo.with("hi");
@@ -485,7 +507,10 @@ mod tests {
         let (a, b) = (1000.0, 0.0);
         let bad_stored = from_display(2000.0, a, b);
         let msg = invalid_aff_message(bad_stored, 1e-6, 1.0, a, b, true, "ms", true);
-        assert_eq!(msg, "Invalid value 2000 ms: allowed is 0 ms or 0.001 to 1000 ms. The previous valid value is still used.");
+        assert_eq!(
+            msg,
+            "Invalid value 2000 ms: allowed is 0 ms or 0.001 to 1000 ms. The previous valid value is still used."
+        );
     }
 
     #[test]

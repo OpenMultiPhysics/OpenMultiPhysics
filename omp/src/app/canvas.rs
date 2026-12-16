@@ -6,8 +6,8 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use omp::library::{self, Domain, Side};
 use omp::model::{Connection, InterfacePlace, InterfaceRef, Project};
-use std::collections::HashMap;
 use omp::validate::Issue;
+use std::collections::HashMap;
 
 pub const BOX_W: f32 = library::MAP_BOX[0];
 pub const BOX_H: f32 = library::MAP_BOX[1];
@@ -171,10 +171,16 @@ impl MapColorMode {
 
     pub fn tip(self) -> &'static str {
         match self {
-            Self::Physics => "Color components by primary physics domain (Mechanics, Electrical, Thermal, Fluids, CFD, Chemistry, Acoustics, Control)",
+            Self::Physics => {
+                "Color components by primary physics domain (Mechanics, Electrical, Thermal, Fluids, CFD, Chemistry, Acoustics, Control)"
+            }
             Self::Dimensionality => "Color components by spatial dimensionality (0D, 1D, 2D, 3D)",
-            Self::PartType => "Color components by role (Rigid body, Flexible/FE, Connection/joint, Drive/source, Boundary condition, Analysis/probe)",
-            Self::Solver => "Color components by underlying solver or library (Chrono, Cantera, omp-lbm, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM)",
+            Self::PartType => {
+                "Color components by role (Rigid body, Flexible/FE, Connection/joint, Drive/source, Boundary condition, Analysis/probe)"
+            }
+            Self::Solver => {
+                "Color components by underlying solver or library (Chrono, Cantera, omp-lbm, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM)"
+            }
             Self::Status => "Color components by model check status (Error, Warning, Parameterized, Unwired, OK)",
         }
     }
@@ -223,7 +229,9 @@ pub fn comp_color_and_tag(
                 Cat::Gas | Cat::Refrigeration | Cat::Hydraulics => (Color32::from_rgb(46, 176, 188), "FLUID", "Fluids"),
                 Cat::Cfd => (Color32::from_rgb(56, 122, 224), "CFD", "CFD"),
                 Cat::Chemistry => (Color32::from_rgb(56, 168, 108), "CHEM", "Chemistry"),
-                Cat::Vehicle | Cat::Valvetrain | Cat::Rigid | Cat::Flexible => (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics"),
+                Cat::Vehicle | Cat::Valvetrain | Cat::Rigid | Cat::Flexible => {
+                    (Color32::from_rgb(82, 138, 212), "MECH", "Mechanics")
+                }
                 _ => {
                     let ps = d.physics();
                     let primary = if ps.contains(&Physics::Acoustics) {
@@ -314,7 +322,7 @@ pub fn comp_color_and_tag(
                 return (Color32::from_rgb(166, 102, 208), "BC", "Boundary condition");
             }
             // 4. Flexible / FEA / Peridynamics
-            if d.cat == Cat::Flexible || k.starts_with("fe_") || k == "peri_solid" {
+            if d.cat == Cat::Flexible || d.is_family("fe") || k == "peri_solid" {
                 return (Color32::from_rgb(54, 170, 138), "FLEX", "Flexible / FE");
             }
             // 5. Constraints / Joints / Connections / Flow links
@@ -328,7 +336,22 @@ pub fn comp_color_and_tag(
                 || k.contains("clutch")
                 || k.contains("brake")
                 || k.contains("bushing")
-                || matches!(k, "th_cond" | "th_conv" | "th_rad" | "el_r" | "el_l" | "el_c" | "el_switch" | "el_diode" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_motion_link" | "mag_winding")
+                || matches!(
+                    k,
+                    "th_cond"
+                        | "th_conv"
+                        | "th_rad"
+                        | "el_r"
+                        | "el_l"
+                        | "el_c"
+                        | "el_switch"
+                        | "el_diode"
+                        | "mag_reluctance"
+                        | "mag_core"
+                        | "mag_pm"
+                        | "mag_motion_link"
+                        | "mag_winding"
+                )
             {
                 return (Color32::from_rgb(214, 140, 52), "CONN", "Constraint / link");
             }
@@ -364,7 +387,8 @@ pub fn comp_color_and_tag(
             if has_warn {
                 return (super::theme::warn(dark), "WARN", "Warning");
             }
-            let has_param = c.params.values().any(|v| matches!(v, omp::model::Value::Param(_))) || !c.fn_exprs.is_empty();
+            let has_param =
+                c.params.values().any(|v| matches!(v, omp::model::Value::Param(_))) || !c.fn_exprs.is_empty();
             if has_param {
                 return (super::theme::info(dark), "PARAM", "Parameterized");
             }
@@ -389,13 +413,7 @@ pub enum RltStat {
 }
 
 impl RltStat {
-    pub const ALL: [RltStat; 5] = [
-        RltStat::Final,
-        RltStat::PeakAbs,
-        RltStat::Mean,
-        RltStat::Min,
-        RltStat::Max,
-    ];
+    pub const ALL: [RltStat; 5] = [RltStat::Final, RltStat::PeakAbs, RltStat::Mean, RltStat::Min, RltStat::Max];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -513,7 +531,13 @@ fn rlt_channel_matches(name: &str, unit: &str, q_lc: &str) -> Option<u8> {
         "force" => matches!(u, "N" | "kN" | "MN" | "mN" | "lbf") || n.contains("thrust") || n.contains("drag"),
         "torque" => matches!(u, "N·m" | "Nm" | "kN·m" | "mN·m") || n.contains("moment"),
         "velocity" => matches!(u, "m/s" | "mm/s" | "km/h" | "mph" | "rad/s" | "rpm") || n.contains("speed"),
-        "flux density" => matches!(u, "T" | "mT") || n.contains("|b|") || n.contains("b_mag") || n.contains("bmag") || n.contains("flux"),
+        "flux density" => {
+            matches!(u, "T" | "mT")
+                || n.contains("|b|")
+                || n.contains("b_mag")
+                || n.contains("bmag")
+                || n.contains("flux")
+        }
         _ => false,
     };
     alias.then_some(1)
@@ -692,7 +716,14 @@ pub fn comp_matches_search(c: &omp::model::Component, project: &Project, query_l
     let note_lc = c.note.to_lowercase();
     let sub_lc = c.sub.as_ref().map(|s| s.def.to_lowercase()).unwrap_or_default();
     let (def_name, def_cat, def_dim, def_phys) = library::def(&c.kind)
-        .map(|d| (d.name.to_lowercase(), d.cat.name().to_lowercase(), d.dim.short().to_lowercase(), d.physics_ref().to_lowercase()))
+        .map(|d| {
+            (
+                d.name.to_lowercase(),
+                d.cat.name().to_lowercase(),
+                d.dim.short().to_lowercase(),
+                d.physics_ref().to_lowercase(),
+            )
+        })
         .unwrap_or_default();
     let (geom_name, geom_reg) = c
         .geom
@@ -746,13 +777,8 @@ impl Canvas {
             return;
         }
         let r = &results[ci];
-        let sig = r
-            .time
-            .len()
-            .wrapping_mul(31)
-            .wrapping_add(r.channels.len())
-            .wrapping_mul(31)
-            .wrapping_add(r.metrics.len());
+        let sig =
+            r.time.len().wrapping_mul(31).wrapping_add(r.channels.len()).wrapping_mul(31).wrapping_add(r.metrics.len());
         let key = (results.as_ptr() as usize, results.len(), ci, sig, self.rlt_stat, self.rlt_quantity.clone());
         if self.rlt_cache_key.as_ref() == Some(&key) {
             return;
@@ -781,14 +807,7 @@ impl Canvas {
             if replace {
                 best.insert(
                     ch.comp.clone(),
-                    (
-                        score,
-                        RltCompValue {
-                            value: val,
-                            unit: ch.unit.clone(),
-                            channel: ch.name.clone(),
-                        },
-                    ),
+                    (score, RltCompValue { value: val, unit: ch.unit.clone(), channel: ch.name.clone() }),
                 );
             }
         }
@@ -811,14 +830,7 @@ impl Canvas {
             if replace {
                 best.insert(
                     comp.clone(),
-                    (
-                        score,
-                        RltCompValue {
-                            value: v,
-                            unit: unit.clone(),
-                            channel: name.clone(),
-                        },
-                    ),
+                    (score, RltCompValue { value: v, unit: unit.clone(), channel: name.clone() }),
                 );
             }
         }
@@ -847,36 +859,35 @@ impl Canvas {
                 .iter()
                 .find(|(k, _)| *k == self.rlt_quantity.as_str())
                 .map(|(_, l)| (*l).to_string())
-                .unwrap_or_else(|| if self.rlt_quantity.is_empty() { "Auto".into() } else { self.rlt_quantity.clone() });
-            egui::ComboBox::from_id_salt("map_rlt_qty")
-                .selected_text(cur_q)
-                .width(104.0)
-                .show_ui(ui, |ui| {
-                    for &(val, lbl) in RLT_QUANTITY_PRESETS {
-                        if ui.selectable_label(self.rlt_quantity == val, lbl).clicked() {
-                            self.rlt_quantity = val.to_string();
-                        }
+                .unwrap_or_else(
+                    || if self.rlt_quantity.is_empty() { "Auto".into() } else { self.rlt_quantity.clone() },
+                );
+            egui::ComboBox::from_id_salt("map_rlt_qty").selected_text(cur_q).width(104.0).show_ui(ui, |ui| {
+                for &(val, lbl) in RLT_QUANTITY_PRESETS {
+                    if ui.selectable_label(self.rlt_quantity == val, lbl).clicked() {
+                        self.rlt_quantity = val.to_string();
                     }
-                });
-            egui::ComboBox::from_id_salt("map_rlt_stat")
-                .selected_text(self.rlt_stat.name())
-                .width(74.0)
-                .show_ui(ui, |ui| {
+                }
+            });
+            egui::ComboBox::from_id_salt("map_rlt_stat").selected_text(self.rlt_stat.name()).width(74.0).show_ui(
+                ui,
+                |ui| {
                     for st in RltStat::ALL {
                         ui.selectable_value(&mut self.rlt_stat, st, st.name());
                     }
-                });
+                },
+            );
             if results.len() > 1 {
                 let ci = self.rlt_case.min(results.len() - 1);
                 self.rlt_case = ci;
-                egui::ComboBox::from_id_salt("map_rlt_case")
-                    .selected_text(&results[ci].case_name)
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("map_rlt_case").selected_text(&results[ci].case_name).width(96.0).show_ui(
+                    ui,
+                    |ui| {
                         for (i, r) in results.iter().enumerate() {
                             ui.selectable_value(&mut self.rlt_case, i, &r.case_name);
                         }
-                    });
+                    },
+                );
             }
         }
     }
@@ -1009,7 +1020,10 @@ impl Canvas {
             Action::SaveFile(id) => {
                 let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
                 if let Some(d) = def
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).set_file_name(format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT)).save_file()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Subassembly", &["json"])
+                        .set_file_name(format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT))
+                        .save_file()
                 {
                     match omp::subassembly::save_def(project, &d, &path) {
                         Ok(()) => self.info = Some(format!("saved {}", path.display())),
@@ -1026,11 +1040,8 @@ impl Canvas {
                 let n = clip.components.len();
                 let ok = self.paste_clipboard(project, clip, at);
                 if ok {
-                    self.info = Some(if n == 1 {
-                        "Pasted 1 component".into()
-                    } else {
-                        format!("Pasted {n} components")
-                    });
+                    self.info =
+                        Some(if n == 1 { "Pasted 1 component".into() } else { format!("Pasted {n} components") });
                 }
                 ok
             }
@@ -1042,11 +1053,22 @@ impl Canvas {
 /// default side unless moved by the user; the interfaces of each side are spread evenly along it
 /// (one interface sits in the middle).
 pub fn interface_positions(c: &omp::model::Component) -> Vec<(String, Pos2, Domain, bool, Vec2)> {
-    library::interface_points(c).into_iter().map(|(p, pt, d)| (p.name, Pos2::new(pt[0], pt[1]), p.domain, p.owner, Vec2::new(d[0], d[1]))).collect()
+    library::interface_points(c)
+        .into_iter()
+        .map(|(p, pt, d)| (p.name, Pos2::new(pt[0], pt[1]), p.domain, p.owner, Vec2::new(d[0], d[1])))
+        .collect()
 }
 
 /// Adds the connection with its line attachment.
-fn finish_connection(project: &mut Project, a: u32, pa: &str, b: u32, pb: &str, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
+fn finish_connection(
+    project: &mut Project,
+    a: u32,
+    pa: &str,
+    b: u32,
+    pb: &str,
+    ends: Option<[InterfacePlace; 2]>,
+    auto_sides: bool,
+) -> bool {
     let old_ends = if auto_sides { Some(conn_ends_and_sides(project)) } else { None };
     if !project.connect((a, pa), (b, pb)) {
         return false;
@@ -1176,7 +1198,8 @@ pub fn side_point(r: Rect, side: Side, order: f32) -> Pos2 {
 
 /// Side of a box nearest to `p`, with the position of `p` along it.
 pub fn nearest_side(r: Rect, p: Pos2) -> InterfacePlace {
-    let (dl, dr, dt, db) = ((p.x - r.left()).abs(), (p.x - r.right()).abs(), (p.y - r.top()).abs(), (p.y - r.bottom()).abs());
+    let (dl, dr, dt, db) =
+        ((p.x - r.left()).abs(), (p.x - r.right()).abs(), (p.y - r.top()).abs(), (p.y - r.bottom()).abs());
     let m = dl.min(dr).min(dt).min(db);
     let (side, order) = if m == dl {
         (Side::Left, (p.y - r.top()) / r.height())
@@ -1250,7 +1273,8 @@ fn side_toward_pt(r: Rect, q: Pos2) -> Side {
 fn conn_ends_and_sides(project: &Project) -> Vec<Option<(Pos2, Side, Pos2, Side)>> {
     let rects: HashMap<u32, Rect> = project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
     let mut interface_info: HashMap<(u32, &str), (Pos2, Vec2)> = HashMap::new();
-    let interfaces: Vec<(u32, Vec<(String, Pos2, Domain, bool, Vec2)>)> = project.components.iter().map(|c| (c.id, interface_positions(c))).collect();
+    let interfaces: Vec<(u32, Vec<(String, Pos2, Domain, bool, Vec2)>)> =
+        project.components.iter().map(|c| (c.id, interface_positions(c))).collect();
     for (id, ps) in &interfaces {
         for (n, p, _, _, dir) in ps {
             interface_info.insert((*id, n.as_str()), (*p, *dir));
@@ -1285,7 +1309,8 @@ fn conn_ends_and_sides(project: &Project) -> Vec<Option<(Pos2, Side, Pos2, Side)
                 None => (facing_sides(*rb, *ra).0, ra.center()),
             };
             sides[i] = Some((sa, sb));
-            let key = |side: Side, other: Pos2| if matches!(side, Side::Left | Side::Right) { other.y } else { other.x };
+            let key =
+                |side: Side, other: Pos2| if matches!(side, Side::Left | Side::Right) { other.y } else { other.x };
             groups.entry((c.a.comp, sa as u8)).or_default().push((i, 0, key(sa, ta_center)));
             groups.entry((c.b.comp, sb as u8)).or_default().push((i, 1, key(sb, tb_center)));
             out[i] = Some((ra.center(), sa, rb.center(), sb));
@@ -1322,10 +1347,7 @@ fn conn_ends_and_sides(project: &Project) -> Vec<Option<(Pos2, Side, Pos2, Side)
 /// Canvas points where each connection leaves its two boxes: at the interfaces, at the stored side
 /// anchors, or (auto sides) on the facing sides, spread evenly when several lines share a side.
 pub fn conn_points(project: &Project) -> Vec<Option<(Pos2, Pos2)>> {
-    conn_ends_and_sides(project)
-        .into_iter()
-        .map(|e| e.map(|(pa, _, pb, _)| (pa, pb)))
-        .collect()
+    conn_ends_and_sides(project).into_iter().map(|e| e.map(|(pa, _, pb, _)| (pa, pb))).collect()
 }
 
 /// Resolved connection polyline in both canvas and screen coordinates.
@@ -1650,7 +1672,8 @@ fn sync_ortho_after_box_change(
         if !a_moved && !b_moved {
             continue;
         }
-        if a_moved && b_moved
+        if a_moved
+            && b_moved
             && let Some(d) = group_delta
         {
             for p in &mut c.pts {
@@ -1713,7 +1736,16 @@ fn sync_ortho_after_box_change(
 
 /// Moves control point `k` in Edit Connections mode while preserving every adjacent non-free
 /// segment's horizontal/vertical orientation (moving freely along axes incident to free segments).
-fn move_ctrl_point(c: &mut Connection, k: usize, dx: f32, dy: f32, prev_horiz: bool, next_horiz: bool, pa: Pos2, pb: Pos2) {
+fn move_ctrl_point(
+    c: &mut Connection,
+    k: usize,
+    dx: f32,
+    dy: f32,
+    prev_horiz: bool,
+    next_horiz: bool,
+    pa: Pos2,
+    pb: Pos2,
+) {
     let n = c.pts.len();
     if k >= n {
         return;
@@ -1836,12 +1868,18 @@ fn snap_segment_orthogonal(c: &mut Connection, seg: usize, pa: Pos2, pb: Pos2) {
         let old_p0 = p0;
         if snap_horiz {
             c.pts[n - 1][1] = pb.y;
-            if !c.is_seg_free(n - 1) && (c.pts[n - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[n - 1][1] - prev_pt.y).abs() > 0.5 {
+            if !c.is_seg_free(n - 1)
+                && (c.pts[n - 1][0] - prev_pt.x).abs() > 0.5
+                && (c.pts[n - 1][1] - prev_pt.y).abs() > 0.5
+            {
                 c.insert_pt(n - 1, [old_p0.x, prev_pt.y]);
             }
         } else {
             c.pts[n - 1][0] = pb.x;
-            if !c.is_seg_free(n - 1) && (c.pts[n - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[n - 1][1] - prev_pt.y).abs() > 0.5 {
+            if !c.is_seg_free(n - 1)
+                && (c.pts[n - 1][0] - prev_pt.x).abs() > 0.5
+                && (c.pts[n - 1][1] - prev_pt.y).abs() > 0.5
+            {
                 c.insert_pt(n - 1, [prev_pt.x, old_p0.y]);
             }
         }
@@ -1862,12 +1900,14 @@ fn snap_segment_orthogonal(c: &mut Connection, seg: usize, pa: Pos2, pb: Pos2) {
             c.pts[seg][1] = ty;
             // Insert elbows if an adjacent orthogonal segment was collinear on the snapped axis
             let mut shifted = 0usize;
-            if prev_ortho && (c.pts[seg - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[seg - 1][1] - prev_pt.y).abs() > 0.5 {
+            if prev_ortho && (c.pts[seg - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[seg - 1][1] - prev_pt.y).abs() > 0.5
+            {
                 c.insert_pt(seg - 1, [p0.x, prev_pt.y]);
                 shifted = 1;
             }
             let s_after = seg + shifted;
-            if next_ortho && (c.pts[s_after][0] - next_pt.x).abs() > 0.5 && (c.pts[s_after][1] - next_pt.y).abs() > 0.5 {
+            if next_ortho && (c.pts[s_after][0] - next_pt.x).abs() > 0.5 && (c.pts[s_after][1] - next_pt.y).abs() > 0.5
+            {
                 c.insert_pt(s_after + 1, [p1.x, next_pt.y]);
             }
         } else {
@@ -1880,12 +1920,14 @@ fn snap_segment_orthogonal(c: &mut Connection, seg: usize, pa: Pos2, pb: Pos2) {
             c.pts[seg - 1][0] = tx;
             c.pts[seg][0] = tx;
             let mut shifted = 0usize;
-            if prev_ortho && (c.pts[seg - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[seg - 1][1] - prev_pt.y).abs() > 0.5 {
+            if prev_ortho && (c.pts[seg - 1][0] - prev_pt.x).abs() > 0.5 && (c.pts[seg - 1][1] - prev_pt.y).abs() > 0.5
+            {
                 c.insert_pt(seg - 1, [prev_pt.x, p0.y]);
                 shifted = 1;
             }
             let s_after = seg + shifted;
-            if next_ortho && (c.pts[s_after][0] - next_pt.x).abs() > 0.5 && (c.pts[s_after][1] - next_pt.y).abs() > 0.5 {
+            if next_ortho && (c.pts[s_after][0] - next_pt.x).abs() > 0.5 && (c.pts[s_after][1] - next_pt.y).abs() > 0.5
+            {
                 c.insert_pt(s_after + 1, [next_pt.x, p1.y]);
             }
         }
@@ -1950,7 +1992,8 @@ fn collect_snap_guides(snapped: Rect, targets: &[Rect], vertical: bool, src_anch
         let mut best_perp = f32::INFINITY;
         let mut best_target: Option<Rect> = None;
         for &t in targets {
-            let t_anchors = if vertical { [t.left(), t.center().x, t.right()] } else { [t.top(), t.center().y, t.bottom()] };
+            let t_anchors =
+                if vertical { [t.left(), t.center().x, t.right()] } else { [t.top(), t.center().y, t.bottom()] };
             if t_anchors.iter().any(|&ta| (ta - coord).abs() <= MATCH_EPS) {
                 let perp = snap_perp_gap(snapped, t, vertical);
                 if perp < best_perp {
@@ -2026,10 +2069,22 @@ fn snap_move_rect(raw: Rect, targets: &[Rect], tol: f32) -> (f32, f32, bool, boo
     if snapped_x || snapped_y {
         let snapped = raw.translate(Vec2::new(dx, dy));
         if snapped_x {
-            collect_snap_guides(snapped, targets, true, &[snapped.left(), snapped.center().x, snapped.right()], &mut guides);
+            collect_snap_guides(
+                snapped,
+                targets,
+                true,
+                &[snapped.left(), snapped.center().x, snapped.right()],
+                &mut guides,
+            );
         }
         if snapped_y {
-            collect_snap_guides(snapped, targets, false, &[snapped.top(), snapped.center().y, snapped.bottom()], &mut guides);
+            collect_snap_guides(
+                snapped,
+                targets,
+                false,
+                &[snapped.top(), snapped.center().y, snapped.bottom()],
+                &mut guides,
+            );
         }
     }
     (dx, dy, snapped_x, snapped_y, guides)
@@ -2151,7 +2206,9 @@ impl Canvas {
                 .collect();
             for (ci, c) in project.connections.iter_mut().enumerate() {
                 if c.auto_sides {
-                    if let (Some((pa, pb)), Some(&ra), Some(&rb)) = (ends.get(ci).copied().flatten(), boxes.get(&c.a.comp), boxes.get(&c.b.comp)) {
+                    if let (Some((pa, pb)), Some(&ra), Some(&rb)) =
+                        (ends.get(ci).copied().flatten(), boxes.get(&c.a.comp), boxes.get(&c.b.comp))
+                    {
                         c.ends = Some([nearest_side(ra, pa), nearest_side(rb, pb)]);
                     }
                     c.auto_sides = false;
@@ -2164,19 +2221,37 @@ impl Canvas {
 
     /// Connects `a` and `b` (optionally with fixed interfaces): directly when the interface pair is
     /// obvious, else through the interface-choice popup. Returns true if the project changed.
-    pub fn request_connection(&mut self, project: &mut Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>, ends: Option<[InterfacePlace; 2]>, auto_sides: bool) -> bool {
+    pub fn request_connection(
+        &mut self,
+        project: &mut Project,
+        a: u32,
+        pa: Option<&str>,
+        b: u32,
+        pb: Option<&str>,
+        ends: Option<[InterfacePlace; 2]>,
+        auto_sides: bool,
+    ) -> bool {
         let (ends, auto_sides) = if self.tidy_lines { (None, true) } else { (ends, auto_sides) };
         let names = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
         let pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
         if pairs.is_empty() {
             // explain with the reason of the most likely pair
             let why = match (pa, pb) {
-                (Some(x), Some(y)) => omp::validate::check_connection(project, &InterfaceRef { comp: a, interface: x.into() }, &InterfaceRef { comp: b, interface: y.into() }).err(),
+                (Some(x), Some(y)) => omp::validate::check_connection(
+                    project,
+                    &InterfaceRef { comp: a, interface: x.into() },
+                    &InterfaceRef { comp: b, interface: y.into() },
+                )
+                .err(),
                 _ => None,
             };
             self.message = Some(match why {
                 Some(e) => format!("connection refused: {e}"),
-                None => format!("connection refused: no compatible interfaces between {} and {} (or they are already connected)", names(a), names(b)),
+                None => format!(
+                    "connection refused: no compatible interfaces between {} and {} (or they are already connected)",
+                    names(a),
+                    names(b)
+                ),
             });
             return false;
         }
@@ -2198,10 +2273,7 @@ impl Canvas {
         let ifaces_a = project.comp(pc.a).map(library::interfaces_of).unwrap_or_default();
         let ifaces_b = project.comp(pc.b).map(library::interfaces_of).unwrap_or_default();
         let info_of = |list: &[library::InterfaceDef], ifname: &str| -> (Domain, bool) {
-            list.iter()
-                .find(|x| x.name == ifname)
-                .map(|x| (x.domain, x.owner))
-                .unwrap_or((Domain::Mech, false))
+            list.iter().find(|x| x.name == ifname).map(|x| (x.domain, x.owner)).unwrap_or((Domain::Mech, false))
         };
         let paint_port_glyph = |ui: &mut egui::Ui, dom: Domain, owner: bool, dark: bool| {
             let col = super::theme::domain_color(dom, dark);
@@ -2222,9 +2294,11 @@ impl Canvas {
                 ui.heading("Connect interfaces");
             });
             ui.label(
-                egui::RichText::new(format!("Multiple compatible interfaces exist between {na} and {nb}. Choose the pair to wire:"))
-                    .small()
-                    .weak(),
+                egui::RichText::new(format!(
+                    "Multiple compatible interfaces exist between {na} and {nb}. Choose the pair to wire:"
+                ))
+                .small()
+                .weak(),
             );
             ui.add_space(super::theme::SP_SM);
 
@@ -2264,7 +2338,8 @@ impl Canvas {
                 });
                 ui.end_row();
 
-                let b_interfaces: Vec<String> = pc.pairs.iter().filter(|(x, _)| *x == pc.pa).map(|(_, y)| y.clone()).collect();
+                let b_interfaces: Vec<String> =
+                    pc.pairs.iter().filter(|(x, _)| *x == pc.pa).map(|(_, y)| y.clone()).collect();
                 if !b_interfaces.contains(&pc.pb) {
                     pc.pb = b_interfaces.first().cloned().unwrap_or_default();
                 }
@@ -2472,9 +2547,14 @@ impl Canvas {
         // Read drag-and-drop release payloads once (taking consumes the payload)
         let dnd_released = resp.dnd_release_payload::<&'static str>().map(|k| *k);
         let dnd_stdcell_released = resp.dnd_release_payload::<StdCellDrag>().map(|c| c.0);
-        let dnd_hover = if dnd_released.is_some() { None } else { resp.dnd_hover_payload::<&'static str>().map(|k| *k) };
-        let dnd_stdcell_hover = if dnd_stdcell_released.is_some() { None } else { resp.dnd_hover_payload::<StdCellDrag>().map(|c| c.0) };
-        let dnd_active = dnd_hover.is_some() || dnd_released.is_some() || dnd_stdcell_hover.is_some() || dnd_stdcell_released.is_some();
+        let dnd_hover =
+            if dnd_released.is_some() { None } else { resp.dnd_hover_payload::<&'static str>().map(|k| *k) };
+        let dnd_stdcell_hover =
+            if dnd_stdcell_released.is_some() { None } else { resp.dnd_hover_payload::<StdCellDrag>().map(|c| c.0) };
+        let dnd_active = dnd_hover.is_some()
+            || dnd_released.is_some()
+            || dnd_stdcell_hover.is_some()
+            || dnd_stdcell_released.is_some();
         let pointer = if resp.hovered() || !matches!(self.drag, Drag::None) || dnd_active {
             resp.hover_pos().or_else(|| ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())))
         } else {
@@ -2520,17 +2600,35 @@ impl Canvas {
                     {
                         let keep_def = has_default_conn.contains(&key);
                         if keep_def {
-                            interfaces.push((InterfaceRef { comp: c.id, interface: name.clone() }, self.to_screen(origin, p_def), d, owner, dir_def));
+                            interfaces.push((
+                                InterfaceRef { comp: c.id, interface: name.clone() },
+                                self.to_screen(origin, p_def),
+                                d,
+                                owner,
+                                dir_def,
+                            ));
                         }
                         for &pt in pts {
                             if keep_def && pt.distance(p_def) < 0.5 {
                                 continue;
                             }
                             let dir = side_outward(nearest_side(cr, pt).side);
-                            interfaces.push((InterfaceRef { comp: c.id, interface: name.clone() }, self.to_screen(origin, pt), d, owner, dir));
+                            interfaces.push((
+                                InterfaceRef { comp: c.id, interface: name.clone() },
+                                self.to_screen(origin, pt),
+                                d,
+                                owner,
+                                dir,
+                            ));
                         }
                     } else {
-                        interfaces.push((InterfaceRef { comp: c.id, interface: name }, self.to_screen(origin, p_def), d, owner, dir_def));
+                        interfaces.push((
+                            InterfaceRef { comp: c.id, interface: name },
+                            self.to_screen(origin, p_def),
+                            d,
+                            owner,
+                            dir_def,
+                        ));
                     }
                 }
             }
@@ -2540,20 +2638,40 @@ impl Canvas {
         // generous pick radius: starting a connection should not need pixel precision
         let interface_hit = (interface_r + 7.0).max(10.0);
         let hit_interface = |p: Pos2| -> Option<usize> {
-            interfaces.iter().enumerate().filter(|(_, x)| x.1.distance(p) < interface_hit).min_by(|a, b| a.1.1.distance(p).partial_cmp(&b.1.1.distance(p)).unwrap()).map(|(i, _)| i)
+            interfaces
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| x.1.distance(p) < interface_hit)
+                .min_by(|a, b| a.1.1.distance(p).partial_cmp(&b.1.1.distance(p)).unwrap())
+                .map(|(i, _)| i)
         };
         let comp_rects: Vec<(u32, Rect)> = project
             .components
             .iter()
-            .map(|c| (c.id, Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom)))
+            .map(|c| {
+                (
+                    c.id,
+                    Rect::from_center_size(
+                        self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])),
+                        comp_size(c) * self.zoom,
+                    ),
+                )
+            })
             .collect();
-        let hit_comp = |p: Pos2| -> Option<u32> { comp_rects.iter().rev().find(|(_, r)| r.contains(p)).map(|(id, _)| *id) };
+        let hit_comp =
+            |p: Pos2| -> Option<u32> { comp_rects.iter().rev().find(|(_, r)| r.contains(p)).map(|(id, _)| *id) };
         // the border band of a box: dragging from it starts a connection (any side)
         let hit_edge = |p: Pos2| -> Option<u32> {
-            comp_rects.iter().rev().find(|(_, r)| r.expand(6.0).contains(p) && !r.shrink(7.0).contains(p)).map(|(id, _)| *id)
+            comp_rects
+                .iter()
+                .rev()
+                .find(|(_, r)| r.expand(6.0).contains(p) && !r.shrink(7.0).contains(p))
+                .map(|(id, _)| *id)
         };
         // bottom-right corner handle of a box
-        let hit_corner = |p: Pos2| -> Option<u32> { comp_rects.iter().rev().find(|(_, r)| r.right_bottom().distance(p) < 9.0).map(|(id, _)| *id) };
+        let hit_corner = |p: Pos2| -> Option<u32> {
+            comp_rects.iter().rev().find(|(_, r)| r.right_bottom().distance(p) < 9.0).map(|(id, _)| *id)
+        };
         let find_interface = |r: &InterfaceRef| interfaces.iter().find(|x| &x.0 == r);
         // connection polylines (canvas + screen): strictly orthogonal by default when `pts` is empty
         let paths: Vec<Option<ConnPath>> = project
@@ -2612,7 +2730,10 @@ impl Canvas {
             .iter()
             .map(|n| {
                 let sz = painter.layout(n.text.clone(), note_font.clone(), text_col, note_wrap).size();
-                Rect::from_min_size(self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1])), sz.max(Vec2::new(18.0, 18.0)))
+                Rect::from_min_size(
+                    self.to_screen(origin, Pos2::new(n.pos[0], n.pos[1])),
+                    sz.max(Vec2::new(18.0, 18.0)),
+                )
             })
             .collect();
         let hit_note = |p: Pos2| -> Option<usize> { note_rects.iter().position(|r| r.contains(p)) };
@@ -2624,66 +2745,72 @@ impl Canvas {
             self.snap_guides.clear();
         }
         if resp.drag_started_by(egui::PointerButton::Primary)
-            && let Some(p) = resp.interact_pointer_pos() {
-                self.bend = None;
-                self.snap_guides.clear();
-                if let Some(i) = hit_interface(p) {
-                    self.drag = Drag::Wire(interfaces[i].0.clone(), interfaces[i].1);
-                } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
-                    self.select_quiet(Selection::Comp(id));
-                    if let Some(c) = project.comp(id) {
-                        let start_size = comp_size(c);
-                        let top_left = Pos2::new(c.pos[0] - start_size.x * 0.5, c.pos[1] - start_size.y * 0.5);
-                        self.drag = Drag::Resize { id, top_left, start_size, raw_delta: Vec2::ZERO, snapped_x: false, snapped_y: false };
-                    }
-                } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn).or_else(|| hit_edge(p)) {
-                    // edit-connections mode: drag from anywhere on a box; otherwise from its border
-                    self.drag = Drag::WireComp(id, p);
-                } else if let Some((ci, k)) = hit_ctrl(p) {
-                    // edit-connections mode only: grab an existing control point handle
-                    self.select_quiet(Selection::Conn(ci));
-                    self.bend = Some((ci, k));
-                    if let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
-                        && k + 2 < cp.canvas.len()
-                    {
-                        let prev_horiz = is_seg_horiz_pts(cp.canvas[k], cp.canvas[k + 1], cp.sa);
-                        let next_horiz = is_seg_horiz_pts(cp.canvas[k + 1], cp.canvas[k + 2], cp.sb);
-                        self.drag = Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved: false };
-                    }
-                } else if let Some(id) = hit_comp(p) {
-                    self.select_quiet(Selection::Comp(id));
-                    if !self.multi.contains(&id) {
-                        self.multi.clear();
-                    }
-                    let ids: Vec<u32> = if self.multi.contains(&id) { self.multi.clone() } else { vec![id] };
-                    let starts: Vec<(u32, [f32; 2])> = ids
-                        .iter()
-                        .filter_map(|&cid| project.comp(cid).map(|c| (cid, c.pos)))
-                        .collect();
-                    self.drag = Drag::Move { ids, starts, raw_delta: Vec2::ZERO, snapped_x: false, snapped_y: false };
-                } else if let Some((ci, seg, _)) = hit_conn(p) {
-                    self.select_quiet(Selection::Conn(ci));
-                    if self.edit_conn {
-                        // edit-connections mode: dragging a segment inserts and pulls a new control point
-                        self.drag = Drag::InsertCtrl { ci, seg, start_screen: p, inserted: None };
-                    } else if !project.connections[ci].is_seg_free(seg)
-                        && let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
-                        && seg + 1 < cp.canvas.len()
-                    {
-                        // default right-angle mode: slide orthogonal segment up/down or left/right
-                        let fallback = if seg == 0 { cp.sa } else { cp.sb };
-                        let horizontal = is_seg_horiz_pts(cp.canvas[seg], cp.canvas[seg + 1], fallback);
-                        self.drag = Drag::Seg { ci, seg, pts_pair: None, horizontal, moved: false };
-                    }
-                } else if let Some(i) = hit_note(p) {
-                    self.select_quiet(Selection::Note(i));
-                    self.drag = Drag::MoveNote(i);
-                } else if shift {
-                    self.drag = Drag::Band(p);
-                } else {
-                    self.drag = Drag::Pan;
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.bend = None;
+            self.snap_guides.clear();
+            if let Some(i) = hit_interface(p) {
+                self.drag = Drag::Wire(interfaces[i].0.clone(), interfaces[i].1);
+            } else if let Some(id) = hit_corner(p).filter(|_| !self.edit_conn) {
+                self.select_quiet(Selection::Comp(id));
+                if let Some(c) = project.comp(id) {
+                    let start_size = comp_size(c);
+                    let top_left = Pos2::new(c.pos[0] - start_size.x * 0.5, c.pos[1] - start_size.y * 0.5);
+                    self.drag = Drag::Resize {
+                        id,
+                        top_left,
+                        start_size,
+                        raw_delta: Vec2::ZERO,
+                        snapped_x: false,
+                        snapped_y: false,
+                    };
                 }
+            } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn).or_else(|| hit_edge(p)) {
+                // edit-connections mode: drag from anywhere on a box; otherwise from its border
+                self.drag = Drag::WireComp(id, p);
+            } else if let Some((ci, k)) = hit_ctrl(p) {
+                // edit-connections mode only: grab an existing control point handle
+                self.select_quiet(Selection::Conn(ci));
+                self.bend = Some((ci, k));
+                if let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
+                    && k + 2 < cp.canvas.len()
+                {
+                    let prev_horiz = is_seg_horiz_pts(cp.canvas[k], cp.canvas[k + 1], cp.sa);
+                    let next_horiz = is_seg_horiz_pts(cp.canvas[k + 1], cp.canvas[k + 2], cp.sb);
+                    self.drag = Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved: false };
+                }
+            } else if let Some(id) = hit_comp(p) {
+                self.select_quiet(Selection::Comp(id));
+                if !self.multi.contains(&id) {
+                    self.multi.clear();
+                }
+                let ids: Vec<u32> = if self.multi.contains(&id) { self.multi.clone() } else { vec![id] };
+                let starts: Vec<(u32, [f32; 2])> =
+                    ids.iter().filter_map(|&cid| project.comp(cid).map(|c| (cid, c.pos))).collect();
+                self.drag = Drag::Move { ids, starts, raw_delta: Vec2::ZERO, snapped_x: false, snapped_y: false };
+            } else if let Some((ci, seg, _)) = hit_conn(p) {
+                self.select_quiet(Selection::Conn(ci));
+                if self.edit_conn {
+                    // edit-connections mode: dragging a segment inserts and pulls a new control point
+                    self.drag = Drag::InsertCtrl { ci, seg, start_screen: p, inserted: None };
+                } else if !project.connections[ci].is_seg_free(seg)
+                    && let Some(cp) = paths.get(ci).and_then(|x| x.as_ref())
+                    && seg + 1 < cp.canvas.len()
+                {
+                    // default right-angle mode: slide orthogonal segment up/down or left/right
+                    let fallback = if seg == 0 { cp.sa } else { cp.sb };
+                    let horizontal = is_seg_horiz_pts(cp.canvas[seg], cp.canvas[seg + 1], fallback);
+                    self.drag = Drag::Seg { ci, seg, pts_pair: None, horizontal, moved: false };
+                }
+            } else if let Some(i) = hit_note(p) {
+                self.select_quiet(Selection::Note(i));
+                self.drag = Drag::MoveNote(i);
+            } else if shift {
+                self.drag = Drag::Band(p);
+            } else {
+                self.drag = Drag::Pan;
             }
+        }
         if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
             self.pan += resp.drag_delta();
             self.clamp_pan(project, rect);
@@ -2710,12 +2837,8 @@ impl Canvas {
                             }
                         }
                         let (sx, sy, gx, gy, guides) = if snap_active && raw_rect.is_finite() {
-                            let targets: Vec<Rect> = project
-                                .components
-                                .iter()
-                                .filter(|c| !ids.contains(&c.id))
-                                .map(comp_rect)
-                                .collect();
+                            let targets: Vec<Rect> =
+                                project.components.iter().filter(|c| !ids.contains(&c.id)).map(comp_rect).collect();
                             snap_move_rect(raw_rect, &targets, snap_tol)
                         } else {
                             (0.0, 0.0, false, false, Vec::new())
@@ -2742,7 +2865,14 @@ impl Canvas {
                         if any_moved {
                             changed = true;
                             let new_ends = conn_ends_and_sides(project);
-                            sync_ortho_after_box_change(project, &ends_and_sides, &new_ends, ids, Some(frame_delta), false);
+                            sync_ortho_after_box_change(
+                                project,
+                                &ends_and_sides,
+                                &new_ends,
+                                ids,
+                                Some(frame_delta),
+                                false,
+                            );
                         }
                     }
                 }
@@ -2751,12 +2881,8 @@ impl Canvas {
                     *raw_delta += Vec2::new(d.x / zoom, d.y / zoom);
                     let raw_size = *start_size + *raw_delta;
                     let (new_size, gx, gy, guides) = if snap_active {
-                        let targets: Vec<Rect> = project
-                            .components
-                            .iter()
-                            .filter(|c| c.id != *id)
-                            .map(comp_rect)
-                            .collect();
+                        let targets: Vec<Rect> =
+                            project.components.iter().filter(|c| c.id != *id).map(comp_rect).collect();
                         snap_resize_rect(*top_left, raw_size, &targets, snap_tol)
                     } else {
                         (Vec2::new(raw_size.x.max(MIN_BOX_W), raw_size.y.max(MIN_BOX_H)), false, false, Vec::new())
@@ -2786,7 +2912,8 @@ impl Canvas {
                 Drag::Seg { ci, seg, pts_pair, horizontal, moved } => {
                     if d != Vec2::ZERO {
                         if pts_pair.is_none()
-                            && let (Some(c), Some(cp)) = (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
+                            && let (Some(c), Some(cp)) =
+                                (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
                         {
                             *pts_pair = prepare_ortho_seg_drag(c, cp, *seg, *horizontal);
                         }
@@ -2811,7 +2938,8 @@ impl Canvas {
                 }
                 Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved } => {
                     if d != Vec2::ZERO
-                        && let (Some(c), Some(cp)) = (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
+                        && let (Some(c), Some(cp)) =
+                            (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
                     {
                         materialize_virtual(c, cp);
                         if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
@@ -2824,7 +2952,9 @@ impl Canvas {
                 Drag::InsertCtrl { ci, seg, start_screen, inserted } => {
                     if let Some(p) = pointer {
                         if inserted.is_none() && p.distance(*start_screen) > 3.0 {
-                            if let (Some(c), Some(cp)) = (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref())) {
+                            if let (Some(c), Some(cp)) =
+                                (project.connections.get_mut(*ci), paths.get(*ci).and_then(|x| x.as_ref()))
+                            {
                                 materialize_virtual(c, cp);
                                 let cur_cp = ((p - origin - pan) / zoom).to_pos2();
                                 let idx = (*seg).min(c.pts.len());
@@ -2863,16 +2993,20 @@ impl Canvas {
                     // releasing on another interface of the same box also moves the interface (reordering)
                     let on_interface = hit_interface(p).filter(|i| interfaces[*i].0.comp != from_comp);
                     let target = hit_comp(p).filter(|id| *id != from_comp);
-                    if let (Some(interface), None, None, Some(r)) = (&from_interface, on_interface, target, own.filter(|r| r.expand(18.0 * self.zoom).contains(p))) {
+                    if let (Some(interface), None, None, Some(r)) =
+                        (&from_interface, on_interface, target, own.filter(|r| r.expand(18.0 * self.zoom).contains(p)))
+                    {
                         // released on (or next to) its own box: move the interface to the nearest side
                         let wire_old_ends = conn_ends_and_sides(project);
                         let pl = nearest_side(r, p);
                         if let Some(c) = project.comp_mut(from_comp) {
-                            c.interface_places.insert(interface.clone(), InterfacePlace { side: pl.side, order: pl.order });
+                            c.interface_places
+                                .insert(interface.clone(), InterfacePlace { side: pl.side, order: pl.order });
                             changed = true;
                         }
                         // keep any rearranged connections attached to this interface in sync with the new side
-                        let comp_box: HashMap<u32, Rect> = project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
+                        let comp_box: HashMap<u32, Rect> =
+                            project.components.iter().map(|c| (c.id, comp_rect(c))).collect();
                         for (ci, conn) in project.connections.iter_mut().enumerate() {
                             let a_match = conn.a.comp == from_comp && conn.a.interface == *interface;
                             let b_match = conn.b.comp == from_comp && conn.b.interface == *interface;
@@ -2880,7 +3014,11 @@ impl Canvas {
                                 continue;
                             }
                             if conn.auto_sides {
-                                if let (Some((pa, _, pb, _)), Some(&ra), Some(&rb)) = (ends_and_sides.get(ci).copied().flatten(), comp_box.get(&conn.a.comp), comp_box.get(&conn.b.comp)) {
+                                if let (Some((pa, _, pb, _)), Some(&ra), Some(&rb)) = (
+                                    ends_and_sides.get(ci).copied().flatten(),
+                                    comp_box.get(&conn.a.comp),
+                                    comp_box.get(&conn.b.comp),
+                                ) {
                                     let ea = if a_match { pl } else { nearest_side(ra, pa) };
                                     let eb = if b_match { pl } else { nearest_side(rb, pb) };
                                     conn.auto_sides = false;
@@ -2908,11 +3046,24 @@ impl Canvas {
                             None
                         } else if from_interface.is_some() {
                             // preserve exact attachment sides if either interface dot was rearranged
-                            let a_rearranged = project.comp(from_comp).and_then(|c| interface_positions(c).into_iter().find(|x| Some(x.0.as_str()) == from_interface.as_deref())).is_some_and(|(_, p0, ..)| self.to_canvas(origin, start).distance(p0) > 0.5);
-                            let b_rearranged = project.comp(to.comp).and_then(|c| interface_positions(c).into_iter().find(|x| x.0 == to.interface)).is_some_and(|(_, p0, ..)| self.to_canvas(origin, to_pos).distance(p0) > 0.5);
+                            let a_rearranged = project
+                                .comp(from_comp)
+                                .and_then(|c| {
+                                    interface_positions(c)
+                                        .into_iter()
+                                        .find(|x| Some(x.0.as_str()) == from_interface.as_deref())
+                                })
+                                .is_some_and(|(_, p0, ..)| self.to_canvas(origin, start).distance(p0) > 0.5);
+                            let b_rearranged = project
+                                .comp(to.comp)
+                                .and_then(|c| interface_positions(c).into_iter().find(|x| x.0 == to.interface))
+                                .is_some_and(|(_, p0, ..)| self.to_canvas(origin, to_pos).distance(p0) > 0.5);
                             if a_rearranged || b_rearranged {
                                 match (project.comp(from_comp).map(comp_rect), project.comp(to.comp).map(comp_rect)) {
-                                    (Some(ra), Some(rb)) => Some([nearest_side(ra, self.to_canvas(origin, start)), nearest_side(rb, self.to_canvas(origin, to_pos))]),
+                                    (Some(ra), Some(rb)) => Some([
+                                        nearest_side(ra, self.to_canvas(origin, start)),
+                                        nearest_side(rb, self.to_canvas(origin, to_pos)),
+                                    ]),
                                     _ => None,
                                 }
                             } else {
@@ -2920,10 +3071,23 @@ impl Canvas {
                             }
                         } else {
                             let ra = own.unwrap();
-                            let a_place = nearest_side(Rect::from_min_max(self.to_canvas(origin, ra.min), self.to_canvas(origin, ra.max)), self.to_canvas(origin, start));
-                            project.comp(to.comp).map(|c| [a_place, nearest_side(comp_rect(c), self.to_canvas(origin, to_pos))])
+                            let a_place = nearest_side(
+                                Rect::from_min_max(self.to_canvas(origin, ra.min), self.to_canvas(origin, ra.max)),
+                                self.to_canvas(origin, start),
+                            );
+                            project
+                                .comp(to.comp)
+                                .map(|c| [a_place, nearest_side(comp_rect(c), self.to_canvas(origin, to_pos))])
                         };
-                        changed |= self.request_connection(project, from_comp, from_interface.as_deref(), to.comp, Some(&to.interface), ends, self.edit_conn);
+                        changed |= self.request_connection(
+                            project,
+                            from_comp,
+                            from_interface.as_deref(),
+                            to.comp,
+                            Some(&to.interface),
+                            ends,
+                            self.edit_conn,
+                        );
                     } else if let Some(b) = target {
                         // dropped anywhere on another box: the line attaches where it was drawn
                         let crect = |id: u32| project.comp(id).map(comp_rect);
@@ -2934,13 +3098,22 @@ impl Canvas {
                             }
                             _ => None,
                         };
-                        changed |= self.request_connection(project, from_comp, from_interface.as_deref(), b, None, ends, self.edit_conn);
+                        changed |= self.request_connection(
+                            project,
+                            from_comp,
+                            from_interface.as_deref(),
+                            b,
+                            None,
+                            ends,
+                            self.edit_conn,
+                        );
                     }
                 }
                 Drag::Band(s0) => {
                     if let Some(p) = pointer {
                         let band = Rect::from_two_pos(*s0, p);
-                        let boxed: Vec<u32> = comp_rects.iter().filter(|(_, r)| band.intersects(*r)).map(|(id, _)| *id).collect();
+                        let boxed: Vec<u32> =
+                            comp_rects.iter().filter(|(_, r)| band.intersects(*r)).map(|(id, _)| *id).collect();
                         // ⌘/Ctrl held on release: the rectangle adds to the present selection
                         let single = match self.selected {
                             Some(Selection::Comp(c)) => Some(c),
@@ -3005,7 +3178,8 @@ impl Canvas {
                 }
                 Drag::Seg { ci, pts_pair: Some((pa_i, pb_i)), horizontal, moved: true, .. } => {
                     let cur_ends = conn_ends_and_sides(project);
-                    if let (Some(c), Some((pa, _, pb, _))) = (project.connections.get_mut(ci), cur_ends.get(ci).copied().flatten())
+                    if let (Some(c), Some((pa, _, pb, _))) =
+                        (project.connections.get_mut(ci), cur_ends.get(ci).copied().flatten())
                         && pa_i < c.pts.len()
                         && pb_i < c.pts.len()
                     {
@@ -3027,7 +3201,8 @@ impl Canvas {
                 }
                 Drag::Ctrl { ci, k, prev_horiz, next_horiz, moved: true } => {
                     let cur_ends = conn_ends_and_sides(project);
-                    if let (Some(c), Some((pa, _, pb, _))) = (project.connections.get_mut(ci), cur_ends.get(ci).copied().flatten())
+                    if let (Some(c), Some((pa, _, pb, _))) =
+                        (project.connections.get_mut(ci), cur_ends.get(ci).copied().flatten())
                         && k < c.pts.len()
                     {
                         let sx = (c.pts[k][0] / 5.0).round() * 5.0;
@@ -3050,47 +3225,48 @@ impl Canvas {
             self.snap_guides.clear();
         }
         if resp.double_clicked()
-            && let Some(p) = resp.interact_pointer_pos() {
-                if let Some((ci, k)) = hit_ctrl(p) {
-                    // edit-connections mode only: double-click handle deletes control point
-                    if let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref())) {
-                        materialize_virtual(c, cp);
-                        if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
-                            delete_control_point(c, k, pa, pb);
-                            self.bend = None;
-                            changed = true;
-                        }
-                    }
-                } else if self.edit_conn
-                    && hit_comp(p).is_none()
-                    && let Some((ci, seg, t)) = hit_conn(p)
-                {
-                    // edit-connections mode: double-click a segment inserts a control point right on it
-                    if let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref()))
-                        && seg + 1 < cp.canvas.len()
-                    {
-                        materialize_virtual(c, cp);
-                        let w0 = cp.canvas[seg];
-                        let w1 = cp.canvas[seg + 1];
-                        let proj = w0 + (w1 - w0) * t;
-                        let pt = if c.is_seg_free(seg) {
-                            [(proj.x / 5.0).round() * 5.0, (proj.y / 5.0).round() * 5.0]
-                        } else if is_seg_horiz_pts(w0, w1, cp.sa) {
-                            [(proj.x / 5.0).round() * 5.0, w0.y]
-                        } else {
-                            [w0.x, (proj.y / 5.0).round() * 5.0]
-                        };
-                        let idx = seg.min(c.pts.len());
-                        c.insert_pt(idx, pt);
-                        self.selected = Some(Selection::Conn(ci));
-                        self.bend = Some((ci, idx));
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            if let Some((ci, k)) = hit_ctrl(p) {
+                // edit-connections mode only: double-click handle deletes control point
+                if let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref())) {
+                    materialize_virtual(c, cp);
+                    if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
+                        delete_control_point(c, k, pa, pb);
+                        self.bend = None;
                         changed = true;
                     }
-                } else if let Some(id) = hit_comp(p).filter(|id| project.comp(*id).is_some_and(|c| c.sub.is_some())) {
-                    // double-click on a subassembly block: open its inside
-                    action = Some(Action::Enter(id));
                 }
+            } else if self.edit_conn
+                && hit_comp(p).is_none()
+                && let Some((ci, seg, t)) = hit_conn(p)
+            {
+                // edit-connections mode: double-click a segment inserts a control point right on it
+                if let (Some(c), Some(cp)) = (project.connections.get_mut(ci), paths.get(ci).and_then(|x| x.as_ref()))
+                    && seg + 1 < cp.canvas.len()
+                {
+                    materialize_virtual(c, cp);
+                    let w0 = cp.canvas[seg];
+                    let w1 = cp.canvas[seg + 1];
+                    let proj = w0 + (w1 - w0) * t;
+                    let pt = if c.is_seg_free(seg) {
+                        [(proj.x / 5.0).round() * 5.0, (proj.y / 5.0).round() * 5.0]
+                    } else if is_seg_horiz_pts(w0, w1, cp.sa) {
+                        [(proj.x / 5.0).round() * 5.0, w0.y]
+                    } else {
+                        [w0.x, (proj.y / 5.0).round() * 5.0]
+                    };
+                    let idx = seg.min(c.pts.len());
+                    c.insert_pt(idx, pt);
+                    self.selected = Some(Selection::Conn(ci));
+                    self.bend = Some((ci, idx));
+                    changed = true;
+                }
+            } else if let Some(id) = hit_comp(p).filter(|id| project.comp(*id).is_some_and(|c| c.sub.is_some())) {
+                // double-click on a subassembly block: open its inside
+                action = Some(Action::Enter(id));
             }
+        }
         // Helper for snapping a newly placed default-size component box
         let place_pos = |cp: Pos2, project: &Project| -> ([f32; 2], Vec<SnapGuide>) {
             if snap_active {
@@ -3106,15 +3282,16 @@ impl Canvas {
         };
         // components dragged from the library
         if let Some(kind) = dnd_released
-            && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
-                let cp = self.to_canvas(origin, p);
-                let (pos, _) = place_pos(cp, project);
-                let id = project.add(kind, pos);
-                self.selected = Some(Selection::Comp(id));
-                self.placing = None;
-                self.snap_guides.clear();
-                changed = true;
-            }
+            && let Some(p) = pointer.filter(|p| rect.contains(*p))
+        {
+            let cp = self.to_canvas(origin, p);
+            let (pos, _) = place_pos(cp, project);
+            let id = project.add(kind, pos);
+            self.selected = Some(Selection::Comp(id));
+            self.placing = None;
+            self.snap_guides.clear();
+            changed = true;
+        }
         if let Some(name) = dnd_stdcell_released
             && let Some(p) = pointer.filter(|p| rect.contains(*p))
         {
@@ -3140,109 +3317,117 @@ impl Canvas {
         // single-clicking a component, connection, or note opens its Properties panel immediately
         let open_props = resp.clicked() || resp.secondary_clicked() || resp.double_clicked();
         if (resp.clicked() || resp.secondary_clicked())
-            && let Some(p) = resp.interact_pointer_pos() {
-                self.bend = None;
-                if resp.secondary_clicked() {
-                    self.ctx_seg = None;
-                    self.ctx_pos = Some(self.to_canvas(origin, p));
-                }
-                if resp.clicked() {
-                    self.info = None;
-                }
-                if let Some(def) = self.placing_sub.take().filter(|_| resp.clicked()) {
-                    // an instance of a subassembly
-                    let cp = self.to_canvas(origin, p);
-                    let (pos, _) = place_pos(cp, project);
-                    match omp::subassembly::add_instance(project, &def, pos, None) {
-                        Ok(id) => {
-                            self.selected = Some(Selection::Comp(id));
-                            self.message = None;
-                            changed = true;
-                        }
-                        Err(e) => self.message = Some(e),
-                    }
-                } else if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
-                    let cp = self.to_canvas(origin, p);
-                    let (pos, _) = place_pos(cp, project);
-                    let id = project.add(kind, pos);
-                    self.selected = Some(Selection::Comp(id));
-                    changed = true;
-                } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn && resp.clicked()) {
-                    // edit-connections mode: first click picks, second click connects
-                    match self.pick {
-                        Some(a) if a != id => {
-                            changed |= self.request_connection(project, a, None, id, None, None, true);
-                            self.pick = None;
-                            self.select_quiet(Selection::Comp(id));
-                        }
-                        Some(_) => self.pick = None,
-                        None => {
-                            self.pick = Some(id);
-                            self.select_quiet(Selection::Comp(id));
-                        }
-                    }
-                } else if let Some(id) = hit_comp(p) {
-                    if (shift || toggle_mod) && resp.clicked() {
-                        // shift or ⌘/Ctrl + click: add the component to (or take it from) the multiple selection
-                        if self.multi.is_empty()
-                            && let Some(Selection::Comp(first)) = self.selected {
-                                self.multi.push(first);
-                            }
-                        match self.multi.iter().position(|x| *x == id) {
-                            Some(k) => {
-                                self.multi.remove(k);
-                            }
-                            None => self.multi.push(id),
-                        }
-                        match self.multi.len() {
-                            0 => self.selected = None,
-                            1 => {
-                                let only = self.multi[0];
-                                self.multi.clear();
-                                self.select_quiet(Selection::Comp(only));
-                            }
-                            _ => {
-                                self.selected = None;
-                            }
-                        }
-                        // adding to or taking from the selection is quiet too
-                        self.props_decided = true;
-                    } else {
-                        // right-click inside a multiple selection keeps it (its menu groups the components)
-                        if !(resp.secondary_clicked() && self.multi.contains(&id)) {
-                            self.multi.clear();
-                        }
-                        let open = open_props && !(resp.secondary_clicked() && self.multi.len() >= 2);
-                        self.select_click(Selection::Comp(id), open);
-                    }
-                } else if let Some(i) = hit_note(p) {
-                    self.select_click(Selection::Note(i), open_props);
-                } else if let Some((ci, k)) = hit_ctrl(p) {
-                    self.select_click(Selection::Conn(ci), open_props);
-                    // a double-click has just removed the point under the pointer
-                    self.bend = Some((ci, k)).filter(|_| !resp.double_clicked());
-                } else if let Some((i, seg, t)) = hit_conn(p) {
-                    self.select_click(Selection::Conn(i), open_props);
-                    if resp.secondary_clicked()
-                        && let Some(cp) = paths.get(i).and_then(|x| x.as_ref())
-                        && seg + 1 < cp.canvas.len()
-                    {
-                        let proj = cp.canvas[seg] + (cp.canvas[seg + 1] - cp.canvas[seg]) * t;
-                        self.ctx_seg = Some((i, seg, proj));
-                    }
-                } else if resp.clicked() {
-                    self.selected = None;
-                    self.multi.clear();
-                    if !self.props_pinned {
-                        self.props_open = false;
-                        self.show_info = false;
-                    }
-                    self.pick = None;
-                }
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.bend = None;
+            if resp.secondary_clicked() {
+                self.ctx_seg = None;
+                self.ctx_pos = Some(self.to_canvas(origin, p));
             }
+            if resp.clicked() {
+                self.info = None;
+            }
+            if let Some(def) = self.placing_sub.take().filter(|_| resp.clicked()) {
+                // an instance of a subassembly
+                let cp = self.to_canvas(origin, p);
+                let (pos, _) = place_pos(cp, project);
+                match omp::subassembly::add_instance(project, &def, pos, None) {
+                    Ok(id) => {
+                        self.selected = Some(Selection::Comp(id));
+                        self.message = None;
+                        changed = true;
+                    }
+                    Err(e) => self.message = Some(e),
+                }
+            } else if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
+                let cp = self.to_canvas(origin, p);
+                let (pos, _) = place_pos(cp, project);
+                let id = project.add(kind, pos);
+                self.selected = Some(Selection::Comp(id));
+                changed = true;
+            } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn && resp.clicked()) {
+                // edit-connections mode: first click picks, second click connects
+                match self.pick {
+                    Some(a) if a != id => {
+                        changed |= self.request_connection(project, a, None, id, None, None, true);
+                        self.pick = None;
+                        self.select_quiet(Selection::Comp(id));
+                    }
+                    Some(_) => self.pick = None,
+                    None => {
+                        self.pick = Some(id);
+                        self.select_quiet(Selection::Comp(id));
+                    }
+                }
+            } else if let Some(id) = hit_comp(p) {
+                if (shift || toggle_mod) && resp.clicked() {
+                    // shift or ⌘/Ctrl + click: add the component to (or take it from) the multiple selection
+                    if self.multi.is_empty()
+                        && let Some(Selection::Comp(first)) = self.selected
+                    {
+                        self.multi.push(first);
+                    }
+                    match self.multi.iter().position(|x| *x == id) {
+                        Some(k) => {
+                            self.multi.remove(k);
+                        }
+                        None => self.multi.push(id),
+                    }
+                    match self.multi.len() {
+                        0 => self.selected = None,
+                        1 => {
+                            let only = self.multi[0];
+                            self.multi.clear();
+                            self.select_quiet(Selection::Comp(only));
+                        }
+                        _ => {
+                            self.selected = None;
+                        }
+                    }
+                    // adding to or taking from the selection is quiet too
+                    self.props_decided = true;
+                } else {
+                    // right-click inside a multiple selection keeps it (its menu groups the components)
+                    if !(resp.secondary_clicked() && self.multi.contains(&id)) {
+                        self.multi.clear();
+                    }
+                    let open = open_props && !(resp.secondary_clicked() && self.multi.len() >= 2);
+                    self.select_click(Selection::Comp(id), open);
+                }
+            } else if let Some(i) = hit_note(p) {
+                self.select_click(Selection::Note(i), open_props);
+            } else if let Some((ci, k)) = hit_ctrl(p) {
+                self.select_click(Selection::Conn(ci), open_props);
+                // a double-click has just removed the point under the pointer
+                self.bend = Some((ci, k)).filter(|_| !resp.double_clicked());
+            } else if let Some((i, seg, t)) = hit_conn(p) {
+                self.select_click(Selection::Conn(i), open_props);
+                if resp.secondary_clicked()
+                    && let Some(cp) = paths.get(i).and_then(|x| x.as_ref())
+                    && seg + 1 < cp.canvas.len()
+                {
+                    let proj = cp.canvas[seg] + (cp.canvas[seg + 1] - cp.canvas[seg]) * t;
+                    self.ctx_seg = Some((i, seg, proj));
+                }
+            } else if resp.clicked() {
+                self.selected = None;
+                self.multi.clear();
+                if !self.props_pinned {
+                    self.props_open = false;
+                    self.show_info = false;
+                }
+                self.pick = None;
+            }
+        }
         if resp.hovered() {
             let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
-            let z = if zd != 1.0 { zd } else if ui.input(|i| i.modifiers.command) { (scroll.y * 0.003).exp() } else { 1.0 };
+            let z = if zd != 1.0 {
+                zd
+            } else if ui.input(|i| i.modifiers.command) {
+                (scroll.y * 0.003).exp()
+            } else {
+                1.0
+            };
             if z != 1.0 {
                 if let Some(p) = pointer {
                     let before = self.to_canvas(origin, p);
@@ -3256,7 +3441,8 @@ impl Canvas {
                 self.clamp_pan(project, rect);
             }
         }
-        let kb_free = !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) && self.pending.is_none();
+        let kb_free =
+            !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) && self.pending.is_none();
         let has_sel_or_mode = self.selected.is_some()
             || !self.multi.is_empty()
             || self.placing.is_some()
@@ -3289,7 +3475,13 @@ impl Canvas {
         resp.context_menu(|ui| match self.selected.clone() {
             Some(Selection::Comp(id)) => {
                 if self.multi.len() >= 2 && self.multi.contains(&id) {
-                    if ui.button(format!("Create subassembly from the {} selected components", self.multi.len())).on_hover_text("Group them into one block; the connections that leave the group become its ports").clicked() {
+                    if ui
+                        .button(format!("Create subassembly from the {} selected components", self.multi.len()))
+                        .on_hover_text(
+                            "Group them into one block; the connections that leave the group become its ports",
+                        )
+                        .clicked()
+                    {
                         action = Some(Action::Group(self.multi.clone()));
                         ui.close();
                     }
@@ -3301,7 +3493,11 @@ impl Canvas {
                 }
                 ui.separator();
                 if project.comp(id).is_some_and(|c| c.sub.is_some()) {
-                    if ui.button("Enter subassembly").on_hover_text("Edit the inside (double-click the block)").clicked() {
+                    if ui
+                        .button("Enter subassembly")
+                        .on_hover_text("Edit the inside (double-click the block)")
+                        .clicked()
+                    {
                         action = Some(Action::Enter(id));
                         ui.close();
                     }
@@ -3309,7 +3505,11 @@ impl Canvas {
                         action = Some(Action::Explode(id));
                         ui.close();
                     }
-                    if ui.button("Save to the library").on_hover_text("Store this subassembly in your library to insert it into other models").clicked() {
+                    if ui
+                        .button("Save to the library")
+                        .on_hover_text("Store this subassembly in your library to insert it into other models")
+                        .clicked()
+                    {
                         action = Some(Action::SaveLibrary(id));
                         ui.close();
                     }
@@ -3326,11 +3526,8 @@ impl Canvas {
                     if let Some(clip) = self.copy_selected(project) {
                         let n = clip.components.len();
                         *clipboard = Some(clip);
-                        self.info = Some(if n == 1 {
-                            "Copied 1 component".into()
-                        } else {
-                            format!("Copied {n} components")
-                        });
+                        self.info =
+                            Some(if n == 1 { "Copied 1 component".into() } else { format!("Copied {n} components") });
                     }
                     ui.close();
                 }
@@ -3343,15 +3540,22 @@ impl Canvas {
                     action = Some(Action::Duplicate);
                     ui.close();
                 }
-                if project.comp(id).map(|c| !c.interface_places.is_empty()).unwrap_or(false) && ui.button("Reset interface positions").clicked() {
+                if project.comp(id).map(|c| !c.interface_places.is_empty()).unwrap_or(false)
+                    && ui.button("Reset interface positions").clicked()
+                {
                     if let Some(c) = project.comp_mut(id) {
                         c.interface_places.clear();
                         changed = true;
                     }
                     ui.close();
                 }
-                if ui.button("Set image…").on_hover_text("PNG or JPEG shown in the box (embedded in the model)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]).pick_file() {
+                if ui
+                    .button("Set image…")
+                    .on_hover_text("PNG or JPEG shown in the box (embedded in the model)")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]).pick_file()
+                    {
                         match std::fs::read(&path) {
                             Ok(bytes) if image::load_from_memory(&bytes).is_ok() => {
                                 if let Some(c) = project.comp_mut(id) {
@@ -3407,7 +3611,9 @@ impl Canvas {
                             "Allow non-orthogonal (free angle)"
                         };
                         if ui.button(toggle_lbl).clicked() {
-                            if let (Some(c), Some(cp)) = (project.connections.get_mut(i), paths.get(i).and_then(|x| x.as_ref())) {
+                            if let (Some(c), Some(cp)) =
+                                (project.connections.get_mut(i), paths.get(i).and_then(|x| x.as_ref()))
+                            {
                                 materialize_virtual(c, cp);
                                 if is_free {
                                     if let (Some(&pa), Some(&pb)) = (cp.canvas.first(), cp.canvas.last()) {
@@ -3422,7 +3628,8 @@ impl Canvas {
                             ui.close();
                         }
                         if ui.button("Add control point here").clicked() {
-                            if let (Some(c), Some(cp)) = (project.connections.get_mut(i), paths.get(i).and_then(|x| x.as_ref()))
+                            if let (Some(c), Some(cp)) =
+                                (project.connections.get_mut(i), paths.get(i).and_then(|x| x.as_ref()))
                                 && seg + 1 < cp.canvas.len()
                             {
                                 materialize_virtual(c, cp);
@@ -3484,7 +3691,10 @@ impl Canvas {
             }
             None => {
                 if self.multi.len() >= 2 {
-                    if ui.button(format!("Create subassembly from the {} selected components", self.multi.len())).clicked() {
+                    if ui
+                        .button(format!("Create subassembly from the {} selected components", self.multi.len()))
+                        .clicked()
+                    {
                         action = Some(Action::Group(self.multi.clone()));
                         ui.close();
                     }
@@ -3531,12 +3741,7 @@ impl Canvas {
         let query_lc = self.search.trim().to_lowercase();
         let search_active = !query_lc.is_empty();
         let matched_ids: std::collections::HashSet<u32> = if search_active {
-            project
-                .components
-                .iter()
-                .filter(|c| comp_matches_search(c, project, &query_lc))
-                .map(|c| c.id)
-                .collect()
+            project.components.iter().filter(|c| comp_matches_search(c, project, &query_lc)).map(|c| c.id).collect()
         } else {
             Default::default()
         };
@@ -3545,8 +3750,11 @@ impl Canvas {
         // interface labels for side-attached lines on multi-interface boxes, painted over boxes
         // (point, direction into the line, box center, interface label, dimmed)
         let mut end_labels: Vec<(Pos2, Vec2, Pos2, String, bool)> = vec![];
-        let hover_ctrl = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_ctrl(p) } else { None });
-        let hover_seg = pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() && hover_ctrl.is_none() { hit_conn(p) } else { None });
+        let hover_ctrl =
+            pointer.and_then(|p| if hit_interface(p).is_none() && hit_comp(p).is_none() { hit_ctrl(p) } else { None });
+        let hover_seg = pointer.and_then(|p| {
+            if hit_interface(p).is_none() && hit_comp(p).is_none() && hover_ctrl.is_none() { hit_conn(p) } else { None }
+        });
         let hover_conn = hover_ctrl.map(|x| x.0).or_else(|| hover_seg.map(|x| x.0));
         // cursor hints for active drags or segment/handle/wiring-border hover
         let mut hover_wire_edge: Option<u32> = None;
@@ -3568,7 +3776,10 @@ impl Canvas {
                 if let Some(p) = pointer {
                     if hit_interface(p).is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                    } else if !self.edit_conn && hit_corner(p).is_none() && let Some(eid) = hit_edge(p) {
+                    } else if !self.edit_conn
+                        && hit_corner(p).is_none()
+                        && let Some(eid) = hit_edge(p)
+                    {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                         hover_wire_edge = Some(eid);
                     } else if self.edit_conn {
@@ -3658,7 +3869,14 @@ impl Canvas {
                     if s + 1 < pts.len() {
                         let seg_hov = hover_seg.is_some_and(|(ci, hs, _)| ci == i && hs == s);
                         if sel || seg_hov {
-                            paint_dashed_seg(&painter, pts[s], pts[s + 1], Stroke::new((w * 0.75).max(1.5), free_accent), 6.0, 4.0);
+                            paint_dashed_seg(
+                                &painter,
+                                pts[s],
+                                pts[s + 1],
+                                Stroke::new((w * 0.75).max(1.5), free_accent),
+                                6.0,
+                                4.0,
+                            );
                         }
                         let mid = pts[s] + (pts[s + 1] - pts[s]) * 0.5;
                         let rad = if seg_hov || sel { 4.8 } else { 3.6 };
@@ -3702,7 +3920,12 @@ impl Canvas {
                                 bg
                             };
                             painter.rect_filled(r, 1.0, fill);
-                            painter.rect_stroke(r, 1.0, Stroke::new(if picked || cp.is_virtual { 1.8 } else { 1.0 }, edge), StrokeKind::Inside);
+                            painter.rect_stroke(
+                                r,
+                                1.0,
+                                Stroke::new(if picked || cp.is_virtual { 1.8 } else { 1.0 }, edge),
+                                StrokeKind::Inside,
+                            );
                         }
                     }
                 }
@@ -3713,7 +3936,12 @@ impl Canvas {
         {
             let sig_col = if dark { Color32::from_rgb(150, 160, 185) } else { Color32::from_rgb(105, 115, 140) };
             for (a, b) in signal_links(project) {
-                let (Some(ra), Some(rb)) = (comp_rects.iter().find(|x| x.0 == a).map(|x| x.1), comp_rects.iter().find(|x| x.0 == b).map(|x| x.1)) else { continue };
+                let (Some(ra), Some(rb)) = (
+                    comp_rects.iter().find(|x| x.0 == a).map(|x| x.1),
+                    comp_rects.iter().find(|x| x.0 == b).map(|x| x.1),
+                ) else {
+                    continue;
+                };
                 let col = if search_active && !(matched_ids.contains(&a) && matched_ids.contains(&b)) {
                     dim_color(sig_col, bg, 0.78)
                 } else {
@@ -3724,12 +3952,27 @@ impl Canvas {
         }
         if let Drag::Wire(from, start) = &self.drag {
             if let Some(r) = comp_rects.iter().find(|(id, _)| *id == from.comp).map(|x| x.1)
-                && pointer.map(|p| r.expand(18.0 * self.zoom).contains(p) && hit_interface(p).is_none() && hit_comp(p).is_none_or(|c| c == from.comp)).unwrap_or(false) {
-                    painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(1.5, super::theme::accent(dark)), StrokeKind::Outside);
-                }
+                && pointer
+                    .map(|p| {
+                        r.expand(18.0 * self.zoom).contains(p)
+                            && hit_interface(p).is_none()
+                            && hit_comp(p).is_none_or(|c| c == from.comp)
+                    })
+                    .unwrap_or(false)
+            {
+                painter.rect_stroke(
+                    r.expand(3.0),
+                    8.0,
+                    Stroke::new(1.5, super::theme::accent(dark)),
+                    StrokeKind::Outside,
+                );
+            }
             if let Some(p) = pointer {
                 let dom = interfaces.iter().find(|x| x.0 == *from).map(|x| x.2).unwrap_or(Domain::Mech);
-                painter.line_segment([*start, p], Stroke::new(2.0, super::theme::domain_color(dom, dark).gamma_multiply(0.75)));
+                painter.line_segment(
+                    [*start, p],
+                    Stroke::new(2.0, super::theme::domain_color(dom, dark).gamma_multiply(0.75)),
+                );
             }
         }
         let wiring_from = match &self.drag {
@@ -3738,19 +3981,23 @@ impl Canvas {
             _ => None,
         };
         if let Drag::WireComp(_, start) = &self.drag
-            && let Some(p) = pointer {
-                painter.line_segment([*start, p], Stroke::new(2.0, super::theme::accent(dark)));
-            }
+            && let Some(p) = pointer
+        {
+            painter.line_segment([*start, p], Stroke::new(2.0, super::theme::accent(dark)));
+        }
         // target box of a connection being drawn
         if let (Some(from), Some(p)) = (wiring_from, pointer)
-            && let Some(r) = hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
-                painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(2.0, super::theme::success(dark)), StrokeKind::Outside);
-            }
+            && let Some(r) =
+                hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1)
+        {
+            painter.rect_stroke(r.expand(3.0), 8.0, Stroke::new(2.0, super::theme::success(dark)), StrokeKind::Outside);
+        }
         // component picked in edit-connections mode
         if let Some(r) = self.pick.and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
             painter.rect_stroke(r.expand(4.0), 9.0, Stroke::new(2.5, super::theme::success(dark)), StrokeKind::Outside);
             if let Some(p) = pointer.filter(|p| !r.contains(*p)) {
-                painter.line_segment([r.center(), p], Stroke::new(1.5, super::theme::success(dark).gamma_multiply(0.6)));
+                painter
+                    .line_segment([r.center(), p], Stroke::new(1.5, super::theme::success(dark).gamma_multiply(0.6)));
             }
         }
         let fs = (12.0 * self.zoom).clamp(10.0, 18.0);
@@ -3802,7 +4049,8 @@ impl Canvas {
             if !legend_items.iter().any(|(l, _)| *l == legend_lbl) {
                 legend_items.push((legend_lbl, base_dc));
             }
-            let r = Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
+            let r =
+                Rect::from_center_size(self.to_screen(origin, Pos2::new(c.pos[0], c.pos[1])), comp_size(c) * self.zoom);
             let sel = self.selected == Some(Selection::Comp(c.id)) || self.multi.contains(&c.id);
             let is_match = !search_active || matched_ids.contains(&c.id);
             let dimmed = search_active && !is_match;
@@ -3843,10 +4091,19 @@ impl Canvas {
                 // stacked sheets behind the block
                 for k in [2.0_f32, 1.0] {
                     painter.rect_filled(r.translate(Vec2::new(4.0 * k, 4.0 * k)), CornerRadius::same(8), fill);
-                    painter.rect_stroke(r.translate(Vec2::new(4.0 * k, 4.0 * k)), CornerRadius::same(8), Stroke::new(1.0, dc.gamma_multiply(0.6)), StrokeKind::Outside);
+                    painter.rect_stroke(
+                        r.translate(Vec2::new(4.0 * k, 4.0 * k)),
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, dc.gamma_multiply(0.6)),
+                        StrokeKind::Outside,
+                    );
                 }
             }
-            painter.rect_filled(r.translate(Vec2::new(2.0, 3.0)), CornerRadius::same(8), Color32::from_black_alpha(if dimmed { 10 } else { 40 }));
+            painter.rect_filled(
+                r.translate(Vec2::new(2.0, 3.0)),
+                CornerRadius::same(8),
+                Color32::from_black_alpha(if dimmed { 10 } else { 40 }),
+            );
             painter.rect_filled(r, CornerRadius::same(8), fill);
             let band_max = (r.height() * 0.45).max(6.0);
             let band_h = (15.0 * self.zoom).max(14.0).min(band_max);
@@ -3854,9 +4111,18 @@ impl Canvas {
             painter.rect_filled(band, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, dc);
             if band.height() >= 11.5 && band.width() >= 20.0 {
                 let band_font = FontId::proportional((10.0 * self.zoom).clamp(10.0, 13.0));
-                painter.with_clip_rect(band.shrink2(Vec2::new(3.0, 0.0))).text(band.center(), Align2::CENTER_CENTER, tag, band_font, band_text_col);
+                painter.with_clip_rect(band.shrink2(Vec2::new(3.0, 0.0))).text(
+                    band.center(),
+                    Align2::CENTER_CENTER,
+                    tag,
+                    band_font,
+                    band_text_col,
+                );
             }
-            let body = Rect::from_min_max(Pos2::new(r.left() + 3.0, band.bottom() + 2.0), Pos2::new(r.right() - 3.0, r.bottom() - 3.0));
+            let body = Rect::from_min_max(
+                Pos2::new(r.left() + 3.0, band.bottom() + 2.0),
+                Pos2::new(r.right() - 3.0, r.bottom() - 3.0),
+            );
             match self.texture(ui.ctx(), c) {
                 Some(tex) => {
                     // fit the image into the box, keeping its own aspect ratio
@@ -3870,12 +4136,28 @@ impl Canvas {
                     if let Some(s) = &c.sub {
                         // definition name and size of the block, truncated cleanly inside `body`
                         let max_bw = (body.width() - 6.0).max(16.0);
-                        let mut title_job = egui::text::LayoutJob::simple_singleline(s.def.clone(), FontId::proportional((12.5 * self.zoom).clamp(10.5, 20.0)), dc);
+                        let mut title_job = egui::text::LayoutJob::simple_singleline(
+                            s.def.clone(),
+                            FontId::proportional((12.5 * self.zoom).clamp(10.5, 20.0)),
+                            dc,
+                        );
                         title_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
                         let tg = painter.layout_job(title_job);
-                        let sub = format!("{} port(s){}", s.ports.len(), if c.params.is_empty() { String::new() } else { format!(" · {} param(s)", c.params.len()) });
+                        let sub = format!(
+                            "{} port(s){}",
+                            s.ports.len(),
+                            if c.params.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {} param(s)", c.params.len())
+                            }
+                        );
                         let sub_col = label_col.gamma_multiply(0.75);
-                        let mut sub_job = egui::text::LayoutJob::simple_singleline(sub, FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)), sub_col);
+                        let mut sub_job = egui::text::LayoutJob::simple_singleline(
+                            sub,
+                            FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
+                            sub_col,
+                        );
                         sub_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
                         let sg = painter.layout_job(sub_job);
                         let bp = painter.with_clip_rect(body);
@@ -3884,8 +4166,18 @@ impl Canvas {
                         let sc = body.center() + Vec2::new(0.0, 9.0 * self.zoom);
                         bp.galley(Pos2::new(sc.x - sg.size().x * 0.5, sc.y - sg.size().y * 0.5), sg, sub_col);
                     } else if let Some(def) = def {
-                        let fs_icon = (22.0 * self.zoom * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3)).min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3)).clamp(0.6, 4.0)).max(6.0);
-                        super::icons::paint(&painter, Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)), super::icons::kind(def.kind), dc);
+                        let fs_icon = (22.0
+                            * self.zoom
+                            * (body.height() / (BOX_H - 15.0) / self.zoom.max(1e-3))
+                                .min(body.width() / (BOX_W - 6.0) / self.zoom.max(1e-3))
+                                .clamp(0.6, 4.0))
+                        .max(6.0);
+                        super::icons::paint(
+                            &painter,
+                            Rect::from_center_size(body.center(), Vec2::splat(1.25 * fs_icon)),
+                            super::icons::kind(def.kind),
+                            dc,
+                        );
                     }
                 }
             }
@@ -3915,7 +4207,10 @@ impl Canvas {
             }
             // defer name painting until after interface dots so bottom-side dots never cover the label
             let name_galley = painter.layout_no_wrap(c.name.clone(), FontId::proportional(fs), label_col);
-            let name_rect = Rect::from_min_size(Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 4.0), name_galley.size());
+            let name_rect = Rect::from_min_size(
+                Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 4.0),
+                name_galley.size(),
+            );
             comp_labels.push((name_rect, name_galley, label_col));
             // validation badge
             let mine: Vec<&Issue> = issues.iter().filter(|i| i.comp == Some(c.id)).collect();
@@ -3924,18 +4219,30 @@ impl Canvas {
                 let badge_txt = fmt_rlt_value(v, &unit);
                 let x_shift = if has_issue_badge { -14.0 } else { 2.0 };
                 let anchor = Pos2::new(r.right() + x_shift, r.top() - 3.0);
-                let tip_txt = format!("{}\n{} ({}): {}", c.name, ch_name, self.rlt_stat.name(), super::viewkit::fmt_unit(v, &unit));
+                let tip_txt = format!(
+                    "{}\n{} ({}): {}",
+                    c.name,
+                    ch_name,
+                    self.rlt_stat.name(),
+                    super::viewkit::fmt_unit(v, &unit)
+                );
                 rlt_badges.push((anchor, badge_txt, rcol, dimmed, tip_txt));
             }
             if has_issue_badge {
                 let err = mine.iter().any(|i| i.error);
                 let base_col = if err { super::theme::error(dark) } else { super::theme::warn(dark) };
                 let col = if dimmed { dim_color(base_col, bg, 0.74) } else { base_col };
-                let badge_ink = if dimmed { dim_color(super::theme::contrast_ink(base_col), bg, 0.72) } else { super::theme::contrast_ink(base_col) };
+                let badge_ink = if dimmed {
+                    dim_color(super::theme::contrast_ink(base_col), bg, 0.72)
+                } else {
+                    super::theme::contrast_ink(base_col)
+                };
                 let bc = Pos2::new(r.right() - 2.0, r.top() + 2.0);
                 painter.circle_filled(bc, 8.0, col);
                 painter.text(bc, Align2::CENTER_CENTER, "!", FontId::proportional(12.0), badge_ink);
-                if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false) && matches!(self.drag, Drag::None) {
+                if pointer.map(|p| p.distance(bc) < 10.0 || r.contains(p)).unwrap_or(false)
+                    && matches!(self.drag, Drag::None)
+                {
                     // painted last (over every box, line and interface) once all boxes are drawn
                     let t = mine.iter().map(|i| (i.error, i.msg.clone())).collect::<Vec<_>>();
                     issue_tip = Some((r, t, err));
@@ -3945,7 +4252,12 @@ impl Canvas {
         if let (Drag::Band(s0), Some(p)) = (&self.drag, pointer) {
             let band = Rect::from_two_pos(*s0, p);
             painter.rect_filled(band, 0.0, super::theme::sel_box_fill_for(dark));
-            painter.rect_stroke(band, 0.0, Stroke::new(1.0, super::theme::sel_box_stroke_for(dark)), StrokeKind::Inside);
+            painter.rect_stroke(
+                band,
+                0.0,
+                Stroke::new(1.0, super::theme::sel_box_stroke_for(dark)),
+                StrokeKind::Inside,
+            );
         }
         // interface labels for side-attached lines on multi-interface boxes
         for (at, dir, center, label, end_dim) in &end_labels {
@@ -3956,12 +4268,20 @@ impl Canvas {
             let off = |sg: f32| *at + *dir * along + perp * 9.0 * sg;
             let lp = if off(1.0).distance(*center) >= off(-1.0).distance(*center) { off(1.0) } else { off(-1.0) };
             let lcol = if *end_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.75) };
-            painter.text(lp, Align2::CENTER_CENTER, label, FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)), lcol);
+            painter.text(
+                lp,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
+                lcol,
+            );
         }
         // interfaces
-        let connected: std::collections::HashSet<&InterfaceRef> = project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
+        let connected: std::collections::HashSet<&InterfaceRef> =
+            project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
         let mut hovered_interface: Option<String> = None;
-        let block_ids: std::collections::HashSet<u32> = project.components.iter().filter(|c| c.sub.is_some()).map(|c| c.id).collect();
+        let block_ids: std::collections::HashSet<u32> =
+            project.components.iter().filter(|c| c.sub.is_some()).map(|c| c.id).collect();
         for (pr, p, dom, owner, dir) in &interfaces {
             let iface_dim = search_active && !matched_ids.contains(&pr.comp);
             let dom_col = super::theme::domain_color(*dom, dark);
@@ -3979,7 +4299,13 @@ impl Canvas {
                     (Align2::CENTER_BOTTOM, Vec2::new(0.0, -interface_r - 3.0))
                 };
                 let pcol = if iface_dim { dim_color(text_col, bg, 0.78) } else { text_col.gamma_multiply(0.8) };
-                painter.text(*p + off, anchor, &pr.interface, FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)), pcol);
+                painter.text(
+                    *p + off,
+                    anchor,
+                    &pr.interface,
+                    FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
+                    pcol,
+                );
             }
             let iface_stroke = (1.5 * self.zoom).max(0.6);
             if *owner {
@@ -3992,7 +4318,11 @@ impl Canvas {
             }
             if let Some(pp) = pointer {
                 if pp.distance(*p) < interface_hit && matches!(self.drag, Drag::None) {
-                    painter.circle_stroke(*p, interface_r + 3.0 * self.zoom.max(0.5), Stroke::new(iface_stroke, col.gamma_multiply(0.6)));
+                    painter.circle_stroke(
+                        *p,
+                        interface_r + 3.0 * self.zoom.max(0.5),
+                        Stroke::new(iface_stroke, col.gamma_multiply(0.6)),
+                    );
                 }
                 if pp.distance(*p) < interface_hit {
                     let cname = project.comp(pr.comp).map(|c| c.name.clone()).unwrap_or_default();
@@ -4053,23 +4383,29 @@ impl Canvas {
         }
         let mut placement_guides: Vec<SnapGuide> = Vec::new();
         if let Some(k) = dnd_hover
-            && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
-                let cp = self.to_canvas(origin, p);
-                let center_s = if snap_active {
-                    let raw = Rect::from_center_size(cp, Vec2::new(BOX_W, BOX_H));
-                    let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
-                    let (dx, dy, _, _, guides) = snap_move_rect(raw, &targets, snap_tol);
-                    placement_guides = guides;
-                    self.to_screen(origin, Pos2::new(cp.x + dx, cp.y + dy))
-                } else {
-                    p
-                };
-                let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
-                let dnd_stroke = super::theme::sel_box_stroke_for(dark);
-                painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
-                painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
-                super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::kind(k), dnd_stroke);
-            }
+            && let Some(p) = pointer.filter(|p| rect.contains(*p))
+        {
+            let cp = self.to_canvas(origin, p);
+            let center_s = if snap_active {
+                let raw = Rect::from_center_size(cp, Vec2::new(BOX_W, BOX_H));
+                let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
+                let (dx, dy, _, _, guides) = snap_move_rect(raw, &targets, snap_tol);
+                placement_guides = guides;
+                self.to_screen(origin, Pos2::new(cp.x + dx, cp.y + dy))
+            } else {
+                p
+            };
+            let r = Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom);
+            let dnd_stroke = super::theme::sel_box_stroke_for(dark);
+            painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
+            painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
+            super::icons::paint(
+                &painter,
+                Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)),
+                super::icons::kind(k),
+                dnd_stroke,
+            );
+        }
         if dnd_stdcell_hover.is_some()
             && dnd_hover.is_none()
             && let Some(p) = pointer.filter(|p| rect.contains(*p))
@@ -4088,7 +4424,12 @@ impl Canvas {
             let dnd_stroke = super::theme::sel_box_stroke_for(dark);
             painter.rect_filled(r, 8.0, super::theme::sel_box_fill_for(dark));
             painter.rect_stroke(r, 8.0, Stroke::new(1.5, dnd_stroke), StrokeKind::Inside);
-            super::icons::paint(&painter, Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)), super::icons::physics(omp::library::Physics::Electric), dnd_stroke);
+            super::icons::paint(
+                &painter,
+                Rect::from_center_size(r.center(), Vec2::splat(27.0 * self.zoom)),
+                super::icons::physics(omp::library::Physics::Electric),
+                dnd_stroke,
+            );
         }
         if (self.placing.is_some() || self.placing_sub.is_some())
             && dnd_hover.is_none()
@@ -4105,11 +4446,17 @@ impl Canvas {
             } else {
                 p
             };
-            painter.rect_stroke(Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom), 8.0, Stroke::new(1.0, super::theme::border_strong(dark)), StrokeKind::Inside);
+            painter.rect_stroke(
+                Rect::from_center_size(center_s, Vec2::new(BOX_W, BOX_H) * self.zoom),
+                8.0,
+                Stroke::new(1.0, super::theme::border_strong(dark)),
+                StrokeKind::Inside,
+            );
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         // Smart alignment guides (snap lines for moving, resizing, or placing components)
-        let active_guides: &[SnapGuide] = if !self.snap_guides.is_empty() { &self.snap_guides } else { &placement_guides };
+        let active_guides: &[SnapGuide] =
+            if !self.snap_guides.is_empty() { &self.snap_guides } else { &placement_guides };
         if !active_guides.is_empty() {
             let guide_col = if dark { Color32::from_rgb(240, 82, 165) } else { Color32::from_rgb(210, 40, 125) };
             let stroke = Stroke::new(1.25, guide_col);
@@ -4131,8 +4478,12 @@ impl Canvas {
         }
         // validation messages of the hovered component, on top of everything and kept inside the map
         if let Some((r, t, err)) = issue_tip {
-            let galleys: Vec<_> = t.iter().map(|(_, m)| painter.layout(m.clone(), FontId::proportional(12.0), text_col, 340.0)).collect();
-            let size = Vec2::new(galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 16.0, galleys.iter().map(|g| g.size().y).sum::<f32>()) + Vec2::splat(8.0);
+            let galleys: Vec<_> =
+                t.iter().map(|(_, m)| painter.layout(m.clone(), FontId::proportional(12.0), text_col, 340.0)).collect();
+            let size = Vec2::new(
+                galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 16.0,
+                galleys.iter().map(|g| g.size().y).sum::<f32>(),
+            ) + Vec2::splat(8.0);
             let mut min = r.right_top() + Vec2::new(10.0, -4.0);
             if min.x + size.x > rect.right() - 4.0 {
                 // no room on the right: put it to the left of the box
@@ -4152,7 +4503,12 @@ impl Canvas {
             let mut y = tr.min.y + 4.0;
             for ((is_err, _), galley) in t.iter().zip(galleys) {
                 let icon = if *is_err { super::icons::ui::ERROR } else { super::icons::ui::WARNING };
-                super::icons::paint(&painter, Rect::from_min_size(Pos2::new(tr.min.x + 3.0, y + 0.5), Vec2::splat(12.0)), icon, edge);
+                super::icons::paint(
+                    &painter,
+                    Rect::from_min_size(Pos2::new(tr.min.x + 3.0, y + 0.5), Vec2::splat(12.0)),
+                    icon,
+                    edge,
+                );
                 let h = galley.size().y;
                 painter.galley(Pos2::new(tr.min.x + 4.0 + 14.0, y), galley, text_col);
                 y += h;
@@ -4173,7 +4529,10 @@ impl Canvas {
         } else if let Some(m) = &self.info {
             m.clone()
         } else if self.multi.len() >= 2 {
-            format!("{} components selected: drag to move them together · right-click: create a subassembly · Del: delete · click the background to deselect", self.multi.len())
+            format!(
+                "{} components selected: drag to move them together · right-click: create a subassembly · Del: delete · click the background to deselect",
+                self.multi.len()
+            )
         } else if project.components.is_empty() {
             "Open Component Library (top-left) and drag a component onto the map (or click it, then click here). Drag from an interface to another interface to connect.".into()
         } else {
@@ -4184,9 +4543,14 @@ impl Canvas {
         let hc = if warn { super::theme::error(dark) } else { ui.visuals().weak_text_color() };
         // on a backing pill so it stays readable when components lie underneath
         let hg = painter.layout(hint, FontId::proportional(12.0), hc, (rect.width() - 28.0).max(100.0));
-        let hr = Rect::from_min_size(rect.left_bottom() + Vec2::new(6.0, -12.0 - hg.size().y), hg.size() + Vec2::splat(8.0));
+        let hr =
+            Rect::from_min_size(rect.left_bottom() + Vec2::new(6.0, -12.0 - hg.size().y), hg.size() + Vec2::splat(8.0));
         self.last_hint_h = hr.height() + 14.0;
-        painter.rect_filled(hr, CornerRadius::same(super::theme::R_SM), if warn { super::theme::error_bg(dark) } else { super::theme::popover_fill(dark) });
+        painter.rect_filled(
+            hr,
+            CornerRadius::same(super::theme::R_SM),
+            if warn { super::theme::error_bg(dark) } else { super::theme::popover_fill(dark) },
+        );
         painter.rect_stroke(
             hr,
             CornerRadius::same(super::theme::R_SM),
@@ -4213,7 +4577,12 @@ impl Canvas {
                 let left = (rect.right() - total_w - 8.0).max(rect.left() + nav_blocked + 8.0);
                 let lr = Rect::from_min_size(Pos2::new(left, rect.top() + 8.0), Vec2::new(total_w, lh));
                 painter.rect_filled(lr, CornerRadius::same(super::theme::R_MD), super::theme::scrim_fill(dark));
-                painter.rect_stroke(lr, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
+                painter.rect_stroke(
+                    lr,
+                    CornerRadius::same(super::theme::R_MD),
+                    Stroke::new(1.0, super::theme::popover_stroke(dark)),
+                    StrokeKind::Inside,
+                );
                 let mut x = lr.left() + 8.0;
                 let cy = lr.center().y;
                 for (col, g) in swatches {
@@ -4241,7 +4610,9 @@ impl Canvas {
             } else {
                 format!("RLT: {q_lbl} · {}", self.rlt_stat.name())
             };
-            if let Some((lo, hi)) = rlt_scale && rlt_matched_count > 0 {
+            if let Some((lo, hi)) = rlt_scale
+                && rlt_matched_count > 0
+            {
                 let unit_str = if rlt_vis_unit_mixed { "" } else { rlt_vis_unit.as_deref().unwrap_or("") };
                 let bar_w = 200.0_f32.min((rect.width() - 40.0).max(120.0));
                 let card_w = (bar_w + 20.0).max(220.0);
@@ -4251,9 +4622,17 @@ impl Canvas {
                 if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
                     y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
                 }
-                let cr = Rect::from_min_size(Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h), Vec2::new(card_w, card_h));
+                let cr = Rect::from_min_size(
+                    Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h),
+                    Vec2::new(card_w, card_h),
+                );
                 painter.rect_filled(cr, CornerRadius::same(super::theme::R_MD), lbg);
-                painter.rect_stroke(cr, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                painter.rect_stroke(
+                    cr,
+                    CornerRadius::same(super::theme::R_MD),
+                    Stroke::new(1.0, lstroke),
+                    StrokeKind::Inside,
+                );
                 let tick_font = FontId::proportional(super::theme::FONT_MIN);
                 let count_txt = format!("{rlt_matched_count}/{}", project.components.len());
                 let count_g = painter.layout_no_wrap(count_txt, tick_font.clone(), lweak);
@@ -4263,7 +4642,10 @@ impl Canvas {
                 let hdr_g = painter.layout_job(hdr_job);
                 painter.galley(Pos2::new(cr.left() + 10.0, cr.top() + 7.0), hdr_g, ltc);
                 painter.galley(Pos2::new(cr.right() - 10.0 - count_g.size().x, cr.top() + 7.0), count_g, lweak);
-                let bar = Rect::from_min_size(Pos2::new(cr.left() + 10.0, cr.top() + 26.0), Vec2::new(cr.width() - 20.0, 11.0));
+                let bar = Rect::from_min_size(
+                    Pos2::new(cr.left() + 10.0, cr.top() + 26.0),
+                    Vec2::new(cr.width() - 20.0, 11.0),
+                );
                 let n_seg = 48usize;
                 for i in 0..n_seg {
                     let t0 = i as f32 / n_seg as f32;
@@ -4283,7 +4665,13 @@ impl Canvas {
                 let tick_y = bar.bottom() + 3.0;
                 painter.text(Pos2::new(bar.left(), tick_y), Align2::LEFT_TOP, lo_s, tick_font.clone(), ltc);
                 if bar.width() >= 165.0 {
-                    painter.text(Pos2::new(bar.center().x, tick_y), Align2::CENTER_TOP, mid_s, tick_font.clone(), lweak);
+                    painter.text(
+                        Pos2::new(bar.center().x, tick_y),
+                        Align2::CENTER_TOP,
+                        mid_s,
+                        tick_font.clone(),
+                        lweak,
+                    );
                 }
                 painter.text(Pos2::new(bar.right(), tick_y), Align2::RIGHT_TOP, hi_s, tick_font, ltc);
             } else {
@@ -4295,9 +4683,17 @@ impl Canvas {
                 if rect.right() - card_w - 10.0 < hr.right() + 8.0 {
                     y_bot = (hr.top() - 8.0).max(rect.top() + card_h + 36.0);
                 }
-                let cr = Rect::from_min_size(Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h), Vec2::new(card_w, card_h));
+                let cr = Rect::from_min_size(
+                    Pos2::new(rect.right() - card_w - 10.0, y_bot - card_h),
+                    Vec2::new(card_w, card_h),
+                );
                 painter.rect_filled(cr, CornerRadius::same(super::theme::R_MD), lbg);
-                painter.rect_stroke(cr, CornerRadius::same(super::theme::R_MD), Stroke::new(1.0, lstroke), StrokeKind::Inside);
+                painter.rect_stroke(
+                    cr,
+                    CornerRadius::same(super::theme::R_MD),
+                    Stroke::new(1.0, lstroke),
+                    StrokeKind::Inside,
+                );
                 painter.galley(cr.min + Vec2::new(9.0, 6.0), mg, lweak);
             }
         }
@@ -4361,12 +4757,14 @@ impl Canvas {
         data.hash(&mut h);
         let key = h.finish();
         if let Some((k, t)) = self.textures.get(&c.id)
-            && *k == key {
-                return t.clone();
-            }
+            && *k == key
+        {
+            return t.clone();
+        }
         let tex = omp::model::base64_decode(data).and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
             let img = img.thumbnail(256, 256).to_rgba8();
-            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let ci =
+                egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
             ctx.load_texture(format!("comp_img_{}", c.id), ci, egui::TextureOptions::LINEAR)
         });
         self.textures.insert(c.id, (key, tex.clone()));
@@ -4495,13 +4893,7 @@ impl Canvas {
             .filter(|conn| src_set.contains(&conn.a.comp) && src_set.contains(&conn.b.comp))
             .cloned()
             .collect();
-        Some(ComponentClipboard {
-            components,
-            connections,
-            geometries,
-            subs,
-            paste_count: 0,
-        })
+        Some(ComponentClipboard { components, connections, geometries, subs, paste_count: 0 })
     }
 
     /// Pastes a [`ComponentClipboard`] into `project` (`Cmd/Ctrl+V`), offsetting positions cleanly,
@@ -4549,11 +4941,8 @@ impl Canvas {
             let nid = project.add(&c.kind, [c.pos[0] + dx, c.pos[1] + dy]);
             let auto_aid = project.comp(nid).and_then(|n| n.geom.as_ref().map(|g| g.asset_id));
             let cloned_geom = c.geom.as_ref().map(|gr| {
-                if let Some(mut asset_copy) = clip
-                    .geometries
-                    .get(&gr.asset_id)
-                    .or_else(|| project.geometry(gr.asset_id))
-                    .cloned()
+                if let Some(mut asset_copy) =
+                    clip.geometries.get(&gr.asset_id).or_else(|| project.geometry(gr.asset_id)).cloned()
                 {
                     asset_copy.name = project.unique_geometry_name(&format!("{} Copy", asset_copy.name));
                     let new_aid = project.add_geometry(asset_copy);

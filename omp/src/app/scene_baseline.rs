@@ -147,7 +147,9 @@ pub fn run_themed(dir: &Path, dark: bool, suffix: &str) -> std::io::Result<()> {
         let (k, n) = s.split_once('/')?;
         Some((k.parse::<usize>().ok()?, n.parse::<usize>().ok()?.max(1)))
     });
-    let only: Vec<String> = std::env::var("OMP_SCENE_BASELINE_ONLY").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    let only: Vec<String> = std::env::var("OMP_SCENE_BASELINE_ONLY")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
     let demos = omp::demos::demos();
     let mut entries = vec![];
     let mut sweep_hash = Fnv::new();
@@ -181,7 +183,11 @@ pub fn run_themed(dir: &Path, dark: bool, suffix: &str) -> std::io::Result<()> {
         Some((k, n)) => format!("index_{k}_{n}{suffix}.json"),
         None => format!("index{suffix}.json"),
     };
-    let json = format!("{{\n  \"size\": [{W}, {H}],\n  \"theme\": \"{theme_name}\",\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n", sweep_hash.0, entries.join(",\n"));
+    let json = format!(
+        "{{\n  \"size\": [{W}, {H}],\n  \"theme\": \"{theme_name}\",\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n",
+        sweep_hash.0,
+        entries.join(",\n")
+    );
     std::fs::write(dir.join(file), json)
 }
 
@@ -196,7 +202,9 @@ fn run_mag_themed(dir: &Path, cache_dir: &Path, dark: bool, suffix: &str) -> std
         for case in omp::render::baseline::mag_cases(sc.kind, viz) {
             for cam in 0..2u8 {
                 let mut hash = (0u64, [0usize; 3]);
-                let Some(img) = baseline_mag_frame(sc, &case, cam, W, H, dark, &mut |s| hash = scene_hash(s)) else { continue };
+                let Some(img) = baseline_mag_frame(sc, &case, cam, W, H, dark, &mut |s| hash = scene_hash(s)) else {
+                    continue;
+                };
                 let mut px = Fnv::new();
                 let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                 px.bytes(&bytes);
@@ -211,6 +219,10 @@ fn run_mag_themed(dir: &Path, cache_dir: &Path, dark: bool, suffix: &str) -> std
             eprintln!("scene baseline ({theme_name}): magnetics {} case {}", sc.kind.id(), case.name);
         }
     }
-    let json = format!("{{\n  \"size\": [{W}, {H}],\n  \"theme\": \"{theme_name}\",\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n", sweep_hash.0, entries.join(",\n"));
+    let json = format!(
+        "{{\n  \"size\": [{W}, {H}],\n  \"theme\": \"{theme_name}\",\n  \"sweep_hash\": \"{:016x}\",\n  \"entries\": [\n{}\n  ]\n}}\n",
+        sweep_hash.0,
+        entries.join(",\n")
+    );
     std::fs::write(dir.join(format!("index_mag{suffix}.json")), json)
 }

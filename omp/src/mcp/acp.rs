@@ -88,7 +88,13 @@ fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(config::CREATE_NO_WINDOW).status();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(config::CREATE_NO_WINDOW)
+            .status();
     }
     #[cfg(unix)]
     {
@@ -183,9 +189,13 @@ fn not_found(prog: &str, command_line: &str) -> String {
     let stem = prog.rsplit(['/', '\\']).next().unwrap_or(prog).to_ascii_lowercase();
     let stem = stem.trim_end_matches(".cmd").trim_end_matches(".exe").trim_end_matches(".bat");
     if matches!(stem, "npx" | "node" | "npm") {
-        format!("Node.js was not found (`{prog}` is needed to start `{command_line}`). Install Node.js (LTS) from https://nodejs.org, restart OpenMultiPhysics, and try again. The Info tab (ⓘ) of the assistant window has the steps")
+        format!(
+            "Node.js was not found (`{prog}` is needed to start `{command_line}`). Install Node.js (LTS) from https://nodejs.org, restart OpenMultiPhysics, and try again. The Info tab (ⓘ) of the assistant window has the steps"
+        )
     } else {
-        format!("cannot find `{prog}`. Install it or enter its full path as the agent command in Settings; see the Info tab (ⓘ) for the setup steps")
+        format!(
+            "cannot find `{prog}`. Install it or enter its full path as the agent command in Settings; see the Info tab (ⓘ) for the setup steps"
+        )
     }
 }
 
@@ -272,7 +282,11 @@ impl<'a> Run<'a> {
             return;
         }
         t.shown = true;
-        let call = ToolCall { id: id.to_string(), name: t.name.clone(), args: if t.args.is_object() { t.args.clone() } else { json!({}) } };
+        let call = ToolCall {
+            id: id.to_string(),
+            name: t.name.clone(),
+            args: if t.args.is_object() { t.args.clone() } else { json!({}) },
+        };
         self.flush(vec![call]);
     }
 
@@ -317,7 +331,13 @@ impl<'a> Run<'a> {
             }
             Some("tool_call") | Some("tool_call_update") => {
                 let Some(id) = u["toolCallId"].as_str() else { return };
-                let t = self.tools.entry(id.to_string()).or_insert_with(|| Tool { name: String::new(), args: json!({}), ident: String::new(), shown: false, done: false });
+                let t = self.tools.entry(id.to_string()).or_insert_with(|| Tool {
+                    name: String::new(),
+                    args: json!({}),
+                    ident: String::new(),
+                    shown: false,
+                    done: false,
+                });
                 let ident = identity(u);
                 if !ident.is_empty() && !t.ident.contains(&ident) {
                     t.ident += " ";
@@ -342,7 +362,12 @@ impl<'a> Run<'a> {
                         t.done = true;
                         let name = t.name.clone();
                         let content = content_text(u);
-                        self.emit(Event::Turn(Turn::Tool { id: id.to_string(), name, content, is_error: status == "failed" }));
+                        self.emit(Event::Turn(Turn::Tool {
+                            id: id.to_string(),
+                            name,
+                            content,
+                            is_error: status == "failed",
+                        }));
                     }
                 } else {
                     let name = self.tools.get(id).map(|t| t.name.clone()).unwrap_or_default();
@@ -369,10 +394,20 @@ impl<'a> Run<'a> {
             || is_mcp_wrapper_for(&params["toolCall"], MCP_NAME)
             || reads_attachment(&params["toolCall"]);
         let options = params["options"].as_array().cloned().unwrap_or_default();
-        let pick = |kinds: &[&str]| kinds.iter().find_map(|k| options.iter().find(|o| o["kind"] == *k)).and_then(|o| o["optionId"].as_str().map(str::to_string));
-        let chosen = if allowed { pick(&["allow_once", "allow_always"]) } else { pick(&["reject_once", "reject_always"]) };
+        let pick = |kinds: &[&str]| {
+            kinds
+                .iter()
+                .find_map(|k| options.iter().find(|o| o["kind"] == *k))
+                .and_then(|o| o["optionId"].as_str().map(str::to_string))
+        };
+        let chosen =
+            if allowed { pick(&["allow_once", "allow_always"]) } else { pick(&["reject_once", "reject_always"]) };
         if !allowed {
-            let title = params["toolCall"]["title"].as_str().or_else(|| self.tools.get(id).map(|t| t.name.as_str())).unwrap_or("a tool").to_string();
+            let title = params["toolCall"]["title"]
+                .as_str()
+                .or_else(|| self.tools.get(id).map(|t| t.name.as_str()))
+                .unwrap_or("a tool")
+                .to_string();
             let note = format!("blocked: the agent asked to use {title}; only OpenMultiPhysics tools are allowed here");
             if let Some(tid) = self.trace_id.as_deref() {
                 let n = note.clone();
@@ -408,7 +443,8 @@ fn reads_only_in(call: &Json, dir: &std::path::Path) -> bool {
     if call["kind"] != "read" {
         return false;
     }
-    let mut paths: Vec<&str> = call["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).collect();
+    let mut paths: Vec<&str> =
+        call["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).collect();
     paths.extend(["file_path", "path"].iter().filter_map(|k| call["rawInput"][*k].as_str()));
     let Ok(root) = dir.canonicalize() else { return false };
     !paths.is_empty()
@@ -436,17 +472,30 @@ fn file_uri(p: &std::path::Path) -> String {
 /// agent takes them and other files as embedded resources when it takes those; the rest are
 /// saved files sent as resource links, with their paths added to `text`. Models only get a note
 /// with their saved path (for `open_model`).
-fn prompt_blocks(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, text: String) -> Result<Vec<Json>, String> {
+fn prompt_blocks(
+    attachments: &[Attachment],
+    image_ok: bool,
+    embedded_ok: bool,
+    text: String,
+) -> Result<Vec<Json>, String> {
     prompt_blocks_in(attachments, image_ok, embedded_ok, text, &attach_dir())
 }
 
-fn prompt_blocks_in(attachments: &[Attachment], image_ok: bool, embedded_ok: bool, text: String, dir: &std::path::Path) -> Result<Vec<Json>, String> {
+fn prompt_blocks_in(
+    attachments: &[Attachment],
+    image_ok: bool,
+    embedded_ok: bool,
+    text: String,
+    dir: &std::path::Path,
+) -> Result<Vec<Json>, String> {
     let mut blocks: Vec<Json> = vec![];
     let mut text = text;
     let mut linked: Vec<String> = vec![];
     for a in attachments {
         match a {
-            Attachment::Image(i) if image_ok => blocks.push(json!({"type": "image", "data": i.base64(), "mimeType": i.mime})),
+            Attachment::Image(i) if image_ok => {
+                blocks.push(json!({"type": "image", "data": i.base64(), "mimeType": i.mime}))
+            }
             Attachment::File(f) if f.kind == FileKind::Model => text += &format!("\n\n{}", f.as_text_in(dir)),
             Attachment::File(f) if matches!(f.kind, FileKind::Cad | FileKind::Mesh) => {
                 let path = f.save(dir)?;
@@ -476,7 +525,11 @@ fn prompt_blocks_in(attachments: &[Attachment], image_ok: bool, embedded_ok: boo
         }
     }
     if !linked.is_empty() {
-        text += &format!("\n\n(The user attached {} file(s) that this agent cannot receive inline; read them with your file-reading tool: {}.)", linked.len(), linked.join(", "));
+        text += &format!(
+            "\n\n(The user attached {} file(s) that this agent cannot receive inline; read them with your file-reading tool: {}.)",
+            linked.len(),
+            linked.join(", ")
+        );
     }
     blocks.push(json!({"type": "text", "text": text}));
     Ok(blocks)
@@ -484,14 +537,26 @@ fn prompt_blocks_in(attachments: &[Attachment], image_ok: bool, embedded_ok: boo
 
 /// Every name the agent gave a tool call, in one string.
 fn identity(u: &Json) -> String {
-    [&u["name"], &u["title"], &u["_meta"]["claudeCode"]["toolName"], &u["_meta"]["toolName"], &u["_meta"]["mcp"]["serverName"]].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")
+    [
+        &u["name"],
+        &u["title"],
+        &u["_meta"]["claudeCode"]["toolName"],
+        &u["_meta"]["toolName"],
+        &u["_meta"]["mcp"]["serverName"],
+    ]
+    .iter()
+    .filter_map(|v| v.as_str())
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 /// The tool's own name for the chat: `mcp__openmultiphysics__add_component`,
 /// `mcp_openmultiphysics_add_component`, `openmultiphysics:add_component` or
 /// `openmultiphysics/add_component` → `add_component`.
 fn tool_name(u: &Json) -> Option<String> {
-    let raw = [&u["_meta"]["claudeCode"]["toolName"], &u["_meta"]["toolName"], &u["name"], &u["title"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))?;
+    let raw = [&u["_meta"]["claudeCode"]["toolName"], &u["_meta"]["toolName"], &u["name"], &u["title"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))?;
     let lower = raw.to_ascii_lowercase();
     let s = if let Some(r) = raw.strip_prefix("mcp__") {
         r.rsplit("__").next().unwrap_or(r)
@@ -595,13 +660,18 @@ impl Conn {
         let dir = config::config_dir().join("acp");
         let _ = std::fs::create_dir_all(&dir);
         // on Windows a .cmd / .bat (npx, …) runs through cmd.exe, and no console window opens
-        let mut cmd = config::command(&exe, &argv[1..]).map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
+        let mut cmd =
+            config::command(&exe, &argv[1..]).map_err(|e| format!("cannot start `{}`: {e}", cfg.command_line()))?;
         if cfg.agent == AcpAgent::Claude
             && let Some(t) = cfg.thinking_tokens
         {
             cmd.env("MAX_THINKING_TOKENS", t.to_string());
         }
-        cmd.current_dir(&dir).env("PATH", config::child_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.current_dir(&dir)
+            .env("PATH", config::child_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         // own process group, so that closing the agent ends everything it started (node, the agent, omp-mcp)
         #[cfg(unix)]
         {
@@ -613,10 +683,12 @@ impl Conn {
                 cmd.env_remove(v);
             }
         }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}` ({}): {e}", cfg.command_line(), exe.display()))?;
+        let mut child =
+            cmd.spawn().map_err(|e| format!("cannot start `{}` ({}): {e}", cfg.command_line(), exe.display()))?;
         #[cfg(unix)]
         remember_group(child.id());
-        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             let _ = child.kill();
             return Err("cannot connect to the agent's input and output".into());
         };
@@ -647,24 +719,53 @@ impl Conn {
                 }
             }
         });
-        Ok(Conn { child, stdin, rx, stderr: log, next_id: 1, session_id: String::new(), key, auth_methods: vec![], image_ok: false, embedded_ok: false, instructed: false, agent: cfg.agent, options: vec![], set_model: false })
+        Ok(Conn {
+            child,
+            stdin,
+            rx,
+            stderr: log,
+            next_id: 1,
+            session_id: String::new(),
+            key,
+            auth_methods: vec![],
+            image_ok: false,
+            embedded_ok: false,
+            instructed: false,
+            agent: cfg.agent,
+            options: vec![],
+            set_model: false,
+        })
     }
 
     fn send(&mut self, v: &Json) -> Result<(), String> {
         let mut line = v.to_string();
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.flush()).map_err(|e| format!("cannot write to the agent: {e}"))
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("cannot write to the agent: {e}"))
     }
 
     fn dead(&mut self) -> String {
         std::thread::sleep(Duration::from_millis(150));
         let tail = self.stderr.lock().map(|l| l.trim().to_string()).unwrap_or_default();
         let status = self.child.try_wait().ok().flatten().map(|s| format!(" ({s})")).unwrap_or_default();
-        if tail.is_empty() { format!("the agent process ended unexpectedly{status}") } else { format!("the agent process ended unexpectedly{status}: {}", clip(&tail, 600)) }
+        if tail.is_empty() {
+            format!("the agent process ended unexpectedly{status}")
+        } else {
+            format!("the agent process ended unexpectedly{status}: {}", clip(&tail, 600))
+        }
     }
 
     /// Sends a request and handles what the agent sends until its answer comes.
-    fn call(&mut self, method: &str, params: Json, run: &mut Run, cancel: &AtomicBool, timeout: Option<Duration>) -> Pump {
+    fn call(
+        &mut self,
+        method: &str,
+        params: Json,
+        run: &mut Run,
+        cancel: &AtomicBool,
+        timeout: Option<Duration>,
+    ) -> Pump {
         let id = self.next_id;
         self.next_id += 1;
         if let Err(e) = self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})) {
@@ -680,7 +781,8 @@ impl Conn {
                             return Pump::Cancelled;
                         }
                         let sid = self.session_id.clone();
-                        let _ = self.send(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}));
+                        let _ = self
+                            .send(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}));
                         cancel_sent = Some(Instant::now());
                     }
                     // the agent should answer the cancelled prompt soon; if not, it is killed
@@ -699,19 +801,27 @@ impl Conn {
                         if m.get("id").is_some_and(|i| !i.is_null()) {
                             let reply = match run.request(meth, &m["params"]) {
                                 Ok(r) => json!({"jsonrpc": "2.0", "id": m["id"], "result": r}),
-                                Err((code, msg)) => json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": code, "message": msg}}),
+                                Err((code, msg)) => {
+                                    json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": code, "message": msg}})
+                                }
                             };
                             if let Err(e) = self.send(&reply) {
                                 return Pump::Dead(e);
                             }
-                        } else if meth == "session/update" && m["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                        } else if meth == "session/update"
+                            && m["params"]["update"]["sessionUpdate"] == "config_option_update"
+                        {
                             self.options = config_options(&m["params"]["update"]["configOptions"]);
                             run.emit(Event::Options(self.agent, self.options.clone()));
                         } else if meth == "session/update" {
                             run.update(&m["params"]["update"]);
                         }
                     } else if m["id"] == json!(id) {
-                        return if m.get("error").is_some() { Pump::Rpc(m["error"].clone()) } else { Pump::Done(m["result"].clone()) };
+                        return if m.get("error").is_some() {
+                            Pump::Rpc(m["error"].clone())
+                        } else {
+                            Pump::Done(m["result"].clone())
+                        };
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -729,7 +839,12 @@ impl Conn {
         let r = c.finish(r, cfg)?;
         c.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
         c.embedded_ok = r["agentCapabilities"]["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
-        c.auth_methods = r["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+        c.auth_methods = r["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect();
         let mcp_exe = setup::mcp_exe();
         prewarm_mcp_exe(&mcp_exe, cancel);
         // Antigravity ACP has a ~16 KB eager-tool budget and does not enable lazy tools from
@@ -778,7 +893,11 @@ impl Conn {
             }
             let (name, legacy) = (o.name.clone(), self.set_model && o.category == "model");
             let sid = self.session_id.clone();
-            let (method, params) = if legacy { ("session/set_model", json!({"sessionId": sid, "modelId": want})) } else { ("session/set_config_option", json!({"sessionId": sid, "configId": id, "value": want})) };
+            let (method, params) = if legacy {
+                ("session/set_model", json!({"sessionId": sid, "modelId": want}))
+            } else {
+                ("session/set_config_option", json!({"sessionId": sid, "configId": id, "value": want}))
+            };
             match self.call(method, params, run, cancel, Some(Duration::from_secs(60))) {
                 Pump::Done(r) => {
                     let mut new = config_options(&r["configOptions"]);
@@ -794,7 +913,10 @@ impl Conn {
                         self.options = new;
                     }
                 }
-                Pump::Rpc(e) => run.emit(Event::Turn(Turn::Note(format!("error: the agent did not accept the {name} setting: {}", rpc_message(&e))))),
+                Pump::Rpc(e) => run.emit(Event::Turn(Turn::Note(format!(
+                    "error: the agent did not accept the {name} setting: {}",
+                    rpc_message(&e)
+                )))),
                 other => return Err(other),
             }
         }
@@ -807,7 +929,11 @@ impl Conn {
             Pump::Done(r) => Ok(r),
             Pump::Rpc(e) => {
                 let auth = e["code"] == -32000 || rpc_message(&e).to_lowercase().contains("auth");
-                Err(if auth { format!("{} — not signed in? {}, then try again", rpc_message(&e), cfg.agent.login_hint()) } else { rpc_message(&e) })
+                Err(if auth {
+                    format!("{} — not signed in? {}, then try again", rpc_message(&e), cfg.agent.login_hint())
+                } else {
+                    rpc_message(&e)
+                })
             }
             Pump::Cancelled => Err(CANCELLED.into()),
             Pump::Dead(m) => Err(m),
@@ -838,7 +964,13 @@ fn config_options(list: &Json) -> Vec<AcpOption> {
                     Some((value.to_string(), v["name"].as_str().unwrap_or(value).to_string()))
                 })
                 .collect();
-            Some(AcpOption { id: id.into(), name: o["name"].as_str().unwrap_or(id).into(), category: category.into(), current: o["currentValue"].as_str().unwrap_or("").into(), values })
+            Some(AcpOption {
+                id: id.into(),
+                name: o["name"].as_str().unwrap_or(id).into(),
+                category: category.into(),
+                current: o["currentValue"].as_str().unwrap_or("").into(),
+                values,
+            })
         })
         .collect()
 }
@@ -853,7 +985,13 @@ fn model_option(models: &Json) -> Option<AcpOption> {
             Some((id.to_string(), m["name"].as_str().unwrap_or(id).to_string()))
         })
         .collect();
-    Some(AcpOption { id: "model".into(), name: "Model".into(), category: "model".into(), current: models["currentModelId"].as_str().unwrap_or("").into(), values })
+    Some(AcpOption {
+        id: "model".into(),
+        name: "Model".into(),
+        category: "model".into(),
+        current: models["currentModelId"].as_str().unwrap_or("").into(),
+        values,
+    })
 }
 
 /// Starts the agent (unless it runs already) to learn which models and thinking levels it
@@ -861,7 +999,16 @@ fn model_option(models: &Json) -> Option<AcpOption> {
 pub fn connect(settings: &Settings, slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn()) {
     let cfg = &settings.acp;
     let key = cfg.process_key();
-    let mut run = Run { tx, wake, text: String::new(), thought: String::new(), reply_text: String::new(), trace_id: None, tools: HashMap::new(), status: "" };
+    let mut run = Run {
+        tx,
+        wake,
+        text: String::new(),
+        thought: String::new(),
+        reply_text: String::new(),
+        trace_id: None,
+        tools: HashMap::new(),
+        status: "",
+    };
     let conn = slot.lock().ok().and_then(|mut g| g.take()).filter(|c| c.key == key);
     let opened = match conn {
         Some(c) => Ok(c),
@@ -895,7 +1042,11 @@ fn transcript(history: &[Turn]) -> String {
         .iter()
         .filter_map(|t| match t {
             Turn::User { text, attachments } if attachments.is_empty() => Some(format!("User: {}", clip(text, 1500))),
-            Turn::User { text, attachments } => Some(format!("User: {} [attached: {}]", clip(text, 1500), attachments.iter().map(|a| a.name()).collect::<Vec<_>>().join(", "))),
+            Turn::User { text, attachments } => Some(format!(
+                "User: {} [attached: {}]",
+                clip(text, 1500),
+                attachments.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ")
+            )),
             Turn::Assistant { text, .. } if !text.is_empty() => Some(format!("Assistant: {}", clip(text, 1500))),
             _ => None,
         })
@@ -906,7 +1057,15 @@ fn transcript(history: &[Turn]) -> String {
 /// One user message through the agent. `history` ends with the message; everything new is
 /// reported through `tx` and `wake`. `trace_id`, when given, resumes recording into an existing
 /// durable agent trace.
-pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<AtomicBool>, tx: &Sender<Event>, wake: &dyn Fn(), trace_id: Option<String>) {
+pub fn run(
+    settings: &Settings,
+    history: &[Turn],
+    slot: &Slot,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<Event>,
+    wake: &dyn Fn(),
+    trace_id: Option<String>,
+) {
     let cfg = &settings.acp;
     let Some(Turn::User { text: user, attachments }) = history.last() else { return };
     let key = cfg.process_key();
@@ -919,8 +1078,11 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
             let _ = trace::update_trace(&existing_id, |t| {
                 t.status = TraceStatus::Active;
                 let clipped_prompt = clip(user_owned.trim(), 2000);
-                let has_activity = t.steps.iter().any(|s| matches!(s.kind, TraceStepKind::AssistantReply | TraceStepKind::ToolCall | TraceStepKind::Run));
-                let has_other_prompt = t.steps.iter().any(|s| s.kind == TraceStepKind::Prompt && s.detail != clipped_prompt);
+                let has_activity = t.steps.iter().any(|s| {
+                    matches!(s.kind, TraceStepKind::AssistantReply | TraceStepKind::ToolCall | TraceStepKind::Run)
+                });
+                let has_other_prompt =
+                    t.steps.iter().any(|s| s.kind == TraceStepKind::Prompt && s.detail != clipped_prompt);
                 if !clipped_prompt.is_empty() && (has_activity || has_other_prompt) {
                     t.add_step(TraceStepKind::Prompt, "Follow-up prompt", clipped_prompt, None, None, None, None, None);
                 }
@@ -1037,7 +1199,9 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
                 match v["stopReason"].as_str() {
                     Some("cancelled") => None,
                     Some("max_tokens") => Some(Err("the agent stopped at its token limit".to_string())),
-                    Some("max_turn_requests") => Some(Err("the agent stopped after too many steps; ask it to continue".to_string())),
+                    Some("max_turn_requests") => {
+                        Some(Err("the agent stopped after too many steps; ask it to continue".to_string()))
+                    }
                     Some("refusal") => Some(Err("the agent declined to continue".to_string())),
                     _ => Some(Ok(())),
                 }
@@ -1062,7 +1226,16 @@ pub fn run(settings: &Settings, history: &[Turn], slot: &Slot, cancel: &Arc<Atom
             Some(Ok(())) => {
                 let _ = trace::update_trace(&tid, |t| {
                     if !final_reply.is_empty() {
-                        t.add_step(TraceStepKind::AssistantReply, "Assistant reply", clip(&final_reply, 2000), None, None, Some(true), None, None);
+                        t.add_step(
+                            TraceStepKind::AssistantReply,
+                            "Assistant reply",
+                            clip(&final_reply, 2000),
+                            None,
+                            None,
+                            Some(true),
+                            None,
+                            None,
+                        );
                     }
                     t.finish(TraceStatus::Completed, if final_reply.is_empty() { None } else { Some(&final_reply) });
                 });
@@ -1113,7 +1286,8 @@ mod tests {
         assert_eq!(b[0]["type"], "resource_link");
         assert!(b[1]["text"].as_str().unwrap().contains("cannot receive inline"));
         // CAD and mesh files are linked + described with import hints instead of dumped inline
-        let step = Attachment::File(File::new_in("part.step", b"ISO-10303-21;\nEND-ISO-10303-21;\n".to_vec(), &dir).unwrap());
+        let step =
+            Attachment::File(File::new_in("part.step", b"ISO-10303-21;\nEND-ISO-10303-21;\n".to_vec(), &dir).unwrap());
         let b = prompt_blocks_in(std::slice::from_ref(&step), false, true, "import this".into(), &dir).unwrap();
         assert_eq!(b[0]["type"], "resource_link");
         assert_eq!(b[0]["mimeType"], "model/step");
@@ -1176,7 +1350,10 @@ mod tests {
 
     #[test]
     fn tool_name_strips_mcp_prefixes() {
-        assert_eq!(tool_name(&json!({"name": "mcp__openmultiphysics__add_component"})).as_deref(), Some("add_component"));
+        assert_eq!(
+            tool_name(&json!({"name": "mcp__openmultiphysics__add_component"})).as_deref(),
+            Some("add_component")
+        );
         assert_eq!(tool_name(&json!({"name": "mcp_openmultiphysics_add_component"})).as_deref(), Some("add_component"));
         assert_eq!(tool_name(&json!({"name": "openmultiphysics:add_component"})).as_deref(), Some("add_component"));
         assert_eq!(tool_name(&json!({"name": "openmultiphysics/add_component"})).as_deref(), Some("add_component"));

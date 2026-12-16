@@ -149,7 +149,9 @@ pub fn show(ctx: &egui::Context, results: &Arc<Vec<CaseResult>>) {
             st.last_results_ptr = ptr;
             st.out = None;
         }
-        detach::native_window(ctx, "fatigue_window", "Fatigue and life", [680.0, 640.0], &mut open, |ui| body(ui, st, results));
+        detach::native_window(ctx, "fatigue_window", "Fatigue and life", [680.0, 640.0], &mut open, |ui| {
+            body(ui, st, results)
+        });
     });
     if !open {
         set_open(ctx, false);
@@ -179,9 +181,14 @@ fn body(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
 
 fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     let dark = ui.visuals().dark_mode;
-    let ok: Vec<usize> = (0..results.len()).filter(|&i| results[i].error.is_none() && !results[i].channels.is_empty()).collect();
+    let ok: Vec<usize> =
+        (0..results.len()).filter(|&i| results[i].error.is_none() && !results[i].channels.is_empty()).collect();
     if ok.is_empty() {
-        viewkit::status_banner(ui, viewkit::Severity::Warn, "Run the model first: the channel of a result is treated as a stress history.");
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Warn,
+            "Run the model first: the channel of a result is treated as a stress history.",
+        );
         return;
     }
     if !ok.contains(&st.case_ix) {
@@ -190,11 +197,14 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     let res = &results[st.case_ix];
     ui.horizontal_wrapped(|ui| {
         ui.label("Case");
-        egui::ComboBox::from_id_salt("fat_case").selected_text(format!("{}: {}", st.case_ix, res.case_name)).show_ui(ui, |ui| {
-            for &i in &ok {
-                ui.selectable_value(&mut st.case_ix, i, format!("{}: {}", i, results[i].case_name));
-            }
-        });
+        egui::ComboBox::from_id_salt("fat_case").selected_text(format!("{}: {}", st.case_ix, res.case_name)).show_ui(
+            ui,
+            |ui| {
+                for &i in &ok {
+                    ui.selectable_value(&mut st.case_ix, i, format!("{}: {}", i, results[i].case_name));
+                }
+            },
+        );
     });
     let f = st.filter.to_lowercase();
     let total_ch = res.channels.len();
@@ -206,7 +216,13 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
         .collect();
     names.sort_by(|a, b| a.0.cmp(&b.0));
     let match_lbl = format!("{}/{total_ch}", names.len());
-    viewkit::search_box(ui, ui.scope_id().with("fat_chan_search"), &mut st.filter, "Filter channels…", Some(&match_lbl));
+    viewkit::search_box(
+        ui,
+        ui.scope_id().with("fat_chan_search"),
+        &mut st.filter,
+        "Filter channels…",
+        Some(&match_lbl),
+    );
     ui.horizontal_wrapped(|ui| {
         ui.label("Channel");
         egui::ComboBox::from_id_salt("fat_chan")
@@ -229,16 +245,40 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
         });
     });
     egui::Grid::new("fat_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-        row(ui, "Scale", &mut st.scale, f64::NEG_INFINITY, f64::INFINITY, 0.1, "Channel to stress [Pa] (1 when the channel is already a stress in Pa)");
+        row(
+            ui,
+            "Scale",
+            &mut st.scale,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            0.1,
+            "Channel to stress [Pa] (1 when the channel is already a stress in Pa)",
+        );
         row(ui, "Offset [Pa]", &mut st.offset, f64::NEG_INFINITY, f64::INFINITY, 1e3, "");
         row(ui, "Skip start [s]", &mut st.t_skip, 0.0, f64::INFINITY, 0.01, "Ignore the start-up transient");
         row(ui, "Rainflow gate [Pa]", &mut st.gate, 0.0, f64::INFINITY, 1e3, "Ranges below this are dropped");
         row(ui, "σf' [MPa]", &mut st.sf_mpa, 1e-6, f64::INFINITY, 10.0, "Basquin fatigue strength coefficient (> 0)");
         row(ui, "Exponent b", &mut st.b, -2.0, -1e-6, 0.005, "Basquin exponent (must be negative)");
-        row(ui, "Ultimate su [MPa]", &mut st.su_mpa, 0.0, f64::INFINITY, 10.0, "For the mean-stress rule (0 = not set)");
+        row(
+            ui,
+            "Ultimate su [MPa]",
+            &mut st.su_mpa,
+            0.0,
+            f64::INFINITY,
+            10.0,
+            "For the mean-stress rule (0 = not set)",
+        );
         row(ui, "Endurance limit se [MPa]", &mut st.se_mpa, 0.0, f64::INFINITY, 5.0, "0: none");
         if st.method == 4 {
-            row(ui, "z allowed [m]", &mut st.z_allow, 1e-12, f64::INFINITY, 1e-4, "Steinberg allowed displacement (> 0)");
+            row(
+                ui,
+                "z allowed [m]",
+                &mut st.z_allow,
+                1e-12,
+                f64::INFINITY,
+                1e-4,
+                "Steinberg allowed displacement (> 0)",
+            );
             row(ui, "Natural frequency [Hz]", &mut st.fn_hz, 0.0, f64::INFINITY, 1.0, "0: from the PSD");
         }
     });
@@ -252,9 +292,16 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     });
     let chan_valid = st.sf_mpa > 0.0 && st.b < 0.0 && (st.method != 4 || st.z_allow > 0.0);
     if !chan_valid {
-        viewkit::status_banner(ui, viewkit::Severity::Warn, "Check inputs: σf' must be > 0, Basquin exponent b must be < 0, and z allowed > 0.");
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Warn,
+            "Check inputs: σf' must be > 0, Basquin exponent b must be < 0, and z allowed > 0.",
+        );
     }
-    if ui.add_enabled(!st.channel.is_empty() && chan_valid, egui::Button::new(RichText::new("Analyze").strong())).clicked() {
+    if ui
+        .add_enabled(!st.channel.is_empty() && chan_valid, egui::Button::new(RichText::new("Analyze").strong()))
+        .clicked()
+    {
         let a = json!({
             "channel": st.channel, "method": METHODS[st.method].0, "scale": st.scale, "offset": st.offset,
             "t_skip": st.t_skip, "gate": st.gate, "sf": st.sf_mpa * 1e6, "b": st.b, "su": st.su_mpa * 1e6,
@@ -294,7 +341,11 @@ fn component_tab(ui: &mut egui::Ui, st: &mut St) {
             bearing::mrev_to_hours(l, st.brg_rpm) * a1
         ));
     } else {
-        viewkit::status_banner(ui, viewkit::Severity::Warn, "Bearing life requires dynamic rating C > 0, equivalent load P > 0, and speed > 0 rpm.");
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Warn,
+            "Bearing life requires dynamic rating C > 0, equivalent load P > 0, and speed > 0 rpm.",
+        );
     }
     ui.separator();
     ui.label(RichText::new("Thermal cycling, Coffin-Manson  N = Nref (ΔTref / ΔT)^n").strong());
@@ -307,7 +358,11 @@ fn component_tab(ui: &mut egui::Ui, st: &mut St) {
     if st.cm_nref > 0.0 && st.cm_dtref > 0.0 && st.cm_dt > 0.0 && st.cm_n > 0.0 {
         ui.label(format!("N = {:.4e} cycles", thermal::coffin_manson(st.cm_nref, st.cm_dtref, st.cm_dt, st.cm_n)));
     } else {
-        viewkit::status_banner(ui, viewkit::Severity::Warn, "Coffin-Manson life requires Nref > 0, ΔTref > 0, ΔT > 0, and exponent n > 0.");
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Warn,
+            "Coffin-Manson life requires Nref > 0, ΔTref > 0, ΔT > 0, and exponent n > 0.",
+        );
     }
     ui.separator();
     ui.label(RichText::new("Temperature aging, Arrhenius").strong());
@@ -324,6 +379,10 @@ fn component_tab(ui: &mut egui::Ui, st: &mut St) {
             thermal::ten_degree_life(st.ar_lref, st.ar_tref, st.ar_t, 10.0)
         ));
     } else {
-        viewkit::status_banner(ui, viewkit::Severity::Warn, "Arrhenius aging requires Lref > 0, Tref > 0 K, T > 0 K, and activation energy Ea > 0 eV.");
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Warn,
+            "Arrhenius aging requires Lref > 0, Tref > 0 K, T > 0 K, and activation energy Ea > 0 eV.",
+        );
     }
 }

@@ -9,11 +9,15 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use omp::mcp::acp;
 use omp::mcp::attach::{self, Attachment, File, Image};
 use omp::mcp::bridge::{Bridge, UiAccess, UiJob, ui_channel};
-use omp::mcp::config::{self, ANTHROPIC_MODELS, AcpAgent, AcpCfg, AcpOption, CLAUDE_THINKING_MEDIUM, DEFAULT_MCP_PORT, OPENAI_EFFORTS, Provider, Settings};
+use omp::mcp::config::{
+    self, ANTHROPIC_MODELS, AcpAgent, AcpCfg, AcpOption, CLAUDE_THINKING_MEDIUM, DEFAULT_MCP_PORT, OPENAI_EFFORTS,
+    Provider, Settings,
+};
 use omp::mcp::llm::{self, Event, Turn};
 use omp::mcp::setup::{self, Item};
 use omp::mcp::trace::{
-    self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, PlanStatus, PlanStep, TraceHit, TraceQuery, TraceStatus, TraceStepKind, TraceSummary,
+    self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, PlanStatus, PlanStep, TraceHit, TraceQuery,
+    TraceStatus, TraceStepKind, TraceSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -43,7 +47,13 @@ enum View {
 }
 
 /// Thinking budgets offered for the Claude Code agent.
-const THINKING_BUDGETS: &[(Option<u32>, &str)] = &[(None, "default"), (Some(0), "off"), (Some(4_000), "low"), (Some(CLAUDE_THINKING_MEDIUM), "medium"), (Some(32_000), "high")];
+const THINKING_BUDGETS: &[(Option<u32>, &str)] = &[
+    (None, "default"),
+    (Some(0), "off"),
+    (Some(4_000), "low"),
+    (Some(CLAUDE_THINKING_MEDIUM), "medium"),
+    (Some(32_000), "high"),
+];
 
 /// Narrowest message box beside which the Send / Attach labels are kept on one line.
 const MIN_INPUT_W: f32 = 220.0;
@@ -266,7 +276,15 @@ impl ChatSession {
 
     /// Images pasted (Ctrl/Cmd+V with an image on the clipboard) and files dropped on the window.
     fn take_attachments(&mut self, ui: &egui::Ui) {
-        let (pasted, dropped) = ui.input(|i| (i.events.iter().filter_map(|e| if let egui::Event::PasteImage(im) = e { Some(im.clone()) } else { None }).collect::<Vec<_>>(), i.raw.dropped_files.clone()));
+        let (pasted, dropped) = ui.input(|i| {
+            (
+                i.events
+                    .iter()
+                    .filter_map(|e| if let egui::Event::PasteImage(im) = e { Some(im.clone()) } else { None })
+                    .collect::<Vec<_>>(),
+                i.raw.dropped_files.clone(),
+            )
+        });
         for im in pasted {
             let rgba: Vec<u8> = im.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
             self.add_attachment(Image::from_rgba(im.size[0], im.size[1], rgba).map(Attachment::Image));
@@ -279,9 +297,15 @@ impl ChatSession {
 
     fn add_attachment(&mut self, r: Result<Attachment, String>) {
         match r {
-            Ok(_) if self.pending.len() >= attach::MAX_PER_MESSAGE => self.attach_msg = Some(format!("At most {} attachments per message.", attach::MAX_PER_MESSAGE)),
+            Ok(_) if self.pending.len() >= attach::MAX_PER_MESSAGE => {
+                self.attach_msg = Some(format!("At most {} attachments per message.", attach::MAX_PER_MESSAGE))
+            }
             Ok(a) if self.pending.iter().map(|p| p.size()).sum::<u64>() + a.size() > attach::MAX_TOTAL_BYTES => {
-                self.attach_msg = Some(format!("{} would take the attachments of this message over {} in total; remove one first.", a.name(), attach::fmt_size(attach::MAX_TOTAL_BYTES)))
+                self.attach_msg = Some(format!(
+                    "{} would take the attachments of this message over {} in total; remove one first.",
+                    a.name(),
+                    attach::fmt_size(attach::MAX_TOTAL_BYTES)
+                ))
             }
             Ok(im) => {
                 self.pending.push(im);
@@ -292,7 +316,8 @@ impl ChatSession {
     }
 
     fn tooltip(&self) -> String {
-        let first = self.history.iter().find_map(|t| if let Turn::User { text, .. } = t { Some(clip(text, 80)) } else { None });
+        let first =
+            self.history.iter().find_map(|t| if let Turn::User { text, .. } = t { Some(clip(text, 80)) } else { None });
         match (first, self.busy) {
             (Some(f), true) => format!("{f} ({})", self.status),
             (Some(f), false) => f,
@@ -446,9 +471,7 @@ impl TraceBrowser {
             only_pinned: self.filter_pinned,
             limit: 200,
         };
-        if use_model
-            && let Some(s) = active_snap
-        {
+        if use_model && let Some(s) = active_snap {
             if !s.model_name.trim().is_empty() {
                 q.model_name = Some(s.model_name.clone());
             }
@@ -624,7 +647,8 @@ impl Assistant {
             return Some(snap.clone());
         }
         let snap = ModelSnapshot::from_project(doc.project, doc.path);
-        self.cached_snap = Some((doc.doc_id, doc.geom_rev, path_buf, doc.project.name.clone(), n_comp, n_conn, snap.clone()));
+        self.cached_snap =
+            Some((doc.doc_id, doc.geom_rev, path_buf, doc.project.name.clone(), n_comp, n_conn, snap.clone()));
         Some(snap)
     }
 
@@ -712,11 +736,7 @@ impl Assistant {
     /// When `ask_before_edits` is enabled, mutating tool jobs are held in `pending_approval`
     /// until the user approves or declines them in the assistant window.
     pub fn take_jobs(&self) -> Vec<UiJob> {
-        let mut out: Vec<UiJob> = self
-            .approved_jobs
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
+        let mut out: Vec<UiJob> = self.approved_jobs.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
         let gate = self.ask_before_edits && !self.allow_turn_edits;
         for job in self.jobs.try_iter() {
             if gate && is_mutating_job(&job.label) {
@@ -777,17 +797,26 @@ impl Assistant {
 
         // Automatically record any manual engineer edits made to the open model since the last
         // assistant turn before sending the follow-up message.
-        if let (Some(tid), Some(before), Some(cur)) = (self.chats[idx].trace_id.clone(), self.chats[idx].last_agent_snap.clone(), current_snap.as_ref())
+        if let (Some(tid), Some(before), Some(cur)) =
+            (self.chats[idx].trace_id.clone(), self.chats[idx].last_agent_snap.clone(), current_snap.as_ref())
             && self.chats[idx].last_agent_doc_id == active_doc_id
             && cur.sha256 != before.sha256
         {
             let diff = trace::diff_snapshots(&before, cur);
             if !diff.is_empty() {
-                let summary = format!("Engineer edited model ({} change{})", diff.len(), if diff.len() == 1 { "" } else { "s" });
+                let summary =
+                    format!("Engineer edited model ({} change{})", diff.len(), if diff.len() == 1 { "" } else { "s" });
                 let before_sha = Some(before.sha256.clone());
                 let after_sha = Some(cur.sha256.clone());
                 let _ = trace::update_trace(&tid, |t| {
-                    t.record_correction(CorrectionSource::AutoDetected, summary, "", diff.clone(), before_sha, after_sha);
+                    t.record_correction(
+                        CorrectionSource::AutoDetected,
+                        summary,
+                        "",
+                        diff.clone(),
+                        before_sha,
+                        after_sha,
+                    );
                     t.link_model(ModelLinkRole::Modified, cur);
                 });
             }
@@ -821,14 +850,18 @@ impl Assistant {
         chat.jump_bottom = true;
         let (history, access) = (chat.history.clone(), self.access.clone());
         self.allow_turn_edits = false;
-        self.spawn(idx, ctx, true, move |settings, cancel, tx, wake, agent| llm::run_agent(settings, history, access, cancel, tx, wake, agent, trace_id));
+        self.spawn(idx, ctx, true, move |settings, cancel, tx, wake, agent| {
+            llm::run_agent(settings, history, access, cancel, tx, wake, agent, trace_id)
+        });
     }
 
     /// Starts the ACP agent to list the models and thinking levels it offers.
     fn load_options(&mut self, ctx: &egui::Context) {
         let idx = self.active_chat;
         if !self.chats[idx].busy {
-            self.spawn(idx, ctx, false, |settings, cancel, tx, wake, agent| acp::connect(&settings, &agent, &cancel, &tx, &wake));
+            self.spawn(idx, ctx, false, |settings, cancel, tx, wake, agent| {
+                acp::connect(&settings, &agent, &cancel, &tx, &wake)
+            });
         }
     }
 
@@ -852,7 +885,9 @@ impl Assistant {
         chat.rx = Some(rx);
         let (cancel, agent) = (chat.cancel.clone(), chat.agent.clone());
         let c = ctx.clone();
-        let spawned = std::thread::Builder::new().stack_size(16 << 20).spawn(move || work(settings, cancel, tx, Box::new(move || c.request_repaint()), agent));
+        let spawned = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || work(settings, cancel, tx, Box::new(move || c.request_repaint()), agent));
         if let Err(e) = spawned {
             chat.finish(Some(format!("cannot start the assistant thread: {e}")));
         }
@@ -976,11 +1011,21 @@ impl Assistant {
 
         let render_view_buttons = |ui: &mut egui::Ui, view: &mut View| {
             let info_on = *view == View::Info;
-            if ui.add(egui::Button::new(icons::atom(ic::INFO)).selected(info_on).frame_when_inactive(info_on)).on_hover_text("Info & setup instructions").clicked() {
+            if ui
+                .add(egui::Button::new(icons::atom(ic::INFO)).selected(info_on).frame_when_inactive(info_on))
+                .on_hover_text("Info & setup instructions")
+                .clicked()
+            {
                 *view = if info_on { View::Chat } else { View::Info };
             }
             let settings_on = *view == View::Settings;
-            if ui.add(egui::Button::new(icons::atom(ic::SETTINGS)).selected(settings_on).frame_when_inactive(settings_on)).on_hover_text("Settings").clicked() {
+            if ui
+                .add(
+                    egui::Button::new(icons::atom(ic::SETTINGS)).selected(settings_on).frame_when_inactive(settings_on),
+                )
+                .on_hover_text("Settings")
+                .clicked()
+            {
                 *view = if settings_on { View::Chat } else { View::Settings };
             }
             let log_on = *view == View::DesignLog;
@@ -1014,7 +1059,11 @@ impl Assistant {
             let right_w = if narrow {
                 0.0
             } else {
-                measure_btn(&traces_label) + measure_btn(&log_label) + 2.0 * icon_btn_w + 3.0 * ui.spacing().item_spacing.x + 8.0
+                measure_btn(&traces_label)
+                    + measure_btn(&log_label)
+                    + 2.0 * icon_btn_w
+                    + 3.0 * ui.spacing().item_spacing.x
+                    + 8.0
             };
             let plus_w = 28.0;
             let arrows_w = if overflow { 52.0 } else { 0.0 };
@@ -1023,7 +1072,10 @@ impl Assistant {
             if overflow {
                 let can_left = self.tabs_scroll > 0.5;
                 if ui
-                    .add_enabled(can_left, egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false))
+                    .add_enabled(
+                        can_left,
+                        egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false),
+                    )
                     .on_hover_text("Scroll tabs left")
                     .clicked()
                 {
@@ -1048,7 +1100,8 @@ impl Assistant {
                             && *rid == chat.id
                         {
                             let id = egui::Id::unique(("assistant_tab_rename", chat.id));
-                            let resp = ui.add(egui::TextEdit::singleline(buf).id(id).desired_width(96.0).clip_text(true));
+                            let resp =
+                                ui.add(egui::TextEdit::singleline(buf).id(id).desired_width(96.0).clip_text(true));
                             if self.rename_focus {
                                 resp.request_focus();
                                 self.rename_focus = false;
@@ -1059,7 +1112,9 @@ impl Assistant {
                                 commit_rename = Some((chat.id, buf.clone()));
                             }
                         } else {
-                            let btn = egui::Button::new((icons::atom(icon), RichText::new(&chat.title).size(13.5))).selected(selected).frame_when_inactive(selected);
+                            let btn = egui::Button::new((icons::atom(icon), RichText::new(&chat.title).size(13.5)))
+                                .selected(selected)
+                                .frame_when_inactive(selected);
                             let tip = format!("{}\nDouble-click or right-click to rename", chat.tooltip());
                             let resp = ui.add(btn).on_hover_text(tip);
                             if resp.double_clicked() {
@@ -1100,7 +1155,10 @@ impl Assistant {
             if overflow {
                 let can_right = self.tabs_scroll < self.tabs_max_scroll - 0.5;
                 if ui
-                    .add_enabled(can_right, egui::Button::new(icons::atom_sized(ic::CHEVRON_RIGHT, 13.0)).frame_when_inactive(false))
+                    .add_enabled(
+                        can_right,
+                        egui::Button::new(icons::atom_sized(ic::CHEVRON_RIGHT, 13.0)).frame_when_inactive(false),
+                    )
                     .on_hover_text("Scroll tabs right")
                     .clicked()
                 {
@@ -1108,7 +1166,11 @@ impl Assistant {
                 }
             }
 
-            if ui.add(egui::Button::new(icons::atom(ic::PLUS)).frame_when_inactive(false)).on_hover_text("New chat tab").clicked() {
+            if ui
+                .add(egui::Button::new(icons::atom(ic::PLUS)).frame_when_inactive(false))
+                .on_hover_text("New chat tab")
+                .clicked()
+            {
                 add_chat = true;
             }
 
@@ -1170,11 +1232,14 @@ impl Assistant {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(model_label).weak().small());
             if let Some(b) = &self.bridge {
-                ui.label(RichText::new(format!("· MCP :{}", b.port)).weak().small()).on_hover_text("MCP clients (Claude Desktop / Code, Antigravity, Cursor) can edit this model; see Info (ⓘ)");
+                ui.label(RichText::new(format!("· MCP :{}", b.port)).weak().small()).on_hover_text(
+                    "MCP clients (Claude Desktop / Code, Antigravity, Cursor) can edit this model; see Info (ⓘ)",
+                );
             }
             if let Some(tid) = &trace_id {
                 let badge_text = if let Some(s) = &trace_summary {
-                    let mut parts = vec![format!("Trace · {} step{}", s.step_count, if s.step_count == 1 { "" } else { "s" })];
+                    let mut parts =
+                        vec![format!("Trace · {} step{}", s.step_count, if s.step_count == 1 { "" } else { "s" })];
                     if s.open_problem_count > 0 {
                         parts.push(format!("{} open", s.open_problem_count));
                     } else if s.problem_count > 0 {
@@ -1193,7 +1258,13 @@ impl Assistant {
                     theme::info(dark)
                 };
                 if ui
-                    .add(egui::Button::new((icons::atom_colored(ic::LINK, 12.0, tint), RichText::new(badge_text).small().color(tint))).frame_when_inactive(false))
+                    .add(
+                        egui::Button::new((
+                            icons::atom_colored(ic::LINK, 12.0, tint),
+                            RichText::new(badge_text).small().color(tint),
+                        ))
+                        .frame_when_inactive(false),
+                    )
                     .on_hover_text(format!("Open Agent Trace {tid} in the Traces tab"))
                     .clicked()
                 {
@@ -1209,7 +1280,10 @@ impl Assistant {
                     let err_bg = theme::solid_error_bg(dark);
                     let confirm_lbl = if chat.busy { "Stop & clear" } else { "Confirm clear" };
                     if ui
-                        .add(egui::Button::new(RichText::new(confirm_lbl).small().color(theme::on_solid(err_bg))).fill(err_bg))
+                        .add(
+                            egui::Button::new(RichText::new(confirm_lbl).small().color(theme::on_solid(err_bg)))
+                                .fill(err_bg),
+                        )
                         .clicked()
                     {
                         chat.stop();
@@ -1265,7 +1339,9 @@ impl Assistant {
                     ui.horizontal_wrapped(|ui| {
                         if self.settings.provider == Provider::Acp && ui.small_button("Use API key instead").clicked() {
                             self.settings.set_acp_mode(false);
-                        } else if self.settings.provider != Provider::Acp && ui.small_button("Use signed-in ACP agent").clicked() {
+                        } else if self.settings.provider != Provider::Acp
+                            && ui.small_button("Use signed-in ACP agent").clicked()
+                        {
                             self.settings.set_acp_mode(true);
                         }
                         if ui.link("Open Settings").clicked() {
@@ -1289,7 +1365,8 @@ impl Assistant {
         }
 
         // Pending edit approval gate banner (when "Ask before edits" is enabled)
-        let pending_label = self.pending_approval.lock().ok().and_then(|g| g.first().map(|j| (j.label.clone(), g.len())));
+        let pending_label =
+            self.pending_approval.lock().ok().and_then(|g| g.first().map(|j| (j.label.clone(), g.len())));
         if let Some((label, n_pend)) = pending_label {
             let mut decision: Option<u8> = None; // 0 = allow one, 1 = allow turn, 2 = decline
             egui::Frame::NONE
@@ -1302,16 +1379,37 @@ impl Assistant {
                     ui.horizontal_wrapped(|ui| {
                         icons::show(ui, ic::WARNING, 14.0, theme::warn(dark));
                         let extra = if n_pend > 1 { format!(" (+{} queued)", n_pend - 1) } else { String::new() };
-                        ui.label(RichText::new(format!("Approve model edit: {label}{extra}")).small().strong().color(theme::warn(dark)));
+                        ui.label(
+                            RichText::new(format!("Approve model edit: {label}{extra}"))
+                                .small()
+                                .strong()
+                                .color(theme::warn(dark)),
+                        );
                         let ok_bg = theme::solid_success_bg(dark);
-                        if ui.add(egui::Button::new(RichText::new("Allow").small().color(theme::on_solid(ok_bg))).fill(ok_bg)).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Allow").small().color(theme::on_solid(ok_bg)))
+                                    .fill(ok_bg),
+                            )
+                            .clicked()
+                        {
                             decision = Some(0);
                         }
-                        if ui.small_button("Allow turn").on_hover_text("Allow all remaining model edits in this turn").clicked() {
+                        if ui
+                            .small_button("Allow turn")
+                            .on_hover_text("Allow all remaining model edits in this turn")
+                            .clicked()
+                        {
                             decision = Some(1);
                         }
                         let err_bg = theme::solid_error_bg(dark);
-                        if ui.add(egui::Button::new(RichText::new("Decline").small().color(theme::on_solid(err_bg))).fill(err_bg)).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Decline").small().color(theme::on_solid(err_bg)))
+                                    .fill(err_bg),
+                            )
+                            .clicked()
+                        {
                             decision = Some(2);
                         }
                     });
@@ -1327,7 +1425,8 @@ impl Assistant {
                     }
                     1 => {
                         self.allow_turn_edits = true;
-                        if let (Ok(mut pend), Ok(mut appr)) = (self.pending_approval.lock(), self.approved_jobs.lock()) {
+                        if let (Ok(mut pend), Ok(mut appr)) = (self.pending_approval.lock(), self.approved_jobs.lock())
+                        {
                             appr.append(&mut pend);
                         }
                     }
@@ -1547,7 +1646,13 @@ impl Assistant {
         let results: HashMap<&str, (&str, bool)> = chat
             .history
             .iter()
-            .filter_map(|t| if let Turn::Tool { id, content, is_error, .. } = t { Some((id.as_str(), (content.as_str(), *is_error))) } else { None })
+            .filter_map(|t| {
+                if let Turn::Tool { id, content, is_error, .. } = t {
+                    Some((id.as_str(), (content.as_str(), *is_error)))
+                } else {
+                    None
+                }
+            })
             .collect();
         let mut pick: Option<String> = None;
         let scroll_h = ui.available_height().max(80.0);
@@ -1692,7 +1797,14 @@ impl Assistant {
                 let after_sha = snap.as_ref().map(|s| s.sha256.clone());
                 let snap_ref = snap.as_ref();
                 if trace::update_trace(&tid, |t| {
-                    t.record_correction(CorrectionSource::EngineerNote, summary, rationale, diff, before_sha, after_sha);
+                    t.record_correction(
+                        CorrectionSource::EngineerNote,
+                        summary,
+                        rationale,
+                        diff,
+                        before_sha,
+                        after_sha,
+                    );
                     if let Some(s) = snap_ref {
                         t.link_model(ModelLinkRole::Modified, s);
                     }
@@ -1829,13 +1941,15 @@ impl Assistant {
         for o in &offered {
             let picked = cfg.wanted(o).unwrap_or_else(|| o.current.clone());
             let shown = o.values.iter().find(|v| v.0 == picked).map_or(picked.as_str(), |v| v.1.as_str());
-            egui::ComboBox::from_id_salt(("assistant_acp", &o.id)).selected_text(format!("{}: {shown}", o.name)).show_ui(ui, |ui| {
-                for (value, name) in &o.values {
-                    if ui.selectable_label(picked == *value, name.as_str()).clicked() {
-                        cfg.chosen.entry(agent.into()).or_default().insert(o.id.clone(), value.clone());
+            egui::ComboBox::from_id_salt(("assistant_acp", &o.id))
+                .selected_text(format!("{}: {shown}", o.name))
+                .show_ui(ui, |ui| {
+                    for (value, name) in &o.values {
+                        if ui.selectable_label(picked == *value, name.as_str()).clicked() {
+                            cfg.chosen.entry(agent.into()).or_default().insert(o.id.clone(), value.clone());
+                        }
                     }
-                }
-            });
+                });
         }
         // Claude Code takes a thinking budget at start-up when it offers no thinking level
         if cfg.agent == AcpAgent::Claude && !offered.iter().any(|o| o.category == "thought_level") {
@@ -1854,7 +1968,10 @@ impl Assistant {
         let dark = ui.visuals().dark_mode;
         let (button, tip) = if stale {
             let bg = theme::warn(dark);
-            (egui::Button::new(RichText::new(label).color(theme::on_solid(bg))).fill(bg), "Start the agent to get the models and options it offers now")
+            (
+                egui::Button::new(RichText::new(label).color(theme::on_solid(bg))).fill(bg),
+                "Start the agent to get the models and options it offers now",
+            )
         } else {
             (egui::Button::new(label), "Start the agent and list the models and options it offers")
         };
@@ -1865,7 +1982,10 @@ impl Assistant {
     fn model_limits(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Reply token limit");
-            super::numfield::bounded_drag(ui, &mut self.settings.max_tokens, (512) as f64, (64000) as f64, |dv| dv.speed(64)).on_hover_text("Most tokens of one reply, thinking included");
+            super::numfield::bounded_drag(ui, &mut self.settings.max_tokens, (512) as f64, (64000) as f64, |dv| {
+                dv.speed(64)
+            })
+            .on_hover_text("Most tokens of one reply, thinking included");
             ui.label("Most tool round trips per message");
             super::numfield::bounded_drag(ui, &mut self.settings.max_steps, (1) as f64, (100) as f64, |dv| dv);
         });
@@ -1873,7 +1993,11 @@ impl Assistant {
             ui.horizontal(|ui| {
                 let t = &mut self.settings.openai.temperature;
                 let mut set = t.is_some();
-                if ui.checkbox(&mut set, "Temperature").on_hover_text("Off: the server's default. Some reasoning models accept no other").changed() {
+                if ui
+                    .checkbox(&mut set, "Temperature")
+                    .on_hover_text("Off: the server's default. Some reasoning models accept no other")
+                    .changed()
+                {
                     *t = set.then_some(1.0);
                 }
                 if let Some(v) = t {
@@ -1895,9 +2019,15 @@ impl Assistant {
                 Provider::Acp => match settings.acp.exe() {
                     Some(p) => {
                         if let Some(port) = bridge_port {
-                            Ok(format!("ACP executable ready ({}) and MCP bridge listening on 127.0.0.1:{port}.", p.display()))
+                            Ok(format!(
+                                "ACP executable ready ({}) and MCP bridge listening on 127.0.0.1:{port}.",
+                                p.display()
+                            ))
                         } else {
-                            Err(format!("ACP executable found ({}), but MCP bridge is off (turn it on below).", p.display()))
+                            Err(format!(
+                                "ACP executable found ({}), but MCP bridge is off (turn it on below).",
+                                p.display()
+                            ))
                         }
                     }
                     None => Err(format!("ACP executable not found ({}).", settings.acp.command_line())),
@@ -2058,11 +2188,19 @@ impl Assistant {
         let cmd_w = (ui.available_width() - 96.0).clamp(140.0, 380.0);
         egui::Grid::new("acp_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Command");
-            ui.add(egui::TextEdit::singleline(&mut cfg.command).desired_width(cmd_w).hint_text(cfg.agent.default_command()));
+            ui.add(
+                egui::TextEdit::singleline(&mut cfg.command)
+                    .desired_width(cmd_w)
+                    .hint_text(cfg.agent.default_command()),
+            );
             ui.end_row();
         });
         let keys = cfg.agent.key_env_vars().join(" / ");
-        let label = if keys.is_empty() { "Use the signed-in account".to_string() } else { format!("Use the signed-in account (hide {keys} from the agent)") };
+        let label = if keys.is_empty() {
+            "Use the signed-in account".to_string()
+        } else {
+            format!("Use the signed-in account (hide {keys} from the agent)")
+        };
         ui.checkbox(&mut cfg.account_only, label).on_hover_text("Agents prefer an API key in the environment over their login; hiding it makes the account's plan run the requests");
         match cfg.exe() {
             Some(p) => {
@@ -2154,7 +2292,11 @@ impl Assistant {
                 "Open a model to filter traces for it"
             };
             if ui
-                .add_enabled(has_active, egui::Button::new(RichText::new("This model").small()).selected(has_active && self.traces.filter_this_model))
+                .add_enabled(
+                    has_active,
+                    egui::Button::new(RichText::new("This model").small())
+                        .selected(has_active && self.traces.filter_this_model),
+                )
                 .on_hover_text(model_tip)
                 .clicked()
             {
@@ -2162,11 +2304,16 @@ impl Assistant {
             }
             for (flag, label, tip) in [
                 (&mut self.traces.filter_problems, "Problems", "Only traces with recorded problems or errors"),
-                (&mut self.traces.filter_corrections, "Corrections", "Only traces with auto-detected or manual engineer corrections"),
+                (
+                    &mut self.traces.filter_corrections,
+                    "Corrections",
+                    "Only traces with auto-detected or manual engineer corrections",
+                ),
                 (&mut self.traces.filter_runs, "Runs", "Only traces linked to simulation or study runs"),
                 (&mut self.traces.filter_pinned, "Pinned", "Only pinned traces"),
             ] {
-                if ui.add(egui::Button::new(RichText::new(label).small()).selected(*flag)).on_hover_text(tip).clicked() {
+                if ui.add(egui::Button::new(RichText::new(label).small()).selected(*flag)).on_hover_text(tip).clicked()
+                {
                     *flag = !*flag;
                 }
             }
@@ -2226,7 +2373,11 @@ impl Assistant {
             let before = self
                 .chats
                 .iter()
-                .find(|c| c.trace_id.as_deref() == Some(trace_ref.id.as_str()) && c.last_agent_doc_id == active_doc_id && active_doc_id.is_some())
+                .find(|c| {
+                    c.trace_id.as_deref() == Some(trace_ref.id.as_str())
+                        && c.last_agent_doc_id == active_doc_id
+                        && active_doc_id.is_some()
+                })
                 .and_then(|c| c.last_agent_snap.as_ref());
             if let Some(b) = before
                 && b.sha256 != cur.sha256
@@ -2285,7 +2436,13 @@ impl Assistant {
         } else if self.traces.selected_id.is_some() {
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new((icons::atom_sized(ic::CHEVRON_LEFT, 13.0), RichText::new("All traces").small())).frame_when_inactive(false))
+                    .add(
+                        egui::Button::new((
+                            icons::atom_sized(ic::CHEVRON_LEFT, 13.0),
+                            RichText::new("All traces").small(),
+                        ))
+                        .frame_when_inactive(false),
+                    )
                     .clicked()
                 {
                     select_id = Some(None);
@@ -2362,9 +2519,14 @@ impl Assistant {
                 {
                     let md = trace::render_markdown(t);
                     let dflt = format!("trace_{}.md", t.id);
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name(dflt).save_file() {
+                    if let Some(path) =
+                        rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name(dflt).save_file()
+                    {
                         match std::fs::write(&path, md.as_bytes()) {
-                            Ok(()) => self.traces.edit.status_msg = Some((true, format!("Exported Markdown to {}.", path.display()))),
+                            Ok(()) => {
+                                self.traces.edit.status_msg =
+                                    Some((true, format!("Exported Markdown to {}.", path.display())))
+                            }
                             Err(e) => self.traces.edit.status_msg = Some((false, format!("{}: {e}", path.display()))),
                         }
                     }
@@ -2375,12 +2537,19 @@ impl Assistant {
                     && t.id == id
                 {
                     let dflt = format!("trace_{}.json", t.id);
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Agent Trace JSON", &["json"]).set_file_name(dflt).save_file() {
+                    if let Some(path) =
+                        rfd::FileDialog::new().add_filter("Agent Trace JSON", &["json"]).set_file_name(dflt).save_file()
+                    {
                         let res = serde_json::to_string_pretty(t)
                             .map_err(|e| format!("serialize trace: {e}"))
-                            .and_then(|json| std::fs::write(&path, json.as_bytes()).map_err(|e| format!("{}: {e}", path.display())));
+                            .and_then(|json| {
+                                std::fs::write(&path, json.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+                            });
                         match res {
-                            Ok(()) => self.traces.edit.status_msg = Some((true, format!("Exported JSON to {}.", path.display()))),
+                            Ok(()) => {
+                                self.traces.edit.status_msg =
+                                    Some((true, format!("Exported JSON to {}.", path.display())))
+                            }
                             Err(e) => self.traces.edit.status_msg = Some((false, e)),
                         }
                     }
@@ -2448,16 +2617,19 @@ impl Assistant {
                 let before_snap = self
                     .chats
                     .iter()
-                    .find(|c| c.trace_id.as_deref() == Some(id.as_str()) && c.last_agent_doc_id == active_doc_id && active_doc_id.is_some())
+                    .find(|c| {
+                        c.trace_id.as_deref() == Some(id.as_str())
+                            && c.last_agent_doc_id == active_doc_id
+                            && active_doc_id.is_some()
+                    })
                     .and_then(|c| c.last_agent_snap.clone());
                 let diff_lines = match (&before_snap, &cur_snap) {
                     (Some(b), Some(a)) if b.sha256 != a.sha256 => trace::diff_snapshots(b, a),
                     _ => vec![],
                 };
-                let before_sha = before_snap
-                    .as_ref()
-                    .map(|s| s.sha256.clone())
-                    .or_else(|| self.traces.loaded_trace().and_then(|t| t.model_links.last().map(|m| m.model_sha256.clone())));
+                let before_sha = before_snap.as_ref().map(|s| s.sha256.clone()).or_else(|| {
+                    self.traces.loaded_trace().and_then(|t| t.model_links.last().map(|m| m.model_sha256.clone()))
+                });
                 let after_sha = cur_snap.as_ref().map(|s| s.sha256.clone());
                 let snap_ref = cur_snap.as_ref();
                 match trace::update_trace(&id, |t| {
@@ -2473,7 +2645,10 @@ impl Assistant {
                         self.traces.edit.status_msg = Some((true, "Recorded engineer correction.".into()));
                         if let Some(snap) = cur_snap {
                             for c in &mut self.chats {
-                                if c.trace_id.as_deref() == Some(id.as_str()) && c.last_agent_doc_id == active_doc_id && active_doc_id.is_some() {
+                                if c.trace_id.as_deref() == Some(id.as_str())
+                                    && c.last_agent_doc_id == active_doc_id
+                                    && active_doc_id.is_some()
+                                {
                                     c.last_agent_snap = Some(snap.clone());
                                     c.clear_pending_diff();
                                 }
@@ -2507,11 +2682,9 @@ impl Assistant {
             return;
         }
         egui::ScrollArea::vertical().id_salt("assistant_design_log").auto_shrink([false; 2]).show(ui, |ui| {
-            egui::Grid::new("assistant_design_log_grid")
-                .striped(true)
-                .num_columns(4)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
+            egui::Grid::new("assistant_design_log_grid").striped(true).num_columns(4).spacing([10.0, 6.0]).show(
+                ui,
+                |ui| {
                     ui.label(RichText::new("Time").small().strong());
                     ui.label(RichText::new("Stage").small().strong());
                     ui.label(RichText::new("Status").small().strong());
@@ -2533,7 +2706,9 @@ impl Assistant {
                             } else {
                                 ("✓ Verified", Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224))
                             }
-                        } else if entry.stage.eq_ignore_ascii_case("Surrogate") || entry.stage.eq_ignore_ascii_case("Screen") {
+                        } else if entry.stage.eq_ignore_ascii_case("Surrogate")
+                            || entry.stage.eq_ignore_ascii_case("Screen")
+                        {
                             if dark {
                                 ("~ Surrogate", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22))
                             } else {
@@ -2554,7 +2729,8 @@ impl Assistant {
                         ui.add(egui::Label::new(RichText::new(&entry.summary).small()).wrap().selectable(true));
                         ui.end_row();
                     }
-                });
+                },
+            );
         });
     }
 
@@ -2635,7 +2811,23 @@ fn options_key(c: &AcpCfg) -> String {
 fn is_mutating_job(label: &str) -> bool {
     let l = label.trim().to_ascii_lowercase();
     let read_prefixes = [
-        "get_", "list_", "describe_", "search_", "validate", "check_", "inspect_", "read_", "query_", "help", "catalog", "trace_", "plan", "summary", "info", "status", "diff",
+        "get_",
+        "list_",
+        "describe_",
+        "search_",
+        "validate",
+        "check_",
+        "inspect_",
+        "read_",
+        "query_",
+        "help",
+        "catalog",
+        "trace_",
+        "plan",
+        "summary",
+        "info",
+        "status",
+        "diff",
     ];
     !read_prefixes.iter().any(|p| l.starts_with(p))
 }
@@ -2657,21 +2849,26 @@ fn test_url_reachable(base_url: &str) -> Result<String, String> {
     if host_port.is_empty() {
         return Err(format!("Invalid base URL: {trimmed}"));
     }
-    let addr_str = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:{default_port}")
-    };
-    let addrs: Vec<_> = addr_str.to_socket_addrs().map_err(|e| format!("DNS resolution failed for {addr_str}: {e}"))?.collect();
+    let addr_str = if host_port.contains(':') { host_port.to_string() } else { format!("{host_port}:{default_port}") };
+    let addrs: Vec<_> =
+        addr_str.to_socket_addrs().map_err(|e| format!("DNS resolution failed for {addr_str}: {e}"))?.collect();
     let Some(first) = addrs.first() else {
         return Err(format!("No addresses resolved for {addr_str}"));
     };
-    TcpStream::connect_timeout(first, Duration::from_secs(4)).map_err(|e| format!("Could not reach {addr_str}: {e}"))?;
+    TcpStream::connect_timeout(first, Duration::from_secs(4))
+        .map_err(|e| format!("Could not reach {addr_str}: {e}"))?;
     Ok(format!("Connected to {addr_str} (API key present)."))
 }
 
 /// Compact collapsible group of multiple tool calls in a single assistant turn.
-fn tool_group(ui: &mut egui::Ui, chat_id: u64, turn: usize, calls: &[llm::ToolCall], results: &HashMap<&str, (&str, bool)>, busy: bool) {
+fn tool_group(
+    ui: &mut egui::Ui,
+    chat_id: u64,
+    turn: usize,
+    calls: &[llm::ToolCall],
+    results: &HashMap<&str, (&str, bool)>,
+    busy: bool,
+) {
     let dark = ui.visuals().dark_mode;
     let total = calls.len();
     let mut ok = 0usize;
@@ -2722,7 +2919,14 @@ fn tool_group(ui: &mut egui::Ui, chat_id: u64, turn: usize, calls: &[llm::ToolCa
 }
 
 /// One tool call of the assistant: a collapsed line with the outcome, details + Copy buttons on demand.
-fn tool_step(ui: &mut egui::Ui, chat_id: u64, turn: usize, c: &llm::ToolCall, result: Option<(&str, bool)>, busy: bool) {
+fn tool_step(
+    ui: &mut egui::Ui,
+    chat_id: u64,
+    turn: usize,
+    c: &llm::ToolCall,
+    result: Option<(&str, bool)>,
+    busy: bool,
+) {
     let dark = ui.visuals().dark_mode;
     let weak = ui.visuals().weak_text_color();
     let (mark, col, msize) = match result {
@@ -2761,9 +2965,14 @@ fn tool_step(ui: &mut egui::Ui, chat_id: u64, turn: usize, c: &llm::ToolCall, re
                         ui.ctx().copy_text(r.to_string());
                     }
                 });
-                egui::ScrollArea::vertical().id_salt(("tool_res", chat_id, turn, &c.id)).max_height(220.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).wrap().selectable(true));
-                });
+                egui::ScrollArea::vertical().id_salt(("tool_res", chat_id, turn, &c.id)).max_height(220.0).show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(clip(r, 6000)).monospace().small()).wrap().selectable(true),
+                        );
+                    },
+                );
             }
         });
     }
@@ -2775,7 +2984,19 @@ fn clip(s: &str, n: usize) -> String {
 
 fn brief_args(a: &serde_json::Value) -> String {
     let Some(o) = a.as_object() else { return String::new() };
-    let s = o.iter().map(|(k, v)| format!("{k}={}", match v { serde_json::Value::String(s) => s.clone(), other => other.to_string() })).collect::<Vec<_>>().join(", ");
+    let s = o
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{k}={}",
+                match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     clip(&s.replace('\n', " "), 70)
 }
 
@@ -2788,19 +3009,32 @@ fn file_chip(ui: &mut egui::Ui, f: &File) {
         .corner_radius(theme::R_MD)
         .inner_margin(6.0)
         .show(ui, |ui| {
-            let short: String = if f.name.chars().count() > 26 { format!("{}…", f.name.chars().take(25).collect::<String>()) } else { f.name.clone() };
-            icons::label(ui, ic::BOOK, format!("{short} · {}", attach::fmt_size(f.data.len() as u64))).on_hover_text(format!("{} ({})", f.name, f.mime));
+            let short: String = if f.name.chars().count() > 26 {
+                format!("{}…", f.name.chars().take(25).collect::<String>())
+            } else {
+                f.name.clone()
+            };
+            icons::label(ui, ic::BOOK, format!("{short} · {}", attach::fmt_size(f.data.len() as u64)))
+                .on_hover_text(format!("{} ({})", f.name, f.mime));
         });
 }
 
 /// The thumbnail texture of an attached image (made once).
-fn thumb(thumbs: &mut HashMap<usize, (Arc<Vec<u8>>, egui::TextureHandle)>, ctx: &egui::Context, im: &Image) -> Option<egui::TextureHandle> {
+fn thumb(
+    thumbs: &mut HashMap<usize, (Arc<Vec<u8>>, egui::TextureHandle)>,
+    ctx: &egui::Context,
+    im: &Image,
+) -> Option<egui::TextureHandle> {
     let key = Arc::as_ptr(&im.data) as usize;
     if let Some((_, t)) = thumbs.get(&key) {
         return Some(t.clone());
     }
     let (w, h, rgba) = im.thumbnail(192)?;
-    let t = ctx.load_texture("assistant_attachment", egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba), egui::TextureOptions::LINEAR);
+    let t = ctx.load_texture(
+        "assistant_attachment",
+        egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+        egui::TextureOptions::LINEAR,
+    );
     thumbs.insert(key, (im.data.clone(), t.clone()));
     Some(t)
 }
@@ -2858,13 +3092,9 @@ fn relative_time(created_unix: u64, created_utc: &str) -> String {
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).small().strong().color(fg));
-        });
+    egui::Frame::new().fill(bg).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
+        ui.label(RichText::new(text).small().strong().color(fg));
+    });
 }
 
 fn status_colors(status: TraceStatus, dark: bool) -> (Color32, Color32) {
@@ -2899,16 +3129,26 @@ fn step_kind_badge(kind: TraceStepKind, dark: bool) -> (&'static str, Color32, C
     match (kind, dark) {
         (TraceStepKind::Prompt, true) => ("Prompt", Color32::from_rgb(155, 205, 255), Color32::from_rgb(30, 52, 82)),
         (TraceStepKind::Prompt, false) => ("Prompt", Color32::from_rgb(22, 88, 172), Color32::from_rgb(222, 236, 254)),
-        (TraceStepKind::Reasoning, true) => ("Reasoning", Color32::from_rgb(198, 168, 248), Color32::from_rgb(54, 40, 82)),
-        (TraceStepKind::Reasoning, false) => ("Reasoning", Color32::from_rgb(102, 56, 168), Color32::from_rgb(238, 230, 252)),
+        (TraceStepKind::Reasoning, true) => {
+            ("Reasoning", Color32::from_rgb(198, 168, 248), Color32::from_rgb(54, 40, 82))
+        }
+        (TraceStepKind::Reasoning, false) => {
+            ("Reasoning", Color32::from_rgb(102, 56, 168), Color32::from_rgb(238, 230, 252))
+        }
         (TraceStepKind::ToolCall, true) => ("Tool", Color32::from_gray(205), Color32::from_gray(54)),
         (TraceStepKind::ToolCall, false) => ("Tool", Color32::from_gray(70), Color32::from_gray(232)),
-        (TraceStepKind::AssistantReply, true) => ("Reply", Color32::from_rgb(135, 220, 155), Color32::from_rgb(28, 60, 38)),
-        (TraceStepKind::AssistantReply, false) => ("Reply", Color32::from_rgb(22, 118, 50), Color32::from_rgb(220, 244, 226)),
+        (TraceStepKind::AssistantReply, true) => {
+            ("Reply", Color32::from_rgb(135, 220, 155), Color32::from_rgb(28, 60, 38))
+        }
+        (TraceStepKind::AssistantReply, false) => {
+            ("Reply", Color32::from_rgb(22, 118, 50), Color32::from_rgb(220, 244, 226))
+        }
         (TraceStepKind::Run, true) => ("Run", Color32::from_rgb(125, 215, 225), Color32::from_rgb(24, 58, 66)),
         (TraceStepKind::Run, false) => ("Run", Color32::from_rgb(16, 108, 122), Color32::from_rgb(216, 242, 246)),
         (TraceStepKind::EngineerEdit, true) => ("Edit", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
-        (TraceStepKind::EngineerEdit, false) => ("Edit", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206)),
+        (TraceStepKind::EngineerEdit, false) => {
+            ("Edit", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206))
+        }
         (TraceStepKind::Note, true) => ("Note", Color32::from_gray(190), Color32::from_gray(50)),
         (TraceStepKind::Note, false) => ("Note", Color32::from_gray(85), Color32::from_gray(235)),
     }
@@ -2952,7 +3192,6 @@ fn render_plan_rows(ui: &mut egui::Ui, steps: &[PlanStep], dark: bool) {
 }
 
 /// Renders the scrollable list of matching Agent Traces.
-#[allow(clippy::too_many_arguments)]
 fn render_trace_list(
     ui: &mut egui::Ui,
     hits: &[TraceHit],
@@ -3050,18 +3289,32 @@ fn render_trace_list(
                     // Row 3: metric badges + tags
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        pill(ui, &format!("{} step{}", s.step_count, if s.step_count == 1 { "" } else { "s" }), tag_fg, tag_bg);
+                        pill(
+                            ui,
+                            &format!("{} step{}", s.step_count, if s.step_count == 1 { "" } else { "s" }),
+                            tag_fg,
+                            tag_bg,
+                        );
                         if s.decision_count > 0 {
                             pill(
                                 ui,
-                                &format!("{} decision{}", s.decision_count, if s.decision_count == 1 { "" } else { "s" }),
+                                &format!(
+                                    "{} decision{}",
+                                    s.decision_count,
+                                    if s.decision_count == 1 { "" } else { "s" }
+                                ),
                                 theme::info(dark),
                                 if dark { Color32::from_rgb(28, 46, 70) } else { Color32::from_rgb(224, 236, 252) },
                             );
                         }
                         if s.problem_count > 0 {
                             let label = if s.open_problem_count > 0 {
-                                format!("{} problem{} ({} open)", s.problem_count, if s.problem_count == 1 { "" } else { "s" }, s.open_problem_count)
+                                format!(
+                                    "{} problem{} ({} open)",
+                                    s.problem_count,
+                                    if s.problem_count == 1 { "" } else { "s" },
+                                    s.open_problem_count
+                                )
                             } else {
                                 format!("{} problem{}", s.problem_count, if s.problem_count == 1 { "" } else { "s" })
                             };
@@ -3071,7 +3324,11 @@ fn render_trace_list(
                         if s.correction_count > 0 {
                             pill(
                                 ui,
-                                &format!("{} correction{}", s.correction_count, if s.correction_count == 1 { "" } else { "s" }),
+                                &format!(
+                                    "{} correction{}",
+                                    s.correction_count,
+                                    if s.correction_count == 1 { "" } else { "s" }
+                                ),
                                 warn_fg,
                                 warn_bg,
                             );
@@ -3094,7 +3351,10 @@ fn render_trace_list(
                         ui.add_space(2.0);
                         let snip_col = theme::info(dark);
                         for sn in hit.snippets.iter().take(2) {
-                            ui.add(egui::Label::new(RichText::new(format!("↳ {}", clip(sn, 110))).small().color(snip_col)).wrap());
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("↳ {}", clip(sn, 110))).small().color(snip_col))
+                                    .wrap(),
+                            );
                         }
                     }
                 })
@@ -3192,7 +3452,10 @@ fn render_trace_detail(
         if confirming {
             let err_col = theme::error(dark);
             if ui
-                .add(egui::Button::new((icons::atom_colored(ic::TRASH, 13.0, err_col), RichText::new("Confirm delete").small().strong().color(err_col))))
+                .add(egui::Button::new((
+                    icons::atom_colored(ic::TRASH, 13.0, err_col),
+                    RichText::new("Confirm delete").small().strong().color(err_col),
+                )))
                 .clicked()
             {
                 edit.delete_confirm_id = None;
@@ -3215,11 +3478,9 @@ fn render_trace_detail(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for tag in &trace.tags {
-            egui::Frame::new()
-                .fill(tag_bg)
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(5, 1))
-                .show(ui, |ui| {
+            egui::Frame::new().fill(tag_bg).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 1)).show(
+                ui,
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         ui.label(RichText::new(format!("#{tag}")).small().color(tag_fg));
@@ -3231,7 +3492,8 @@ fn render_trace_detail(
                             *action = Some(TraceAction::RemoveTag(tid.clone(), tag.clone()));
                         }
                     });
-                });
+                },
+            );
         }
         let resp = ui.add(egui::TextEdit::singleline(&mut edit.tag_draft).desired_width(86.0).hint_text("+ tag"));
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -3243,31 +3505,37 @@ fn render_trace_detail(
     ui.separator();
 
     let detail_h = ui.available_height().max(80.0);
-    egui::ScrollArea::vertical().id_salt(("trace_detail", tid)).max_height(detail_h).auto_shrink([false, false]).show(ui, |ui| {
-        // 1. Prompt / Goal
-        if !trace.prompt.is_empty() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Prompt / Goal").small().strong().weak());
-                ui.add(egui::Label::new(trace.prompt.as_str()).wrap().selectable(true));
-            });
-            ui.add_space(6.0);
-        }
+    egui::ScrollArea::vertical().id_salt(("trace_detail", tid)).max_height(detail_h).auto_shrink([false, false]).show(
+        ui,
+        |ui| {
+            // 1. Prompt / Goal
+            if !trace.prompt.is_empty() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Prompt / Goal").small().strong().weak());
+                    ui.add(egui::Label::new(trace.prompt.as_str()).wrap().selectable(true));
+                });
+                ui.add_space(6.0);
+            }
 
-        // 2. Plan Checklist
-        if !trace.plan.is_empty() {
-            let done = trace.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
-            egui::CollapsingHeader::new(RichText::new(format!("Execution Plan ({done}/{} done)", trace.plan.len())).strong())
+            // 2. Plan Checklist
+            if !trace.plan.is_empty() {
+                let done = trace.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Execution Plan ({done}/{} done)", trace.plan.len())).strong(),
+                )
                 .id_salt(("trace_plan", tid))
                 .default_open(true)
                 .show(ui, |ui| {
                     render_plan_rows(ui, &trace.plan, dark);
                 });
-            ui.add_space(4.0);
-        }
+                ui.add_space(4.0);
+            }
 
-        // 3. Decisions & Options Considered
-        egui::CollapsingHeader::new(RichText::new(format!("Decisions & Options ({})", trace.decisions.len())).strong())
+            // 3. Decisions & Options Considered
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Decisions & Options ({})", trace.decisions.len())).strong(),
+            )
             .id_salt(("trace_decisions", tid))
             .default_open(!trace.decisions.is_empty())
             .show(ui, |ui| {
@@ -3289,7 +3557,15 @@ fn render_trace_detail(
                                 }
                                 if let Some(sha) = &d.linked_sha256 {
                                     if ui
-                                        .add(egui::Button::new(RichText::new(short_sha(sha)).monospace().small().color(theme::info(dark))).frame(false))
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(short_sha(sha))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(theme::info(dark)),
+                                            )
+                                            .frame(false),
+                                        )
                                         .on_hover_text(format!("Click to copy full SHA-256: {sha}"))
                                         .clicked()
                                     {
@@ -3304,119 +3580,152 @@ fn render_trace_detail(
                             if !d.alternatives.is_empty() {
                                 ui.label(RichText::new("Alternatives considered:").small().strong().weak());
                                 for alt in &d.alternatives {
-                                    ui.add(egui::Label::new(RichText::new(format!("• {alt}")).small()).wrap().selectable(true));
+                                    ui.add(
+                                        egui::Label::new(RichText::new(format!("• {alt}")).small())
+                                            .wrap()
+                                            .selectable(true),
+                                    );
                                 }
                             }
                             if !d.rationale.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new("Rationale:").small().strong().weak());
-                                    ui.add(egui::Label::new(RichText::new(&d.rationale).small()).wrap().selectable(true));
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&d.rationale).small()).wrap().selectable(true),
+                                    );
                                 });
                             }
                         });
                     ui.add_space(4.0);
                 }
             });
-        ui.add_space(4.0);
+            ui.add_space(4.0);
 
-        // 4. Problems Encountered & Resolutions
-        let open_probs = trace.problems.iter().filter(|p| !p.resolved).count();
-        let prob_hdr = if open_probs > 0 {
-            format!("Problems & Resolutions ({} · {open_probs} open)", trace.problems.len())
-        } else {
-            format!("Problems & Resolutions ({})", trace.problems.len())
-        };
-        egui::CollapsingHeader::new(RichText::new(prob_hdr).strong())
-            .id_salt(("trace_problems", tid))
-            .default_open(!trace.problems.is_empty())
-            .show(ui, |ui| {
-                if trace.problems.is_empty() {
-                    ui.label(RichText::new("No problems recorded.").small().weak());
-                }
-                for (pi, p) in trace.problems.iter().enumerate() {
-                    egui::Frame::new()
-                        .fill(sub_card_bg)
-                        .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                        .corner_radius(5.0)
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                let (st_txt, fg, bg) = if p.resolved {
-                                    (
-                                        "Resolved",
-                                        theme::success(dark),
-                                        if dark { Color32::from_rgb(28, 60, 36) } else { Color32::from_rgb(218, 244, 224) },
-                                    )
-                                } else {
-                                    (
-                                        "Open",
-                                        theme::error(dark),
-                                        if dark { Color32::from_rgb(76, 32, 28) } else { Color32::from_rgb(252, 224, 220) },
-                                    )
-                                };
-                                pill(ui, st_txt, fg, bg);
-                                if !p.source.is_empty() {
-                                    pill(ui, &p.source, tag_fg, tag_bg);
+            // 4. Problems Encountered & Resolutions
+            let open_probs = trace.problems.iter().filter(|p| !p.resolved).count();
+            let prob_hdr = if open_probs > 0 {
+                format!("Problems & Resolutions ({} · {open_probs} open)", trace.problems.len())
+            } else {
+                format!("Problems & Resolutions ({})", trace.problems.len())
+            };
+            egui::CollapsingHeader::new(RichText::new(prob_hdr).strong())
+                .id_salt(("trace_problems", tid))
+                .default_open(!trace.problems.is_empty())
+                .show(ui, |ui| {
+                    if trace.problems.is_empty() {
+                        ui.label(RichText::new("No problems recorded.").small().weak());
+                    }
+                    for (pi, p) in trace.problems.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(sub_card_bg)
+                            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let (st_txt, fg, bg) = if p.resolved {
+                                        (
+                                            "Resolved",
+                                            theme::success(dark),
+                                            if dark {
+                                                Color32::from_rgb(28, 60, 36)
+                                            } else {
+                                                Color32::from_rgb(218, 244, 224)
+                                            },
+                                        )
+                                    } else {
+                                        (
+                                            "Open",
+                                            theme::error(dark),
+                                            if dark {
+                                                Color32::from_rgb(76, 32, 28)
+                                            } else {
+                                                Color32::from_rgb(252, 224, 220)
+                                            },
+                                        )
+                                    };
+                                    pill(ui, st_txt, fg, bg);
+                                    if !p.source.is_empty() {
+                                        pill(ui, &p.source, tag_fg, tag_bg);
+                                    }
+                                    if let Some(tool) = &p.tool_name {
+                                        ui.label(RichText::new(tool).monospace().small().weak());
+                                    }
+                                    if !p.timestamp.is_empty() {
+                                        ui.label(RichText::new(&p.timestamp).monospace().small().weak());
+                                    }
+                                });
+                                ui.add(
+                                    egui::Label::new(RichText::new(&p.summary).small().strong())
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                                if !p.details.is_empty() {
+                                    egui::CollapsingHeader::new(RichText::new("Details").small().weak())
+                                        .id_salt(("trace_prob_det", tid, pi))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(RichText::new(&p.details).monospace().small())
+                                                    .wrap()
+                                                    .selectable(true),
+                                            );
+                                        });
                                 }
-                                if let Some(tool) = &p.tool_name {
-                                    ui.label(RichText::new(tool).monospace().small().weak());
+                                if let Some(res) = &p.resolution {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Resolution:").small().strong().color(theme::success(dark)),
+                                        );
+                                        ui.add(egui::Label::new(RichText::new(res).small()).wrap().selectable(true));
+                                    });
                                 }
-                                if !p.timestamp.is_empty() {
-                                    ui.label(RichText::new(&p.timestamp).monospace().small().weak());
+                                if !p.resolved {
+                                    let is_editing = edit.resolving_problem.as_ref().is_some_and(|(idx, _)| *idx == pi);
+                                    if is_editing {
+                                        if let Some((_, buf)) = &mut edit.resolving_problem {
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::TextEdit::multiline(buf)
+                                                    .desired_rows(2)
+                                                    .desired_width(ui.available_width())
+                                                    .hint_text("Describe how this problem was resolved…"),
+                                            );
+                                            let mut cancel_res = false;
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !buf.trim().is_empty(),
+                                                        egui::Button::new(RichText::new("Save resolution").small()),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *action =
+                                                        Some(TraceAction::ResolveProblem(tid.clone(), pi, buf.clone()));
+                                                }
+                                                if ui.small_button("Cancel").clicked() {
+                                                    cancel_res = true;
+                                                }
+                                            });
+                                            if cancel_res {
+                                                edit.resolving_problem = None;
+                                            }
+                                        }
+                                    } else if ui.small_button("Resolve…").clicked() {
+                                        edit.resolving_problem = Some((pi, String::new()));
+                                    }
                                 }
                             });
-                            ui.add(egui::Label::new(RichText::new(&p.summary).small().strong()).wrap().selectable(true));
-                            if !p.details.is_empty() {
-                                egui::CollapsingHeader::new(RichText::new("Details").small().weak())
-                                    .id_salt(("trace_prob_det", tid, pi))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        ui.add(egui::Label::new(RichText::new(&p.details).monospace().small()).wrap().selectable(true));
-                                    });
-                            }
-                            if let Some(res) = &p.resolution {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("Resolution:").small().strong().color(theme::success(dark)));
-                                    ui.add(egui::Label::new(RichText::new(res).small()).wrap().selectable(true));
-                                });
-                            }
-                            if !p.resolved {
-                                let is_editing = edit.resolving_problem.as_ref().is_some_and(|(idx, _)| *idx == pi);
-                                if is_editing {
-                                    if let Some((_, buf)) = &mut edit.resolving_problem {
-                                        ui.add_space(3.0);
-                                        ui.add(
-                                            egui::TextEdit::multiline(buf)
-                                                .desired_rows(2)
-                                                .desired_width(ui.available_width())
-                                                .hint_text("Describe how this problem was resolved…"),
-                                        );
-                                        let mut cancel_res = false;
-                                        ui.horizontal(|ui| {
-                                            if ui.add_enabled(!buf.trim().is_empty(), egui::Button::new(RichText::new("Save resolution").small())).clicked() {
-                                                *action = Some(TraceAction::ResolveProblem(tid.clone(), pi, buf.clone()));
-                                            }
-                                            if ui.small_button("Cancel").clicked() {
-                                                cancel_res = true;
-                                            }
-                                        });
-                                        if cancel_res {
-                                            edit.resolving_problem = None;
-                                        }
-                                    }
-                                } else if ui.small_button("Resolve…").clicked() {
-                                    edit.resolving_problem = Some((pi, String::new()));
-                                }
-                            }
-                        });
-                    ui.add_space(4.0);
-                }
-            });
-        ui.add_space(4.0);
+                        ui.add_space(4.0);
+                    }
+                });
+            ui.add_space(4.0);
 
-        // 5. Engineer Corrections
-        egui::CollapsingHeader::new(RichText::new(format!("Engineer Corrections ({})", trace.corrections.len())).strong())
+            // 5. Engineer Corrections
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Engineer Corrections ({})", trace.corrections.len())).strong(),
+            )
             .id_salt(("trace_corrections", tid))
             .default_open(!trace.corrections.is_empty())
             .show(ui, |ui| {
@@ -3433,24 +3742,55 @@ fn render_trace_detail(
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 let (src_txt, fg, bg) = match (c.source, dark) {
-                                    (CorrectionSource::AutoDetected, true) => ("Auto-detected", Color32::from_rgb(245, 195, 95), Color32::from_rgb(72, 52, 22)),
-                                    (CorrectionSource::AutoDetected, false) => ("Auto-detected", Color32::from_rgb(156, 94, 12), Color32::from_rgb(252, 236, 206)),
-                                    (CorrectionSource::EngineerNote, true) => ("Engineer note", Color32::from_rgb(130, 220, 145), Color32::from_rgb(28, 62, 36)),
-                                    (CorrectionSource::EngineerNote, false) => ("Engineer note", Color32::from_rgb(22, 118, 46), Color32::from_rgb(218, 244, 224)),
-                                    (CorrectionSource::AgentLogged, true) => ("Agent logged", Color32::from_rgb(155, 205, 255), Color32::from_rgb(28, 52, 82)),
-                                    (CorrectionSource::AgentLogged, false) => ("Agent logged", Color32::from_rgb(20, 88, 175), Color32::from_rgb(220, 236, 255)),
+                                    (CorrectionSource::AutoDetected, true) => (
+                                        "Auto-detected",
+                                        Color32::from_rgb(245, 195, 95),
+                                        Color32::from_rgb(72, 52, 22),
+                                    ),
+                                    (CorrectionSource::AutoDetected, false) => (
+                                        "Auto-detected",
+                                        Color32::from_rgb(156, 94, 12),
+                                        Color32::from_rgb(252, 236, 206),
+                                    ),
+                                    (CorrectionSource::EngineerNote, true) => (
+                                        "Engineer note",
+                                        Color32::from_rgb(130, 220, 145),
+                                        Color32::from_rgb(28, 62, 36),
+                                    ),
+                                    (CorrectionSource::EngineerNote, false) => (
+                                        "Engineer note",
+                                        Color32::from_rgb(22, 118, 46),
+                                        Color32::from_rgb(218, 244, 224),
+                                    ),
+                                    (CorrectionSource::AgentLogged, true) => (
+                                        "Agent logged",
+                                        Color32::from_rgb(155, 205, 255),
+                                        Color32::from_rgb(28, 52, 82),
+                                    ),
+                                    (CorrectionSource::AgentLogged, false) => (
+                                        "Agent logged",
+                                        Color32::from_rgb(20, 88, 175),
+                                        Color32::from_rgb(220, 236, 255),
+                                    ),
                                 };
                                 pill(ui, src_txt, fg, bg);
                                 if !c.timestamp.is_empty() {
                                     ui.label(RichText::new(&c.timestamp).monospace().small().weak());
                                 }
                                 if let (Some(b), Some(a)) = (&c.before_sha256, &c.after_sha256) {
-                                    ui.label(RichText::new(format!("{} → {}", short_sha(b), short_sha(a))).monospace().small().weak());
+                                    ui.label(
+                                        RichText::new(format!("{} → {}", short_sha(b), short_sha(a)))
+                                            .monospace()
+                                            .small()
+                                            .weak(),
+                                    );
                                 } else if let Some(a) = &c.after_sha256 {
                                     ui.label(RichText::new(short_sha(a)).monospace().small().weak());
                                 }
                             });
-                            ui.add(egui::Label::new(RichText::new(&c.summary).small().strong()).wrap().selectable(true));
+                            ui.add(
+                                egui::Label::new(RichText::new(&c.summary).small().strong()).wrap().selectable(true),
+                            );
                             if !c.rationale.is_empty() {
                                 ui.add(egui::Label::new(RichText::new(&c.rationale).small()).wrap().selectable(true));
                             }
@@ -3472,7 +3812,11 @@ fn render_trace_detail(
                                             } else {
                                                 ui.visuals().weak_text_color()
                                             };
-                                            ui.add(egui::Label::new(RichText::new(line).monospace().small().color(col)).wrap().selectable(true));
+                                            ui.add(
+                                                egui::Label::new(RichText::new(line).monospace().small().color(col))
+                                                    .wrap()
+                                                    .selectable(true),
+                                            );
                                         }
                                     });
                             }
@@ -3483,7 +3827,10 @@ fn render_trace_detail(
                 // Inline "+ Record correction / engineering note" form
                 if !edit.corr_form_open {
                     if ui
-                        .add(egui::Button::new((icons::atom_sized(ic::PLUS, 12.0), RichText::new("Record correction / engineering note").small())))
+                        .add(egui::Button::new((
+                            icons::atom_sized(ic::PLUS, 12.0),
+                            RichText::new("Record correction / engineering note").small(),
+                        )))
                         .clicked()
                     {
                         edit.corr_form_open = true;
@@ -3526,100 +3873,179 @@ fn render_trace_detail(
                     });
                 }
             });
-        ui.add_space(4.0);
+            ui.add_space(4.0);
 
-        // 6. Linked Designs & Simulation Runs
-        let links_hdr = format!("Linked Designs ({}) & Runs ({})", trace.model_links.len(), trace.run_links.len());
-        egui::CollapsingHeader::new(RichText::new(links_hdr).strong())
-            .id_salt(("trace_links", tid))
-            .default_open(!trace.model_links.is_empty() || !trace.run_links.is_empty())
-            .show(ui, |ui| {
-                if trace.model_links.is_empty() && trace.run_links.is_empty() {
-                    ui.label(RichText::new("No linked models or simulation runs.").small().weak());
-                }
-                if !trace.model_links.is_empty() {
-                    ui.label(RichText::new("Designs").small().strong().weak());
-                    egui::ScrollArea::horizontal().id_salt(("trace_models_scroll", tid)).auto_shrink([false, true]).show(ui, |ui| {
-                        egui::Grid::new(("trace_models_grid", tid)).striped(true).num_columns(5).spacing([10.0, 4.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Role").small().strong());
-                            ui.label(RichText::new("Model").small().strong());
-                            ui.label(RichText::new("SHA-256").small().strong());
-                            ui.label(RichText::new("Study").small().strong());
-                            ui.label(RichText::new("Size").small().strong());
-                            ui.end_row();
-                            for m in &trace.model_links {
-                                let (fg, bg) = role_colors(m.role, dark);
-                                pill(ui, m.role.label(), fg, bg);
-                                let name = if m.model_name.is_empty() { "(untitled)" } else { m.model_name.as_str() };
-                                let lbl = ui.label(RichText::new(name).small());
-                                if let Some(path) = &m.model_path {
-                                    lbl.on_hover_text(format!("{path}\n{}", m.timestamp));
-                                } else if !m.timestamp.is_empty() {
-                                    lbl.on_hover_text(&m.timestamp);
-                                }
-                                if ui
-                                    .add(egui::Button::new(RichText::new(short_sha(&m.model_sha256)).monospace().small().color(theme::info(dark))).frame(false))
-                                    .on_hover_text(format!("Click to copy full SHA-256:\n{}", m.model_sha256))
-                                    .clicked()
-                                {
-                                    *action = Some(TraceAction::CopyText(m.model_sha256.clone(), "full SHA-256".into()));
-                                }
-                                ui.label(RichText::new(&m.study_kind).small().weak());
-                                ui.label(RichText::new(format!("{}c · {}g", m.component_count, m.geometry_count)).small().weak());
-                                ui.end_row();
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
-                if !trace.run_links.is_empty() {
-                    ui.label(RichText::new("Simulation Runs").small().strong().weak());
-                    for r in &trace.run_links {
-                        egui::Frame::new()
-                            .fill(sub_card_bg)
-                            .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-                            .corner_radius(5.0)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
+            // 6. Linked Designs & Simulation Runs
+            let links_hdr = format!("Linked Designs ({}) & Runs ({})", trace.model_links.len(), trace.run_links.len());
+            egui::CollapsingHeader::new(RichText::new(links_hdr).strong())
+                .id_salt(("trace_links", tid))
+                .default_open(!trace.model_links.is_empty() || !trace.run_links.is_empty())
+                .show(ui, |ui| {
+                    if trace.model_links.is_empty() && trace.run_links.is_empty() {
+                        ui.label(RichText::new("No linked models or simulation runs.").small().weak());
+                    }
+                    if !trace.model_links.is_empty() {
+                        ui.label(RichText::new("Designs").small().strong().weak());
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("trace_models_scroll", tid))
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    let failed = r.status.eq_ignore_ascii_case("failed") || r.status.eq_ignore_ascii_case("error");
-                                    let (fg, bg) = if failed {
-                                        (theme::error(dark), if dark { Color32::from_rgb(76, 32, 28) } else { Color32::from_rgb(252, 224, 220) })
-                                    } else {
-                                        (theme::success(dark), if dark { Color32::from_rgb(28, 60, 36) } else { Color32::from_rgb(218, 244, 224) })
-                                    };
-                                    pill(ui, &r.status, fg, bg);
-                                    ui.label(RichText::new(&r.tool_name).monospace().small().strong());
-                                    if !r.study_kind.is_empty() {
-                                        ui.label(RichText::new(&r.study_kind).small());
-                                    }
-                                    ui.label(RichText::new(format!("{} case{} · {:.2}s", r.case_count, if r.case_count == 1 { "" } else { "s" }, r.duration_ms as f64 / 1000.0)).small().weak());
-                                    if !r.model_sha256.is_empty()
-                                        && ui
-                                            .add(egui::Button::new(RichText::new(short_sha(&r.model_sha256)).monospace().small().color(theme::info(dark))).frame(false))
-                                            .on_hover_text(format!("Click to copy full SHA-256:\n{}", r.model_sha256))
-                                            .clicked()
-                                    {
-                                        *action = Some(TraceAction::CopyText(r.model_sha256.clone(), "run model SHA-256".into()));
-                                    }
-                                    if !r.timestamp.is_empty() {
-                                        ui.label(RichText::new(&r.timestamp).monospace().small().weak());
+                                egui::Grid::new(("trace_models_grid", tid))
+                                    .striped(true)
+                                    .num_columns(5)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Role").small().strong());
+                                        ui.label(RichText::new("Model").small().strong());
+                                        ui.label(RichText::new("SHA-256").small().strong());
+                                        ui.label(RichText::new("Study").small().strong());
+                                        ui.label(RichText::new("Size").small().strong());
+                                        ui.end_row();
+                                        for m in &trace.model_links {
+                                            let (fg, bg) = role_colors(m.role, dark);
+                                            pill(ui, m.role.label(), fg, bg);
+                                            let name = if m.model_name.is_empty() {
+                                                "(untitled)"
+                                            } else {
+                                                m.model_name.as_str()
+                                            };
+                                            let lbl = ui.label(RichText::new(name).small());
+                                            if let Some(path) = &m.model_path {
+                                                lbl.on_hover_text(format!("{path}\n{}", m.timestamp));
+                                            } else if !m.timestamp.is_empty() {
+                                                lbl.on_hover_text(&m.timestamp);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(short_sha(&m.model_sha256))
+                                                            .monospace()
+                                                            .small()
+                                                            .color(theme::info(dark)),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Click to copy full SHA-256:\n{}",
+                                                    m.model_sha256
+                                                ))
+                                                .clicked()
+                                            {
+                                                *action = Some(TraceAction::CopyText(
+                                                    m.model_sha256.clone(),
+                                                    "full SHA-256".into(),
+                                                ));
+                                            }
+                                            ui.label(RichText::new(&m.study_kind).small().weak());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}c · {}g",
+                                                    m.component_count, m.geometry_count
+                                                ))
+                                                .small()
+                                                .weak(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        ui.add_space(6.0);
+                    }
+                    if !trace.run_links.is_empty() {
+                        ui.label(RichText::new("Simulation Runs").small().strong().weak());
+                        for r in &trace.run_links {
+                            egui::Frame::new()
+                                .fill(sub_card_bg)
+                                .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
+                                .corner_radius(5.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        let failed = r.status.eq_ignore_ascii_case("failed")
+                                            || r.status.eq_ignore_ascii_case("error");
+                                        let (fg, bg) = if failed {
+                                            (
+                                                theme::error(dark),
+                                                if dark {
+                                                    Color32::from_rgb(76, 32, 28)
+                                                } else {
+                                                    Color32::from_rgb(252, 224, 220)
+                                                },
+                                            )
+                                        } else {
+                                            (
+                                                theme::success(dark),
+                                                if dark {
+                                                    Color32::from_rgb(28, 60, 36)
+                                                } else {
+                                                    Color32::from_rgb(218, 244, 224)
+                                                },
+                                            )
+                                        };
+                                        pill(ui, &r.status, fg, bg);
+                                        ui.label(RichText::new(&r.tool_name).monospace().small().strong());
+                                        if !r.study_kind.is_empty() {
+                                            ui.label(RichText::new(&r.study_kind).small());
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} case{} · {:.2}s",
+                                                r.case_count,
+                                                if r.case_count == 1 { "" } else { "s" },
+                                                r.duration_ms as f64 / 1000.0
+                                            ))
+                                            .small()
+                                            .weak(),
+                                        );
+                                        if !r.model_sha256.is_empty()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(short_sha(&r.model_sha256))
+                                                            .monospace()
+                                                            .small()
+                                                            .color(theme::info(dark)),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Click to copy full SHA-256:\n{}",
+                                                    r.model_sha256
+                                                ))
+                                                .clicked()
+                                        {
+                                            *action = Some(TraceAction::CopyText(
+                                                r.model_sha256.clone(),
+                                                "run model SHA-256".into(),
+                                            ));
+                                        }
+                                        if !r.timestamp.is_empty() {
+                                            ui.label(RichText::new(&r.timestamp).monospace().small().weak());
+                                        }
+                                    });
+                                    if !r.summary.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&r.summary).small()).wrap().selectable(true),
+                                        );
                                     }
                                 });
-                                if !r.summary.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(&r.summary).small()).wrap().selectable(true));
-                                }
-                            });
-                        ui.add_space(4.0);
+                            ui.add_space(4.0);
+                        }
                     }
-                }
-            });
-        ui.add_space(4.0);
+                });
+            ui.add_space(4.0);
 
-        // 7. Step-by-Step Execution Timeline
-        let steps_default_open = !trace.steps.is_empty() && trace.steps.len() <= 12;
-        egui::CollapsingHeader::new(RichText::new(format!("Execution Timeline ({} step{})", trace.steps.len(), if trace.steps.len() == 1 { "" } else { "s" })).strong())
+            // 7. Step-by-Step Execution Timeline
+            let steps_default_open = !trace.steps.is_empty() && trace.steps.len() <= 12;
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Execution Timeline ({} step{})",
+                    trace.steps.len(),
+                    if trace.steps.len() == 1 { "" } else { "s" }
+                ))
+                .strong(),
+            )
             .id_salt(("trace_steps", tid))
             .default_open(steps_default_open)
             .show(ui, |ui| {
@@ -3665,29 +4091,34 @@ fn render_trace_detail(
                         ui.indent(step_id, |ui| {
                             if let Some(args) = step.args_preview.as_deref().filter(|s| !s.is_empty()) {
                                 ui.label(RichText::new("Args").small().strong().weak());
-                                ui.add(egui::Label::new(RichText::new(args).monospace().small()).wrap().selectable(true));
+                                ui.add(
+                                    egui::Label::new(RichText::new(args).monospace().small()).wrap().selectable(true),
+                                );
                             }
                             if !step.detail.is_empty() {
                                 ui.add(egui::Label::new(RichText::new(&step.detail).small()).wrap().selectable(true));
                             }
                             if let Some(out) = step.output_preview.as_deref().filter(|s| !s.is_empty()) {
                                 ui.label(RichText::new("Output").small().strong().weak());
-                                ui.add(egui::Label::new(RichText::new(out).monospace().small()).wrap().selectable(true));
+                                ui.add(
+                                    egui::Label::new(RichText::new(out).monospace().small()).wrap().selectable(true),
+                                );
                             }
                         });
                     }
                 }
             });
 
-        // 8. Final Summary
-        if !trace.final_summary.is_empty() {
-            ui.add_space(6.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Final Summary").small().strong().weak());
-                ui.add(egui::Label::new(trace.final_summary.as_str()).wrap().selectable(true));
-            });
-        }
-        ui.add_space(10.0);
-    });
+            // 8. Final Summary
+            if !trace.final_summary.is_empty() {
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Final Summary").small().strong().weak());
+                    ui.add(egui::Label::new(trace.final_summary.as_str()).wrap().selectable(true));
+                });
+            }
+            ui.add_space(10.0);
+        },
+    );
 }

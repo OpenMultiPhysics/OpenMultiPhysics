@@ -8,21 +8,28 @@
 //! rasterizer of the library. This module keeps the widget: camera control, picking, labels, legends and value tags.
 //! A frame whose inputs did not change is not rebuilt: the last image is shown again.
 
-
 use super::geom_nav;
 use super::render_panel::{self, MediaInput, PanelInfo};
 use super::robotics_viz;
 use super::theme;
-use super::view3d_gpu::{self, BodyTransform, GpuView, LiveView, RetainedDraw, RetainedFrame, RetainedMeshCache, RetainedVert};
+use super::view3d_gpu::{
+    self, BodyTransform, GpuView, LiveView, RetainedDraw, RetainedFrame, RetainedMeshCache, RetainedVert,
+};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use omp::assemble::{Anchor, NodeSrc, TriSurf, Visual, qrot};
 use omp::render::cpu_raster::{self, PickBuffer};
 use omp::render::export::{VolumeChoice, VolumeSetting};
 use omp::render::live::{LivePreset, LiveSettings, LiveStatus};
-use omp::render::project::{Cam, NEAR, project};
 pub use omp::render::project::Scene;
-pub use omp::render::scene::{BG_ID, BodyPaint, CadPreview, Field, LiquidSurfaceSet, Mag3dField, Mag3dOpts, NodeValues, PickEntityKind, PickSubId, anchor_point, bbox, colormap};
-use omp::render::scene::{RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris, apply_cmap, bbox_iter, corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub};
+use omp::render::project::{Cam, NEAR, project};
+pub use omp::render::scene::{
+    BG_ID, BodyPaint, CadPreview, Field, LiquidSurfaceSet, Mag3dField, Mag3dOpts, NodeValues, PickEntityKind,
+    PickSubId, anchor_point, bbox, colormap,
+};
+use omp::render::scene::{
+    RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris, apply_cmap,
+    bbox_iter, corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub,
+};
 use omp::run::Snapshot;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -50,15 +57,13 @@ impl Mag3dOptsUi for Mag3dOpts {
     /// (used below the unified nested component -> quantity dropdown in `MagOverlay3d`).
     fn ui_display_opts(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>) {
         let fr0 = m3d
-            .and_then(|m| {
-                self.active_domain
-                    .and_then(|i| m.domains.get(i))
-                    .or_else(|| m.domains.first())
-            })
+            .and_then(|m| self.active_domain.and_then(|i| m.domains.get(i)).or_else(|| m.domains.first()))
             .and_then(|d| d.frames.first());
         ui.checkbox(&mut self.global_range, "global color range")
             .on_hover_text("Fix the color range across all frames instead of auto-ranging per frame");
-        if fr0.is_some_and(|fr| fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())) {
+        if fr0.is_some_and(|fr| {
+            fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())
+        }) {
             ui.checkbox(&mut self.animate_harmonic, "animate harmonic phase (AC)");
         }
         ui.checkbox(&mut self.show_surface, "surface heatmap");
@@ -84,8 +89,9 @@ impl Mag3dOptsUi for Mag3dOpts {
                 ui.radio_value(&mut self.vector_h, true, "H");
             });
         }
-        ui.checkbox(&mut self.show_streamlines, "B-field streamlines (RK4)")
-            .on_hover_text("Bidirectional RK4 magnetic flux streamlines seeded around magnets, coils, cores, and high-|B| zones");
+        ui.checkbox(&mut self.show_streamlines, "B-field streamlines (RK4)").on_hover_text(
+            "Bidirectional RK4 magnetic flux streamlines seeded around magnets, coils, cores, and high-|B| zones",
+        );
         if self.show_streamlines {
             ui.add(egui::Slider::new(&mut self.n_streamlines, 6..=96).text("seeds"));
         }
@@ -108,16 +114,16 @@ impl Mag3dOptsUi for Mag3dOpts {
         }
         ui.horizontal(|ui| {
             ui.label("Field");
-            egui::ComboBox::from_id_salt("mag3d_field")
-                .selected_text(self.field.label())
-                .width(150.0)
-                .show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("mag3d_field").selected_text(self.field.label()).width(150.0).show_ui(
+                ui,
+                |ui| {
                     for &f in Mag3dField::ALL.iter() {
                         if fr0.is_none_or(|fr| f.available(fr)) {
                             ui.selectable_value(&mut self.field, f, f.label());
                         }
                     }
-                });
+                },
+            );
         });
         self.ui_display_opts(ui, m3d);
     }
@@ -139,14 +145,12 @@ pub enum PartKey {
 /// Maps a scene [`Visual`] to its toggleable [`PartKey`] in the Animation parts tree.
 pub fn part_key(v: &Visual) -> PartKey {
     match v {
-        Visual::Body { comp, name, .. } => PartKey::Named {
-            comp: *comp,
-            name: if name.is_empty() { format!("Body #{comp}") } else { name.clone() },
-        },
-        Visual::Mesh { comp, name, .. } => PartKey::Named {
-            comp: *comp,
-            name: if name.is_empty() { format!("Mesh #{comp}") } else { name.clone() },
-        },
+        Visual::Body { comp, name, .. } => {
+            PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Body #{comp}") } else { name.clone() } }
+        }
+        Visual::Mesh { comp, name, .. } => {
+            PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Mesh #{comp}") } else { name.clone() } }
+        }
         Visual::Particles { comp, name, .. } => PartKey::Named {
             comp: *comp,
             name: if name.is_empty() { format!("Particles #{comp}") } else { name.clone() },
@@ -155,14 +159,12 @@ pub fn part_key(v: &Visual) -> PartKey {
             comp: *comp,
             name: if name.is_empty() { format!("Valvetrain #{comp}") } else { name.clone() },
         },
-        Visual::Joint { comp, name, .. } | Visual::Glyph { comp, name, .. } => PartKey::Named {
-            comp: *comp,
-            name: if name.is_empty() { format!("Joint #{comp}") } else { name.clone() },
-        },
-        Visual::Marker { comp, name, .. } => PartKey::Named {
-            comp: *comp,
-            name: if name.is_empty() { format!("Marker #{comp}") } else { name.clone() },
-        },
+        Visual::Joint { comp, name, .. } | Visual::Glyph { comp, name, .. } => {
+            PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Joint #{comp}") } else { name.clone() } }
+        }
+        Visual::Marker { comp, name, .. } => {
+            PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Marker #{comp}") } else { name.clone() } }
+        }
         Visual::Link { comp, .. } => PartKey::Link(*comp),
         Visual::Terrain { comp, .. } => PartKey::Terrain(*comp),
         Visual::Floor { .. } => PartKey::Floor,
@@ -235,6 +237,8 @@ pub struct View3D {
     pub(super) live_prev: LivePreset,
     /// revision counter of `live_scene`
     pub(super) live_rev: u64,
+    /// cached non-blocking CPU hover ray-pick in live mode: `((scene_rev, cam_key, px, py), hit)`
+    pub(super) live_pick_cache: Option<((u64, u64, i32, i32), Option<(u32, f32, [f64; 3])>)>,
     /// actual screen rect of the right-side live render overlay on the last frame (if drawn)
     pub(super) live_ui_rect: Option<Rect>,
     /// built-in navigation overlay state for Results/Animation views (`ext_nav == false`)
@@ -332,6 +336,7 @@ impl Default for View3D {
             live_status: None,
             live_prev: LivePreset::Raster,
             live_rev: 0,
+            live_pick_cache: None,
             live_ui_rect: None,
             nav: geom_nav::NavState::default(),
             label_cache: None,
@@ -363,7 +368,6 @@ pub struct ViewEvents {
     /// `pick_points` IDs falling inside `box_selected`
     pub box_selected_ids: Vec<u32>,
 }
-
 
 /// Options of one draw call.
 #[derive(Default)]
@@ -450,7 +454,11 @@ pub struct LiveExportState {
 
 /// Expands a bounding box by the tube radius of 1D mesh visuals (`tris.is_empty() && !lines.is_empty() && line_radius > 0`),
 /// such as `vbd_body` cables/rods and `spatial_tendon` routed polylines, so slender 1D geometries auto-frame cleanly.
-fn expand_bbox_for_1d_meshes(visuals: &[Visual], snap: &Snapshot, mut b: Option<([f64; 3], [f64; 3])>) -> Option<([f64; 3], [f64; 3])> {
+fn expand_bbox_for_1d_meshes(
+    visuals: &[Visual],
+    snap: &Snapshot,
+    mut b: Option<([f64; 3], [f64; 3])>,
+) -> Option<([f64; 3], [f64; 3])> {
     let mut lo = b.map_or([f64::INFINITY; 3], |x| x.0);
     let mut hi = b.map_or([f64::NEG_INFINITY; 3], |x| x.1);
     let mut touched = false;
@@ -541,22 +549,26 @@ impl KeyHasher {
             self.u64(u64::from_le_bytes(w));
         }
     }
-    /// Plain-data slices only (arrays of numbers / colors: no padding bytes).
-    fn pod<T: Copy>(&mut self, s: &[T]) {
-        // SAFETY: called with arrays of f32 / f64 / i32 / u32 / u8 and Color32 only, which have no padding
-        let b = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) };
-        self.bytes(b);
+    /// Plain-data slices only (arrays of numbers with no padding bytes).
+    fn pod<T: bytemuck::Pod>(&mut self, s: &[T]) {
+        self.bytes(bytemuck::cast_slice(s));
+    }
+    fn colors(&mut self, cs: &[Color32]) {
+        self.u64(cs.len() as u64);
+        for c in cs {
+            self.color(*c);
+        }
     }
     fn str(&mut self, s: &str) {
         self.bytes(s.as_bytes());
     }
-    fn shared<T: Copy>(&mut self, ptr: usize, data: &[T]) {
+    fn shared<T: bytemuck::Pod>(&mut self, ptr: usize, data: &[T]) {
         self.u64(ptr as u64);
         if self.seen.insert(ptr) {
             self.pod(data);
         }
     }
-    fn arc<T: Copy>(&mut self, a: &Arc<Vec<T>>) {
+    fn arc<T: bytemuck::Pod>(&mut self, a: &Arc<Vec<T>>) {
         self.shared(Arc::as_ptr(a) as usize, a.as_slice());
     }
     fn anchor(&mut self, a: &Anchor) {
@@ -605,7 +617,20 @@ impl KeyHasher {
                 self.f64(*height);
                 self.f64(*size);
             }
-            Visual::Mesh { comp, src, nodes, tris, tri_elem, lines, color, name, stress, scalar, efield, line_radius } => {
+            Visual::Mesh {
+                comp,
+                src,
+                nodes,
+                tris,
+                tri_elem,
+                lines,
+                color,
+                name,
+                stress,
+                scalar,
+                efield,
+                line_radius,
+            } => {
                 self.u64(3);
                 self.f32(*line_radius);
                 self.u64(*comp as u64);
@@ -754,7 +779,9 @@ impl View3D {
         for c in &project.components {
             let mat_id = c.material.as_deref().filter(|s| !s.trim().is_empty()).or_else(|| {
                 ["material", "mat", "material_id"].iter().find_map(|key| match c.params.get(*key) {
-                    Some(omp::model::Value::Text(s) | omp::model::Value::Choice(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                    Some(omp::model::Value::Text(s) | omp::model::Value::Choice(s)) if !s.trim().is_empty() => {
+                        Some(s.as_str())
+                    }
                     _ => None,
                 })
             });
@@ -789,7 +816,13 @@ impl View3D {
         {
             return Some(r);
         }
-        let est_w: f32 = if show_render && show_nav_vp { 276.0 } else if show_render { 164.0 } else { 112.0 };
+        let est_w: f32 = if show_render && show_nav_vp {
+            276.0
+        } else if show_render {
+            164.0
+        } else {
+            112.0
+        };
         let w = est_w.min(rect.width() - 16.0);
         Some(Rect::from_min_max(
             Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
@@ -831,7 +864,9 @@ impl View3D {
         };
         let mut best: Option<(usize, [f64; 3], [f64; 3], f64)> = None;
         for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
-            let (Some(&v0), Some(&v1), Some(&v2)) = (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize)) else {
+            let (Some(&v0), Some(&v1), Some(&v2)) =
+                (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize))
+            else {
                 continue;
             };
             let e1 = sub(v1, v0);
@@ -868,7 +903,9 @@ impl View3D {
         let mut seen: HashSet<u32> = HashSet::new();
         for v in visuals {
             let (comp, name) = match v {
-                Visual::Body { comp, name, .. } | Visual::Mesh { comp, name, .. } | Visual::Particles { comp, name, .. } => (*comp, name),
+                Visual::Body { comp, name, .. }
+                | Visual::Mesh { comp, name, .. }
+                | Visual::Particles { comp, name, .. } => (*comp, name),
                 _ => continue,
             };
             if !name.is_empty() && seen.insert(comp) {
@@ -878,13 +915,19 @@ impl View3D {
         let cur = match (self.follow, self.track) {
             (false, _) => "fixed".to_string(),
             (true, None) => "whole model".to_string(),
-            (true, Some(c)) => parts.iter().find(|p| p.0 == c).map(|p| p.1.clone()).unwrap_or_else(|| "whole model".into()),
+            (true, Some(c)) => {
+                parts.iter().find(|p| p.0 == c).map(|p| p.1.clone()).unwrap_or_else(|| "whole model".into())
+            }
         };
         egui::ComboBox::from_id_salt(salt).selected_text(format!("camera: {cur}")).width(130.0).show_ui(ui, |ui| {
             if ui.selectable_label(!self.follow, "fixed").on_hover_text("The camera stays where it is").clicked() {
                 self.follow = false;
             }
-            if ui.selectable_label(self.follow && self.track.is_none(), "follow whole model").on_hover_text("Keep the camera centered on the model").clicked() {
+            if ui
+                .selectable_label(self.follow && self.track.is_none(), "follow whole model")
+                .on_hover_text("Keep the camera centered on the model")
+                .clicked()
+            {
                 (self.follow, self.track) = (true, None);
             }
             ui.separator();
@@ -960,12 +1003,28 @@ impl View3D {
     ///
     /// Existing thermal `fe_solid` (`NodeSrc::Mp`, `scalar = false`, non-empty `tris`) visuals pass
     /// through `RenderScene::extract` unchanged.
-    fn extract_render_scene(&self, cam: &Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool) -> RenderScene {
+    fn extract_render_scene(
+        &self,
+        cam: &Cam,
+        visuals: &[Visual],
+        snap: &Snapshot,
+        reference: &Snapshot,
+        o: &DrawOpts,
+        dark: bool,
+    ) -> RenderScene {
         self.extract_render_scene_with_bounds(cam, visuals, snap, reference, o, dark, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn extract_render_scene_with_bounds(&self, cam: &Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool, extra_bounds: Option<([f64; 3], [f64; 3])>) -> RenderScene {
+    fn extract_render_scene_with_bounds(
+        &self,
+        cam: &Cam,
+        visuals: &[Visual],
+        snap: &Snapshot,
+        reference: &Snapshot,
+        o: &DrawOpts,
+        dark: bool,
+        extra_bounds: Option<([f64; 3], [f64; 3])>,
+    ) -> RenderScene {
         let visible_buf: Vec<Visual>;
         let hidden_full_bounds = if !self.hidden_parts.is_empty() {
             let b = extra_bounds.or_else(|| bbox_opts_valid(visuals, reference, o));
@@ -1050,7 +1109,9 @@ impl View3D {
 
         // Append intercepted `Visual::Mesh` visuals (NodeSrc::Mp scalar=true and/or 1D capsule tubes)
         for v in visuals {
-            let Visual::Mesh { comp, src, nodes, tris, lines, color, name, scalar, line_radius, .. } = v else { continue };
+            let Visual::Mesh { comp, src, nodes, tris, lines, color, name, scalar, line_radius, .. } = v else {
+                continue;
+            };
             let mp_scalar = matches!(src, NodeSrc::Mp(_)) && *scalar;
             let tube_1d = tris.is_empty() && !lines.is_empty() && *line_radius > 0.0;
             if !(mp_scalar || tube_1d) {
@@ -1082,17 +1143,20 @@ impl View3D {
                 continue;
             }
             let id_of = |k: u32| -> usize {
-                if nodes.is_empty() {
-                    k as usize
-                } else {
-                    nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize
-                }
+                if nodes.is_empty() { k as usize } else { nodes.get(k as usize).copied().unwrap_or(0).max(0) as usize }
             };
             let pos_at = |s: &Snapshot, k: u32| -> [f64; 3] {
                 if nodes.is_empty() {
                     match *src {
-                        NodeSrc::Mp(m) => s.mp.get(m).and_then(|v| v.get(k as usize)).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
-                        NodeSrc::Global => s.nodes.get(k as usize).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3]),
+                        NodeSrc::Mp(m) => {
+                            s.mp.get(m)
+                                .and_then(|v| v.get(k as usize))
+                                .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                                .unwrap_or([0.0; 3])
+                        }
+                        NodeSrc::Global => {
+                            s.nodes.get(k as usize).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).unwrap_or([0.0; 3])
+                        }
                     }
                 } else {
                     mesh_node(s, *src, nodes, k)
@@ -1114,7 +1178,9 @@ impl View3D {
             };
             let p3_of = |k: u32| -> Option<f32> {
                 match *src {
-                    NodeSrc::Mp(m) => snap.mp.get(m).and_then(|v| v.get(id_of(k))).map(|p| p[3]).filter(|x| x.is_finite()),
+                    NodeSrc::Mp(m) => {
+                        snap.mp.get(m).and_then(|v| v.get(id_of(k))).map(|p| p[3]).filter(|x| x.is_finite())
+                    }
                     NodeSrc::Global if *scalar => snap.field.get(id_of(k)).copied().filter(|x| x.is_finite()),
                     _ => None,
                 }
@@ -1137,7 +1203,12 @@ impl View3D {
                     return (base, f32::NAN);
                 }
                 if o.values.is_some() {
-                    return ext_val(k).map(|val| { let t = ext_t(val); (cm(t), t) }).unwrap_or((base, f32::NAN));
+                    return ext_val(k)
+                        .map(|val| {
+                            let t = ext_t(val);
+                            (cm(t), t)
+                        })
+                        .unwrap_or((base, f32::NAN));
                 }
                 match self.field {
                     Field::Scalar if mp_scalar && has_mp_scalar_range => {
@@ -1153,7 +1224,9 @@ impl View3D {
                         (cm(t), t)
                     }
                     Field::Temperature if matches!(src, NodeSrc::Mp(_)) && has_t => {
-                        let t = ((p3_of(k).unwrap_or(o.t_range.0) - o.t_range.0) / (o.t_range.1 - o.t_range.0).max(1e-9)).clamp(0.0, 1.0);
+                        let t = ((p3_of(k).unwrap_or(o.t_range.0) - o.t_range.0)
+                            / (o.t_range.1 - o.t_range.0).max(1e-9))
+                        .clamp(0.0, 1.0);
                         (cm(t), t)
                     }
                     _ => (base, f32::NAN),
@@ -1214,7 +1287,13 @@ impl View3D {
                 }
                 for l in lines.iter() {
                     let (Some(&a), Some(&bb)) = (pos.get(l[0] as usize), pos.get(l[1] as usize)) else { continue };
-                    rs.segs.push(WorldSeg { a, b: bb, half: 0.5, rgba: Color32::from_black_alpha(90).to_srgba_unmultiplied(), id: u32::MAX });
+                    rs.segs.push(WorldSeg {
+                        a,
+                        b: bb,
+                        half: 0.5,
+                        rgba: Color32::from_black_alpha(90).to_srgba_unmultiplied(),
+                        id: u32::MAX,
+                    });
                 }
             } else if !lines.is_empty() {
                 // 1D mesh (VBD CableRod, spatial_tendon): smooth graded 3D tubes + capsule joint caps
@@ -1241,7 +1320,13 @@ impl View3D {
                     if draw_tube {
                         let mid = [(a[0] + bb[0]) * 0.5, (a[1] + bb[1]) * 0.5, (a[2] + bb[2]) * 0.5];
                         let zc = cam.depth(mid);
-                        let px = if cam.ortho { rw * cam.ortho_scale } else if zc > rw { rw / zc * cam.focal } else { f64::INFINITY };
+                        let px = if cam.ortho {
+                            rw * cam.ortho_scale
+                        } else if zc > rw {
+                            rw / zc * cam.focal
+                        } else {
+                            f64::INFINITY
+                        };
                         if px > 0.75 {
                             append_graded_tube(&mut rs, a, bb, rw, ca, cb, va, vb, *comp, mat, 10);
                             tube_verts[ia] = true;
@@ -1309,11 +1394,7 @@ impl View3D {
             }
 
             // Unify displacement legend with any existing |u| legend in the scene
-            let eff_dmax = if let Some(("|u| [m]", _, old_hi)) = rs.legend {
-                old_hi.max(p_dmax)
-            } else {
-                p_dmax
-            };
+            let eff_dmax = if let Some(("|u| [m]", _, old_hi)) = rs.legend { old_hi.max(p_dmax) } else { p_dmax };
             if any_disp_cloud && eff_dmax > 1e-9 {
                 if let Some(("|u| [m]", lo, hi)) = &mut rs.legend {
                     *lo = 0.0;
@@ -1343,7 +1424,10 @@ impl View3D {
                 let override_col = highlight.contains(comp) || fixed.contains_key(comp);
                 let ref_pts = reference.particles.get(*cloud).map(|x| x.as_slice());
                 let use_disp = !override_col && ref_pts.is_some_and(|rp| rp.len() == pts.len()) && eff_dmax > 1e-9;
-                let use_elev = !override_col && !ref_pts.is_some_and(|rp| rp.len() == pts.len()) && p_zlo.is_finite() && p_zhi > p_zlo + 1e-9;
+                let use_elev = !override_col
+                    && !ref_pts.is_some_and(|rp| rp.len() == pts.len())
+                    && p_zlo.is_finite()
+                    && p_zhi > p_zlo + 1e-9;
 
                 rs.spheres.reserve(pts.len());
                 if use_disp {
@@ -1352,17 +1436,41 @@ impl View3D {
                     for (q, q0) in pts.iter().zip(rp.iter()) {
                         let d = ((q[0] - q0[0]).powi(2) + (q[1] - q0[1]).powi(2) + (q[2] - q0[2]).powi(2)).sqrt();
                         let col = cm((d * inv).clamp(0.0, 1.0));
-                        append_sphere_or_octahedron(&mut rs, cam, true, [q[0] as f64, q[1] as f64, q[2] as f64], r, col, *comp);
+                        append_sphere_or_octahedron(
+                            &mut rs,
+                            cam,
+                            true,
+                            [q[0] as f64, q[1] as f64, q[2] as f64],
+                            r,
+                            col,
+                            *comp,
+                        );
                     }
                 } else if use_elev {
                     let inv = 1.0 / (p_zhi - p_zlo);
                     for q in pts {
                         let col = cm(((q[2] - p_zlo) * inv).clamp(0.0, 1.0));
-                        append_sphere_or_octahedron(&mut rs, cam, true, [q[0] as f64, q[1] as f64, q[2] as f64], r, col, *comp);
+                        append_sphere_or_octahedron(
+                            &mut rs,
+                            cam,
+                            true,
+                            [q[0] as f64, q[1] as f64, q[2] as f64],
+                            r,
+                            col,
+                            *comp,
+                        );
                     }
                 } else {
                     for q in pts {
-                        append_sphere_or_octahedron(&mut rs, cam, true, [q[0] as f64, q[1] as f64, q[2] as f64], r, base_col, *comp);
+                        append_sphere_or_octahedron(
+                            &mut rs,
+                            cam,
+                            true,
+                            [q[0] as f64, q[1] as f64, q[2] as f64],
+                            r,
+                            base_col,
+                            *comp,
+                        );
                     }
                 }
                 if self.show_names && !name.is_empty() {
@@ -1379,7 +1487,15 @@ impl View3D {
     }
 
     /// Builds the projected scene (triangles, spheres, line segments, labels) and the field legend.
-    fn build_scene<'c>(&self, cam: &'c Cam, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, dark: bool) -> (Scene<'c>, Option<(&'static str, f32, f32)>) {
+    fn build_scene<'c>(
+        &self,
+        cam: &'c Cam,
+        visuals: &[Visual],
+        snap: &Snapshot,
+        reference: &Snapshot,
+        o: &DrawOpts,
+        dark: bool,
+    ) -> (Scene<'c>, Option<(&'static str, f32, f32)>) {
         let rs = self.extract_render_scene(cam, visuals, snap, reference, o, dark);
         (project(&rs, cam), rs.legend)
     }
@@ -1498,7 +1614,12 @@ impl View3D {
                     if seen_heights.insert(ptr) {
                         self.retained.height_guards.push((ptr, Arc::downgrade(heights)));
                     }
-                    if upload_gpu && !dyn_terrain_comps.contains(comp) && *nx >= 2 && *ny >= 2 && heights.len() >= *nx * *ny {
+                    if upload_gpu
+                        && !dyn_terrain_comps.contains(comp)
+                        && *nx >= 2
+                        && *ny >= 2
+                        && heights.len() >= *nx * *ny
+                    {
                         let (verts, rad) = build_static_terrain_mesh(*dx, *dy, *nx, *ny, heights);
                         self.retained.cache.insert_verts(sgen, idx, &verts, rad);
                     }
@@ -1576,7 +1697,6 @@ impl View3D {
     /// tiles, bypassing CPU `RenderScene::extract` and CPU triangle projection for all cached geometry.
     /// Dynamic visuals (FEA/MPM/SPH/VBD meshes, links, joints, glyphs, particles, overlays) still run
     /// through the dynamic extraction and projection pipeline as before.
-    #[allow(clippy::too_many_arguments)]
     fn build_gpu_scene_retained<'c>(
         &mut self,
         cam: &'c Cam,
@@ -1643,7 +1763,8 @@ impl View3D {
                     if cam.p(center).is_some() {
                         extra_anchors.push((*comp, center));
                     }
-                    if self.show_names && !name.is_empty() && named.insert((*comp, name.as_str())) && cam.p(x).is_some() {
+                    if self.show_names && !name.is_empty() && named.insert((*comp, name.as_str())) && cam.p(x).is_some()
+                    {
                         extra_labels.push((x, name.clone(), tc));
                     }
 
@@ -1673,7 +1794,12 @@ impl View3D {
                         if let Some(mesh) = mesh {
                             let body_idx = rf.transforms.len() as u32;
                             rf.transforms.push(make_body_transform(sub(center, cam.eye), q, col, mat, *comp));
-                            rf.draws.push(RetainedDraw { mesh, body_idx, depth: zc as f32, translucent: col.a() < 255 });
+                            rf.draws.push(RetainedDraw {
+                                mesh,
+                                body_idx,
+                                depth: zc as f32,
+                                translucent: col.a() < 255,
+                            });
                         }
                         continue;
                     }
@@ -1698,8 +1824,17 @@ impl View3D {
                     {
                         let col = if dark { Color32::from_rgb(60, 64, 72) } else { Color32::from_rgb(190, 194, 200) };
                         let body_idx = rf.transforms.len() as u32;
-                        rf.transforms.push(make_static_transform([-cam.eye[0], -cam.eye[1], *height - cam.eye[2]], col, u32::MAX));
-                        rf.draws.push(RetainedDraw { mesh, body_idx, depth: cam.depth([0.0, 0.0, *height]) as f32, translucent: false });
+                        rf.transforms.push(make_static_transform(
+                            [-cam.eye[0], -cam.eye[1], *height - cam.eye[2]],
+                            col,
+                            u32::MAX,
+                        ));
+                        rf.draws.push(RetainedDraw {
+                            mesh,
+                            body_idx,
+                            depth: cam.depth([0.0, 0.0, *height]) as f32,
+                            translucent: false,
+                        });
                     }
                 }
                 Visual::Terrain { comp, dynamic: None, x0, y0, .. } => {
@@ -1709,8 +1844,17 @@ impl View3D {
                     {
                         let col = if dark { Color32::from_rgb(70, 76, 70) } else { Color32::from_rgb(178, 184, 172) };
                         let body_idx = rf.transforms.len() as u32;
-                        rf.transforms.push(make_static_transform([*x0 - cam.eye[0], *y0 - cam.eye[1], -cam.eye[2]], col, *comp));
-                        rf.draws.push(RetainedDraw { mesh, body_idx, depth: cam.depth([*x0, *y0, 0.0]) as f32, translucent: false });
+                        rf.transforms.push(make_static_transform(
+                            [*x0 - cam.eye[0], *y0 - cam.eye[1], -cam.eye[2]],
+                            col,
+                            *comp,
+                        ));
+                        rf.draws.push(RetainedDraw {
+                            mesh,
+                            body_idx,
+                            depth: cam.depth([*x0, *y0, 0.0]) as f32,
+                            translucent: false,
+                        });
                     }
                 }
                 Visual::Terrain { comp, dynamic: Some(k), x0, y0, dx, nx, ny, base, .. } => {
@@ -1741,18 +1885,30 @@ impl View3D {
                         if i_lo >= i_hi || j_lo >= j_hi {
                             continue;
                         }
-                        let Some(mesh) = self.retained.cache.get_or_update_soil_tile(sgen, idx, t.i, t.j, &t.h, frame_stamp, || {
-                            build_soil_tile_mesh(dx, base, n, i_lo, i_hi, j_lo, j_hi, t.h.as_slice())
-                        }) else {
+                        let Some(mesh) =
+                            self.retained.cache.get_or_update_soil_tile(sgen, idx, t.i, t.j, &t.h, frame_stamp, || {
+                                build_soil_tile_mesh(dx, base, n, i_lo, i_hi, j_lo, j_hi, t.h.as_slice())
+                            })
+                        else {
                             continue;
                         };
-                        let tile_center = [ox + 0.5 * (i_lo + i_hi) as f64 * dx, oy + 0.5 * (j_lo + j_hi) as f64 * dx, base];
+                        let tile_center =
+                            [ox + 0.5 * (i_lo + i_hi) as f64 * dx, oy + 0.5 * (j_lo + j_hi) as f64 * dx, base];
                         if !cam.visible(tile_center, mesh.local_radius) {
                             continue;
                         }
                         let body_idx = rf.transforms.len() as u32;
-                        rf.transforms.push(make_static_transform([ox - cam.eye[0], oy - cam.eye[1], base - cam.eye[2]], Color32::WHITE, *comp));
-                        rf.draws.push(RetainedDraw { mesh, body_idx, depth: cam.depth(tile_center) as f32, translucent: false });
+                        rf.transforms.push(make_static_transform(
+                            [ox - cam.eye[0], oy - cam.eye[1], base - cam.eye[2]],
+                            Color32::WHITE,
+                            *comp,
+                        ));
+                        rf.draws.push(RetainedDraw {
+                            mesh,
+                            body_idx,
+                            depth: cam.depth(tile_center) as f32,
+                            translucent: false,
+                        });
                     }
 
                     // Fill any uncovered tiles (sparse terrain or pre-run preview) with coalesced flat sandy quads
@@ -1880,7 +2036,6 @@ impl View3D {
 
     /// Hash of everything the image (and the overlay built with it) depends on; without `with_cam` the camera and the viewport
     /// are left out (the key of the world-space scene).
-    #[allow(clippy::too_many_arguments)]
     /// Whether the live ray-traced renderer (Enhanced / Path traced) will draw this frame.
     pub fn live_active(&self) -> bool {
         let err_active = self.live_err.is_some() && self.live.preset == self.live_prev;
@@ -1904,16 +2059,26 @@ impl View3D {
         match st {
             Some(s) if rendered_rev == Some(ls.rev) => LiveExportState {
                 live_active: true,
-                converged: s.converged,
-                spp: s.spp,
+                converged: s.converged && !s.preparing,
+                spp: if s.preparing { 0 } else { s.spp },
                 max_spp,
             },
             _ => LiveExportState { live_active: true, converged: false, spp: 0, max_spp },
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn frame_key(&mut self, visuals: &[Visual], snap: &Snapshot, reference: &Snapshot, o: &DrawOpts, rect: Rect, px: (usize, usize), dark: bool, gpu: bool, with_cam: bool) -> u64 {
+    fn frame_key(
+        &mut self,
+        visuals: &[Visual],
+        snap: &Snapshot,
+        reference: &Snapshot,
+        o: &DrawOpts,
+        rect: Rect,
+        px: (usize, usize),
+        dark: bool,
+        gpu: bool,
+        with_cam: bool,
+    ) -> u64 {
         let mut k = KeyHasher { h: 0x243F_6A88_85A3_08D3, seen: HashSet::new() };
         if with_cam {
             for x in [self.yaw, self.pitch, self.dist] {
@@ -1931,7 +2096,15 @@ impl View3D {
         }
         k.u64(o.media.as_ref().map_or(0, |m| m.key));
         k.u64(self.field as u64);
-        k.u64(self.show_names as u64 | (self.show_ground as u64) << 1 | (self.show_axes as u64) << 2 | (dark as u64) << 3 | (gpu as u64) << 4 | (self.show_glyphs as u64) << 5 | (self.ortho as u64) << 6);
+        k.u64(
+            self.show_names as u64
+                | (self.show_ground as u64) << 1
+                | (self.show_axes as u64) << 2
+                | (dark as u64) << 3
+                | (gpu as u64) << 4
+                | (self.show_glyphs as u64) << 5
+                | (self.ortho as u64) << 6,
+        );
         k.str(self.cmap.map(|c| c.name()).unwrap_or(""));
         k.u64(visuals.len() as u64);
         for v in visuals {
@@ -1986,7 +2159,8 @@ impl View3D {
             k.color(*col);
         }
         if !self.comp_appearances.is_empty() {
-            let mut apps: Vec<(u32, &omp::materials::MaterialAppearance)> = self.comp_appearances.iter().map(|(&id, a)| (id, a)).collect();
+            let mut apps: Vec<(u32, &omp::materials::MaterialAppearance)> =
+                self.comp_appearances.iter().map(|(&id, a)| (id, a)).collect();
             apps.sort_unstable_by_key(|(id, _)| *id);
             k.u64(apps.len() as u64);
             for (id, a) in apps {
@@ -2002,7 +2176,7 @@ impl View3D {
         for (v, t, c, shade) in &o.surfaces {
             k.pod(v);
             k.pod(t);
-            k.pod(c);
+            k.colors(c);
             k.u64(*shade as u64);
         }
         for (a, b, c) in &o.lines3d {
@@ -2029,7 +2203,7 @@ impl View3D {
         for (v, t, c, n) in &o.meshes {
             k.pod(v);
             k.pod(t);
-            k.pod(c);
+            k.colors(c);
             k.pod(n);
         }
         k.u64(o.liquids.len() as u64);
@@ -2094,7 +2268,11 @@ impl View3D {
             k.pod(cad.highlight_faces);
             k.pod(cad.highlight_edges);
             k.pod(cad.highlight_vertices);
-            k.u64(cad.pick_mode.map(|m| m as u64 + 1).unwrap_or(0) | ((cad.show_edges as u64) << 8) | ((cad.show_vertices as u64) << 9));
+            k.u64(
+                cad.pick_mode.map(|m| m as u64 + 1).unwrap_or(0)
+                    | ((cad.show_edges as u64) << 8)
+                    | ((cad.show_vertices as u64) << 9),
+            );
         } else {
             k.u64(0);
         }
@@ -2109,7 +2287,9 @@ impl View3D {
                     k.f32(fr.b_mag.hi);
                 }
             }
-            if let Some(ph) = o.mag_3d_phase && self.mag3d.animate_harmonic {
+            if let Some(ph) = o.mag_3d_phase
+                && self.mag3d.animate_harmonic
+            {
                 k.u64(((ph * 60.0).round() as i64) as u64);
             }
             k.u64(
@@ -2171,7 +2351,8 @@ impl View3D {
                 bbox_iter(visuals.iter().filter(tracked), snap)
             } else if !self.hidden_parts.is_empty() {
                 let vis: Vec<Visual> = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
-                bbox_opts_valid(&vis, snap, o).unwrap_or_else(|| self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3])))
+                bbox_opts_valid(&vis, snap, o)
+                    .unwrap_or_else(|| self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3])))
             } else {
                 self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3]))
             };
@@ -2215,7 +2396,9 @@ impl View3D {
             moved |= d != Vec2::ZERO;
         }
         let (r, u, f, mut eye) = self.basis();
-        let pan = mid_pan || (resp.dragged_by(orbit_btn) && shift) || (!primary_tool && resp.dragged_by(egui::PointerButton::Secondary));
+        let pan = mid_pan
+            || (resp.dragged_by(orbit_btn) && shift)
+            || (!primary_tool && resp.dragged_by(egui::PointerButton::Secondary));
         if pan && !self.ext_nav && !nav_claimed {
             let d = resp.drag_delta();
             if d != Vec2::ZERO {
@@ -2267,18 +2450,23 @@ impl View3D {
         } else {
             (0.0, 0.0)
         };
-        let cam = Cam { eye, r, u, f, focal, ortho: self.ortho, ortho_scale, ortho_inv_far, c: rect.center(), view: rect };
+        let cam =
+            Cam { eye, r, u, f, focal, ortho: self.ortho, ortho_scale, ortho_inv_far, c: rect.center(), view: rect };
         let tc = if dark { Color32::WHITE } else { Color32::BLACK };
         let painter = painter.with_clip_rect(rect);
 
         // the live renderer (Enhanced / Path traced): its failure or the preset change decides which path draws
         if let Some(lv) = &self.live_view {
             let (st, err) = lv.status();
-            if st.is_some() {
-                self.live_status = st;
+            if let Some(s) = st {
+                if !s.preparing && s.spp > 0 && (s.tier == "T1" || s.tier == "T2") {
+                    render_panel::confirm_traced_frame(&self.live);
+                }
+                self.live_status = Some(s);
             }
             if let Some(e) = err {
                 eprintln!("3D view: live renderer failed, drawing with the raster: {e}");
+                render_panel::clear_traced_confirmation();
                 self.live_err = Some(e);
                 self.live_view = None;
                 self.live_status = None;
@@ -2295,7 +2483,8 @@ impl View3D {
         } else {
             self.live_scene = None;
         }
-        let interacting = !o.full_quality_export && (moved || resp.dragged() || o.animating || now - self.last_motion < 0.2);
+        let interacting =
+            !o.full_quality_export && (moved || resp.dragged() || o.animating || now - self.last_motion < 0.2);
 
         // resolution: full on the GPU; the software renderer caps the pixel count, lower while the
         // camera moves or an animation plays
@@ -2303,10 +2492,16 @@ impl View3D {
         let use_gpu = !self.gpu_failed && view3d_gpu::available();
         let low_res = !o.full_quality_export && !use_gpu && !live_on && (o.animating || now - self.last_motion < 0.25);
         let budget = if low_res { 1.5e6 } else { 4.0e6 };
-        let px_scale = if use_gpu { ppp } else { ppp.min((budget / (rect.width() * rect.height()).max(1.0)).sqrt()).max(0.5) };
-        let (wpx, hpx) = ((rect.width() * px_scale).round().max(1.0) as usize, (rect.height() * px_scale).round().max(1.0) as usize);
+        let px_scale =
+            if use_gpu { ppp } else { ppp.min((budget / (rect.width() * rect.height()).max(1.0)).sqrt()).max(0.5) };
+        let (wpx, hpx) =
+            ((rect.width() * px_scale).round().max(1.0) as usize, (rect.height() * px_scale).round().max(1.0) as usize);
         let scene_key = self.frame_key(visuals, snap, reference, o, rect, (wpx, hpx), dark, use_gpu, !live_on);
-        let key = if live_on { scene_key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.cam_key(rect, (wpx, hpx)) ^ 1 } else { scene_key };
+        let key = if live_on {
+            scene_key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.cam_key(rect, (wpx, hpx)) ^ 1
+        } else {
+            scene_key
+        };
         if self.frame.as_ref().is_none_or(|fr| fr.key != key || fr.live != live_on) {
             if live_on {
                 // world-space scene for the renderer (new revision when its inputs change; a moving camera keeps it), and the
@@ -2316,19 +2511,41 @@ impl View3D {
                     rs.media = o.media.as_ref().map(|m| m.media.clone());
                     rs.base_dir = self.model_dir.clone();
                     self.live_rev += 1;
-                    self.live_scene = Some(LiveScene { key: scene_key, legend: rs.legend, scene: Arc::new(rs), rev: self.live_rev });
+                    self.live_scene =
+                        Some(LiveScene { key: scene_key, legend: rs.legend, scene: Arc::new(rs), rev: self.live_rev });
                 }
                 if let Some(ls) = &self.live_scene {
                     let (labels, anchors, overlay) = project_overlay(&ls.scene, &cam);
-                    self.frame = Some(Frame { key, cam, labels, anchors, legend: ls.legend, overlay, tex: egui::TextureId::default(), on_gpu: false, low_res: false, live: true });
+                    self.frame = Some(Frame {
+                        key,
+                        cam,
+                        labels,
+                        anchors,
+                        legend: ls.legend,
+                        overlay,
+                        tex: egui::TextureId::default(),
+                        on_gpu: false,
+                        low_res: false,
+                        live: true,
+                    });
                 }
             } else {
                 let use_retained = use_gpu && view3d_gpu::retained_supported();
                 let (mut sc, legend, shown) = if use_retained {
-                    let (sc_ret, retained_frame, legend) = self.build_gpu_scene_retained(&cam, visuals, snap, reference, o, dark);
+                    let (sc_ret, retained_frame, legend) =
+                        self.build_gpu_scene_retained(&cam, visuals, snap, reference, o, dark);
                     let liquid_tris = project_liquids(&o.liquids, &cam);
                     let gv = self.gpu.get_or_insert_with(GpuView::default);
-                    match gv.render(&sc_ret, Some(&retained_frame), &liquid_tris, rect.min, wpx as u32, hpx as u32, px_scale, bg) {
+                    match gv.render(
+                        &sc_ret,
+                        Some(&retained_frame),
+                        &liquid_tris,
+                        rect.min,
+                        wpx as u32,
+                        hpx as u32,
+                        px_scale,
+                        bg,
+                    ) {
                         Ok(id) => (sc_ret, legend, Some((id, true))),
                         Err(e) => {
                             eprintln!("3D view: GPU rendering failed, switching to the software renderer: {e}");
@@ -2384,9 +2601,21 @@ impl View3D {
                     anchors.entry(*c).or_insert(*p);
                 }
                 let overlay = sc.overlay.into_iter().map(|(pts, s)| (pts, Stroke::new(s.width, s.color))).collect();
-                self.frame = Some(Frame { key, cam, labels: sc.labels, anchors, legend, overlay, tex, on_gpu, low_res, live: false });
+                self.frame = Some(Frame {
+                    key,
+                    cam,
+                    labels: sc.labels,
+                    anchors,
+                    legend,
+                    overlay,
+                    tex,
+                    on_gpu,
+                    low_res,
+                    live: false,
+                });
             }
         }
+        let live_cam_key = if live_on { self.cam_key(rect, (wpx, hpx)) } else { 0 };
         let Some(fr) = self.frame.as_ref() else { return ev };
         if fr.low_res && !o.animating {
             // sharpen once the camera rests
@@ -2395,12 +2624,34 @@ impl View3D {
 
         // picking: the component / sub-entity and depth of the pixel under the cursor
         if let Some(pp) = resp.hover_pos().filter(|_| !nav_claimed) {
+            let mut live_hover_world: Option<[f64; 3]> = None;
             let hit = if fr.live {
-                // the live renderer returns the component id; world depth falls back to CPU ray-triangle intersection below
-                let (x, y) = (((pp.x - rect.min.x) * ppp).clamp(0.0, wpx as f32 - 1.0) as u32, ((pp.y - rect.min.y) * ppp).clamp(0.0, hpx as f32 - 1.0) as u32);
-                self.live_view.as_ref().and_then(|lv| lv.pick(x, y)).map(|id| (id, f32::INFINITY))
+                // Non-blocking cached CPU ray-pick over `live_scene` (never acquires renderer.read() or stalls GPU on hover).
+                if let Some(ls) = &self.live_scene {
+                    let pick_key = (ls.rev, live_cam_key, pp.x.round() as i32, pp.y.round() as i32);
+                    let cached = if let Some((k, v)) = self.live_pick_cache
+                        && (k == pick_key || interacting)
+                    {
+                        v
+                    } else if interacting {
+                        None
+                    } else {
+                        let v = ray_pick_live_scene_hit(&fr.cam, pp, &ls.scene);
+                        self.live_pick_cache = Some((pick_key, v));
+                        v
+                    };
+                    cached.map(|(id, z, pt)| {
+                        live_hover_world = Some(pt);
+                        (id, z)
+                    })
+                } else {
+                    None
+                }
             } else if fr.on_gpu {
-                let (x, y) = (((pp.x - rect.min.x) * ppp).clamp(0.0, wpx as f32 - 1.0) as u32, ((pp.y - rect.min.y) * ppp).clamp(0.0, hpx as f32 - 1.0) as u32);
+                let (x, y) = (
+                    ((pp.x - rect.min.x) * ppp).clamp(0.0, wpx as f32 - 1.0) as u32,
+                    ((pp.y - rect.min.y) * ppp).clamp(0.0, hpx as f32 - 1.0) as u32,
+                );
                 match self.gpu.as_mut() {
                     Some(g) => {
                         let (hit, fresh) = g.pick(x, y);
@@ -2414,11 +2665,11 @@ impl View3D {
             } else {
                 self.cpu_pick.as_ref().and_then(|p| p.lookup(pp))
             };
-            let surf_hit = if fr.live { hit.filter(|h| h.0 != BG_ID) } else { hit.filter(|h| h.0 != BG_ID && h.1 > 0.0 && h.1.is_finite()) };
+            let surf_hit = hit.filter(|h| h.0 != BG_ID && h.1 > 0.0 && h.1.is_finite());
             // Check explicit pick_points (vertices or mesh nodes) within 9 px first, respecting surface occlusion
             let mut pt_hit: Option<([f64; 3], u32, f32)> = None;
             if !o.pick_points.is_empty() {
-                let max_z = if fr.live { f64::INFINITY } else { surf_hit.map(|h| h.1 as f64 * 1.03).unwrap_or(f64::INFINITY) };
+                let max_z = surf_hit.map(|h| h.1 as f64 * 1.03).unwrap_or(f64::INFINITY);
                 for &(wp, raw_id) in o.pick_points {
                     if let Some((sp, z)) = fr.cam.p(wp) {
                         if z <= max_z {
@@ -2440,11 +2691,10 @@ impl View3D {
             } else {
                 match surf_hit {
                     Some((comp, z)) => {
-                        if z.is_finite() {
+                        if let Some(pt) = live_hover_world {
+                            ev.hover_point = Some(pt);
+                        } else if z.is_finite() {
                             ev.hover_point = Some(fr.cam.unproject(pp, z as f64));
-                        } else if let Some(ls) = &self.live_scene {
-                            // Live renderer returns infinite depth: fall back to CPU ray-triangle/sphere intersection
-                            ev.hover_point = ray_pick_live_scene(&fr.cam, pp, &ls.scene, comp);
                         }
                         ev.hovered_sub = PickSubId::unpack(comp);
                         if resp.clicked() {
@@ -2502,10 +2752,21 @@ impl View3D {
                     None => VolumeSetting { choice: VolumeChoice::None, ..Default::default() },
                 };
                 let lv = self.live_view.get_or_insert_with(LiveView::new);
-                painter.add(lv.callback(rect, ls.scene.clone(), ls.rev, fr.cam, wpx as u32, hpx as u32, settings, interacting));
+                painter.add(lv.callback(
+                    rect,
+                    ls.scene.clone(),
+                    ls.rev,
+                    fr.cam,
+                    wpx as u32,
+                    hpx as u32,
+                    settings,
+                    interacting,
+                ));
             }
-            // accumulation goes on while the image is not converged
-            if interacting || self.live_status.as_ref().is_none_or(|s| !s.converged) {
+            // accumulation goes on while the image is not converged; poll lightly while preparing off-thread
+            if self.live_status.as_ref().is_some_and(|s| s.preparing) && !interacting {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            } else if interacting || self.live_status.as_ref().is_none_or(|s| !s.converged) {
                 ui.ctx().request_repaint();
             }
         } else {
@@ -2532,7 +2793,11 @@ impl View3D {
             let n = Vec2::new(-u.y, u.x);
             let h = (d.length() * 0.25).clamp(5.0, 12.0);
             let head = |tip: Pos2| {
-                painter.add(Shape::convex_polygon(vec![tip, tip - u * h + n * h * 0.45, tip - u * h - n * h * 0.45], *col, Stroke::NONE));
+                painter.add(Shape::convex_polygon(
+                    vec![tip, tip - u * h + n * h * 0.45, tip - u * h - n * h * 0.45],
+                    *col,
+                    Stroke::NONE,
+                ));
             };
             head(b);
             if *moment {
@@ -2585,28 +2850,32 @@ impl View3D {
             );
             let salt = format!("v3d_live_{:p}", self as *const Self);
             let mut changed = false;
-            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                egui::Frame::NONE
-                    .fill(scrim)
-                    .stroke(scrim_stroke)
-                    .corner_radius(theme::R_MD)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            if show_render {
-                                let info = PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
-                                changed |= render_panel::overlay(ui, &mut self.live, info, &salt);
-                            }
-                            if show_render && show_vp {
-                                ui.separator();
-                            }
-                            if show_vp {
-                                changed |= geom_nav::draw_view_persp(ui, self);
-                            }
+            let resp = ui.scope_builder(
+                egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(scrim)
+                        .stroke(scrim_stroke)
+                        .corner_radius(theme::R_MD)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if show_render {
+                                    let info =
+                                        PanelInfo { status: self.live_status.as_ref(), note: self.live_err.as_deref() };
+                                    changed |= render_panel::overlay(ui, &mut self.live, info, &salt);
+                                }
+                                if show_render && show_vp {
+                                    ui.separator();
+                                }
+                                if show_vp {
+                                    changed |= geom_nav::draw_view_persp(ui, self);
+                                }
+                            });
                         });
-                    });
-            });
+                },
+            );
             self.live_ui_rect = Some(resp.response.rect);
             if changed {
                 ui.ctx().request_repaint();
@@ -2620,7 +2889,8 @@ impl View3D {
                     let g = painter.layout(status_txt, FontId::monospace(theme::FONT_MIN), status_col, max_perf_w);
                     let pad = Vec2::new(7.0, 3.0);
                     let sz = g.size() + pad * 2.0;
-                    let pill = Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sz.x, rect.bottom() - 8.0 - sz.y), sz);
+                    let pill =
+                        Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sz.x, rect.bottom() - 8.0 - sz.y), sz);
                     painter.rect_filled(pill, CornerRadius::same(theme::R_SM), scrim);
                     painter.rect_stroke(pill, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
                     painter.galley(pill.min + pad, g, status_col);
@@ -2659,8 +2929,20 @@ impl View3D {
                     let raw_tl = p + Vec2::new(14.0, -24.0 - *k);
                     *k += box_sz.y + 4.0;
                     let mut r = Rect::from_min_size(raw_tl, box_sz);
-                    let dx = if r.right() > clamp_bounds.right() { clamp_bounds.right() - r.right() } else if r.left() < clamp_bounds.left() { clamp_bounds.left() - r.left() } else { 0.0 };
-                    let dy = if r.bottom() > clamp_bounds.bottom() { clamp_bounds.bottom() - r.bottom() } else if r.top() < clamp_bounds.top() { clamp_bounds.top() - r.top() } else { 0.0 };
+                    let dx = if r.right() > clamp_bounds.right() {
+                        clamp_bounds.right() - r.right()
+                    } else if r.left() < clamp_bounds.left() {
+                        clamp_bounds.left() - r.left()
+                    } else {
+                        0.0
+                    };
+                    let dy = if r.bottom() > clamp_bounds.bottom() {
+                        clamp_bounds.bottom() - r.bottom()
+                    } else if r.top() < clamp_bounds.top() {
+                        clamp_bounds.top() - r.top()
+                    } else {
+                        0.0
+                    };
                     r = r.translate(Vec2::new(dx, dy));
                     (r, Some(p))
                 }
@@ -2676,7 +2958,12 @@ impl View3D {
                 painter.line_segment([p, near], Stroke::new(1.0, col.gamma_multiply(0.65)));
             }
             painter.rect_filled(r, CornerRadius::same(theme::R_SM), scrim);
-            painter.rect_stroke(r, CornerRadius::same(theme::R_SM), Stroke::new(1.0, col.gamma_multiply(0.75)), StrokeKind::Inside);
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(theme::R_SM),
+                Stroke::new(1.0, col.gamma_multiply(0.75)),
+                StrokeKind::Inside,
+            );
             painter.galley(r.min + pad, galley, *col);
         }
 
@@ -2697,7 +2984,11 @@ impl View3D {
         if let Some((lab, lo, hi)) = &o.legend {
             all_legends.push((lab.clone(), *lo, *hi));
         } else if let Some((lab, lo, hi)) = fr_legend {
-            let lab = if lab == "\u{1}field" { if o.field_label.is_empty() { "field" } else { o.field_label.as_str() } } else { lab };
+            let lab = if lab == "\u{1}field" {
+                if o.field_label.is_empty() { "field" } else { o.field_label.as_str() }
+            } else {
+                lab
+            };
             all_legends.push((lab.to_string(), lo, hi));
         }
         for (lab, lo, hi) in &o.legends {
@@ -2721,7 +3012,14 @@ impl View3D {
 
             let galleys: Vec<Arc<egui::Galley>> = all_legends
                 .iter()
-                .map(|(lab, _, _)| painter.layout(lab.clone(), FontId::proportional(theme::FONT_MIN), tc, (card_w - 2.0 * title_px).max(52.0)))
+                .map(|(lab, _, _)| {
+                    painter.layout(
+                        lab.clone(),
+                        FontId::proportional(theme::FONT_MIN),
+                        tc,
+                        (card_w - 2.0 * title_px).max(52.0),
+                    )
+                })
                 .collect();
             let exp_heights: Vec<f32> = galleys
                 .iter()
@@ -2765,7 +3063,20 @@ impl View3D {
                     let h_card = exp_heights[i].min((bottom_guard - cur_y).max(tab_h));
                     let title_box_h = g.size().y.max(13.0) + 2.0 * title_py;
                     let actual_bar_h = (h_card - title_box_h - gap_y - 2.0 * bar_pad - gap_y - btn_h).max(36.0);
-                    let bar_box = draw_legend(&painter, rect, right_x, cur_y, actual_bar_h, g, lo, hi, tc, dark, &cm, &mut self.legend_rects);
+                    let bar_box = draw_legend(
+                        &painter,
+                        rect,
+                        right_x,
+                        cur_y,
+                        actual_bar_h,
+                        g,
+                        lo,
+                        hi,
+                        tc,
+                        dark,
+                        &cm,
+                        &mut self.legend_rects,
+                    );
 
                     // Collapse button placed in its own compact pill UNDER the tick text (not in the top corner or bar box)
                     let btn_font = FontId::proportional(theme::FONT_MIN);
@@ -2778,8 +3089,10 @@ impl View3D {
                         Vec2::new(btn_w, btn_h),
                     );
                     let btn_resp = ui.interact(btn_rect, egui::Id::unique((&view_salt, "min", i)), Sense::click());
-                    let btn_fill = if btn_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
-                    let btn_stroke = if btn_resp.hovered() { Stroke::new(1.0, theme::accent(dark)) } else { scrim_stroke };
+                    let btn_fill =
+                        if btn_resp.hovered() { theme::scrim_fill(dark).gamma_multiply(1.15) } else { scrim };
+                    let btn_stroke =
+                        if btn_resp.hovered() { Stroke::new(1.0, theme::accent(dark)) } else { scrim_stroke };
                     painter.rect_filled(btn_rect, CornerRadius::same(theme::R_SM), btn_fill);
                     painter.rect_stroke(btn_rect, CornerRadius::same(theme::R_SM), btn_stroke, StrokeKind::Inside);
                     let btn_col = if btn_resp.hovered() { tc } else { btn_col_base };
@@ -2809,17 +3122,34 @@ impl View3D {
                     painter.rect_stroke(tab, CornerRadius::same(theme::R_SM), scrim_stroke, StrokeKind::Inside);
 
                     // Left chevron + mini vertical colormap swatch + label
-                    painter.text(Pos2::new(tab.left() + 8.0, tab.center().y), Align2::CENTER_CENTER, "◂", FontId::proportional(11.0), tc);
+                    painter.text(
+                        Pos2::new(tab.left() + 8.0, tab.center().y),
+                        Align2::CENTER_CENTER,
+                        "◂",
+                        FontId::proportional(11.0),
+                        tc,
+                    );
                     let sw = Rect::from_center_size(Pos2::new(tab.left() + 19.0, tab.center().y), Vec2::new(6.0, 14.0));
                     for s in 0..7 {
                         let t0 = s as f32 / 7.0;
                         let y1 = sw.bottom() - t0 * sw.height();
                         let y0 = sw.bottom() - (s + 1) as f32 / 7.0 * sw.height();
-                        painter.rect_filled(Rect::from_min_max(Pos2::new(sw.left(), y0), Pos2::new(sw.right(), y1)), 0.0, cm(t0 + 0.5 / 7.0));
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(sw.left(), y0), Pos2::new(sw.right(), y1)),
+                            0.0,
+                            cm(t0 + 0.5 / 7.0),
+                        );
                     }
                     painter.rect_stroke(sw, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
-                    let clip_lbl = Rect::from_min_max(Pos2::new(sw.right() + 5.0, tab.top()), Pos2::new(tab.right() - 6.0, tab.bottom()));
-                    painter.with_clip_rect(clip_lbl).galley(Pos2::new(clip_lbl.left(), tab.center().y - tg.size().y * 0.5), tg, tc);
+                    let clip_lbl = Rect::from_min_max(
+                        Pos2::new(sw.right() + 5.0, tab.top()),
+                        Pos2::new(tab.right() - 6.0, tab.bottom()),
+                    );
+                    painter.with_clip_rect(clip_lbl).galley(
+                        Pos2::new(clip_lbl.left(), tab.center().y - tg.size().y * 0.5),
+                        tg,
+                        tc,
+                    );
 
                     if tab_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2835,12 +3165,15 @@ impl View3D {
         }
 
         // Bottom-left shortcut hint pill (clamped so it never overlaps the bottom-right performance pill)
-        let hint = o.hint.clone().unwrap_or_else(|| "drag: orbit · middle: orbit · shift/right: pan · wheel: zoom · double-click: fit".into());
+        let hint = o.hint.clone().unwrap_or_else(|| {
+            "drag: orbit · middle: orbit · shift/right: pan · wheel: zoom · double-click: fit".into()
+        });
         let hint_max_right = perf_rect.map_or(rect.right() - 8.0, |p| p.left() - 10.0);
         let hint_avail_w = hint_max_right - (rect.left() + 8.0);
         if !hint.is_empty() && hint_avail_w > 110.0 {
             let hint_col = ui.visuals().weak_text_color();
-            let g = painter.layout(hint, FontId::proportional(theme::FONT_MIN), hint_col, (hint_avail_w - 14.0).max(80.0));
+            let g =
+                painter.layout(hint, FontId::proportional(theme::FONT_MIN), hint_col, (hint_avail_w - 14.0).max(80.0));
             let pad = Vec2::new(7.0, 3.0);
             let sz = g.size() + pad * 2.0;
             let pill = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - 8.0 - sz.y), sz);
@@ -2857,23 +3190,28 @@ impl View3D {
 }
 
 /// The part of `project` that egui draws (labels, value-tag anchors, joint markers) of a world-space scene, without its triangles.
-#[allow(clippy::type_complexity)]
-fn project_overlay(rs: &RenderScene, cam: &Cam) -> (Vec<(Pos2, String, Color32)>, HashMap<u32, Pos2>, Vec<(Vec<Pos2>, Stroke)>) {
+fn project_overlay(
+    rs: &RenderScene,
+    cam: &Cam,
+) -> (Vec<(Pos2, String, Color32)>, HashMap<u32, Pos2>, Vec<(Vec<Pos2>, Stroke)>) {
     let mut anchors: HashMap<u32, Pos2> = HashMap::new();
     for (c, p) in &rs.anchors {
         if let Some(s) = cam.p(*p) {
             anchors.entry(*c).or_insert(s.0);
         }
     }
-    let overlay = rs.overlay.iter().filter_map(|d| cam.p(d.p).map(|s| (vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(d.size, d.color)))).collect();
+    let overlay = rs
+        .overlay
+        .iter()
+        .filter_map(|d| cam.p(d.p).map(|s| (vec![s.0, s.0 + Vec2::new(0.1, 0.0)], Stroke::new(d.size, d.color))))
+        .collect();
     let labels = rs.labels.iter().filter_map(|(p, t, c)| cam.p(*p).map(|s| (s.0, t.clone(), *c))).collect();
     (labels, anchors, overlay)
 }
 
-/// CPU ray-triangle / ray-sphere fallback for `LiveView::pick` when the live raytracer returns an
-/// entity ID without depth, keeping Stage 3 `TangentChain`, `PickPoint` and Brush tools functional
-/// in Enhanced and Path Traced modes.
-fn ray_pick_live_scene(cam: &Cam, pp: Pos2, scene: &RenderScene, want_comp: u32) -> Option<[f64; 3]> {
+/// Non-blocking CPU ray-triangle / ray-sphere / screen-space segment pick for live modes
+/// (`Enhanced` / `Path traced`), returning `(comp_id, camera_depth, world_point)` without stalling the GPU.
+fn ray_pick_live_scene_hit(cam: &Cam, pp: Pos2, scene: &RenderScene) -> Option<(u32, f32, [f64; 3])> {
     let dx = (pp.x - cam.c.x) as f64;
     let dy = (cam.c.y - pp.y) as f64;
     let (orig, dir) = if cam.ortho {
@@ -2885,11 +3223,14 @@ fn ray_pick_live_scene(cam: &Cam, pp: Pos2, scene: &RenderScene, want_comp: u32)
         (cam.eye, norm(d))
     };
 
-    let mut best_match = f64::INFINITY;
-    let mut best_any = f64::INFINITY;
+    let mut best_z = f64::INFINITY;
+    let mut best: Option<(u32, f32, [f64; 3])> = None;
 
-    // Möller–Trumbore ray-triangle intersection (double-sided)
+    // Möller–Trumbore ray-triangle intersection (double-sided, opaque surfaces matching the GPU ID pass)
     for t in &scene.tris {
+        if t.blend || t.comp == BG_ID {
+            continue;
+        }
         let e1 = sub(t.v[1], t.v[0]);
         let e2 = sub(t.v[2], t.v[0]);
         let pvec = cross(dir, e2);
@@ -2910,17 +3251,20 @@ fn ray_pick_live_scene(cam: &Cam, pp: Pos2, scene: &RenderScene, want_comp: u32)
         }
         let dist = dot(e2, qvec) * inv_det;
         if dist > 1e-6 {
-            if t.comp == want_comp && dist < best_match {
-                best_match = dist;
-            }
-            if dist < best_any {
-                best_any = dist;
+            let pt = add(orig, scale(dir, dist));
+            let z = dot(sub(pt, cam.eye), cam.f);
+            if z > 1e-6 && z < best_z {
+                best_z = z;
+                best = Some((t.comp, z as f32, pt));
             }
         }
     }
 
     // Ray-sphere intersection
     for s in &scene.spheres {
+        if s.comp == BG_ID {
+            continue;
+        }
         let oc = sub(orig, s.center);
         let b = dot(oc, dir);
         let c = dot(oc, oc) - s.radius * s.radius;
@@ -2929,21 +3273,42 @@ fn ray_pick_live_scene(cam: &Cam, pp: Pos2, scene: &RenderScene, want_comp: u32)
             let sq = disc.sqrt();
             let dist = if -b - sq > 1e-6 { -b - sq } else { -b + sq };
             if dist > 1e-6 {
-                if s.comp == want_comp && dist < best_match {
-                    best_match = dist;
-                }
-                if dist < best_any {
-                    best_any = dist;
+                let pt = add(orig, scale(dir, dist));
+                let z = dot(sub(pt, cam.eye), cam.f);
+                if z > 1e-6 && z < best_z {
+                    best_z = z;
+                    best = Some((s.comp, z as f32, pt));
                 }
             }
         }
     }
 
-    let hit_t = if best_match.is_finite() { best_match } else { best_any };
-    hit_t.is_finite().then(|| add(orig, scale(dir, hit_t)))
+    // Pickable line segments (screen-space capsule distance, biased slightly closer like GPU `seg_id`)
+    for seg in &scene.segs {
+        if seg.id == BG_ID || seg.id == u32::MAX {
+            continue;
+        }
+        let (Some((pa, za)), Some((pb, zb))) = (cam.p(seg.a), cam.p(seg.b)) else { continue };
+        let ab = pb - pa;
+        let l2 = ab.x * ab.x + ab.y * ab.y;
+        let d = pp - pa;
+        let t = if l2 > 1e-6 { ((d.x * ab.x + d.y * ab.y) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let closest = pa + ab * t;
+        let tol = seg.half + 3.5;
+        let dd = pp - closest;
+        if dd.x * dd.x + dd.y * dd.y <= tol * tol {
+            let z = za + (zb - za) * t as f64;
+            if z > 1e-6 && z * 0.995 < best_z {
+                best_z = z * 0.995;
+                let pt = add(seg.a, scale(sub(seg.b, seg.a), t as f64));
+                best = Some((seg.id, z as f32, pt));
+            }
+        }
+    }
+
+    best
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_legend(
     painter: &egui::Painter,
     rect: Rect,
@@ -2978,15 +3343,18 @@ fn draw_legend(
         Pos2::new(title_box.left() + title_px, title_box.top()),
         Pos2::new((title_box.right() - title_px).max(title_box.left() + title_px), title_box.bottom()),
     );
-    painter
-        .with_clip_rect(title_clip)
-        .galley(Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g.size().y), g, tc);
+    painter.with_clip_rect(title_clip).galley(
+        Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g.size().y),
+        g,
+        tc,
+    );
     legend_rects.push(title_box);
 
     // Tight background box ONLY around the gradient bar strip
     let bar_box_h = h + 2.0 * bar_pad;
     let bar_box_left = (right_x - bar_box_w).max(rect.left() + 4.0);
-    let bar_box = Rect::from_min_size(Pos2::new(bar_box_left, title_box.bottom() + gap_y), Vec2::new(bar_box_w, bar_box_h));
+    let bar_box =
+        Rect::from_min_size(Pos2::new(bar_box_left, title_box.bottom() + gap_y), Vec2::new(bar_box_w, bar_box_h));
     super::viewkit::paint_colorbar_pill(painter, bar_box, dark);
     let bar = bar_box.shrink(bar_pad);
     let n = 32;
@@ -2994,7 +3362,11 @@ fn draw_legend(
         let t0 = i as f32 / n as f32;
         let y1 = bar.bottom() - t0 * h;
         let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * h;
-        painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(t0 + 0.5 / n as f32));
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)),
+            0.0,
+            cm(t0 + 0.5 / n as f32),
+        );
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, theme::border_strong(dark)), StrokeKind::Outside);
     legend_rects.push(bar_box);
@@ -3036,7 +3408,18 @@ pub fn render_image(visuals: &[Visual], snap: &Snapshot, w: usize, h: usize, dar
     v.dist *= 0.62;
     let (r, u, f, eye) = v.basis();
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
-    let cam = Cam { eye, r, u, f, focal: rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan(), ortho: false, ortho_scale: 0.0, ortho_inv_far: 0.0, c: rect.center(), view: rect };
+    let cam = Cam {
+        eye,
+        r,
+        u,
+        f,
+        focal: rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan(),
+        ortho: false,
+        ortho_scale: 0.0,
+        ortho_inv_far: 0.0,
+        c: rect.center(),
+        view: rect,
+    };
     let o = DrawOpts::default();
     let (sc, _) = v.build_scene(&cam, visuals, snap, snap, &o, dark);
     let bg = theme::vp_bg(dark);
@@ -3044,7 +3427,15 @@ pub fn render_image(visuals: &[Visual], snap: &Snapshot, w: usize, h: usize, dar
 }
 
 /// Software z-buffer rendering of a projected scene as an egui image (see [`cpu_raster::rasterize`]).
-fn zbuffer_image(sc: &Scene, origin: Pos2, w: usize, h: usize, scale: f32, bg: Color32, pick: bool) -> (egui::ColorImage, Option<CpuPick>) {
+fn zbuffer_image(
+    sc: &Scene,
+    origin: Pos2,
+    w: usize,
+    h: usize,
+    scale: f32,
+    bg: Color32,
+    pick: bool,
+) -> (egui::ColorImage, Option<CpuPick>) {
     let r = cpu_raster::rasterize(sc, origin, w, h, scale, bg, pick);
     (egui::ColorImage { size: [w, h], pixels: r.pixels, source_size: Vec2::new(w as f32, h as f32) }, r.pick)
 }
@@ -3118,7 +3509,6 @@ fn draw_labels_cached(
 }
 
 /// Smooth-shaded cylinder segment between `a` and `b` with per-end vertex colors and normalized scalar values.
-#[allow(clippy::too_many_arguments)]
 fn append_graded_tube(
     rs: &mut RenderScene,
     a: [f64; 3],
@@ -3261,7 +3651,15 @@ fn append_sphere_or_octahedron(
 /// One frame of the scripted scene check (`OMP_SCENE_BASELINE`, see `scene_baseline.rs`): the projected scene
 /// of one of two fixed cameras ([`omp::render::baseline`]), handed to `hash`, and its software rendering at `w` x `h`.
 /// When `dark` is true, renders over the dark theme viewport background with high-contrast label ink.
-pub(super) fn baseline_frame(visuals: &[Visual], snap: &Snapshot, variant: u8, w: usize, h: usize, dark: bool, hash: &mut dyn FnMut(&Scene)) -> egui::ColorImage {
+pub(super) fn baseline_frame(
+    visuals: &[Visual],
+    snap: &Snapshot,
+    variant: u8,
+    w: usize,
+    h: usize,
+    dark: bool,
+    hash: &mut dyn FnMut(&Scene),
+) -> egui::ColorImage {
     let mut b = omp::render::baseline::baseline_scene(visuals, snap, variant, w, h, true);
     let bg = if dark {
         for (_, _, c) in &mut b.scene.labels {
@@ -3279,7 +3677,15 @@ pub(super) fn baseline_frame(visuals: &[Visual], snap: &Snapshot, variant: u8, w
 }
 
 /// [`baseline_frame`] for one 3D magnetics case of the scene check ([`omp::render::baseline::mag_cases`]).
-pub(super) fn baseline_mag_frame(scenario: &omp::render::baseline::MagScenario, case: &omp::render::baseline::MagCase, variant: u8, w: usize, h: usize, dark: bool, hash: &mut dyn FnMut(&Scene)) -> Option<egui::ColorImage> {
+pub(super) fn baseline_mag_frame(
+    scenario: &omp::render::baseline::MagScenario,
+    case: &omp::render::baseline::MagCase,
+    variant: u8,
+    w: usize,
+    h: usize,
+    dark: bool,
+    hash: &mut dyn FnMut(&Scene),
+) -> Option<egui::ColorImage> {
     let mut b = omp::render::baseline::mag_case_scene(scenario, case, variant, w, h, true)?;
     let bg = if dark {
         for (_, _, c) in &mut b.scene.labels {
@@ -3392,7 +3798,13 @@ fn shade_rgb_u8(c: Color32, k: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(s(r), s(g), s(b), a)
 }
 
-fn make_body_transform(rel_pos: [f64; 3], q: [f64; 4], col: Color32, mat: Option<(f32, f32)>, pick_id: u32) -> BodyTransform {
+fn make_body_transform(
+    rel_pos: [f64; 3],
+    q: [f64; 4],
+    col: Color32,
+    mat: Option<(f32, f32)>,
+    pick_id: u32,
+) -> BodyTransform {
     let ql2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     let qn = if ql2 > 1e-24 {
         let inv = ql2.sqrt().recip();
@@ -3433,12 +3845,7 @@ fn make_static_transform(rel_pos: [f64; 3], col: Color32, pick_id: u32) -> BodyT
             [0.0, 0.0, 1.0, 0.0],
             [rel_pos[0] as f32, rel_pos[1] as f32, rel_pos[2] as f32, 1.0],
         ],
-        normal_mat: [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
+        normal_mat: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
         tint: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0],
         mat_params: [0.0, 0.0, 0.0, 0.0],
         meta: [pick_id, 0, 0, 0],
@@ -3547,7 +3954,12 @@ fn build_cylinder_mesh(dims: [f64; 3]) -> (Vec<RetainedVert>, f64) {
     let mut out = Vec::with_capacity(NS * 12);
     for i in 0..NS {
         let band = if (i * 8 / NS) % 2 == 0 { [255, 255, 255, 255] } else { [217, 217, 217, 255] };
-        push_retained_quad(&mut out, [pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)], [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)], band);
+        push_retained_quad(
+            &mut out,
+            [pt(i, -h), pt(i + 1, -h), pt(i + 1, h), pt(i, h)],
+            [nrm(i), nrm(i + 1), nrm(i + 1), nrm(i)],
+            band,
+        );
         out.push(RetainedVert { pos: cap_top_c, normal: cap_top_n, color: band });
         out.push(RetainedVert { pos: pt(i, h), normal: cap_top_n, color: band });
         out.push(RetainedVert { pos: pt(i + 1, h), normal: cap_top_n, color: band });
@@ -3583,7 +3995,12 @@ fn build_ellipsoid_mesh(s: [f64; 3]) -> (Vec<RetainedVert>, f64) {
     for i in 0..NU {
         for j in 0..NV {
             let band = if (i * 4 / NU + j * 2 / NV) % 2 == 0 { [255, 255, 255, 255] } else { [209, 209, 209, 255] };
-            push_retained_quad(&mut out, [pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)], [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)], band);
+            push_retained_quad(
+                &mut out,
+                [pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1)],
+                [nrm(i, j), nrm(i + 1, j), nrm(i + 1, j + 1), nrm(i, j + 1)],
+                band,
+            );
         }
     }
     let rad = sx.max(sy).max(sz);
@@ -3615,7 +4032,12 @@ fn build_floor_mesh(size: f64) -> (Vec<RetainedVert>, f64) {
     let s = size as f32;
     let up = [0.0, 0.0, 1.0];
     let mut out = Vec::with_capacity(6);
-    push_retained_quad(&mut out, [[-s, -s, 0.0], [s, -s, 0.0], [s, s, 0.0], [-s, s, 0.0]], [up; 4], [255, 255, 255, 255]);
+    push_retained_quad(
+        &mut out,
+        [[-s, -s, 0.0], [s, -s, 0.0], [s, s, 0.0], [-s, s, 0.0]],
+        [up; 4],
+        [255, 255, 255, 255],
+    );
     (out, size.abs() * std::f64::consts::SQRT_2)
 }
 
@@ -3626,7 +4048,11 @@ fn build_static_terrain_mesh(dx: f64, dy: f64, nx: usize, ny: usize, heights: &[
         let nn = norm(cross(sub(b, a), sub(c, a)));
         let nf = [nn[0] as f32, nn[1] as f32, nn[2] as f32];
         for p in [a, b, c] {
-            out.push(RetainedVert { pos: [p[0] as f32, p[1] as f32, p[2] as f32], normal: nf, color: [255, 255, 255, 255] });
+            out.push(RetainedVert {
+                pos: [p[0] as f32, p[1] as f32, p[2] as f32],
+                normal: nf,
+                color: [255, 255, 255, 255],
+            });
         }
     };
     for j in 0..ny - 1 {
@@ -3642,8 +4068,16 @@ fn build_static_terrain_mesh(dx: f64, dy: f64, nx: usize, ny: usize, heights: &[
     (out, rad)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_soil_tile_mesh(dx: f64, base: f64, n: usize, i_lo: usize, i_hi: usize, j_lo: usize, j_hi: usize, h: &[f32]) -> (Vec<RetainedVert>, f64) {
+fn build_soil_tile_mesh(
+    dx: f64,
+    base: f64,
+    n: usize,
+    i_lo: usize,
+    i_hi: usize,
+    j_lo: usize,
+    j_hi: usize,
+    h: &[f32],
+) -> (Vec<RetainedVert>, f64) {
     let z = |i: usize, j: usize| h[j * (n + 1) + i] as f64;
     let sand_col = |hv: f64| -> [u8; 4] {
         let s = ((base - hv) / 0.12).clamp(0.0, 1.0) as f32;
@@ -3668,7 +4102,12 @@ fn build_soil_tile_mesh(dx: f64, base: f64, n: usize, i_lo: usize, i_hi: usize, 
     let rad = (0.25 * (sx * sx + sy * sy) + max_dz * max_dz).sqrt().max(dx);
 
     if all_flat {
-        let (xa, xb, ya, yb) = ((i_lo as f64 * dx) as f32, (i_hi as f64 * dx) as f32, (j_lo as f64 * dx) as f32, (j_hi as f64 * dx) as f32);
+        let (xa, xb, ya, yb) = (
+            (i_lo as f64 * dx) as f32,
+            (i_hi as f64 * dx) as f32,
+            (j_lo as f64 * dx) as f32,
+            (j_hi as f64 * dx) as f32,
+        );
         let mut out = Vec::with_capacity(6);
         push_retained_quad(&mut out, [[xa, ya, 0.0], [xb, ya, 0.0], [xb, yb, 0.0], [xa, yb, 0.0]], [up; 4], flat_col);
         return (out, rad);
@@ -3676,7 +4115,9 @@ fn build_soil_tile_mesh(dx: f64, base: f64, n: usize, i_lo: usize, i_hi: usize, 
 
     let mut out = Vec::with_capacity((i_hi - i_lo) * (j_hi - j_lo) * 6);
     let p = |i: usize, j: usize| [i as f64 * dx, j as f64 * dx, z(i, j) - base];
-    let flat = |i: usize, j: usize| [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| (z(a, b) - base).abs() < 5e-4);
+    let flat = |i: usize, j: usize| {
+        [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().all(|&(a, b)| (z(a, b) - base).abs() < 5e-4)
+    };
     let push_tri = |out: &mut Vec<RetainedVert>, a: [f64; 3], b: [f64; 3], c: [f64; 3], col: [u8; 4]| {
         let nn = norm(cross(sub(b, a), sub(c, a)));
         let nf = [nn[0] as f32, nn[1] as f32, nn[2] as f32];
@@ -3692,8 +4133,18 @@ fn build_soil_tile_mesh(dx: f64, base: f64, n: usize, i_lo: usize, i_hi: usize, 
                 while i < i_hi && flat(i, j) {
                     i += 1;
                 }
-                let (xa, xb, ya, yb) = ((s0 as f64 * dx) as f32, (i as f64 * dx) as f32, (j as f64 * dx) as f32, ((j + 1) as f64 * dx) as f32);
-                push_retained_quad(&mut out, [[xa, ya, 0.0], [xb, ya, 0.0], [xb, yb, 0.0], [xa, yb, 0.0]], [up; 4], flat_col);
+                let (xa, xb, ya, yb) = (
+                    (s0 as f64 * dx) as f32,
+                    (i as f64 * dx) as f32,
+                    (j as f64 * dx) as f32,
+                    ((j + 1) as f64 * dx) as f32,
+                );
+                push_retained_quad(
+                    &mut out,
+                    [[xa, ya, 0.0], [xb, ya, 0.0], [xb, yb, 0.0], [xa, yb, 0.0]],
+                    [up; 4],
+                    flat_col,
+                );
                 continue;
             }
             let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
@@ -3705,4 +4156,3 @@ fn build_soil_tile_mesh(dx: f64, base: f64, n: usize, i_lo: usize, i_hi: usize, 
     }
     (out, rad)
 }
-

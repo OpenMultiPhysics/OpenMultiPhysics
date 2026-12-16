@@ -15,7 +15,10 @@
 
 use super::icons::{self, ui};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
-use egui_plot::{Bar, BarChart, GridInput, GridMark, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi, Points};
+use egui_plot::{
+    Bar, BarChart, GridInput, GridMark, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi,
+    Points,
+};
 use std::collections::HashMap;
 
 /// Pan / zoom camera over canvas units.
@@ -41,7 +44,8 @@ impl Cam {
             let sz = (b - a).max(Vec2::splat(10.0));
             let free = Vec2::new((rect.width() - margin_r).max(100.0), rect.height() - 30.0);
             self.zoom = (free.x / sz.x).min(free.y / sz.y).clamp(0.2, 6.0) * 0.96;
-            self.pan = Vec2::new(free.x * 0.5, rect.height() * 0.5 + 10.0) - (a.to_vec2() + b.to_vec2()) * 0.5 * self.zoom;
+            self.pan =
+                Vec2::new(free.x * 0.5, rect.height() * 0.5 + 10.0) - (a.to_vec2() + b.to_vec2()) * 0.5 * self.zoom;
             self.fitted = true;
         }
         if resp.dragged() {
@@ -51,11 +55,12 @@ impl Cam {
             let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
             let z = if zd != 1.0 { zd } else { (scroll.y * 0.003).exp() };
             if z != 1.0
-                && let Some(p) = resp.hover_pos() {
-                    let before = (p - rect.min - self.pan) / self.zoom;
-                    self.zoom = (self.zoom * z).clamp(0.05, 40.0);
-                    self.pan = p - rect.min - before * self.zoom;
-                }
+                && let Some(p) = resp.hover_pos()
+            {
+                let before = (p - rect.min - self.pan) / self.zoom;
+                self.zoom = (self.zoom * z).clamp(0.05, 40.0);
+                self.pan = p - rect.min - before * self.zoom;
+            }
         }
         if resp.double_clicked() {
             self.fitted = false;
@@ -98,7 +103,6 @@ pub struct OrbitProjection {
 impl OrbitProjection {
     /// Perspective projection from Z-up spherical orbit angles `(yaw, pitch)`.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub fn perspective(
         yaw: f32,
         pitch: f32,
@@ -109,17 +113,7 @@ impl OrbitProjection {
         screen_center: Pos2,
     ) -> Self {
         let (right, up, eye_dir) = orbit_basis(yaw, pitch);
-        Self {
-            center,
-            inv_radius,
-            right,
-            up,
-            eye_dir,
-            cam_dist,
-            scale,
-            screen_center,
-            perspective: true,
-        }
+        Self { center, inv_radius, right, up, eye_dir, cam_dist, scale, screen_center, perspective: true }
     }
 
     /// Orthographic projection from an explicit orthonormal basis `(right, up, eye_dir)`.
@@ -132,17 +126,7 @@ impl OrbitProjection {
         scale: f32,
         screen_center: Pos2,
     ) -> Self {
-        Self {
-            center,
-            inv_radius: 1.0,
-            right,
-            up,
-            eye_dir,
-            cam_dist: 1.0,
-            scale,
-            screen_center,
-            perspective: false,
-        }
+        Self { center, inv_radius: 1.0, right, up, eye_dir, cam_dist: 1.0, scale, screen_center, perspective: false }
     }
 
     /// Projects a world-space point into `[screen_x, screen_y, z_cam]` with depth clamped to
@@ -257,13 +241,21 @@ pub fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32
     let u = d / l;
     let h = head.min(l * 0.6);
     painter.line_segment([a, b - u * h * 0.6], Stroke::new(width, col));
-    painter.add(Shape::convex_polygon(vec![b, b - u * h + rot(u) * h * 0.45, b - u * h - rot(u) * h * 0.45], col, Stroke::NONE));
+    painter.add(Shape::convex_polygon(
+        vec![b, b - u * h + rot(u) * h * 0.45, b - u * h - rot(u) * h * 0.45],
+        col,
+        Stroke::NONE,
+    ));
 }
 
 /// Loop toggle of the playback bars of the result viewers (on by default). When on, playback wraps
 /// to the first frame after the last one; when off it stops on the last frame.
 pub fn loop_toggle(ui: &mut egui::Ui, looping: &mut bool) {
-    let tip = if *looping { "Looping on: playback restarts after the last frame (click to stop at the last frame)" } else { "Looping off: playback stops at the last frame (click to loop)" };
+    let tip = if *looping {
+        "Looping on: playback restarts after the last frame (click to stop at the last frame)"
+    } else {
+        "Looping off: playback stops at the last frame (click to loop)"
+    };
     if ui.add(egui::Button::selectable(*looping, icons::atom(super::icons::views::LOOP))).on_hover_text(tip).clicked() {
         *looping = !*looping;
     }
@@ -303,7 +295,12 @@ pub fn tip(painter: &egui::Painter, rect: Rect, p: Pos2, text: &str, dark: bool)
         r = r.translate(Vec2::new(0.0, (rect.top() + pad) - r.top()));
     }
     painter.rect_filled(r, CornerRadius::same(super::theme::R_SM), super::theme::popover_fill(dark));
-    painter.rect_stroke(r, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(super::theme::R_SM),
+        Stroke::new(1.0, super::theme::popover_stroke(dark)),
+        StrokeKind::Inside,
+    );
     painter.galley(r.min + Vec2::splat(6.0), g, tc);
 }
 
@@ -336,7 +333,12 @@ impl Default for ColorScaleCfg {
 /// Paints a compact themed backdrop pill/plate used by colorbar strips and label boxes.
 pub fn paint_colorbar_pill(painter: &egui::Painter, rect: Rect, dark: bool) {
     painter.rect_filled(rect, CornerRadius::same(super::theme::R_SM), super::theme::scrim_fill(dark));
-    painter.rect_stroke(rect, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(super::theme::R_SM),
+        Stroke::new(1.0, super::theme::popover_stroke(dark)),
+        StrokeKind::Inside,
+    );
 }
 
 struct LegendLayout {
@@ -347,7 +349,6 @@ struct LegendLayout {
 
 /// Paints a vertical colorbar with a tight backdrop box around the gradient strip itself and
 /// separate compact label pills for the title and min/mid/max ticks.
-#[allow(clippy::too_many_arguments)]
 fn paint_legend_plate(
     painter: &egui::Painter,
     rect: Rect,
@@ -395,17 +396,23 @@ fn paint_legend_plate(
         Pos2::new(title_box.left() + title_px, title_box.top()),
         Pos2::new((title_box.right() - title_px - chevron_w).max(title_box.left() + title_px), title_box.bottom()),
     );
-    painter
-        .with_clip_rect(title_clip)
-        .galley(Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g_title.size().y), g_title, tc);
+    painter.with_clip_rect(title_clip).galley(
+        Pos2::new(title_clip.left(), title_box.center().y - 0.5 * g_title.size().y),
+        g_title,
+        tc,
+    );
     if interactive {
-        let chev = Rect::from_center_size(Pos2::new(title_box.right() - title_px - 5.0, title_box.center().y), Vec2::splat(11.0));
+        let chev = Rect::from_center_size(
+            Pos2::new(title_box.right() - title_px - 5.0, title_box.center().y),
+            Vec2::splat(11.0),
+        );
         icons::paint(painter, chev, ui::CHEVRON_DOWN, tc.gamma_multiply(0.85));
     }
 
     // Tight background box ONLY around the gradient bar strip
     let bar_box_left = (right_x - bar_box_w).max(rect.left() + 4.0);
-    let bar_box = Rect::from_min_size(Pos2::new(bar_box_left, title_box.bottom() + gap_y), Vec2::new(bar_box_w, bar_box_h));
+    let bar_box =
+        Rect::from_min_size(Pos2::new(bar_box_left, title_box.bottom() + gap_y), Vec2::new(bar_box_w, bar_box_h));
     paint_colorbar_pill(painter, bar_box, dark);
     let bar = bar_box.shrink(bar_pad);
     let n = 40;
@@ -413,7 +420,11 @@ fn paint_legend_plate(
         let t0 = i as f32 / n as f32;
         let y1 = bar.bottom() - t0 * bar_h;
         let y0 = bar.bottom() - (i + 1) as f32 / n as f32 * bar_h;
-        painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)), 0.0, cm(lo + (t0 + 0.5 / n as f32) * (hi - lo)));
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)),
+            0.0,
+            cm(lo + (t0 + 0.5 / n as f32) * (hi - lo)),
+        );
     }
     painter.rect_stroke(bar, 0.0, Stroke::new(1.0, super::theme::border_strong(dark)), StrokeKind::Outside);
 
@@ -445,7 +456,15 @@ fn paint_legend_plate(
 }
 
 /// Vertical color bar at the right edge of `rect` with a tight bar frame and separate label pills.
-pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32, tc: Color32, cm: &dyn Fn(f32) -> Color32) {
+pub fn legend(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    lo: f32,
+    hi: f32,
+    tc: Color32,
+    cm: &dyn Fn(f32) -> Color32,
+) {
     let dark = super::theme::relative_luminance(tc) > 0.35;
     paint_legend_plate(painter, rect, label, lo, hi, tc, dark, false, cm);
 }
@@ -453,7 +472,6 @@ pub fn legend(painter: &egui::Painter, rect: Rect, label: &str, lo: f32, hi: f32
 /// Interactive color-scale legend. Clicking the colorbar opens a compact popover for selecting
 /// colormap (`Auto` / `Diverging` / `Viridis` / `Turbo` / `Phase`), range mode (`Auto` / `Global` /
 /// `Manual` `[min, max]`), and `Linear` / `Log` scaling. Returns `true` when `cfg` changed.
-#[allow(clippy::too_many_arguments)]
 pub fn legend_interactive(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -508,11 +526,19 @@ pub fn legend_interactive(
         ui.add_space(super::theme::SP_XS);
         ui.horizontal(|ui| {
             ui.label("Range:");
-            if ui.selectable_label(!cfg.manual && !cfg.global_range, "Auto").on_hover_text("Fit to current frame").clicked() {
+            if ui
+                .selectable_label(!cfg.manual && !cfg.global_range, "Auto")
+                .on_hover_text("Fit to current frame")
+                .clicked()
+            {
                 cfg.manual = false;
                 cfg.global_range = false;
             }
-            if ui.selectable_label(!cfg.manual && cfg.global_range, "Global").on_hover_text("Fit across all frames").clicked() {
+            if ui
+                .selectable_label(!cfg.manual && cfg.global_range, "Global")
+                .on_hover_text("Fit across all frames")
+                .clicked()
+            {
                 cfg.manual = false;
                 cfg.global_range = true;
             }
@@ -534,14 +560,22 @@ pub fn legend_interactive(
         if cfg.manual {
             let span = (cfg.max - cfg.min).abs().max(1e-6);
             let min_allowed = if cfg.log_scale { 1e-30 } else { f64::NEG_INFINITY };
-            super::numfield::bounded_range_pair(ui, &mut cfg.min, &mut cfg.max, min_allowed, f64::INFINITY, span * 0.01);
+            super::numfield::bounded_range_pair(
+                ui,
+                &mut cfg.min,
+                &mut cfg.max,
+                min_allowed,
+                f64::INFINITY,
+                span * 0.01,
+            );
         }
 
         ui.add_space(super::theme::SP_XS);
         ui.horizontal(|ui| {
             ui.label("Scale:");
             ui.selectable_value(&mut cfg.log_scale, false, "Linear");
-            ui.selectable_value(&mut cfg.log_scale, true, "Log").on_hover_text("Logarithmic color mapping (positive magnitudes)");
+            ui.selectable_value(&mut cfg.log_scale, true, "Log")
+                .on_hover_text("Logarithmic color mapping (positive magnitudes)");
         });
     });
 
@@ -671,7 +705,13 @@ pub fn nice_length(v: f64) -> f64 {
     }
     let p = 10f64.powf(v.log10().floor());
     let m = v / p;
-    p * if m >= 5.0 { 5.0 } else if m >= 2.0 { 2.0 } else { 1.0 }
+    p * if m >= 5.0 {
+        5.0
+    } else if m >= 2.0 {
+        2.0
+    } else {
+        1.0
+    }
 }
 
 /// Label of a plot axis tick at `v` on a grid of spacing `step`: [`fmt2`], using compact scientific
@@ -717,9 +757,11 @@ impl Default for FieldVis {
 impl FieldVis {
     /// Check box "primary field" and, when `slices`, the slider "slice opacity".
     pub fn controls(&mut self, ui: &mut egui::Ui, primary_label: &str, slices: bool) {
-        ui.checkbox(&mut self.primary, primary_label).on_hover_text("Hide the primary field to see slices and particles more easily");
+        ui.checkbox(&mut self.primary, primary_label)
+            .on_hover_text("Hide the primary field to see slices and particles more easily");
         if slices {
-            ui.add(egui::Slider::new(&mut self.slice_alpha, 0.05..=1.0).text("slice opacity").max_decimals(2)).on_hover_text("Transparency of the slices: lower values show what lies behind them");
+            ui.add(egui::Slider::new(&mut self.slice_alpha, 0.05..=1.0).text("slice opacity").max_decimals(2))
+                .on_hover_text("Transparency of the slices: lower values show what lies behind them");
         }
     }
 
@@ -761,7 +803,10 @@ fn sample(pts: &[[f64; 2]], x: f64) -> Option<f64> {
         return y.is_finite().then_some(y);
     }
     // not sorted (swept curves): the nearest sample
-    pts.iter().min_by(|a, b| (a[0] - x).abs().partial_cmp(&(b[0] - x).abs()).unwrap_or(std::cmp::Ordering::Equal)).map(|p| p[1]).filter(|y| y.is_finite())
+    pts.iter()
+        .min_by(|a, b| (a[0] - x).abs().partial_cmp(&(b[0] - x).abs()).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|p| p[1])
+        .filter(|y| y.is_finite())
 }
 
 /// A plot without the default crosshair and coordinate read-out (replaced by [`Hover`]).
@@ -787,7 +832,9 @@ pub fn quiet(plot: Plot<'_>) -> Plot<'_> {
 /// never added as `VLine`s inside the plot closure.
 pub fn plot<'a>(salt: impl egui::AsIdSalt) -> Plot<'a> {
     // tick labels follow the number policy; plots with their own axis formatter replace these
-    calm(quiet(Plot::new(salt))).x_axis_formatter(|m, _| fmt_tick(m.value, m.step_size)).y_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
+    calm(quiet(Plot::new(salt)))
+        .x_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
+        .y_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
 }
 
 /// Only the interaction settings of [`plot`] (no wheel panning, no built-in axis-drag zoom) for plots that keep
@@ -808,7 +855,8 @@ pub fn now_line(ui: &egui::Ui, tr: &PlotTransform, x: f64, color: Color32) {
         } else {
             super::theme::adapt_for_theme(color, ui.visuals().dark_mode)
         };
-        ui.painter_at(frame).line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.5, col));
+        ui.painter_at(frame)
+            .line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(1.5, col));
     }
 }
 
@@ -827,7 +875,8 @@ pub fn legend_on(ctx: &egui::Context) -> bool {
 }
 
 fn edit_prefs(ctx: &egui::Context, f: impl FnOnce(&mut (bool, HashMap<String, String>))) {
-    let mut p = ctx.data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id())).unwrap_or((true, HashMap::new()));
+    let mut p =
+        ctx.data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id())).unwrap_or((true, HashMap::new()));
     f(&mut p);
     ctx.data_mut(|d| d.insert_temp(prefs_id(), p));
 }
@@ -844,7 +893,11 @@ pub fn with_legend<'a>(ui: &egui::Ui, plot: Plot<'a>) -> Plot<'a> {
 /// The "legend" check box for the toolbar of a plot view.
 pub fn legend_checkbox(ui: &mut egui::Ui) {
     let mut on = legend_on(ui.ctx());
-    if ui.checkbox(&mut on, "legend").on_hover_text("Show / hide the legend of the plots (also: right-click a plot)").changed() {
+    if ui
+        .checkbox(&mut on, "legend")
+        .on_hover_text("Show / hide the legend of the plots (also: right-click a plot)")
+        .changed()
+    {
         set_legend_on(ui.ctx(), on);
     }
 }
@@ -898,7 +951,11 @@ impl Orders {
     /// The x conversion of a frequency axis: `xs` (frequency in its display unit) or, with the axis in
     /// orders, frequency / f0.
     pub fn x_sel(&self, xs: &UnitSel) -> UnitSel {
-        if self.on_axis() { UnitSel { native: "Hz".into(), shown: "order".into(), a: 1.0 / self.f0, b: 0.0 } } else { xs.clone() }
+        if self.on_axis() {
+            UnitSel { native: "Hz".into(), shown: "order".into(), a: 1.0 / self.f0, b: 0.0 }
+        } else {
+            xs.clone()
+        }
     }
 }
 
@@ -993,9 +1050,18 @@ pub fn order_lines(ui: &egui::Ui, tr: &PlotTransform, o: &Orders, xs: &UnitSel) 
         } else {
             115
         };
-        painter.line_segment([Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())], Stroke::new(if k == 1 { 1.5 } else { 1.0 }, col.gamma_multiply(a as f32 / 255.0)));
+        painter.line_segment(
+            [Pos2::new(px, frame.top()), Pos2::new(px, frame.bottom())],
+            Stroke::new(if k == 1 { 1.5 } else { 1.0 }, col.gamma_multiply(a as f32 / 255.0)),
+        );
         if px - last_label >= 26.0 {
-            painter.text(Pos2::new(px + 2.0, frame.top() + 2.0), Align2::LEFT_TOP, k.to_string(), FontId::proportional(super::theme::FONT_MIN), if k == 1 { col } else { tc.gamma_multiply(0.75) });
+            painter.text(
+                Pos2::new(px + 2.0, frame.top() + 2.0),
+                Align2::LEFT_TOP,
+                k.to_string(),
+                FontId::proportional(super::theme::FONT_MIN),
+                if k == 1 { col } else { tc.gamma_multiply(0.75) },
+            );
             last_label = px;
         }
     }
@@ -1015,7 +1081,9 @@ pub struct UnitSel {
 impl UnitSel {
     /// The unit `native` is currently displayed in.
     pub fn get(ctx: &egui::Context, native: &str) -> Self {
-        let shown = ctx.data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id())).and_then(|p| p.1.get(native).cloned());
+        let shown = ctx
+            .data(|d| d.get_temp::<(bool, HashMap<String, String>)>(prefs_id()))
+            .and_then(|p| p.1.get(native).cloned());
         match shown {
             Some(s) if omp::units::convert(1.0, native, &s).is_some() => {
                 let (a, b) = omp::units::affine(native, &s);
@@ -1079,7 +1147,13 @@ fn unit_rows(ui: &mut egui::Ui, sel: &UnitSel) {
 /// "y unit" submenus and the "show legend" switch. Choosing a unit only stores it: the plot code of
 /// the next frame converts its data with [`UnitSel::get`] (and should put the shown unit into the
 /// plot's id salt, see [`plot`]). Replaces `x_axis_label` / `y_axis_label`.
-pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, x: Option<(&str, &str)>, y: Option<(&str, &str)>) {
+pub fn axis_chips(
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    tr: &PlotTransform,
+    x: Option<(&str, &str)>,
+    y: Option<(&str, &str)>,
+) {
     let ctx = ui.ctx().clone();
     let frame = *tr.frame();
     let dark = ui.visuals().dark_mode;
@@ -1107,7 +1181,12 @@ pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, 
         painter.rect_stroke(r, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, stroke), StrokeKind::Inside);
         painter.galley(r.min + Vec2::new(5.0, 2.0), g, tc);
         if editable {
-            icons::paint(&painter, Rect::from_center_size(Pos2::new(r.right() - 9.5, r.center().y), Vec2::splat(12.0)), ui::CHEVRON_DOWN, tc);
+            icons::paint(
+                &painter,
+                Rect::from_center_size(Pos2::new(r.right() - 9.5, r.center().y), Vec2::splat(12.0)),
+                ui::CHEVRON_DOWN,
+                tc,
+            );
             let cr = cr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to change the unit");
             egui::Popup::menu(&cr).show(|ui| unit_rows(ui, &sel));
         }
@@ -1126,10 +1205,11 @@ pub fn axis_chips(ui: &mut egui::Ui, resp: &egui::Response, tr: &PlotTransform, 
         }
         for (label, ax) in [("X unit", x), ("Y unit", y)] {
             if let Some((_, native)) = ax
-                && !omp::units::alternatives(native).is_empty() {
-                    let sel = UnitSel::get(ui.ctx(), native);
-                    ui.menu_button(format!("{label} [{}]", sel.shown), |ui| unit_rows(ui, &sel));
-                }
+                && !omp::units::alternatives(native).is_empty()
+            {
+                let sel = UnitSel::get(ui.ctx(), native);
+                ui.menu_button(format!("{label} [{}]", sel.shown), |ui| unit_rows(ui, &sel));
+            }
         }
     });
 }
@@ -1151,7 +1231,17 @@ pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
         Rect::from_min_max(Pos2::new(frame.left(), frame.bottom()), Pos2::new(frame.right(), frame.bottom() + 18.0)),
         Rect::from_min_max(Pos2::new(frame.left() - 56.0, frame.top()), Pos2::new(frame.left(), frame.bottom())),
     ];
-    let (ptr, press, down, pressed, delta, scroll, pinch) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin(), i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.delta(), i.smooth_scroll_delta, i.zoom_delta()));
+    let (ptr, press, down, pressed, delta, scroll, pinch) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.press_origin(),
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.delta(),
+            i.smooth_scroll_delta,
+            i.zoom_delta(),
+        )
+    });
     let key = pu.response().id.with("omp_axis_drag");
     let mut drag: Option<(usize, Pos2)> = ctx.data(|d| d.get_temp(key));
     if pressed && let Some(p) = press {
@@ -1239,15 +1329,20 @@ impl Hover {
         let ctx = pu.ctx().clone();
         let frame = *pu.transform().frame();
         let ptr = ctx.input(|i| i.pointer.hover_pos());
-        let own = ptr.filter(|p| frame.contains(*p)).and_then(|_| pu.pointer_coordinate()).map(|p| p.x).filter(|x| x.is_finite());
+        let own = ptr
+            .filter(|p| frame.contains(*p))
+            .and_then(|_| pu.pointer_coordinate())
+            .map(|p| p.x)
+            .filter(|x| x.is_finite());
         let mut x = own;
         if let Some(g) = group {
             if let Some(xv) = own {
                 ctx.data_mut(|d| d.insert_temp(g, (xv, frame)));
             } else if let (Some(p), Some((xv, fr))) = (ptr, ctx.data(|d| d.get_temp::<(f64, Rect)>(g)))
-                && fr.contains(p) {
-                    x = Some(xv);
-                }
+                && fr.contains(p)
+            {
+                x = Some(xv);
+            }
         }
         Hover { x, rows: vec![] }
     }
@@ -1260,8 +1355,16 @@ impl Hover {
     }
 
     /// Adds the curve to the plot and tracks it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn line(&mut self, pu: &mut PlotUi<'_>, name: impl Into<String>, color: Color32, width: f32, style: LineStyle, unit: &str, pts: Vec<[f64; 2]>) {
+    pub fn line(
+        &mut self,
+        pu: &mut PlotUi<'_>,
+        name: impl Into<String>,
+        color: Color32,
+        width: f32,
+        style: LineStyle,
+        unit: &str,
+        pts: Vec<[f64; 2]>,
+    ) {
         let name = name.into();
         self.track(pu, &name, color, unit, &pts);
         pu.line(Line::new(name, PlotPoints::from(pts)).color(color).width(width).style(style));
@@ -1273,7 +1376,15 @@ impl Hover {
     }
 
     /// Like [`Hover::paint`] with the x and y values shown as `show(x)` / `show_y(y)` (plots over logarithmic axes).
-    pub fn paint_with(&self, ui: &egui::Ui, tr: &PlotTransform, x_name: &str, x_unit: &str, show: &dyn Fn(f64) -> f64, show_y: &dyn Fn(f64) -> f64) {
+    pub fn paint_with(
+        &self,
+        ui: &egui::Ui,
+        tr: &PlotTransform,
+        x_name: &str,
+        x_unit: &str,
+        show: &dyn Fn(f64) -> f64,
+        show_y: &dyn Fn(f64) -> f64,
+    ) {
         let Some(x) = self.x else { return };
         let dark = ui.visuals().dark_mode;
         let (bg, tc, _) = theme(dark);
@@ -1292,18 +1403,49 @@ impl Hover {
             return;
         }
         let font = FontId::proportional(11.5);
-        let head = painter.layout_no_wrap(format!("{x_name} = {}", fmt_unit(show(x), x_unit)).trim_end().to_string(), FontId::proportional(11.5), tc.gamma_multiply(0.8));
-        let gal: Vec<_> = self.rows.iter().take(12).map(|(n, _, y, u)| painter.layout_no_wrap(format!("{n}: {}", fmt_unit(show_y(*y), u)).trim_end().to_string(), font.clone(), tc)).collect();
-        let more = (self.rows.len() > 12).then(|| painter.layout_no_wrap(format!("+{} more", self.rows.len() - 12), FontId::proportional(super::theme::FONT_MIN), tc.gamma_multiply(0.75)));
+        let head = painter.layout_no_wrap(
+            format!("{x_name} = {}", fmt_unit(show(x), x_unit)).trim_end().to_string(),
+            FontId::proportional(11.5),
+            tc.gamma_multiply(0.8),
+        );
+        let gal: Vec<_> = self
+            .rows
+            .iter()
+            .take(12)
+            .map(|(n, _, y, u)| {
+                painter.layout_no_wrap(
+                    format!("{n}: {}", fmt_unit(show_y(*y), u)).trim_end().to_string(),
+                    font.clone(),
+                    tc,
+                )
+            })
+            .collect();
+        let more = (self.rows.len() > 12).then(|| {
+            painter.layout_no_wrap(
+                format!("+{} more", self.rows.len() - 12),
+                FontId::proportional(super::theme::FONT_MIN),
+                tc.gamma_multiply(0.75),
+            )
+        });
         let lh = gal.iter().map(|g| g.size().y).fold(0.0, f32::max).max(13.0) + 2.0;
-        let w = gal.iter().map(|g| g.size().x + 14.0).fold(head.size().x, f32::max).max(more.as_ref().map(|m| m.size().x).unwrap_or(0.0)) + 12.0;
+        let w = gal
+            .iter()
+            .map(|g| g.size().x + 14.0)
+            .fold(head.size().x, f32::max)
+            .max(more.as_ref().map(|m| m.size().x).unwrap_or(0.0))
+            + 12.0;
         let more_h = more.as_ref().map(|m| m.size().y + 2.0).unwrap_or(0.0);
         let h = head.size().y + lh * gal.len() as f32 + more_h + 12.0;
         let left = if px + 10.0 + w <= frame.right() { px + 10.0 } else { (px - 10.0 - w).max(frame.left() + 2.0) };
         let top = (frame.top() + 26.0).min(frame.bottom() - h - 2.0).max(frame.top() + 2.0);
         let r = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, h));
         painter.rect_filled(r, CornerRadius::same(super::theme::R_SM), super::theme::popover_fill(dark));
-        painter.rect_stroke(r, CornerRadius::same(super::theme::R_SM), Stroke::new(1.0, super::theme::popover_stroke(dark)), StrokeKind::Inside);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(super::theme::R_SM),
+            Stroke::new(1.0, super::theme::popover_stroke(dark)),
+            StrokeKind::Inside,
+        );
         let mut y = r.top() + 6.0;
         painter.galley(Pos2::new(r.left() + 6.0, y), head.clone(), tc);
         y += head.size().y + 2.0;
@@ -1499,7 +1641,14 @@ impl QSel {
     /// One component node of the tree: a collapsible header (click selects the component, the number of
     /// checked quantities is appended) with the check boxes of its non-zero quantities. Near-zero quantities
     /// are deferred to [`QSel::zero_section`]. Returns true when the header was clicked.
-    pub fn node(&mut self, ui: &mut egui::Ui, ci: usize, title: &str, selected: bool, qty: &dyn Fn() -> Vec<Qty>) -> bool {
+    pub fn node(
+        &mut self,
+        ui: &mut egui::Ui,
+        ci: usize,
+        title: &str,
+        selected: bool,
+        qty: &dyn Fn() -> Vec<Qty>,
+    ) -> bool {
         let qs = self.qty_cache.entry(ci).or_insert_with(qty).clone();
         let (zero, nonzero): (Vec<Qty>, Vec<Qty>) = qs.into_iter().partition(|q| q.near_zero);
         let has_zero = !zero.is_empty();
@@ -1519,12 +1668,19 @@ impl QSel {
         let mut clicked = false;
         let text = if n > 0 { format!("{title}  ({n})") } else { title.to_string() };
         st.show_header(ui, |ui| {
-            clicked = ui.selectable_label(selected, text).on_hover_text("Click to select; the arrow lists the quantities").clicked();
+            clicked = ui
+                .selectable_label(selected, text)
+                .on_hover_text("Click to select; the arrow lists the quantities")
+                .clicked();
         })
         .body(|ui| {
             for q in &nonzero {
                 let mut on = self.is_on(ci, &q.key);
-                let label = if q.unit.is_empty() || q.unit == "-" { q.name.clone() } else { format!("{} [{}]", q.name, q.unit) };
+                let label = if q.unit.is_empty() || q.unit == "-" {
+                    q.name.clone()
+                } else {
+                    format!("{} [{}]", q.name, q.unit)
+                };
                 if ui.checkbox(&mut on, label).changed() {
                     self.set(ci, &q.key, on);
                 }
@@ -1545,7 +1701,8 @@ impl QSel {
             return None;
         }
         let total: usize = items.iter().map(|(_, _, _, qs)| qs.len()).sum();
-        let nsel: usize = items.iter().map(|(ci, _, _, qs)| qs.iter().filter(|q| self.is_on(*ci, &q.key)).count()).sum();
+        let nsel: usize =
+            items.iter().map(|(ci, _, _, qs)| qs.iter().filter(|q| self.is_on(*ci, &q.key)).count()).sum();
         let hdr = if nsel > 0 { format!("Zero value  ({nsel}/{total})") } else { format!("Zero value  ({total})") };
         let mut picked = None;
         ui.add_space(4.0);
@@ -1556,19 +1713,30 @@ impl QSel {
                 for (ci, title, selected, qs) in &items {
                     let n = qs.iter().filter(|q| self.is_on(*ci, &q.key)).count();
                     let id = ui.make_persistent_id(("qnode_zero", *ci));
-                    let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, n > 0 || *selected);
+                    let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        n > 0 || *selected,
+                    );
                     if self.refocus {
                         st.set_open(*selected);
                     }
                     let mut clicked = false;
                     let text = if n > 0 { format!("{title}  ({n})") } else { title.clone() };
                     st.show_header(ui, |ui| {
-                        clicked = ui.selectable_label(*selected, text).on_hover_text("Click to select; all listed quantities are zero or within 1e-9 of zero").clicked();
+                        clicked = ui
+                            .selectable_label(*selected, text)
+                            .on_hover_text("Click to select; all listed quantities are zero or within 1e-9 of zero")
+                            .clicked();
                     })
                     .body(|ui| {
                         for q in qs {
                             let mut on = self.is_on(*ci, &q.key);
-                            let label = if q.unit.is_empty() || q.unit == "-" { q.name.clone() } else { format!("{} [{}]", q.name, q.unit) };
+                            let label = if q.unit.is_empty() || q.unit == "-" {
+                                q.name.clone()
+                            } else {
+                                format!("{} [{}]", q.name, q.unit)
+                            };
                             if ui.checkbox(&mut on, label).changed() {
                                 self.set(*ci, &q.key, on);
                             }
@@ -1604,7 +1772,10 @@ pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &s
         }
     }
     if units.is_empty() {
-        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        ui.label(
+            egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+                .weak(),
+        );
         return;
     }
     let ctx = ui.ctx().clone();
@@ -1618,11 +1789,26 @@ pub fn trace_plots(ui: &mut egui::Ui, salt: &str, traces: &[Trace], x: (&str, &s
         ui.horizontal(|ui| {
             for unit in &units {
                 let ys = UnitSel::get(&ctx, unit);
-                let resp = with_legend(ui, plot((salt, "trace", *unit, &xs.shown, &ys.shown)).width(w).height(h).link_axis(axis, [true, false])).show(ui, |pu| {
+                let resp = with_legend(
+                    ui,
+                    plot((salt, "trace", *unit, &xs.shown, &ys.shown))
+                        .width(w)
+                        .height(h)
+                        .link_axis(axis, [true, false]),
+                )
+                .show(ui, |pu| {
                     let mut hv = Hover::begin(pu, Some(axis));
                     for t in traces.iter().filter(|t| t.unit == *unit) {
                         let col = super::theme::adapt_for_theme(t.color, dark);
-                        hv.line(pu, t.label.clone(), col, 1.8, LineStyle::Solid, &ys.shown, ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))));
+                        hv.line(
+                            pu,
+                            t.label.clone(),
+                            col,
+                            1.8,
+                            LineStyle::Solid,
+                            &ys.shown,
+                            ys.xy(&xs, t.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1]))),
+                        );
                     }
                     hv
                 });
@@ -1654,7 +1840,10 @@ pub struct StatRow {
 /// Stacks vertically when the available width is below 580 pt.
 pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRow], h: f32) {
     if rows.is_empty() {
-        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        ui.label(
+            egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+                .weak(),
+        );
         return;
     }
     let ctx = ui.ctx().clone();
@@ -1669,33 +1858,36 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
     let stacked = avail_w < 580.0;
 
     let draw_table = |ui: &mut egui::Ui, max_h: f32| {
-        egui::ScrollArea::both().id_salt((salt, "static_table")).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new((salt, "static_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
-                ui.label(egui::RichText::new("quantity").strong());
-                for c in cols {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(*c).strong());
-                    });
-                }
-                ui.label(egui::RichText::new("unit").strong());
-                ui.end_row();
-                for r in rows {
-                    let ys = UnitSel::get(&ctx, &r.unit);
-                    let lbl_col = super::theme::adapt_text_for_theme(r.color, dark);
-                    ui.label(egui::RichText::new(&r.label).color(lbl_col));
-                    for ci in 0..cols.len() {
+        egui::ScrollArea::both().id_salt((salt, "static_table")).max_height(max_h).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                egui::Grid::new((salt, "static_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                    ui.label(egui::RichText::new("quantity").strong());
+                    for c in cols {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            match r.vals.get(ci) {
-                                Some(v) => ui.label(egui::RichText::new(fmt2(ys.v(*v))).monospace()),
-                                None => ui.label(egui::RichText::new("–").monospace().weak()),
-                            };
+                            ui.label(egui::RichText::new(*c).strong());
                         });
                     }
-                    ui.label(egui::RichText::new(&ys.shown).weak());
+                    ui.label(egui::RichText::new("unit").strong());
                     ui.end_row();
-                }
-            });
-        });
+                    for r in rows {
+                        let ys = UnitSel::get(&ctx, &r.unit);
+                        let lbl_col = super::theme::adapt_text_for_theme(r.color, dark);
+                        ui.label(egui::RichText::new(&r.label).color(lbl_col));
+                        for ci in 0..cols.len() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                match r.vals.get(ci) {
+                                    Some(v) => ui.label(egui::RichText::new(fmt2(ys.v(*v))).monospace()),
+                                    None => ui.label(egui::RichText::new("–").monospace().weak()),
+                                };
+                            });
+                        }
+                        ui.label(egui::RichText::new(&ys.shown).weak());
+                        ui.end_row();
+                    }
+                });
+            },
+        );
     };
 
     let draw_bars_panel = |ui: &mut egui::Ui, bar_h: f32| {
@@ -1713,7 +1905,12 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                         .iter()
                         .zip(&vals)
                         .enumerate()
-                        .map(|(j, (r, v))| Bar::new(j as f64, *v).name(&r.label).fill(super::theme::adapt_for_theme(r.color, dark)).width(0.6))
+                        .map(|(j, (r, v))| {
+                            Bar::new(j as f64, *v)
+                                .name(&r.label)
+                                .fill(super::theme::adapt_for_theme(r.color, dark))
+                                .width(0.6)
+                        })
                         .collect();
                     let n = items.len();
                     let resp = plot(("static_bars", salt, *unit, &ys.shown))
@@ -1722,7 +1919,16 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                         .x_axis_formatter(move |m, _| {
                             let i = m.value.round();
                             if (m.value - i).abs() < 1e-6 && i >= 0.0 {
-                                labels.get(i as usize).map(|l| if l.chars().count() > 14 { format!("{}…", l.chars().take(13).collect::<String>()) } else { l.clone() }).unwrap_or_default()
+                                labels
+                                    .get(i as usize)
+                                    .map(|l| {
+                                        if l.chars().count() > 14 {
+                                            format!("{}…", l.chars().take(13).collect::<String>())
+                                        } else {
+                                            l.clone()
+                                        }
+                                    })
+                                    .unwrap_or_default()
                             } else {
                                 String::new()
                             }
@@ -1742,7 +1948,13 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
                             tip(&ui.painter_at(frame), frame, p, &txt, dark);
                         }
                     }
-                    axis_chips(ui, &resp.response, &resp.transform, None, Some((cols.last().copied().unwrap_or(""), unit)));
+                    axis_chips(
+                        ui,
+                        &resp.response,
+                        &resp.transform,
+                        None,
+                        Some((cols.last().copied().unwrap_or(""), unit)),
+                    );
                 }
             });
         };
@@ -1820,7 +2032,10 @@ pub fn unwrapped_phase(z: &[[f64; 2]]) -> Vec<f64> {
 /// Bode plot with explicit `reset` flag (resets zoom/pan bounds on both stacked plots when `true`).
 pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f64>, h: f32, reset: bool) {
     if curves.is_empty() {
-        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        ui.label(
+            egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+                .weak(),
+        );
         return;
     }
     let ctx = ui.ctx().clone();
@@ -1835,7 +2050,11 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
     let now = now_f.map(lx);
     for part in 0..2 {
         let name = if part == 0 { "magnitude [dB]" } else { "phase [deg]" };
-        let mut base = plot((salt, "bode", part, &xs.shown)).height(hh).link_axis(axis, [true, false]).x_grid_spacer(log_marks).x_axis_formatter(move |m, _| fmt2(unf(m.value)));
+        let mut base = plot((salt, "bode", part, &xs.shown))
+            .height(hh)
+            .link_axis(axis, [true, false])
+            .x_grid_spacer(log_marks)
+            .x_axis_formatter(move |m, _| fmt2(unf(m.value)));
         if reset {
             base = base.reset();
         }
@@ -1844,7 +2063,16 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
             let mut hv = Hover::begin_scaled(pu, Some(cur), [false, true]);
             for (ci, c) in curves.iter().enumerate() {
                 let col = super::theme::adapt_for_theme(c.color, dark);
-                let pts: Vec<[f64; 2]> = c.f.iter().zip(&c.z).enumerate().filter(|(_, (f, _))| **f > 0.0).map(|(k, (f, z))| [lx(*f), if part == 0 { 20.0 * z[0].hypot(z[1]).max(1e-30).log10() } else { phase[ci][k] }]).filter(|p| p[1].is_finite()).collect();
+                let pts: Vec<[f64; 2]> =
+                    c.f.iter()
+                        .zip(&c.z)
+                        .enumerate()
+                        .filter(|(_, (f, _))| **f > 0.0)
+                        .map(|(k, (f, z))| {
+                            [lx(*f), if part == 0 { 20.0 * z[0].hypot(z[1]).max(1e-30).log10() } else { phase[ci][k] }]
+                        })
+                        .filter(|p| p[1].is_finite())
+                        .collect();
                 hv.line(pu, c.label.clone(), col, 1.8, LineStyle::Solid, if part == 0 { "dB" } else { "°" }, pts);
             }
             hv
@@ -1853,7 +2081,13 @@ pub fn bode_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Optio
             now_line(ui, &resp.transform, x, super::theme::cursor_now(dark));
         }
         resp.inner.paint_with(ui, &resp.transform, "f", &xs.shown, &unf, &|y| y);
-        axis_chips(ui, &resp.response, &resp.transform, if part == 1 { Some(("frequency", "Hz")) } else { None }, Some((name, "")));
+        axis_chips(
+            ui,
+            &resp.response,
+            &resp.transform,
+            if part == 1 { Some(("frequency", "Hz")) } else { None },
+            Some((name, "")),
+        );
     }
 }
 
@@ -1865,10 +2099,21 @@ pub fn bode(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], now_f: Option<f
 }
 
 /// Nyquist plot with explicit `reset` flag (resets zoom/pan bounds when `true`).
-#[allow(clippy::too_many_arguments)]
-pub fn nyquist_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &str, now_f: Option<f64>, w: f32, h: f32, reset: bool) {
+pub fn nyquist_ex(
+    ui: &mut egui::Ui,
+    salt: &str,
+    curves: &[FreqCurve],
+    unit: &str,
+    now_f: Option<f64>,
+    w: f32,
+    h: f32,
+    reset: bool,
+) {
     if curves.is_empty() {
-        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        ui.label(
+            egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+                .weak(),
+        );
         return;
     }
     let ctx = ui.ctx().clone();
@@ -1886,14 +2131,36 @@ pub fn nyquist_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &st
         for (c, d) in curves.iter().zip(&data) {
             let col = super::theme::adapt_for_theme(c.color, dark);
             pu.line(Line::new(c.label.clone(), PlotPoints::from(d.clone())).color(col).width(1.8));
-            pu.line(Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>())).color(col.gamma_multiply(0.45)).style(LineStyle::dashed_dense()).allow_hover(false));
+            pu.line(
+                Line::new("", PlotPoints::from(d.iter().map(|p| [p[0], -p[1]]).collect::<Vec<_>>()))
+                    .color(col.gamma_multiply(0.45))
+                    .style(LineStyle::dashed_dense())
+                    .allow_hover(false),
+            );
             if let Some(f) = now_f
-                && let Some(k) = c.f.iter().enumerate().min_by(|a, b| (a.1 - f).abs().partial_cmp(&(b.1 - f).abs()).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0) {
-                    pu.points(Points::new("", PlotPoints::from(vec![d[k]])).color(col).radius(4.5).filled(true).allow_hover(false));
-                }
+                && let Some(k) = c
+                    .f
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| (a.1 - f).abs().partial_cmp(&(b.1 - f).abs()).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|x| x.0)
+            {
+                pu.points(
+                    Points::new("", PlotPoints::from(vec![d[k]]))
+                        .color(col)
+                        .radius(4.5)
+                        .filled(true)
+                        .allow_hover(false),
+                );
+            }
         }
         if unit.is_empty() {
-            pu.points(Points::new("−1 + j0", PlotPoints::from(vec![[-1.0, 0.0]])).color(super::theme::error(dark)).shape(egui_plot::MarkerShape::Cross).radius(6.0));
+            pu.points(
+                Points::new("−1 + j0", PlotPoints::from(vec![[-1.0, 0.0]]))
+                    .color(super::theme::error(dark))
+                    .shape(egui_plot::MarkerShape::Cross)
+                    .radius(6.0),
+            );
         }
     });
     let tr = &resp.transform;
@@ -1919,7 +2186,17 @@ pub fn nyquist_ex(ui: &mut egui::Ui, salt: &str, curves: &[FreqCurve], unit: &st
             let re_txt = fmt_unit(q[0], &ys.shown);
             let im_txt = fmt_unit(q[1], &ys.shown);
             let mag_txt = fmt_unit(mag, &ys.shown);
-            tip(&painter, *tr.frame(), p, &format!("{}\nf = {f_txt}\nRe = {re_txt}\nIm = {im_txt}\n|z| = {mag_txt}  ∠ {}°", c.label, fmt2(q[1].atan2(q[0]).to_degrees())), dark);
+            tip(
+                &painter,
+                *tr.frame(),
+                p,
+                &format!(
+                    "{}\nf = {f_txt}\nRe = {re_txt}\nIm = {im_txt}\n|z| = {mag_txt}  ∠ {}°",
+                    c.label,
+                    fmt2(q[1].atan2(q[0]).to_degrees())
+                ),
+                dark,
+            );
         }
     }
     axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
@@ -1963,7 +2240,12 @@ pub fn phasor_diagram(ui: &mut egui::Ui, h: f32, items: &[Phasor], theta: Option
     ui.horizontal_top(|ui| {
         let (resp, p) = ui.allocate_painter(Vec2::splat(h), egui::Sense::hover());
         p.rect_filled(resp.rect, super::theme::R_SM, bg);
-        p.rect_stroke(resp.rect, super::theme::R_SM, Stroke::new(1.0, super::theme::border_subtle(dark)), StrokeKind::Inside);
+        p.rect_stroke(
+            resp.rect,
+            super::theme::R_SM,
+            Stroke::new(1.0, super::theme::border_subtle(dark)),
+            StrokeKind::Inside,
+        );
         let c = resp.rect.center();
         let rad = (0.5 * h - 14.0).max(16.0);
         p.circle_stroke(c, rad, Stroke::new(1.0, wall.gamma_multiply(0.5)));
@@ -2042,7 +2324,15 @@ pub fn phasor_diagram(ui: &mut egui::Ui, h: f32, items: &[Phasor], theta: Option
                         let ys = UnitSel::get(&ctx, &it.unit);
                         let z_disp = [(it.z[0] * ys.a) as f32, (it.z[1] * ys.a) as f32];
                         let col = super::theme::adapt_text_for_theme(it.color, dark);
-                        ui.label(egui::RichText::new(format!("{}  {}: {}", it.tag, it.label, phasor_text(z_disp, &ys.shown))).color(col));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  {}: {}",
+                                it.tag,
+                                it.label,
+                                phasor_text(z_disp, &ys.shown)
+                            ))
+                            .color(col),
+                        );
                     }
                 });
             });
@@ -2147,7 +2437,16 @@ pub fn fundamental(t: &[f64], y: &[f64]) -> Option<f64> {
     // Hann-windowed spectrum
     let hann: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos()).collect();
     let vw: Vec<f64> = v.iter().zip(&hann).map(|(a, b)| a * b).collect();
-    let mags: Vec<f64> = (0..n / 2).map(|k| if k == 0 { 0.0 } else { let c = dft_c(&vw, 0.0, 1.0, k as f64 / n as f64); c[0].hypot(c[1]) }).collect();
+    let mags: Vec<f64> = (0..n / 2)
+        .map(|k| {
+            if k == 0 {
+                0.0
+            } else {
+                let c = dft_c(&vw, 0.0, 1.0, k as f64 / n as f64);
+                c[0].hypot(c[1])
+            }
+        })
+        .collect();
     let (k, peak) = mags.iter().enumerate().skip(2).fold((0, 0.0), |b, (k, m)| if *m > b.1 { (k, *m) } else { b });
     // amplitude of the peak (Hann gain 1/2) against the AC content
     if k < 2 || peak * 2.0 / std::f64::consts::SQRT_2 < 0.1 * ac {
@@ -2214,7 +2513,8 @@ pub fn ee_stats(t: &[f64], y: &[f64], f_hint: Option<f64>) -> Option<EeStats> {
         }
     }
     if !lo.is_finite() {
-        (lo, hi) = (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+        (lo, hi) =
+            (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
     }
     let mut st = EeStats { mean, rms, min: lo, max: hi, ..Default::default() };
     if let (Some(f), Some(np)) = (f0, np) {
@@ -2260,7 +2560,10 @@ pub struct EeRow {
 /// (frequency, amplitude, phase against the cosine at t = 0) and THD of every row, in the displayed units.
 pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
     if rows.is_empty() {
-        ui.label(egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).").weak());
+        ui.label(
+            egui::RichText::new("Check quantities in the tree on the left (click a component, tick its quantities).")
+                .weak(),
+        );
         return;
     }
     let ctx = ui.ctx().clone();
@@ -2286,7 +2589,14 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
                 let ys = UnitSel::get(&ctx, &r.unit);
                 let u = if ys.shown.is_empty() || ys.shown == "-" { String::new() } else { format!(" {}", ys.shown) };
                 let col = super::theme::adapt_text_for_theme(r.color, dark);
-                ui.label(egui::RichText::new(format!("{}{}", r.label, if u.is_empty() { String::new() } else { format!(" [{}]", ys.shown) })).color(col));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}{}",
+                        r.label,
+                        if u.is_empty() { String::new() } else { format!(" [{}]", ys.shown) }
+                    ))
+                    .color(col),
+                );
                 let Some(s) = &r.st else {
                     for _ in 0..9 {
                         num_cell(ui, "–".into());
@@ -2297,11 +2607,8 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
                 // an offset unit (°C) shifts mean and extremes; total RMS is sqrt(mean_shown^2 + (a * ac_rms)^2)
                 let d = |x: f64| fmt2(ys.a * x);
                 let ac_rms = s.ac_rms();
-                let rms_shown = if ys.b != 0.0 {
-                    (ys.v(s.mean).powi(2) + (ys.a * ac_rms).powi(2)).sqrt()
-                } else {
-                    ys.a * s.rms
-                };
+                let rms_shown =
+                    if ys.b != 0.0 { (ys.v(s.mean).powi(2) + (ys.a * ac_rms).powi(2)).sqrt() } else { ys.a * s.rms };
                 num_cell(ui, fmt2(ys.v(s.mean)));
                 num_cell(ui, fmt2(rms_shown));
                 num_cell(ui, fmt2(ys.a * ac_rms));
@@ -2409,7 +2716,8 @@ pub fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, accent:
     if let Some(c) = accent {
         let strip_col = super::theme::adapt_for_theme(c, dark);
         let r = inner.response.rect;
-        let strip = Rect::from_min_max(Pos2::new(r.left() + 1.0, r.top() + 4.0), Pos2::new(r.left() + 3.5, r.bottom() - 4.0));
+        let strip =
+            Rect::from_min_max(Pos2::new(r.left() + 1.0, r.top() + 4.0), Pos2::new(r.left() + 3.5, r.bottom() - 4.0));
         ui.painter().rect_filled(strip, CornerRadius::same(1), strip_col);
     }
 }
@@ -2422,32 +2730,33 @@ pub fn search_box(ui: &mut egui::Ui, id: egui::Id, query: &mut String, hint: &st
     let active = !query.is_empty();
     let icon_col = if active { super::theme::accent(dark) } else { ui.visuals().weak_text_color() };
     let row_h = ui.spacing().interact_size.y.max(22.0);
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        icons::show(ui, ui::SEARCH, 14.0, icon_col);
-        let avail = ui.available_width();
-        let reserve = if active { 26.0 } else { 0.0 } + if match_label.is_some() { 56.0 } else { 0.0 };
-        let resp = ui.add(
-            egui::TextEdit::singleline(query)
-                .id(id)
-                .hint_text(hint)
-                .desired_width((avail - reserve).max(80.0)),
-        );
-        if resp.changed() {
-            changed = true;
-        }
-        if resp.has_focus() && active && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            query.clear();
-            changed = true;
-        }
-        if let Some(ml) = match_label {
-            ui.label(egui::RichText::new(ml).small().weak());
-        }
-        if active && icons::tool_button(ui, ui::CLOSE, 13.0, "Clear search (Esc)").clicked() {
-            query.clear();
-            changed = true;
-        }
-    });
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            icons::show(ui, ui::SEARCH, 14.0, icon_col);
+            let avail = ui.available_width();
+            let reserve = if active { 26.0 } else { 0.0 } + if match_label.is_some() { 56.0 } else { 0.0 };
+            let resp = ui.add(
+                egui::TextEdit::singleline(query).id(id).hint_text(hint).desired_width((avail - reserve).max(80.0)),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+            if resp.has_focus() && active && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                query.clear();
+                changed = true;
+            }
+            if let Some(ml) = match_label {
+                ui.label(egui::RichText::new(ml).small().weak());
+            }
+            if active && icons::tool_button(ui, ui::CLOSE, 13.0, "Clear search (Esc)").clicked() {
+                query.clear();
+                changed = true;
+            }
+        },
+    );
     changed
 }
 
@@ -2506,10 +2815,7 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
 
         let play_icon = if *st.playing { ui::PAUSE } else { ui::PLAY };
         let play_tip = if *st.playing { "Pause playback (Space)" } else { "Play animation (Space)" };
-        if ui
-            .add_enabled(st.n_frames > 1, egui::Button::new(icons::atom(play_icon)))
-            .on_hover_text(play_tip)
-            .clicked()
+        if ui.add_enabled(st.n_frames > 1, egui::Button::new(icons::atom(play_icon))).on_hover_text(play_tip).clicked()
         {
             if !*st.playing && *st.frame >= last && !*st.looping {
                 *st.frame = 0;

@@ -8,12 +8,14 @@ use crate::mcp::{bridge::Auto, server, setup};
 use std::sync::Arc;
 
 pub fn main() {
-    crate::platform::init();   // first: bundled libraries on the search path (Windows)
-    wbm::sparse::init_runtime();   // before MKL loads: Intel OpenMP busy-wait
+    crate::platform::init(); // first: bundled libraries on the search path (Windows)
+    wbm::sparse::init_runtime(); // before MKL loads: Intel OpenMP busy-wait
     crate::platform::preload();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --compact         expose core tools with compact schemas + omp_help/omp_call (fits <16 KB eager MCP budgets)\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_MCP_COMPACT, OMP_CONFIG_DIR");
+        println!(
+            "omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --compact         expose core tools with compact schemas + omp_help/omp_call (fits <16 KB eager MCP budgets)\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_MCP_COMPACT, OMP_CONFIG_DIR"
+        );
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -38,11 +40,13 @@ pub fn main() {
     let backend = Arc::new(Auto::new(headless, explicit));
     // started for the app's built-in assistant: end with the app, even when the agent between them outlives it
     #[cfg(unix)]
-    if let Some(app) = std::env::var("OMP_APP_PID").ok().and_then(|v| v.parse::<libc::pid_t>().ok()).filter(|p| *p > 1) {
+    if let Some(app) = std::env::var("OMP_APP_PID").ok().and_then(|v| v.parse::<libc::pid_t>().ok()).filter(|p| *p > 1)
+    {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let gone = unsafe { libc::kill(app, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                let gone = unsafe { libc::kill(app, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
                 if gone {
                     eprintln!("omp-mcp: the app (pid {app}) has ended; exiting");
                     std::process::exit(0);
@@ -50,7 +54,11 @@ pub fn main() {
             }
         });
     }
-    eprintln!("omp-mcp {}: serving MCP on stdio ({})", crate::VERSION, if headless { "headless" } else { "the running app when available" });
+    eprintln!(
+        "omp-mcp {}: serving MCP on stdio ({})",
+        crate::VERSION,
+        if headless { "headless" } else { "the running app when available" }
+    );
     let stdin = std::io::stdin();
     if let Err(e) = server::serve_with_compact(backend, stdin.lock(), std::io::stdout(), compact) {
         eprintln!("omp-mcp: {e}");

@@ -1,0 +1,2 @@
+# Workspace clippy settings (lint levels live in [workspace.lints.clippy] in Cargo.toml).
+msrv = "1.100.0"

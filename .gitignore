@@ -48,6 +48,7 @@ todo_*.md
 /SESSION_SUMMARY*.md
 TEST_OUTPUT/*
 lbm/tests/reference/*
+debugging_models/*
 
 ### Design notes, prototypes and upstream issue drafts (kept local) ###
 /docs/

@@ -2858,7 +2858,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "pollster 1.0.3",
+ "pollster",
  "profiling",
  "raw-window-handle",
  "send_wrapper",
@@ -4798,7 +4798,7 @@ dependencies = [
  "cudarc",
  "half",
  "objc2-metal 0.3.2",
- "pollster 0.4.0",
+ "pollster",
  "wgpu",
  "wgpu-hal",
 ]
@@ -5091,7 +5091,7 @@ dependencies = [
  "cubecl",
  "cudarc",
  "objc2-metal 0.3.2",
- "pollster 0.4.0",
+ "pollster",
  "rayon",
  "serde",
  "serde_json",
@@ -5935,14 +5935,18 @@ dependencies = [
  "omp-core",
  "omp-demos",
  "omp-render",
- "pollster 0.4.0",
+ "pollster",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
+ "rand_distr",
  "rayon",
  "rfd",
+ "roxmltree",
+ "semver",
  "serde",
  "serde_json",
  "solidcraft-embed",
+ "tungstenite",
  "ureq",
  "wbm",
  "wgpu",
@@ -6017,6 +6021,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-gpu"
+version = "0.6.3"
+dependencies = [
+ "lbm",
+ "mpm",
+ "vbd",
+]
+
+[[package]]
 name = "omp-render"
 version = "0.6.3"
 dependencies = [
@@ -6031,7 +6044,7 @@ dependencies = [
  "obvhs",
  "omp-cad",
  "omp-core",
- "pollster 0.4.0",
+ "pollster",
  "rayon",
  "serde",
  "serde_json",
@@ -6045,6 +6058,9 @@ dependencies = [
 [[package]]
 name = "omp-shim"
 version = "0.6.3"
+dependencies = [
+ "embed-resource",
+]
 
 [[package]]
 name = "omp-web"
@@ -6708,12 +6724,6 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "pollster"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "pollster"
@@ -7404,7 +7414,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
  "percent-encoding",
- "pollster 1.0.3",
+ "pollster",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -10369,7 +10379,7 @@ dependencies = [
  "cubecl",
  "cudarc",
  "objc2-metal 0.3.2",
- "pollster 0.4.0",
+ "pollster",
  "rayon",
  "serde",
  "serde_json",

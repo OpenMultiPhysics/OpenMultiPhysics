@@ -23,7 +23,7 @@ from the exact libraries it ships (licenses/bundled/), the licenses of all Rust 
   mechanisms are named in the mechanism files. https://cantera.org
   Cite: D. G. Goodwin, H. K. Moffat, I. Schoegl, R. L. Speth, B. W. Weber, "Cantera: An
   object-oriented software toolkit for chemical kinetics, thermodynamics, and transport processes".
-* CoolProp — coefficient data of the real-fluid property library (`omp/src/fluids/data.rs`, generated
+* CoolProp — coefficient data of the real-fluid property library (`omp-core/src/fluids/data.rs`, generated
   from CoolProp's `dev/fluids`, `dev/incompressible_liquids` and `dev/mixtures` (binary interaction
   parameters and departure functions) JSON files). The code implements the published equations of
   state in Rust; only the coefficients come from CoolProp's JSON fluid files (MIT License), and no
@@ -37,8 +37,8 @@ from the exact libraries it ships (licenses/bundled/), the licenses of all Rust 
   Apache-2.0) on `wgpu` (Vulkan, Metal, DirectX 12; MIT OR Apache-2.0) and optional CUDA via
   `cudarc` (MIT OR Apache-2.0). Exact crate versions and license texts are listed in
   licenses/rust/RUST_CRATES.txt.
-* `wgpu` in `omp` — the GPU sparse matrix-vector product and Krylov solvers of the continuum PDE toolkit
-  (`omp/src/pde/gpu/`) run WGSL compute kernels through `wgpu` (https://github.com/gfx-rs/wgpu, MIT OR
+* `wgpu` in `omp-render` — the GPU sparse matrix-vector product and Krylov solvers of the continuum PDE toolkit
+  (`omp-render/src/pde_gpu/`, policy in `omp-core/src/pde/gpu/`) run WGSL compute kernels through `wgpu` (https://github.com/gfx-rs/wgpu, MIT OR
   Apache-2.0, with its shader translator `naga`, MIT OR Apache-2.0) on Vulkan, Metal or DirectX 12, and
   block on device initialisation with `pollster` (Apache-2.0 OR MIT). The GPU drivers and graphics
   libraries are loaded from the user's system at run time and are not bundled.
@@ -179,7 +179,7 @@ Libraries that OpenCASCADE depends on (present as far as the platform's OpenCASC
 * Intel Open Image Denoise (optional offline denoiser of the 3D renderer) — Copyright (c) Intel
   Corporation. Apache License 2.0. It is not part of the default package: `omp-cli oidn-install`
   downloads the unmodified release archive of https://github.com/RenderKit/oidn (version and SHA-256
-  checksum fixed in `omp/src/render/oidn.rs`) into the user's settings folder, together with its
+  checksum fixed in `omp-render/src/oidn.rs`) into the user's settings folder, together with its
   license and its third-party notices (third-party-programs*.txt: oneTBB under Apache License 2.0
   and other components under BSD-style licenses or the Apache License 2.0 with LLVM exceptions;
   copied to `oidn/<version>/licenses/`), and the application loads it at run time. A package that bundles it holds the same texts in licenses/oidn/. The libraries are
@@ -198,7 +198,7 @@ Apache License 2.0), among them egui / eframe, egui_plot, rfd, serde, serde_json
 (MIT License — used for sparse linear algebra in circuit MNA and magnetics FEM/MMNA), flate2,
 num-complex (MIT License — used for complex AC and time-harmonic phasor solvers), ureq, CubeCL,
 wgpu and cudarc.
-The 3D renderer (`omp/src/render/`) additionally uses `obvhs` (MIT License or Apache License 2.0; BVH
+The 3D renderer (`omp-render/src/`) additionally uses `obvhs` (MIT License or Apache License 2.0; BVH
 construction for the path tracer, https://github.com/DGriffin91/obvhs) and `exr` (BSD 3-Clause License;
 OpenEXR image files with layers for the rendered albedo, normal, depth and field-value passes,
 Copyright (c) Contributors to the OpenEXR Project and the exrs Project; https://github.com/johannesvollmer/exrs;
@@ -206,7 +206,7 @@ OpenEXR is a trademark and file format of the Academy Software Foundation, and t
 affiliated with it). The renderer's shader buffers use `bytemuck` (Zlib License, Apache License 2.0 or
 MIT License), and its colors and 2D points the egui crates `ecolor` and `emath` (MIT License or Apache
 License 2.0).
-User-code plugins (`omp/src/usercode/`) run in `wasmi` (MIT License or Apache License 2.0), a pure-Rust
+User-code plugins (`omp-core/src/usercode/`) run in `wasmi` (MIT License or Apache License 2.0), a pure-Rust
 WebAssembly interpreter; its WebAssembly parser and text-format crates (`wasmparser`, `wat`, `wast`) are
 Apache License 2.0 with LLVM exceptions, or Apache License 2.0, or MIT License. The plugins themselves
 (`.wasm`, `.wat` or native libraries) are the user's own code and carry the user's license.
@@ -246,7 +246,7 @@ GCC runtime exception listed under "Math libraries and runtimes":
 * All built-in power semiconductor (`el_mosfet`, `el_igbt`, `el_diode`), logic/analog MOSFET
   (`el_nmos`, `el_pmos`), BJT (`el_npn`, `el_pnp`), and magnetic core / permanent-magnet presets are
   generic values from open sources, cited in the code. Built-in material, magnetic-curve and device presets are generic class-level values rounded from textbook and open-literature sources (each preset cites its source in the code); soft-magnetic B-H curves are analytic Fröhlich–Kennelly-type fits, the BK7-type Sellmeier coefficients come from refractiveindex.info (CC0), and none is a reproduction of a manufacturer datasheet or catalog table.
-* The `omp-device/v1` semiconductor JSON import schema (`omp/src/circuit/devices.rs`) is an open
+* The `omp-device/v1` semiconductor JSON import schema (`omp-core/src/circuit/devices.rs`) is an open
   schema under MIT OR Apache-2.0.
 * `scripts/import_tdb.py` is an optional, unbundled standalone user utility using only the Python
   standard library; it is not linked into or shipped inside `omp` binaries, imports no
@@ -272,24 +272,24 @@ Emoji (SIL Open Font License 1.1), Hack (MIT and Bitstream Vera licenses) and em
 
 Texts in licenses/graphics/.
 
-* Minimal AgX view transform (`omp/src/render/pt.rs`, `omp/src/render/shaders/denoise_final.wgsl`) — fit
+* Minimal AgX view transform (`omp-render/src/pt.rs`, `omp-render/src/shaders/denoise_final.wgsl`) — fit
   of Troy Sobotka's AgX by Benjamin Wrensch, "Minimal AgX". MIT License. Copyright (c) 2024 Missing
   Deadlines (Benjamin Wrensch). The inset / outset matrices, EV bounds and the sixth-order contrast
   polynomial are from it (licenses/graphics/MIT-minimal-agx.txt).
 * Ray Tracing Gems, chapter 6, "A Fast and Robust Method for Avoiding Self-Intersection" (C. Wächter and
-  N. Binder, 2019) — the integer-ulp ray offset in `omp/src/render/shaders/pt_geom.wgsl`. Sample code under
+  N. Binder, 2019) — the integer-ulp ray offset in `omp-render/src/shaders/pt_geom.wgsl`. Sample code under
   the MIT License, Copyright (c) 2019 NVIDIA Corporation (licenses/graphics/MIT-ray-tracing-gems.txt).
-* Turbo colormap (`omp/src/render/geom/mod.rs`, `omp/src/gltf_export.rs`, `wbm/src/render.rs`) —
+* Turbo colormap (`omp-render/src/geom/mod.rs`, `omp-core/src/io/gltf_export.rs`, `wbm/src/render.rs`) —
   polynomial approximation and sample colors by Anton Mikhailov, Google AI Blog 2019. Apache License
   2.0, Copyright 2019 Google LLC (LICENSE-APACHE; licenses/graphics/Apache-2.0-notices.txt).
-* Viridis and Plasma colormaps (`omp/src/gltf_export.rs`, `wbm/src/render.rs`) — Stefan van der Walt and
+* Viridis and Plasma colormaps (`omp-core/src/io/gltf_export.rs`, `wbm/src/render.rs`) — Stefan van der Walt and
   Nathaniel Smith (matplotlib, 2015). CC0 1.0 (licenses/graphics/CC0-1.0-notice.txt). The Cool-Warm
   diverging map follows K. Moreland, "Diverging Color Maps for Scientific Visualization", ISVC 2009.
 * ColorBrewer RdBu diverging ramp (`wbm/src/render.rs`) — Cynthia A. Brewer and Mark Harrower, The
   Pennsylvania State University, https://colorbrewer2.org. Apache License 2.0
   (LICENSE-APACHE; licenses/graphics/Apache-2.0-notices.txt).
 
-Data provenance: Psychoacoustics: Zwicker loudness tables (`omp/src/psychoacoustics.rs`) from E. Zwicker,
+Data provenance: Psychoacoustics: Zwicker loudness tables (`omp-core/src/acoustics/psychoacoustics.rs`) from E. Zwicker,
 H. Fastl, U. Widmann, K. Kurakata, S. Kuwano, S. Namba, J. Acoust. Soc. Jpn. (E) 12(1), 39-42 (1991),
 doi:10.1250/ast.12.39. Numeric constants only.
 

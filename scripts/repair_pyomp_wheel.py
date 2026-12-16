@@ -14,7 +14,7 @@ OpenCASCADE: they refuse or rename the libraries that oneMKL and Cantera load by
   pyomp/data/    Chrono data (vehicle/, colormaps/) and the Cantera mechanism files (cantera/)
   <dist-info>/licenses/   the license texts of everything above, as in the package root: LICENSE-MIT, LICENSE-APACHE,
                  THIRD_PARTY_NOTICES.md, licenses/ (with INVENTORY.txt); every file is a `License-File` of the metadata.
-                 `Model.export_fmu` finds this folder (omp/src/fmu_export.rs, find_license_root) and packs it into FMUs
+                 `Model.export_fmu` finds this folder (omp-core/src/fmu_export.rs, find_license_root) and packs it into FMUs
 
 and the module is made to look only there:
 
@@ -42,8 +42,8 @@ import zipfile
 from pathlib import Path
 
 LIB_RE = re.compile(r"(\.dll$|\.dylib$|\.so$|\.so\.)", re.I)
-# folders of lib/ that hold helper programs, not libraries
-NOT_LIBS = {"lbm", "ffmpeg"}
+# folders of lib/ that hold helper programs, runtime-loaded extras, or shaders rather than linked libraries
+NOT_LIBS = {"lbm", "mpm", "vbd", "gpu", "ffmpeg", "oidn", "share"}
 # Linux libraries that collide with the host Python process's system OpenSSL 3.0 (loaded by stdlib ssl/hashlib):
 # conda-forge's libcurl.so.4 (from HDF5's unused ROS3 VFD) requires OPENSSL_3.2.0 and libssl.so.3 requires
 # OPENSSL_3.3.0; skipping all three lets libhdf5 resolve against the host OS's libcurl/OpenSSL 3 cleanly.
@@ -115,6 +115,21 @@ def copy_data(package: Path, dest: Path) -> list:
             shutil.copytree(src, dest / sub, dirs_exist_ok=True)
             got.append(sub)
     return got
+
+
+def copy_sensor_shaders(package: Path, dest: Path) -> int:
+    """Copies Chrono::Sensor Vulkan SPIR-V shaders (.spv) when present in the package."""
+    src = package / "lib" / "share" / "chrono_sensor" / "shaders" / "vulkan"
+    if not src.is_dir():
+        return 0
+    spvs = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() == ".spv")
+    if not spvs:
+        return 0
+    out_dir = dest / "chrono_sensor" / "shaders" / "vulkan"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for p in spvs:
+        shutil.copyfile(p, out_dir / p.name)
+    return len(spvs)
 
 
 LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "LICENSE-chrono", "THIRD_PARTY_NOTICES.md")
@@ -230,7 +245,8 @@ def main():
             sys.exit(f"error: expected one pyomp/_native module in {a.wheel}, found {natives}")
         n = copy_libs(a.package, root / "pyomp" / "libs", natives[0], system)
         data = copy_data(a.package, root / "pyomp" / "data")
-        print(f"== {n} libraries, data: {', '.join(data) or 'none'}")
+        n_spv = copy_sensor_shaders(a.package, root / "pyomp" / "share")
+        print(f"== {n} libraries, data: {', '.join(data) or 'none'}" + (f", {n_spv} sensor shaders" if n_spv else ""))
         if n == 0:
             sys.exit("error: the package has no libraries")
         for need in ("omp_chrono", "omp_cantera"):

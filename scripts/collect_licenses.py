@@ -36,7 +36,7 @@ CHRONO_ANY = r"(lib)?chrono"
 # lower-case file name -> folders of licenses/ that cover it (first match wins)
 KNOWN = [
     (r"(lib)?omp_(chrono|cantera|fmu)\.", []),  # OpenMultiPhysics itself
-    (r"omp-lbm(\.exe)?$", []),  # OpenMultiPhysics itself (Rust crates in licenses/rust/)
+    (r"omp-(gpu|lbm|mpm|vbd)(\.exe)?$", []),  # OpenMultiPhysics itself (Rust crates in licenses/rust/)
     (r"ffmpeg(\.exe)?$", ["ffmpeg"]),  # stand-alone LGPL ffmpeg of lib/ffmpeg (MP4 export)
     # Project Chrono: one entry per audited module. An unknown libChrono* / libChronoModels* file is an error (see
     # CHRONO_ANY below), so a new module is added here only after its dependencies have been checked.
@@ -74,6 +74,8 @@ KNOWN = [
     (r"(lib)?png", ["libpng"]),
     (r"(lib)?brotli", ["brotli"]),
     (r"(vcruntime|msvcp|concrt|vcomp|vccorlib)", ["msvc-runtime"]),
+    (r"(dxcompiler|dxil)\.dll$", ["dxc"]),  # Microsoft DirectX Shader Compiler (DX12 SM 6.5+ on Windows)
+    (r".*\.spv$", ["chrono"]),  # Chrono::Sensor compiled Vulkan SPIR-V shaders
     (r"libomp[.-]", ["llvm-openmp"]),
     (r"lib(stdc\+\+|gcc_s|gomp|gfortran|quadmath|atomic)", ["gcc-runtime"]),
 ]
@@ -355,9 +357,9 @@ def vendored_license_files(crate_dir):
     return [os.path.join(STATIC, folder, n) for n in names if os.path.isfile(os.path.join(STATIC, folder, n))]
 
 
-# workspace crates whose normal dependencies end up in what a package ships: the executables (omp, lbm), the FMU runtime
-# library (omp-fmu, lib/fmu) and the Python extension (pyomp, the wheel)
-SHIPPED_ROOTS = ("omp", "lbm", "omp-fmu", "pyomp")
+# workspace crates whose normal dependencies end up in what a package ships: the executables (omp, omp-gpu, lbm,
+# mpm, vbd), the FMU runtime library (omp-fmu, lib/fmu) and the Python extension (pyomp, the wheel)
+SHIPPED_ROOTS = ("omp", "omp-gpu", "lbm", "mpm", "vbd", "omp-fmu", "pyomp")
 # every root there is, for the license gate of --rust-only: also the browser portal omp-web (CI artifact, not in packages)
 ALL_ROOTS = SHIPPED_ROOTS + ("omp-web",)
 

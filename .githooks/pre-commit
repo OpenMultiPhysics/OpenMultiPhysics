@@ -50,19 +50,27 @@ while IFS= read -r f; do
   esac
 done <<< "$STAGED"
 
-# 3. Check that new top-level demo files are registered in omp/src/demos/mod.rs
-DEMOS_MOD="omp/src/demos/mod.rs"
-if [ -f "$DEMOS_MOD" ]; then
+# 3. Check that new demo files under omp-demos/src/<domain>/ are registered in <domain>/mod.rs
+DEMOS_LIB="omp-demos/src/lib.rs"
+if [ -f "$DEMOS_LIB" ]; then
   while IFS= read -r f; do
     case "$f" in
-      omp/src/demos/*.rs)
+      omp-demos/src/expected/*)
+        continue
+        ;;
+      omp-demos/src/*/*.rs)
         base="$(basename "$f" .rs)"
         if [ "$base" = "mod" ]; then
           continue
         fi
-        if ! grep -Eq "(^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+${base};|^[[:space:]]*${base}[[:space:]]*:)" "$DEMOS_MOD"; then
-          echo "error: $f is not registered in $DEMOS_MOD" >&2
-          echo "  fix: add an entry for \`${base}\` inside \`demos! { ... }\` in $DEMOS_MOD" >&2
+        domain_dir="$(dirname "$f")"
+        domain_mod="$domain_dir/mod.rs"
+        if [ ! -f "$domain_mod" ]; then
+          echo "error: $f has no domain registry $domain_mod" >&2
+          FAILED=1
+        elif ! grep -Eq "(^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?mod[[:space:]]+${base};|^[[:space:]]*(@[[:space:]]*[A-Za-z0-9_]+[[:space:]]*::[[:space:]]*)?${base}[[:space:]]*:)" "$domain_mod"; then
+          echo "error: $f is not registered in $domain_mod" >&2
+          echo "  fix: add an entry for \`${base}\` inside \`crate::demo_group! { ... }\` in $domain_mod" >&2
           FAILED=1
         fi
         ;;

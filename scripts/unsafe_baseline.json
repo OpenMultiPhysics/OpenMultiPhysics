@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "allowlist": {
+    "omp-core/src/bearing/law.rs": "ffi",
+    "omp-core/src/cfd/helper.rs": "gpu_ipc",
+    "omp-core/src/chem/mod.rs": "ffi",
+    "omp-core/src/chem/reactor.rs": "temp_cancel_ptr",
+    "omp-core/src/chrono.rs": "ffi",
+    "omp-core/src/fe/mod.rs": "temp_cancel_ptr",
+    "omp-core/src/fmu_import.rs": "ffi",
+    "omp-core/src/gas/cantera.rs": "ffi",
+    "omp-core/src/gas/nozzle_fv/mod.rs": "os_platform",
+    "omp-core/src/gas/nozzle_fv/solver.rs": "perf_concurrency",
+    "omp-core/src/opt/onnx_npu.rs": "ffi",
+    "omp-core/src/pde/accel.rs": "ffi",
+    "omp-core/src/pde/gpu/mod.rs": "gpu_ipc",
+    "omp-core/src/platform.rs": "os_platform",
+    "omp-core/src/preflight.rs": "os_platform",
+    "omp-core/src/realtime/async_rt.rs": "perf_concurrency",
+    "omp-core/src/run.rs": "os_platform",
+    "omp-core/src/usercode/native.rs": "ffi",
+    "omp-core/src/usercode/sdk/guest-rust/src/lib.rs": "ffi",
+    "omp-core/src/versions.rs": "os_platform",
+    "omp/src/app/mod.rs": "os_platform",
+    "omp/src/app/view3d.rs": "gpu_ipc",
+    "omp/src/app/view3d_gpu.rs": "gpu_ipc",
+    "omp/src/entrypoints/mcp.rs": "os_platform",
+    "omp/src/entrypoints/stream.rs": "os_platform",
+    "omp/src/mcp/acp.rs": "os_platform"
+  },
+  "files": {
+    "omp-core/src/bearing/law.rs": {
+      "total": 11,
+      "missing_safety": 10
+    },
+    "omp-core/src/cfd/helper.rs": {
+      "total": 12,
+      "missing_safety": 2
+    },
+    "omp-core/src/chem/mod.rs": {
+      "total": 16,
+      "missing_safety": 16
+    },
+    "omp-core/src/chem/reactor.rs": {
+      "total": 1,
+      "missing_safety": 0
+    },
+    "omp-core/src/chrono.rs": {
+      "total": 257,
+      "missing_safety": 256
+    },
+    "omp-core/src/fe/mod.rs": {
+      "total": 2,
+      "missing_safety": 0
+    },
+    "omp-core/src/fmu_import.rs": {
+      "total": 42,
+      "missing_safety": 42
+    },
+    "omp-core/src/gas/cantera.rs": {
+      "total": 22,
+      "missing_safety": 22
+    },
+    "omp-core/src/gas/nozzle_fv/mod.rs": {
+      "total": 1,
+      "missing_safety": 0
+    },
+    "omp-core/src/gas/nozzle_fv/solver.rs": {
+      "total": 13,
+      "missing_safety": 1
+    },
+    "omp-core/src/opt/onnx_npu.rs": {
+      "total": 56,
+      "missing_safety": 53
+    },
+    "omp-core/src/pde/accel.rs": {
+      "total": 11,
+      "missing_safety": 10
+    },
+    "omp-core/src/pde/gpu/mod.rs": {
+      "total": 2,
+      "missing_safety": 1
+    },
+    "omp-core/src/platform.rs": {
+      "total": 7,
+      "missing_safety": 5
+    },
+    "omp-core/src/preflight.rs": {
+      "total": 7,
+      "missing_safety": 7
+    },
+    "omp-core/src/realtime/async_rt.rs": {
+      "total": 6,
+      "missing_safety": 1
+    },
+    "omp-core/src/run.rs": {
+      "total": 7,
+      "missing_safety": 5
+    },
+    "omp-core/src/usercode/native.rs": {
+      "total": 5,
+      "missing_safety": 0
+    },
+    "omp-core/src/usercode/sdk/guest-rust/src/lib.rs": {
+      "total": 5,
+      "missing_safety": 0
+    },
+    "omp-core/src/versions.rs": {
+      "total": 31,
+      "missing_safety": 31
+    },
+    "omp/src/app/mod.rs": {
+      "total": 6,
+      "missing_safety": 6
+    },
+    "omp/src/entrypoints/mcp.rs": {
+      "total": 1,
+      "missing_safety": 1
+    },
+    "omp/src/entrypoints/stream.rs": {
+      "total": 1,
+      "missing_safety": 1
+    },
+    "omp/src/mcp/acp.rs": {
+      "total": 6,
+      "missing_safety": 6
+    }
+  }
+}

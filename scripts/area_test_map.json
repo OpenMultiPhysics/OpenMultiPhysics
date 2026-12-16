@@ -1,0 +1,1163 @@
+{
+  "version": 1,
+  "doc_group_order": [
+    "mechanics_core",
+    "fea",
+    "pde",
+    "electrical",
+    "magnetics",
+    "thermal",
+    "gas",
+    "refrig",
+    "hydraulics",
+    "cfd",
+    "continuum",
+    "acoustics",
+    "control",
+    "drivetrain",
+    "vehicle",
+    "cad",
+    "opt",
+    "render",
+    "platform",
+    "core"
+  ],
+  "rules": [
+    {
+      "prefix": "omp-core/src/assemble/",
+      "doc_group": "mechanics_core",
+      "tests": ["core", "mechanics", "fea", "solver"],
+      "scorecard": ["Mechanics", "FEA / Solids", "FEA / Beams"],
+      "demos": ["spring_mass_cases", "csg_bracket", "beams_static"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/chrono.rs",
+      "doc_group": "mechanics_core",
+      "tests": ["mechanics", "fea", "contact", "solver"],
+      "scorecard": ["Mechanics", "FEA / Solids", "Explicit"],
+      "demos": ["spring_mass_cases", "csg_bracket"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/cosim.rs",
+      "doc_group": "mechanics_core",
+      "doc": false,
+      "tests": ["solver", "mechanics", "thermal", "circuit"],
+      "scorecard": ["Mechanics", "Thermal", "Electrical"],
+      "demos": ["spring_mass_cases", "el_rc_step"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/run.rs",
+      "doc_group": "mechanics_core",
+      "doc": false,
+      "tests": ["solver", "core", "mechanics"],
+      "scorecard": ["Mechanics", "Thermal", "Electrical", "FEA / Solids"],
+      "demos": ["spring_mass_cases", "el_rc_step", "thermal"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/studies/",
+      "doc_group": "mechanics_core",
+      "doc": false,
+      "tests": ["solver", "core"],
+      "scorecard": ["Mechanics"],
+      "demos": ["spring_mass_cases"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/audit.rs",
+      "doc_group": "mechanics_core",
+      "doc": false,
+      "tests": ["core", "perturbation", "solver"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/bridge/",
+      "doc_group": "mechanics_core",
+      "tests": ["mechanics", "fea", "contact", "solver", "vehicle", "gas"],
+      "scorecard": ["Mechanics", "FEA / Solids", "FEA / Beams", "Modal", "Chemistry"],
+      "demos": ["spring_mass_cases", "csg_bracket", "beams_static"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "chrono/",
+      "doc_group": "mechanics_core",
+      "tests": ["mechanics", "fea", "contact", "solver", "vehicle"],
+      "scorecard": ["Mechanics", "FEA / Solids", "FEA / Beams", "Modal", "Explicit"],
+      "demos": ["spring_mass_cases", "csg_bracket", "beams_static"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/build.rs",
+      "doc_group": "mechanics_core",
+      "doc": false,
+      "tests": ["core", "solver"],
+      "scorecard": ["Mechanics"],
+      "demos": ["spring_mass_cases"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/build.rs",
+      "doc_group": "mechanics_core",
+      "doc": false,
+      "tests": ["core", "solver"],
+      "scorecard": ["Mechanics"],
+      "demos": ["spring_mass_cases"],
+      "crates": ["omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/fe/",
+      "doc_group": "fea",
+      "tests": ["fea", "mesh", "solver"],
+      "scorecard": ["FEA / Solids", "FEA / Beams", "Modal", "Composites", "Structural Post"],
+      "demos": ["csg_bracket", "beams_static", "cantilever_modal"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/post.rs",
+      "doc_group": "fea",
+      "tests": ["fea", "core"],
+      "scorecard": ["Structural Post", "Composites"],
+      "demos": ["csg_bracket"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/post3d/",
+      "doc_group": "fea",
+      "tests": ["post3d", "fea"],
+      "scorecard": ["Structural Post"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/soft/",
+      "doc_group": "fea",
+      "doc": false,
+      "tests": ["fea", "contact", "mechanics"],
+      "scorecard": ["FEA / Solids"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/pde/",
+      "doc_group": "pde",
+      "tests": ["pde", "fea", "electrostatics", "thermal", "cfd"],
+      "scorecard": ["FEA / Solids", "Thermal", "Magnetics"],
+      "demos": ["thermal", "csg_bracket"],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/circuit/",
+      "doc_group": "electrical",
+      "tests": ["circuit", "demos"],
+      "scorecard": ["Electrical"],
+      "demos": ["el_rc_step", "el_rlc_ac"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/pcb/",
+      "doc_group": "electrical",
+      "tests": ["pcb", "circuit", "thermal"],
+      "scorecard": ["Electrical", "Electronics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/electrochem/",
+      "doc_group": "electrical",
+      "tests": ["circuit", "thermal", "demos"],
+      "scorecard": ["Electrical", "Thermal"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/mag/",
+      "doc_group": "magnetics",
+      "tests": ["magnetics", "pde", "demos"],
+      "scorecard": ["Magnetics"],
+      "demos": ["mag_c_core_reluctance", "mag_helmholtz_3d"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/mhd/",
+      "doc_group": "magnetics",
+      "tests": ["magnetics", "cfd", "demos"],
+      "scorecard": ["Magnetics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/optics/",
+      "doc_group": "magnetics",
+      "doc": false,
+      "tests": ["magnetics", "fea"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/thermal/",
+      "doc_group": "thermal",
+      "tests": ["thermal", "apps"],
+      "scorecard": ["Thermal", "Electronics"],
+      "demos": ["thermal", "th_delphi"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/am/",
+      "doc_group": "thermal",
+      "tests": ["thermal", "fea", "demos"],
+      "scorecard": ["Thermal", "FEA / Solids"],
+      "demos": ["lpbf_inherent_strain_distortion"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/apps/",
+      "doc_group": "thermal",
+      "doc": false,
+      "tests": ["apps", "thermal", "circuit"],
+      "scorecard": ["Thermal", "Electronics"],
+      "demos": ["th_delphi"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/biomed/",
+      "doc_group": "thermal",
+      "doc": false,
+      "tests": ["thermal", "fluids", "demos"],
+      "scorecard": ["Thermal"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/thermviz.rs",
+      "doc_group": "thermal",
+      "doc": false,
+      "tests": ["thermal", "render"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/gas/",
+      "doc_group": "gas",
+      "tests": ["gas"],
+      "scorecard": ["Gas / Acoustics", "Chemistry"],
+      "demos": ["gas_muffler_tl"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/chem/",
+      "doc_group": "gas",
+      "tests": ["gas", "thermal"],
+      "scorecard": ["Chemistry"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/turbo/",
+      "doc_group": "gas",
+      "tests": ["gas", "fea", "demos"],
+      "scorecard": ["Gas / Acoustics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/refrig/",
+      "doc_group": "refrig",
+      "tests": ["refrig", "thermal"],
+      "scorecard": ["Refrigeration"],
+      "demos": ["ref_co2_heat_pump"],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/hyd/",
+      "doc_group": "hydraulics",
+      "tests": ["hydraulics", "fluids"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/fluids/",
+      "doc_group": "hydraulics",
+      "tests": ["fluids", "hydraulics", "cfd"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/sph/",
+      "doc_group": "hydraulics",
+      "tests": ["cfd", "fluids", "continuum"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/hydro/",
+      "doc_group": "hydraulics",
+      "doc": false,
+      "tests": ["mechanics", "cfd", "demos"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/cfd/",
+      "doc_group": "cfd",
+      "tests": ["cfd", "fluids"],
+      "scorecard": [],
+      "demos": ["cfd_lid_driven_cavity"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "lbm/",
+      "doc_group": "cfd",
+      "tests": ["cfd"],
+      "scorecard": [],
+      "demos": ["cfd_lid_driven_cavity"],
+      "crates": ["lbm"]
+    },
+    {
+      "prefix": "omp-gpu/",
+      "doc_group": "cfd",
+      "doc": false,
+      "tests": ["cfd", "continuum"],
+      "scorecard": [],
+      "demos": ["cfd_lid_driven_cavity"],
+      "crates": ["omp-gpu"]
+    },
+
+    {
+      "prefix": "omp-core/src/mpm/",
+      "doc_group": "continuum",
+      "tests": ["continuum", "cfd", "contact", "mechanics"],
+      "scorecard": [],
+      "demos": ["mpm_granular_sand_slump"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "mpm/",
+      "doc_group": "continuum",
+      "tests": ["continuum", "cfd", "contact", "mechanics"],
+      "scorecard": [],
+      "demos": ["mpm_granular_sand_slump"],
+      "crates": ["mpm"]
+    },
+    {
+      "prefix": "omp-core/src/vbd/",
+      "doc_group": "continuum",
+      "tests": ["continuum", "fea", "contact", "mechanics"],
+      "scorecard": [],
+      "demos": ["vbd_cloth_drape_contact"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "vbd/",
+      "doc_group": "continuum",
+      "tests": ["continuum", "fea", "contact", "mechanics"],
+      "scorecard": [],
+      "demos": ["vbd_cloth_drape_contact"],
+      "crates": ["vbd"]
+    },
+
+    {
+      "prefix": "omp-core/src/wbm/",
+      "doc_group": "acoustics",
+      "tests": ["acoustics"],
+      "scorecard": ["Acoustics (WBM)"],
+      "demos": ["wbm_pulsating_sphere"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "wbm/",
+      "doc_group": "acoustics",
+      "tests": ["acoustics"],
+      "scorecard": ["Acoustics (WBM)"],
+      "demos": ["wbm_pulsating_sphere"],
+      "crates": ["wbm"]
+    },
+    {
+      "prefix": "omp-core/src/acoustics1d/",
+      "doc_group": "acoustics",
+      "tests": ["acoustics", "gas"],
+      "scorecard": ["Gas / Acoustics", "Psychoacoustics"],
+      "demos": ["gas_muffler_tl"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/acoustics/",
+      "doc_group": "acoustics",
+      "tests": ["acoustics"],
+      "scorecard": ["Psychoacoustics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/control/",
+      "doc_group": "control",
+      "tests": ["control"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/plc/",
+      "doc_group": "control",
+      "tests": ["control", "mechanics", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/robotics/",
+      "doc_group": "control",
+      "tests": ["mechanics", "control"],
+      "scorecard": ["Mechanics"],
+      "demos": ["robot_ik_pose_tracking"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/sensors/",
+      "doc_group": "control",
+      "tests": ["control", "mechanics"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/usercode/",
+      "doc_group": "control",
+      "doc": false,
+      "tests": ["control", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/bearing/",
+      "doc_group": "drivetrain",
+      "tests": ["mechanics", "contact", "life"],
+      "scorecard": ["Mechanics"],
+      "demos": ["spring_mass_cases"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/gears/",
+      "doc_group": "drivetrain",
+      "tests": ["mechanics", "contact", "life"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/drivetrain/",
+      "doc_group": "drivetrain",
+      "tests": ["mechanics", "circuit", "vehicle"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/hydroelastic/",
+      "doc_group": "drivetrain",
+      "tests": ["contact", "mechanics", "continuum"],
+      "scorecard": ["Mechanics"],
+      "demos": ["hydroelastic_nut_bolt_thread"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/tendon/",
+      "doc_group": "drivetrain",
+      "tests": ["mechanics", "contact"],
+      "scorecard": ["Mechanics"],
+      "demos": ["tendon_capstan_benchmark"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/impact/",
+      "doc_group": "drivetrain",
+      "tests": ["contact", "fea", "life"],
+      "scorecard": ["Mechanics", "FEA / Solids"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/life/",
+      "doc_group": "drivetrain",
+      "tests": ["life", "fea"],
+      "scorecard": ["Structural Post"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/valvetrain/",
+      "doc_group": "vehicle",
+      "tests": ["valvetrain", "mechanics"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/vehicle.rs",
+      "doc_group": "vehicle",
+      "tests": ["vehicle"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/geom/",
+      "doc_group": "cad",
+      "tests": ["mesh", "core", "fea"],
+      "scorecard": ["CAD + Materials"],
+      "demos": ["csg_bracket"],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/geom2d.rs",
+      "doc_group": "cad",
+      "doc": false,
+      "tests": ["mesh", "core"],
+      "scorecard": ["CAD + Materials"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "cad/",
+      "doc_group": "cad",
+      "tests": ["mesh", "core"],
+      "scorecard": ["CAD + Materials"],
+      "demos": ["csg_bracket"],
+      "crates": ["omp-cad"]
+    },
+    {
+      "prefix": "solidcraft/",
+      "doc_group": "cad",
+      "tests": ["mesh", "core"],
+      "scorecard": ["CAD + Materials"],
+      "demos": ["csg_bracket"],
+      "crates": ["omp-cad"]
+    },
+
+    {
+      "prefix": "omp-core/src/opt/",
+      "doc_group": "opt",
+      "tests": ["opt", "topopt", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/topopt/",
+      "doc_group": "opt",
+      "tests": ["topopt", "opt", "pde"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/rom/",
+      "doc_group": "opt",
+      "tests": ["rom"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/assimilate/",
+      "doc_group": "opt",
+      "tests": ["rom", "stream", "opt"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-render/src/",
+      "doc_group": "render",
+      "tests": ["render"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-render", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/html3d/",
+      "doc_group": "render",
+      "tests": ["render", "post3d"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/io/usd_crate.rs",
+      "doc_group": "render",
+      "tests": ["render", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/io/usd_import.rs",
+      "doc_group": "render",
+      "tests": ["render", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/src/usd_export.rs",
+      "doc_group": "render",
+      "tests": ["render", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp-core/src/io/gltf_export.rs",
+      "doc_group": "render",
+      "tests": ["render", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/colormap.rs",
+      "doc_group": "render",
+      "doc": false,
+      "tests": ["render", "post3d"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/mechviz.rs",
+      "doc_group": "render",
+      "doc": false,
+      "tests": ["render", "mechanics"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+
+    {
+      "prefix": "omp-core/src/fmu_export.rs",
+      "doc_group": "platform",
+      "tests": ["fmi"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/fmu_import.rs",
+      "doc_group": "platform",
+      "tests": ["fmi"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-fmu/",
+      "doc_group": "platform",
+      "tests": ["fmi"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-fmu"]
+    },
+    {
+      "prefix": "omp-core/src/daq/",
+      "doc_group": "platform",
+      "tests": ["daq"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/stream/",
+      "doc_group": "platform",
+      "tests": ["stream"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/attest/",
+      "doc_group": "platform",
+      "tests": ["platform", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/pkg/",
+      "doc_group": "platform",
+      "tests": ["platform", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/src/mcp/",
+      "doc_group": "platform",
+      "tests": ["core", "platform"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp-core/src/cloud/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform", "stream"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/realtime/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["mechanics", "stream"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/platform.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/io/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core", "circuit", "post3d"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/recorder.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core", "stream"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/report.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core", "platform"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/scope.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/scripts.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/versions.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/src/portal.rs",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/entrypoints/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core", "platform"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/bin/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["core", "platform"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp-shim/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-shim"]
+    },
+    {
+      "prefix": "pyomp/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform", "core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["pyomp"]
+    },
+    {
+      "prefix": "web/",
+      "doc_group": "platform",
+      "doc": false,
+      "tests": ["platform"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-web"]
+    },
+
+    {
+      "prefix": "omp-core/src/library.rs",
+      "doc_group": "core",
+      "tests": ["core", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/validate.rs",
+      "doc_group": "core",
+      "tests": ["core", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/model.rs",
+      "doc_group": "core",
+      "tests": ["core", "solver"],
+      "scorecard": ["Mechanics"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/migrate.rs",
+      "doc_group": "core",
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-demos/src/",
+      "doc_group": "core",
+      "tests": ["demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-demos", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/comp.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/demo_registry.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/docs.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/expr.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "control"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/hash.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/layout_flow.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/materials.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "fea", "thermal", "magnetics"],
+      "scorecard": ["CAD + Materials"],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/preflight.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "solver"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/subassembly.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/units.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/domain_registry.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/typed_params.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/comp_types.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/comp_def.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/exec.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "solver"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/issue.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/math.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "mechanics"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/params.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "solver"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/result.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "solver"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp-core/src/scene.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "render"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    },
+    {
+      "prefix": "omp/src/app/geom_editor/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["mesh", "core", "render"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/app/results/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "render", "post3d"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/app/mag_view/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["magnetics", "render"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/app/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "render"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/diff.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/scorecard.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core", "demos"],
+      "scorecard": ["ALL"],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/lib.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/src/main.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp-core/src/lib.rs",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["core"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-core", "omp"]
+    }
+  ]
+}

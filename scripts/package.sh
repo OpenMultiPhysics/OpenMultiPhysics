@@ -14,8 +14,10 @@
 #       cantera/                Cantera and its dependencies (fmt, yaml-cpp, SUNDIALS, HDF5, BLAS / LAPACK)
 #       mkl/                    Intel oneMKL (Linux / Windows) with its Intel runtime libraries
 #       occt/                   OpenCASCADE (CAD import) and its third-party libraries
-#       runtime/                C++ / OpenMP runtimes and everything else
-#       lbm/                    the omp-lbm helper executable (CFD, lbm/PROTOCOL.md; cargo build --profile dist -p lbm)
+#       runtime/                C++ / OpenMP runtimes, Windows DirectX Shader Compiler (DXC), and everything else
+#       gpu/                    the unified omp-gpu helper executable (LBM CFD, MLS-MPM, VBD; cargo build --profile dist -p omp-gpu)
+#       lbm/                    legacy standalone omp-lbm helper fallback (when only omp-lbm was built locally)
+#       share/                  Chrono::Sensor compiled Vulkan SPIR-V shaders (when built with Vulkan RT)
 #       fmu/                    the omp-fmu library (libomp_fmu, FMI 2 / 3 runtime inside exported FMUs;
 #                               cargo build --profile dist -p omp-fmu). `omp-cli export-fmu` finds it here and packs the
 #                               libraries of every other group next to it, so an FMU runs without this package.
@@ -37,7 +39,8 @@
 #            the MKL runtime; omp/build.rs) and omp::platform::init(), the first call of main(), puts lib\<each folder>
 #            on PATH, which is also where the dependencies of those DLLs are searched. The executables use the static
 #            C runtime (.cargo/config.toml), so the package root holds no DLL at all (the MSVC runtime DLLs the bridge
-#            libraries need are in lib/runtime). The folder list is the same in omp/build.rs and omp/src/platform.rs.
+#            libraries need are in lib/runtime). The folder list is the same in omp/build.rs, omp-core/build.rs, and
+#            omp-core/src/platform.rs.
 #   omp-lbm helper (lib/lbm): Linux RUNPATH $ORIGIN/../<each folder>, macOS @executable_path/../<each folder>,
 #            Windows dynamic C runtime (/MD, required by cubecl-cuda -> cubecl-llvm prebuilt LLVM libs; resolves
 #            vcruntime/msvcp DLLs from lib/runtime via omp::platform::init() PATH) and Windows system DLLs.
@@ -48,7 +51,7 @@
 # of the right omp build is looked up with scripts/bridge_dir.sh).
 # Optional environment:
 #   OMP_PROFILE          cargo profile of the build: dist (default) or release (see Cargo.toml)
-#   OMP_VERSION          version string (default: as the app shows it, see omp/build.rs; rolling builds add the short commit)
+#   OMP_VERSION          version string (default: as the app shows it, see omp-core/build.rs; rolling builds add the short commit)
 #   OMP_EXTRA_LIB_DIRS   ':'-separated extra directories searched for DLLs / shared libraries
 #                        (Windows: oneMKL and OpenCASCADE bin dirs; Linux: oneMKL lib dir)
 #   OMP_CANTERA_DIR      Cantera prefix (default build/cantera). The prebuilt conda-forge flavour
@@ -56,18 +59,29 @@
 #                        which are bundled from there (Linux: ldd, macOS: otool, Windows: dumpbin).
 #   OMP_REQUIRE_CANTERA  1 (release builds): the package must contain a working Cantera; without it (stub bridge library,
 #                        missing dependency, `omp-cli info --require-cantera` failing) the script stops with an error
-#   OMP_LBM_BIN          path to the omp-lbm helper binary (default target/<profile>/omp-lbm)
+#   OMP_GPU_BIN          path to the unified omp-gpu helper binary (default target/<profile>/omp-gpu)
+#   OMP_LBM_BIN          path to the legacy omp-lbm helper binary fallback (default target/<profile>/omp-lbm)
+#   OMP_DXC_DIR          Windows only: directory containing Microsoft DirectX Shader Compiler (dxcompiler.dll, dxil.dll,
+#                        LICENSE-LLVM.txt) bundled into lib/runtime/ for DX12 SM 6.5+ shader compilation
 #   OMP_PACKAGE_OIDN     1: also bundle Intel Open Image Denoise (CPU device, ~50 MB; needs network): lib/oidn/lib/ and
 #                        licenses/oidn/, found by `omp-cli render --oidn`. Off by default (opt-in download, `omp-cli oidn-install`)
+#   OMP_BUNDLE_ALL_VEHICLES  1: bundle all 30 Chrono::Vehicle data directories instead of the 5 example vehicles
+#                        (hmmwv, sedan, gator, MAN, M113). Default 0; remaining 25 ship in vehicle-data.zip.
+#   OMP_VEHICLE_PACK     1: also write dist/OpenMultiPhysics-<version>-vehicle-data.zip containing the 25 optional
+#                        Chrono::Vehicle directories not bundled in the default package.
 #   OMP_REQUIRE_FMU      1 (release builds): the package must contain the omp-fmu library (lib/fmu); without it a
 #                        missing library only gives a warning (`omp-cli export-fmu` then writes FMUs that cannot run)
-#   OMP_REQUIRE_LBM      1 (release builds): the package must contain omp-lbm; without it a missing helper only gives
-#                        a warning (the package then has no CFD)
+#   OMP_REQUIRE_GPU      1 (release builds): the package must contain the unified omp-gpu helper (lib/gpu)
+#   OMP_REQUIRE_LBM      1 (release builds): the package must contain GPU CFD (omp-gpu or omp-lbm); without it a missing
+#                        helper only gives a warning (the package then has no CFD)
 #   OMP_REQUIRE_TDPF     1 (release builds): the Chrono package must contain Chrono::FSI-TDPF (wave hydrodynamics, hydro_body)
 #                        with its HDF5 runtime libraries and the data/fsi-tdpf/sphere_5.0 example data; the smoke test then
 #                        runs the example hydro_sphere_regular_waves from the package. Without it a missing module is a warning.
 #   OMP_REQUIRE_LICENSES 1 (release builds): every bundled library must come with a license text; without it a missing
 #                        text only gives a warning. GPL libraries are always an error.
+#   OMP_MAX_ARCHIVE_MB   optional size budget in MB (decimal): fail the package step when the archive exceeds this limit
+#   OMP_WARN_ARCHIVE_MB  optional soft size budget in MB (decimal): emit a warning when the archive exceeds this limit
+#   OMP_ARCHIVE_FMT      Unix archive format: gz (default, tar.gz via pigz/gzip) or zst (tar.zst via zstd)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -83,10 +97,16 @@ REQUIRE_CT=0
 case "${OMP_REQUIRE_CANTERA:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_CT=1 ;; esac
 REQUIRE_FMU=0
 case "${OMP_REQUIRE_FMU:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_FMU=1 ;; esac
+REQUIRE_GPU=0
+case "${OMP_REQUIRE_GPU:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_GPU=1 ;; esac
 REQUIRE_LBM=0
 case "${OMP_REQUIRE_LBM:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_LBM=1 ;; esac
 REQUIRE_TDPF=0
 case "${OMP_REQUIRE_TDPF:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) REQUIRE_TDPF=1 ;; esac
+BUNDLE_ALL_VEHICLES=0
+case "${OMP_BUNDLE_ALL_VEHICLES:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) BUNDLE_ALL_VEHICLES=1 ;; esac
+VEHICLE_PACK=0
+case "${OMP_VEHICLE_PACK:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) VEHICLE_PACK=1 ;; esac
 
 case "$(uname -s)" in
   Linux*)  OS=linux;   EXE="";     LIBEXT=so ;;
@@ -98,7 +118,7 @@ ARCH="$(uname -m)"
 case "$ARCH" in x86_64|AMD64) ARCH=x86_64 ;; arm64|aarch64) ARCH=$([ "$OS" = macos ] && echo arm64 || echo aarch64) ;; esac
 
 CRATE_VER="$(sed -n 's/^version *= *"\(.*\)"/\1/p' omp/Cargo.toml | head -1)"
-# the version the app shows (omp/build.rs): the newest vX.Y.Z tag, plain on that tag, otherwise X.Y.Z-rolling
+# the version the app shows (omp-core/build.rs): the newest vX.Y.Z tag, plain on that tag, otherwise X.Y.Z-rolling
 if [ -z "${OMP_VERSION:-}" ]; then
   LATEST="$(git tag --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1)"
   AT_HEAD="$(git tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1)"
@@ -135,20 +155,27 @@ fi
 # the ~350 MB solver/CAD payload 6 times.
 #   * Linux / macOS: one binary (`omp`, on macOS inside OpenMultiPhysics.app/Contents/MacOS/omp) with
 #     symlinks for omp-cli, omp-mcp, omp-server, omp-stream, and omp-worker.
-#   * Windows: two binaries (`omp.exe` GUI subsystem + `omp-cli.exe` console multi-call subsystem) plus
-#     tiny zero-dependency `omp-shim.exe` launchers for omp-mcp, omp-server, omp-stream, and omp-worker.
+#   * Windows: one core binary (`omp-cli.exe`, console multi-call subsystem with embedded GUI entry point)
+#     plus tiny zero-dependency launcher shims (`omp-gui-shim.exe` packaged as `omp.exe` with
+#     `windows_subsystem = "windows"`, and `omp-shim.exe` for omp-mcp, omp-server, omp-stream, omp-worker).
 APP="$PKG/OpenMultiPhysics.app"
 if [ "$OS" = macos ]; then GUI="$APP/Contents/MacOS/omp"; else GUI="$PKG/omp$EXE"; fi
 mkdir -p "$(dirname "$GUI")"
-[ -f "$TARGET/omp$EXE" ] || die "missing $TARGET/omp$EXE (cargo build --profile $PROFILE -p omp --bin omp)"
-cp "$TARGET/omp$EXE" "$GUI"
-chmod u+w,a+x "$GUI"
 
 CLI_EXES=()
 if [ "$OS" = windows ]; then
   [ -f "$TARGET/omp-cli.exe" ] || die "missing $TARGET/omp-cli.exe (cargo build --profile $PROFILE -p omp --bin omp-cli)"
   cp "$TARGET/omp-cli.exe" "$PKG/omp-cli.exe"
   CLI_EXES+=("$PKG/omp-cli.exe")
+  if [ -f "$TARGET/omp-gui-shim.exe" ]; then
+    cp "$TARGET/omp-gui-shim.exe" "$GUI"
+    echo "== omp (GUI shim -> omp-cli.exe)"
+  elif [ -f "$TARGET/omp.exe" ]; then
+    cp "$TARGET/omp.exe" "$GUI"
+  else
+    die "missing $TARGET/omp-gui-shim.exe or $TARGET/omp.exe (cargo build --profile $PROFILE -p omp-shim --bin omp-gui-shim)"
+  fi
+  chmod u+w,a+x "$GUI"
   for b in omp-mcp omp-server omp-stream omp-worker; do
     if [ -f "$TARGET/omp-shim.exe" ]; then
       cp "$TARGET/omp-shim.exe" "$PKG/$b.exe"
@@ -160,6 +187,9 @@ if [ "$OS" = windows ]; then
     fi
   done
 else
+  [ -f "$TARGET/omp$EXE" ] || die "missing $TARGET/omp$EXE (cargo build --profile $PROFILE -p omp --bin omp)"
+  cp "$TARGET/omp$EXE" "$GUI"
+  chmod u+w,a+x "$GUI"
   if [ "$OS" = macos ]; then LINK_TARGET="OpenMultiPhysics.app/Contents/MacOS/omp"; else LINK_TARGET="omp"; fi
   for b in omp-cli omp-mcp omp-server omp-stream omp-worker; do
     ln -sf "$LINK_TARGET" "$PKG/$b"
@@ -168,20 +198,31 @@ else
 fi
 ALL_EXES=("$GUI" ${CLI_EXES[@]+"${CLI_EXES[@]}"})
 
-# ---- omp-lbm helper (CFD) ------------------------------------------------------------------
+# ---- unified omp-gpu helper (LBM CFD, MLS-MPM, VBD) + legacy omp-lbm fallback --------------
+GPU_BIN="${OMP_GPU_BIN:-$TARGET/omp-gpu$EXE}"
 LBM_BIN="${OMP_LBM_BIN:-$TARGET/omp-lbm$EXE}"
+GPU_EXES=()
 LBM_EXES=()
-if [ -f "$LBM_BIN" ]; then
+if [ -f "$GPU_BIN" ]; then
+  mkdir -p "$LIBDIR/gpu"
+  cp "$GPU_BIN" "$LIBDIR/gpu/omp-gpu$EXE"
+  chmod u+w,a+x "$LIBDIR/gpu/omp-gpu$EXE"
+  GPU_EXES+=("$LIBDIR/gpu/omp-gpu$EXE")
+  echo "== omp-gpu unified helper: $GPU_BIN"
+elif [ "$REQUIRE_GPU" = 1 ]; then
+  die "omp-gpu unified helper missing at $GPU_BIN (cargo build --profile $PROFILE -p omp-gpu --bin omp-gpu), but OMP_REQUIRE_GPU is set"
+elif [ -f "$LBM_BIN" ]; then
   mkdir -p "$LIBDIR/lbm"
   cp "$LBM_BIN" "$LIBDIR/lbm/omp-lbm$EXE"
   chmod u+w,a+x "$LIBDIR/lbm/omp-lbm$EXE"
   LBM_EXES+=("$LIBDIR/lbm/omp-lbm$EXE")
-  echo "== omp-lbm helper: $LBM_BIN"
+  echo "== omp-lbm helper (legacy fallback): $LBM_BIN"
 elif [ "$REQUIRE_LBM" = 1 ]; then
-  die "omp-lbm helper missing at $LBM_BIN (cargo build --profile $PROFILE -p lbm --bin omp-lbm), but OMP_REQUIRE_LBM is set"
+  die "neither omp-gpu ($GPU_BIN) nor omp-lbm ($LBM_BIN) found, but OMP_REQUIRE_LBM is set"
 else
-  echo "warning: omp-lbm helper missing at $LBM_BIN (cargo build --profile $PROFILE -p lbm --bin omp-lbm): the package has no CFD" >&2
+  echo "warning: omp-gpu ($GPU_BIN) and omp-lbm ($LBM_BIN) missing: the package has no GPU CFD/MPM/VBD helper" >&2
 fi
+HELPER_EXES=(${GPU_EXES[@]+"${GPU_EXES[@]}"} ${LBM_EXES[@]+"${LBM_EXES[@]}"})
 
 # ---- which library goes where ----------------------------------------------------------------
 # sub_for <file name> <origin: chrono | cantera | other>  ->  folder below lib/
@@ -191,7 +232,7 @@ sub_for() {
   case "$n" in
     libomp_chrono*|libomp_cantera*|omp_chrono.*|omp_cantera.*) echo omp; return ;;
     libomp_fmu*|omp_fmu.*) echo fmu; return ;;
-    vcruntime*|msvcp*|concrt*|vcomp*|libstdc++*|libgcc_s*|libgomp*|libatomic*|libc++*|libomp.*|libomp-*|libwinpthread*) echo runtime; return ;;
+    vcruntime*|msvcp*|concrt*|vcomp*|dxcompiler*|dxil*|libstdc++*|libgcc_s*|libgomp*|libatomic*|libc++*|libomp.*|libomp-*|libwinpthread*) echo runtime; return ;;
   esac
   case "$2" in chrono) echo chrono; return ;; cantera) echo cantera; return ;; esac
   case "$n" in
@@ -248,13 +289,15 @@ have_lib() {
 list_libs() {
   find "$LIBDIR" -path "$LIBDIR/oidn" -prune -o -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.dll' \) -print | sort
 }
-# lib_folders: the folders below lib/ that exist and hold libraries (not lib/lbm or lib/ffmpeg, which hold executables,
-# not lib/fmu, the FMU runtime that nothing links against: it is a library with the rpaths of one, but no group, and
-# not lib/oidn, a runtime-loaded library of its own: it is no group of LIB_SUBDIRS and must not get into any rpath)
+# lib_folders: the folders below lib/ that exist and hold linked libraries (not helper/tool dirs gpu/lbm/mpm/vbd/ffmpeg,
+# not lib/fmu, the FMU runtime that nothing links against, not lib/oidn, and not lib/share for sensor SPIR-V shaders)
 lib_folders() {
-  local d
+  local d b
   for d in "$LIBDIR"/*/; do
-    if [ -d "$d" ] && [ "$(basename "$d")" != lbm ] && [ "$(basename "$d")" != ffmpeg ] && [ "$(basename "$d")" != fmu ] && [ "$(basename "$d")" != oidn ]; then basename "$d"; fi
+    [ -d "$d" ] || continue
+    b="$(basename "$d")"
+    case "$b" in gpu|lbm|mpm|vbd|ffmpeg|fmu|oidn|share) continue ;; esac
+    echo "$b"
   done
 }
 is_elf() { [ "$(head -c4 "$1" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
@@ -282,7 +325,7 @@ place_lib "$CT_LIB" omp >/dev/null
 # ---- the FMU runtime (crate omp-fmu): lib/fmu/libomp_fmu ------------------------------------------------------------
 # A cdylib of the workspace (cargo build --profile dist -p omp-fmu), linked against the bridges above; it is bundled like any
 # other library (dependencies followed, rpaths rewritten). Exported FMUs carry it together with the libraries of the
-# other groups (omp/src/fmu_export.rs, bundle_libraries).
+# other groups (omp-core/src/fmu_export.rs, bundle_libraries).
 FMU_LIB="${OMP_FMU_LIB:-}"
 [ -n "$FMU_LIB" ] || FMU_LIB="$(find "$TARGET" -maxdepth 1 \( -name "libomp_fmu.$LIBEXT" -o -name "omp_fmu.dll" \) -print 2>/dev/null | head -1)"
 if [ -n "$FMU_LIB" ] && [ -f "$FMU_LIB" ]; then
@@ -360,7 +403,7 @@ bundle_linux() {
   while [ "$changed" = 1 ]; do
     changed=0
     ldpath="$(linux_ldpath)"
-    for f in "${ALL_EXES[@]}" ${LBM_EXES[@]+"${LBM_EXES[@]}"} $(list_libs); do
+    for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       is_elf "$f" || continue
       while read -r dep; do
@@ -384,9 +427,11 @@ bundle_linux() {
       fi
     done
   done
-  # oneMKL loads its kernels (libmkl_avx2.so, libmkl_def.so ...) with dlopen
-  # (skip only the big pieces Chrono never loads - GPU/SYCL, ILP64, cluster (scalapack/blacs/cdft), static - which add
-  #  several GB that blow the runner's disk and the archive size; the threading layers stay, they are small)
+  # oneMKL loads its kernels (libmkl_avx2.so.N, libmkl_def.so.N ...) with dlopen.
+  # Skip pieces Chrono/WBM never load (GPU/SYCL, ILP64, cluster scalapack/blacs/cdft, unused TBB/PGI threading layers,
+  # static archives). Use place_lib so each versioned .so.N file is stored once and its unversioned .so alias stays a
+  # symlink instead of duplicating ~258 MB of libraries with cp -L. Keep intel_thread (wbm mkl_rt default), gnu_thread
+  # (Chrono::PardisoMKL under GCC), sequential, and all CPU-architecture kernels.
   local d n
   for d in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [ -n "$d" ] || continue
@@ -394,12 +439,12 @@ bundle_linux() {
     for f in "$d"/libmkl_*.so*; do
       [ -e "$f" ] || continue
       case "$(basename "$f")" in
-        *sycl*|*ilp64*|*scalapack*|*blacs*|*cdft*|*.a) continue ;;
+        *sycl*|*ilp64*|*scalapack*|*blacs*|*cdft*|*tbb_thread*|*pgi_thread*|*.a) continue ;;
       esac
-      mkdir -p "$LIBDIR/mkl"; cp -L "$f" "$LIBDIR/mkl/" && n=$((n+1))
-      printf '%s\t%s\n' "$LIBDIR/mkl/$(basename "$f")" "$f" >> "$MANIFEST"
+      place_lib "$f" other >/dev/null
+      n=$((n+1))
     done
-    [ "$n" -gt 0 ] && echo "   + oneMKL kernels from $d ($n files)"
+    [ "$n" -gt 0 ] && echo "   + oneMKL kernels/aliases from $d ($n entries, deduplicated via symlinks)"
   done
   # relative RUNPATHs: executables $ORIGIN/lib/<folder>..., libraries $ORIGIN (own folder) then the other folders
   local folders sub rp
@@ -415,10 +460,10 @@ bundle_linux() {
     for d in $folders; do [ "$d" = "$sub" ] || rp="$rp:\$ORIGIN/../$d"; done
     patchelf --set-rpath "$rp" "$f"
   done
-  # the omp-lbm helper in lib/lbm: the library folders next to its own
+  # GPU helper(s) in lib/gpu or lib/lbm: the library folders next to their own
   rp=""
   for sub in $folders; do rp="$rp:\$ORIGIN/../$sub"; done
-  for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do patchelf --set-rpath "${rp#:}" "$f"; done
+  for f in ${HELPER_EXES[@]+"${HELPER_EXES[@]}"}; do patchelf --set-rpath "${rp#:}" "$f"; done
 }
 
 # macOS: every file's rpaths are removed and replaced by the relative ones, ids and dependencies become @rpath/<name>
@@ -481,7 +526,7 @@ macos_check_deps() {
 bundle_macos() {
   local queue=() seen=" " f dep base src d dest
   while read -r f; do queue+=("$f"); done < <(list_libs)
-  queue+=("${ALL_EXES[@]}" ${LBM_EXES[@]+"${LBM_EXES[@]}"})
+  queue+=("${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"})
   while [ ${#queue[@]} -gt 0 ]; do
     f="${queue[0]}"; queue=("${queue[@]:1}")
     case "$seen" in *" $f "*) continue ;; esac; seen="$seen$f "
@@ -504,7 +549,7 @@ bundle_macos() {
   done
   # ids -> @rpath/<name>, absolute dependencies -> @rpath/<name>, rpaths -> relative ones
   while read -r f; do install_name_tool -id "@rpath/$(basename "$f")" "$f"; done < <(list_libs)
-  for f in "${ALL_EXES[@]}" ${LBM_EXES[@]+"${LBM_EXES[@]}"} $(list_libs); do
+  for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do
     while read -r dep; do
       case "$dep" in
         /usr/lib/*|/System/*) continue ;;
@@ -515,7 +560,7 @@ bundle_macos() {
     done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
   done
   for f in "${ALL_EXES[@]}"; do macos_set_rpaths "$f" executable; done
-  for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do macos_set_rpaths "$f" helper; done
+  for f in ${HELPER_EXES[@]+"${HELPER_EXES[@]}"}; do macos_set_rpaths "$f" helper; done
   while read -r f; do macos_set_rpaths "$f" library; done < <(list_libs)
   # the .app: Info.plist and the icon (.icns from the 1024 px PNG)
   mkdir -p "$APP/Contents/Resources"
@@ -549,13 +594,13 @@ PLIST
   iconutil -c icns -o "$APP/Contents/Resources/OpenMultiPhysics.icns" "$iconset" || die "iconutil failed"
   rm -rf "$iconset"
   # install_name_tool invalidated the signatures; Apple Silicon refuses unsigned code, so sign again (ad hoc)
-  for f in $(list_libs) ${CLI_EXES[@]+"${CLI_EXES[@]}"} ${LBM_EXES[@]+"${LBM_EXES[@]}"} "$GUI"; do
+  for f in $(list_libs) ${CLI_EXES[@]+"${CLI_EXES[@]}"} ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} "$GUI"; do
     codesign --force --sign - "$f" >/dev/null 2>&1 || die "codesign failed for $f"
   done
   codesign --force --sign - "$APP" >/dev/null 2>&1 || die "codesign failed for $APP"
   echo "== checking that every dependency resolves inside the package"
   local bad=0
-  for f in "${ALL_EXES[@]}" ${LBM_EXES[@]+"${LBM_EXES[@]}"} $(list_libs); do macos_check_deps "$f" || bad=1; done
+  for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do macos_check_deps "$f" || bad=1; done
   [ "$bad" = 0 ] || die "the package has unresolved or non-relocatable dependencies (see above)"
 }
 
@@ -596,8 +641,8 @@ bundle_windows() {
     [ -n "$d" ] && [ -d "$d" ] || continue
     for f in "$d"/*.dll; do
       [ -e "$f" ] || continue
-      # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI layers, OpenCASCADE Draw test harness
-      case "$(basename "$f" | tr 'A-Z' 'a-z')" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|*draw*|tkdcaf*|tkqadraw*) continue ;; esac
+      # not needed at run time and they import DLLs that are not shipped: oneMKL cluster / MPI / unused TBB/PGI layers, OpenCASCADE Draw test harness
+      case "$(basename "$f" | tr 'A-Z' 'a-z')" in mkl_blacs*|mkl_scalapack*|mkl_cdft*|mkl_tbb_thread*|mkl_pgi_thread*|*draw*|tkdcaf*|tkqadraw*) continue ;; esac
       have_lib "$(basename "$f")" || place_lib "$f" other >/dev/null
     done
   done
@@ -605,6 +650,33 @@ bundle_windows() {
   for dep in vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll msvcp140_atomic_wait.dll msvcp140_codecvt_ids.dll concrt140.dll vcomp140.dll; do
     [ -f "$SYS32/$dep" ] && ! have_lib "$dep" && place_lib "$SYS32/$dep" other >/dev/null
   done
+  # DirectX Shader Compiler (DXC: dxcompiler.dll + dxil.dll) for DX12 SM 6.5+ shader compilation.
+  # Without DXC on PATH, wgpu-hal falls back to legacy FXC (SM 5.1) which hangs optimizing the release path tracer.
+  local dxc_root="${OMP_DXC_DIR:-}" dxc_bin="" dxc_lic=""
+  if [ -z "$dxc_root" ] && [ -d "$ROOT/build/dxc" ]; then dxc_root="$ROOT/build/dxc"; fi
+  if [ -n "$dxc_root" ]; then
+    if command -v cygpath >/dev/null 2>&1; then dxc_root="$(cygpath -u "$dxc_root")"; fi
+    for d in "$dxc_root/bin/x64" "$dxc_root"; do
+      if [ -f "$d/dxcompiler.dll" ] && [ -f "$d/dxil.dll" ]; then dxc_bin="$d"; break; fi
+    done
+    if [ -n "$dxc_bin" ]; then
+      place_lib "$dxc_bin/dxcompiler.dll" other >/dev/null
+      place_lib "$dxc_bin/dxil.dll" other >/dev/null
+      echo "== DirectX Shader Compiler (DXC): $dxc_bin (dxcompiler.dll + dxil.dll -> lib/runtime)"
+      for f in "$dxc_root/LICENSE-LLVM.txt" "$dxc_root/LICENSE.TXT" "$dxc_root/LICENSE.txt"; do
+        [ -f "$f" ] && { dxc_lic="$f"; break; }
+      done
+      if [ -n "$dxc_lic" ]; then
+        mkdir -p "$PKG/licenses/dxc"
+        cp "$dxc_lic" "$PKG/licenses/dxc/LICENSE-LLVM.txt"
+        cp "$dxc_lic" "$PKG/licenses/dxc-LICENSE.txt"
+      elif [ -n "${OMP_DXC_DIR:-}" ]; then
+        die "OMP_DXC_DIR=$OMP_DXC_DIR has DXC DLLs but no LICENSE-LLVM.txt"
+      fi
+    elif [ -n "${OMP_DXC_DIR:-}" ]; then
+      die "OMP_DXC_DIR=$OMP_DXC_DIR does not contain dxcompiler.dll and dxil.dll"
+    fi
+  fi
   # Follow the import tables (dumpbin) of every DLL: what is not bundled yet is taken from the Cantera conda environment
   # (cantera_shared.dll, fmt, yaml-cpp, SUNDIALS, HDF5, OpenBLAS ...), the extra folders or the Chrono bin folder.
   local queue=() seen=" "
@@ -663,13 +735,13 @@ verify_windows() {
       dll_imports "$f" delay | grep -q '^mkl_rt' || { echo "   $(basename "$f") does not delay-load mkl_rt*.dll (omp/build.rs /DELAYLOAD)" >&2; bad=1; }
     done
   fi
-  # 1c. the omp-lbm helper: dynamic C runtime (/MD, required by cubecl-llvm) + Windows system DLLs only
+  # 1c. GPU helper(s) (omp-gpu / omp-lbm): dynamic C runtime (/MD, required by cubecl-llvm) + Windows system DLLs only
   #     (CUDA / Vulkan drivers are loaded dynamically; MSVC runtime DLLs come from lib/runtime via PATH)
-  for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do
+  for f in ${HELPER_EXES[@]+"${HELPER_EXES[@]}"}; do
     while read -r dep; do
       [ -n "$dep" ] || continue
       if ! is_system_dll "$dep" && ! { is_redist_dll "$dep" && have_lib "$dep"; }; then
-        echo "   $(basename "$f") imports $dep: omp-lbm may only import Windows system DLLs or bundled MSVC runtime DLLs" >&2; bad=1
+        echo "   $(basename "$f") imports $dep: GPU helper may only import Windows system DLLs or bundled MSVC runtime DLLs" >&2; bad=1
       fi
     done < <(dll_imports "$f" regular)
     while read -r dep; do
@@ -703,10 +775,30 @@ case "$OS" in
   windows) bundle_windows ;;
 esac
 
+# ---- Chrono::Sensor Vulkan SPIR-V shaders --------------------------------------------------------------
+# Chrono::Sensor resolves shaders at <libChrono_sensor dir>/../share/chrono_sensor/shaders/vulkan (*.spv),
+# which maps to lib/share/chrono_sensor/shaders/vulkan inside the portable package.
+SENSOR_SHADERS=""
+for d in "$CHRONO/share/chrono_sensor/shaders/vulkan" "$CHRONO/lib/share/chrono_sensor/shaders/vulkan"; do
+  if [ -d "$d" ] && ls "$d"/*.spv >/dev/null 2>&1; then SENSOR_SHADERS="$d"; break; fi
+done
+if [ -n "$SENSOR_SHADERS" ]; then
+  mkdir -p "$LIBDIR/share/chrono_sensor/shaders/vulkan"
+  N_SPV=0
+  for spv in "$SENSOR_SHADERS"/*.spv; do
+    [ -f "$spv" ] || continue
+    cp "$spv" "$LIBDIR/share/chrono_sensor/shaders/vulkan/"
+    printf '%s\t%s\n' "$LIBDIR/share/chrono_sensor/shaders/vulkan/$(basename "$spv")" "$spv" >> "$MANIFEST"
+    N_SPV=$((N_SPV+1))
+  done
+  echo "== Chrono::Sensor Vulkan shaders: $N_SPV .spv files from $SENSOR_SHADERS"
+fi
+
 # ---- data, models, docs ---------------------------------------------------------------------------------
-# Chrono::Vehicle needs data/vehicle (JSON specifications, meshes, terrains); the rest of the 1.1 GB
-# data tree (sensor, robot, fsi, ...) is not used by OpenMultiPhysics. data/fonts (bitmaps of system fonts, used by
-# Chrono's visualization modules) is not used either and not redistributed.
+# Chrono::Vehicle needs data/vehicle (JSON specifications, meshes, terrains). By default only the 5 directories
+# referenced by the built-in examples (hmmwv, sedan, gator, MAN, M113) are bundled, pruning unused Blender / POV-Ray
+# authoring files; the remaining 25 directories ship separately in OpenMultiPhysics-<version>-vehicle-data.zip
+# (OMP_VEHICLE_PACK=1). Set OMP_BUNDLE_ALL_VEHICLES=1 to bundle all 30 directories inline.
 mkdir -p "$PKG/data"
 DATA_SRC=""
 if [ -d "$CHRONO/data/vehicle" ]; then
@@ -717,9 +809,21 @@ elif [ -d "$ROOT/chrono/data/vehicle" ]; then
   DATA_SRC="$ROOT/chrono/data"
 fi
 
+CORE_VEHICLES=(hmmwv sedan gator MAN M113)
 if [ -n "$DATA_SRC" ]; then
-  cp -R "$DATA_SRC/vehicle" "$PKG/data/vehicle"
-  rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
+  if [ "$BUNDLE_ALL_VEHICLES" = 1 ]; then
+    cp -R "$DATA_SRC/vehicle" "$PKG/data/vehicle"
+    rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
+    echo "== data/vehicle: full vehicle dataset (OMP_BUNDLE_ALL_VEHICLES=1)"
+  else
+    mkdir -p "$PKG/data/vehicle"
+    for vdir in "${CORE_VEHICLES[@]}"; do
+      [ -d "$DATA_SRC/vehicle/$vdir" ] && cp -R "$DATA_SRC/vehicle/$vdir" "$PKG/data/vehicle/$vdir"
+    done
+    find "$PKG/data/vehicle" -name 'POV-Ray' -type d -exec rm -rf {} + 2>/dev/null || true
+    find "$PKG/data/vehicle" -type f \( -name '*.inc' -o -name '*.blend' -o -name '*.blend1' \) -delete
+    echo "== data/vehicle: example vehicles (${CORE_VEHICLES[*]}) from $DATA_SRC/vehicle"
+  fi
   [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$PKG/data/colormaps"
 fi
 # Chrono::FSI-TDPF: the hydrodynamic data file of the example hydro_sphere_regular_waves (a hydro_body resolves relative
@@ -823,6 +927,8 @@ copy_doc README.md README.md
 copy_doc omp/README.md README-omp.md
 copy_doc wbm/README.md README-wbm.md
 copy_doc lbm/PROTOCOL.md README-cfd-protocol.md
+[ -f mpm/README_mpm.md ] && copy_doc mpm/README_mpm.md README-mpm.md
+[ -f vbd/README_vbd.md ] && copy_doc vbd/README_vbd.md README-vbd.md
 cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md "$PKG/"
 if [ -f "$CHRONO/LICENSE-chrono" ]; then
   cp "$CHRONO/LICENSE-chrono" "$PKG/LICENSE-chrono"
@@ -842,6 +948,50 @@ LIC_ARGS=(--pkg "$PKG" --manifest "$MANIFEST" --os "$OS")
 case "${OMP_REQUIRE_LICENSES:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) LIC_ARGS+=(--strict) ;; esac
 "$PY" -I "$ROOT/scripts/collect_licenses.py" "${LIC_ARGS[@]}"
 rm -f "$MANIFEST"
+if [ "$VEHICLE_PACK" = 1 ]; then
+  [ -n "$DATA_SRC" ] && [ -d "$DATA_SRC/vehicle" ] || die "OMP_VEHICLE_PACK=1 set, but no Chrono data/vehicle source found"
+  VEH_ZIP="$ROOT/dist/OpenMultiPhysics-$VERSION-vehicle-data.zip"
+  rm -f "$VEH_ZIP"
+  VSRC_PY="$DATA_SRC/vehicle"
+  VZIP_PY="$VEH_ZIP"
+  VLIC_PY="$PKG/LICENSE-chrono"
+  if command -v cygpath >/dev/null 2>&1; then
+    VSRC_PY="$(cygpath -m "$VSRC_PY")"
+    VZIP_PY="$(cygpath -m "$VZIP_PY")"
+    VLIC_PY="$(cygpath -m "$VLIC_PY")"
+  fi
+  "$PY" -I - "$VSRC_PY" "$VZIP_PY" "$VLIC_PY" "$VERSION" <<'PY'
+import os, sys, zipfile
+src, out_zip, lic_path, version = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+skip = {"hmmwv", "sedan", "gator", "MAN", "M113", "cosim", "fmi", "joystick"}
+readme = (
+    f"OpenMultiPhysics {version} optional Chrono::Vehicle models and terrains.\n\n"
+    "The 5 example vehicle directories (hmmwv, sedan, gator, MAN, M113) are already bundled in every\n"
+    "platform archive. Extract this zip directly into an unpacked OpenMultiPhysics-<version>-<os>-<arch>/\n"
+    "folder to add the remaining Chrono::Vehicle models and terrain datasets under data/vehicle/.\n\n"
+    "License: Project Chrono BSD-3-Clause (see LICENSE-chrono).\n"
+)
+dirs = sorted(d for d in os.listdir(src) if d not in skip and os.path.isdir(os.path.join(src, d)))
+if not dirs:
+    sys.exit("error: no optional vehicle directories found to package")
+count = 0
+with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    z.writestr("README-vehicle-data.txt", readme)
+    if os.path.isfile(lic_path):
+        z.write(lic_path, "LICENSE-chrono")
+    for d in dirs:
+        base = os.path.join(src, d)
+        for root, _, files in os.walk(base):
+            for fn in sorted(files):
+                full = os.path.join(root, fn)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    rel = os.path.relpath(full, src).replace(os.sep, "/")
+                    z.write(full, f"data/vehicle/{rel}")
+                    count += 1
+size_mb = os.path.getsize(out_zip) / 1_000_000.0
+print(f"== vehicle-data pack: {out_zip} ({len(dirs)} vehicle dirs, {count} files, {size_mb:.1f} MB)")
+PY
+fi
 if [ "$OS" = macos ]; then
   # the app bundle carries the notices too (it is signed again because its contents changed)
   cp -R "$PKG/LICENSE-MIT" "$PKG/LICENSE-APACHE" "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
@@ -899,11 +1049,15 @@ OpenMultiPhysics $VERSION ($OS $ARCH), portable build.
 $START
 ./omp-mcp$EXE is the MCP server for Claude Desktop / Claude Code / Cursor (see README-omp.md, "AI assistant and MCP").
 Nothing needs to be installed. Keep the folders next to the programs:
-  lib/     shared libraries, one folder per library (omp, chrono, cantera, mkl, occt, runtime), and lbm/: the
-           omp-lbm helper program of the fluid dynamics (CFD) components (CubeCL GPU compute via Vulkan, Metal,
-           DirectX 12, or CUDA when an NVIDIA driver is present)
-  data/    Chrono vehicle data, Cantera mechanisms (data/cantera), icon
+  lib/     shared libraries, one folder per library (omp, chrono, cantera, mkl, occt, runtime), and gpu/: the
+           unified omp-gpu helper program for GPU CFD (LBM), MLS-MPM continuum, and VBD deformable solids
+           (CubeCL GPU compute via Vulkan, Metal, DirectX 12, or CUDA when an NVIDIA driver is present)
+  data/    Chrono example vehicle data (hmmwv, sedan, gator, MAN, M113), Cantera mechanisms (data/cantera), icon
   models/  example models
+
+Optional extra Chrono vehicle models & terrains: download OpenMultiPhysics-$VERSION-vehicle-data.zip from the
+release page and extract it directly into this folder (adds the remaining 25 Chrono::Vehicle models and terrains
+under data/vehicle/).
 
 Optional OpenUSD SimReady assets: download OpenMultiPhysics-$VERSION-openusd-assets.zip from the
 release page and extract it directly into this folder (creates assets/fabkit/) or point OMP_FABKIT_DIR at it.
@@ -943,8 +1097,11 @@ smoke_fail() {
   exit "$2"
 }
 [ "$SMOKE_RC" -eq 0 ] || smoke_fail list "$SMOKE_RC"
-# versions and data folders of the loaded libraries; with OMP_REQUIRE_CANTERA / OMP_REQUIRE_LBM they must be present
-INFO_ARGS=(info); [ "$REQUIRE_CT" = 1 ] && INFO_ARGS+=(--require-cantera); [ "$REQUIRE_LBM" = 1 ] && INFO_ARGS+=(--require-lbm)
+# versions and data folders of the loaded libraries; with OMP_REQUIRE_CANTERA / OMP_REQUIRE_GPU / OMP_REQUIRE_LBM they must be present
+INFO_ARGS=(info)
+[ "$REQUIRE_CT" = 1 ] && INFO_ARGS+=(--require-cantera)
+[ "$REQUIRE_GPU" = 1 ] && INFO_ARGS+=(--require-gpu)
+[ "$REQUIRE_LBM" = 1 ] && INFO_ARGS+=(--require-lbm)
 SMOKE_RC=0
 SMOKE_OUT=$(smoke "${INFO_ARGS[@]}") || SMOKE_RC=$?
 printf '%s\n' "$SMOKE_OUT"
@@ -965,16 +1122,32 @@ elif [ "$REQUIRE_TDPF" = 1 ]; then
 else
   echo "warning: the package has no Chrono::FSI-TDPF: hydro_body components cannot run" >&2
 fi
-# the omp-lbm helper starts with only the bundled libraries and answers HELLO proto=3 / DEVICES (DEVICES 0 without
+# GPU helpers start with only the bundled libraries and answer protocol handshakes (DEVICES 0 without
 # a GPU / software adapter is valid here; CI runs --selftest separately)
 if [ "$OS" = windows ]; then
-  LBM_SMOKE_ENV=(env -i "SYSTEMROOT=${SYSTEMROOT:-C:\\Windows}" "PATH=$LIBDIR/runtime:$SYS32:$WINDIR_U" "TEMP=${TEMP:-C:\\Windows\\Temp}" "TMP=${TEMP:-C:\\Windows\\Temp}")
+  HELPER_SMOKE_ENV=(env -i "SYSTEMROOT=${SYSTEMROOT:-C:\\Windows}" "PATH=$LIBDIR/runtime:$SYS32:$WINDIR_U" "TEMP=${TEMP:-C:\\Windows\\Temp}" "TMP=${TEMP:-C:\\Windows\\Temp}")
 else
-  LBM_SMOKE_ENV=("${SMOKE_ENV[@]}")
+  HELPER_SMOKE_ENV=("${SMOKE_ENV[@]}")
 fi
+for f in ${GPU_EXES[@]+"${GPU_EXES[@]}"}; do
+  SMOKE_RC=0
+  SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${HELPER_SMOKE_ENV[@]}" "$f" lbm 2>&1 )) || SMOKE_RC=$?
+  printf '%s\n' "$SMOKE_OUT" | grep -E '^@@OMP (HELLO|DEVICE)' || true
+  [ "$SMOKE_RC" -eq 0 ] || { printf '%s\n' "$SMOKE_OUT" | tail -20 >&2; die "$(basename "$f") lbm exited with $SMOKE_RC"; }
+  printf '%s\n' "$SMOKE_OUT" | grep -qE '^@@OMP HELLO proto=3( |$)' || die "$(basename "$f") lbm does not answer HELLO proto=3"
+  printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP DEVICES [0-9]' || die "$(basename "$f") lbm does not answer DEVICES"
+  for sub in mpm vbd; do
+    SMOKE_RC=0
+    SMOKE_OUT=$(printf '{"cmd":"hello"}\n{"cmd":"quit"}\n' | ( cd "$PKG" && "${HELPER_SMOKE_ENV[@]}" "$f" "$sub" 2>&1 )) || SMOKE_RC=$?
+    printf '%s\n' "$SMOKE_OUT" | head -3 || true
+    [ "$SMOKE_RC" -eq 0 ] || { printf '%s\n' "$SMOKE_OUT" | tail -20 >&2; die "$(basename "$f") $sub exited with $SMOKE_RC"; }
+    printf '%s\n' "$SMOKE_OUT" | grep -q '"ok":true' || die "$(basename "$f") $sub did not answer ok:true"
+    printf '%s\n' "$SMOKE_OUT" | grep -q "omp-$sub" || die "$(basename "$f") $sub did not identify as omp-$sub"
+  done
+done
 for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do
   SMOKE_RC=0
-  SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${LBM_SMOKE_ENV[@]}" "$f" 2>&1 )) || SMOKE_RC=$?
+  SMOKE_OUT=$(printf 'HELLO\nDEVICES\nQUIT\n' | ( cd "$PKG" && "${HELPER_SMOKE_ENV[@]}" "$f" 2>&1 )) || SMOKE_RC=$?
   printf '%s\n' "$SMOKE_OUT" | grep -E '^@@OMP (HELLO|DEVICE)' || true
   [ "$SMOKE_RC" -eq 0 ] || { printf '%s\n' "$SMOKE_OUT" | tail -20 >&2; die "$(basename "$f") exited with $SMOKE_RC"; }
   printf '%s\n' "$SMOKE_OUT" | grep -qE '^@@OMP HELLO proto=3( |$)' || die "$(basename "$f") does not answer HELLO proto=3"
@@ -983,7 +1156,7 @@ done
 if [ "$OS" = linux ]; then
   echo "== checking that every library resolves inside the package"
   BAD=0
-  for f in "${ALL_EXES[@]}" ${LBM_EXES[@]+"${LBM_EXES[@]}"} $(list_libs); do
+  for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do
     is_elf "$f" || continue
     miss="$(cd "$PKG" && env -u LD_LIBRARY_PATH ldd "$f" 2>/dev/null | awk '/=> not found/ {print $1}' | grep -Ev "^($SKIP_NAMES)\\.so" || true)"
     [ -z "$miss" ] || { echo "   $(basename "$f"): $(echo "$miss" | tr '\n' ' ')not found" >&2; BAD=1; }
@@ -1005,11 +1178,127 @@ if [ "$OS" = windows ]; then
   fi
   ARCHIVE="$NAME.zip"
 else
-  if command -v pigz >/dev/null 2>&1; then
-    tar -cf - "$NAME" | pigz -6 > "$NAME.tar.gz"
-  else
-    tar -czf "$NAME.tar.gz" "$NAME"
-  fi
-  ARCHIVE="$NAME.tar.gz"
+  ARCHIVE_FMT="${OMP_ARCHIVE_FMT:-gz}"
+  case "$ARCHIVE_FMT" in
+    gz)
+      if command -v pigz >/dev/null 2>&1; then
+        tar -cf - "$NAME" | pigz -6 > "$NAME.tar.gz"
+      else
+        tar -czf "$NAME.tar.gz" "$NAME"
+      fi
+      ARCHIVE="$NAME.tar.gz" ;;
+    zst)
+      command -v zstd >/dev/null 2>&1 || die "OMP_ARCHIVE_FMT=zst requires zstd on PATH"
+      tar -cf - "$NAME" | zstd -T0 -12 -q -o "$NAME.tar.zst"
+      ARCHIVE="$NAME.tar.zst" ;;
+    *) die "unsupported OMP_ARCHIVE_FMT=$ARCHIVE_FMT (use gz or zst)" ;;
+  esac
 fi
 echo "== done: $ROOT/dist/$ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
+
+# ---- size report and optional budget check ---------------------------------------------------------------
+PKG_PY="$PKG"
+ARCHIVE_PY="$ROOT/dist/$ARCHIVE"
+if command -v cygpath >/dev/null 2>&1; then
+  PKG_PY="$(cygpath -m "$PKG_PY")"
+  ARCHIVE_PY="$(cygpath -m "$ARCHIVE_PY")"
+fi
+"$PY" -I - "$PKG_PY" "$ARCHIVE_PY" "$NAME" <<'PY'
+import os
+import sys
+
+pkg, archive, name = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def tree_bytes(path: str) -> int:
+    """Apparent size in bytes without following symlinks (so aliases count as 0)."""
+    if os.path.islink(path):
+        return 0
+    if os.path.isfile(path):
+        return os.lstat(path).st_size
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for fn in files:
+            p = os.path.join(root, fn)
+            if not os.path.islink(p):
+                try:
+                    total += os.lstat(p).st_size
+                except OSError:
+                    pass
+    return total
+
+rows = []
+prog_bytes = 0
+other_root_bytes = 0
+lib_rows = []
+data_rows = []
+
+for entry in sorted(os.listdir(pkg)):
+    full = os.path.join(pkg, entry)
+    if entry == "lib" and os.path.isdir(full):
+        for sub in sorted(os.listdir(full)):
+            lib_rows.append((f"lib/{sub}", tree_bytes(os.path.join(full, sub))))
+    elif entry == "data" and os.path.isdir(full):
+        for sub in sorted(os.listdir(full)):
+            sp = os.path.join(full, sub)
+            data_rows.append((f"data/{sub}", tree_bytes(sp)))
+    elif entry in ("models", "licenses", "assets") and os.path.isdir(full):
+        rows.append((f"{entry}/", tree_bytes(full)))
+    elif entry == "OpenMultiPhysics.app" or entry.startswith("omp"):
+        prog_bytes += tree_bytes(full)
+    else:
+        other_root_bytes += tree_bytes(full)
+
+all_rows = [("programs (omp*)", prog_bytes)]
+all_rows.extend(sorted(lib_rows, key=lambda r: -r[1]))
+all_rows.append(("data/ (total)", sum(b for _, b in data_rows)))
+for label, b in sorted(data_rows, key=lambda r: -r[1]):
+    if b >= 1_000_000:
+        all_rows.append((f"  {label}", b))
+all_rows.extend(sorted(rows, key=lambda r: -r[1]))
+if other_root_bytes:
+    all_rows.append(("docs & root files", other_root_bytes))
+
+unpacked_bytes = tree_bytes(pkg)
+archive_bytes = os.lstat(archive).st_size
+ratio = (100.0 * archive_bytes / unpacked_bytes) if unpacked_bytes else 0.0
+to_mb = lambda b: b / 1_000_000.0
+
+lines = [
+    f"### Package size report: `{name}`",
+    "",
+    "| Component | Unpacked (MB) | Share |",
+    "|---|---:|---:|",
+]
+for label, b in all_rows:
+    pct = (100.0 * b / unpacked_bytes) if unpacked_bytes else 0.0
+    lines.append(f"| `{label}` | {to_mb(b):,.1f} | {pct:5.1f}% |")
+lines.append(f"| **Total unpacked** | **{to_mb(unpacked_bytes):,.1f}** | **100.0%** |")
+lines.append(f"| **Archive (`{os.path.basename(archive)}`)** | **{to_mb(archive_bytes):,.1f}** | **{ratio:.1f}% of unpacked** |")
+lines.append("")
+
+report = "\n".join(lines)
+print("\n" + report)
+summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+if summary:
+    with open(summary, "a", encoding="utf-8") as fh:
+        fh.write(report + "\n")
+
+arch_mb = to_mb(archive_bytes)
+warn_raw = os.environ.get("OMP_WARN_ARCHIVE_MB", "").strip()
+max_raw = os.environ.get("OMP_MAX_ARCHIVE_MB", "").strip()
+if warn_raw:
+    warn_mb = float(warn_raw)
+    if warn_mb > 0 and arch_mb > warn_mb:
+        msg = f"archive {os.path.basename(archive)} is {arch_mb:.1f} MB, above soft budget OMP_WARN_ARCHIVE_MB={warn_mb:.1f} MB"
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::warning title=Package size::{msg}")
+        print(f"warning: {msg}", file=sys.stderr)
+if max_raw:
+    max_mb = float(max_raw)
+    if max_mb > 0 and arch_mb > max_mb:
+        msg = f"archive {os.path.basename(archive)} is {arch_mb:.1f} MB, exceeding budget OMP_MAX_ARCHIVE_MB={max_mb:.1f} MB"
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Package size budget exceeded::{msg}")
+        print(f"error: {msg}", file=sys.stderr)
+        sys.exit(1)
+PY

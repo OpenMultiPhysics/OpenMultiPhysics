@@ -2,10 +2,10 @@
 # Provides an LGPL build of the stand-alone `ffmpeg` program for the MP4 export of the animations (the GUI runs it as a
 # separate process; scripts/package.sh bundles it into lib/ffmpeg). Never a GPL or nonfree build.
 #
-#   Linux x86_64, Windows x86_64  the static LGPL build of BtbN/FFmpeg-Builds (n8.1 release branch, "lgpl" flavour)
-#   macOS                         built from the ffmpeg.org source tarball with a minimal LGPL configuration (no
-#                                 external libraries): PNG decoder, MP4 muxer, VideoToolbox H.264 encoder (the
-#                                 hardware / OS encoder, no libx264) and the built-in MPEG-4 encoder
+#   Windows x86_64                the static LGPL build of BtbN/FFmpeg-Builds (n8.1 release branch, "lgpl" flavour)
+#   Linux, macOS                  built from the pinned ffmpeg.org source tarball with a minimal LGPL configuration (no
+#                                 external libraries beyond zlib): PNG decoder/encoder, MP4 muxer, MPEG-4 encoder (plus
+#                                 VideoToolbox H.264 hardware encoder on macOS)
 #
 # The LGPL builds have no libx264: H.264 comes from the platform encoders (VideoToolbox, Media Foundation, VAAPI /
 # NVENC, which the app tries in turn); without one the app falls back to MPEG-4 part 2 in the .mp4 container. This is
@@ -24,7 +24,7 @@
 # release's checksums.sha256 and only warned about); it is refused in CI.
 #
 # Usage: scripts/fetch_ffmpeg.sh [dest-dir]        (default: build/ffmpeg)
-#   OMP_FFMPEG_VERSION   source version for the macOS build (default 7.1.1, SHA-256 pinned; others need OMP_FFMPEG_SRC_SHA256)
+#   OMP_FFMPEG_VERSION   source version for the Linux / macOS builds (default 7.1.1, SHA-256 pinned; others need OMP_FFMPEG_SRC_SHA256)
 #   OMP_FFMPEG_TAG, OMP_FFMPEG_ASSET, OMP_FFMPEG_SHA256, OMP_FFMPEG_UNPINNED   see above (a tag other than the pinned one needs its asset name and hash)
 # Result: <dest>/ffmpeg[.exe], <dest>/SOURCE.txt (where the source of the build is), and the license text copied by
 # scripts/package.sh from licenses/ffmpeg. If GITHUB_ENV is set, OMP_FFMPEG_DIR is appended to it. Idempotent: an
@@ -110,9 +110,8 @@ if [ -x "$DEST/ffmpeg$EXE" ] && check "$DEST/ffmpeg$EXE" 2>/dev/null; then
   echo "== ffmpeg already in $DEST"
 else
   case "$OS-$ARCH" in
-    linux-x64|windows-x64)
-      if [ "$OS" = linux ]; then EXT="tar.xz"; LATEST="ffmpeg-n8.1-latest-linux64-lgpl-8.1"; PINNED_ASSET="$PINNED_LINUX_ASSET"
-      else EXT="zip"; LATEST="ffmpeg-n8.1-latest-win64-lgpl-8.1"; PINNED_ASSET="$PINNED_WIN_ASSET"; fi
+    windows-x64)
+      EXT="zip"; LATEST="ffmpeg-n8.1-latest-win64-lgpl-8.1"; PINNED_ASSET="$PINNED_WIN_ASSET"
       # the asset: OMP_FFMPEG_ASSET, else the pinned one for the pinned tag, else the `-latest-` name (unpinned runs)
       if [ -n "${OMP_FFMPEG_ASSET:-}" ]; then ASSET="$OMP_FFMPEG_ASSET"
       elif [ "$BTBN_TAG" = "$PINNED_TAG" ] && [ -n "$PINNED_TAG" ]; then ASSET="$PINNED_ASSET"
@@ -144,11 +143,7 @@ else
           warn "SHA-256 $SHA of $ASSET is not confirmed by checksums.sha256 of release $BTBN_TAG; continuing (OMP_FFMPEG_UNPINNED)"
         fi
       fi
-      if [ "$EXT" = zip ]; then
-        ( cd "$W" && { unzip -q pkg.zip || 7z x -y pkg.zip >/dev/null; } )
-      else
-        ( cd "$W" && tar xf pkg.tar.xz )
-      fi
+      ( cd "$W" && { unzip -q pkg.zip || 7z x -y pkg.zip >/dev/null; } )
       SRC="$(find "$W" -type f -name "ffmpeg$EXE" | head -1)"
       [ -n "$SRC" ] || { echo "error: no ffmpeg in the downloaded archive" >&2; exit 1; }
       cp "$SRC" "$DEST/ffmpeg$EXE"
@@ -158,7 +153,7 @@ else
       cp "$LIC" "$DEST/LICENSE-BtbN.txt"
       printf 'This ffmpeg is the unmodified LGPL build %s (release %s, SHA-256 of the archive %s, %s) of\nhttps://github.com/BtbN/FFmpeg-Builds, built from FFmpeg release branch n8.1 (https://git.ffmpeg.org/ffmpeg.git).\nIt is a static build: it contains third-party libraries under their own licenses (%s).\nLicense of FFmpeg in this build: LGPL, version as printed by `ffmpeg -version` (2.1 or later, or 3 or later).\nIt is run as a separate program and can be replaced by any other ffmpeg.\n' "$NAME" "$BTBN_TAG" "$SHA" "$VERIFIED" "see LICENSE-BtbN.txt" > "$DEST/SOURCE.txt"
       rm -rf "$W" ;;
-    macos-*)
+    linux-*|macos-*)
       W="$DEPS/ffmpeg-src"; mkdir -p "$W"
       if [ ! -d "$W/ffmpeg-$FF_VER" ]; then
         echo "== downloading ffmpeg-$FF_VER source"
@@ -169,20 +164,36 @@ else
         [ "$GOT" = "$FF_SHA256" ] || { rm -f "$W/src.tar.xz"; echo "error: SHA-256 of ffmpeg-$FF_VER.tar.xz is $GOT, pinned $FF_SHA256: refusing the download" >&2; exit 1; }
         ( cd "$W" && tar xf src.tar.xz && rm src.tar.xz )
       fi
-      B="$DEPS/ffmpeg-build"; mkdir -p "$B"
-      JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-      echo "== building ffmpeg-$FF_VER (LGPL, VideoToolbox, no external libraries)"
+      B="$DEPS/ffmpeg-build"; rm -rf "$B"; mkdir -p "$B"
+      if [ "$OS" = macos ]; then
+        JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        PLAT_OPTS=(--enable-videotoolbox --enable-encoder=h264_videotoolbox,mpeg4)
+        PLAT_DESC="LGPL, VideoToolbox, no external libraries"
+      else
+        JOBS="$(nproc 2>/dev/null || echo 4)"
+        PLAT_OPTS=(--enable-encoder=mpeg4)
+        if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
+          PLAT_OPTS+=(--disable-x86asm)
+        fi
+        PLAT_DESC="LGPL, minimal PNG/MP4/MPEG-4, no external libraries beyond zlib"
+      fi
+      echo "== building ffmpeg-$FF_VER ($PLAT_DESC)"
       ( cd "$B" && "$W/ffmpeg-$FF_VER/configure" --prefix="$B/inst" \
           --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-doc --disable-debug --disable-network \
-          --disable-everything --disable-ffplay --disable-ffprobe --enable-ffmpeg --enable-videotoolbox \
-          --enable-protocol=file --enable-demuxer=image2,lavfi --enable-muxer=image2 --enable-zlib --enable-encoder=png --enable-decoder=png --enable-parser=png \
-          --enable-encoder=h264_videotoolbox,mpeg4 --enable-muxer=mp4 \
+          --disable-everything --disable-ffplay --disable-ffprobe --enable-ffmpeg \
+          --enable-protocol=file --enable-demuxer=image2,lavfi --enable-muxer=image2 --enable-zlib \
+          --enable-encoder=png --enable-decoder=png --enable-parser=png \
+          --enable-muxer=mp4 \
           --enable-filter=scale,format,null,fps,color,testsrc --enable-indev=lavfi --enable-decoder=wrapped_avframe \
+          "${PLAT_OPTS[@]}" \
         && make -j"$JOBS" ffmpeg )
       cp "$B/ffmpeg" "$DEST/ffmpeg"
       strip "$DEST/ffmpeg" 2>/dev/null || true
-      codesign --force --sign - "$DEST/ffmpeg" >/dev/null 2>&1 || true   # strip invalidates the linker's ad-hoc signature (arm64 needs one)
-      printf 'This ffmpeg is FFmpeg %s built from the unmodified source https://ffmpeg.org/releases/ffmpeg-%s.tar.xz with\n  configure --disable-gpl --disable-nonfree --disable-autodetect --disable-everything --enable-videotoolbox\n  (see scripts/fetch_ffmpeg.sh for the full options). LGPL 2.1 or later; it is run as a separate program and can be replaced\n  by any other ffmpeg.\n' "$FF_VER" "$FF_VER" > "$DEST/SOURCE.txt" ;;
+      if [ "$OS" = macos ]; then
+        codesign --force --sign - "$DEST/ffmpeg" >/dev/null 2>&1 || true   # strip invalidates the linker's ad-hoc signature (arm64 needs one)
+      fi
+      rm -f "$DEST/LICENSE-BtbN.txt"
+      printf 'This ffmpeg is FFmpeg %s built from the unmodified source https://ffmpeg.org/releases/ffmpeg-%s.tar.xz with\n  configure --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-everything (%s)\n  (see scripts/fetch_ffmpeg.sh for the full options). LGPL 2.1 or later; it is run as a separate program and can be replaced\n  by any other ffmpeg.\n' "$FF_VER" "$FF_VER" "$PLAT_DESC" > "$DEST/SOURCE.txt" ;;
     *) echo "error: no LGPL ffmpeg available for $OS-$ARCH (install ffmpeg on the machine instead)" >&2; exit 1 ;;
   esac
   check "$DEST/ffmpeg$EXE"

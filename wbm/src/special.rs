@@ -212,9 +212,7 @@ pub fn sph_hankel2_with_deriv(nmax: usize, x: f64) -> (Vec<C64>, Vec<C64>) {
 /// Spherical Bessel `j_n` and its derivative (real argument) — used by analytic references.
 pub fn sph_j_with_deriv(nmax: usize, x: f64) -> (Vec<f64>, Vec<f64>) {
     let (j, _) = sph_jy(nmax + 1, x);
-    let d = (0..=nmax)
-        .map(|n| if n == 0 { -j[1] } else { j[n - 1] - (n + 1) as f64 / x * j[n] })
-        .collect();
+    let d = (0..=nmax).map(|n| if n == 0 { -j[1] } else { j[n - 1] - (n + 1) as f64 / x * j[n] }).collect();
     (j[..=nmax].to_vec(), d)
 }
 
@@ -261,11 +259,7 @@ impl Legendre {
     }
 
     fn qv(&self, n: usize, m: usize) -> f64 {
-        if m > n {
-            0.0
-        } else {
-            self.q[n * (self.nmax + 2) + m]
-        }
+        if m > n { 0.0 } else { self.q[n * (self.nmax + 2) + m] }
     }
 
     /// `P_n^m(cos θ)`.

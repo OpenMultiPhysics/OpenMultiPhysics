@@ -43,7 +43,10 @@ impl WbmApp {
             for a in 0..3 {
                 refresh |= ui.checkbox(&mut self.slice_on[a], format!("{}-slice", names[a])).changed();
                 let (lo, hi) = (b.min.get(a), b.max.get(a));
-                let r = ui.add_enabled(self.slice_on[a], egui::Slider::new(&mut self.slice_pos[a], lo..=hi).fixed_decimals(2));
+                let r = ui.add_enabled(
+                    self.slice_on[a],
+                    egui::Slider::new(&mut self.slice_pos[a], lo..=hi).fixed_decimals(2),
+                );
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     refresh = true;
                 }
@@ -114,7 +117,8 @@ impl WbmApp {
             })
             .collect();
         for (a, b) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)] {
-            painter.line_segment([proj.p(corners[a]).0, proj.p(corners[b]).0], Stroke::new(1.0, Color32::from_gray(90)));
+            painter
+                .line_segment([proj.p(corners[a]).0, proj.p(corners[b]).0], Stroke::new(1.0, Color32::from_gray(90)));
         }
 
         // collect coloured polygons
@@ -130,7 +134,11 @@ impl WbmApp {
             let surf_vals: Vec<f64> = if self.show_surfaces {
                 surface
                     .iter()
-                    .map(|t| t.fp.as_ref().map(|f| render::scalar(f, self.component, self.quantity, self.phase, sol.rho, sol.omega)).unwrap_or(f64::NAN))
+                    .map(|t| {
+                        t.fp.as_ref()
+                            .map(|f| render::scalar(f, self.component, self.quantity, self.phase, sol.rho, sol.omega))
+                            .unwrap_or(f64::NAN)
+                    })
                     .collect()
             } else {
                 vec![]
@@ -196,7 +204,11 @@ impl WbmApp {
                     } else {
                         Color32::GRAY
                     };
-                    let c = Color32::from_rgb((c.r() as f32 * shade) as u8, (c.g() as f32 * shade) as u8, (c.b() as f32 * shade) as u8);
+                    let c = Color32::from_rgb(
+                        (c.r() as f32 * shade) as u8,
+                        (c.g() as f32 * shade) as u8,
+                        (c.b() as f32 * shade) as u8,
+                    );
                     polys.push((depth, pr.iter().map(|x| x.0).collect(), c));
                 }
             }
@@ -259,7 +271,13 @@ impl WbmApp {
                 for (i, p) in m.probes.iter().enumerate() {
                     let s = proj.p(V3::from_arr(*p)).0;
                     painter.circle_stroke(s, 5.0, Stroke::new(2.0, Color32::WHITE));
-                    painter.text(s + Vec2::new(7.0, -7.0), Align2::LEFT_BOTTOM, format!("P{i}"), FontId::proportional(12.0), Color32::WHITE);
+                    painter.text(
+                        s + Vec2::new(7.0, -7.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("P{i}"),
+                        FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
                 }
                 for src in &m.sources {
                     let s = proj.p(V3::from_arr(src.pos)).0;
@@ -299,7 +317,13 @@ impl WbmApp {
             Color32::from_white_alpha(140),
         );
         if self.sol.is_none() && !self.solving {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "no solution yet", FontId::proportional(18.0), Color32::GRAY);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "no solution yet",
+                FontId::proportional(18.0),
+                Color32::GRAY,
+            );
         }
     }
 }

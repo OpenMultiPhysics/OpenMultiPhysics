@@ -23,10 +23,7 @@ fn main() {
         // non-system DLL the library imports is therefore delay-loaded, and `src/winload.rs` puts the folder of the
         // library on PATH when the library is loaded, which is before the first call into a delay-loaded DLL.
         let mut dlls = vec!["omp_chrono.dll".to_string(), "omp_cantera.dll".to_string()];
-        let mkl_dll = env::var("DEP_OMP_BRIDGE_MKL_RT_DLL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(fallback_mkl_rt_dll);
+        let mkl_dll = env::var("DEP_OMP_BRIDGE_MKL_RT_DLL").ok().filter(|s| !s.is_empty()).or_else(fallback_mkl_rt_dll);
         dlls.extend(mkl_dll);
         for d in &dlls {
             println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:{d}");

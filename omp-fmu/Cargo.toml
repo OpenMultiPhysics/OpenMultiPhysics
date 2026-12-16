@@ -12,5 +12,9 @@ name = "omp_fmu"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Lean dependency on omp-core only: skips all 628 built-in demos, wgpu/render shaders, MCP, and GUI.
-omp-core = { path = "../omp-core" }
+# Lean dependency on omp-core without the SolidCraft B-rep CAD kernel: skips all 628 built-in demos,
+# wgpu/render shaders, MCP, GUI, and ~280 MB of SolidCraft/SolidCore CAD code unused by FMU runtime.
+omp-core = { path = "../omp-core", default-features = false }
+
+[lints]
+workspace = true

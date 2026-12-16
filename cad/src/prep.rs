@@ -11,8 +11,8 @@
 //!   yielding exact fluid volume $V_{\text{fluid}} = V_{\text{box}} - V_{\text{solid}}$.
 
 use crate::brep::{
-    CadEntityId, EvaluatedSolid, MeshBuilder, add3, build_evaluated_solid, cross3, dot3, len3,
-    norm3, ortho_basis, scale3, sub3,
+    CadEntityId, EvaluatedSolid, MeshBuilder, add3, build_evaluated_solid, cross3, dot3, len3, norm3, ortho_basis,
+    scale3, sub3,
 };
 use crate::sketch::polygon_signed_area;
 use serde::{Deserialize, Serialize};
@@ -46,11 +46,7 @@ pub fn heal_mesh(solid: &EvaluatedSolid, weld_tol: f64) -> (EvaluatedSolid, Heal
     let mut welded_count = 0usize;
 
     for (i, &p) in solid.verts.iter().enumerate() {
-        let cell = [
-            (p[0] * inv_tol).floor() as i64,
-            (p[1] * inv_tol).floor() as i64,
-            (p[2] * inv_tol).floor() as i64,
-        ];
+        let cell = [(p[0] * inv_tol).floor() as i64, (p[1] * inv_tol).floor() as i64, (p[2] * inv_tol).floor() as i64];
         let mut found = None;
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
@@ -111,12 +107,7 @@ pub fn heal_mesh(solid: &EvaluatedSolid, weld_tol: f64) -> (EvaluatedSolid, Heal
             continue;
         }
         new_tris.push([ia, ib, ic]);
-        new_tags.push(
-            orig_tags
-                .get(ti)
-                .cloned()
-                .unwrap_or_else(|| CadEntityId::face(0, "surface")),
-        );
+        new_tags.push(orig_tags.get(ti).cloned().unwrap_or_else(|| CadEntityId::face(0, "surface")));
     }
 
     // 3. Enforce consistent edge-to-edge winding per connected component, then outward volume sign.
@@ -168,10 +159,7 @@ pub fn heal_mesh(solid: &EvaluatedSolid, weld_tol: f64) -> (EvaluatedSolid, Heal
         let mut vol6 = 0.0_f64;
         for &ti in &comp {
             let [a, b, c] = new_tris[ti];
-            vol6 += dot3(
-                new_verts[a as usize],
-                cross3(new_verts[b as usize], new_verts[c as usize]),
-            );
+            vol6 += dot3(new_verts[a as usize], cross3(new_verts[b as usize], new_verts[c as usize]));
         }
         if vol6 < -1e-18 {
             for &ti in &comp {
@@ -191,10 +179,8 @@ pub fn heal_mesh(solid: &EvaluatedSolid, weld_tol: f64) -> (EvaluatedSolid, Heal
             *undir_edges.entry(k).or_insert(0) += 1;
         }
     }
-    let open_boundary_edges = dir_edges
-        .iter()
-        .filter(|&(&(u, v), &cnt)| cnt == 1 && !dir_edges.contains_key(&(v, u)))
-        .count();
+    let open_boundary_edges =
+        dir_edges.iter().filter(|&(&(u, v), &cnt)| cnt == 1 && !dir_edges.contains_key(&(v, u))).count();
     let non_manifold_edges = undir_edges.values().filter(|&&cnt| cnt > 2).count();
     let is_watertight = open_boundary_edges == 0 && non_manifold_edges == 0 && !new_tris.is_empty();
 
@@ -232,12 +218,7 @@ pub fn defeature_solid(
         let (h, hr) = heal_mesh(solid, 1e-7);
         return (
             h,
-            DefeatureReport {
-                removed_small_faces: 0,
-                removed_fillet_faces: 0,
-                removed_sliver_tris: 0,
-                heal: hr,
-            },
+            DefeatureReport { removed_small_faces: 0, removed_fillet_faces: 0, removed_sliver_tris: 0, heal: hr },
         );
     }
 
@@ -347,10 +328,7 @@ pub struct MidsurfaceResult {
 }
 
 /// Extract a mid-plane shell mesh and per-triangle thickness field from a thin-walled solid.
-pub fn extract_midsurface(
-    solid: &EvaluatedSolid,
-    max_thickness: f64,
-) -> Result<MidsurfaceResult, String> {
+pub fn extract_midsurface(solid: &EvaluatedSolid, max_thickness: f64) -> Result<MidsurfaceResult, String> {
     if max_thickness <= 0.0 {
         return Err("max_thickness must be positive".into());
     }
@@ -402,11 +380,7 @@ pub fn extract_midsurface(
         used[j] = true;
         pair_count += 1;
 
-        let primary = if solid.faces[i].area >= solid.faces[j].area {
-            &solid.faces[i]
-        } else {
-            &solid.faces[j]
-        };
+        let primary = if solid.faces[i].area >= solid.faces[j].area { &solid.faces[i] } else { &solid.faces[j] };
         let shift = scale3(primary.normal, -0.5 * t);
 
         for &ti in &primary.tri_indices {
@@ -422,30 +396,15 @@ pub fn extract_midsurface(
     }
 
     if tris.is_empty() {
-        return Err(format!(
-            "no opposing parallel face pairs found within max_thickness = {max_thickness} m"
-        ));
+        return Err(format!("no opposing parallel face pairs found within max_thickness = {max_thickness} m"));
     }
 
-    let mean_thickness =
-        thickness_per_tri.iter().sum::<f64>() / (thickness_per_tri.len() as f64);
+    let mean_thickness = thickness_per_tri.iter().sum::<f64>() / (thickness_per_tri.len() as f64);
 
-    Ok(MidsurfaceResult {
-        verts,
-        tris,
-        normals,
-        thickness_per_tri,
-        mean_thickness,
-        pair_count,
-    })
+    Ok(MidsurfaceResult { verts, tris, normals, thickness_per_tri, mean_thickness, pair_count })
 }
 
-fn projected_bbox_overlaps(
-    a: ([f64; 3], [f64; 3]),
-    b: ([f64; 3], [f64; 3]),
-    u: [f64; 3],
-    v: [f64; 3],
-) -> bool {
+fn projected_bbox_overlaps(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), u: [f64; 3], v: [f64; 3]) -> bool {
     let proj = |bb: ([f64; 3], [f64; 3])| -> ([f64; 2], [f64; 2]) {
         let mut mn = [f64::INFINITY; 2];
         let mut mx = [f64::NEG_INFINITY; 2];
@@ -621,10 +580,7 @@ pub fn extract_beam_centerline(solid: &EvaluatedSolid) -> Result<BeamExtractResu
             let izz = (sign * izz0 - a * yc * yc).max(0.0);
             let iyz = sign * iyz0 - a * yc * zc;
 
-            let pt3 = add3(
-                mean,
-                add3(scale3(e1, s), add3(scale3(e2, yc), scale3(e3, zc))),
-            );
+            let pt3 = add3(mean, add3(scale3(e1, s), add3(scale3(e2, yc), scale3(e3, zc))));
             centerline.push(pt3);
             sum_area += a;
             sum_iyy += iyy;
@@ -676,26 +632,12 @@ pub fn extract_beam_centerline(solid: &EvaluatedSolid) -> Result<BeamExtractResu
     } else if fill < 0.72 {
         // Estimate I-beam flange & web thickness matching area and bounding box.
         let t_est = (area / (2.0 * width + height).max(1e-9)).clamp(1e-4, 0.25 * width.min(height));
-        BeamProfile::IBeam {
-            width,
-            height,
-            flange_t: t_est,
-            web_t: t_est,
-        }
+        BeamProfile::IBeam { width, height, flange_t: t_est, web_t: t_est }
     } else {
         BeamProfile::Rect { width, height }
     };
 
-    Ok(BeamExtractResult {
-        centerline: full_cl,
-        principal_axis: e1,
-        length,
-        area,
-        i_yy,
-        i_zz,
-        i_yz,
-        profile,
-    })
+    Ok(BeamExtractResult { centerline: full_cl, principal_axis: e1, length, area, i_yy, i_zz, i_yz, profile })
 }
 
 /// Slice a closed triangle mesh with a plane at `s` along `e1` and stitch intersection segments into 2D loops.
@@ -709,16 +651,8 @@ fn slice_mesh_plane(
 ) -> Vec<Vec<[f64; 2]>> {
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for &[a, b, c] in &solid.tris {
-        let p = [
-            solid.verts[a as usize],
-            solid.verts[b as usize],
-            solid.verts[c as usize],
-        ];
-        let d = [
-            dot3(sub3(p[0], origin), e1) - s,
-            dot3(sub3(p[1], origin), e1) - s,
-            dot3(sub3(p[2], origin), e1) - s,
-        ];
+        let p = [solid.verts[a as usize], solid.verts[b as usize], solid.verts[c as usize]];
+        let d = [dot3(sub3(p[0], origin), e1) - s, dot3(sub3(p[1], origin), e1) - s, dot3(sub3(p[2], origin), e1) - s];
         let mut hits = Vec::with_capacity(2);
         for i in 0..3 {
             let j = (i + 1) % 3;
@@ -787,10 +721,7 @@ fn slice_mesh_plane(
 
     // Orient outer loop CCW (positive) and inner hole loops CW (negative).
     raw_loops.sort_by(|a, b| {
-        polygon_signed_area(b)
-            .abs()
-            .partial_cmp(&polygon_signed_area(a).abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        polygon_signed_area(b).abs().partial_cmp(&polygon_signed_area(a).abs()).unwrap_or(std::cmp::Ordering::Equal)
     });
     for (idx, lp) in raw_loops.iter_mut().enumerate() {
         let a = polygon_signed_area(lp);
@@ -822,35 +753,20 @@ fn polygon_section_integrals(pts: &[[f64; 2]]) -> (f64, f64, f64, f64, f64, f64)
         izz12 += (y0 * y0 + y0 * y1 + y1 * y1) * cr;
         iyz24 += (y0 * z1 + 2.0 * y0 * z0 + 2.0 * y1 * z1 + y1 * z0) * cr;
     }
-    (
-        0.5 * a2,
-        cy6 / 6.0,
-        cz6 / 6.0,
-        iyy12 / 12.0,
-        izz12 / 12.0,
-        iyz24 / 24.0,
-    )
+    (0.5 * a2, cy6 / 6.0, cz6 / 6.0, iyy12 / 12.0, izz12 / 12.0, iyz24 / 24.0)
 }
 
 /// Fluid domain extraction mode for CFD simulation prep.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FluidVolumeMode {
     /// External bounding enclosure around the solid with `-x`/`+x` inlet/outlet and `body_wall`.
-    Enclosure {
-        pad_neg: [f64; 3],
-        pad_pos: [f64; 3],
-    },
+    Enclosure { pad_neg: [f64; 3], pad_pos: [f64; 3] },
     /// Internal fluid cavity extracted from a hollow shell/pipe solid by capping open ends.
-    InternalCavity {
-        cap_faces: Vec<CadEntityId>,
-    },
+    InternalCavity { cap_faces: Vec<CadEntityId> },
 }
 
 /// Extract an external CFD enclosure or internal fluid cavity volume from a solid mesh.
-pub fn extract_fluid_volume(
-    solid: &EvaluatedSolid,
-    mode: FluidVolumeMode,
-) -> Result<EvaluatedSolid, String> {
+pub fn extract_fluid_volume(solid: &EvaluatedSolid, mode: FluidVolumeMode) -> Result<EvaluatedSolid, String> {
     if solid.verts.is_empty() || solid.tris.is_empty() {
         return Err("cannot extract fluid volume from empty solid".into());
     }
@@ -963,9 +879,7 @@ pub fn extract_fluid_volume(
                     while cur != start && guard > 0 {
                         guard -= 1;
                         if let Some(cands) = next_map.get(&cur) {
-                            if let Some(&cand) =
-                                cands.iter().find(|&&c| !visited_edges.contains(&(cur, c)))
-                            {
+                            if let Some(&cand) = cands.iter().find(|&&c| !visited_edges.contains(&(cur, c))) {
                                 visited_edges.insert((cur, cand));
                                 cur = cand;
                                 if cur != start {
@@ -1027,11 +941,8 @@ fn jacobi_sym3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         let aqq = a[q][q];
         let apq = a[p][q];
         let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
+        let t =
+            if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = t * c;
 
@@ -1057,29 +968,16 @@ fn jacobi_sym3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         }
     }
     let evals = [a[0][0], a[1][1], a[2][2]];
-    let evecs = [
-        [v[0][0], v[1][0], v[2][0]],
-        [v[0][1], v[1][1], v[2][1]],
-        [v[0][2], v[1][2], v[2][2]],
-    ];
+    let evecs = [[v[0][0], v[1][0], v[2][0]], [v[0][1], v[1][1], v[2][1]], [v[0][2], v[1][2], v[2][2]]];
     (evals, evecs)
 }
 
 fn tri_normal(verts: &[[f64; 3]], t: [u32; 3]) -> [f64; 3] {
-    norm3(cross3(
-        sub3(verts[t[1] as usize], verts[t[0] as usize]),
-        sub3(verts[t[2] as usize], verts[t[0] as usize]),
-    ))
+    norm3(cross3(sub3(verts[t[1] as usize], verts[t[0] as usize]), sub3(verts[t[2] as usize], verts[t[0] as usize])))
 }
 
 fn tri_centroid(verts: &[[f64; 3]], t: [u32; 3]) -> [f64; 3] {
-    scale3(
-        add3(
-            add3(verts[t[0] as usize], verts[t[1] as usize]),
-            verts[t[2] as usize],
-        ),
-        1.0 / 3.0,
-    )
+    scale3(add3(add3(verts[t[0] as usize], verts[t[1] as usize]), verts[t[2] as usize]), 1.0 / 3.0)
 }
 
 fn dist2_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -1089,9 +987,7 @@ fn dist2_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brep::{
-        CadFeatureKind, CadPart, FeatureOp, compute_mass_props, evaluate_part,
-    };
+    use crate::brep::{CadFeatureKind, CadPart, FeatureOp, compute_mass_props, evaluate_part};
     use crate::sketch::DimValue;
     use std::collections::BTreeMap;
 
@@ -1102,11 +998,7 @@ mod tests {
             "PlateBox",
             CadFeatureKind::PrimitiveBox {
                 center: [0.0, 0.0, 0.0],
-                size: [
-                    DimValue::Value(0.40),
-                    DimValue::Value(0.30),
-                    DimValue::Value(0.005),
-                ],
+                size: [DimValue::Value(0.40), DimValue::Value(0.30), DimValue::Value(0.005)],
                 op: FeatureOp::NewBody,
             },
         );
@@ -1160,10 +1052,7 @@ mod tests {
         let solid = evaluate_part(&part, &BTreeMap::new()).unwrap();
         let enc = extract_fluid_volume(
             &solid,
-            FluidVolumeMode::Enclosure {
-                pad_neg: [0.2, 0.1, 0.1],
-                pad_pos: [0.4, 0.1, 0.1],
-            },
+            FluidVolumeMode::Enclosure { pad_neg: [0.2, 0.1, 0.1], pad_pos: [0.4, 0.1, 0.1] },
         )
         .expect("enclosure failed");
         assert!(enc.faces.iter().any(|f| f.id.tag == "inlet"));
@@ -1191,11 +1080,8 @@ mod tests {
             },
         );
         let shelled = evaluate_part(&shell_part, &BTreeMap::new()).unwrap();
-        let cav = extract_fluid_volume(
-            &shelled,
-            FluidVolumeMode::InternalCavity { cap_faces: Vec::new() },
-        )
-        .expect("cavity failed");
+        let cav = extract_fluid_volume(&shelled, FluidVolumeMode::InternalCavity { cap_faces: Vec::new() })
+            .expect("cavity failed");
         assert!(cav.faces.iter().any(|f| f.id.tag == "cavity_cap_0"));
         let cav_mp = compute_mass_props(&cav, 1.0);
         assert!(cav_mp.volume > 1e-4 && cav_mp.volume < 0.001);

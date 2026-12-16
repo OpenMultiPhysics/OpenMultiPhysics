@@ -77,26 +77,18 @@ fn main() {
             .and_then(|d| d.get_element_by_id("omp_canvas"))
             .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
         else {
-            show_fatal_banner(
-                "Missing canvas element",
-                "index.html requires <canvas id=\"omp_canvas\">.",
-            );
+            show_fatal_banner("Missing canvas element", "index.html requires <canvas id=\"omp_canvas\">.");
             return;
         };
 
         let started = eframe::WebRunner::new()
-            .start(
-                canvas,
-                eframe::WebOptions::default(),
-                Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-            )
+            .start(canvas, eframe::WebOptions::default(), Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
             .await;
 
         match started {
             Ok(()) => {
-                if let Some(loading) = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.get_element_by_id("loading"))
+                if let Some(loading) =
+                    web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("loading"))
                 {
                     loading.remove();
                 }

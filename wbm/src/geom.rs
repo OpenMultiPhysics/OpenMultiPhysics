@@ -127,14 +127,19 @@ pub enum FaceGeom {
 
 impl FaceGeom {
     pub fn is_curved(&self) -> bool {
-        matches!(self, FaceGeom::Arc { .. } | FaceGeom::SpherePatch { .. } | FaceGeom::Sphere { .. } | FaceGeom::HalfSphere { .. })
+        matches!(
+            self,
+            FaceGeom::Arc { .. } | FaceGeom::SpherePatch { .. } | FaceGeom::Sphere { .. } | FaceGeom::HalfSphere { .. }
+        )
     }
 
     /// Centre and radius for curved faces.
     pub fn sphere(&self) -> Option<(V3, f64)> {
         match self {
             FaceGeom::Arc { c, r, .. } => Some((V3::from2(*c), *r)),
-            FaceGeom::SpherePatch { c, r, .. } | FaceGeom::Sphere { c, r } | FaceGeom::HalfSphere { c, r, .. } => Some((V3::from_arr(*c), *r)),
+            FaceGeom::SpherePatch { c, r, .. } | FaceGeom::Sphere { c, r } | FaceGeom::HalfSphere { c, r, .. } => {
+                Some((V3::from_arr(*c), *r))
+            }
             _ => None,
         }
     }
@@ -367,7 +372,9 @@ impl FaceGeom {
                 eq3(*c, *c2) && (r - r2).abs() < tol && same_set(a, b)
             }
             (FaceGeom::SectorWall { c, r, a, b }, FaceGeom::SectorWall { c: c2, r: r2, a: a2, b: b2 }) => {
-                eq3(*c, *c2) && (r - r2).abs() < tol && ((eq3(*a, *a2) && eq3(*b, *b2)) || (eq3(*a, *b2) && eq3(*b, *a2)))
+                eq3(*c, *c2)
+                    && (r - r2).abs() < tol
+                    && ((eq3(*a, *a2) && eq3(*b, *b2)) || (eq3(*a, *b2) && eq3(*b, *a2)))
             }
             _ => false,
         }
@@ -419,11 +426,13 @@ impl FaceGeom {
                     for i in 0..=48 {
                         let t = if k == 0 { 2.0 * PI * i as f64 / 48.0 } else { PI * i as f64 / 48.0 };
                         let (a, b) = (t.cos() * r, t.sin() * r);
-                        st.push(c + match k {
-                            0 => V3::new(a, b, 0.0),
-                            1 => V3::new(a, 0.0, s * b),
-                            _ => V3::new(0.0, a, s * b),
-                        });
+                        st.push(
+                            c + match k {
+                                0 => V3::new(a, b, 0.0),
+                                1 => V3::new(a, 0.0, s * b),
+                                _ => V3::new(0.0, a, s * b),
+                            },
+                        );
                     }
                     strips.push(st);
                 }
@@ -437,11 +446,13 @@ impl FaceGeom {
                     for i in 0..=64 {
                         let t = 2.0 * PI * i as f64 / 64.0;
                         let (a, b) = (t.cos() * r, t.sin() * r);
-                        s.push(c + match k {
-                            0 => V3::new(a, b, 0.0),
-                            1 => V3::new(a, 0.0, b),
-                            _ => V3::new(0.0, a, b),
-                        });
+                        s.push(
+                            c + match k {
+                                0 => V3::new(a, b, 0.0),
+                                1 => V3::new(a, 0.0, b),
+                                _ => V3::new(0.0, a, b),
+                            },
+                        );
                     }
                     strips.push(s);
                 }
@@ -461,7 +472,9 @@ impl FaceGeom {
                 // subdivide each fan triangle n×n
                 for ii in 0..n {
                     for jj in 0..n - ii {
-                        let p = |u: usize, v: usize| map(a + (b - a) * (u as f64 / n as f64) + (c - a) * (v as f64 / n as f64));
+                        let p = |u: usize, v: usize| {
+                            map(a + (b - a) * (u as f64 / n as f64) + (c - a) * (v as f64 / n as f64))
+                        };
                         tris.push([p(ii, jj), p(ii + 1, jj), p(ii, jj + 1)]);
                         if ii + jj + 1 < n {
                             tris.push([p(ii + 1, jj), p(ii + 1, jj + 1), p(ii, jj + 1)]);

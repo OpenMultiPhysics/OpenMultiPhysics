@@ -269,7 +269,15 @@ mod accel {
     unsafe extern "C" {
         fn wbm_accel_symbolic(n: c_int, colstarts: *mut c_long, rowind: *mut c_int, pivoted: c_int) -> *mut c_void;
         fn wbm_accel_free(h: *mut c_void);
-        fn wbm_accel_solve(h: *mut c_void, n: c_int, colstarts: *mut c_long, rowind: *mut c_int, vals: *mut f64, nrhs: c_int, b: *mut f64) -> c_int;
+        fn wbm_accel_solve(
+            h: *mut c_void,
+            n: c_int,
+            colstarts: *mut c_long,
+            rowind: *mut c_int,
+            vals: *mut f64,
+            nrhs: c_int,
+            b: *mut f64,
+        ) -> c_int;
     }
 
     /// A symbolic LDLᵀ factorization with the pattern it belongs to.
@@ -290,7 +298,10 @@ mod accel {
     }
 
     /// Lower triangle of [Ar Ai; Ai −Ar] in CSC (pattern and values), consuming `trips` immediately.
-    fn real_system_csc(n: usize, trips: Vec<(usize, usize, C64)>) -> Result<(Vec<c_long>, Vec<c_int>, Vec<f64>), String> {
+    fn real_system_csc(
+        n: usize,
+        trips: Vec<(usize, usize, C64)>,
+    ) -> Result<(Vec<c_long>, Vec<c_int>, Vec<f64>), String> {
         let mut t: Vec<(usize, usize, f64)> = Vec::with_capacity(trips.len() * 2);
         for (i, j, v) in trips {
             if i >= n || j >= n {
@@ -330,7 +341,16 @@ mod accel {
     }
 
     /// One factorization + solve with a pooled symbolic factorization of the given kind.
-    fn attempt(cache: &SolverCache, n: usize, cs: &mut Vec<c_long>, ri: &mut Vec<c_int>, vals: &mut [f64], b: &mut [f64], m: usize, pivoted: bool) -> Result<(), String> {
+    fn attempt(
+        cache: &SolverCache,
+        n: usize,
+        cs: &mut Vec<c_long>,
+        ri: &mut Vec<c_int>,
+        vals: &mut [f64],
+        b: &mut [f64],
+        m: usize,
+        pivoted: bool,
+    ) -> Result<(), String> {
         let mut sym = {
             let mut pool = cache.accel.lock().unwrap();
             let k = pool.iter().position(|s| s.pivoted == pivoted && s.colstarts == *cs && s.rowind == *ri);
@@ -339,20 +359,39 @@ mod accel {
         if sym.is_none() {
             // the factorization refers to the structure arrays it was built from: it owns them
             let mut s = Symbolic { h: std::ptr::null_mut(), pivoted, colstarts: cs.clone(), rowind: ri.clone() };
-            s.h = unsafe { wbm_accel_symbolic((2 * n) as c_int, s.colstarts.as_mut_ptr(), s.rowind.as_mut_ptr(), pivoted as c_int) };
+            s.h = unsafe {
+                wbm_accel_symbolic((2 * n) as c_int, s.colstarts.as_mut_ptr(), s.rowind.as_mut_ptr(), pivoted as c_int)
+            };
             if s.h.is_null() {
                 return Err("Accelerate: symbolic factorisation of the FE matrix failed".into());
             }
             sym = Some(s);
         }
         let mut s = sym.unwrap();
-        let st = unsafe { wbm_accel_solve(s.h, (2 * n) as c_int, s.colstarts.as_mut_ptr(), s.rowind.as_mut_ptr(), vals.as_mut_ptr(), m as c_int, b.as_mut_ptr()) };
+        let st = unsafe {
+            wbm_accel_solve(
+                s.h,
+                (2 * n) as c_int,
+                s.colstarts.as_mut_ptr(),
+                s.rowind.as_mut_ptr(),
+                vals.as_mut_ptr(),
+                m as c_int,
+                b.as_mut_ptr(),
+            )
+        };
         cache.accel.lock().unwrap().push(s);
         if st != 0 { Err(format!("Accelerate: FE factorisation failed ({st})")) } else { Ok(()) }
     }
 
     /// max over columns of ‖A x − r‖ / ‖r‖ using the symmetric lower-triangle real matrix M = [Ar Ai; Ai −Ar].
-    fn relative_residual_real(n: usize, colstarts: &[c_long], rowind: &[c_int], vals: &[f64], b: &[f64], rx: &Mat<C64>) -> f64 {
+    fn relative_residual_real(
+        n: usize,
+        colstarts: &[c_long],
+        rowind: &[c_int],
+        vals: &[f64],
+        b: &[f64],
+        rx: &Mat<C64>,
+    ) -> f64 {
         let m = rx.ncols();
         let col_res = |j: usize| -> f64 {
             let y = &b[j * 2 * n..(j + 1) * 2 * n];
@@ -425,7 +464,12 @@ mod accel {
             }
             let res = relative_residual_real(n, &colstarts, &rowind, &vals, &b, rx);
             if timing {
-                eprintln!("  accelerate {} LDLᵀ {:.3}s (2n = {}, residual {res:.1e})", if pivoted { "pivoted" } else { "unpivoted" }, t0.elapsed().as_secs_f64(), 2 * n);
+                eprintln!(
+                    "  accelerate {} LDLᵀ {:.3}s (2n = {}, residual {res:.1e})",
+                    if pivoted { "pivoted" } else { "unpivoted" },
+                    t0.elapsed().as_secs_f64(),
+                    2 * n
+                );
             }
             if res < 1e-8 || pivoted {
                 for j in 0..m {
@@ -517,8 +561,31 @@ mod pardiso {
         let (maxfct, mnum, mtype, msglvl, nn, nr) = (1, 1, 6, 0, n as c_int, nrhs as c_int);
         let mut perm = vec![0 as c_int; n];
         let mut err: c_int = 0;
-        let run = |phase: c_int, pt: &mut [*mut c_void; 64], iparm: &mut [c_int; 64], perm: &mut [c_int], b: &mut [C64], x: &mut [C64], err: &mut c_int| unsafe {
-            pardiso(pt.as_mut_ptr(), &maxfct, &mnum, &mtype, &phase, &nn, m.vals.as_ptr() as *const c_void, ia.as_ptr(), ja.as_ptr(), perm.as_mut_ptr(), &nr, iparm.as_mut_ptr(), &msglvl, b.as_mut_ptr() as *mut c_void, x.as_mut_ptr() as *mut c_void, err);
+        let run = |phase: c_int,
+                   pt: &mut [*mut c_void; 64],
+                   iparm: &mut [c_int; 64],
+                   perm: &mut [c_int],
+                   b: &mut [C64],
+                   x: &mut [C64],
+                   err: &mut c_int| unsafe {
+            pardiso(
+                pt.as_mut_ptr(),
+                &maxfct,
+                &mnum,
+                &mtype,
+                &phase,
+                &nn,
+                m.vals.as_ptr() as *const c_void,
+                ia.as_ptr(),
+                ja.as_ptr(),
+                perm.as_mut_ptr(),
+                &nr,
+                iparm.as_mut_ptr(),
+                &msglvl,
+                b.as_mut_ptr() as *mut c_void,
+                x.as_mut_ptr() as *mut c_void,
+                err,
+            );
         };
         run(13, &mut pt, &mut iparm, &mut perm, &mut b, &mut x, &mut err);
         let e = err;

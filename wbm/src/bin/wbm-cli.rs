@@ -77,7 +77,9 @@ fn analytic_error(sol: &solver::Solution) -> Option<f64> {
     let (mut num, mut den) = (0.0, 0.0);
     for (p, v) in pts.iter().zip(vals) {
         let Some(v) = v else { continue };
-        let Some(ex) = analytic::pressure(an, *p, sol.k.re, sol.rho, sol.c.re, sol.prep.model.incident.as_ref()) else { continue };
+        let Some(ex) = analytic::pressure(an, *p, sol.k.re, sol.rho, sol.c.re, sol.prep.model.incident.as_ref()) else {
+            continue;
+        };
         num += (v.p - ex).norm_sqr();
         den += ex.norm_sqr();
     }
@@ -143,7 +145,11 @@ fn main() {
             // render a planar cut of a 3D solution: slice <id> out.png --axis z --pos 0
             let m = load(args.get(1).ok_or("missing model")?)?;
             let out = args.get(2).ok_or("missing output path")?;
-            let axis = match flag_str(&args, "--axis").unwrap_or("z") { "x" => 0, "y" => 1, _ => 2 };
+            let axis = match flag_str(&args, "--axis").unwrap_or("z") {
+                "x" => 0,
+                "y" => 1,
+                _ => 2,
+            };
             let pos = flag(&args, "--pos").unwrap_or(0.0);
             let freq = flag(&args, "--freq").unwrap_or(m.defaults.freq);
             let n = flag(&args, "--n").unwrap_or(m.defaults.n_trunc);
@@ -151,9 +157,19 @@ fn main() {
             let sol = run_one(m, freq, n, false)?;
             if let Some(mesh) = &sol.prep.fe {
                 let mut counts = vec![0usize; mesh.patch_names.len()];
-                for f in &mesh.bfaces { counts[f.patch] += 1; }
-                println!("  FE mesh: {} nodes, {} elements, {} solid voxels, cells {:?}", mesh.n_nodes(), mesh.elems.len(), mesh.n_solid_voxels, mesh.n);
-                for (i, p) in mesh.patch_names.iter().enumerate() { println!("    patch {p}: {} faces, bc {}", counts[i], sol.prep.fe_bc[i].label()); }
+                for f in &mesh.bfaces {
+                    counts[f.patch] += 1;
+                }
+                println!(
+                    "  FE mesh: {} nodes, {} elements, {} solid voxels, cells {:?}",
+                    mesh.n_nodes(),
+                    mesh.elems.len(),
+                    mesh.n_solid_voxels,
+                    mesh.n
+                );
+                for (i, p) in mesh.patch_names.iter().enumerate() {
+                    println!("    patch {p}: {} faces, bc {}", counts[i], sol.prep.fe_bc[i].label());
+                }
             }
             let (ua, va) = ((axis + 1) % 3, (axis + 2) % 3);
             let (ua, va) = if ua < va { (ua, va) } else { (va, ua) };
@@ -162,11 +178,28 @@ fn main() {
             let w = 600usize;
             let h = ((hi.get(va) - lo.get(va)) / (hi.get(ua) - lo.get(ua)) * w as f64) as usize;
             let mut origin = lo;
-            match axis { 0 => origin.x = pos, 1 => origin.y = pos, _ => origin.z = pos }
-            let mut u = V3::ZERO; let mut vv = V3::ZERO;
-            match ua { 0 => u.x = hi.x - lo.x, 1 => u.y = hi.y - lo.y, _ => u.z = hi.z - lo.z }
-            match va { 0 => vv.x = hi.x - lo.x, 1 => vv.y = hi.y - lo.y, _ => vv.z = hi.z - lo.z }
-            let q = if args.iter().any(|a| a == "--spl") { wbm::render::Quantity::Spl } else { wbm::render::Quantity::Real };
+            match axis {
+                0 => origin.x = pos,
+                1 => origin.y = pos,
+                _ => origin.z = pos,
+            }
+            let mut u = V3::ZERO;
+            let mut vv = V3::ZERO;
+            match ua {
+                0 => u.x = hi.x - lo.x,
+                1 => u.y = hi.y - lo.y,
+                _ => u.z = hi.z - lo.z,
+            }
+            match va {
+                0 => vv.x = hi.x - lo.x,
+                1 => vv.y = hi.y - lo.y,
+                _ => vv.z = hi.z - lo.z,
+            }
+            let q = if args.iter().any(|a| a == "--spl") {
+                wbm::render::Quantity::Spl
+            } else {
+                wbm::render::Quantity::Real
+            };
             let grid = wbm::render::FieldGrid::compute(&sol, origin, u, vv, w, h);
             let vals = grid.scalars(wbm::render::Component::Total, q, 0.0, sol.rho, sol.omega);
             let range = wbm::render::auto_range(&vals, q);
@@ -205,7 +238,14 @@ fn main() {
             println!("  max normalised boundary/interface residual: {maxe:.3e}");
             for (i, p) in sol.prep.model.probes.iter().enumerate() {
                 if let Some(v) = sol.eval(V3::from_arr(*p)) {
-                    println!("  probe {i} {:?}: p = {:.5e} {:+.5e}j  |p| = {:.4e} Pa  SPL = {:.2} dB", p, v.p.re, v.p.im, v.p.norm(), solver::spl(v.p));
+                    println!(
+                        "  probe {i} {:?}: p = {:.5e} {:+.5e}j  |p| = {:.4e} Pa  SPL = {:.2} dB",
+                        p,
+                        v.p.re,
+                        v.p.im,
+                        v.p.norm(),
+                        solver::spl(v.p)
+                    );
                 }
             }
             if let Some(out) = flag_str(&args, "--out") {
@@ -267,10 +307,19 @@ fn main() {
                 "im" => wbm::render::Quantity::Imag,
                 _ => wbm::render::Quantity::Real,
             };
-            let comp = if args.iter().any(|a| a == "--scat") { wbm::render::Component::Scattered } else { wbm::render::Component::Total };
-            let view = if m.defaults.view.len() == 4 { [m.defaults.view[0], m.defaults.view[1], m.defaults.view[2], m.defaults.view[3]] } else { [-1.0, -1.0, 1.0, 1.0] };
+            let comp = if args.iter().any(|a| a == "--scat") {
+                wbm::render::Component::Scattered
+            } else {
+                wbm::render::Component::Total
+            };
+            let view = if m.defaults.view.len() == 4 {
+                [m.defaults.view[0], m.defaults.view[1], m.defaults.view[2], m.defaults.view[3]]
+            } else {
+                [-1.0, -1.0, 1.0, 1.0]
+            };
             let sol = run_one(m, freq, n, false)?;
-            let (img, w, h) = wbm::render::render_2d(&sol, view, flag(&args, "--width").unwrap_or(800.0) as usize, q, comp, true);
+            let (img, w, h) =
+                wbm::render::render_2d(&sol, view, flag(&args, "--width").unwrap_or(800.0) as usize, q, comp, true);
             image::save_buffer(out, &img, w as u32, h as u32, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
             println!("  wrote {out}");
             Ok(())
@@ -311,7 +360,9 @@ fn main() {
             Ok(())
         }
         _ => {
-            println!("usage: wbm-cli list | all | validate | solve <id|file.json> [--freq F] [--n N] [--out f.csv] | sweep <id|file> [--fmin A --fmax B --steps S] | convergence <id|file> | export <id> <file.json>");
+            println!(
+                "usage: wbm-cli list | all | validate | solve <id|file.json> [--freq F] [--n N] [--out f.csv] | sweep <id|file> [--fmin A --fmax B --steps S] | convergence <id|file> | export <id> <file.json>"
+            );
             Ok(())
         }
     })();

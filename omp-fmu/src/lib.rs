@@ -174,8 +174,18 @@ pub extern "C" fn fmi2GetVersion() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi2SetDebugLogging(c: *mut c_void, logging_on: c_int, _n: usize, _categories: *const *const c_char) -> c_int {
-    unsafe { with_instance(c, "fmi2SetDebugLogging", |i| { i.logging_on = logging_on != 0; Ok(()) }) }
+pub unsafe extern "C" fn fmi2SetDebugLogging(
+    c: *mut c_void,
+    logging_on: c_int,
+    _n: usize,
+    _categories: *const *const c_char,
+) -> c_int {
+    unsafe {
+        with_instance(c, "fmi2SetDebugLogging", |i| {
+            i.logging_on = logging_on != 0;
+            Ok(())
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -188,7 +198,11 @@ pub unsafe extern "C" fn fmi2Instantiate(
     _visible: c_int,
     logging_on: c_int,
 ) -> *mut c_void {
-    let (logger, env) = if functions.is_null() { (None, std::ptr::null_mut()) } else { unsafe { ((*functions).logger, (*functions).component_environment) } };
+    let (logger, env) = if functions.is_null() {
+        (None, std::ptr::null_mut())
+    } else {
+        unsafe { ((*functions).logger, (*functions).component_environment) }
+    };
     let log = match logger {
         Some(l) => Log::V2 { logger: l, env },
         None => Log::None,
@@ -233,7 +247,14 @@ pub unsafe extern "C" fn fmi2FreeInstance(c: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi2SetupExperiment(c: *mut c_void, _tol_defined: c_int, _tol: f64, _start: f64, _stop_defined: c_int, _stop: f64) -> c_int {
+pub unsafe extern "C" fn fmi2SetupExperiment(
+    c: *mut c_void,
+    _tol_defined: c_int,
+    _tol: f64,
+    _start: f64,
+    _stop_defined: c_int,
+    _stop: f64,
+) -> c_int {
     unsafe { with_instance(c, "fmi2SetupExperiment", |_| Ok(())) }
 }
 
@@ -254,13 +275,19 @@ pub unsafe extern "C" fn fmi2Terminate(c: *mut c_void) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi2Reset(c: *mut c_void) -> c_int {
-    unsafe { with_instance(c, "fmi2Reset", |i| { i.rt.reset(); Ok(()) }) }
+    unsafe {
+        with_instance(c, "fmi2Reset", |i| {
+            i.rt.reset();
+            Ok(())
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi2SetReal(c: *mut c_void, vr: *const u32, n: usize, value: *const f64) -> c_int {
     unsafe {
-        let (vr, v) = (vrs(vr, n), if n == 0 || value.is_null() { &[][..] } else { std::slice::from_raw_parts(value, n) });
+        let (vr, v) =
+            (vrs(vr, n), if n == 0 || value.is_null() { &[][..] } else { std::slice::from_raw_parts(value, n) });
         with_instance(c, "fmi2SetReal", |i| set_reals(i, vr, v))
     }
 }
@@ -279,22 +306,46 @@ pub unsafe extern "C" fn fmi2GetReal(c: *mut c_void, vr: *const u32, n: usize, v
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi2SetInteger(c: *mut c_void, _vr: *const u32, n: usize, _value: *const c_int) -> c_int {
-    unsafe { with_instance(c, "fmi2SetInteger", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Integer variables".into()) }) }
+    unsafe {
+        with_instance(
+            c,
+            "fmi2SetInteger",
+            |_| if n == 0 { Ok(()) } else { Err("the FMU has no Integer variables".into()) },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi2GetInteger(c: *mut c_void, _vr: *const u32, n: usize, _value: *mut c_int) -> c_int {
-    unsafe { with_instance(c, "fmi2GetInteger", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Integer variables".into()) }) }
+    unsafe {
+        with_instance(
+            c,
+            "fmi2GetInteger",
+            |_| if n == 0 { Ok(()) } else { Err("the FMU has no Integer variables".into()) },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi2SetBoolean(c: *mut c_void, _vr: *const u32, n: usize, _value: *const c_int) -> c_int {
-    unsafe { with_instance(c, "fmi2SetBoolean", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) }) }
+    unsafe {
+        with_instance(
+            c,
+            "fmi2SetBoolean",
+            |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi2GetBoolean(c: *mut c_void, _vr: *const u32, n: usize, _value: *mut c_int) -> c_int {
-    unsafe { with_instance(c, "fmi2GetBoolean", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) }) }
+    unsafe {
+        with_instance(
+            c,
+            "fmi2GetBoolean",
+            |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -355,12 +406,24 @@ pub extern "C" fn fmi2GetStringStatus(_c: *mut c_void, _kind: c_int, _value: *mu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fmi2SetRealInputDerivatives(_c: *mut c_void, _vr: *const u32, _n: usize, _order: *const c_int, _value: *const f64) -> c_int {
+pub extern "C" fn fmi2SetRealInputDerivatives(
+    _c: *mut c_void,
+    _vr: *const u32,
+    _n: usize,
+    _order: *const c_int,
+    _value: *const f64,
+) -> c_int {
     unsupported("fmi2SetRealInputDerivatives")
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fmi2GetRealOutputDerivatives(_c: *mut c_void, _vr: *const u32, _n: usize, _order: *const c_int, _value: *mut f64) -> c_int {
+pub extern "C" fn fmi2GetRealOutputDerivatives(
+    _c: *mut c_void,
+    _vr: *const u32,
+    _n: usize,
+    _order: *const c_int,
+    _value: *mut f64,
+) -> c_int {
     unsupported("fmi2GetRealOutputDerivatives")
 }
 
@@ -390,12 +453,25 @@ pub extern "C" fn fmi2SerializeFMUstate(_c: *mut c_void, _state: *mut c_void, _d
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fmi2DeSerializeFMUstate(_c: *mut c_void, _data: *const u8, _size: usize, _state: *mut *mut c_void) -> c_int {
+pub extern "C" fn fmi2DeSerializeFMUstate(
+    _c: *mut c_void,
+    _data: *const u8,
+    _size: usize,
+    _state: *mut *mut c_void,
+) -> c_int {
     unsupported("fmi2DeSerializeFMUstate")
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fmi2GetDirectionalDerivative(_c: *mut c_void, _unknown: *const u32, _nu: usize, _known: *const u32, _nk: usize, _dv_known: *const f64, _dv_unknown: *mut f64) -> c_int {
+pub extern "C" fn fmi2GetDirectionalDerivative(
+    _c: *mut c_void,
+    _unknown: *const u32,
+    _nu: usize,
+    _known: *const u32,
+    _nk: usize,
+    _dv_known: *const f64,
+    _dv_unknown: *mut f64,
+) -> c_int {
     unsupported("fmi2GetDirectionalDerivative")
 }
 
@@ -409,8 +485,18 @@ pub extern "C" fn fmi3GetVersion() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3SetDebugLogging(c: *mut c_void, logging_on: bool, _n: usize, _categories: *const *const c_char) -> c_int {
-    unsafe { with_instance(c, "fmi3SetDebugLogging", |i| { i.logging_on = logging_on; Ok(()) }) }
+pub unsafe extern "C" fn fmi3SetDebugLogging(
+    c: *mut c_void,
+    logging_on: bool,
+    _n: usize,
+    _categories: *const *const c_char,
+) -> c_int {
+    unsafe {
+        with_instance(c, "fmi3SetDebugLogging", |i| {
+            i.logging_on = logging_on;
+            Ok(())
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -470,7 +556,14 @@ pub unsafe extern "C" fn fmi3FreeInstance(c: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3EnterInitializationMode(c: *mut c_void, _tol_defined: bool, _tol: f64, _start: f64, _stop_defined: bool, _stop: f64) -> c_int {
+pub unsafe extern "C" fn fmi3EnterInitializationMode(
+    c: *mut c_void,
+    _tol_defined: bool,
+    _tol: f64,
+    _start: f64,
+    _stop_defined: bool,
+    _stop: f64,
+) -> c_int {
     unsafe { with_instance(c, "fmi3EnterInitializationMode", |_| Ok(())) }
 }
 
@@ -486,13 +579,27 @@ pub unsafe extern "C" fn fmi3Terminate(c: *mut c_void) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmi3Reset(c: *mut c_void) -> c_int {
-    unsafe { with_instance(c, "fmi3Reset", |i| { i.rt.reset(); Ok(()) }) }
+    unsafe {
+        with_instance(c, "fmi3Reset", |i| {
+            i.rt.reset();
+            Ok(())
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3SetFloat64(c: *mut c_void, vr: *const u32, n: usize, value: *const f64, n_values: usize) -> c_int {
+pub unsafe extern "C" fn fmi3SetFloat64(
+    c: *mut c_void,
+    vr: *const u32,
+    n: usize,
+    value: *const f64,
+    n_values: usize,
+) -> c_int {
     unsafe {
-        let (vr, v) = (vrs(vr, n), if n_values == 0 || value.is_null() { &[][..] } else { std::slice::from_raw_parts(value, n_values) });
+        let (vr, v) = (
+            vrs(vr, n),
+            if n_values == 0 || value.is_null() { &[][..] } else { std::slice::from_raw_parts(value, n_values) },
+        );
         with_instance(c, "fmi3SetFloat64", |i| {
             if v.len() < vr.len() {
                 return Err("fewer values than value references".into());
@@ -503,7 +610,13 @@ pub unsafe extern "C" fn fmi3SetFloat64(c: *mut c_void, vr: *const u32, n: usize
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3GetFloat64(c: *mut c_void, vr: *const u32, n: usize, value: *mut f64, n_values: usize) -> c_int {
+pub unsafe extern "C" fn fmi3GetFloat64(
+    c: *mut c_void,
+    vr: *const u32,
+    n: usize,
+    value: *mut f64,
+    n_values: usize,
+) -> c_int {
     unsafe {
         let vr = vrs(vr, n);
         if n == 0 || value.is_null() {
@@ -515,27 +628,73 @@ pub unsafe extern "C" fn fmi3GetFloat64(c: *mut c_void, vr: *const u32, n: usize
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3SetInt32(c: *mut c_void, _vr: *const u32, n: usize, _value: *const i32, _n_values: usize) -> c_int {
-    unsafe { with_instance(c, "fmi3SetInt32", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Int32 variables".into()) }) }
+pub unsafe extern "C" fn fmi3SetInt32(
+    c: *mut c_void,
+    _vr: *const u32,
+    n: usize,
+    _value: *const i32,
+    _n_values: usize,
+) -> c_int {
+    unsafe {
+        with_instance(c, "fmi3SetInt32", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Int32 variables".into()) })
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3GetInt32(c: *mut c_void, _vr: *const u32, n: usize, _value: *mut i32, _n_values: usize) -> c_int {
-    unsafe { with_instance(c, "fmi3GetInt32", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Int32 variables".into()) }) }
+pub unsafe extern "C" fn fmi3GetInt32(
+    c: *mut c_void,
+    _vr: *const u32,
+    n: usize,
+    _value: *mut i32,
+    _n_values: usize,
+) -> c_int {
+    unsafe {
+        with_instance(c, "fmi3GetInt32", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Int32 variables".into()) })
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3SetBoolean(c: *mut c_void, _vr: *const u32, n: usize, _value: *const bool, _n_values: usize) -> c_int {
-    unsafe { with_instance(c, "fmi3SetBoolean", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) }) }
+pub unsafe extern "C" fn fmi3SetBoolean(
+    c: *mut c_void,
+    _vr: *const u32,
+    n: usize,
+    _value: *const bool,
+    _n_values: usize,
+) -> c_int {
+    unsafe {
+        with_instance(
+            c,
+            "fmi3SetBoolean",
+            |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3GetBoolean(c: *mut c_void, _vr: *const u32, n: usize, _value: *mut bool, _n_values: usize) -> c_int {
-    unsafe { with_instance(c, "fmi3GetBoolean", |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) }) }
+pub unsafe extern "C" fn fmi3GetBoolean(
+    c: *mut c_void,
+    _vr: *const u32,
+    n: usize,
+    _value: *mut bool,
+    _n_values: usize,
+) -> c_int {
+    unsafe {
+        with_instance(
+            c,
+            "fmi3GetBoolean",
+            |_| if n == 0 { Ok(()) } else { Err("the FMU has no Boolean variables".into()) },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3SetString(c: *mut c_void, vr: *const u32, n: usize, value: *const *const c_char, _n_values: usize) -> c_int {
+pub unsafe extern "C" fn fmi3SetString(
+    c: *mut c_void,
+    vr: *const u32,
+    n: usize,
+    value: *const *const c_char,
+    _n_values: usize,
+) -> c_int {
     unsafe {
         let vr = vrs(vr, n);
         if n == 0 || value.is_null() {
@@ -546,7 +705,13 @@ pub unsafe extern "C" fn fmi3SetString(c: *mut c_void, vr: *const u32, n: usize,
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fmi3GetString(c: *mut c_void, vr: *const u32, n: usize, value: *mut *const c_char, _n_values: usize) -> c_int {
+pub unsafe extern "C" fn fmi3GetString(
+    c: *mut c_void,
+    vr: *const u32,
+    n: usize,
+    value: *mut *const c_char,
+    _n_values: usize,
+) -> c_int {
     unsafe {
         let vr = vrs(vr, n);
         if n == 0 || value.is_null() {
@@ -607,7 +772,14 @@ pub extern "C" fn fmi3FreeFMUState(_c: *mut c_void, _state: *mut *mut c_void) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fmi3GetOutputDerivatives(_c: *mut c_void, _vr: *const u32, _n: usize, _order: *const i32, _value: *mut f64, _n_values: usize) -> c_int {
+pub extern "C" fn fmi3GetOutputDerivatives(
+    _c: *mut c_void,
+    _vr: *const u32,
+    _n: usize,
+    _order: *const i32,
+    _value: *mut f64,
+    _n_values: usize,
+) -> c_int {
     unsupported("fmi3GetOutputDerivatives")
 }
 

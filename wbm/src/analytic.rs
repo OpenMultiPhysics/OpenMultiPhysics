@@ -129,7 +129,9 @@ pub fn pressure(an: &Analytic, x: V3, k: f64, rho: f64, c: f64, inc: Option<&Pla
             let (hr, _) = hankel2_with_deriv(0, k * r);
             Some(-J * rho * c * vn * hr[0] / hda[0])
         }
-        Analytic::RigidSphere { center, a } | Analytic::SoftSphere { center, a } | Analytic::ImpedanceSphere { center, a, .. } => {
+        Analytic::RigidSphere { center, a }
+        | Analytic::SoftSphere { center, a }
+        | Analytic::ImpedanceSphere { center, a, .. } => {
             let cen = V3::from_arr(*center);
             let pw = inc?;
             let (amp, d) = pw_at(pw, cen, k);
@@ -144,7 +146,8 @@ pub fn pressure(an: &Analytic, x: V3, k: f64, rho: f64, c: f64, inc: Option<&Pla
             let pw = inc?;
             let mut p = C64::new(0.0, 0.0);
             for (amp, d) in mirrored_waves(pw, cen, k) {
-                p += amp * (-J * k * d.dot(x - cen)).exp() + sphere_scattered(cen, *a, Some(C64::new(0.0, 0.0)), amp, d, x, k)?;
+                p += amp * (-J * k * d.dot(x - cen)).exp()
+                    + sphere_scattered(cen, *a, Some(C64::new(0.0, 0.0)), amp, d, x, k)?;
             }
             Some(p)
         }
@@ -204,7 +207,9 @@ pub fn far_field(an: &Analytic, dir: V3, k: f64, rho: f64, c: f64, inc: Option<&
             }
             Some(amp * f)
         }
-        Analytic::RigidSphere { center, a } | Analytic::SoftSphere { center, a } | Analytic::ImpedanceSphere { center, a, .. } => {
+        Analytic::RigidSphere { center, a }
+        | Analytic::SoftSphere { center, a }
+        | Analytic::ImpedanceSphere { center, a, .. } => {
             let (amp, d) = pw_at(inc?, V3::from_arr(*center), k);
             Some(sphere_far(*a, sphere_beta(an, rho, c), amp, d, dir, k))
         }

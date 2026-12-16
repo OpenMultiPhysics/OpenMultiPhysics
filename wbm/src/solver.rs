@@ -71,7 +71,17 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(freq: f64, n_trunc: f64) -> Self {
-        Settings { freq, n_trunc, n_ext: n_trunc, min_ext_order: 8, w_min: 2, geo_factor: 2.0, z_int_factor: 1.0, quad_density: 1.0, par: Par::rayon(0) }
+        Settings {
+            freq,
+            n_trunc,
+            n_ext: n_trunc,
+            min_ext_order: 8,
+            w_min: 2,
+            geo_factor: 2.0,
+            z_int_factor: 1.0,
+            quad_density: 1.0,
+            par: Par::rayon(0),
+        }
     }
 }
 
@@ -146,7 +156,9 @@ pub fn build_sets(prep: &Prepared, k: C64, s: &Settings) -> Result<Vec<WaveSet>,
             }
             SubKind::Exterior { center, radius, half, .. } => {
                 if k.im.abs() > 1e-12 * k.re.abs() {
-                    return Err("fluid damping (complex sound speed) is not supported together with an unbounded domain".into());
+                    return Err(
+                        "fluid damping (complex sound speed) is not supported together with an unbounded domain".into(),
+                    );
                 }
                 let nmax = ((s.n_ext * k.re * radius).ceil() as usize).max(s.min_ext_order);
                 let ws = if dim3 {
@@ -233,7 +245,15 @@ pub fn incident_in(prep: &Prepared, s: usize, x: V3, k: C64) -> (C64, [C64; 3]) 
 /// Particular solution of subdomain `s`: the sources it contains (for an unbounded
 /// subdomain: all sources in its shared unbounded region), their baffle images and the
 /// incident wave (if `with_incident`).
-pub fn particular_solution(prep: &Prepared, s: usize, x: V3, k: C64, rho: f64, omega: f64, with_incident: bool) -> (C64, [C64; 3]) {
+pub fn particular_solution(
+    prep: &Prepared,
+    s: usize,
+    x: V3,
+    k: C64,
+    rho: f64,
+    omega: f64,
+    with_incident: bool,
+) -> (C64, [C64; 3]) {
     let mut p = ZERO;
     let mut g = [ZERO; 3];
     if prep.fe_index == Some(s) {
@@ -465,7 +485,13 @@ struct FeCoupling {
     f_fe: Vec<C64>,
 }
 
-fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par, cancel: Option<&AtomicBool>) -> Result<FeCoupling, String> {
+fn fe_coupling(
+    ctx: &Ctx,
+    mesh: &crate::fe::FeMesh,
+    e: usize,
+    par: Par,
+    cancel: Option<&AtomicBool>,
+) -> Result<FeCoupling, String> {
     let kmax = side_kmax(ctx, e);
     let order = (3 + (kmax * mesh.cell[0].max(mesh.cell[1]).max(mesh.cell[2]) * 1.5).ceil() as usize).min(10);
     // Interface node numbering in deterministic outer-face order.
@@ -486,7 +512,8 @@ fn fe_coupling(ctx: &Ctx, mesh: &crate::fe::FeMesh, e: usize, par: Par, cancel: 
     let mut wb_blocks: Vec<Mat<C64>> = members.iter().map(|&c| Mat::<C64>::zeros(ne, ctx.sets[c].len())).collect();
     let mut wb_load = vec![ZERO; ne];
     let mut c_wb_fe = Mat::<C64>::zeros(ne, ni);
-    let mut c_fe_wb: Vec<(usize, Mat<C64>)> = members.iter().map(|&c| (c, Mat::<C64>::zeros(ni, ctx.sets[c].len()))).collect();
+    let mut c_fe_wb: Vec<(usize, Mat<C64>)> =
+        members.iter().map(|&c| (c, Mat::<C64>::zeros(ni, ctx.sets[c].len()))).collect();
     let mut f_fe = vec![ZERO; ni];
     let mut nq = 0usize;
 
@@ -589,7 +616,12 @@ pub fn solve_with_adjoint(prep: Arc<Prepared>, s: &Settings) -> Result<(Solution
     solve_impl(prep, s, true, None).map(|(sol, adj)| (sol, adj.expect("adjoint solver")))
 }
 
-fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool, cancel: Option<&AtomicBool>) -> Result<(Solution, Option<AdjointSolver>), String> {
+fn solve_impl(
+    prep: Arc<Prepared>,
+    s: &Settings,
+    with_adjoint: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Solution, Option<AdjointSolver>), String> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED.into());
     }
@@ -655,7 +687,11 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool, cancel: Opt
         let timing = std::env::var("WBM_TIMING").is_ok();
         let sys = crate::fe::assemble_cancellable(mesh, &prep.fe_bc, &prep.fe_vel, k, rho, omega, zc, cancel)?;
         if timing {
-            eprintln!("fe assemble {:.3}s (coupling done before: {:.3}s)", tm.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64());
+            eprintln!(
+                "fe assemble {:.3}s (coupling done before: {:.3}s)",
+                tm.elapsed().as_secs_f64(),
+                t0.elapsed().as_secs_f64()
+            );
         }
         let nfe = mesh.n_nodes();
         fe_ndof = nfe;
@@ -695,7 +731,12 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool, cancel: Opt
         drop(rhs_fe);
         crate::sparse::solve_in_place_cancel(&prep.fe_cache, nfe, triplets, &mut r, cancel)?;
         if timing {
-            eprintln!("fe factorisation + {} rhs ({}) {:.3}s", n + 1, crate::sparse::Backend::current().name(), tm.elapsed().as_secs_f64());
+            eprintln!(
+                "fe factorisation + {} rhs ({}) {:.3}s",
+                n + 1,
+                crate::sparse::Backend::current().name(),
+                tm.elapsed().as_secs_f64()
+            );
         }
         // A_WB − C_WB-FE H ,  b − C_WB-FE h
         let e = prep.fe_exterior.unwrap();
@@ -810,7 +851,20 @@ fn solve_impl(prep: Arc<Prepared>, s: &Settings, with_adjoint: bool, cancel: Opt
     } else {
         None
     };
-    let sol = Solution { prep, freq: s.freq, omega, k, rho, c, z_int, sets, offsets, coeffs, fe_values: Arc::new(fe_values), stats };
+    let sol = Solution {
+        prep,
+        freq: s.freq,
+        omega,
+        k,
+        rho,
+        c,
+        z_int,
+        sets,
+        offsets,
+        coeffs,
+        fe_values: Arc::new(fe_values),
+        stats,
+    };
     Ok((sol, adj))
 }
 
@@ -858,7 +912,14 @@ impl AdjointSolver {
     }
 
     /// Exact total derivative `dJ / dx = dj_dx_explicit + 2 Re(lambda^T (db - dA * w))` for a real parameter `x`.
-    pub fn sensitivity(&self, lambda: &[C64], sol: &Solution, da: Option<&Mat<C64>>, db: Option<&Mat<C64>>, dj_dx_explicit: f64) -> f64 {
+    pub fn sensitivity(
+        &self,
+        lambda: &[C64],
+        sol: &Solution,
+        da: Option<&Mat<C64>>,
+        db: Option<&Mat<C64>>,
+        dj_dx_explicit: f64,
+    ) -> f64 {
         assert_eq!(lambda.len(), self.n, "sensitivity: lambda length mismatch");
         assert_eq!(sol.coeffs.len(), self.n, "sensitivity: sol.coeffs length mismatch");
         let mut acc = ZERO;
@@ -890,7 +951,12 @@ impl AdjointSolver {
     /// Exact sensitivities `(d_vel_amp_re, d_vel_amp_im, d_imp_yn_re, d_imp_yn_im, d_pres_re, d_pres_im)`
     /// for the boundary condition on `prep.faces[face_idx]` using a single-face evaluation (zero LU solve).
     /// Here `yn = 1/z` is the surface admittance on `Bc::Impedance` / `Bc::Absorbing` faces.
-    pub fn face_bc_sensitivity(&self, sol: &Solution, lambda: &[C64], face_idx: usize) -> (f64, f64, f64, f64, f64, f64) {
+    pub fn face_bc_sensitivity(
+        &self,
+        sol: &Solution,
+        lambda: &[C64],
+        face_idx: usize,
+    ) -> (f64, f64, f64, f64, f64, f64) {
         assert_eq!(lambda.len(), self.n, "face_bc_sensitivity: lambda length mismatch");
         assert_eq!(sol.coeffs.len(), self.n, "face_bc_sensitivity: sol.coeffs length mismatch");
         let Some(face) = self.prep.faces.get(face_idx) else {
@@ -1091,7 +1157,8 @@ impl AdjointSolver {
         let dspl_dp = p.conj() * (10.0 / (10.0_f64.ln() * p_norm_sq));
         let ctx = self.ctx();
         let unit_src = crate::model::Source { pos: src.pos, strength: C64::new(1.0, 0.0), kind: src.kind };
-        let (pu, _) = with_mirror(&self.prep, mic, |y| source_field(&unit_src, y, ctx.k, ctx.rho, ctx.omega, self.prep.is_3d()));
+        let (pu, _) =
+            with_mirror(&self.prep, mic, |y| source_field(&unit_src, y, ctx.k, ctx.rho, ctx.omega, self.prep.is_3d()));
         let v = dspl_dp * pu;
         (2.0 * v.re, -2.0 * v.im)
     }
@@ -1244,7 +1311,9 @@ impl Solution {
         if let (Some(mesh), Some(e), Some(fi)) = (&self.prep.fe, self.prep.fe_exterior, self.prep.fe_index) {
             let step = (mesh.outer.len() / 400).max(1);
             for f in mesh.outer.iter().step_by(step) {
-                let c = (mesh.nodes[f.nodes[0]] + mesh.nodes[f.nodes[1]] + mesh.nodes[f.nodes[2]] + mesh.nodes[f.nodes[3]]) * 0.25;
+                let c =
+                    (mesh.nodes[f.nodes[0]] + mesh.nodes[f.nodes[1]] + mesh.nodes[f.nodes[2]] + mesh.nodes[f.nodes[3]])
+                        * 0.25;
                 let pf = self.eval_in(fi, c);
                 let pw = self.eval_in(e, c);
                 pref = pref.max(pf.p.norm());
@@ -1258,7 +1327,12 @@ impl Solution {
     /// (exterior problems), computed from the far field.
     pub fn radiated_power(&self) -> Option<f64> {
         self.prep.exterior_index?;
-        if self.prep.exteriors.iter().any(|&e| matches!(self.prep.subs[e].kind, SubKind::Exterior { group, .. } if group != 0)) {
+        if self
+            .prep
+            .exteriors
+            .iter()
+            .any(|&e| matches!(self.prep.subs[e].kind, SubKind::Exterior { group, .. } if group != 0))
+        {
             return None; // several disjoint unbounded regions
         }
         let zc = (self.rho * self.c).re;

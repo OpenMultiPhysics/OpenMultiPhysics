@@ -34,8 +34,20 @@ pub fn examples(v: &Value) -> Vec<Example> {
         .filter_map(|e| {
             let id = str_of(e, "id")?.to_owned();
             let physics: Vec<&str> = array(e, "physics").iter().filter_map(Value::as_str).collect();
-            let info: Vec<String> = [str_of(e, "dim").unwrap_or("").to_owned(), str_of(e, "complexity").unwrap_or("").to_owned(), physics.join(", ")].into_iter().filter(|s| !s.is_empty()).collect();
-            Some(Example { name: str_of(e, "name").unwrap_or(&id).to_owned(), topic: str_of(e, "topic").unwrap_or("").to_owned(), info: info.join(" \u{b7} "), id })
+            let info: Vec<String> = [
+                str_of(e, "dim").unwrap_or("").to_owned(),
+                str_of(e, "complexity").unwrap_or("").to_owned(),
+                physics.join(", "),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+            Some(Example {
+                name: str_of(e, "name").unwrap_or(&id).to_owned(),
+                topic: str_of(e, "topic").unwrap_or("").to_owned(),
+                info: info.join(" \u{b7} "),
+                id,
+            })
         })
         .collect();
     out.sort_by_key(|e| e.name.to_lowercase());
@@ -82,7 +94,12 @@ impl Study {
 pub fn study(v: &Value) -> Option<Study> {
     let s = v.get("study")?;
     let num = |k: &str| s.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-    Some(Study { kind: str_of(s, "kind").unwrap_or("").to_owned(), t_end: num("t_end"), dt: num("dt"), out_dt: num("out_dt") })
+    Some(Study {
+        kind: str_of(s, "kind").unwrap_or("").to_owned(),
+        t_end: num("t_end"),
+        dt: num("dt"),
+        out_dt: num("out_dt"),
+    })
 }
 
 /// Body of `PUT /sessions/{sid}/study` (the `set_study` tool arguments) for the editable fields.
@@ -126,17 +143,33 @@ pub fn params(v: &Value) -> Params {
         .filter_map(|p| {
             let vals: Vec<f64> = array(p, "values").iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect();
             let value = Values::Num(vals);
-            Some(Param { name: str_of(p, "name")?.to_owned(), unit: str_of(p, "unit").unwrap_or("").to_owned(), description: str_of(p, "description").unwrap_or("").to_owned(), server: value.clone(), value })
+            Some(Param {
+                name: str_of(p, "name")?.to_owned(),
+                unit: str_of(p, "unit").unwrap_or("").to_owned(),
+                description: str_of(p, "description").unwrap_or("").to_owned(),
+                server: value.clone(),
+                value,
+            })
         })
         .collect();
     params.extend(array(v, "choice_params").iter().filter_map(|p| {
         let options: Vec<String> = array(p, "options").iter().filter_map(|o| o.as_str().map(str::to_owned)).collect();
         let vals: Vec<String> = array(p, "values").iter().filter_map(|o| o.as_str().map(str::to_owned)).collect();
         let value = Values::Choice(vals, options);
-        Some(Param { name: str_of(p, "name")?.to_owned(), unit: String::new(), description: str_of(p, "description").unwrap_or("").to_owned(), server: value.clone(), value })
+        Some(Param {
+            name: str_of(p, "name")?.to_owned(),
+            unit: String::new(),
+            description: str_of(p, "description").unwrap_or("").to_owned(),
+            server: value.clone(),
+            value,
+        })
     }));
     params.sort_by_key(|p| p.name.to_lowercase());
-    let cases = array(v, "cases").iter().enumerate().map(|(i, c)| str_of(c, "name").map(str::to_owned).unwrap_or_else(|| format!("Case {}", i + 1))).collect();
+    let cases = array(v, "cases")
+        .iter()
+        .enumerate()
+        .map(|(i, c)| str_of(c, "name").map(str::to_owned).unwrap_or_else(|| format!("Case {}", i + 1)))
+        .collect();
     Params { params, cases }
 }
 
@@ -147,7 +180,11 @@ pub fn patch_body(ps: &[Param]) -> String {
         .filter(|p| p.dirty())
         .map(|p| {
             let v = match &p.value {
-                Values::Num(x) => Value::Array(x.iter().map(|f| serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null)).collect()),
+                Values::Num(x) => Value::Array(
+                    x.iter()
+                        .map(|f| serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null))
+                        .collect(),
+                ),
                 Values::Choice(x, _) => Value::Array(x.iter().cloned().map(Value::String).collect()),
             };
             (p.name.clone(), v)
@@ -321,7 +358,11 @@ pub struct Issue {
 pub fn check(v: &Value) -> Vec<Issue> {
     let mut out: Vec<Issue> = array(v, "issues")
         .iter()
-        .map(|i| Issue { error: i.get("error").and_then(Value::as_bool).unwrap_or(false), component: i.get("component").and_then(Value::as_u64), text: str_of(i, "text").unwrap_or("").to_owned() })
+        .map(|i| Issue {
+            error: i.get("error").and_then(Value::as_bool).unwrap_or(false),
+            component: i.get("component").and_then(Value::as_u64),
+            text: str_of(i, "text").unwrap_or("").to_owned(),
+        })
         .collect();
     out.sort_by_key(|i| !i.error);
     out
@@ -344,7 +385,8 @@ pub struct CurveInfo {
 
 impl CurveInfo {
     pub fn label(&self) -> String {
-        let n = if self.component.is_empty() { self.name.clone() } else { format!("{} | {}", self.component, self.name) };
+        let n =
+            if self.component.is_empty() { self.name.clone() } else { format!("{} | {}", self.component, self.name) };
         if self.unit.is_empty() { n } else { format!("{n} [{}]", self.unit) }
     }
 }
@@ -433,7 +475,15 @@ const MAP_BOX: [f32; 2] = [76.0, 60.0];
 pub fn model_map(v: &Value) -> ModelMap {
     let comps: Vec<MapComp> = array(v, "components")
         .iter()
-        .filter_map(|c| Some(MapComp { id: c.get("id")?.as_u64()?, kind: str_of(c, "kind").unwrap_or("").to_owned(), name: str_of(c, "name").unwrap_or("").to_owned(), pos: pt(c.get("pos")?)?, size: c.get("size").and_then(pt).unwrap_or(MAP_BOX) }))
+        .filter_map(|c| {
+            Some(MapComp {
+                id: c.get("id")?.as_u64()?,
+                kind: str_of(c, "kind").unwrap_or("").to_owned(),
+                name: str_of(c, "name").unwrap_or("").to_owned(),
+                pos: pt(c.get("pos")?)?,
+                size: c.get("size").and_then(pt).unwrap_or(MAP_BOX),
+            })
+        })
         .collect();
     let centre = |id: u64| comps.iter().find(|c| c.id == id).map(|c| c.pos);
     let wires = array(v, "connections")
@@ -446,6 +496,9 @@ pub fn model_map(v: &Value) -> ModelMap {
             Some(line)
         })
         .collect();
-    let notes = array(v, "notes").iter().filter_map(|n| Some((pt(n.get("pos")?)?, str_of(n, "text").unwrap_or("").to_owned()))).collect();
+    let notes = array(v, "notes")
+        .iter()
+        .filter_map(|n| Some((pt(n.get("pos")?)?, str_of(n, "text").unwrap_or("").to_owned())))
+        .collect();
     ModelMap { comps, wires, notes }
 }

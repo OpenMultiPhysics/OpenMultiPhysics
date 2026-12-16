@@ -10,6 +10,12 @@ build = "build.rs"
 name = "_native"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# CI build optimization: matches `omp`'s default feature set so Cargo reuses compiled
+# `omp-core`/`omp-demos`/`omp-render` rlibs instead of recompiling them; ThinLTO strips unused GUI code.
+ci-unified-gui = ["omp/gui"]
+
 [dependencies]
 omp = { path = "../omp", default-features = false }
 omp-core = { path = "../omp-core" }
@@ -17,3 +23,6 @@ omp-core = { path = "../omp-core" }
 pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39"] }
 rayon.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

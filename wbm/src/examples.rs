@@ -3,9 +3,9 @@
 use crate::build2d::{self, Poly2, Region2, rect, regular_polygon};
 use crate::build3d::{self, BoxSpec, ConvexObstacle};
 use crate::geom::FaceGeom;
-use crate::model::*;
 #[allow(unused_imports)]
 use crate::model::Baffle;
+use crate::model::*;
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
 
@@ -18,40 +18,155 @@ pub struct Example {
 
 pub fn all() -> Vec<Example> {
     vec![
-        Example { id: "cyl_rigid", category: "2D scattering", title: "Rigid cylinder (exact reference)", build: cyl_rigid },
-        Example { id: "cyl_soft", category: "2D scattering", title: "Sound-soft cylinder (exact reference)", build: cyl_soft },
+        Example {
+            id: "cyl_rigid",
+            category: "2D scattering",
+            title: "Rigid cylinder (exact reference)",
+            build: cyl_rigid,
+        },
+        Example {
+            id: "cyl_soft",
+            category: "2D scattering",
+            title: "Sound-soft cylinder (exact reference)",
+            build: cyl_soft,
+        },
         Example { id: "square_rigid", category: "2D scattering", title: "Rigid square cylinder", build: square_rigid },
-        Example { id: "two_cylinders", category: "2D scattering", title: "Two rigid cylinders (multiple scattering)", build: two_cylinders },
-        Example { id: "resonator2d", category: "2D scattering", title: "Helmholtz resonator scatterer", build: resonator2d },
-        Example { id: "sonic_crystal", category: "2D scattering", title: "Sonic crystal (3×3 rod array)", build: sonic_crystal },
+        Example {
+            id: "two_cylinders",
+            category: "2D scattering",
+            title: "Two rigid cylinders (multiple scattering)",
+            build: two_cylinders,
+        },
+        Example {
+            id: "resonator2d",
+            category: "2D scattering",
+            title: "Helmholtz resonator scatterer",
+            build: resonator2d,
+        },
+        Example {
+            id: "sonic_crystal",
+            category: "2D scattering",
+            title: "Sonic crystal (3×3 rod array)",
+            build: sonic_crystal,
+        },
         Example { id: "barrier", category: "2D radiation", title: "Noise barrier with line source", build: barrier },
         Example { id: "bassreflex", category: "2D radiation", title: "Bass-reflex loudspeaker", build: bassreflex },
-        Example { id: "pulsating_cyl", category: "2D radiation", title: "Pulsating cylinder (exact reference)", build: pulsating_cyl },
+        Example {
+            id: "pulsating_cyl",
+            category: "2D radiation",
+            title: "Pulsating cylinder (exact reference)",
+            build: pulsating_cyl,
+        },
         Example { id: "car2d", category: "2D interior", title: "2D car-like cavity", build: car2d },
         Example { id: "duct2d", category: "2D interior", title: "Anechoic duct (exact reference)", build: duct2d },
-        Example { id: "sphere_rigid", category: "3D scattering", title: "Rigid sphere (exact reference)", build: sphere_rigid },
-        Example { id: "sphere_soft", category: "3D scattering", title: "Sound-soft sphere (exact reference)", build: sphere_soft },
+        Example {
+            id: "sphere_rigid",
+            category: "3D scattering",
+            title: "Rigid sphere (exact reference)",
+            build: sphere_rigid,
+        },
+        Example {
+            id: "sphere_soft",
+            category: "3D scattering",
+            title: "Sound-soft sphere (exact reference)",
+            build: sphere_soft,
+        },
         Example { id: "cube_rigid", category: "3D scattering", title: "Rigid cube", build: cube_rigid },
-        Example { id: "cube_source", category: "3D radiation", title: "Monopole next to a rigid cube", build: cube_source },
-        Example { id: "pulsating_sphere", category: "3D radiation", title: "Pulsating sphere (exact reference)", build: pulsating_sphere },
+        Example {
+            id: "cube_source",
+            category: "3D radiation",
+            title: "Monopole next to a rigid cube",
+            build: cube_source,
+        },
+        Example {
+            id: "pulsating_sphere",
+            category: "3D radiation",
+            title: "Pulsating sphere (exact reference)",
+            build: pulsating_sphere,
+        },
         Example { id: "room", category: "3D interior", title: "Room with absorbing wall", build: room },
         Example { id: "two_rooms", category: "3D interior", title: "Two rooms coupled by a doorway", build: two_rooms },
         Example { id: "cavity3d", category: "3D interior", title: "Non-convex 3D cavity", build: cavity3d },
         Example { id: "c_shape", category: "2D scattering", title: "C-shaped scatterer", build: c_shape },
-        Example { id: "impedance_sphere", category: "3D scattering", title: "Impedance sphere (exact reference)", build: impedance_sphere },
-        Example { id: "ml_transparent", category: "Multi-level WBM", title: "Cylinder + transparent level (exact reference)", build: ml_transparent },
-        Example { id: "ml_crystal", category: "Multi-level WBM", title: "Sonic crystal: 5×5 rigid cylinders", build: ml_crystal },
-        Example { id: "ml_squares", category: "Multi-level WBM", title: "Two square cylinders, one level each", build: ml_squares },
+        Example {
+            id: "impedance_sphere",
+            category: "3D scattering",
+            title: "Impedance sphere (exact reference)",
+            build: impedance_sphere,
+        },
+        Example {
+            id: "ml_transparent",
+            category: "Multi-level WBM",
+            title: "Cylinder + transparent level (exact reference)",
+            build: ml_transparent,
+        },
+        Example {
+            id: "ml_crystal",
+            category: "Multi-level WBM",
+            title: "Sonic crystal: 5×5 rigid cylinders",
+            build: ml_crystal,
+        },
+        Example {
+            id: "ml_squares",
+            category: "Multi-level WBM",
+            title: "Two square cylinders, one level each",
+            build: ml_squares,
+        },
         Example { id: "ml_spheres", category: "Multi-level WBM", title: "Three rigid spheres (3D)", build: ml_spheres },
-        Example { id: "piston_baffle", category: "Semi-unbounded", title: "Piston in a rigid baffle (exact reference)", build: piston_baffle },
-        Example { id: "hemisphere_baffle", category: "Semi-unbounded", title: "Hemisphere on a baffle (exact reference)", build: hemisphere_baffle },
-        Example { id: "slit_baffle", category: "Semi-unbounded", title: "Diffraction through a slit in a baffle", build: slit_baffle },
-        Example { id: "outdoor_barrier", category: "Semi-unbounded", title: "Outdoor noise barrier on rigid ground", build: outdoor_barrier },
-        Example { id: "engine_block", category: "Hybrid FE–WB (meshed 3D)", title: "Engine block radiation", build: engine_block },
-        Example { id: "gearbox", category: "Hybrid FE–WB (meshed 3D)", title: "Ribbed gearbox housing", build: gearbox },
-        Example { id: "cats_eye", category: "Hybrid FE–WB (meshed 3D)", title: "Cat's eye scattering", build: cats_eye },
-        Example { id: "fe_sphere", category: "Hybrid FE–WB (meshed 3D)", title: "Rigid sphere via FE–WB (exact reference)", build: fe_sphere },
-        Example { id: "fe_monopole", category: "Hybrid FE–WB (meshed 3D)", title: "Monopole inside the FE region (exact reference)", build: fe_monopole },
+        Example {
+            id: "piston_baffle",
+            category: "Semi-unbounded",
+            title: "Piston in a rigid baffle (exact reference)",
+            build: piston_baffle,
+        },
+        Example {
+            id: "hemisphere_baffle",
+            category: "Semi-unbounded",
+            title: "Hemisphere on a baffle (exact reference)",
+            build: hemisphere_baffle,
+        },
+        Example {
+            id: "slit_baffle",
+            category: "Semi-unbounded",
+            title: "Diffraction through a slit in a baffle",
+            build: slit_baffle,
+        },
+        Example {
+            id: "outdoor_barrier",
+            category: "Semi-unbounded",
+            title: "Outdoor noise barrier on rigid ground",
+            build: outdoor_barrier,
+        },
+        Example {
+            id: "engine_block",
+            category: "Hybrid FE–WB (meshed 3D)",
+            title: "Engine block radiation",
+            build: engine_block,
+        },
+        Example {
+            id: "gearbox",
+            category: "Hybrid FE–WB (meshed 3D)",
+            title: "Ribbed gearbox housing",
+            build: gearbox,
+        },
+        Example {
+            id: "cats_eye",
+            category: "Hybrid FE–WB (meshed 3D)",
+            title: "Cat's eye scattering",
+            build: cats_eye,
+        },
+        Example {
+            id: "fe_sphere",
+            category: "Hybrid FE–WB (meshed 3D)",
+            title: "Rigid sphere via FE–WB (exact reference)",
+            build: fe_sphere,
+        },
+        Example {
+            id: "fe_monopole",
+            category: "Hybrid FE–WB (meshed 3D)",
+            title: "Monopole inside the FE region (exact reference)",
+            build: fe_monopole,
+        },
     ]
 }
 
@@ -102,7 +217,10 @@ fn cyl(bc: Bc, soft: bool) -> Model {
          The exact modal-series solution is available for validation.",
         Dim::Two,
     );
-    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Arc { c: [0.0, 0.0], r: a, t0: 0.0, t1: 2.0 * PI }, bc }]));
+    m.exterior = Some(
+        Exterior::new([0.0; 3], a)
+            .with_faces(vec![Face { geom: FaceGeom::Arc { c: [0.0, 0.0], r: a, t0: 0.0, t1: 2.0 * PI }, bc }]),
+    );
     m.incident = pw_x();
     m.analytic = Some(if soft {
         Analytic::SoftCylinder { center: [0.0, 0.0], a }
@@ -150,7 +268,9 @@ fn two_cylinders() -> Model {
     let h1 = Poly2::uniform(regular_polygon([-0.45, 0.0], 0.2, 16, 0.0), Bc::Rigid);
     let h2 = Poly2::uniform(regular_polygon([0.45, 0.0], 0.2, 16, 0.0), Bc::Rigid);
     let r = 0.85;
-    m.subdomains = build2d::auto_partition(&Region2 { outer: None, holes: vec![h1, h2], circle: Some(([0.0, 0.0], r, 24)) }).unwrap();
+    m.subdomains =
+        build2d::auto_partition(&Region2 { outer: None, holes: vec![h1, h2], circle: Some(([0.0, 0.0], r, 24)) })
+            .unwrap();
     m.exterior = ext2(r);
     m.incident = Some(PlaneWave { dir: [0.0, 1.0, 0.0], amp: c(1.0) });
     m.probes = vec![[0.0, 0.0, 0.0], [0.0, 1.5, 0.0]];
@@ -279,10 +399,13 @@ fn bassreflex() -> Model {
     bcs[12] = Bc::Velocity { vn: c(v) }; // membrane front face: pushes the outside air
     let r = 0.5;
     let cx = [w / 2.0, h / 2.0];
-    m.subdomains = build2d::auto_partition(&Region2 { outer: None, holes: vec![Poly2 { pts, bcs }], circle: Some((cx, r, 28)) }).unwrap();
+    m.subdomains =
+        build2d::auto_partition(&Region2 { outer: None, holes: vec![Poly2 { pts, bcs }], circle: Some((cx, r, 28)) })
+            .unwrap();
     m.exterior = Some(Exterior::new([cx[0], cx[1], 0.0], r));
     m.probes = vec![[0.1, 0.2, 0.0], [0.6, 0.2, 0.0]];
-    m.defaults = Defaults { freq: 120.0, n_trunc: 2.0, f_min: 30.0, f_max: 400.0, view: vec![-0.45, -0.35, 0.75, 0.75] };
+    m.defaults =
+        Defaults { freq: 120.0, n_trunc: 2.0, f_min: 30.0, f_max: 400.0, view: vec![-0.45, -0.35, 0.75, 0.75] };
     m
 }
 
@@ -294,7 +417,10 @@ fn pulsating_cyl() -> Model {
          velocity: a line monopole. Exact solution available.",
         Dim::Two,
     );
-    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Arc { c: [0.0, 0.0], r: a, t0: 0.0, t1: 2.0 * PI }, bc: Bc::Velocity { vn: c(1e-3) } }]));
+    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face {
+        geom: FaceGeom::Arc { c: [0.0, 0.0], r: a, t0: 0.0, t1: 2.0 * PI },
+        bc: Bc::Velocity { vn: c(1e-3) },
+    }]));
     m.analytic = Some(Analytic::PulsatingCylinder { center: [0.0, 0.0], a, vn: 1e-3 });
     m.probes = vec![[1.0, 0.0, 0.0]];
     m.defaults = Defaults { freq: 300.0, n_trunc: 1.0, f_min: 20.0, f_max: 1000.0, view: vec![-2.0, -1.6, 2.0, 1.6] };
@@ -316,14 +442,15 @@ fn car2d() -> Model {
     // vertices: bottom-left, bottom-right, right wall top, roof right, roof left, windscreen bottom
     let pts = vec![[0.0, 0.0], [1.5, 0.0], [1.5, 0.75], [1.25, 1.0], [0.5, 1.0], [0.0, 0.5]];
     let bcs = vec![
-        Bc::Rigid,                         // floor
-        Bc::Rigid,                         // rear wall
-        Bc::Rigid,                         // rear window
-        z,                                 // roof
-        Bc::Rigid,                         // windscreen
-        Bc::Velocity { vn: c(1.0) },       // fire wall
+        Bc::Rigid,                   // floor
+        Bc::Rigid,                   // rear wall
+        Bc::Rigid,                   // rear window
+        z,                           // roof
+        Bc::Rigid,                   // windscreen
+        Bc::Velocity { vn: c(1.0) }, // fire wall
     ];
-    m.subdomains = build2d::auto_partition(&Region2 { outer: Some(Poly2 { pts, bcs }), holes: vec![], circle: None }).unwrap();
+    m.subdomains =
+        build2d::auto_partition(&Region2 { outer: Some(Poly2 { pts, bcs }), holes: vec![], circle: None }).unwrap();
     m.probes = vec![[1.0, 0.66, 0.0]];
     m.defaults = Defaults { freq: 400.0, n_trunc: 2.0, f_min: 20.0, f_max: 1000.0, view: vec![-0.1, -0.1, 1.6, 1.1] };
     m
@@ -357,7 +484,8 @@ fn sphere(bc: Bc, soft: bool) -> Model {
          defined on a truncation sphere coinciding with the scatterer. Exact solution available.",
         Dim::Three,
     );
-    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Sphere { c: [0.0; 3], r: a }, bc }]));
+    m.exterior =
+        Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Sphere { c: [0.0; 3], r: a }, bc }]));
     m.incident = pw_x();
     m.analytic = Some(if soft {
         Analytic::SoftSphere { center: [0.0; 3], a }
@@ -365,7 +493,8 @@ fn sphere(bc: Bc, soft: bool) -> Model {
         Analytic::RigidSphere { center: [0.0; 3], a }
     });
     m.probes = vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 400.0, n_trunc: 1.5, f_min: 20.0, f_max: 800.0, view: vec![-2.0, -2.0, -2.0, 2.0, 2.0, 2.0] };
+    m.defaults =
+        Defaults { freq: 400.0, n_trunc: 1.5, f_min: 20.0, f_max: 800.0, view: vec![-2.0, -2.0, -2.0, 2.0, 2.0, 2.0] };
     m
 }
 fn sphere_rigid() -> Model {
@@ -390,7 +519,8 @@ fn cube_rigid() -> Model {
     let d = crate::geom::V3::new(1.0, 0.5, 0.3).normalized();
     m.incident = Some(PlaneWave { dir: d.arr(), amp: c(1.0) });
     m.probes = vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 300.0, n_trunc: 1.0, f_min: 20.0, f_max: 600.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
+    m.defaults =
+        Defaults { freq: 300.0, n_trunc: 1.0, f_min: 20.0, f_max: 600.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
     m
 }
 
@@ -406,7 +536,8 @@ fn cube_source() -> Model {
     m.exterior = Some(Exterior::new([0.0; 3], 0.6));
     m.sources = vec![Source { pos: [-0.4, 0.05, 0.05], strength: c(1.0), kind: SourceKind::Amplitude }];
     m.probes = vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 300.0, n_trunc: 1.0, f_min: 20.0, f_max: 600.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
+    m.defaults =
+        Defaults { freq: 300.0, n_trunc: 1.0, f_min: 20.0, f_max: 600.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
     m
 }
 
@@ -418,10 +549,14 @@ fn pulsating_sphere() -> Model {
          Exact solution available.",
         Dim::Three,
     );
-    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Sphere { c: [0.0; 3], r: a }, bc: Bc::Velocity { vn: c(1e-3) } }]));
+    m.exterior = Some(
+        Exterior::new([0.0; 3], a)
+            .with_faces(vec![Face { geom: FaceGeom::Sphere { c: [0.0; 3], r: a }, bc: Bc::Velocity { vn: c(1e-3) } }]),
+    );
     m.analytic = Some(Analytic::PulsatingSphere { center: [0.0; 3], a, vn: 1e-3 });
     m.probes = vec![[1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 500.0, n_trunc: 1.0, f_min: 20.0, f_max: 1000.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
+    m.defaults =
+        Defaults { freq: 500.0, n_trunc: 1.0, f_min: 20.0, f_max: 1000.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
     m
 }
 
@@ -437,7 +572,8 @@ fn room() -> Model {
     m.subdomains = build3d::boxes(&[b]);
     m.sources = vec![Source { pos: [0.4, 0.3, 0.5], strength: c(1e-3), kind: SourceKind::VolumeVelocity }];
     m.probes = vec![[2.2, 1.4, 1.2]];
-    m.defaults = Defaults { freq: 120.0, n_trunc: 2.0, f_min: 20.0, f_max: 200.0, view: vec![0.0, 0.0, 0.0, 3.0, 2.0, 2.4] };
+    m.defaults =
+        Defaults { freq: 120.0, n_trunc: 2.0, f_min: 20.0, f_max: 200.0, view: vec![0.0, 0.0, 0.0, 3.0, 2.0, 2.4] };
     m
 }
 
@@ -457,7 +593,8 @@ fn two_rooms() -> Model {
     m.subdomains = build3d::boxes(&[r1, door, r2]);
     m.sources = vec![Source { pos: [0.7, 0.6, 1.2], strength: c(1e-3), kind: SourceKind::VolumeVelocity }];
     m.probes = vec![[4.8, 1.8, 1.2], [1.5, 2.0, 1.2]];
-    m.defaults = Defaults { freq: 90.0, n_trunc: 2.0, f_min: 20.0, f_max: 150.0, view: vec![0.0, 0.0, 0.0, 5.7, 3.0, 2.5] };
+    m.defaults =
+        Defaults { freq: 90.0, n_trunc: 2.0, f_min: 20.0, f_max: 150.0, view: vec![0.0, 0.0, 0.0, 5.7, 3.0, 2.5] };
     m
 }
 
@@ -494,10 +631,8 @@ fn cavity3d() -> Model {
     let z = Bc::Impedance { z: C64::new(441.0, -1241.0) };
     let r = || Bc::Rigid;
     // V1: bottom 1-2-3-4, top 5-6-7-8; faces: bottom, top, (1,2,6,5), (2,3,7,6)=interface, (3,4,8,7), (4,1,5,8)=impedance
-    let v1 = build3d::hexahedron(
-        [p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8)],
-        [r(), r(), r(), Bc::Interface, r(), z],
-    );
+    let v1 =
+        build3d::hexahedron([p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8)], [r(), r(), r(), Bc::Interface, r(), z]);
     // V2: 2,3,12,9 (bottom/front loop) and 6,7,16,13 ; faces: (2,3,12,9) loop0, (6,7,16,13) loop1,
     // (2,3,7,6) iface, (3,12,16,7) top, (12,9,13,16) iface to V3, (9,2,6,13) bottom z=0
     let v2 = build3d::hexahedron(
@@ -514,7 +649,8 @@ fn cavity3d() -> Model {
     m.fluid = Fluid { c: 340.0, rho: 1.225, eta: 0.02 };
     m.sources = vec![Source { pos: [1.7, 0.9, 0.5], strength: c(1.0), kind: SourceKind::Amplitude }];
     m.probes = vec![[1.15625, 0.375, 0.302083]];
-    m.defaults = Defaults { freq: 200.0, n_trunc: 2.0, f_min: 20.0, f_max: 400.0, view: vec![0.0, 0.0, 0.0, 4.0, 2.0, 1.0] };
+    m.defaults =
+        Defaults { freq: 200.0, n_trunc: 2.0, f_min: 20.0, f_max: 400.0, view: vec![0.0, 0.0, 0.0, 4.0, 2.0, 1.0] };
     m
 }
 
@@ -542,7 +678,12 @@ fn c_shape() -> Model {
         pts.push([ri * t.cos(), ri * t.sin()]);
     }
     let r = 0.62;
-    m.subdomains = build2d::auto_partition(&Region2 { outer: None, holes: vec![Poly2::uniform(pts, Bc::Rigid)], circle: Some(([0.0, 0.0], r, 32)) }).unwrap();
+    m.subdomains = build2d::auto_partition(&Region2 {
+        outer: None,
+        holes: vec![Poly2::uniform(pts, Bc::Rigid)],
+        circle: Some(([0.0, 0.0], r, 32)),
+    })
+    .unwrap();
     m.exterior = ext2(r);
     m.incident = Some(PlaneWave { dir: [-1.0, 0.0, 0.0], amp: c(1.0) });
     m.probes = vec![[0.0, 0.0, 0.0], [-1.2, 0.0, 0.0]];
@@ -560,11 +701,15 @@ fn impedance_sphere() -> Model {
          subdomain. Exact solution available.",
         Dim::Three,
     );
-    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Sphere { c: [0.0; 3], r: a }, bc: Bc::Impedance { z: c(z) } }]));
+    m.exterior = Some(
+        Exterior::new([0.0; 3], a)
+            .with_faces(vec![Face { geom: FaceGeom::Sphere { c: [0.0; 3], r: a }, bc: Bc::Impedance { z: c(z) } }]),
+    );
     m.incident = pw_x();
     m.analytic = Some(Analytic::ImpedanceSphere { center: [0.0; 3], a, z });
     m.probes = vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 400.0, n_trunc: 1.5, f_min: 20.0, f_max: 800.0, view: vec![-2.0, -2.0, -2.0, 2.0, 2.0, 2.0] };
+    m.defaults =
+        Defaults { freq: 400.0, n_trunc: 1.5, f_min: 20.0, f_max: 800.0, view: vec![-2.0, -2.0, -2.0, 2.0, 2.0, 2.0] };
     m
 }
 
@@ -578,10 +723,16 @@ fn ml_transparent() -> Model {
         Dim::Two,
     );
     let a = 0.5;
-    m.exterior = Some(Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::Arc { c: [0.0, 0.0], r: a, t0: 0.0, t1: 2.0 * PI }, bc: Bc::Rigid }]));
+    m.exterior =
+        Some(Exterior::new([0.0; 3], a).with_faces(vec![Face {
+            geom: FaceGeom::Arc { c: [0.0, 0.0], r: a, t0: 0.0, t1: 2.0 * PI },
+            bc: Bc::Rigid,
+        }]));
     let (cx, r2) = (1.5, 0.4);
     m.exteriors = vec![Exterior::new([cx, 0.0, 0.0], r2)];
-    m.subdomains = vec![Subdomain { faces: vec![Face { geom: FaceGeom::Arc { c: [cx, 0.0], r: r2, t0: 0.0, t1: 2.0 * PI }, bc: Bc::Interface }] }];
+    m.subdomains = vec![Subdomain {
+        faces: vec![Face { geom: FaceGeom::Arc { c: [cx, 0.0], r: r2, t0: 0.0, t1: 2.0 * PI }, bc: Bc::Interface }],
+    }];
     m.incident = Some(PlaneWave { dir: [30f64.to_radians().cos(), 30f64.to_radians().sin(), 0.0], amp: c(1.0) });
     m.analytic = Some(Analytic::RigidCylinder { center: [0.0, 0.0], a });
     m.probes = vec![[1.5, 0.0, 0.0], [-1.0, 0.5, 0.0]];
@@ -604,7 +755,12 @@ fn ml_crystal() -> Model {
     for i in 0..5 {
         for j in 0..5 {
             let (x, y) = ((i as f64 - 2.0) * a, (j as f64 - 2.0) * a);
-            exts.push(Exterior::new([x, y, 0.0], r).with_faces(vec![Face { geom: FaceGeom::Arc { c: [x, y], r, t0: 0.0, t1: 2.0 * PI }, bc: Bc::Rigid }]));
+            exts.push(
+                Exterior::new([x, y, 0.0], r).with_faces(vec![Face {
+                    geom: FaceGeom::Arc { c: [x, y], r, t0: 0.0, t1: 2.0 * PI },
+                    bc: Bc::Rigid,
+                }]),
+            );
         }
     }
     m.exterior = Some(exts.remove(0));
@@ -657,7 +813,8 @@ fn ml_spheres() -> Model {
     m.exteriors = exts;
     m.incident = Some(PlaneWave { dir: [0.0, 1.0, 0.0], amp: c(1.0) });
     m.probes = vec![[0.5, 0.3, 0.0], [0.5, 2.0, 0.0]];
-    m.defaults = Defaults { freq: 300.0, n_trunc: 1.5, f_min: 50.0, f_max: 600.0, view: vec![-0.9, -1.0, -0.9, 1.9, 1.9, 0.9] };
+    m.defaults =
+        Defaults { freq: 300.0, n_trunc: 1.5, f_min: 50.0, f_max: 600.0, view: vec![-0.9, -1.0, -0.9, 1.9, 1.9, 0.9] };
     m
 }
 
@@ -701,14 +858,16 @@ fn hemisphere_baffle() -> Model {
         Dim::Three,
     );
     m.baffle = Some(Baffle { offset: 0.0 });
-    let mut ext = Exterior::new([0.0; 3], a).with_faces(vec![Face { geom: FaceGeom::HalfSphere { c: [0.0; 3], r: a, sign: 1.0 }, bc: Bc::Rigid }]);
+    let mut ext = Exterior::new([0.0; 3], a)
+        .with_faces(vec![Face { geom: FaceGeom::HalfSphere { c: [0.0; 3], r: a, sign: 1.0 }, bc: Bc::Rigid }]);
     ext.half = Some(1.0);
     m.exterior = Some(ext);
     let d = crate::geom::V3::new(1.0, 0.3, -0.6).normalized();
     m.incident = Some(PlaneWave { dir: d.arr(), amp: c(1.0) });
     m.analytic = Some(Analytic::RigidHemisphere { center: [0.0; 3], a });
     m.probes = vec![[-1.0, 0.0, 0.2], [1.0, 0.0, 0.2]];
-    m.defaults = Defaults { freq: 400.0, n_trunc: 1.5, f_min: 20.0, f_max: 800.0, view: vec![-1.8, -1.8, 0.0, 1.8, 1.8, 1.8] };
+    m.defaults =
+        Defaults { freq: 400.0, n_trunc: 1.5, f_min: 20.0, f_max: 800.0, view: vec![-1.8, -1.8, 0.0, 1.8, 1.8, 1.8] };
     m
 }
 
@@ -847,7 +1006,8 @@ fn engine_block() -> Model {
         0.64,
     );
     m.probes = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
-    m.defaults = Defaults { freq: 250.0, n_trunc: 1.5, f_min: 50.0, f_max: 600.0, view: vec![-1.2, -1.2, -1.2, 1.2, 1.2, 1.2] };
+    m.defaults =
+        Defaults { freq: 250.0, n_trunc: 1.5, f_min: 50.0, f_max: 600.0, view: vec![-1.2, -1.2, -1.2, 1.2, 1.2, 1.2] };
     m
 }
 
@@ -879,7 +1039,8 @@ fn gearbox() -> Model {
         0.5,
     );
     m.probes = vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 400.0, n_trunc: 1.5, f_min: 50.0, f_max: 800.0, view: vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0] };
+    m.defaults =
+        Defaults { freq: 400.0, n_trunc: 1.5, f_min: 50.0, f_max: 800.0, view: vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0] };
     m
 }
 
@@ -908,7 +1069,8 @@ fn cats_eye() -> Model {
     let d = crate::geom::V3::new(-1.0, -1.0, -1.0).normalized();
     m.incident = Some(PlaneWave { dir: d.arr(), amp: c(1.0) });
     m.probes = vec![[1.2, 1.2, 1.2], [-1.2, -1.2, -1.2]];
-    m.defaults = Defaults { freq: 200.0, n_trunc: 1.5, f_min: 20.0, f_max: 400.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
+    m.defaults =
+        Defaults { freq: 200.0, n_trunc: 1.5, f_min: 20.0, f_max: 400.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
     m
 }
 
@@ -937,7 +1099,8 @@ fn fe_sphere() -> Model {
     m.incident = pw_x();
     m.analytic = Some(Analytic::RigidSphere { center: [0.0; 3], a });
     m.probes = vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 300.0, n_trunc: 1.5, f_min: 50.0, f_max: 600.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
+    m.defaults =
+        Defaults { freq: 300.0, n_trunc: 1.5, f_min: 50.0, f_max: 600.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
     m
 }
 
@@ -965,7 +1128,8 @@ fn fe_monopole() -> Model {
     m.sources = vec![Source { pos: [0.08, 0.05, -0.03], strength: c(1.0), kind: SourceKind::Amplitude }];
     m.analytic = Some(Analytic::Monopole { pos: [0.08, 0.05, -0.03], amp: 1.0 });
     m.probes = vec![[1.0, 0.0, 0.0]];
-    m.defaults = Defaults { freq: 250.0, n_trunc: 1.5, f_min: 50.0, f_max: 500.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
+    m.defaults =
+        Defaults { freq: 250.0, n_trunc: 1.5, f_min: 50.0, f_max: 500.0, view: vec![-1.5, -1.5, -1.5, 1.5, 1.5, 1.5] };
     m
 }
 
@@ -995,7 +1159,17 @@ pub fn model_from_mesh(path: &str) -> Result<Model, String> {
             vel: None,
         })
         .collect();
-    let spec = FeSpec { parts: vec![], cuts: vec![], mesh: Some(src), mesh_scale: scale, mesh_offset: c.arr(), patches, core_half: half, h, layers: 4 };
+    let spec = FeSpec {
+        parts: vec![],
+        cuts: vec![],
+        mesh: Some(src),
+        mesh_scale: scale,
+        mesh_offset: c.arr(),
+        patches,
+        core_half: half,
+        h,
+        layers: 4,
+    };
     let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let fluid = crate::model::Fluid::default();
     let fmax = fluid.c / (8.0 * h);

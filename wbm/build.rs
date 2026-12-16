@@ -18,17 +18,21 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-cfg=wbm_accelerate");
     }
-    if arch == "x86_64" && env::var("WBM_NO_MKL").is_err()
-        && let Ok(root) = env::var("MKLROOT") {
-            let root = PathBuf::from(root);
-            let dirs = [root.join("lib/intel64"), root.join("lib"), root.join("lib/x64")];
-            let lib = if os == "windows" { "mkl_rt.lib" } else { "libmkl_rt.so" };
-            if let Some(d) = dirs.iter().find(|d| d.join(lib).exists() || d.join("libmkl_rt.so.2").exists()) {
-                println!("cargo:rustc-link-search=native={}", d.display());
-                println!("cargo:rustc-link-lib=dylib=mkl_rt");
-                println!("cargo:rustc-cfg=wbm_mkl");
-            } else {
-                println!("cargo:warning=MKLROOT is set but mkl_rt was not found: MKL Pardiso disabled for the FE–WB solver");
-            }
+    if arch == "x86_64"
+        && env::var("WBM_NO_MKL").is_err()
+        && let Ok(root) = env::var("MKLROOT")
+    {
+        let root = PathBuf::from(root);
+        let dirs = [root.join("lib/intel64"), root.join("lib"), root.join("lib/x64")];
+        let lib = if os == "windows" { "mkl_rt.lib" } else { "libmkl_rt.so" };
+        if let Some(d) = dirs.iter().find(|d| d.join(lib).exists() || d.join("libmkl_rt.so.2").exists()) {
+            println!("cargo:rustc-link-search=native={}", d.display());
+            println!("cargo:rustc-link-lib=dylib=mkl_rt");
+            println!("cargo:rustc-cfg=wbm_mkl");
+        } else {
+            println!(
+                "cargo:warning=MKLROOT is set but mkl_rt was not found: MKL Pardiso disabled for the FE–WB solver"
+            );
         }
+    }
 }

@@ -223,28 +223,41 @@ impl WbmApp {
                 }
                 let mut segs = vec![(x0, x1)];
                 for (lo, hi) in open {
-                    segs = segs.into_iter().flat_map(|(a, b)| {
-                        let mut v = Vec::new();
-                        if lo > a { v.push((a, lo.min(b))); }
-                        if hi < b { v.push((hi.max(a), b)); }
-                        v
-                    }).collect();
+                    segs = segs
+                        .into_iter()
+                        .flat_map(|(a, b)| {
+                            let mut v = Vec::new();
+                            if lo > a {
+                                v.push((a, lo.min(b)));
+                            }
+                            if hi < b {
+                                v.push((hi.max(a), b));
+                            }
+                            v
+                        })
+                        .collect();
                 }
                 for (a, b) in segs {
-                    painter.line_segment([to_screen(V3::xy(a, y)), to_screen(V3::xy(b, y))], Stroke::new(3.0, Color32::from_gray(15)));
+                    painter.line_segment(
+                        [to_screen(V3::xy(a, y)), to_screen(V3::xy(b, y))],
+                        Stroke::new(3.0, Color32::from_gray(15)),
+                    );
                     if !two_sided {
                         let mut x = a;
                         let step = (view[2] - view[0]) / 60.0;
                         while x < b {
                             let s = to_screen(V3::xy(x, y));
-                            painter.line_segment([s, s + Vec2::new(-6.0, 8.0)], Stroke::new(1.0, Color32::from_gray(140)));
+                            painter
+                                .line_segment([s, s + Vec2::new(-6.0, 8.0)], Stroke::new(1.0, Color32::from_gray(140)));
                             x += step;
                         }
                     }
                 }
                 let _ = (pa, pb);
             }
-            if self.show_partition && let Some(sol) = &self.sol {
+            if self.show_partition
+                && let Some(sol) = &self.sol
+            {
                 // subdomain indices
                 for (i, sub) in prep.subs.iter().enumerate() {
                     if i >= m.subdomains.len() {
@@ -267,7 +280,13 @@ impl WbmApp {
                     let s = to_screen(V3::from_arr(*p));
                     painter.circle_stroke(s, 5.0, Stroke::new(2.0, Color32::WHITE));
                     painter.circle_stroke(s, 6.5, Stroke::new(1.0, Color32::BLACK));
-                    painter.text(s + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, format!("P{i}"), FontId::proportional(12.0), Color32::WHITE);
+                    painter.text(
+                        s + Vec2::new(8.0, -8.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("P{i}"),
+                        FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
                 }
                 for src in &m.sources {
                     let s = to_screen(V3::from_arr(src.pos));
@@ -280,10 +299,18 @@ impl WbmApp {
                     let v = Vec2::new(d.x as f32, -d.y as f32) * 34.0;
                     painter.circle_filled(o, 30.0, Color32::from_black_alpha(120));
                     painter.arrow(o - v * 0.5, v, Stroke::new(3.0, Color32::from_rgb(255, 220, 40)));
-                    painter.text(o + Vec2::new(0.0, 36.0), Align2::CENTER_TOP, "incident", FontId::proportional(11.0), Color32::WHITE);
+                    painter.text(
+                        o + Vec2::new(0.0, 36.0),
+                        Align2::CENTER_TOP,
+                        "incident",
+                        FontId::proportional(11.0),
+                        Color32::WHITE,
+                    );
                 }
             }
-            if self.show_errors && let Some(be) = &self.bres {
+            if self.show_errors
+                && let Some(be) = &self.bres
+            {
                 let maxe = be.iter().map(|x| x.2).fold(1e-30, f64::max);
                 for (_, p, e) in be {
                     let t = (e / maxe).sqrt();
@@ -301,7 +328,9 @@ impl WbmApp {
         }
 
         // intensity arrows
-        if self.show_intensity && let (Some(FieldData::D2 { grid, .. }), Some(sol)) = (&self.field, &self.sol) {
+        if self.show_intensity
+            && let (Some(FieldData::D2 { grid, .. }), Some(sol)) = (&self.field, &self.sol)
+        {
             let step = (grid.nx / 28).max(1);
             let mut arrows = Vec::new();
             let mut imax: f64 = 1e-300;
@@ -378,15 +407,31 @@ impl WbmApp {
         });
 
         if self.sol.is_none() && !self.solving {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "no solution yet", FontId::proportional(18.0), Color32::GRAY);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "no solution yet",
+                FontId::proportional(18.0),
+                Color32::GRAY,
+            );
         }
     }
 }
 
-pub(crate) fn draw_colorbar(painter: &egui::Painter, rect: Rect, range: (f64, f64), cmap: render::Colormap, label: &str) {
+pub(crate) fn draw_colorbar(
+    painter: &egui::Painter,
+    rect: Rect,
+    range: (f64, f64),
+    cmap: render::Colormap,
+    label: &str,
+) {
     let h = (rect.height() * 0.45).min(260.0);
     let bar = Rect::from_min_size(rect.right_top() + Vec2::new(-70.0, 30.0), Vec2::new(16.0, h));
-    painter.rect_filled(bar.expand2(Vec2::new(52.0, 22.0)).translate(Vec2::new(-20.0, 0.0)), 6.0, Color32::from_black_alpha(130));
+    painter.rect_filled(
+        bar.expand2(Vec2::new(52.0, 22.0)).translate(Vec2::new(-20.0, 0.0)),
+        6.0,
+        Color32::from_black_alpha(130),
+    );
     let n = 64;
     for i in 0..n {
         let t0 = i as f32 / n as f32;
@@ -402,7 +447,19 @@ pub(crate) fn draw_colorbar(painter: &egui::Painter, rect: Rect, range: (f64, f6
     };
     for (t, v) in [(0.0, range.1), (0.5, 0.5 * (range.0 + range.1)), (1.0, range.0)] {
         let y = bar.top() + t * bar.height();
-        painter.text(Pos2::new(bar.left() - 4.0, y), Align2::RIGHT_CENTER, fmt(v), FontId::proportional(11.0), Color32::WHITE);
+        painter.text(
+            Pos2::new(bar.left() - 4.0, y),
+            Align2::RIGHT_CENTER,
+            fmt(v),
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
     }
-    painter.text(bar.center_top() + Vec2::new(-20.0, -6.0), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), Color32::WHITE);
+    painter.text(
+        bar.center_top() + Vec2::new(-20.0, -6.0),
+        Align2::CENTER_BOTTOM,
+        label,
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
 }

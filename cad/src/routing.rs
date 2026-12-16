@@ -51,10 +51,7 @@
 //!   Determination of Minimum Cost Paths*. IEEE Trans. Syst. Sci. Cybern., 4(2), 100–107.
 
 use crate::assembly::{AssemblyAsset, PhysicsRole};
-use crate::brep::{
-    CadFeatureKind, CadParam, CadPart, add3, cross3, dot3, evaluate_part, len3, norm3, scale3,
-    sub3,
-};
+use crate::brep::{CadFeatureKind, CadParam, CadPart, add3, cross3, dot3, evaluate_part, len3, norm3, scale3, sub3};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -161,18 +158,9 @@ impl ObstacleField {
                 }
                 verts.push(w);
             }
-            meshes.push(ObstacleMesh {
-                bbox: (bmin, bmax),
-                verts,
-                tris: solid.tris,
-            });
+            meshes.push(ObstacleMesh { bbox: (bmin, bmax), verts, tris: solid.tris });
         }
-        Self {
-            meshes,
-            start_pos,
-            end_pos,
-            collar_r: 2.0 * diameter_m,
-        }
+        Self { meshes, start_pos, end_pos, collar_r: 2.0 * diameter_m }
     }
 
     fn is_empty(&self) -> bool {
@@ -248,11 +236,7 @@ impl ObstacleField {
 
     /// Signed distance respecting collar exclusion (returns `+STRAIGHT_OR_UNOBSTRUCTED_M` inside collar).
     fn effective_sdf(&self, p: [f64; 3]) -> f64 {
-        if self.in_collar(p) {
-            STRAIGHT_OR_UNOBSTRUCTED_M
-        } else {
-            self.signed_dist_and_grad(p).0
-        }
+        if self.in_collar(p) { STRAIGHT_OR_UNOBSTRUCTED_M } else { self.signed_dist_and_grad(p).0 }
     }
 
     fn world_bounds(&self, extra_pts: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
@@ -387,25 +371,14 @@ struct VoxelGrid {
 
 impl VoxelGrid {
     fn new(bmin: [f64; 3], bmax: [f64; 3], ideal_h: f64, max_cells: usize) -> Self {
-        let ext = [
-            (bmax[0] - bmin[0]).max(0.05),
-            (bmax[1] - bmin[1]).max(0.05),
-            (bmax[2] - bmin[2]).max(0.05),
-        ];
+        let ext = [(bmax[0] - bmin[0]).max(0.05), (bmax[1] - bmin[1]).max(0.05), (bmax[2] - bmin[2]).max(0.05)];
         let mut h = ideal_h.max(0.004);
         loop {
             let nx = ((ext[0] / h).ceil() as usize).clamp(4, 64);
             let ny = ((ext[1] / h).ceil() as usize).clamp(4, 64);
             let nz = ((ext[2] / h).ceil() as usize).clamp(4, 64);
             if nx * ny * nz <= max_cells {
-                return Self {
-                    origin: bmin,
-                    h,
-                    nx,
-                    ny,
-                    nz,
-                    sdf_cache: vec![f32::NAN; nx * ny * nz],
-                };
+                return Self { origin: bmin, h, nx, ny, nz, sdf_cache: vec![f32::NAN; nx * ny * nz] };
             }
             h *= 1.12;
         }
@@ -482,11 +455,7 @@ impl PartialOrd for HeapEntry {
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Min-heap on f-score.
-        other
-            .f
-            .partial_cmp(&self.f)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| other.id.cmp(&self.id))
+        other.f.partial_cmp(&self.f).unwrap_or(Ordering::Equal).then_with(|| other.id.cmp(&self.id))
     }
 }
 
@@ -518,11 +487,7 @@ fn astar_leg(
     g_score[start_id] = 0.0;
 
     let mut open = BinaryHeap::new();
-    open.push(HeapEntry {
-        f: len3(sub3(goal_pos, start_pos)),
-        g: 0.0,
-        id: start_id,
-    });
+    open.push(HeapEntry { f: len3(sub3(goal_pos, start_pos)), g: 0.0, id: start_id });
 
     while let Some(cur) = open.pop() {
         if cur.id == goal_id {
@@ -578,8 +543,7 @@ fn astar_leg(
                         continue;
                     }
 
-                    let step_len =
-                        ((dx * dx + dy * dy + dz * dz) as f64).sqrt() * grid.h;
+                    let step_len = ((dx * dx + dy * dy + dz * dz) as f64).sqrt() * grid.h;
                     // Soft clearance penalty biases paths away from grazing obstacle faces.
                     let soft_band = (min_sdf + soft_margin).max(min_sdf + 1e-4);
                     let penalty = if sdf < soft_band {
@@ -594,11 +558,7 @@ fn astar_leg(
                         came_from[nid] = cur.id;
                         let npos = grid.center(nx_i as usize, ny_i as usize, nz_i as usize);
                         let h = len3(sub3(goal_pos, npos));
-                        open.push(HeapEntry {
-                            f: tentative_g + h,
-                            g: tentative_g,
-                            id: nid,
-                        });
+                        open.push(HeapEntry { f: tentative_g + h, g: tentative_g, id: nid });
                     }
                 }
             }
@@ -625,12 +585,7 @@ fn segment_is_clear(field: &ObstacleField, a: [f64; 3], b: [f64; 3], min_sdf: f6
 }
 
 /// Greedy line-of-sight shortcutting of a voxel polyline while keeping `min_sdf`.
-fn shortcut_polyline(
-    pts: &[[f64; 3]],
-    field: &ObstacleField,
-    min_sdf: f64,
-    sample_step: f64,
-) -> Vec<[f64; 3]> {
+fn shortcut_polyline(pts: &[[f64; 3]], field: &ObstacleField, min_sdf: f64, sample_step: f64) -> Vec<[f64; 3]> {
     if pts.len() <= 2 {
         return pts.to_vec();
     }
@@ -676,11 +631,7 @@ fn resample_polyline_uniform(pts: &[[f64; 3]], n_out: usize) -> Vec<[f64; 3]> {
             seg += 1;
         }
         let ds = cum[seg + 1] - cum[seg];
-        let alpha = if ds > 1e-15 {
-            ((s - cum[seg]) / ds).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let alpha = if ds > 1e-15 { ((s - cum[seg]) / ds).clamp(0.0, 1.0) } else { 0.0 };
         out.push(add3(scale3(pts[seg], 1.0 - alpha), scale3(pts[seg + 1], alpha)));
     }
     out[0] = pts[0];
@@ -742,21 +693,13 @@ fn build_tangent_spline(
             scale3(start_dir, seg_len)
         } else {
             let l = len3(tangents[i]);
-            if l > 1e-12 {
-                scale3(tangents[i], seg_len / l)
-            } else {
-                tangents[i]
-            }
+            if l > 1e-12 { scale3(tangents[i], seg_len / l) } else { tangents[i] }
         };
         let t1 = if i + 1 == n - 1 {
             scale3(end_dir, -seg_len)
         } else {
             let l = len3(tangents[i + 1]);
-            if l > 1e-12 {
-                scale3(tangents[i + 1], seg_len / l)
-            } else {
-                tangents[i + 1]
-            }
+            if l > 1e-12 { scale3(tangents[i + 1], seg_len / l) } else { tangents[i + 1] }
         };
         for s in 0..subs {
             let u = s as f64 / subs as f64;
@@ -795,11 +738,7 @@ fn compute_min_bend_radius(pts: &[[f64; 3]]) -> f64 {
             max_kappa = k;
         }
     }
-    if max_kappa <= 1e-9 {
-        STRAIGHT_OR_UNOBSTRUCTED_M
-    } else {
-        (1.0 / max_kappa).min(STRAIGHT_OR_UNOBSTRUCTED_M)
-    }
+    if max_kappa <= 1e-9 { STRAIGHT_OR_UNOBSTRUCTED_M } else { (1.0 / max_kappa).min(STRAIGHT_OR_UNOBSTRUCTED_M) }
 }
 
 fn polyline_length(pts: &[[f64; 3]]) -> f64 {
@@ -823,11 +762,7 @@ fn relax_centerline(
         return;
     }
     let target_r = required_centerline_r + 0.002;
-    let kappa_max = if min_bend_radius_m > 1e-6 {
-        1.0 / (1.03 * min_bend_radius_m)
-    } else {
-        f64::INFINITY
-    };
+    let kappa_max = if min_bend_radius_m > 1e-6 { 1.0 / (1.03 * min_bend_radius_m) } else { f64::INFINITY };
 
     let mut next = pts.clone();
     for iter in 0..iters {
@@ -847,16 +782,8 @@ fn relax_centerline(
 
             // Gentle baseline fairness + stronger relaxation where curvature violates min bend radius.
             let k_here = menger_curvature(p_prev, p_cur, p_next);
-            let k_prev = if i >= 2 {
-                menger_curvature(pts[i - 2], p_prev, p_cur)
-            } else {
-                0.0
-            };
-            let k_next = if i + 2 < n {
-                menger_curvature(p_cur, p_next, pts[i + 2])
-            } else {
-                0.0
-            };
+            let k_prev = if i >= 2 { menger_curvature(pts[i - 2], p_prev, p_cur) } else { 0.0 };
+            let k_next = if i + 2 < n { menger_curvature(p_cur, p_next, pts[i + 2]) } else { 0.0 };
             let k_local = k_here.max(0.5 * k_prev).max(0.5 * k_next);
 
             let alpha = if k_local > kappa_max {
@@ -926,10 +853,7 @@ fn rodrigues_rotate(v: [f64; 3], axis_unit: [f64; 3], angle: f64) -> [f64; 3] {
     let (s, c) = angle.sin_cos();
     let kxv = cross3(axis_unit, v);
     let kdv = dot3(axis_unit, v);
-    add3(
-        add3(scale3(v, c), scale3(kxv, s)),
-        scale3(axis_unit, kdv * (1.0 - c)),
-    )
+    add3(add3(scale3(v, c), scale3(kxv, s)), scale3(axis_unit, kdv * (1.0 - c)))
 }
 
 /// Compute minimum-twist Bishop frames `(T_i, N_i, B_i)` along a polyline.
@@ -954,11 +878,7 @@ fn compute_bishop_frames(pts: &[[f64; 3]]) -> Vec<([f64; 3], [f64; 3], [f64; 3])
     }
 
     let t0 = tangents[0];
-    let ref_axis = if t0[0].abs() < 0.85 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
+    let ref_axis = if t0[0].abs() < 0.85 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let n0 = norm3(cross3(t0, ref_axis));
     let b0 = norm3(cross3(t0, n0));
 
@@ -982,11 +902,7 @@ fn compute_bishop_frames(pts: &[[f64; 3]]) -> Vec<([f64; 3], [f64; 3], [f64; 3])
         n_cur = if len3(n_cur) > 1e-12 {
             norm3(n_cur)
         } else {
-            let alt = if t_cur[0].abs() < 0.85 {
-                [1.0, 0.0, 0.0]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
+            let alt = if t_cur[0].abs() < 0.85 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
             norm3(cross3(t_cur, alt))
         };
         let b_cur = norm3(cross3(t_cur, n_cur));
@@ -996,11 +912,7 @@ fn compute_bishop_frames(pts: &[[f64; 3]]) -> Vec<([f64; 3], [f64; 3], [f64; 3])
 }
 
 /// Sweep a closed, watertight, outward-oriented cylindrical tube along `centerline`.
-fn sweep_watertight_tube(
-    centerline: &[[f64; 3]],
-    radius: f64,
-    n_seg: usize,
-) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+fn sweep_watertight_tube(centerline: &[[f64; 3]], radius: f64, n_seg: usize) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
     let n = centerline.len();
     if n < 2 || radius <= 0.0 || n_seg < 3 {
         return (Vec::new(), Vec::new());
@@ -1064,10 +976,7 @@ fn sweep_watertight_tube(
 /// tangent-matched smooth spline with obstacle repulsion and minimum bend-radius relaxation,
 /// verifies discrete curvature and surface clearance, and sweeps a watertight cylindrical tube
 /// using rotation-minimizing Bishop frames.
-pub fn route_cable_around_assembly(
-    asm: &AssemblyAsset,
-    spec: &CableRouteSpec,
-) -> Result<CableRouteResult, String> {
+pub fn route_cable_around_assembly(asm: &AssemblyAsset, spec: &CableRouteSpec) -> Result<CableRouteResult, String> {
     if !(spec.diameter_m > 0.0 && spec.diameter_m.is_finite()) {
         return Err("cable diameter_m must be finite and > 0".into());
     }
@@ -1105,9 +1014,7 @@ pub fn route_cable_around_assembly(
     let field = ObstacleField::from_assembly(asm, spec.start_pos, spec.end_pos, spec.diameter_m);
 
     // Lead-out points along outward port normals so endpoints leave bulkheads cleanly.
-    let lead = (1.5 * spec.diameter_m)
-        .max(0.35 * spec.min_bend_radius_m)
-        .min(0.22 * chord);
+    let lead = (1.5 * spec.diameter_m).max(0.35 * spec.min_bend_radius_m).min(0.22 * chord);
     let start_lead = add3(spec.start_pos, scale3(start_dir, lead));
     let end_lead = add3(spec.end_pos, scale3(end_dir, lead));
 
@@ -1125,14 +1032,8 @@ pub fn route_cable_around_assembly(
     let mut all_pts = vec![spec.start_pos, spec.end_pos];
     all_pts.extend_from_slice(&anchors);
     let (mut bmin, mut bmax) = field.world_bounds(&all_pts);
-    let span = (bmax[0] - bmin[0])
-        .max(bmax[1] - bmin[1])
-        .max(bmax[2] - bmin[2])
-        .max(chord);
-    let pad = (4.0 * required_centerline_r)
-        .max(2.0 * spec.min_bend_radius_m)
-        .max(0.25 * span)
-        .max(0.15);
+    let span = (bmax[0] - bmin[0]).max(bmax[1] - bmin[1]).max(bmax[2] - bmin[2]).max(chord);
+    let pad = (4.0 * required_centerline_r).max(2.0 * spec.min_bend_radius_m).max(0.25 * span).max(0.15);
     for k in 0..3 {
         bmin[k] -= pad;
         bmax[k] += pad;
@@ -1152,14 +1053,7 @@ pub fn route_cable_around_assembly(
             || segment_is_clear(&field, a, b, required_centerline_r + 0.25 * gh, 0.5 * gh)
         {
             vec![a, b]
-        } else if let Some(p) = astar_leg(
-            &mut grid,
-            &field,
-            a,
-            b,
-            required_centerline_r + 0.15 * gh,
-            soft_margin,
-        ) {
+        } else if let Some(p) = astar_leg(&mut grid, &field, a, b, required_centerline_r + 0.15 * gh, soft_margin) {
             shortcut_polyline(&p, &field, required_centerline_r + 0.1 * gh, 0.4 * gh)
         } else if let Some(p) = astar_leg(&mut grid, &field, a, b, required_centerline_r, soft_margin) {
             shortcut_polyline(&p, &field, required_centerline_r, 0.4 * gh)
@@ -1173,18 +1067,12 @@ pub fn route_cable_around_assembly(
         };
 
         for pt in leg_path {
-            if rough_pts
-                .last()
-                .is_none_or(|prev| len3(sub3(pt, *prev)) > 1e-6)
-            {
+            if rough_pts.last().is_none_or(|prev| len3(sub3(pt, *prev)) > 1e-6) {
                 rough_pts.push(pt);
             }
         }
     }
-    if rough_pts
-        .last()
-        .is_none_or(|prev| len3(sub3(spec.end_pos, *prev)) > 1e-6)
-    {
+    if rough_pts.last().is_none_or(|prev| len3(sub3(spec.end_pos, *prev)) > 1e-6) {
         rough_pts.push(spec.end_pos);
     }
 
@@ -1277,16 +1165,8 @@ pub fn route_cable_around_assembly(
 pub fn route_to_cad_part(res: &CableRouteResult, part_id: &str) -> CadPart {
     let mut part = CadPart::new(part_id, &res.name);
     part.add_param(CadParam::new("length_m", res.length_m, "m"));
-    part.add_param(CadParam::new(
-        "min_achieved_bend_radius_m",
-        res.min_achieved_bend_radius_m,
-        "m",
-    ));
-    part.add_param(CadParam::new(
-        "min_obstacle_clearance_m",
-        res.min_obstacle_clearance_m,
-        "m",
-    ));
+    part.add_param(CadParam::new("min_achieved_bend_radius_m", res.min_achieved_bend_radius_m, "m"));
+    part.add_param(CadParam::new("min_obstacle_clearance_m", res.min_obstacle_clearance_m, "m"));
     part.add_feature(
         format!("routed_cable_{}", res.name),
         CadFeatureKind::ImportedMesh {
@@ -1353,10 +1233,7 @@ pub fn route_to_tendon_waypoints(res: &CableRouteResult, max_waypoints: usize) -
         }
     }
 
-    pts.iter()
-        .enumerate()
-        .filter_map(|(i, &p)| keep[i].then_some(p))
-        .collect()
+    pts.iter().enumerate().filter_map(|(i, &p)| keep[i].then_some(p)).collect()
 }
 
 fn point_to_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -1385,11 +1262,7 @@ mod tests {
             "box",
             CadFeatureKind::PrimitiveBox {
                 center: [0.0; 3],
-                size: [
-                    DimValue::Value(size[0]),
-                    DimValue::Value(size[1]),
-                    DimValue::Value(size[2]),
-                ],
+                size: [DimValue::Value(size[0]), DimValue::Value(size[1]), DimValue::Value(size[2])],
                 op: FeatureOp::Add,
             },
         );
@@ -1430,14 +1303,12 @@ mod tests {
         assert!(
             res.clearance_ok,
             "clearance violation: min_clr = {:.4} m < {:.4} m",
-            res.min_obstacle_clearance_m,
-            spec.clearance_m
+            res.min_obstacle_clearance_m, spec.clearance_m
         );
         assert!(
             res.bend_radius_ok,
             "bend radius violation: min_R = {:.4} m < {:.4} m",
-            res.min_achieved_bend_radius_m,
-            spec.min_bend_radius_m
+            res.min_achieved_bend_radius_m, spec.min_bend_radius_m
         );
 
         // Verify swept tube is closed & watertight (every directed edge has an exact reverse partner)
@@ -1451,11 +1322,7 @@ mod tests {
         assert!(!edge_counts.is_empty());
         for (&(u, v), &cnt) in &edge_counts {
             assert_eq!(cnt, 1, "non-manifold directed edge ({u}, {v})");
-            assert_eq!(
-                edge_counts.get(&(v, u)).copied().unwrap_or(0),
-                1,
-                "open boundary edge ({u}, {v})"
-            );
+            assert_eq!(edge_counts.get(&(v, u)).copied().unwrap_or(0), 1, "open boundary edge ({u}, {v})");
         }
 
         // Verify CadPart conversion, evaluation, and polyhedral volume matching pi * r^2 * L.
@@ -1500,11 +1367,7 @@ mod tests {
         assert!(res.bend_radius_ok);
         assert!(res.clearance_ok);
         // Arch should rise cleanly in +Z toward the hint waypoint.
-        let max_z = res
-            .centerline
-            .iter()
-            .map(|p| p[2])
-            .fold(f64::NEG_INFINITY, f64::max);
+        let max_z = res.centerline.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
         assert!(max_z > 0.20, "expected arched cable height > 0.20 m, got {max_z}");
     }
 }

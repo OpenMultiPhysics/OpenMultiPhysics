@@ -62,9 +62,7 @@ fn pybytes_from_f64<'py>(py: Python<'py>, values: &[f64]) -> Bound<'py, PyBytes>
     #[cfg(target_endian = "little")]
     {
         // SAFETY: f64 has no padding bytes and native byte order is little-endian.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
         PyBytes::new(py, bytes)
     }
     #[cfg(not(target_endian = "little"))]
@@ -96,9 +94,7 @@ fn pybytes_from_f32<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes>
     #[cfg(target_endian = "little")]
     {
         // SAFETY: f32 has no padding bytes and native byte order is little-endian.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
         PyBytes::new(py, bytes)
     }
     #[cfg(not(target_endian = "little"))]
@@ -134,9 +130,7 @@ fn pybytes_from_lidar_f32<'py>(py: Python<'py>, points: &[[f32; 4]]) -> Bound<'p
     #[cfg(target_endian = "little")]
     {
         // SAFETY: [f32; 4] has no padding bytes and native byte order is little-endian.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(points.as_ptr().cast::<u8>(), std::mem::size_of_val(points))
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(points.as_ptr().cast::<u8>(), std::mem::size_of_val(points)) };
         PyBytes::new(py, bytes)
     }
     #[cfg(not(target_endian = "little"))]
@@ -178,7 +172,13 @@ fn inputs_json_of(sim: &CoSim) -> String {
 }
 
 fn outputs_json_of(sim: &CoSim) -> String {
-    Json::Array(sim.outputs().iter().map(|o| json!({"name": o.name, "comp": o.comp, "channel": o.channel, "unit": o.unit})).collect()).to_string()
+    Json::Array(
+        sim.outputs()
+            .iter()
+            .map(|o| json!({"name": o.name, "comp": o.comp, "channel": o.channel, "unit": o.unit}))
+            .collect(),
+    )
+    .to_string()
 }
 
 /// One open model and its results (the in-memory session of the headless MCP server).
@@ -213,7 +213,8 @@ impl Session {
         let args: Json = if args_json.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str(args_json).map_err(|e| PyValueError::new_err(format!("arguments are not valid JSON: {e}")))?
+            serde_json::from_str(args_json)
+                .map_err(|e| PyValueError::new_err(format!("arguments are not valid JSON: {e}")))?
         };
         self.call_tool_json(py, tool, &args)
     }
@@ -237,14 +238,18 @@ impl Session {
     fn project_json(&self) -> PyResult<String> {
         let v = self
             .local
-            .edit("pyomp project", Box::new(|c| serde_json::to_value(&*omp::subassembly::rooted(c.project)).map_err(|e| e.to_string())))
+            .edit(
+                "pyomp project",
+                Box::new(|c| serde_json::to_value(&*omp::subassembly::rooted(c.project)).map_err(|e| e.to_string())),
+            )
             .map_err(rt_err)?;
         Ok(v.to_string())
     }
 
     /// Replaces the open model with the model JSON `text` (older model formats are migrated).
     fn load_project_json(&self, text: &str) -> PyResult<()> {
-        let mut p: omp::model::Project = serde_json::from_str(text).map_err(|e| PyValueError::new_err(format!("not a model: {e}")))?;
+        let mut p: omp::model::Project =
+            serde_json::from_str(text).map_err(|e| PyValueError::new_err(format!("not a model: {e}")))?;
         omp::migrate::migrate(&mut p);
         self.local
             .edit(
@@ -301,7 +306,11 @@ impl Session {
             .edit(
                 "pyomp results_data",
                 Box::new(move |c| {
-                    let r = c.results.iter().find(|r| r.case == case).ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                    let r = c
+                        .results
+                        .iter()
+                        .find(|r| r.case == case)
+                        .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
                     let (nt, nc) = (r.time.len(), r.channels.len());
                     let mut out: Vec<f64> = Vec::with_capacity(2 + nt * (nc + 1));
                     out.push(nt as f64);
@@ -351,9 +360,19 @@ impl Session {
                 local.edit(
                     "pyomp export_vtkhdf",
                     Box::new(move |c| {
-                        let r = c.results.iter().find(|r| r.case == case).ok_or_else(|| format!("no results for case {case}; run the study first"))?;
+                        let r = c
+                            .results
+                            .iter()
+                            .find(|r| r.case == case)
+                            .ok_or_else(|| format!("no results for case {case}; run the study first"))?;
                         let s = omp::export::export_vtkhdf(&path, r, &omp::export::VtkOptions::default())?;
-                        Ok(Json::String(format!("{} ({} bytes, {} records) {}", s.path.display(), s.bytes, s.records, s.note)))
+                        Ok(Json::String(format!(
+                            "{} ({} bytes, {} records) {}",
+                            s.path.display(),
+                            s.bytes,
+                            s.records,
+                            s.note
+                        )))
                     }),
                 )
             })
@@ -424,7 +443,8 @@ impl Stepper {
     #[new]
     #[pyo3(signature = (project_json, case=0))]
     fn new(py: Python<'_>, project_json: &str, case: usize) -> PyResult<Self> {
-        let mut p: omp::model::Project = serde_json::from_str(project_json).map_err(|e| PyValueError::new_err(format!("not a model: {e}")))?;
+        let mut p: omp::model::Project =
+            serde_json::from_str(project_json).map_err(|e| PyValueError::new_err(format!("not a model: {e}")))?;
         let sim = py
             .allow_threads(|| {
                 omp::migrate::migrate(&mut p);
@@ -545,7 +565,10 @@ impl Stepper {
         }
         let n_u = u_bytes.len() / 8;
         if in_indices.len() != n_u {
-            return Err(PyValueError::new_err(format!("{n_u} input value(s) given, {} index(es) expected", in_indices.len())));
+            return Err(PyValueError::new_err(format!(
+                "{n_u} input value(s) given, {} index(es) expected",
+                in_indices.len()
+            )));
         }
         let mut u = Vec::with_capacity(n_u);
         read_f64_le_into(u_bytes, &mut u);
@@ -593,22 +616,19 @@ impl Stepper {
     /// Latest raw RGBA8 frame for color camera `comp`: `(width, height, time_s, rgba_bytes)` or `None`.
     fn camera_rgba<'py>(&self, py: Python<'py>, comp: &str) -> Option<(u32, u32, f64, Bound<'py, PyBytes>)> {
         let g = self.lock();
-        g.camera_rgba_ref(comp)
-            .map(|(w, h, t, buf)| (w, h, t, PyBytes::new(py, buf)))
+        g.camera_rgba_ref(comp).map(|(w, h, t, buf)| (w, h, t, PyBytes::new(py, buf)))
     }
 
     /// Latest raw depth frame for depth camera `comp`: `(width, height, time_s, depth_f32_le_bytes)` or `None`.
     fn camera_depth<'py>(&self, py: Python<'py>, comp: &str) -> Option<(u32, u32, f64, Bound<'py, PyBytes>)> {
         let g = self.lock();
-        g.camera_depth_ref(comp)
-            .map(|(w, h, t, d)| (w, h, t, pybytes_from_f32(py, d)))
+        g.camera_depth_ref(comp).map(|(w, h, t, d)| (w, h, t, pybytes_from_f32(py, d)))
     }
 
     /// Latest raw LiDAR XYZI point cloud for `comp`: `(time_s, n_points, xyzi_f32_le_bytes)` or `None`.
     fn lidar_points<'py>(&self, py: Python<'py>, comp: &str) -> Option<(f64, usize, Bound<'py, PyBytes>)> {
         let g = self.lock();
-        g.lidar_points_ref(comp)
-            .map(|(t, pts)| (t, pts.len(), pybytes_from_lidar_f32(py, pts)))
+        g.lidar_points_ref(comp).map(|(t, pts)| (t, pts.len(), pybytes_from_lidar_f32(py, pts)))
     }
 
     /// Log lines of the solvers since the last call.
@@ -666,7 +686,8 @@ impl NativeVecEnv {
         if num_envs == 0 || num_envs > MAX_VEC_ENVS {
             return Err(PyValueError::new_err(format!("num_envs must be in 1..={MAX_VEC_ENVS}, got {num_envs}")));
         }
-        let mut p: omp::model::Project = serde_json::from_str(project_json).map_err(|e| PyValueError::new_err(format!("not a model: {e}")))?;
+        let mut p: omp::model::Project =
+            serde_json::from_str(project_json).map_err(|e| PyValueError::new_err(format!("not a model: {e}")))?;
         let per_env_threads = if num_envs > 1 {
             // Pin each Chrono instance to 1 OpenMP thread when stepping multiple environments
             // concurrently on Rayon threads to prevent nested Rayon x OpenMP oversubscription
@@ -693,7 +714,9 @@ impl NativeVecEnv {
             Some(v) => {
                 for &i in &v {
                     if i >= n_all_inputs {
-                        return Err(PyValueError::new_err(format!("input index {i} out of range (model has {n_all_inputs})")));
+                        return Err(PyValueError::new_err(format!(
+                            "input index {i} out of range (model has {n_all_inputs})"
+                        )));
                     }
                 }
                 v
@@ -704,7 +727,9 @@ impl NativeVecEnv {
             Some(v) => {
                 for &i in &v {
                     if i >= n_all_outputs {
-                        return Err(PyValueError::new_err(format!("output index {i} out of range (model has {n_all_outputs})")));
+                        return Err(PyValueError::new_err(format!(
+                            "output index {i} out of range (model has {n_all_outputs})"
+                        )));
                     }
                 }
                 v
@@ -772,21 +797,24 @@ impl NativeVecEnv {
     fn set_selection(&self, in_indices: Vec<usize>, out_indices: Vec<usize>) -> PyResult<()> {
         for &i in &in_indices {
             if i >= self.n_all_inputs {
-                return Err(PyValueError::new_err(format!("input index {i} out of range (model has {})", self.n_all_inputs)));
+                return Err(PyValueError::new_err(format!(
+                    "input index {i} out of range (model has {})",
+                    self.n_all_inputs
+                )));
             }
         }
         for &i in &out_indices {
             if i >= self.n_all_outputs {
-                return Err(PyValueError::new_err(format!("output index {i} out of range (model has {})", self.n_all_outputs)));
+                return Err(PyValueError::new_err(format!(
+                    "output index {i} out of range (model has {})",
+                    self.n_all_outputs
+                )));
             }
         }
         let mut st = self.lock();
         let (action_low, action_high) = {
             let all_in = st.envs[0].inputs();
-            (
-                in_indices.iter().map(|&i| all_in[i].min).collect(),
-                in_indices.iter().map(|&i| all_in[i].max).collect(),
-            )
+            (in_indices.iter().map(|&i| all_in[i].min).collect(), in_indices.iter().map(|&i| all_in[i].max).collect())
         };
         st.action_low = action_low;
         st.action_high = action_high;
@@ -809,14 +837,21 @@ impl NativeVecEnv {
     /// * `times_bytes`: little-endian `float64` of shape `(num_envs,)`
     /// * `in_place_flags`: `Vec<bool>` of length `num_envs` (`true` for each env reset via in-place snapshot)
     #[pyo3(signature = (indices=None))]
-    fn reset<'py>(&self, py: Python<'py>, indices: Option<Vec<usize>>) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, Vec<bool>)> {
+    fn reset<'py>(
+        &self,
+        py: Python<'py>,
+        indices: Option<Vec<usize>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, Vec<bool>)> {
         let mut mask = vec![false; self.num_envs];
         match &indices {
             None => mask.fill(true),
             Some(idxs) => {
                 for &i in idxs {
                     if i >= self.num_envs {
-                        return Err(PyValueError::new_err(format!("env index {i} out of range (num_envs={})", self.num_envs)));
+                        return Err(PyValueError::new_err(format!(
+                            "env index {i} out of range (num_envs={})",
+                            self.num_envs
+                        )));
                     }
                     mask[i] = true;
                 }
@@ -967,22 +1002,21 @@ impl NativeVecEnv {
             let VecEnvState { envs, out_indices, obs_buf, times_buf, .. } = &mut *st;
             let n_out = out_indices.len();
             if n_out > 0 {
-                envs.par_iter_mut()
-                    .zip(obs_buf.par_chunks_mut(n_out))
-                    .zip(times_buf.par_iter_mut())
-                    .try_for_each(|((env, obs_row), t_slot)| -> Result<(), String> {
+                envs.par_iter_mut().zip(obs_buf.par_chunks_mut(n_out)).zip(times_buf.par_iter_mut()).try_for_each(
+                    |((env, obs_row), t_slot)| -> Result<(), String> {
                         env.sample_selected_into(out_indices, obs_row)?;
                         *t_slot = env.time();
                         Ok(())
-                    })?;
+                    },
+                )?;
             } else {
-                envs.par_iter_mut()
-                    .zip(times_buf.par_iter_mut())
-                    .try_for_each(|(env, t_slot)| -> Result<(), String> {
+                envs.par_iter_mut().zip(times_buf.par_iter_mut()).try_for_each(
+                    |(env, t_slot)| -> Result<(), String> {
                         env.sample_selected_into(out_indices, &mut [])?;
                         *t_slot = env.time();
                         Ok(())
-                    })?;
+                    },
+                )?;
             }
             Ok(())
         })
@@ -1004,14 +1038,18 @@ impl NativeVecEnv {
     /// Updates gravity `[gx, gy, gz]` [m/s²] in-place on environment `env_index`.
     fn set_gravity(&self, env_index: usize, g: [f64; 3]) -> PyResult<()> {
         let mut st = self.lock();
-        let env = st.envs.get_mut(env_index).ok_or_else(|| PyValueError::new_err(format!("env index {env_index} out of range (num_envs={})", self.num_envs)))?;
+        let env = st.envs.get_mut(env_index).ok_or_else(|| {
+            PyValueError::new_err(format!("env index {env_index} out of range (num_envs={})", self.num_envs))
+        })?;
         env.set_gravity(g).map_err(rt_err)
     }
 
     /// Updates a numeric case parameter on environment `env_index` (takes effect on next reset of that env).
     fn set_case_param(&self, env_index: usize, name: &str, value: f64) -> PyResult<()> {
         let mut st = self.lock();
-        let env = st.envs.get_mut(env_index).ok_or_else(|| PyValueError::new_err(format!("env index {env_index} out of range (num_envs={})", self.num_envs)))?;
+        let env = st.envs.get_mut(env_index).ok_or_else(|| {
+            PyValueError::new_err(format!("env index {env_index} out of range (num_envs={})", self.num_envs))
+        })?;
         env.set_case_param(name, value).map_err(rt_err)
     }
 
@@ -1033,7 +1071,11 @@ impl NativeVecEnv {
     /// Single-buffer parallel stacked RGBA8 extraction across all environments when every environment has a
     /// matching `(width, height)` frame. Returns `Some((width, height, bytearray))` (1x copy, writable in NumPy)
     /// or `None` if any environment has no frame yet or shapes differ.
-    fn camera_rgba_stacked<'py>(&self, py: Python<'py>, comp: &str) -> PyResult<Option<(u32, u32, Bound<'py, PyByteArray>)>> {
+    fn camera_rgba_stacked<'py>(
+        &self,
+        py: Python<'py>,
+        comp: &str,
+    ) -> PyResult<Option<(u32, u32, Bound<'py, PyByteArray>)>> {
         let mut st = self.lock();
         let first = match st.envs.first().and_then(|e| e.camera_rgba_ref(comp)) {
             Some((w, h, _, buf)) => (w, h, buf.len()),
@@ -1053,13 +1095,11 @@ impl NativeVecEnv {
         let envs = &mut st.envs;
         let arr = PyByteArray::new_with(py, total, |dst| {
             if frame_bytes > 0 {
-                envs.par_iter_mut()
-                    .zip(dst.par_chunks_mut(frame_bytes))
-                    .for_each(|(env, slot)| {
-                        if let Some((_, _, _, buf)) = env.camera_rgba_ref(comp) {
-                            slot.copy_from_slice(buf);
-                        }
-                    });
+                envs.par_iter_mut().zip(dst.par_chunks_mut(frame_bytes)).for_each(|(env, slot)| {
+                    if let Some((_, _, _, buf)) = env.camera_rgba_ref(comp) {
+                        slot.copy_from_slice(buf);
+                    }
+                });
             }
             Ok(())
         })?;
@@ -1077,7 +1117,11 @@ impl NativeVecEnv {
 
     /// Single-buffer parallel stacked depth extraction across all environments when every environment has a
     /// matching `(width, height)` depth frame. Returns `Some((width, height, bytearray))` or `None`.
-    fn camera_depth_stacked<'py>(&self, py: Python<'py>, comp: &str) -> PyResult<Option<(u32, u32, Bound<'py, PyByteArray>)>> {
+    fn camera_depth_stacked<'py>(
+        &self,
+        py: Python<'py>,
+        comp: &str,
+    ) -> PyResult<Option<(u32, u32, Bound<'py, PyByteArray>)>> {
         let mut st = self.lock();
         let first = match st.envs.first().and_then(|e| e.camera_depth_ref(comp)) {
             Some((w, h, _, d)) => (w, h, d.len()),
@@ -1098,13 +1142,11 @@ impl NativeVecEnv {
         let envs = &mut st.envs;
         let arr = PyByteArray::new_with(py, total, |dst| {
             if frame_bytes > 0 {
-                envs.par_iter_mut()
-                    .zip(dst.par_chunks_mut(frame_bytes))
-                    .for_each(|(env, slot)| {
-                        if let Some((_, _, _, d)) = env.camera_depth_ref(comp) {
-                            copy_f32_le_into(d, slot);
-                        }
-                    });
+                envs.par_iter_mut().zip(dst.par_chunks_mut(frame_bytes)).for_each(|(env, slot)| {
+                    if let Some((_, _, _, d)) = env.camera_depth_ref(comp) {
+                        copy_f32_le_into(d, slot);
+                    }
+                });
             }
             Ok(())
         })?;
@@ -1122,7 +1164,11 @@ impl NativeVecEnv {
 
     /// Single-buffer parallel stacked LiDAR XYZI extraction across all environments when every environment has a
     /// scan with the same point count `n_pts`. Returns `Some((n_pts, bytearray))` or `None`.
-    fn lidar_points_stacked<'py>(&self, py: Python<'py>, comp: &str) -> PyResult<Option<(usize, Bound<'py, PyByteArray>)>> {
+    fn lidar_points_stacked<'py>(
+        &self,
+        py: Python<'py>,
+        comp: &str,
+    ) -> PyResult<Option<(usize, Bound<'py, PyByteArray>)>> {
         let mut st = self.lock();
         let n0 = match st.envs.first().and_then(|e| e.lidar_points_ref(comp)) {
             Some((_, pts)) => pts.len(),
@@ -1139,13 +1185,11 @@ impl NativeVecEnv {
         let envs = &mut st.envs;
         let arr = PyByteArray::new_with(py, total, |dst| {
             if scan_bytes > 0 {
-                envs.par_iter_mut()
-                    .zip(dst.par_chunks_mut(scan_bytes))
-                    .for_each(|(env, slot)| {
-                        if let Some((_, pts)) = env.lidar_points_ref(comp) {
-                            copy_lidar_le_into(pts, slot);
-                        }
-                    });
+                envs.par_iter_mut().zip(dst.par_chunks_mut(scan_bytes)).for_each(|(env, slot)| {
+                    if let Some((_, pts)) = env.lidar_points_ref(comp) {
+                        copy_lidar_le_into(pts, slot);
+                    }
+                });
             }
             Ok(())
         })?;
@@ -1155,7 +1199,9 @@ impl NativeVecEnv {
     /// Updates a numeric component attribute on environment `env_index` (takes effect on next reset of that env).
     fn set_param(&self, env_index: usize, component: &str, key: &str, value: f64) -> PyResult<()> {
         let mut st = self.lock();
-        let env = st.envs.get_mut(env_index).ok_or_else(|| PyValueError::new_err(format!("env index {env_index} out of range (num_envs={})", self.num_envs)))?;
+        let env = st.envs.get_mut(env_index).ok_or_else(|| {
+            PyValueError::new_err(format!("env index {env_index} out of range (num_envs={})", self.num_envs))
+        })?;
         env.set_param(component, key, value).map_err(rt_err)
     }
 }

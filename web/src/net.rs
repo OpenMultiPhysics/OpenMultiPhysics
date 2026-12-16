@@ -50,7 +50,9 @@ mod imp {
     use wasm_bindgen_futures::JsFuture;
 
     fn js_err(e: JsValue) -> String {
-        e.as_string().or_else(|| js_sys::Reflect::get(&e, &"message".into()).ok().and_then(|m| m.as_string())).unwrap_or_else(|| "network error".to_owned())
+        e.as_string()
+            .or_else(|| js_sys::Reflect::get(&e, &"message".into()).ok().and_then(|m| m.as_string()))
+            .unwrap_or_else(|| "network error".to_owned())
     }
 
     async fn fetch(method: &str, url: &str, body: Option<String>) -> Reply {
@@ -102,7 +104,8 @@ mod imp {
         let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js_err)?;
         let win = web_sys::window().ok_or("no window")?;
         let doc = win.document().ok_or("no document")?;
-        let a: web_sys::HtmlAnchorElement = doc.create_element("a").map_err(js_err)?.dyn_into().map_err(|_| "anchor".to_owned())?;
+        let a: web_sys::HtmlAnchorElement =
+            doc.create_element("a").map_err(js_err)?.dyn_into().map_err(|_| "anchor".to_owned())?;
         a.set_href(&url);
         a.set_download(name);
         let _ = a.set_attribute("style", "display:none");

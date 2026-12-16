@@ -8,9 +8,9 @@ mod view3d;
 use eframe::egui::{self, Color32, RichText};
 use jobs::{ConvRow, FarCut, FieldData, FieldRequest, JobMsg};
 use num_complex::Complex64 as C64;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
 use wbm::examples::{self, Example};
 use wbm::geom::{Aabb, V3};
 use wbm::model::{Model, Prepared};
@@ -204,7 +204,13 @@ impl WbmApp {
                 err: None,
                 show: 0,
             },
-            conv: ConvState { rows: vec![], running: false, generation: 0, cancel: Arc::new(AtomicBool::new(false)), err: None },
+            conv: ConvState {
+                rows: vec![],
+                running: false,
+                generation: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                err: None,
+            },
             far_db: true,
             dark: true,
             ctx: cc.egui_ctx.clone(),
@@ -350,7 +356,14 @@ impl WbmApp {
         self.solving = true;
         self.pending_solve = false;
         self.error = None;
-        jobs::spawn_solve(self.tx.clone(), self.ctx.clone(), self.solve_gen, prep, self.settings(), self.field_request());
+        jobs::spawn_solve(
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.solve_gen,
+            prep,
+            self.settings(),
+            self.field_request(),
+        );
     }
 
     pub(crate) fn request_field(&mut self) {
@@ -359,7 +372,6 @@ impl WbmApp {
         self.field_busy = true;
         jobs::spawn_field(self.tx.clone(), self.ctx.clone(), self.field_gen, sol, self.field_request());
     }
-
 
     fn poll_jobs(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
@@ -475,9 +487,11 @@ impl WbmApp {
         if self.model.incident.is_some() {
             ui.add_space(4.0);
             ui.label(RichText::new("Incident plane wave").strong());
-            let mut dir_changed = ui.add(egui::Slider::new(&mut self.inc_angle, -180.0..=180.0).suffix("°").text("azimuth")).changed();
+            let mut dir_changed =
+                ui.add(egui::Slider::new(&mut self.inc_angle, -180.0..=180.0).suffix("°").text("azimuth")).changed();
             if self.model.is_3d() {
-                dir_changed |= ui.add(egui::Slider::new(&mut self.inc_elev, -90.0..=90.0).suffix("°").text("elevation")).changed();
+                dir_changed |=
+                    ui.add(egui::Slider::new(&mut self.inc_elev, -90.0..=90.0).suffix("°").text("elevation")).changed();
             }
             if dir_changed {
                 self.rebuild_prep();
@@ -606,7 +620,10 @@ impl WbmApp {
                 if ui.button("Open model (JSON)…").clicked() {
                     ui.close();
                     if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Model>(&t).map_err(|e| e.to_string())) {
+                        match std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|t| serde_json::from_str::<Model>(&t).map_err(|e| e.to_string()))
+                        {
                             Ok(m) => {
                                 self.example_idx = None;
                                 self.load_model(m, true);
@@ -617,14 +634,18 @@ impl WbmApp {
                 }
                 if ui.button("Save model (JSON)…").clicked() {
                     ui.close();
-                    if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("model.json").save_file()
-                        && let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&self.model).unwrap()) {
-                            self.error = Some(e.to_string());
-                        }
+                    if let Some(path) =
+                        rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("model.json").save_file()
+                        && let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&self.model).unwrap())
+                    {
+                        self.error = Some(e.to_string());
+                    }
                 }
                 if ui.button("Import surface mesh (OBJ/STL) as FE–WB model…").clicked() {
                     ui.close();
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Surface mesh", &["obj", "stl", "OBJ", "STL"]).pick_file() {
+                    if let Some(path) =
+                        rfd::FileDialog::new().add_filter("Surface mesh", &["obj", "stl", "OBJ", "STL"]).pick_file()
+                    {
                         match wbm::examples::model_from_mesh(&path.to_string_lossy()) {
                             Ok(m) => {
                                 self.example_idx = None;
@@ -640,11 +661,17 @@ impl WbmApp {
                     ui.close();
                     self.export_csv();
                 }
-                if ui.add_enabled(!self.model.is_3d() && self.sol.is_some(), egui::Button::new("Export image (PNG)…")).clicked() {
+                if ui
+                    .add_enabled(!self.model.is_3d() && self.sol.is_some(), egui::Button::new("Export image (PNG)…"))
+                    .clicked()
+                {
                     ui.close();
                     self.export_png();
                 }
-                if ui.add_enabled(!self.sweep.data.is_empty(), egui::Button::new("Export frequency response (CSV)…")).clicked() {
+                if ui
+                    .add_enabled(!self.sweep.data.is_empty(), egui::Button::new("Export frequency response (CSV)…"))
+                    .clicked()
+                {
                     ui.close();
                     self.export_frf();
                 }
@@ -670,7 +697,10 @@ impl WbmApp {
 
     fn export_csv(&mut self) {
         let Some(field) = &self.field else { return };
-        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("field.csv").save_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("field.csv").save_file()
+        else {
+            return;
+        };
         let mut s = String::from("x,y,z,subdomain,p_re,p_im,p_abs,spl_db,p_inc_re,p_inc_im\n");
         let mut write_grid = |g: &wbm::render::FieldGrid| {
             for j in 0..g.ny {
@@ -705,7 +735,10 @@ impl WbmApp {
 
     fn export_png(&mut self) {
         let Some(sol) = &self.sol else { return };
-        let Some(path) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("field.png").save_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("field.png").save_file()
+        else {
+            return;
+        };
         let view = self.view2d.unwrap_or_else(|| self.default_view2d());
         let (img, w, h) = wbm::render::render_2d(sol, view, 1200, self.quantity, self.component, self.show_partition);
         if let Err(e) = image::save_buffer(path, &img, w as u32, h as u32, image::ColorType::Rgba8) {
@@ -714,7 +747,9 @@ impl WbmApp {
     }
 
     fn export_frf(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("frf.csv").save_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("frf.csv").save_file() else {
+            return;
+        };
         let mut s = String::from("freq,probe,re,im,abs,spl_db,exact_re,exact_im\n");
         for (f, w, e) in &self.sweep.data {
             for (i, v) in w.iter().enumerate() {
@@ -874,4 +909,3 @@ impl WbmApp {
         self.selftest = Some(next);
     }
 }
-

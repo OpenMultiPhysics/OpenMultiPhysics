@@ -2,10 +2,15 @@
 //! and cancellation, multi-unit linked time-series plots, curves, interactive model map, result
 //! tables and downloads. All data comes from omp-server (see `api` / `net`).
 
-use crate::api::{self, CaseResult, Curve, CurveInfo, Example, Issue, ModelMap, Param, RunState, Series, Study, Values};
+use crate::api::{
+    self, CaseResult, Curve, CurveInfo, Example, Issue, ModelMap, Param, RunState, Series, Study, Values,
+};
 use crate::net;
 use crate::theme;
-use eframe::egui::{self, Align, Align2, CornerRadius, CursorIcon, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Align, Align2, CornerRadius, CursorIcon, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Vec2,
+};
 use egui_plot::{GridInput, GridMark, HoverPosition, Legend, Line, Plot, PlotPoints};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,7 +206,10 @@ impl App {
         })
     }
 
-    fn json_sink(&self, wrap: impl FnOnce(Result<Value, String>) -> Msg + Send + 'static) -> Box<dyn FnOnce(net::Reply) + Send> {
+    fn json_sink(
+        &self,
+        wrap: impl FnOnce(Result<Value, String>) -> Msg + Send + 'static,
+    ) -> Box<dyn FnOnce(net::Reply) + Send> {
         self.sink(move |r: net::Reply| wrap(r.and_then(|b| api::parse_json(&b))))
     }
 
@@ -302,7 +310,11 @@ impl App {
             .filter(|s| s.is_time_stepping() && self.study_server.as_ref() != Some(*s))
             .map(api::study_body);
         match study_body {
-            Some(body) => net::put(self.url(&format!("/sessions/{}/study", net::encode(&sid))), body, self.json_sink(Msg::StudySet)),
+            Some(body) => net::put(
+                self.url(&format!("/sessions/{}/study", net::encode(&sid))),
+                body,
+                self.json_sink(Msg::StudySet),
+            ),
             None => self.send_params_then_run(),
         }
     }
@@ -336,7 +348,11 @@ impl App {
         let Some(sid) = self.session.clone() else { return };
         if self.params.iter().any(Param::dirty) {
             let body = api::patch_body(&self.params);
-            net::patch(self.url(&format!("/sessions/{}/params", net::encode(&sid))), body, self.json_sink(Msg::Patched));
+            net::patch(
+                self.url(&format!("/sessions/{}/params", net::encode(&sid))),
+                body,
+                self.json_sink(Msg::Patched),
+            );
         } else {
             self.post_run(&sid);
         }
@@ -379,7 +395,11 @@ impl App {
             self.series_loading.insert(ch);
         }
         let list: Vec<String> = pending.iter().map(usize::to_string).collect();
-        let url = self.url(&format!("/runs/{}/cases/{case}/series?channels={}&max_points=4000", net::encode(&r.id), list.join(",")));
+        let url = self.url(&format!(
+            "/runs/{}/cases/{case}/series?channels={}&max_points=4000",
+            net::encode(&r.id),
+            list.join(",")
+        ));
         net::get(url, self.json_sink(move |reply| Msg::Series { case, channels: pending, reply }));
     }
 
@@ -826,16 +846,8 @@ impl App {
     fn conn_pill(&self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
         let (dot_col, label, tip) = match self.conn {
-            ConnState::Connected => (
-                theme::success(dark),
-                "Connected",
-                format!("Connected to {}", self.base),
-            ),
-            ConnState::Connecting => (
-                theme::info(dark),
-                "Connecting",
-                format!("Contacting {} ...", self.base),
-            ),
+            ConnState::Connected => (theme::success(dark), "Connected", format!("Connected to {}", self.base)),
+            ConnState::Connecting => (theme::info(dark), "Connecting", format!("Contacting {} ...", self.base)),
             ConnState::AuthRequired => (
                 theme::warn(dark),
                 "Auth required",
@@ -882,12 +894,20 @@ impl App {
             if self.page == Page::Model {
                 ui.separator();
                 let left_lbl = if self.show_left_panel { "Hide Params" } else { "Show Params" };
-                if ui.selectable_label(self.show_left_panel, left_lbl).on_hover_text("Toggle parameters panel").clicked() {
+                if ui
+                    .selectable_label(self.show_left_panel, left_lbl)
+                    .on_hover_text("Toggle parameters panel")
+                    .clicked()
+                {
                     self.show_left_panel = !self.show_left_panel;
                 }
                 if !self.results.is_empty() {
                     let right_lbl = if self.show_right_panel { "Hide Channels" } else { "Show Channels" };
-                    if ui.selectable_label(self.show_right_panel, right_lbl).on_hover_text("Toggle channels panel").clicked() {
+                    if ui
+                        .selectable_label(self.show_right_panel, right_lbl)
+                        .on_hover_text("Toggle channels panel")
+                        .clicked()
+                    {
                         self.show_right_panel = !self.show_right_panel;
                     }
                 }
@@ -898,9 +918,7 @@ impl App {
 
             ui.label("Server");
             let url_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.base)
-                    .desired_width(175.0)
-                    .hint_text("http://127.0.0.1:8080"),
+                egui::TextEdit::singleline(&mut self.base).desired_width(175.0).hint_text("http://127.0.0.1:8080"),
             );
             if url_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 do_reconnect = true;
@@ -925,11 +943,7 @@ impl App {
             {
                 self.show_token = !self.show_token;
             }
-            if ui
-                .button("Reload")
-                .on_hover_text("Reconnect and reload examples and session state")
-                .clicked()
-            {
+            if ui.button("Reload").on_hover_text("Reconnect and reload examples and session state").clicked() {
                 do_reconnect = true;
             }
 
@@ -1005,7 +1019,14 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(if self.status.is_empty() { "Opening model ..." } else { self.status.as_str() }).strong());
+                        ui.label(
+                            RichText::new(if self.status.is_empty() {
+                                "Opening model ..."
+                            } else {
+                                self.status.as_str()
+                            })
+                            .strong(),
+                        );
                     });
                 });
             ui.add_space(4.0);
@@ -1027,9 +1048,7 @@ impl App {
 
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.ex_filter)
-                    .hint_text("Search examples ...")
-                    .desired_width(240.0),
+                egui::TextEdit::singleline(&mut self.ex_filter).hint_text("Search examples ...").desired_width(240.0),
             );
             if !self.ex_filter.is_empty() || !self.ex_topic.is_empty() {
                 if ui.button("Clear filters").on_hover_text("Clear search and topic filter (Esc)").clicked() {
@@ -1070,87 +1089,74 @@ impl App {
         let busy = opening_id.is_some();
         let mut open: Option<Example> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("gallery_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-                    let card_size = Vec2::new(264.0, 114.0);
-                    for e in &hits {
-                        let is_opening = opening_id.as_deref() == Some(e.id.as_str());
-                        let (rect, resp) = ui.allocate_exact_size(
-                            card_size,
-                            if busy { Sense::hover() } else { Sense::click() },
-                        );
-                        let hovered = !busy && resp.hovered();
-                        let fill = theme::card_fill(dark, hovered || is_opening);
-                        let stroke_col = if is_opening || hovered {
-                            theme::accent(dark)
-                        } else {
-                            theme::card_stroke(dark)
-                        };
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(6),
-                            fill,
-                            Stroke::new(if hovered || is_opening { 1.5 } else { 1.0 }, stroke_col),
-                            StrokeKind::Inside,
-                        );
+        egui::ScrollArea::vertical().id_salt("gallery_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                let card_size = Vec2::new(264.0, 114.0);
+                for e in &hits {
+                    let is_opening = opening_id.as_deref() == Some(e.id.as_str());
+                    let (rect, resp) =
+                        ui.allocate_exact_size(card_size, if busy { Sense::hover() } else { Sense::click() });
+                    let hovered = !busy && resp.hovered();
+                    let fill = theme::card_fill(dark, hovered || is_opening);
+                    let stroke_col = if is_opening || hovered { theme::accent(dark) } else { theme::card_stroke(dark) };
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(6),
+                        fill,
+                        Stroke::new(if hovered || is_opening { 1.5 } else { 1.0 }, stroke_col),
+                        StrokeKind::Inside,
+                    );
 
-                        let inner = rect.shrink2(Vec2::new(10.0, 8.0));
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(inner)
-                                .layout(Layout::top_down(Align::LEFT)),
+                    let inner = rect.shrink2(Vec2::new(10.0, 8.0));
+                    let mut child =
+                        ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::LEFT)));
+                    child.set_clip_rect(inner.intersect(ui.clip_rect()));
+                    child.add(egui::Label::new(RichText::new(&e.name).strong()).truncate().selectable(false));
+                    if !e.topic.is_empty() {
+                        child.add(
+                            egui::Label::new(RichText::new(&e.topic).weak().size(11.5)).truncate().selectable(false),
                         );
-                        child.set_clip_rect(inner.intersect(ui.clip_rect()));
-                        child.add(egui::Label::new(RichText::new(&e.name).strong()).truncate().selectable(false));
-                        if !e.topic.is_empty() {
-                            child.add(egui::Label::new(RichText::new(&e.topic).weak().size(11.5)).truncate().selectable(false));
-                        }
-                        if !e.info.is_empty() {
-                            child.add_space(2.0);
-                            child.add(egui::Label::new(RichText::new(&e.info).size(11.5)).wrap().selectable(false));
-                        }
-                        child.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
-                            if is_opening {
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new("Opening ...").color(theme::accent(dark)).strong().size(11.5))
-                                            .selectable(false),
-                                    );
-                                    ui.spinner();
-                                });
-                            } else {
-                                let action_col = if busy {
-                                    ui.visuals().weak_text_color()
-                                } else {
-                                    theme::accent(dark)
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new("Open \u{2192}").color(action_col).size(11.5))
-                                        .selectable(false),
-                                );
-                            }
-                        });
-
-                        let resp = if !busy {
-                            resp.on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(format!("Open {}", e.name))
-                        } else {
-                            resp
-                        };
-                        if !busy && resp.clicked() {
-                            open = Some(e.clone());
-                        }
                     }
-                });
-                if hits.is_empty() {
-                    ui.add_space(12.0);
-                    ui.weak("No example matches the active filter.");
+                    if !e.info.is_empty() {
+                        child.add_space(2.0);
+                        child.add(egui::Label::new(RichText::new(&e.info).size(11.5)).wrap().selectable(false));
+                    }
+                    child.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                        if is_opening {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Opening ...").color(theme::accent(dark)).strong().size(11.5),
+                                    )
+                                    .selectable(false),
+                                );
+                                ui.spinner();
+                            });
+                        } else {
+                            let action_col = if busy { ui.visuals().weak_text_color() } else { theme::accent(dark) };
+                            ui.add(
+                                egui::Label::new(RichText::new("Open \u{2192}").color(action_col).size(11.5))
+                                    .selectable(false),
+                            );
+                        }
+                    });
+
+                    let resp = if !busy {
+                        resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Open {}", e.name))
+                    } else {
+                        resp
+                    };
+                    if !busy && resp.clicked() {
+                        open = Some(e.clone());
+                    }
                 }
             });
+            if hits.is_empty() {
+                ui.add_space(12.0);
+                ui.weak("No example matches the active filter.");
+            }
+        });
 
         if let Some(e) = open {
             self.open_example(&e);
@@ -1223,11 +1229,7 @@ impl App {
                 Some(p) => egui::ProgressBar::new(p).show_percentage(),
                 None => egui::ProgressBar::new(0.0).animate(r.running && !r.poll_paused),
             };
-            let bar_text = if r.poll_paused {
-                format!("{} (polling paused)", r.label)
-            } else {
-                r.label.clone()
-            };
+            let bar_text = if r.poll_paused { format!("{} (polling paused)", r.label) } else { r.label.clone() };
             ui.add(bar.text(bar_text));
             if r.running && (r.poll_errors > 0 || r.poll_paused) {
                 ui.horizontal_wrapped(|ui| {
@@ -1271,86 +1273,79 @@ impl App {
         }
         let case_names = self.case_names.clone();
         let multi_case = case_names.len() > 1;
-        egui::ScrollArea::vertical()
-            .id_salt("params_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                for p in &mut self.params {
-                    let label_rt = if p.dirty() {
-                        RichText::new(format!("{} *", p.name)).color(theme::warn(dark)).strong()
-                    } else {
-                        RichText::new(&p.name)
-                    };
-                    let r = ui.label(label_rt);
-                    if !p.description.is_empty() {
-                        r.on_hover_text(&p.description);
-                    }
-                    let unit = if p.unit.is_empty() { String::new() } else { format!(" {}", p.unit) };
-                    match &mut p.value {
-                        Values::Num(vals) => {
-                            if multi_case {
-                                egui::Grid::new(("param_cases", &p.name))
-                                    .num_columns(2)
-                                    .spacing(Vec2::new(8.0, 3.0))
-                                    .show(ui, |ui| {
-                                        for (i, x) in vals.iter_mut().enumerate() {
-                                            let cname = case_names
-                                                .get(i)
-                                                .map(String::as_str)
-                                                .unwrap_or("Case");
-                                            ui.label(RichText::new(cname).weak().size(11.5));
-                                            sci_drag(ui, x, 1e-9, f64::NEG_INFINITY, f64::INFINITY, false, &unit);
-                                            ui.end_row();
-                                        }
-                                    });
-                            } else {
-                                ui.horizontal_wrapped(|ui| {
-                                    for x in vals.iter_mut() {
+        egui::ScrollArea::vertical().id_salt("params_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+            for p in &mut self.params {
+                let label_rt = if p.dirty() {
+                    RichText::new(format!("{} *", p.name)).color(theme::warn(dark)).strong()
+                } else {
+                    RichText::new(&p.name)
+                };
+                let r = ui.label(label_rt);
+                if !p.description.is_empty() {
+                    r.on_hover_text(&p.description);
+                }
+                let unit = if p.unit.is_empty() { String::new() } else { format!(" {}", p.unit) };
+                match &mut p.value {
+                    Values::Num(vals) => {
+                        if multi_case {
+                            egui::Grid::new(("param_cases", &p.name)).num_columns(2).spacing(Vec2::new(8.0, 3.0)).show(
+                                ui,
+                                |ui| {
+                                    for (i, x) in vals.iter_mut().enumerate() {
+                                        let cname = case_names.get(i).map(String::as_str).unwrap_or("Case");
+                                        ui.label(RichText::new(cname).weak().size(11.5));
                                         sci_drag(ui, x, 1e-9, f64::NEG_INFINITY, f64::INFINITY, false, &unit);
+                                        ui.end_row();
                                     }
-                                });
-                            }
+                                },
+                            );
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for x in vals.iter_mut() {
+                                    sci_drag(ui, x, 1e-9, f64::NEG_INFINITY, f64::INFINITY, false, &unit);
+                                }
+                            });
                         }
-                        Values::Choice(vals, options) => {
-                            if multi_case {
-                                egui::Grid::new(("param_choice_cases", &p.name))
-                                    .num_columns(2)
-                                    .spacing(Vec2::new(8.0, 3.0))
-                                    .show(ui, |ui| {
-                                        for (i, v) in vals.iter_mut().enumerate() {
-                                            let cname = case_names
-                                                .get(i)
-                                                .map(String::as_str)
-                                                .unwrap_or("Case");
-                                            ui.label(RichText::new(cname).weak().size(11.5));
-                                            egui::ComboBox::from_id_salt((&p.name, i))
-                                                .selected_text(v.clone())
-                                                .show_ui(ui, |ui| {
-                                                    for o in options.iter() {
-                                                        ui.selectable_value(v, o.clone(), o.as_str());
-                                                    }
-                                                });
-                                            ui.end_row();
-                                        }
-                                    });
-                            } else {
-                                ui.horizontal_wrapped(|ui| {
+                    }
+                    Values::Choice(vals, options) => {
+                        if multi_case {
+                            egui::Grid::new(("param_choice_cases", &p.name))
+                                .num_columns(2)
+                                .spacing(Vec2::new(8.0, 3.0))
+                                .show(ui, |ui| {
                                     for (i, v) in vals.iter_mut().enumerate() {
-                                        egui::ComboBox::from_id_salt((&p.name, i))
-                                            .selected_text(v.clone())
-                                            .show_ui(ui, |ui| {
+                                        let cname = case_names.get(i).map(String::as_str).unwrap_or("Case");
+                                        ui.label(RichText::new(cname).weak().size(11.5));
+                                        egui::ComboBox::from_id_salt((&p.name, i)).selected_text(v.clone()).show_ui(
+                                            ui,
+                                            |ui| {
                                                 for o in options.iter() {
                                                     ui.selectable_value(v, o.clone(), o.as_str());
                                                 }
-                                            });
+                                            },
+                                        );
+                                        ui.end_row();
                                     }
                                 });
-                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, v) in vals.iter_mut().enumerate() {
+                                    egui::ComboBox::from_id_salt((&p.name, i)).selected_text(v.clone()).show_ui(
+                                        ui,
+                                        |ui| {
+                                            for o in options.iter() {
+                                                ui.selectable_value(v, o.clone(), o.as_str());
+                                            }
+                                        },
+                                    );
+                                }
+                            });
                         }
                     }
-                    ui.add_space(4.0);
                 }
-            });
+                ui.add_space(4.0);
+            }
+        });
     }
 
     fn check_list(&self, ui: &mut egui::Ui) {
@@ -1372,15 +1367,12 @@ impl App {
             .id_salt("check")
             .default_open(!issues.is_empty())
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("check_issues_scroll")
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        for i in issues {
-                            let col = if i.error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
-                            ui.add(egui::Label::new(RichText::new(i.text.as_str()).color(col)).wrap());
-                        }
-                    });
+                egui::ScrollArea::vertical().id_salt("check_issues_scroll").max_height(140.0).show(ui, |ui| {
+                    for i in issues {
+                        let col = if i.error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
+                        ui.add(egui::Label::new(RichText::new(i.text.as_str()).color(col)).wrap());
+                    }
+                });
             });
     }
 
@@ -1467,20 +1459,17 @@ impl App {
             })
             .unwrap_or_default();
         let mut toggles = Vec::new();
-        egui::ScrollArea::vertical()
-            .id_salt("channels_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                for (i, label, on) in &rows {
-                    let mut v = *on;
-                    if ui.checkbox(&mut v, label.as_str()).changed() {
-                        toggles.push((*i, v));
-                    }
+        egui::ScrollArea::vertical().id_salt("channels_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+            for (i, label, on) in &rows {
+                let mut v = *on;
+                if ui.checkbox(&mut v, label.as_str()).changed() {
+                    toggles.push((*i, v));
                 }
-                if rows.is_empty() {
-                    ui.weak("No channels match.");
-                }
-            });
+            }
+            if rows.is_empty() {
+                ui.weak("No channels match.");
+            }
+        });
         for (i, v) in toggles {
             self.toggle_channel(i, v);
         }
@@ -1540,7 +1529,10 @@ impl App {
         if let Some(c) = self.results.get(self.case_sel)
             && !c.error.is_empty()
         {
-            ui.add(egui::Label::new(RichText::new(format!("{}: {}", c.name, c.error)).color(ui.visuals().error_fg_color)).wrap());
+            ui.add(
+                egui::Label::new(RichText::new(format!("{}: {}", c.name, c.error)).color(ui.visuals().error_fg_color))
+                    .wrap(),
+            );
         }
         ui.separator();
         if !has && self.tab != Tab::Map {
@@ -1568,12 +1560,8 @@ impl App {
     fn curves_tab(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
         let case = self.case_index();
-        let list: Vec<CurveInfo> = self
-            .curve_list
-            .iter()
-            .find(|(c, _)| *c == case)
-            .map(|(_, l)| l.clone())
-            .unwrap_or_default();
+        let list: Vec<CurveInfo> =
+            self.curve_list.iter().find(|(c, _)| *c == case).map(|(_, l)| l.clone()).unwrap_or_default();
         if list.is_empty() {
             ui.weak("This case has no curves.");
             return;
@@ -1581,21 +1569,14 @@ impl App {
         let mut pick = None;
         ui.horizontal_wrapped(|ui| {
             ui.label("Curve");
-            let text = list
-                .iter()
-                .find(|c| Some(c.index) == self.curve_sel)
-                .map(CurveInfo::label)
-                .unwrap_or_default();
-            egui::ComboBox::from_id_salt("curve_sel")
-                .selected_text(text)
-                .width(300.0)
-                .show_ui(ui, |ui| {
-                    for c in &list {
-                        if ui.selectable_label(Some(c.index) == self.curve_sel, c.label()).clicked() {
-                            pick = Some(c.index);
-                        }
+            let text = list.iter().find(|c| Some(c.index) == self.curve_sel).map(CurveInfo::label).unwrap_or_default();
+            egui::ComboBox::from_id_salt("curve_sel").selected_text(text).width(300.0).show_ui(ui, |ui| {
+                for c in &list {
+                    if ui.selectable_label(Some(c.index) == self.curve_sel, c.label()).clicked() {
+                        pick = Some(c.index);
                     }
-                });
+                }
+            });
             if ui.button("Reset zoom").on_hover_text("Reset plot axes to fit all points").clicked() {
                 self.reset_curve_plot = true;
             }
@@ -1625,9 +1606,7 @@ impl App {
             .collect();
         let omitted = c.pts.len().saturating_sub(pts.len());
         if omitted > 0 {
-            ui.weak(format!(
-                "{omitted} non-positive point(s) (\u{2264} 0) omitted on logarithmic scale."
-            ));
+            ui.weak(format!("{omitted} non-positive point(s) (\u{2264} 0) omitted on logarithmic scale."));
         }
         if pts.is_empty() {
             ui.weak("No plottable points in this curve.");
@@ -1654,16 +1633,12 @@ impl App {
             });
 
         if log_x {
-            plot = plot
-                .x_grid_spacer(log_marks)
-                .x_axis_formatter(|m, _| theme::log_tick(m.value));
+            plot = plot.x_grid_spacer(log_marks).x_axis_formatter(|m, _| theme::log_tick(m.value));
         } else {
             plot = plot.x_axis_formatter(|m, _| theme::fmt_tick(m.value, m.step_size));
         }
         if log_y {
-            plot = plot
-                .y_grid_spacer(log_marks)
-                .y_axis_formatter(|m, _| theme::log_tick(m.value));
+            plot = plot.y_grid_spacer(log_marks).y_axis_formatter(|m, _| theme::log_tick(m.value));
         } else {
             plot = plot.y_axis_formatter(|m, _| theme::fmt_tick(m.value, m.step_size));
         }
@@ -1851,13 +1826,8 @@ impl App {
         // Group selected channels by physical unit so Volts, Amperes, Kelvin, etc. never share a Y axis.
         let mut by_unit: BTreeMap<String, Vec<(usize, String, Vec<[f64; 2]>)>> = BTreeMap::new();
         for (ci, (label, unit, s)) in loaded.into_iter().enumerate() {
-            let pts: Vec<[f64; 2]> = s
-                .x
-                .iter()
-                .zip(&s.y)
-                .filter(|(x, y)| x.is_finite() && y.is_finite())
-                .map(|(x, y)| [*x, *y])
-                .collect();
+            let pts: Vec<[f64; 2]> =
+                s.x.iter().zip(&s.y).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| [*x, *y]).collect();
             by_unit.entry(unit).or_default().push((ci, label, pts));
         }
 
@@ -1884,38 +1854,31 @@ impl App {
         let axis_id = egui::Id::unique(("series_x_axis", self.case_sel));
         let cursor_id = egui::Id::unique(("series_x_cursor", self.case_sel));
 
-        egui::ScrollArea::vertical()
-            .id_salt("series_plots_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                for (unit, lines) in by_unit {
-                    let y_label = if unit.is_empty() { "dimensionless".to_owned() } else { unit.clone() };
-                    let mut plot = Plot::new(("series_plot", self.case_sel, &unit))
-                        .legend(Legend::default())
-                        .allow_scroll(false)
-                        .allow_axis_zoom_drag(false)
-                        .height(plot_h)
-                        .link_axis(axis_id, [true, false])
-                        .link_cursor(cursor_id, [true, false])
-                        .x_axis_label("time [s]")
-                        .y_axis_label(y_label)
-                        .x_axis_formatter(|m, _| theme::fmt_tick(m.value, m.step_size))
-                        .y_axis_formatter(|m, _| theme::fmt_tick(m.value, m.step_size));
-                    if reset {
-                        plot = plot.reset();
-                    }
-                    plot.show(ui, move |pu| {
-                        for (ci, name, pts) in lines {
-                            pu.line(
-                                Line::new(name, PlotPoints::from(pts))
-                                    .color(theme::series_line(ci, dark))
-                                    .width(1.8),
-                            );
-                        }
-                    });
-                    ui.add_space(6.0);
+        egui::ScrollArea::vertical().id_salt("series_plots_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+            for (unit, lines) in by_unit {
+                let y_label = if unit.is_empty() { "dimensionless".to_owned() } else { unit.clone() };
+                let mut plot = Plot::new(("series_plot", self.case_sel, &unit))
+                    .legend(Legend::default())
+                    .allow_scroll(false)
+                    .allow_axis_zoom_drag(false)
+                    .height(plot_h)
+                    .link_axis(axis_id, [true, false])
+                    .link_cursor(cursor_id, [true, false])
+                    .x_axis_label("time [s]")
+                    .y_axis_label(y_label)
+                    .x_axis_formatter(|m, _| theme::fmt_tick(m.value, m.step_size))
+                    .y_axis_formatter(|m, _| theme::fmt_tick(m.value, m.step_size));
+                if reset {
+                    plot = plot.reset();
                 }
-            });
+                plot.show(ui, move |pu| {
+                    for (ci, name, pts) in lines {
+                        pu.line(Line::new(name, PlotPoints::from(pts)).color(theme::series_line(ci, dark)).width(1.8));
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
     }
 
     fn table(&mut self, ui: &mut egui::Ui) {
@@ -1924,21 +1887,14 @@ impl App {
         let channels: Vec<_> = case
             .channels
             .iter()
-            .filter(|c| {
-                q.is_empty()
-                    || c.label().to_lowercase().contains(&q)
-                    || c.unit.to_lowercase().contains(&q)
-            })
+            .filter(|c| q.is_empty() || c.label().to_lowercase().contains(&q) || c.unit.to_lowercase().contains(&q))
             .collect();
         let metrics: Vec<_> = case
             .metrics
             .iter()
             .filter(|m| {
-                let name = if m.component.is_empty() {
-                    m.name.clone()
-                } else {
-                    format!("{} | {}", m.component, m.name)
-                };
+                let name =
+                    if m.component.is_empty() { m.name.clone() } else { format!("{} | {}", m.component, m.name) };
                 q.is_empty() || name.to_lowercase().contains(&q) || m.unit.to_lowercase().contains(&q)
             })
             .collect();
@@ -1952,11 +1908,7 @@ impl App {
             if !self.table_filter.is_empty() && ui.small_button("Clear").clicked() {
                 self.table_filter.clear();
             }
-            ui.weak(format!(
-                "{} / {} channels",
-                channels.len(),
-                case.channels.len()
-            ));
+            ui.weak(format!("{} / {} channels", channels.len(), case.channels.len()));
             if !case.metrics.is_empty() {
                 ui.weak(format!("· {} / {} metrics", metrics.len(), case.metrics.len()));
             }
@@ -1974,116 +1926,150 @@ impl App {
         let mut toggles = Vec::new();
         let stripe = ui.visuals().faint_bg_color;
 
-        egui::ScrollArea::horizontal()
-            .id_salt("table_hscroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                ui.set_min_width(total_w);
-                // Sticky column header row above the vertical scroll area.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.allocate_ui_with_layout(Vec2::new(w_chk, row_h), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+        egui::ScrollArea::horizontal().id_salt("table_hscroll").auto_shrink([false; 2]).show(ui, |ui| {
+            ui.set_min_width(total_w);
+            // Sticky column header row above the vertical scroll area.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w_chk, row_h),
+                    Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
                         ui.label(RichText::new("Plot").strong())
                             .on_hover_text("Include this channel on the Plot and Data tabs");
+                    },
+                );
+                ui.allocate_ui_with_layout(Vec2::new(w_name, row_h), Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new("Channel").strong());
+                });
+                ui.allocate_ui_with_layout(Vec2::new(w_unit, row_h), Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new("Unit").strong());
+                });
+                for h in ["Final", "Min", "Max"] {
+                    ui.allocate_ui_with_layout(Vec2::new(w_num, row_h), Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(h).strong());
                     });
-                    ui.allocate_ui_with_layout(Vec2::new(w_name, row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("Channel").strong());
+                }
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical().id_salt("table_rows_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+                ui.set_min_width(total_w);
+                for (idx, c) in channels.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(total_w, row_h));
+                        if idx % 2 == 1 {
+                            ui.painter().rect_filled(row_rect, 0.0, stripe);
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w_chk, row_h),
+                            Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                let mut on = self.selected.contains(&c.index);
+                                if ui.checkbox(&mut on, "").changed() {
+                                    toggles.push((c.index, on));
+                                }
+                            },
+                        );
+                        let lbl = c.label();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w_name, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(&lbl).truncate()).on_hover_text(&lbl);
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w_unit, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(c.unit.as_str()).truncate());
+                            },
+                        );
+                        for v in [c.last, c.min, c.max] {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w_num, row_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.monospace(fmt(v));
+                                },
+                            );
+                        }
                     });
-                    ui.allocate_ui_with_layout(Vec2::new(w_unit, row_h), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("Unit").strong());
+                }
+                if channels.is_empty() && metrics.is_empty() {
+                    ui.add_space(6.0);
+                    ui.weak("No channels or metrics match the filter.");
+                }
+
+                if !metrics.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Metrics").strong());
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w_chk + w_name + 4.0, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new("Metric").strong());
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w_num, row_h),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new("Value").strong());
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w_unit, row_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new("Unit").strong());
+                            },
+                        );
                     });
-                    for h in ["Final", "Min", "Max"] {
-                        ui.allocate_ui_with_layout(Vec2::new(w_num, row_h), Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(h).strong());
+                    ui.separator();
+                    for (idx, m) in metrics.iter().enumerate() {
+                        let name = if m.component.is_empty() {
+                            m.name.clone()
+                        } else {
+                            format!("{} | {}", m.component, m.name)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(total_w, row_h));
+                            if idx % 2 == 1 {
+                                ui.painter().rect_filled(row_rect, 0.0, stripe);
+                            }
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w_chk + w_name + 4.0, row_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w_num, row_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.monospace(fmt(m.value));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w_unit, row_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(egui::Label::new(m.unit.as_str()).truncate());
+                                },
+                            );
                         });
                     }
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .id_salt("table_rows_scroll")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        ui.set_min_width(total_w);
-                        for (idx, c) in channels.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(total_w, row_h));
-                                if idx % 2 == 1 {
-                                    ui.painter().rect_filled(row_rect, 0.0, stripe);
-                                }
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(w_chk, row_h),
-                                    Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                    |ui| {
-                                        let mut on = self.selected.contains(&c.index);
-                                        if ui.checkbox(&mut on, "").changed() {
-                                            toggles.push((c.index, on));
-                                        }
-                                    },
-                                );
-                                let lbl = c.label();
-                                ui.allocate_ui_with_layout(Vec2::new(w_name, row_h), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.add(egui::Label::new(&lbl).truncate()).on_hover_text(&lbl);
-                                });
-                                ui.allocate_ui_with_layout(Vec2::new(w_unit, row_h), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.add(egui::Label::new(c.unit.as_str()).truncate());
-                                });
-                                for v in [c.last, c.min, c.max] {
-                                    ui.allocate_ui_with_layout(Vec2::new(w_num, row_h), Layout::right_to_left(Align::Center), |ui| {
-                                        ui.monospace(fmt(v));
-                                    });
-                                }
-                            });
-                        }
-                        if channels.is_empty() && metrics.is_empty() {
-                            ui.add_space(6.0);
-                            ui.weak("No channels or metrics match the filter.");
-                        }
-
-                        if !metrics.is_empty() {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("Metrics").strong());
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.allocate_ui_with_layout(Vec2::new(w_chk + w_name + 4.0, row_h), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.label(RichText::new("Metric").strong());
-                                });
-                                ui.allocate_ui_with_layout(Vec2::new(w_num, row_h), Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new("Value").strong());
-                                });
-                                ui.allocate_ui_with_layout(Vec2::new(w_unit, row_h), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.label(RichText::new("Unit").strong());
-                                });
-                            });
-                            ui.separator();
-                            for (idx, m) in metrics.iter().enumerate() {
-                                let name = if m.component.is_empty() {
-                                    m.name.clone()
-                                } else {
-                                    format!("{} | {}", m.component, m.name)
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(total_w, row_h));
-                                    if idx % 2 == 1 {
-                                        ui.painter().rect_filled(row_rect, 0.0, stripe);
-                                    }
-                                    ui.allocate_ui_with_layout(Vec2::new(w_chk + w_name + 4.0, row_h), Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(egui::Label::new(&name).truncate()).on_hover_text(&name);
-                                    });
-                                    ui.allocate_ui_with_layout(Vec2::new(w_num, row_h), Layout::right_to_left(Align::Center), |ui| {
-                                        ui.monospace(fmt(m.value));
-                                    });
-                                    ui.allocate_ui_with_layout(Vec2::new(w_unit, row_h), Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(egui::Label::new(m.unit.as_str()).truncate());
-                                    });
-                                });
-                            }
-                        }
-                    });
+                }
             });
+        });
 
         for (i, v) in toggles {
             self.toggle_channel(i, v);
@@ -2120,73 +2106,71 @@ impl App {
 
         let dark = ui.visuals().dark_mode;
         let w_time = 110.0;
-        let col_widths: Vec<f32> = cols
-            .iter()
-            .map(|(n, _, _)| (n.chars().count() as f32 * 7.2 + 20.0).clamp(120.0, 220.0))
-            .collect();
+        let col_widths: Vec<f32> =
+            cols.iter().map(|(n, _, _)| (n.chars().count() as f32 * 7.2 + 20.0).clamp(120.0, 220.0)).collect();
         let total_w = w_time + col_widths.iter().sum::<f32>() + (cols.len() as f32 + 1.0) * 8.0;
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 5.0;
         let stripe = ui.visuals().faint_bg_color;
 
-        egui::ScrollArea::horizontal()
-            .id_salt("data_hscroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                ui.set_min_width(total_w);
-                // Sticky column headers rendered outside the virtualized vertical scroll area.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.allocate_ui_with_layout(Vec2::new(w_time, row_h), Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("time [s]").strong());
-                    });
-                    for (ci, ((name, _, _), &w)) in cols.iter().zip(&col_widths).enumerate() {
-                        ui.allocate_ui_with_layout(Vec2::new(w, row_h), Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(name.as_str()).strong().color(theme::series_text(ci, dark)),
-                                )
+        egui::ScrollArea::horizontal().id_salt("data_hscroll").auto_shrink([false; 2]).show(ui, |ui| {
+            ui.set_min_width(total_w);
+            // Sticky column headers rendered outside the virtualized vertical scroll area.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(Vec2::new(w_time, row_h), Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("time [s]").strong());
+                });
+                for (ci, ((name, _, _), &w)) in cols.iter().zip(&col_widths).enumerate() {
+                    ui.allocate_ui_with_layout(Vec2::new(w, row_h), Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(name.as_str()).strong().color(theme::series_text(ci, dark)))
                                 .truncate(),
-                            )
-                            .on_hover_text(name.as_str());
+                        )
+                        .on_hover_text(name.as_str());
+                    });
+                }
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical().id_salt("data_rows_scroll").auto_shrink([false; 2]).show_rows(
+                ui,
+                row_h,
+                max_rows,
+                |ui, range| {
+                    ui.set_min_width(total_w);
+                    for i in range {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(total_w, row_h));
+                            if i % 2 == 1 {
+                                ui.painter().rect_filled(row_rect, 0.0, stripe);
+                            }
+                            let t_txt = time_vec
+                                .and_then(|tv| tv.get(i).copied())
+                                .map(theme::fmt2)
+                                .unwrap_or_else(|| "\u{2014}".into());
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w_time, row_h),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.monospace(t_txt);
+                                },
+                            );
+                            for ((_, _, s), &w) in cols.iter().zip(&col_widths) {
+                                let val_txt = s.y.get(i).copied().map(theme::fmt2).unwrap_or_else(|| "\u{2014}".into());
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w, row_h),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.monospace(val_txt);
+                                    },
+                                );
+                            }
                         });
                     }
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .id_salt("data_rows_scroll")
-                    .auto_shrink([false; 2])
-                    .show_rows(ui, row_h, max_rows, |ui, range| {
-                        ui.set_min_width(total_w);
-                        for i in range {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(total_w, row_h));
-                                if i % 2 == 1 {
-                                    ui.painter().rect_filled(row_rect, 0.0, stripe);
-                                }
-                                let t_txt = time_vec
-                                    .and_then(|tv| tv.get(i).copied())
-                                    .map(theme::fmt2)
-                                    .unwrap_or_else(|| "\u{2014}".into());
-                                ui.allocate_ui_with_layout(Vec2::new(w_time, row_h), Layout::right_to_left(Align::Center), |ui| {
-                                    ui.monospace(t_txt);
-                                });
-                                for ((_, _, s), &w) in cols.iter().zip(&col_widths) {
-                                    let val_txt = s
-                                        .y
-                                        .get(i)
-                                        .copied()
-                                        .map(theme::fmt2)
-                                        .unwrap_or_else(|| "\u{2014}".into());
-                                    ui.allocate_ui_with_layout(Vec2::new(w, row_h), Layout::right_to_left(Align::Center), |ui| {
-                                        ui.monospace(val_txt);
-                                    });
-                                }
-                            });
-                        }
-                    });
-            });
+                },
+            );
+        });
     }
 }
 
@@ -2199,9 +2183,7 @@ impl eframe::App for App {
         self.handle_shortcuts(ui.ctx());
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status_bar")
-            .resizable(false)
-            .show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("status_bar").resizable(false).show(ui, |ui| self.status_bar(ui));
 
         match self.page {
             Page::Gallery => {

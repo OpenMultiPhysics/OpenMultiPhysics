@@ -24,7 +24,11 @@ use std::sync::Arc;
 
 /// The renderer the user asked for through the environment, lower case.
 fn requested() -> Option<String> {
-    ["OMP_RENDERER", "WBM_RENDERER"].iter().find_map(|k| std::env::var(k).ok()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+    ["OMP_RENDERER", "WBM_RENDERER"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
 fn env_on(name: &str) -> bool {

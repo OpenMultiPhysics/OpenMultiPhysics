@@ -35,7 +35,13 @@ impl MeshBuilder {
 
     /// Axis-aligned box.
     pub fn add_box(&mut self, min: [f64; 3], max: [f64; 3], patch: &str) -> &mut Self {
-        let v = |i: usize| V3::new(if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] });
+        let v = |i: usize| {
+            V3::new(
+                if i & 1 == 0 { min[0] } else { max[0] },
+                if i & 2 == 0 { min[1] } else { max[1] },
+                if i & 4 == 0 { min[2] } else { max[2] },
+            )
+        };
         let verts: Vec<V3> = (0..8).map(v).collect();
         let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
         let tris = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();

@@ -10,9 +10,7 @@
 //! is the number of scalar kinematic constraints imposed by joint $j$.
 
 use crate::assembly::{AssemblyAsset, PhysicsRole};
-use crate::brep::{
-    EvaluatedSolid, PartEvalCache, add3, cross3, dot3, len3, norm3, ortho_basis, scale3, sub3,
-};
+use crate::brep::{EvaluatedSolid, PartEvalCache, add3, cross3, dot3, len3, norm3, ortho_basis, scale3, sub3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -321,10 +319,8 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
         let a_fixed = j.part_a.as_ref().is_none_or(|id| fixed_ids.contains(id));
         let b_fixed = fixed_ids.contains(&j.part_b);
         if a_fixed && b_fixed {
-            j_warnings.push(format!(
-                "joint '{}' connects two fixed/ground bodies and adds redundant constraints",
-                j.name
-            ));
+            j_warnings
+                .push(format!("joint '{}' connects two fixed/ground bodies and adds redundant constraints", j.name));
             suggestions.push(MateSuggestion {
                 joint_ids: vec![j.id.clone()],
                 issue: "Joint between two fixed bodies".into(),
@@ -365,10 +361,8 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
             duplicate_pairs.push((a.clone(), b.clone(), ids.clone()));
 
             if has_fixed || total_pair_c > 6 {
-                let msg = format!(
-                    "Bodies '{a}' and '{b}' share {} joints ({total_pair_c} scalar constraints)",
-                    jlist.len()
-                );
+                let msg =
+                    format!("Bodies '{a}' and '{b}' share {} joints ({total_pair_c} scalar constraints)", jlist.len());
                 warnings.push(msg.clone());
                 suggestions.push(MateSuggestion {
                     joint_ids: ids,
@@ -402,11 +396,7 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
             }
         }
     }
-    let mut free_floating_parts: Vec<String> = moving_ids
-        .iter()
-        .filter(|id| !visited.contains(*id))
-        .cloned()
-        .collect();
+    let mut free_floating_parts: Vec<String> = moving_ids.iter().filter(|id| !visited.contains(*id)).cloned().collect();
     free_floating_parts.sort();
     for ff in &free_floating_parts {
         let msg = format!("Moving body '{ff}' has no kinematic path to ground/fixed base");
@@ -425,11 +415,8 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
     let over_constrained = grubler_dof < 0 || !duplicate_pairs.is_empty();
 
     if grubler_dof < 0 {
-        let rev_joints: Vec<&AssemblyJoint> = asm
-            .joints
-            .iter()
-            .filter(|j| matches!(j.kind, JointKind::Revolute))
-            .collect();
+        let rev_joints: Vec<&AssemblyJoint> =
+            asm.joints.iter().filter(|j| matches!(j.kind, JointKind::Revolute)).collect();
         // Check if revolute axes are mutually parallel (planar linkage loop).
         let parallel_revs = rev_joints.len() >= 4
             && rev_joints.iter().skip(1).all(|j| {
@@ -580,11 +567,7 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
         if solid.verts.is_empty() || solid.tris.is_empty() {
             continue;
         }
-        let world_verts: Vec<[f64; 3]> = solid
-            .verts
-            .iter()
-            .map(|&v| inst.transform.transform_point(v))
-            .collect();
+        let world_verts: Vec<[f64; 3]> = solid.verts.iter().map(|&v| inst.transform.transform_point(v)).collect();
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
         for &v in &world_verts {
@@ -602,19 +585,12 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
             }
             if let Some(pf) = classify_planar_face(&world_verts, &solid.tris, &face.tri_indices) {
                 planar.push(pf);
-            } else if let Some(cf) =
-                classify_cylindrical_face(&world_verts, &solid.tris, &face.tri_indices)
-            {
+            } else if let Some(cf) = classify_cylindrical_face(&world_verts, &solid.tris, &face.tri_indices) {
                 cyl.push(cf);
             }
         }
 
-        inst_geoms.push(InstanceGeomWorld {
-            inst_id: inst.id.clone(),
-            bbox: (bmin, bmax),
-            planar,
-            cyl,
-        });
+        inst_geoms.push(InstanceGeomWorld { inst_id: inst.id.clone(), bbox: (bmin, bmax), planar, cyl });
     }
 
     let mut relations: Vec<DetectedRelation> = Vec::new();
@@ -641,10 +617,8 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
                         continue;
                     }
                     let (u_ax, v_ax) = ortho_basis(pfa.normal);
-                    let (ua_lo, ua_hi, va_lo, va_hi) =
-                        project_pts_2d(&pfa.sample_pts, pfa.centroid, u_ax, v_ax);
-                    let (ub_lo, ub_hi, vb_lo, vb_hi) =
-                        project_pts_2d(&pfb.sample_pts, pfa.centroid, u_ax, v_ax);
+                    let (ua_lo, ua_hi, va_lo, va_hi) = project_pts_2d(&pfa.sample_pts, pfa.centroid, u_ax, v_ax);
+                    let (ub_lo, ub_hi, vb_lo, vb_hi) = project_pts_2d(&pfb.sample_pts, pfa.centroid, u_ax, v_ax);
                     let ov_u_lo = ua_lo.max(ub_lo);
                     let ov_u_hi = ua_hi.min(ub_hi);
                     let ov_v_lo = va_lo.max(vb_lo);
@@ -736,11 +710,7 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
                     }
 
                     // Project cb's axial interval onto ca's axis line.
-                    let sign_b = if dot3(ca.axis_dir, cb.axis_dir) >= 0.0 {
-                        1.0
-                    } else {
-                        -1.0
-                    };
+                    let sign_b = if dot3(ca.axis_dir, cb.axis_dir) >= 0.0 { 1.0 } else { -1.0 };
                     let zb0 = axial_shift + sign_b * cb.z_min;
                     let zb1 = axial_shift + sign_b * cb.z_max;
                     let (zb_lo, zb_hi) = (zb0.min(zb1), zb0.max(zb1));
@@ -764,13 +734,10 @@ pub fn detect_assembly_relations(asm: &AssemblyAsset, tolerance_m: f64) -> Vec<D
                         bolt_holes.push((origin_m, ax, radial_gap.max(axis_offset), conf));
                     } else if ca.is_outer != cb.is_outer {
                         // Shaft-in-bore: check if a touching planar shoulder perpendicular to axis exists.
-                        let has_axial_stop = planar_contacts
-                            .iter()
-                            .any(|pc| dot3(pc.axis, ax).abs() >= 0.95);
+                        let has_axial_stop = planar_contacts.iter().any(|pc| dot3(pc.axis, ax).abs() >= 0.95);
                         let len_a = (ca.z_max - ca.z_min).abs();
                         let len_b = (cb.z_max - cb.z_min).abs();
-                        let matched_length =
-                            (len_a - len_b).abs() <= tol.max(0.1 * len_a.max(len_b));
+                        let matched_length = (len_a - len_b).abs() <= tol.max(0.1 * len_a.max(len_b));
                         let (kind, desc) = if has_axial_stop || matched_length {
                             (
                                 RelationKind::RevoluteJoint,
@@ -910,12 +877,7 @@ fn rel_aabb_distance(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> f64 {
     sq.sqrt()
 }
 
-fn project_pts_2d(
-    pts: &[[f64; 3]],
-    origin: [f64; 3],
-    u_ax: [f64; 3],
-    v_ax: [f64; 3],
-) -> (f64, f64, f64, f64) {
+fn project_pts_2d(pts: &[[f64; 3]], origin: [f64; 3], u_ax: [f64; 3], v_ax: [f64; 3]) -> (f64, f64, f64, f64) {
     let mut u_lo = f64::INFINITY;
     let mut u_hi = f64::NEG_INFINITY;
     let mut v_lo = f64::INFINITY;
@@ -945,11 +907,7 @@ fn min_point_set_distance(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
     best
 }
 
-fn classify_planar_face(
-    verts: &[[f64; 3]],
-    tris: &[[u32; 3]],
-    tri_indices: &[usize],
-) -> Option<PlanarFaceWorld> {
+fn classify_planar_face(verts: &[[f64; 3]], tris: &[[u32; 3]], tri_indices: &[usize]) -> Option<PlanarFaceWorld> {
     let mut area = 0.0;
     let mut n_sum = [0.0; 3];
     let mut c_sum = [0.0; 3];
@@ -1002,20 +960,10 @@ fn classify_planar_face(
         }
     }
     pts.push(centroid);
-    Some(PlanarFaceWorld {
-        centroid,
-        normal,
-        area,
-        bbox: (bmin, bmax),
-        sample_pts: pts,
-    })
+    Some(PlanarFaceWorld { centroid, normal, area, bbox: (bmin, bmax), sample_pts: pts })
 }
 
-fn classify_cylindrical_face(
-    verts: &[[f64; 3]],
-    tris: &[[u32; 3]],
-    tri_indices: &[usize],
-) -> Option<CylFaceWorld> {
+fn classify_cylindrical_face(verts: &[[f64; 3]], tris: &[[u32; 3]], tri_indices: &[usize]) -> Option<CylFaceWorld> {
     if tri_indices.len() < 6 {
         return None;
     }
@@ -1104,16 +1052,7 @@ fn classify_cylindrical_face(
     }
     let is_outer = radial_sign >= 0.0;
 
-    Some(CylFaceWorld {
-        axis_origin,
-        axis_dir,
-        radius,
-        z_min,
-        z_max,
-        is_outer,
-        area,
-        fit_rms: rms,
-    })
+    Some(CylFaceWorld { axis_origin, axis_dir, radius, z_min, z_max, is_outer, area, fit_rms: rms })
 }
 
 /// Jacobi eigendecomposition of a 3x3 symmetric matrix, sorted by ascending eigenvalue.
@@ -1134,11 +1073,8 @@ fn sym3_eig(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
             break;
         }
         let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
+        let t =
+            if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = t * c;
         let app = a[p][p];
@@ -1171,10 +1107,7 @@ fn sym3_eig(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         (a[2][2], [v[0][2], v[1][2], v[2][2]]),
     ];
     pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
-    (
-        [pairs[0].0, pairs[1].0, pairs[2].0],
-        [pairs[0].1, pairs[1].1, pairs[2].1],
-    )
+    ([pairs[0].0, pairs[1].0, pairs[2].0], [pairs[0].1, pairs[1].1, pairs[2].1])
 }
 
 /// 2D Kåsa algebraic circle fit solving `2*uc*x + 2*vc*y + c = x^2 + y^2`.
@@ -1244,11 +1177,7 @@ fn solve3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
         }
         x[k] = s / a[k][k];
     }
-    if x.iter().all(|v| v.is_finite()) {
-        Some(x)
-    } else {
-        None
-    }
+    if x.iter().all(|v| v.is_finite()) { Some(x) } else { None }
 }
 
 #[cfg(test)]
@@ -1293,11 +1222,7 @@ mod tests {
         asm.instances.push(make_instance("link2", false));
 
         let mut j1 = make_rev("j1", Some("base"), "link1", [0.0, 0.0, 0.0]);
-        j1.motor = Some(JointMotorSpec {
-            kind: JointMotorKind::Rotational,
-            mode: "Speed".into(),
-            value: 1.5,
-        });
+        j1.motor = Some(JointMotorSpec { kind: JointMotorKind::Rotational, mode: "Speed".into(), value: 1.5 });
         let j2 = make_rev("j2", Some("link1"), "link2", [0.5, 0.0, 0.0]);
         asm.joints.push(j1);
         asm.joints.push(j2);
@@ -1332,9 +1257,7 @@ mod tests {
         assert_eq!(rep.grubler_dof, -2);
         assert!(rep.over_constrained);
         assert!(
-            rep.suggestions
-                .iter()
-                .any(|s| s.suggestion.contains("Spherical") || s.suggestion.contains("Cylindrical"))
+            rep.suggestions.iter().any(|s| s.suggestion.contains("Spherical") || s.suggestion.contains("Cylindrical"))
         );
     }
 }

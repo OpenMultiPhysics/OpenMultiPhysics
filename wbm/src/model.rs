@@ -44,11 +44,17 @@ impl Fluid {
 #[serde(tag = "type")]
 pub enum Bc {
     Rigid,
-    Velocity { vn: C64 },
-    Impedance { z: C64 },
+    Velocity {
+        vn: C64,
+    },
+    Impedance {
+        z: C64,
+    },
     /// Impedance equal to the characteristic impedance `ρc` (anechoic for normal incidence).
     Absorbing,
-    Pressure { p: C64 },
+    Pressure {
+        p: C64,
+    },
     /// Interface with a neighbouring subdomain (matched automatically by geometry).
     Interface,
 }
@@ -152,22 +158,60 @@ pub struct PlaneWave {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Analytic {
-    RigidCylinder { center: [f64; 2], a: f64 },
-    SoftCylinder { center: [f64; 2], a: f64 },
-    PulsatingCylinder { center: [f64; 2], a: f64, vn: f64 },
-    RigidSphere { center: [f64; 3], a: f64 },
-    SoftSphere { center: [f64; 3], a: f64 },
-    PulsatingSphere { center: [f64; 3], a: f64, vn: f64 },
+    RigidCylinder {
+        center: [f64; 2],
+        a: f64,
+    },
+    SoftCylinder {
+        center: [f64; 2],
+        a: f64,
+    },
+    PulsatingCylinder {
+        center: [f64; 2],
+        a: f64,
+        vn: f64,
+    },
+    RigidSphere {
+        center: [f64; 3],
+        a: f64,
+    },
+    SoftSphere {
+        center: [f64; 3],
+        a: f64,
+    },
+    PulsatingSphere {
+        center: [f64; 3],
+        a: f64,
+        vn: f64,
+    },
     /// Duct along `x` from `x0`, piston velocity `vn` at `x0`, anechoic termination.
-    PlaneWaveDuct { x0: f64, vn: f64 },
+    PlaneWaveDuct {
+        x0: f64,
+        vn: f64,
+    },
     /// Plane wave scattering by a sphere with locally reacting surface impedance `z`.
-    ImpedanceSphere { center: [f64; 3], a: f64, z: f64 },
+    ImpedanceSphere {
+        center: [f64; 3],
+        a: f64,
+        z: f64,
+    },
     /// Rigid hemisphere on a rigid baffle `z = center.z` (image method on the sphere solution).
-    RigidHemisphere { center: [f64; 3], a: f64 },
+    RigidHemisphere {
+        center: [f64; 3],
+        a: f64,
+    },
     /// 2D piston `x0 ≤ x ≤ x1` in a rigid baffle `y = y0`, velocity `vn` (Rayleigh integral).
-    BaffledPiston2D { x0: f64, x1: f64, y0: f64, vn: f64 },
+    BaffledPiston2D {
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        vn: f64,
+    },
     /// Point source of pressure amplitude `amp` (p = A e^{−jkr}/r) in free field.
-    Monopole { pos: [f64; 3], amp: f64 },
+    Monopole {
+        pos: [f64; 3],
+        amp: f64,
+    },
 }
 
 /// Default solver/visualisation settings bundled with a model.
@@ -230,8 +274,16 @@ pub struct Model {
 /// Kind of a prepared subdomain.
 #[derive(Clone, Debug)]
 pub enum SubKind {
-    Bounded { bbox: Aabb },
-    Exterior { center: V3, radius: f64, half: Option<f64>, group: usize, incident: bool },
+    Bounded {
+        bbox: Aabb,
+    },
+    Exterior {
+        center: V3,
+        radius: f64,
+        half: Option<f64>,
+        group: usize,
+        incident: bool,
+    },
     /// Finite element region of a hybrid model.
     Fe,
 }
@@ -387,7 +439,13 @@ impl Model {
             }
             ext_idx.push(subs.len());
             subs.push(PSub {
-                kind: SubKind::Exterior { center: c, radius: ext.radius, half: ext.half, group: ext.group, incident: ext.incident },
+                kind: SubKind::Exterior {
+                    center: c,
+                    radius: ext.radius,
+                    half: ext.half,
+                    group: ext.group,
+                    incident: ext.incident,
+                },
                 constraints,
                 interior,
                 feature: f64::INFINITY,
@@ -413,7 +471,12 @@ impl Model {
             fe_vel = crate::fe::patch_vels(&mesh, spec);
             fe_exterior = Some(ext_idx[ei]);
             fe_index = Some(subs.len());
-            subs.push(PSub { kind: SubKind::Fe, constraints: vec![], interior: V3::from_arr(ext.center), feature: f64::INFINITY });
+            subs.push(PSub {
+                kind: SubKind::Fe,
+                constraints: vec![],
+                interior: V3::from_arr(ext.center),
+                feature: f64::INFINITY,
+            });
             fe_mesh = Some(std::sync::Arc::new(mesh));
         }
 
@@ -449,7 +512,13 @@ impl Model {
                     continue;
                 }
                 if f.bc != Bc::Interface {
-                    faces.push(PFace { owner: si, neighbor: None, geom: f.geom.clone(), bc: f.bc.clone(), flip: flips[si][fi] });
+                    faces.push(PFace {
+                        owner: si,
+                        neighbor: None,
+                        geom: f.geom.clone(),
+                        bc: f.bc.clone(),
+                        flip: flips[si][fi],
+                    });
                     continue;
                 }
                 // interface with an unbounded subdomain?
@@ -484,7 +553,13 @@ impl Model {
                 match neighbor {
                     Some(n) => {
                         consumed[si][fi] = true;
-                        faces.push(PFace { owner: si, neighbor: Some(n), geom: f.geom.clone(), bc: Bc::Interface, flip: flips[si][fi] })
+                        faces.push(PFace {
+                            owner: si,
+                            neighbor: Some(n),
+                            geom: f.geom.clone(),
+                            bc: Bc::Interface,
+                            flip: flips[si][fi],
+                        })
                     }
                     None => {
                         let p = f.geom.sample_points(2)[1];
@@ -506,7 +581,9 @@ impl Model {
             }
             let has_any = fe_exterior == Some(e) || faces.iter().any(|f| f.owner == e || f.neighbor == Some(e));
             if !has_any {
-                return Err(format!("unbounded subdomain {ei} has no boundary (no interfaces and no boundary conditions)"));
+                return Err(format!(
+                    "unbounded subdomain {ei} has no boundary (no interfaces and no boundary conditions)"
+                ));
             }
         }
 
@@ -564,9 +641,10 @@ impl Prepared {
             match &s.kind {
                 SubKind::Fe => {
                     if let Some(mesh) = &self.fe
-                        && p.dist(mesh.center) <= mesh.radius {
-                            return mesh.locate(p).map(|_| i);
-                        }
+                        && p.dist(mesh.center) <= mesh.radius
+                    {
+                        return mesh.locate(p).map(|_| i);
+                    }
                 }
                 _ => {
                     if s.constraints.iter().all(|c| c.satisfied(p, tol)) {

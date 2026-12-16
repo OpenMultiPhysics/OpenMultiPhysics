@@ -108,10 +108,7 @@ impl DimValue {
                     Err("non-finite dimension value".into())
                 }
             }
-            DimValue::Param(name) => params
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("unknown parameter '{name}'")),
+            DimValue::Param(name) => params.get(name).copied().ok_or_else(|| format!("unknown parameter '{name}'")),
             DimValue::Expr(expr) => eval_expr(expr, params),
         }
     }
@@ -127,11 +124,7 @@ pub enum SketchPlane {
     /// World YZ plane at x = offset (normal +X, x->+Y, y->+Z).
     YZ { x: f64 },
     /// Arbitrary orthonormal plane defined by origin and in-plane basis vectors.
-    Custom {
-        origin: [f64; 3],
-        x_axis: [f64; 3],
-        y_axis: [f64; 3],
-    },
+    Custom { origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3] },
 }
 
 impl Default for SketchPlane {
@@ -159,11 +152,7 @@ impl SketchPlane {
     /// Map a 2D sketch point `(u, v)` to 3D world coordinates.
     pub fn to_3d(&self, p: [f64; 2]) -> [f64; 3] {
         let (o, x, y, _) = self.basis();
-        [
-            o[0] + p[0] * x[0] + p[1] * y[0],
-            o[1] + p[0] * x[1] + p[1] * y[1],
-            o[2] + p[0] * x[2] + p[1] * y[2],
-        ]
+        [o[0] + p[0] * x[0] + p[1] * y[0], o[1] + p[0] * x[1] + p[1] * y[1], o[2] + p[0] * x[2] + p[1] * y[2]]
     }
 }
 
@@ -191,29 +180,24 @@ impl SketchEntity {
     /// Evaluate the 2D position of `anchor` on this entity.
     pub fn anchor_point(&self, anchor: PointAnchor) -> Option<[f64; 2]> {
         match (&self.kind, anchor) {
-            (SketchEntityKind::Point { x, y }, PointAnchor::Origin | PointAnchor::Center | PointAnchor::Start | PointAnchor::End) => {
-                Some([*x, *y])
-            }
+            (
+                SketchEntityKind::Point { x, y },
+                PointAnchor::Origin | PointAnchor::Center | PointAnchor::Start | PointAnchor::End,
+            ) => Some([*x, *y]),
             (SketchEntityKind::Line { x1, y1, .. }, PointAnchor::Start) => Some([*x1, *y1]),
             (SketchEntityKind::Line { x2, y2, .. }, PointAnchor::End) => Some([*x2, *y2]),
             (SketchEntityKind::Line { x1, y1, x2, y2 }, PointAnchor::Midpoint | PointAnchor::Center) => {
                 Some([0.5 * (*x1 + *x2), 0.5 * (*y1 + *y2)])
             }
-            (SketchEntityKind::Circle { cx, cy, .. }, PointAnchor::Center | PointAnchor::Origin) => {
-                Some([*cx, *cy])
-            }
-            (SketchEntityKind::Arc { cx, cy, .. }, PointAnchor::Center | PointAnchor::Origin) => {
-                Some([*cx, *cy])
-            }
+            (SketchEntityKind::Circle { cx, cy, .. }, PointAnchor::Center | PointAnchor::Origin) => Some([*cx, *cy]),
+            (SketchEntityKind::Arc { cx, cy, .. }, PointAnchor::Center | PointAnchor::Origin) => Some([*cx, *cy]),
             (SketchEntityKind::Arc { cx, cy, r, start_angle, .. }, PointAnchor::Start) => {
                 Some([cx + r * start_angle.cos(), cy + r * start_angle.sin()])
             }
             (SketchEntityKind::Arc { cx, cy, r, end_angle, .. }, PointAnchor::End) => {
                 Some([cx + r * end_angle.cos(), cy + r * end_angle.sin()])
             }
-            (SketchEntityKind::Rect { x, y, w, h }, PointAnchor::Center) => {
-                Some([x + 0.5 * w, y + 0.5 * h])
-            }
+            (SketchEntityKind::Rect { x, y, w, h }, PointAnchor::Center) => Some([x + 0.5 * w, y + 0.5 * h]),
             (SketchEntityKind::Rect { x, y, .. }, PointAnchor::Origin) => Some([*x, *y]),
             (SketchEntityKind::Rect { x, y, w, h }, PointAnchor::Corner(c)) => match c % 4 {
                 0 => Some([*x, *y]),
@@ -341,10 +325,7 @@ impl Sketch2D {
         end_angle: f64,
         construction: bool,
     ) -> EntityId {
-        self.add_entity(
-            SketchEntityKind::Arc { cx, cy, r, start_angle, end_angle },
-            construction,
-        )
+        self.add_entity(SketchEntityKind::Arc { cx, cy, r, start_angle, end_angle }, construction)
     }
 
     pub fn add_rect(&mut self, x: f64, y: f64, w: f64, h: f64, construction: bool) -> EntityId {
@@ -360,16 +341,7 @@ impl Sketch2D {
         rotation: f64,
         construction: bool,
     ) -> EntityId {
-        self.add_entity(
-            SketchEntityKind::RegularPolygon {
-                cx,
-                cy,
-                r,
-                sides: sides.max(3),
-                rotation,
-            },
-            construction,
-        )
+        self.add_entity(SketchEntityKind::RegularPolygon { cx, cy, r, sides: sides.max(3), rotation }, construction)
     }
 
     pub fn add_spline(&mut self, points: Vec<[f64; 2]>, closed: bool, construction: bool) -> EntityId {
@@ -496,8 +468,7 @@ fn line_signed_distance(p1: [f64; 2], p2: [f64; 2], c: [f64; 2]) -> f64 {
 /// Capture the initial signed side (+1 / -1) for each Line-Circle Tangent constraint so
 /// Levenberg-Marquardt preserves the user-intended side without flipping across the line.
 fn capture_tangent_signs(sketch: &Sketch2D) -> Vec<f64> {
-    let idx: HashMap<EntityId, &SketchEntity> =
-        sketch.entities.iter().map(|e| (e.id, e)).collect();
+    let idx: HashMap<EntityId, &SketchEntity> = sketch.entities.iter().map(|e| (e.id, e)).collect();
     sketch
         .constraints
         .iter()
@@ -517,7 +488,11 @@ fn capture_tangent_signs(sketch: &Sketch2D) -> Vec<f64> {
                     };
                     match sd {
                         Some(d) if d.abs() > 1e-12 => {
-                            if d >= 0.0 { 1.0 } else { -1.0 }
+                            if d >= 0.0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
                         }
                         _ => 0.0,
                     }
@@ -532,8 +507,7 @@ fn capture_tangent_signs(sketch: &Sketch2D) -> Vec<f64> {
 
 /// Evaluate the constraint residual vector $\mathbf{r}(\mathbf{x}; \mathbf{p})$.
 fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<String>) -> Vec<f64> {
-    let idx: HashMap<EntityId, &SketchEntity> =
-        sketch.entities.iter().map(|e| (e.id, e)).collect();
+    let idx: HashMap<EntityId, &SketchEntity> = sketch.entities.iter().map(|e| (e.id, e)).collect();
     let mut r = Vec::with_capacity(sketch.constraints.len() * 2);
 
     let get_pt = |pr: PointRef, errs: &mut Vec<String>| -> Option<[f64; 2]> {
@@ -582,8 +556,7 @@ fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<Str
             }
             SketchConstraint::Parallel { a, b } => {
                 if let (Some(ea), Some(eb)) = (idx.get(a), idx.get(b))
-                    && let (Some((a1, a2)), Some((b1, b2))) =
-                        (entity_line_endpoints(ea), entity_line_endpoints(eb))
+                    && let (Some((a1, a2)), Some((b1, b2))) = (entity_line_endpoints(ea), entity_line_endpoints(eb))
                 {
                     let va = [a2[0] - a1[0], a2[1] - a1[1]];
                     let vb = [b2[0] - b1[0], b2[1] - b1[1]];
@@ -596,8 +569,7 @@ fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<Str
             }
             SketchConstraint::Perpendicular { a, b } => {
                 if let (Some(ea), Some(eb)) = (idx.get(a), idx.get(b))
-                    && let (Some((a1, a2)), Some((b1, b2))) =
-                        (entity_line_endpoints(ea), entity_line_endpoints(eb))
+                    && let (Some((a1, a2)), Some((b1, b2))) = (entity_line_endpoints(ea), entity_line_endpoints(eb))
                 {
                     let va = [a2[0] - a1[0], a2[1] - a1[1]];
                     let vb = [b2[0] - b1[0], b2[1] - b1[1]];
@@ -611,9 +583,7 @@ fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<Str
             SketchConstraint::Tangent { a, b } => {
                 let side = tangent_signs.get(ci).copied().unwrap_or(0.0);
                 if let (Some(ea), Some(eb)) = (idx.get(a), idx.get(b)) {
-                    if let (Some((p1, p2)), Some((c, rad))) =
-                        (entity_line_endpoints(ea), entity_circle_params(eb))
-                    {
+                    if let (Some((p1, p2)), Some((c, rad))) = (entity_line_endpoints(ea), entity_circle_params(eb)) {
                         r.push(line_circle_tangent_residual(p1, p2, c, rad, side));
                     } else if let (Some((c, rad)), Some((p1, p2))) =
                         (entity_circle_params(ea), entity_line_endpoints(eb))
@@ -627,10 +597,7 @@ fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<Str
                         let int = d - (ra - rb).abs();
                         r.push(if ext.abs() <= int.abs() { ext } else { int });
                     } else {
-                        errors.push(format!(
-                            "Tangent requires Line/Circle/Arc entities ({}, {})",
-                            a.0, b.0
-                        ));
+                        errors.push(format!("Tangent requires Line/Circle/Arc entities ({}, {})", a.0, b.0));
                     }
                 } else {
                     errors.push(format!("Tangent entity missing ({}, {})", a.0, b.0));
@@ -638,8 +605,7 @@ fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<Str
             }
             SketchConstraint::Concentric { a, b } => {
                 if let (Some(ea), Some(eb)) = (idx.get(a), idx.get(b))
-                    && let (Some((ca, _)), Some((cb, _))) =
-                        (entity_circle_params(ea), entity_circle_params(eb))
+                    && let (Some((ca, _)), Some((cb, _))) = (entity_circle_params(ea), entity_circle_params(eb))
                 {
                     r.push(ca[0] - cb[0]);
                     r.push(ca[1] - cb[1]);
@@ -763,8 +729,7 @@ fn eval_residuals(sketch: &Sketch2D, tangent_signs: &[f64], errors: &mut Vec<Str
             }
             SketchConstraint::AngleDeg { a, b, value } => {
                 if let (Some(ea), Some(eb)) = (idx.get(a), idx.get(b))
-                    && let (Some((a1, a2)), Some((b1, b2))) =
-                        (entity_line_endpoints(ea), entity_line_endpoints(eb))
+                    && let (Some((a1, a2)), Some((b1, b2))) = (entity_line_endpoints(ea), entity_line_endpoints(eb))
                 {
                     match value.eval(&sketch.params) {
                         Ok(deg) => {
@@ -800,9 +765,7 @@ fn line_circle_tangent_residual(p1: [f64; 2], p2: [f64; 2], c: [f64; 2], rad: f6
 
 fn entity_measure(e: &SketchEntity) -> Option<f64> {
     match e.kind {
-        SketchEntityKind::Line { x1, y1, x2, y2 } => {
-            Some(((x2 - x1).powi(2) + (y2 - y1).powi(2) + 1e-18).sqrt())
-        }
+        SketchEntityKind::Line { x1, y1, x2, y2 } => Some(((x2 - x1).powi(2) + (y2 - y1).powi(2) + 1e-18).sqrt()),
         SketchEntityKind::Circle { r, .. }
         | SketchEntityKind::Arc { r, .. }
         | SketchEntityKind::RegularPolygon { r, .. } => Some(r),
@@ -835,11 +798,7 @@ pub fn solve_sketch(sketch: &mut Sketch2D, max_iters: usize, tol: f64) -> SolveR
     }
 
     if n == 0 || m == 0 {
-        let status = if n == 0 {
-            ConstraintStatus::FullyConstrained
-        } else {
-            ConstraintStatus::UnderConstrained
-        };
+        let status = if n == 0 { ConstraintStatus::FullyConstrained } else { ConstraintStatus::UnderConstrained };
         return SolveReport {
             converged: true,
             iterations: 0,
@@ -983,13 +942,7 @@ pub fn solve_sketch(sketch: &mut Sketch2D, max_iters: usize, tol: f64) -> SolveR
     }
 }
 
-fn compute_fd_jacobian(
-    sketch: &mut Sketch2D,
-    x: &[f64],
-    m: usize,
-    tangent_signs: &[f64],
-    j_out: &mut [f64],
-) {
+fn compute_fd_jacobian(sketch: &mut Sketch2D, x: &[f64], m: usize, tangent_signs: &[f64], j_out: &mut [f64]) {
     let n = x.len();
     let mut x_work = x.to_vec();
     let mut errs = Vec::new();
@@ -1334,10 +1287,7 @@ pub fn extract_closed_loops(sketch: &Sketch2D, arc_segments: usize) -> Vec<Vec<[
         .collect();
 
     // Sort outer loops first (largest area first), then inner holes.
-    tagged.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
+    tagged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
 
     tagged.into_iter().map(|(_, _, lp)| lp).collect()
 }
@@ -1363,9 +1313,7 @@ pub fn point_in_polygon(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     for i in 0..n {
         let a = poly[i];
         let b = poly[(i + 1) % n];
-        if ((a[1] > p[1]) != (b[1] > p[1]))
-            && (p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0])
-        {
+        if ((a[1] > p[1]) != (b[1] > p[1])) && (p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) {
             inside = !inside;
         }
     }
@@ -1380,18 +1328,10 @@ fn sample_catmull_rom(pts: &[[f64; 2]], closed: bool, sub: usize) -> Vec<[f64; 2
     let mut out = Vec::new();
     let seg_count = if closed { n } else { n - 1 };
     for i in 0..seg_count {
-        let p0 = if closed {
-            pts[(i + n - 1) % n]
-        } else {
-            pts[i.saturating_sub(1)]
-        };
+        let p0 = if closed { pts[(i + n - 1) % n] } else { pts[i.saturating_sub(1)] };
         let p1 = pts[i];
         let p2 = pts[(i + 1) % n];
-        let p3 = if closed {
-            pts[(i + 2) % n]
-        } else {
-            pts[(i + 2).min(n - 1)]
-        };
+        let p3 = if closed { pts[(i + 2) % n] } else { pts[(i + 2).min(n - 1)] };
         for s in 0..sub {
             let t = (s as f64) / (sub as f64);
             let t2 = t * t;
@@ -1449,12 +1389,7 @@ pub fn import_dxf_sketch(text: &str) -> Result<Sketch2D, String> {
         }
         if !in_entities {
             // Also allow minimal header-less DXF snippets starting directly with entity records.
-            if code == 0
-                && matches!(
-                    val.to_ascii_uppercase().as_str(),
-                    "LINE" | "CIRCLE" | "ARC" | "LWPOLYLINE"
-                )
-            {
+            if code == 0 && matches!(val.to_ascii_uppercase().as_str(), "LINE" | "CIRCLE" | "ARC" | "LWPOLYLINE") {
                 in_entities = true;
             } else {
                 idx += 1;
@@ -1608,10 +1543,7 @@ pub fn eval_expr(expr: &str, params: &BTreeMap<String, f64>) -> Result<f64, Stri
     let val = parser.parse_add_sub()?;
     parser.skip_ws();
     if parser.pos < parser.bytes.len() {
-        return Err(format!(
-            "unexpected trailing token in expression '{expr}' at byte {}",
-            parser.pos
-        ));
+        return Err(format!("unexpected trailing token in expression '{expr}' at byte {}", parser.pos));
     }
     if !val.is_finite() {
         return Err(format!("expression '{expr}' evaluated to non-finite value"));
@@ -1733,8 +1665,7 @@ impl<'a> ExprParser<'a> {
                         self.pos += 1;
                     }
                 }
-                let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|e| e.to_string())?;
+                let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
                 s.parse::<f64>().map_err(|e| format!("invalid number '{s}': {e}"))
             }
             Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
@@ -1744,8 +1675,7 @@ impl<'a> ExprParser<'a> {
                 {
                     self.pos += 1;
                 }
-                let ident = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|e| e.to_string())?;
+                let ident = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
                 if self.peek() == Some(b'(') {
                     self.pos += 1;
                     let mut args = Vec::new();
@@ -1798,20 +1728,12 @@ fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn norm3(v: [f64; 3]) -> [f64; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if l > 1e-15 {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l > 1e-15 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
 }
 
 #[cfg(test)]
@@ -1833,45 +1755,20 @@ mod tests {
         let circ = sk.add_circle(0.14, 0.06, 0.03, false);
 
         // 4 coincidences + 1 fixed origin + 2 H + 2 V + 2 lengths => 16 eqs for 16 line vars.
-        sk.add_constraint(SketchConstraint::Fixed {
-            target: PointRef::start(l_bot),
-            x: 0.0,
-            y: 0.0,
-        });
-        sk.add_constraint(SketchConstraint::Coincident {
-            a: PointRef::end(l_bot),
-            b: PointRef::start(l_right),
-        });
-        sk.add_constraint(SketchConstraint::Coincident {
-            a: PointRef::end(l_right),
-            b: PointRef::start(l_top),
-        });
-        sk.add_constraint(SketchConstraint::Coincident {
-            a: PointRef::end(l_top),
-            b: PointRef::start(l_left),
-        });
-        sk.add_constraint(SketchConstraint::Coincident {
-            a: PointRef::end(l_left),
-            b: PointRef::start(l_bot),
-        });
+        sk.add_constraint(SketchConstraint::Fixed { target: PointRef::start(l_bot), x: 0.0, y: 0.0 });
+        sk.add_constraint(SketchConstraint::Coincident { a: PointRef::end(l_bot), b: PointRef::start(l_right) });
+        sk.add_constraint(SketchConstraint::Coincident { a: PointRef::end(l_right), b: PointRef::start(l_top) });
+        sk.add_constraint(SketchConstraint::Coincident { a: PointRef::end(l_top), b: PointRef::start(l_left) });
+        sk.add_constraint(SketchConstraint::Coincident { a: PointRef::end(l_left), b: PointRef::start(l_bot) });
         sk.add_constraint(SketchConstraint::Horizontal { entity: l_bot });
         sk.add_constraint(SketchConstraint::Horizontal { entity: l_top });
         sk.add_constraint(SketchConstraint::Vertical { entity: l_left });
         sk.add_constraint(SketchConstraint::Vertical { entity: l_right });
-        sk.add_constraint(SketchConstraint::Length {
-            entity: l_bot,
-            value: DimValue::Param("W".into()),
-        });
-        sk.add_constraint(SketchConstraint::Length {
-            entity: l_left,
-            value: DimValue::Param("H".into()),
-        });
+        sk.add_constraint(SketchConstraint::Length { entity: l_bot, value: DimValue::Param("W".into()) });
+        sk.add_constraint(SketchConstraint::Length { entity: l_left, value: DimValue::Param("H".into()) });
 
         // Circle: 3 vars constrained by Radius + 2 Tangent constraints => 0 DOF.
-        sk.add_constraint(SketchConstraint::Radius {
-            entity: circ,
-            value: DimValue::Param("R".into()),
-        });
+        sk.add_constraint(SketchConstraint::Radius { entity: circ, value: DimValue::Param("R".into()) });
         sk.add_constraint(SketchConstraint::Tangent { a: circ, b: l_top });
         sk.add_constraint(SketchConstraint::Tangent { a: circ, b: l_right });
 

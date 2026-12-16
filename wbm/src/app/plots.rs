@@ -38,7 +38,9 @@ impl WbmApp {
             ui.selectable_value(&mut self.sweep.show, 2, "phase [rad]");
         });
         if self.model.probes.is_empty() {
-            ui.label("No probes defined: right-click in the 2D field view (or edit the model JSON) to add response points.");
+            ui.label(
+                "No probes defined: right-click in the 2D field view (or edit the model JSON) to add response points.",
+            );
         }
         if self.sweep.running {
             let frac = self.sweep.data.len() as f32 / self.sweep.steps.max(1) as f32;
@@ -71,11 +73,22 @@ impl WbmApp {
             })
             .show(ui, |pu| {
                 for pi in 0..nprobe {
-                    let pts: PlotPoints = data.iter().filter_map(|(f, w, _)| w.get(pi).copied().flatten().map(|p| [*f, val(p)])).collect();
+                    let pts: PlotPoints = data
+                        .iter()
+                        .filter_map(|(f, w, _)| w.get(pi).copied().flatten().map(|p| [*f, val(p)]))
+                        .collect();
                     pu.line(Line::new(format!("P{pi} WBM"), pts).color(PALETTE[pi % 6]).width(2.0));
-                    let ex: Vec<[f64; 2]> = data.iter().filter_map(|(f, _, e)| e.get(pi).copied().flatten().map(|p| [*f, val(p)])).collect();
+                    let ex: Vec<[f64; 2]> = data
+                        .iter()
+                        .filter_map(|(f, _, e)| e.get(pi).copied().flatten().map(|p| [*f, val(p)]))
+                        .collect();
                     if !ex.is_empty() {
-                        pu.line(Line::new(format!("P{pi} exact"), ex).color(Color32::WHITE).style(LineStyle::dashed_loose()).width(1.2));
+                        pu.line(
+                            Line::new(format!("P{pi} exact"), ex)
+                                .color(Color32::WHITE)
+                                .style(LineStyle::dashed_loose())
+                                .width(1.2),
+                        );
                     }
                 }
                 pu.vline(VLine::new("current", freq).color(Color32::from_white_alpha(100)));
@@ -98,8 +111,17 @@ impl WbmApp {
         self.sweep.err = None;
         self.sweep.running = true;
         let n = self.sweep.steps.max(2);
-        let freqs: Vec<f64> = (0..n).map(|i| self.sweep.fmin + (self.sweep.fmax - self.sweep.fmin) * i as f64 / (n - 1) as f64).collect();
-        jobs::spawn_sweep(self.tx.clone(), self.ctx.clone(), self.sweep.generation, prep, self.settings(), freqs, self.sweep.cancel.clone());
+        let freqs: Vec<f64> =
+            (0..n).map(|i| self.sweep.fmin + (self.sweep.fmax - self.sweep.fmin) * i as f64 / (n - 1) as f64).collect();
+        jobs::spawn_sweep(
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.sweep.generation,
+            prep,
+            self.settings(),
+            freqs,
+            self.sweep.cancel.clone(),
+        );
     }
 
     pub(crate) fn far_tab(&mut self, ui: &mut egui::Ui) {
@@ -109,7 +131,11 @@ impl WbmApp {
         }
         let scattering = self.model.incident.is_some();
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.far_db, true, if scattering { "scattering cross-section [dB]" } else { "far-field level [dB]" });
+            ui.selectable_value(
+                &mut self.far_db,
+                true,
+                if scattering { "scattering cross-section [dB]" } else { "far-field level [dB]" },
+            );
             ui.selectable_value(&mut self.far_db, false, "|F| (linear)");
         });
         ui.label(
@@ -159,22 +185,33 @@ impl WbmApp {
                     .show(ui, |pu| {
                         for ring in 1..=4 {
                             let r = ring as f64 / 4.0;
-                            let pts: Vec<[f64; 2]> = (0..=120).map(|i| {
-                                let t = 2.0 * std::f64::consts::PI * i as f64 / 120.0;
-                                [r * t.cos(), r * t.sin()]
-                            }).collect();
+                            let pts: Vec<[f64; 2]> = (0..=120)
+                                .map(|i| {
+                                    let t = 2.0 * std::f64::consts::PI * i as f64 / 120.0;
+                                    [r * t.cos(), r * t.sin()]
+                                })
+                                .collect();
                             let lab = floor + span * r;
-                            pu.line(Line::new(format!("{lab:.1}"), pts).color(Color32::from_white_alpha(40)).width(1.0));
+                            pu.line(
+                                Line::new(format!("{lab:.1}"), pts).color(Color32::from_white_alpha(40)).width(1.0),
+                            );
                         }
                         for a in 0..12 {
                             let t = a as f64 * std::f64::consts::PI / 6.0;
-                            pu.line(Line::new("", vec![[0.0, 0.0], [t.cos(), t.sin()]]).color(Color32::from_white_alpha(25)));
+                            pu.line(
+                                Line::new("", vec![[0.0, 0.0], [t.cos(), t.sin()]])
+                                    .color(Color32::from_white_alpha(25)),
+                            );
                         }
-                        let w: Vec<[f64; 2]> = cut.angles.iter().zip(&cut.wbm).map(|(t, f)| to_xy(*t, conv(*f))).collect();
+                        let w: Vec<[f64; 2]> =
+                            cut.angles.iter().zip(&cut.wbm).map(|(t, f)| to_xy(*t, conv(*f))).collect();
                         pu.line(Line::new("WBM", w).color(PALETTE[0]).width(2.0));
                         if let Some(ex) = &cut.exact {
-                            let e: Vec<[f64; 2]> = cut.angles.iter().zip(ex).map(|(t, f)| to_xy(*t, conv(*f))).collect();
-                            pu.line(Line::new("exact", e).color(Color32::WHITE).style(LineStyle::dashed_loose()).width(1.2));
+                            let e: Vec<[f64; 2]> =
+                                cut.angles.iter().zip(ex).map(|(t, f)| to_xy(*t, conv(*f))).collect();
+                            pu.line(
+                                Line::new("exact", e).color(Color32::WHITE).style(LineStyle::dashed_loose()).width(1.2),
+                            );
                         }
                     });
             }
@@ -197,7 +234,13 @@ impl WbmApp {
             .weak(),
         );
         ui.horizontal(|ui| {
-            if ui.add_enabled(self.prep.is_some() && !self.conv.running, egui::Button::new(RichText::new("▶ Run convergence study").strong())).clicked() {
+            if ui
+                .add_enabled(
+                    self.prep.is_some() && !self.conv.running,
+                    egui::Button::new(RichText::new("▶ Run convergence study").strong()),
+                )
+                .clicked()
+            {
                 let Some(prep) = self.prep.clone() else { return };
                 self.conv.cancel.store(true, Ordering::Relaxed);
                 self.conv.cancel = Arc::new(AtomicBool::new(false));
@@ -206,7 +249,15 @@ impl WbmApp {
                 self.conv.err = None;
                 self.conv.running = true;
                 let ns = vec![0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0];
-                jobs::spawn_convergence(self.tx.clone(), self.ctx.clone(), self.conv.generation, prep, self.settings(), ns, self.conv.cancel.clone());
+                jobs::spawn_convergence(
+                    self.tx.clone(),
+                    self.ctx.clone(),
+                    self.conv.generation,
+                    prep,
+                    self.settings(),
+                    ns,
+                    self.conv.cancel.clone(),
+                );
             }
             if self.conv.running {
                 if ui.button("Cancel").clicked() {
@@ -242,7 +293,8 @@ impl WbmApp {
                 let b: Vec<[f64; 2]> = rows.iter().map(|r| [r.dofs as f64, r.bres.max(1e-300).log10()]).collect();
                 pu.line(Line::new("boundary residual", b.clone()).color(PALETTE[1]).width(2.0));
                 pu.points(Points::new("", b).color(PALETTE[1]).radius(3.0));
-                let e: Vec<[f64; 2]> = rows.iter().filter_map(|r| r.err_exact.map(|e| [r.dofs as f64, e.max(1e-300).log10()])).collect();
+                let e: Vec<[f64; 2]> =
+                    rows.iter().filter_map(|r| r.err_exact.map(|e| [r.dofs as f64, e.max(1e-300).log10()])).collect();
                 if !e.is_empty() {
                     pu.line(Line::new("error vs exact", e.clone()).color(PALETTE[0]).width(2.0));
                     pu.points(Points::new("", e).color(PALETTE[0]).radius(3.0));
@@ -251,9 +303,18 @@ impl WbmApp {
                     let p: Vec<[f64; 2]> = rows
                         .iter()
                         .take(rows.len().saturating_sub(1))
-                        .filter_map(|r| r.probe.map(|p| [r.dofs as f64, ((p - last).norm() / last.norm().max(1e-300)).max(1e-300).log10()]))
+                        .filter_map(|r| {
+                            r.probe.map(|p| {
+                                [r.dofs as f64, ((p - last).norm() / last.norm().max(1e-300)).max(1e-300).log10()]
+                            })
+                        })
                         .collect();
-                    pu.line(Line::new("P0 change vs finest", p).color(PALETTE[2]).width(1.5).style(LineStyle::dashed_dense()));
+                    pu.line(
+                        Line::new("P0 change vs finest", p)
+                            .color(PALETTE[2])
+                            .width(1.5)
+                            .style(LineStyle::dashed_dense()),
+                    );
                 }
             });
     }

@@ -2,9 +2,9 @@
 
 use num_complex::Complex64 as C64;
 use rayon::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::Instant;
 use wbm::analytic;
 use wbm::geom::{Aabb, FaceGeom, V3};
@@ -135,7 +135,10 @@ pub fn surface_tris(sol: &Solution) -> Vec<SurfTri> {
                 let (p_inc, grad_inc) = wbm::solver::incident_in(&sol.prep, fi, c, sol.k);
                 let fp = FieldPoint { sub: fi, p, grad, p_inc, grad_inc };
                 let bc = sol.prep.fe_bc.get(bf.patch).cloned().unwrap_or(Bc::Rigid);
-                [SurfTri { p: [q[0], q[1], q[2]], fp: Some(fp), bc: bc.clone() }, SurfTri { p: [q[0], q[2], q[3]], fp: Some(fp), bc }]
+                [
+                    SurfTri { p: [q[0], q[1], q[2]], fp: Some(fp), bc: bc.clone() },
+                    SurfTri { p: [q[0], q[2], q[3]], fp: Some(fp), bc },
+                ]
             })
             .collect();
         out.extend(fe_tris);
@@ -150,7 +153,8 @@ pub fn far_field(sol: &Solution) -> Vec<FarCut> {
     let m = &sol.prep.model;
     let n = 361;
     let angles: Vec<f64> = (0..n).map(|i| 2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).collect();
-    let mut cuts: Vec<(String, Box<dyn Fn(f64) -> V3>)> = vec![("xy-plane (θ from +x)".into(), Box::new(|t: f64| V3::xy(t.cos(), t.sin())))];
+    let mut cuts: Vec<(String, Box<dyn Fn(f64) -> V3>)> =
+        vec![("xy-plane (θ from +x)".into(), Box::new(|t: f64| V3::xy(t.cos(), t.sin())))];
     if sol.prep.is_3d() {
         cuts.push(("xz-plane (θ from +x)".into(), Box::new(|t: f64| V3::new(t.cos(), 0.0, t.sin()))));
     }
@@ -161,8 +165,10 @@ pub fn far_field(sol: &Solution) -> Vec<FarCut> {
             let exact = m.analytic.as_ref().and_then(|an| {
                 // far fields of the exact solutions are relative to the scatterer centre; the
                 // examples place it at the expansion centre
-                let v: Option<Vec<C64>> =
-                    angles.iter().map(|&t| analytic::far_field(an, dir(t), k, sol.rho, sol.c.re, m.incident.as_ref())).collect();
+                let v: Option<Vec<C64>> = angles
+                    .iter()
+                    .map(|&t| analytic::far_field(an, dir(t), k, sol.rho, sol.c.re, m.incident.as_ref()))
+                    .collect();
                 v
             });
             FarCut { name, angles: angles.clone(), wbm, exact }
@@ -190,7 +196,13 @@ pub fn spawn_solve(
     });
 }
 
-pub fn spawn_field(tx: Sender<JobMsg>, ctx: eframe::egui::Context, generation: u64, sol: Arc<Solution>, req: FieldRequest) {
+pub fn spawn_field(
+    tx: Sender<JobMsg>,
+    ctx: eframe::egui::Context,
+    generation: u64,
+    sol: Arc<Solution>,
+    req: FieldRequest,
+) {
     std::thread::spawn(move || {
         let data = compute_field(&sol, &req);
         let _ = tx.send(JobMsg::Field { generation, data });
@@ -277,7 +289,11 @@ pub fn sample_points(prep: &Prepared, view: &[f64]) -> Vec<V3> {
     let bb = prep.extent();
     let mut pts = Vec::new();
     if prep.is_3d() {
-        let (min, max) = if view.len() == 6 { (V3::new(view[0], view[1], view[2]), V3::new(view[3], view[4], view[5])) } else { (bb.min, bb.max) };
+        let (min, max) = if view.len() == 6 {
+            (V3::new(view[0], view[1], view[2]), V3::new(view[3], view[4], view[5]))
+        } else {
+            (bb.min, bb.max)
+        };
         let n = 12;
         for i in 0..n {
             for j in 0..n {
@@ -288,7 +304,8 @@ pub fn sample_points(prep: &Prepared, view: &[f64]) -> Vec<V3> {
             }
         }
     } else {
-        let (min, max) = if view.len() == 4 { (V3::xy(view[0], view[1]), V3::xy(view[2], view[3])) } else { (bb.min, bb.max) };
+        let (min, max) =
+            if view.len() == 4 { (V3::xy(view[0], view[1]), V3::xy(view[2], view[3])) } else { (bb.min, bb.max) };
         let n = 50;
         for i in 0..n {
             for j in 0..n {

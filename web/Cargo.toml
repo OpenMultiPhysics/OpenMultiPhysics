@@ -29,3 +29,6 @@ web-sys = { version = "0.3", features = [
     "Window", "Document", "Element", "HtmlElement", "HtmlAnchorElement", "HtmlCanvasElement", "Location",
     "Request", "RequestInit", "Response", "Blob", "BlobPropertyBag", "Url",
 ] }
+
+[lints]
+workspace = true

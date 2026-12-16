@@ -13,9 +13,7 @@
 //!   radians internally), density in `kg/m^3`, volume in `m^3`, area in `m^2`, mass in `kg`, and
 //!   inertia tensor in `kg·m^2`.
 
-use crate::sketch::{
-    DimValue, Sketch2D, extract_closed_loops, point_in_polygon, polygon_signed_area, solve_sketch,
-};
+use crate::sketch::{DimValue, Sketch2D, extract_closed_loops, point_in_polygon, polygon_signed_area, solve_sketch};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
@@ -88,14 +86,7 @@ pub struct CadParam {
 
 impl CadParam {
     pub fn new(name: impl Into<String>, value: f64, unit: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value,
-            unit: unit.into(),
-            min: None,
-            max: None,
-            exposed_to_omp: true,
-        }
+        Self { name: name.into(), value, unit: unit.into(), min: None, max: None, exposed_to_omp: true }
     }
 }
 
@@ -274,12 +265,7 @@ impl CadPart {
 
     pub fn add_feature(&mut self, name: impl Into<String>, kind: CadFeatureKind) -> u32 {
         let id = self.features.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-        self.features.push(CadFeature {
-            id,
-            name: name.into(),
-            suppressed: false,
-            kind,
-        });
+        self.features.push(CadFeature { id, name: name.into(), suppressed: false, kind });
         id
     }
 }
@@ -318,9 +304,7 @@ impl EvaluatedSolid {
 
     /// Look up a persistent face by `(feature_id, tag)`.
     pub fn find_face_tag(&self, feature_id: u32, tag: &str) -> Option<&CadFace> {
-        self.faces
-            .iter()
-            .find(|f| f.id.feature_id == feature_id && f.id.tag == tag)
+        self.faces.iter().find(|f| f.id.feature_id == feature_id && f.id.tag == tag)
     }
 
     /// Return the face ID associated with triangle index `tri_idx`.
@@ -350,13 +334,7 @@ pub struct MassProps {
 /// Compute exact signed-tetrahedron mass properties for a closed [`EvaluatedSolid`].
 pub fn compute_mass_props(solid: &EvaluatedSolid, density: f64) -> MassProps {
     if solid.verts.is_empty() || solid.tris.is_empty() {
-        return MassProps {
-            volume: 0.0,
-            surface_area: 0.0,
-            mass: 0.0,
-            centroid: [0.0; 3],
-            inertia_com: [[0.0; 3]; 3],
-        };
+        return MassProps { volume: 0.0, surface_area: 0.0, mass: 0.0, centroid: [0.0; 3], inertia_com: [[0.0; 3]; 3] };
     }
 
     // Shift coordinates by mean vertex position for far-from-origin conditioning.
@@ -406,40 +384,13 @@ pub fn compute_mass_props(solid: &EvaluatedSolid, density: f64) -> MassProps {
         m_zz += c10 * (z0 * z0 + z1 * z1 + z2 * z2 + z0 * z1 + z1 * z2 + z2 * z0);
 
         let c20 = v_i / 20.0;
-        m_xy += c20
-            * (2.0 * (x0 * y0 + x1 * y1 + x2 * y2)
-                + x0 * y1
-                + x1 * y0
-                + x1 * y2
-                + x2 * y1
-                + x2 * y0
-                + x0 * y2);
-        m_xz += c20
-            * (2.0 * (x0 * z0 + x1 * z1 + x2 * z2)
-                + x0 * z1
-                + x1 * z0
-                + x1 * z2
-                + x2 * z1
-                + x2 * z0
-                + x0 * z2);
-        m_yz += c20
-            * (2.0 * (y0 * z0 + y1 * z1 + y2 * z2)
-                + y0 * z1
-                + y1 * z0
-                + y1 * z2
-                + y2 * z1
-                + y2 * z0
-                + y0 * z2);
+        m_xy += c20 * (2.0 * (x0 * y0 + x1 * y1 + x2 * y2) + x0 * y1 + x1 * y0 + x1 * y2 + x2 * y1 + x2 * y0 + x0 * y2);
+        m_xz += c20 * (2.0 * (x0 * z0 + x1 * z1 + x2 * z2) + x0 * z1 + x1 * z0 + x1 * z2 + x2 * z1 + x2 * z0 + x0 * z2);
+        m_yz += c20 * (2.0 * (y0 * z0 + y1 * z1 + y2 * z2) + y0 * z1 + y1 * z0 + y1 * z2 + y2 * z1 + y2 * z0 + y0 * z2);
     }
 
     if vol.abs() < 1e-30 {
-        return MassProps {
-            volume: 0.0,
-            surface_area: area,
-            mass: 0.0,
-            centroid: origin,
-            inertia_com: [[0.0; 3]; 3],
-        };
+        return MassProps { volume: 0.0, surface_area: area, mass: 0.0, centroid: origin, inertia_com: [[0.0; 3]; 3] };
     }
 
     let sign = if vol < 0.0 { -1.0 } else { 1.0 };
@@ -469,11 +420,7 @@ pub fn compute_mass_props(solid: &EvaluatedSolid, density: f64) -> MassProps {
         surface_area: area,
         mass,
         centroid,
-        inertia_com: [
-            [i_xx, i_xy, i_xz],
-            [i_xy, i_yy, i_yz],
-            [i_xz, i_yz, i_zz],
-        ],
+        inertia_com: [[i_xx, i_xy, i_xz], [i_xy, i_yy, i_yz], [i_xz, i_yz, i_zz]],
     }
 }
 
@@ -508,11 +455,7 @@ impl PartEvalCache {
         Self::default()
     }
 
-    pub fn evaluate(
-        &mut self,
-        part: &CadPart,
-        overrides: &BTreeMap<String, f64>,
-    ) -> Result<EvaluatedSolid, String> {
+    pub fn evaluate(&mut self, part: &CadPart, overrides: &BTreeMap<String, f64>) -> Result<EvaluatedSolid, String> {
         let key = param_hash(part, overrides);
         if let Some(hit) = self.entries.get(&key) {
             return Ok(hit.clone());
@@ -536,15 +479,8 @@ impl PartEvalCache {
 }
 
 /// Evaluate a [`CadPart`] feature timeline with optional parameter overrides.
-pub fn evaluate_part(
-    part: &CadPart,
-    overrides: &BTreeMap<String, f64>,
-) -> Result<EvaluatedSolid, String> {
-    let mut params: BTreeMap<String, f64> = part
-        .parameters
-        .iter()
-        .map(|(k, p)| (k.clone(), p.value))
-        .collect();
+pub fn evaluate_part(part: &CadPart, overrides: &BTreeMap<String, f64>) -> Result<EvaluatedSolid, String> {
+    let mut params: BTreeMap<String, f64> = part.parameters.iter().map(|(k, p)| (k.clone(), p.value)).collect();
     for (k, &v) in overrides {
         params.insert(k.clone(), v);
     }
@@ -580,14 +516,7 @@ pub fn evaluate_part(
                 let body = build_extrude(feat.id, sk, d, *symmetric, *draft_deg)?;
                 current = Some(combine_feature(current, body, *op));
             }
-            CadFeatureKind::Revolve {
-                sketch_id,
-                axis_origin,
-                axis_dir,
-                angle_deg,
-                segments,
-                op,
-            } => {
+            CadFeatureKind::Revolve { sketch_id, axis_origin, axis_dir, angle_deg, segments, op } => {
                 let sk = solved_sketches
                     .get(sketch_id)
                     .ok_or_else(|| format!("feature '{}': unknown sketch_id {sketch_id}", feat.name))?;
@@ -596,9 +525,9 @@ pub fn evaluate_part(
                 current = Some(combine_feature(current, body, *op));
             }
             CadFeatureKind::Sweep { profile_sketch_id, path_pts, op } => {
-                let sk = solved_sketches.get(profile_sketch_id).ok_or_else(|| {
-                    format!("feature '{}': unknown sketch_id {profile_sketch_id}", feat.name)
-                })?;
+                let sk = solved_sketches
+                    .get(profile_sketch_id)
+                    .ok_or_else(|| format!("feature '{}': unknown sketch_id {profile_sketch_id}", feat.name))?;
                 let body = build_sweep(feat.id, sk, path_pts)?;
                 current = Some(combine_feature(current, body, *op));
             }
@@ -624,15 +553,7 @@ pub fn evaluate_part(
                 let body = build_sphere(feat.id, *center, r, (*segments).max(12))?;
                 current = Some(combine_feature(current, body, *op));
             }
-            CadFeatureKind::PrimitiveCone {
-                center,
-                axis,
-                radius_bottom,
-                radius_top,
-                height,
-                segments,
-                op,
-            } => {
+            CadFeatureKind::PrimitiveCone { center, axis, radius_bottom, radius_top, height, segments, op } => {
                 let rb = radius_bottom.eval(&params)?;
                 let rt = radius_top.eval(&params)?;
                 let h = height.eval(&params)?;
@@ -661,34 +582,26 @@ pub fn evaluate_part(
                 current = Some(apply_bevel(feat.id, &base, edge_ids, d, 1, "chamfer"));
             }
             CadFeatureKind::LinearPattern { dir, count, spacing } => {
-                let base = current.take().ok_or_else(|| {
-                    format!("LinearPattern '{}' requires an existing solid", feat.name)
-                })?;
+                let base = current
+                    .take()
+                    .ok_or_else(|| format!("LinearPattern '{}' requires an existing solid", feat.name))?;
                 let sp = spacing.eval(&params)?;
                 current = Some(apply_linear_pattern(&base, *dir, (*count).max(1), sp));
             }
             CadFeatureKind::CircularPattern { axis_origin, axis_dir, count, total_angle_deg } => {
-                let base = current.take().ok_or_else(|| {
-                    format!("CircularPattern '{}' requires an existing solid", feat.name)
-                })?;
-                current = Some(apply_circular_pattern(
-                    &base,
-                    *axis_origin,
-                    *axis_dir,
-                    (*count).max(1),
-                    *total_angle_deg,
-                ));
-            }
-            CadFeatureKind::Mirror { plane_origin, plane_normal } => {
                 let base = current
                     .take()
-                    .ok_or_else(|| format!("Mirror '{}' requires an existing solid", feat.name))?;
+                    .ok_or_else(|| format!("CircularPattern '{}' requires an existing solid", feat.name))?;
+                current =
+                    Some(apply_circular_pattern(&base, *axis_origin, *axis_dir, (*count).max(1), *total_angle_deg));
+            }
+            CadFeatureKind::Mirror { plane_origin, plane_normal } => {
+                let base =
+                    current.take().ok_or_else(|| format!("Mirror '{}' requires an existing solid", feat.name))?;
                 current = Some(apply_mirror(&base, *plane_origin, *plane_normal));
             }
             CadFeatureKind::Hole { center, axis, diameter, depth } => {
-                let base = current
-                    .take()
-                    .ok_or_else(|| format!("Hole '{}' requires an existing solid", feat.name))?;
+                let base = current.take().ok_or_else(|| format!("Hole '{}' requires an existing solid", feat.name))?;
                 let d = diameter.eval(&params)?;
                 let h = depth.eval(&params)?;
                 let ax = norm3(*axis);
@@ -698,9 +611,8 @@ pub fn evaluate_part(
                 current = Some(bsp_boolean(&base, &tool, BoolOp::Subtract));
             }
             CadFeatureKind::Boolean { op, target } => {
-                let base = current
-                    .take()
-                    .ok_or_else(|| format!("Boolean '{}' requires an existing solid", feat.name))?;
+                let base =
+                    current.take().ok_or_else(|| format!("Boolean '{}' requires an existing solid", feat.name))?;
                 let target_solid = match target {
                     BooleanTarget::Solid(s) => (**s).clone(),
                     BooleanTarget::Part(p) => evaluate_part(p, overrides)?,
@@ -754,11 +666,7 @@ impl MeshBuilder {
     }
 
     pub fn from_evaluated(solid: &EvaluatedSolid) -> Self {
-        Self {
-            verts: solid.verts.clone(),
-            tris: solid.tris.clone(),
-            tri_tags: solid.tri_face_ids(),
-        }
+        Self { verts: solid.verts.clone(), tris: solid.tris.clone(), tri_tags: solid.tri_face_ids() }
     }
 
     pub fn push_vert(&mut self, p: [f64; 3]) -> u32 {
@@ -850,10 +758,7 @@ pub fn build_evaluated_solid(
         for &vi in &[i0 as usize, i1 as usize, i2 as usize] {
             normals[vi] = add3(normals[vi], cr);
         }
-        let tag = tri_tags
-            .get(ti)
-            .cloned()
-            .unwrap_or_else(|| CadEntityId::face(0, "surface"));
+        let tag = tri_tags.get(ti).cloned().unwrap_or_else(|| CadEntityId::face(0, "surface"));
         face_map.entry(tag).or_default().push(ti);
     }
     for n in &mut normals {
@@ -876,11 +781,7 @@ pub fn build_evaluated_solid(
             let cr = cross3(sub3(p1, p0), sub3(p2, p0));
             let a = 0.5 * len3(cr);
             f_area += a;
-            let tc = [
-                (p0[0] + p1[0] + p2[0]) / 3.0,
-                (p0[1] + p1[1] + p2[1]) / 3.0,
-                (p0[2] + p1[2] + p2[2]) / 3.0,
-            ];
+            let tc = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
             f_cent = add3(f_cent, scale3(tc, a));
             f_norm = add3(f_norm, cr);
             for p in [p0, p1, p2] {
@@ -905,19 +806,11 @@ pub fn build_evaluated_solid(
 
     // Extract persistent feature edges between distinct face tags (using quantized vertex keys).
     let qkey = |p: [f64; 3]| -> [i64; 3] {
-        [
-            (p[0] * 1e6).round() as i64,
-            (p[1] * 1e6).round() as i64,
-            (p[2] * 1e6).round() as i64,
-        ]
+        [(p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64, (p[2] * 1e6).round() as i64]
     };
-    let mut edge_faces: HashMap<([i64; 3], [i64; 3]), (([f64; 3], [f64; 3]), Vec<CadEntityId>)> =
-        HashMap::new();
+    let mut edge_faces: HashMap<([i64; 3], [i64; 3]), (([f64; 3], [f64; 3]), Vec<CadEntityId>)> = HashMap::new();
     for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
-        let fid = tri_tags
-            .get(ti)
-            .cloned()
-            .unwrap_or_else(|| CadEntityId::face(0, "surface"));
+        let fid = tri_tags.get(ti).cloned().unwrap_or_else(|| CadEntityId::face(0, "surface"));
         let pairs = [(i0, i1), (i1, i2), (i2, i0)];
         for (u, v) in pairs {
             let pu = verts[u as usize];
@@ -933,8 +826,7 @@ pub fn build_evaluated_solid(
     }
 
     // Group boundary segments by sorted pair of adjacent face IDs to create stable CadEdges.
-    let mut grouped_edges: BTreeMap<(CadEntityId, CadEntityId), Vec<([f64; 3], [f64; 3])>> =
-        BTreeMap::new();
+    let mut grouped_edges: BTreeMap<(CadEntityId, CadEntityId), Vec<([f64; 3], [f64; 3])>> = BTreeMap::new();
     let mut corner_counts: HashMap<[i64; 3], ([f64; 3], Vec<CadEntityId>)> = HashMap::new();
 
     for ((p0, p1), mut fids) in edge_faces.into_values() {
@@ -979,14 +871,7 @@ pub fn build_evaluated_solid(
         if fids.len() >= 3 {
             fids.sort();
             let fid_max = fids.iter().map(|f| f.feature_id).max().unwrap_or(0);
-            let tag = format!(
-                "vtx_{}",
-                fids.iter()
-                    .take(3)
-                    .map(|f| f.tag.as_str())
-                    .collect::<Vec<_>>()
-                    .join("_")
-            );
+            let tag = format!("vtx_{}", fids.iter().take(3).map(|f| f.tag.as_str()).collect::<Vec<_>>().join("_"));
             vertex_entries.push((fid_max, tag, pos));
         }
     }
@@ -994,22 +879,10 @@ pub fn build_evaluated_solid(
     let vertices: Vec<CadVertex> = vertex_entries
         .into_iter()
         .enumerate()
-        .map(|(i, (fid, tag, pos))| CadVertex {
-            id: CadEntityId::vertex(fid, format!("{tag}_{i}")),
-            pos,
-        })
+        .map(|(i, (fid, tag, pos))| CadVertex { id: CadEntityId::vertex(fid, format!("{tag}_{i}")), pos })
         .collect();
 
-    EvaluatedSolid {
-        verts,
-        tris,
-        normals,
-        faces,
-        edges,
-        vertices,
-        bbox: (bmin, bmax),
-        param_hash,
-    }
+    EvaluatedSolid { verts, tris, normals, faces, edges, vertices, bbox: (bmin, bmax), param_hash }
 }
 
 fn combine_feature(base: Option<MeshBuilder>, tool: MeshBuilder, op: FeatureOp) -> MeshBuilder {
@@ -1068,17 +941,11 @@ fn build_extrude(
     let mut side_counter = 0usize;
 
     for outer in &outers {
-        let my_holes: Vec<&Vec<[f64; 2]>> = holes
-            .iter()
-            .filter(|hl| point_in_polygon(hl[0], outer))
-            .collect();
+        let my_holes: Vec<&Vec<[f64; 2]>> = holes.iter().filter(|hl| point_in_polygon(hl[0], outer)).collect();
 
         // Scale/offset top loops if draft angle is non-zero.
         let top_outer = offset_loop_2d(outer, -draft_offset);
-        let top_holes: Vec<Vec<[f64; 2]>> = my_holes
-            .iter()
-            .map(|hl| offset_loop_2d(hl, draft_offset))
-            .collect();
+        let top_holes: Vec<Vec<[f64; 2]>> = my_holes.iter().map(|hl| offset_loop_2d(hl, draft_offset)).collect();
 
         // Triangulate bottom and top caps with holes bridged into a single simple polygon.
         let bot_hole_slices: Vec<&[[f64; 2]]> = my_holes.iter().map(|h| h.as_slice()).collect();
@@ -1106,12 +973,7 @@ fn build_extrude(
 
         // Side walls for outer loop and each hole loop.
         let all_pairs: Vec<(&[[f64; 2]], &[[f64; 2]])> = std::iter::once((outer.as_slice(), top_outer.as_slice()))
-            .chain(
-                my_holes
-                    .iter()
-                    .zip(top_holes.iter())
-                    .map(|(bh, th)| (bh.as_slice(), th.as_slice())),
-            )
+            .chain(my_holes.iter().zip(top_holes.iter()).map(|(bh, th)| (bh.as_slice(), th.as_slice())))
             .collect();
 
         for (bot_lp, top_lp) in all_pairs {
@@ -1128,13 +990,7 @@ fn build_extrude(
                 let j = (i + 1) % n;
                 let side_tag = CadEntityId::face(feat_id, format!("extrude_side_{side_counter}"));
                 side_counter += 1;
-                mb.push_quad(
-                    b_start + i as u32,
-                    b_start + j as u32,
-                    t_start + j as u32,
-                    t_start + i as u32,
-                    side_tag,
-                );
+                mb.push_quad(b_start + i as u32, b_start + j as u32, t_start + j as u32, t_start + i as u32, side_tag);
             }
         }
     }
@@ -1187,18 +1043,8 @@ fn build_revolve(
             side_idx += 1;
             for s in 0..segments {
                 let r0 = ring_starts[s];
-                let r1 = if full {
-                    ring_starts[(s + 1) % segments]
-                } else {
-                    ring_starts[s + 1]
-                };
-                mb.push_quad(
-                    r0 + i as u32,
-                    r0 + j as u32,
-                    r1 + j as u32,
-                    r1 + i as u32,
-                    side_tag.clone(),
-                );
+                let r1 = if full { ring_starts[(s + 1) % segments] } else { ring_starts[s + 1] };
+                mb.push_quad(r0 + i as u32, r0 + j as u32, r1 + j as u32, r1 + i as u32, side_tag.clone());
             }
         }
 
@@ -1229,11 +1075,7 @@ fn build_revolve(
     Ok(mb)
 }
 
-fn build_sweep(
-    feat_id: u32,
-    sketch: &Sketch2D,
-    path_pts: &[[f64; 3]],
-) -> Result<MeshBuilder, String> {
+fn build_sweep(feat_id: u32, sketch: &Sketch2D, path_pts: &[[f64; 3]]) -> Result<MeshBuilder, String> {
     if path_pts.len() < 2 {
         return Err("Sweep requires at least 2 path points".into());
     }
@@ -1300,13 +1142,7 @@ fn build_sweep(
             for s in 0..(m - 1) {
                 let r0 = ring_starts[s];
                 let r1 = ring_starts[s + 1];
-                mb.push_quad(
-                    r0 + i as u32,
-                    r0 + j as u32,
-                    r1 + j as u32,
-                    r1 + i as u32,
-                    side_tag.clone(),
-                );
+                mb.push_quad(r0 + i as u32, r0 + j as u32, r1 + j as u32, r1 + i as u32, side_tag.clone());
             }
         }
 
@@ -1314,10 +1150,7 @@ fn build_sweep(
         let (cap_pts, cap_tris) = triangulate_with_holes(lp, &[]);
         let s0 = mb.verts.len() as u32;
         for &[x, y] in &cap_pts {
-            mb.push_vert(add3(
-                path_pts[0],
-                add3(scale3(u_axes[0], x), scale3(v_axes[0], y)),
-            ));
+            mb.push_vert(add3(path_pts[0], add3(scale3(u_axes[0], x), scale3(v_axes[0], y))));
         }
         let tag_start = CadEntityId::face(feat_id, "sweep_start");
         for [a, b, c] in &cap_tris {
@@ -1326,10 +1159,7 @@ fn build_sweep(
 
         let s1 = mb.verts.len() as u32;
         for &[x, y] in &cap_pts {
-            mb.push_vert(add3(
-                path_pts[m - 1],
-                add3(scale3(u_axes[m - 1], x), scale3(v_axes[m - 1], y)),
-            ));
+            mb.push_vert(add3(path_pts[m - 1], add3(scale3(u_axes[m - 1], x), scale3(v_axes[m - 1], y))));
         }
         let tag_end = CadEntityId::face(feat_id, "sweep_end");
         for [a, b, c] in &cap_tris {
@@ -1341,11 +1171,7 @@ fn build_sweep(
     Ok(mb)
 }
 
-fn build_loft(
-    feat_id: u32,
-    profiles: &[(f64, u32)],
-    sketches: &HashMap<u32, Sketch2D>,
-) -> Result<MeshBuilder, String> {
+fn build_loft(feat_id: u32, profiles: &[(f64, u32)], sketches: &HashMap<u32, Sketch2D>) -> Result<MeshBuilder, String> {
     if profiles.len() < 2 {
         return Err("Loft requires at least 2 profiles".into());
     }
@@ -1357,20 +1183,12 @@ fn build_loft(
     let mut last_plane = None;
 
     for (idx, &(z_off, sk_id)) in profiles.iter().enumerate() {
-        let sk = sketches
-            .get(&sk_id)
-            .ok_or_else(|| format!("Loft: unknown sketch_id {sk_id}"))?;
+        let sk = sketches.get(&sk_id).ok_or_else(|| format!("Loft: unknown sketch_id {sk_id}"))?;
         let loops = extract_closed_loops(sk, 24);
-        let lp = loops
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("Loft: sketch '{}' has no closed loops", sk.name))?;
+        let lp = loops.into_iter().next().ok_or_else(|| format!("Loft: sketch '{}' has no closed loops", sk.name))?;
         let resampled = resample_loop_2d(&lp, n_resamp);
         let (_, _, _, normal) = sk.plane.basis();
-        let ring: Vec<[f64; 3]> = resampled
-            .iter()
-            .map(|&p| add3(sk.plane.to_3d(p), scale3(normal, z_off)))
-            .collect();
+        let ring: Vec<[f64; 3]> = resampled.iter().map(|&p| add3(sk.plane.to_3d(p), scale3(normal, z_off))).collect();
         if idx == 0 {
             first_2d = resampled.clone();
             first_plane = Some((sk.plane.clone(), z_off));
@@ -1398,13 +1216,7 @@ fn build_loft(
         for s in 0..(rings_3d.len() - 1) {
             let r0 = ring_starts[s];
             let r1 = ring_starts[s + 1];
-            mb.push_quad(
-                r0 + i as u32,
-                r0 + j as u32,
-                r1 + j as u32,
-                r1 + i as u32,
-                tag.clone(),
-            );
+            mb.push_quad(r0 + i as u32, r0 + j as u32, r1 + j as u32, r1 + i as u32, tag.clone());
         }
     }
 
@@ -1437,11 +1249,7 @@ fn build_loft(
     Ok(mb)
 }
 
-pub(crate) fn build_box(
-    feat_id: u32,
-    center: [f64; 3],
-    size: [f64; 3],
-) -> Result<MeshBuilder, String> {
+pub(crate) fn build_box(feat_id: u32, center: [f64; 3], size: [f64; 3]) -> Result<MeshBuilder, String> {
     if size[0] <= 0.0 || size[1] <= 0.0 || size[2] <= 0.0 {
         return Err("PrimitiveBox dimensions must be positive".into());
     }
@@ -1576,11 +1384,7 @@ pub(crate) fn build_sphere(
         let mut ring = Vec::with_capacity(slices);
         for sl in 0..slices {
             let th = TAU * (sl as f64) / (slices as f64);
-            ring.push(mb.push_vert([
-                center[0] + r_ring * th.cos(),
-                center[1] + r_ring * th.sin(),
-                z,
-            ]));
+            ring.push(mb.push_vert([center[0] + r_ring * th.cos(), center[1] + r_ring * th.sin(), z]));
         }
         rings.push(ring);
     }
@@ -1594,13 +1398,7 @@ pub(crate) fn build_sphere(
     for st in 0..(rings.len() - 1) {
         for sl in 0..slices {
             let next = (sl + 1) % slices;
-            mb.push_quad(
-                rings[st][sl],
-                rings[st + 1][sl],
-                rings[st + 1][next],
-                rings[st][next],
-                tag.clone(),
-            );
+            mb.push_quad(rings[st][sl], rings[st + 1][sl], rings[st + 1][next], rings[st][next], tag.clone());
         }
     }
 
@@ -1663,13 +1461,7 @@ fn apply_shell(
     // Boundary edges of the kept shell have no reverse twin; stitch outer to inner.
     for (&(u, v), &cnt) in &kept_dir_edges {
         if cnt == 1 && !kept_dir_edges.contains_key(&(v, u)) {
-            out.push_quad(
-                outer_offset + v,
-                outer_offset + u,
-                inner_offset + u,
-                inner_offset + v,
-                tag_rim.clone(),
-            );
+            out.push_quad(outer_offset + v, outer_offset + u, inner_offset + u, inner_offset + v, tag_rim.clone());
         }
     }
 
@@ -1692,11 +1484,7 @@ fn apply_bevel(
     let target_faces: Vec<CadEntityId> = if edge_ids.is_empty() {
         eval.faces.iter().map(|f| f.id.clone()).collect()
     } else {
-        eval.edges
-            .iter()
-            .filter(|e| edge_ids.contains(&e.id))
-            .flat_map(|e| e.face_ids.clone())
-            .collect()
+        eval.edges.iter().filter(|e| edge_ids.contains(&e.id)).flat_map(|e| e.face_ids.clone()).collect()
     };
 
     // Identify vertices belonging to >= 2 distinct target faces (sharp edge vertices).
@@ -1739,22 +1527,14 @@ fn apply_bevel(
     // Tag affected boundary triangles with fillet/chamfer metadata if all 3 vertices moved.
     let bevel_tag = CadEntityId::face(feat_id, format!("{prefix}_surface"));
     for (ti, &[a, b, c]) in out.tris.iter().enumerate() {
-        if vert_faces[a as usize].len() >= 3
-            && vert_faces[b as usize].len() >= 3
-            && vert_faces[c as usize].len() >= 3
-        {
+        if vert_faces[a as usize].len() >= 3 && vert_faces[b as usize].len() >= 3 && vert_faces[c as usize].len() >= 3 {
             out.tri_tags[ti] = bevel_tag.clone();
         }
     }
     out
 }
 
-fn apply_linear_pattern(
-    base: &MeshBuilder,
-    dir: [f64; 3],
-    count: usize,
-    spacing: f64,
-) -> MeshBuilder {
+fn apply_linear_pattern(base: &MeshBuilder, dir: [f64; 3], count: usize, spacing: f64) -> MeshBuilder {
     let d = norm3(dir);
     let mut out = base.clone();
     for k in 1..count {
@@ -1801,11 +1581,7 @@ fn apply_circular_pattern(
     out
 }
 
-fn apply_mirror(
-    base: &MeshBuilder,
-    plane_origin: [f64; 3],
-    plane_normal: [f64; 3],
-) -> MeshBuilder {
+fn apply_mirror(base: &MeshBuilder, plane_origin: [f64; 3], plane_normal: [f64; 3]) -> MeshBuilder {
     let n = norm3(plane_normal);
     let mut copy = base.clone();
     for v in &mut copy.verts {
@@ -1872,13 +1648,7 @@ impl BspNode {
         if polys.is_empty() {
             return None;
         }
-        let mut node = Self {
-            normal: polys[0].normal,
-            w: polys[0].w,
-            coplanar: Vec::new(),
-            front: None,
-            back: None,
-        };
+        let mut node = Self { normal: polys[0].normal, w: polys[0].w, coplanar: Vec::new(), front: None, back: None };
         node.build(polys, 0);
         Some(node)
     }
@@ -1955,31 +1725,18 @@ impl BspNode {
                     }
                     if (ti | tj) == SPANNING {
                         let denom = dot3(normal, sub3(vj, vi));
-                        let t = if denom.abs() > 1e-18 {
-                            ((w - dot3(normal, vi)) / denom).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
+                        let t =
+                            if denom.abs() > 1e-18 { ((w - dot3(normal, vi)) / denom).clamp(0.0, 1.0) } else { 0.5 };
                         let v_mid = add3(vi, scale3(sub3(vj, vi), t));
                         f_verts.push(v_mid);
                         b_verts.push(v_mid);
                     }
                 }
                 if f_verts.len() >= 3 {
-                    front.push(BspPoly {
-                        verts: f_verts,
-                        normal: poly.normal,
-                        w: poly.w,
-                        tag: poly.tag.clone(),
-                    });
+                    front.push(BspPoly { verts: f_verts, normal: poly.normal, w: poly.w, tag: poly.tag.clone() });
                 }
                 if b_verts.len() >= 3 {
-                    back.push(BspPoly {
-                        verts: b_verts,
-                        normal: poly.normal,
-                        w: poly.w,
-                        tag: poly.tag,
-                    });
+                    back.push(BspPoly { verts: b_verts, normal: poly.normal, w: poly.w, tag: poly.tag });
                 }
             }
             _ => {}
@@ -2042,15 +1799,7 @@ impl BspNode {
         let mut front = Vec::new();
         let mut back = Vec::new();
         for p in polys {
-            Self::split_poly(
-                self.normal,
-                self.w,
-                p,
-                &mut cf,
-                &mut cb,
-                &mut front,
-                &mut back,
-            );
+            Self::split_poly(self.normal, self.w, p, &mut cf, &mut cb, &mut front, &mut back);
         }
         self.coplanar.extend(cf);
         self.coplanar.extend(cb);
@@ -2074,13 +1823,8 @@ impl BspNode {
             match &mut self.back {
                 Some(b) => b.build(back, depth + 1),
                 None => {
-                    let mut n = BspNode {
-                        normal: back[0].normal,
-                        w: back[0].w,
-                        coplanar: Vec::new(),
-                        front: None,
-                        back: None,
-                    };
+                    let mut n =
+                        BspNode { normal: back[0].normal, w: back[0].w, coplanar: Vec::new(), front: None, back: None };
                     n.build(back, depth + 1);
                     self.back = Some(Box::new(n));
                 }
@@ -2092,16 +1836,8 @@ impl BspNode {
 fn mesh_to_bsp_polys(mb: &MeshBuilder) -> Vec<BspPoly> {
     let mut polys = Vec::with_capacity(mb.tris.len());
     for (ti, &[i0, i1, i2]) in mb.tris.iter().enumerate() {
-        let verts = vec![
-            mb.verts[i0 as usize],
-            mb.verts[i1 as usize],
-            mb.verts[i2 as usize],
-        ];
-        let tag = mb
-            .tri_tags
-            .get(ti)
-            .cloned()
-            .unwrap_or_else(|| CadEntityId::face(0, "surface"));
+        let verts = vec![mb.verts[i0 as usize], mb.verts[i1 as usize], mb.verts[i2 as usize]];
+        let tag = mb.tri_tags.get(ti).cloned().unwrap_or_else(|| CadEntityId::face(0, "surface"));
         if let Some(p) = BspPoly::from_verts(verts, tag) {
             polys.push(p);
         }
@@ -2243,10 +1979,7 @@ fn resample_loop_2d(pts: &[[f64; 2]], n_out: usize) -> Vec<[f64; 2]> {
 }
 
 /// Bridge CW holes into a CCW outer loop and triangulate via ear-clipping.
-pub(crate) fn triangulate_with_holes(
-    outer: &[[f64; 2]],
-    holes: &[&[[f64; 2]]],
-) -> (Vec<[f64; 2]>, Vec<[u32; 3]>) {
+pub(crate) fn triangulate_with_holes(outer: &[[f64; 2]], holes: &[&[[f64; 2]]]) -> (Vec<[f64; 2]>, Vec<[u32; 3]>) {
     let mut poly = outer.to_vec();
     if polygon_signed_area(&poly) < 0.0 {
         poly.reverse();
@@ -2264,9 +1997,7 @@ pub(crate) fn triangulate_with_holes(
             let (max_i, max_x) = hv
                 .iter()
                 .enumerate()
-                .fold((0usize, f64::NEG_INFINITY), |(bi, bx), (i, p)| {
-                    if p[0] > bx { (i, p[0]) } else { (bi, bx) }
-                });
+                .fold((0usize, f64::NEG_INFINITY), |(bi, bx), (i, p)| if p[0] > bx { (i, p[0]) } else { (bi, bx) });
             (max_x, max_i, hv)
         })
         .collect();
@@ -2369,11 +2100,7 @@ fn ear_clip_2d(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
                     best = i;
                 }
             }
-            tris.push([
-                indices[(best + m - 1) % m],
-                indices[best],
-                indices[(best + 1) % m],
-            ]);
+            tris.push([indices[(best + m - 1) % m], indices[best], indices[(best + 1) % m]]);
             indices.remove(best);
         }
     }
@@ -2413,11 +2140,7 @@ pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 pub(crate) fn len3(a: [f64; 3]) -> f64 {
@@ -2426,11 +2149,7 @@ pub(crate) fn len3(a: [f64; 3]) -> f64 {
 
 pub(crate) fn norm3(a: [f64; 3]) -> [f64; 3] {
     let l = len3(a);
-    if l > 1e-15 {
-        scale3(a, 1.0 / l)
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l > 1e-15 { scale3(a, 1.0 / l) } else { [0.0, 0.0, 1.0] }
 }
 
 pub(crate) fn ortho_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
@@ -2544,11 +2263,7 @@ mod tests {
             "Base",
             CadFeatureKind::PrimitiveBox {
                 center: [0.0, 0.0, 0.0],
-                size: [
-                    DimValue::Param("L".into()),
-                    DimValue::Value(0.10),
-                    DimValue::Value(0.02),
-                ],
+                size: [DimValue::Param("L".into()), DimValue::Value(0.10), DimValue::Value(0.02)],
                 op: FeatureOp::NewBody,
             },
         );

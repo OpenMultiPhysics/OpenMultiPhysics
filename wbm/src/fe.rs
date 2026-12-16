@@ -35,10 +35,20 @@ const J: C64 = C64 { re: 0.0, im: 1.0 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Primitive {
-    Box { min: [f64; 3], max: [f64; 3] },
+    Box {
+        min: [f64; 3],
+        max: [f64; 3],
+    },
     /// Circular cylinder with axis from `a` to `b`.
-    Cylinder { a: [f64; 3], b: [f64; 3], r: f64 },
-    Sphere { c: [f64; 3], r: f64 },
+    Cylinder {
+        a: [f64; 3],
+        b: [f64; 3],
+        r: f64,
+    },
+    Sphere {
+        c: [f64; 3],
+        r: f64,
+    },
 }
 
 impl Primitive {
@@ -223,7 +233,11 @@ impl SurfaceMesh {
             let mut it = line.split_whitespace();
             match it.next() {
                 Some("v") => {
-                    let c: Vec<f64> = it.take(3).map(|s| s.parse::<f64>()).collect::<Result<_, _>>().map_err(|e| format!("OBJ line {}: {e}", ln + 1))?;
+                    let c: Vec<f64> = it
+                        .take(3)
+                        .map(|s| s.parse::<f64>())
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| format!("OBJ line {}: {e}", ln + 1))?;
                     if c.len() < 3 {
                         return Err(format!("OBJ line {}: vertex needs 3 coordinates", ln + 1));
                     }
@@ -249,7 +263,8 @@ impl SurfaceMesh {
                     let mut idx = Vec::new();
                     for tok in it {
                         let first = tok.split('/').next().unwrap_or("");
-                        let i: i64 = first.parse().map_err(|_| format!("OBJ line {}: bad face index '{tok}'", ln + 1))?;
+                        let i: i64 =
+                            first.parse().map_err(|_| format!("OBJ line {}: bad face index '{tok}'", ln + 1))?;
                         let i = if i < 0 { m.verts.len() as i64 + i } else { i - 1 };
                         if i < 0 || i as usize >= m.verts.len() {
                             return Err(format!("OBJ line {}: face index out of range", ln + 1));
@@ -278,7 +293,8 @@ impl SurfaceMesh {
     /// Parse ASCII or binary STL; each `solid` becomes a shell and a patch.
     pub fn parse_stl(bytes: &[u8]) -> Result<SurfaceMesh, String> {
         let mut m = SurfaceMesh::default();
-        let is_ascii = bytes.starts_with(b"solid") && std::str::from_utf8(bytes).map(|s| s.contains("facet")).unwrap_or(false);
+        let is_ascii =
+            bytes.starts_with(b"solid") && std::str::from_utf8(bytes).map(|s| s.contains("facet")).unwrap_or(false);
         if is_ascii {
             let text = std::str::from_utf8(bytes).unwrap();
             let mut shell = Vec::new();
@@ -306,10 +322,9 @@ impl SurfaceMesh {
                         }
                         tri.clear();
                     }
-                    Some("endsolid")
-                        if !shell.is_empty() => {
-                            m.shells.push(std::mem::take(&mut shell));
-                        }
+                    Some("endsolid") if !shell.is_empty() => {
+                        m.shells.push(std::mem::take(&mut shell));
+                    }
                     _ => {}
                 }
             }
@@ -365,7 +380,8 @@ impl SurfaceMesh {
 
     fn shell_contains(&self, shell: &[usize], p: V3) -> bool {
         // ray parity test along a fixed, "generic" direction
-        let d = V3::new(0.5773502691896257, 0.5773502691896258, 0.577_350_269_189_626) + V3::new(1.3e-4, -2.1e-4, 0.7e-4);
+        let d =
+            V3::new(0.5773502691896257, 0.5773502691896258, 0.577_350_269_189_626) + V3::new(1.3e-4, -2.1e-4, 0.7e-4);
         let mut cnt = 0;
         for &t in shell {
             let [a, b, c] = self.tris[t];
@@ -627,7 +643,9 @@ impl FeMesh {
             if bb.min.get(a) > bb.max.get(a) {
                 break; // no solid at all
             }
-            if bb.min.get(a) < center.get(a) - half[a] + cell[a] * 0.99 || bb.max.get(a) > center.get(a) + half[a] - cell[a] * 0.99 {
+            if bb.min.get(a) < center.get(a) - half[a] + cell[a] * 0.99
+                || bb.max.get(a) > center.get(a) + half[a] - cell[a] * 0.99
+            {
                 return Err("the solid must fit inside the FE core box with at least one element of clearance".into());
             }
         }
@@ -655,7 +673,8 @@ impl FeMesh {
                     let i = id % n[0];
                     let j = (id / n[0]) % n[1];
                     let k = id / (n[0] * n[1]);
-                    let c = origin + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
+                    let c = origin
+                        + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
                     solid.contains(c)
                 })
                 .collect()
@@ -665,7 +684,8 @@ impl FeMesh {
                     let i = id % n[0];
                     let j = (id / n[0]) % n[1];
                     let k = id / (n[0] * n[1]);
-                    let c = origin + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
+                    let c = origin
+                        + V3::new((i as f64 + 0.5) * cell[0], (j as f64 + 0.5) * cell[1], (k as f64 + 0.5) * cell[2]);
                     solid.contains(c)
                 })
                 .collect()
@@ -849,7 +869,8 @@ impl FeMesh {
                 (((d.get(a) + self.half[a]) / self.cell[a]).floor() as isize).clamp(0, self.n[a] as isize - 1) as usize
             });
             let e = self.core_elem[idx[0] + self.n[0] * (idx[1] + self.n[1] * idx[2])]?;
-            let xi: [f64; 3] = std::array::from_fn(|a| 2.0 * ((d.get(a) + self.half[a]) / self.cell[a] - idx[a] as f64) - 1.0);
+            let xi: [f64; 3] =
+                std::array::from_fn(|a| 2.0 * ((d.get(a) + self.half[a]) / self.cell[a] - idx[a] as f64) - 1.0);
             return Some((e, xi));
         }
         // shell: radial projection onto the core box face
@@ -859,8 +880,10 @@ impl FeMesh {
         let sign = if rel[axis] < 0.0 { 0 } else { 1 };
         let face = 2 * axis + sign;
         let (ua, va) = face_axes(axis);
-        let iu = (((q.get(ua) + self.half[ua]) / self.cell[ua]).floor() as isize).clamp(0, self.n[ua] as isize - 1) as usize;
-        let iv = (((q.get(va) + self.half[va]) / self.cell[va]).floor() as isize).clamp(0, self.n[va] as isize - 1) as usize;
+        let iu =
+            (((q.get(ua) + self.half[ua]) / self.cell[ua]).floor() as isize).clamp(0, self.n[ua] as isize - 1) as usize;
+        let iv =
+            (((q.get(va) + self.half[va]) / self.cell[va]).floor() as isize).clamp(0, self.n[va] as isize - 1) as usize;
         let l = ((t * self.layers as f64).floor() as usize).min(self.layers - 1);
         let e = self.shell_elem[face][(iu * self.n[va] + iv) * self.layers + l];
         let xi = self.natural(e, x)?;
@@ -1051,7 +1074,12 @@ pub fn quad_points(nodes: &[V3], q: &[usize; 4], order: usize) -> Vec<(V3, V3, f
     let mut out = Vec::new();
     for (a, wa) in rule.0.iter().zip(&rule.1) {
         for (b, wb) in rule.0.iter().zip(&rule.1) {
-            let n = [0.25 * (1.0 - a) * (1.0 - b), 0.25 * (1.0 + a) * (1.0 - b), 0.25 * (1.0 + a) * (1.0 + b), 0.25 * (1.0 - a) * (1.0 + b)];
+            let n = [
+                0.25 * (1.0 - a) * (1.0 - b),
+                0.25 * (1.0 + a) * (1.0 - b),
+                0.25 * (1.0 + a) * (1.0 + b),
+                0.25 * (1.0 - a) * (1.0 + b),
+            ];
             let dna = [-0.25 * (1.0 - b), 0.25 * (1.0 - b), 0.25 * (1.0 + b), -0.25 * (1.0 + b)];
             let dnb = [-0.25 * (1.0 - a), -0.25 * (1.0 + a), 0.25 * (1.0 + a), 0.25 * (1.0 - a)];
             let mut p = V3::ZERO;
@@ -1096,8 +1124,17 @@ fn core_brick_km(cell: [f64; 3]) -> ([[f64; 8]; 8], [[f64; 8]; 8]) {
 /// Sign conventions follow the WB part: `Velocity::vn` is the wall velocity into the fluid
 /// (`∂p/∂n = jρω v_n` with `n` the outward normal of the fluid), `Impedance::z = p / v_n`
 /// with `v_n` into the wall (`∂p/∂n = −jρω p/Z`).
-pub fn assemble(mesh: &FeMesh, patch_bc: &[Bc], patch_vel: &[Option<[C64; 3]>], k: C64, rho: f64, omega: f64, zc: C64) -> FeSystem {
-    assemble_cancellable(mesh, patch_bc, patch_vel, k, rho, omega, zc, None).expect("FE assembly without cancellation flag")
+pub fn assemble(
+    mesh: &FeMesh,
+    patch_bc: &[Bc],
+    patch_vel: &[Option<[C64; 3]>],
+    k: C64,
+    rho: f64,
+    omega: f64,
+    zc: C64,
+) -> FeSystem {
+    assemble_cancellable(mesh, patch_bc, patch_vel, k, rho, omega, zc, None)
+        .expect("FE assembly without cancellation flag")
 }
 
 /// Cancellable variant of [`assemble`] that avoids storing intermediate element blocks and avoids
@@ -1151,10 +1188,8 @@ pub fn assemble_cancellable(
             let shell_off = triplets.len();
             triplets.resize(elem_trips, (0, 0, C64::new(0.0, 0.0)));
             let aborted = AtomicBool::new(false);
-            shell_elems
-                .par_chunks(128)
-                .zip(triplets[shell_off..elem_trips].par_chunks_mut(128 * 64))
-                .for_each(|(es, out)| {
+            shell_elems.par_chunks(128).zip(triplets[shell_off..elem_trips].par_chunks_mut(128 * 64)).for_each(
+                |(es, out)| {
                     if aborted.load(Ordering::Relaxed) || is_cancelled() {
                         aborted.store(true, Ordering::Relaxed);
                         return;
@@ -1169,7 +1204,8 @@ pub fn assemble_cancellable(
                             }
                         }
                     }
-                });
+                },
+            );
             if aborted.load(Ordering::Relaxed) {
                 return Err(CANCELLED.into());
             }

@@ -8,8 +8,8 @@
 //!   Ericson Voronoi minimum surface-to-surface clearance distance.
 
 use crate::brep::{
-    CadEntityId, CadFeatureKind, CadPart, EvaluatedSolid, add3, build_evaluated_solid, cross3,
-    dot3, len3, norm3, scale3, sub3,
+    CadEntityId, CadFeatureKind, CadPart, EvaluatedSolid, add3, build_evaluated_solid, cross3, dot3, len3, norm3,
+    scale3, sub3,
 };
 use crate::mates::{AssemblyJoint, JointKind};
 pub use crate::mates::{DetectedRelation, RelationKind, detect_assembly_relations};
@@ -77,11 +77,7 @@ impl Transform3D {
         let c1 = norm3([m[3], m[4], m[5]]);
         let c2 = norm3([m[6], m[7], m[8]]);
         // Column-major rotation matrix R = [c0 c1 c2].
-        let r = [
-            [c0[0], c1[0], c2[0]],
-            [c0[1], c1[1], c2[1]],
-            [c0[2], c1[2], c2[2]],
-        ];
+        let r = [[c0[0], c1[0], c2[0]], [c0[1], c1[1], c2[1]], [c0[2], c1[2], c2[2]]];
         let quat = mat3_to_quat(r);
         Self { pos: [m[9], m[10], m[11]], quat }
     }
@@ -106,20 +102,13 @@ impl Transform3D {
     }
 
     pub fn compose(&self, child: &Transform3D) -> Self {
-        Self {
-            pos: self.transform_point(child.pos),
-            quat: quat_mul(self.quat, child.quat),
-        }
+        Self { pos: self.transform_point(child.pos), quat: quat_mul(self.quat, child.quat) }
     }
 }
 
 fn quat_norm(q: [f64; 4]) -> [f64; 4] {
     let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if l > 1e-15 {
-        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
-    } else {
-        [1.0, 0.0, 0.0, 0.0]
-    }
+    if l > 1e-15 { [q[0] / l, q[1] / l, q[2] / l, q[3] / l] } else { [1.0, 0.0, 0.0, 0.0] }
 }
 
 fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
@@ -135,36 +124,16 @@ fn mat3_to_quat(r: [[f64; 3]; 3]) -> [f64; 4] {
     let tr = r[0][0] + r[1][1] + r[2][2];
     if tr > 0.0 {
         let s = (tr + 1.0).sqrt() * 2.0;
-        quat_norm([
-            0.25 * s,
-            (r[2][1] - r[1][2]) / s,
-            (r[0][2] - r[2][0]) / s,
-            (r[1][0] - r[0][1]) / s,
-        ])
+        quat_norm([0.25 * s, (r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s])
     } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
         let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
-        quat_norm([
-            (r[2][1] - r[1][2]) / s,
-            0.25 * s,
-            (r[0][1] + r[1][0]) / s,
-            (r[0][2] + r[2][0]) / s,
-        ])
+        quat_norm([(r[2][1] - r[1][2]) / s, 0.25 * s, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s])
     } else if r[1][1] > r[2][2] {
         let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
-        quat_norm([
-            (r[0][2] - r[2][0]) / s,
-            (r[0][1] + r[1][0]) / s,
-            0.25 * s,
-            (r[1][2] + r[2][1]) / s,
-        ])
+        quat_norm([(r[0][2] - r[2][0]) / s, (r[0][1] + r[1][0]) / s, 0.25 * s, (r[1][2] + r[2][1]) / s])
     } else {
         let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
-        quat_norm([
-            (r[1][0] - r[0][1]) / s,
-            (r[0][2] + r[2][0]) / s,
-            (r[1][2] + r[2][1]) / s,
-            0.25 * s,
-        ])
+        quat_norm([(r[1][0] - r[0][1]) / s, (r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, 0.25 * s])
     }
 }
 
@@ -249,39 +218,26 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
     let robot = if root.tag == "robot" {
         &root
     } else {
-        root.find_child("robot")
-            .ok_or_else(|| "URDF missing <robot> root element".to_string())?
+        root.find_child("robot").ok_or_else(|| "URDF missing <robot> root element".to_string())?
     };
 
-    let asm_name = robot
-        .attrs
-        .get("name")
-        .cloned()
-        .unwrap_or_else(|| "urdf_robot".into());
+    let asm_name = robot.attrs.get("name").cloned().unwrap_or_else(|| "urdf_robot".into());
     let mut asm = AssemblyAsset::new(asm_name);
 
     // Parse links.
     let mut link_names: Vec<String> = Vec::new();
     for link_node in robot.children_named("link") {
-        let lname = link_node
-            .attrs
-            .get("name")
-            .cloned()
-            .ok_or_else(|| "URDF <link> missing name attribute".to_string())?;
+        let lname =
+            link_node.attrs.get("name").cloned().ok_or_else(|| "URDF <link> missing name attribute".to_string())?;
         if lname == "world" {
             continue;
         }
         let mut part = CadPart::new(lname.clone(), lname.clone());
 
         // Prefer <collision> geometry, falling back to <visual>.
-        let geom_parent = link_node
-            .find_child("collision")
-            .or_else(|| link_node.find_child("visual"));
+        let geom_parent = link_node.find_child("collision").or_else(|| link_node.find_child("visual"));
         if let Some(gp) = geom_parent {
-            let geom_origin = gp
-                .find_child("origin")
-                .map(parse_urdf_origin)
-                .unwrap_or_else(Transform3D::identity);
+            let geom_origin = gp.find_child("origin").map(parse_urdf_origin).unwrap_or_else(Transform3D::identity);
             if let Some(geom) = gp.find_child("geometry") {
                 if let Some(bx) = geom.find_child("box") {
                     let sz = parse_vec3_attr(bx, "size").unwrap_or([0.1, 0.1, 0.1]);
@@ -368,16 +324,8 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
     let mut children_by_parent: HashMap<String, Vec<usize>> = HashMap::new();
 
     for jnode in robot.children_named("joint") {
-        let jname = jnode
-            .attrs
-            .get("name")
-            .cloned()
-            .ok_or_else(|| "URDF <joint> missing name".to_string())?;
-        let jtype = jnode
-            .attrs
-            .get("type")
-            .cloned()
-            .unwrap_or_else(|| "fixed".into());
+        let jname = jnode.attrs.get("name").cloned().ok_or_else(|| "URDF <joint> missing name".to_string())?;
+        let jtype = jnode.attrs.get("type").cloned().unwrap_or_else(|| "fixed".into());
         let parent = jnode
             .find_child("parent")
             .and_then(|n| n.attrs.get("link"))
@@ -388,15 +336,9 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
             .and_then(|n| n.attrs.get("link"))
             .cloned()
             .ok_or_else(|| format!("URDF joint '{jname}' missing <child link>"))?;
-        let origin = jnode
-            .find_child("origin")
-            .map(parse_urdf_origin)
-            .unwrap_or_else(Transform3D::identity);
-        let axis = jnode
-            .find_child("axis")
-            .and_then(|n| parse_vec3_attr(n, "xyz"))
-            .map(norm3)
-            .unwrap_or([1.0, 0.0, 0.0]);
+        let origin = jnode.find_child("origin").map(parse_urdf_origin).unwrap_or_else(Transform3D::identity);
+        let axis =
+            jnode.find_child("axis").and_then(|n| parse_vec3_attr(n, "xyz")).map(norm3).unwrap_or([1.0, 0.0, 0.0]);
         let limits = jnode.find_child("limit").and_then(|lim| {
             let lo = parse_f64_attr(lim, "lower");
             let hi = parse_f64_attr(lim, "upper");
@@ -464,10 +406,7 @@ pub fn import_urdf(xml: &str) -> Result<AssemblyAsset, String> {
                 return Err(format!("unsupported URDF joint type '{other}' on '{}'", rj.name));
             }
         };
-        let child_tf = world_tf
-            .get(&rj.child)
-            .copied()
-            .unwrap_or_else(Transform3D::identity);
+        let child_tf = world_tf.get(&rj.child).copied().unwrap_or_else(Transform3D::identity);
         let world_axis = child_tf.rotate_dir(rj.axis);
         let part_a = if rj.parent == "world" { None } else { Some(rj.parent.clone()) };
         let limits = if rj.jtype == "continuous" { None } else { rj.limits };
@@ -497,11 +436,7 @@ pub fn export_urdf(asm: &AssemblyAsset) -> String {
     s.push_str("<?xml version=\"1.0\"?>\n");
     s.push_str(&format!("<robot name=\"{}\">\n", xml_escape(&asm.name)));
 
-    let inst_tf: HashMap<&str, Transform3D> = asm
-        .instances
-        .iter()
-        .map(|i| (i.id.as_str(), i.transform))
-        .collect();
+    let inst_tf: HashMap<&str, Transform3D> = asm.instances.iter().map(|i| (i.id.as_str(), i.transform)).collect();
 
     for inst in &asm.instances {
         s.push_str(&format!("  <link name=\"{}\">\n", xml_escape(&inst.id)));
@@ -509,32 +444,24 @@ pub fn export_urdf(asm: &AssemblyAsset) -> String {
             if let Some(mp) = part.parameters.get("urdf_mass") {
                 s.push_str("    <inertial>\n");
                 s.push_str(&format!("      <mass value=\"{:.6}\"/>\n", mp.value));
-                s.push_str("      <inertia ixx=\"0.001\" ixy=\"0\" ixz=\"0\" iyy=\"0.001\" iyz=\"0\" izz=\"0.001\"/>\n");
+                s.push_str(
+                    "      <inertia ixx=\"0.001\" ixy=\"0\" ixz=\"0\" iyy=\"0.001\" iyz=\"0\" izz=\"0.001\"/>\n",
+                );
                 s.push_str("    </inertial>\n");
             }
             if let Some(feat) = part.features.first() {
-                let pmap: BTreeMap<String, f64> = part
-                    .parameters
-                    .iter()
-                    .map(|(k, pr)| (k.clone(), pr.value))
-                    .collect();
+                let pmap: BTreeMap<String, f64> = part.parameters.iter().map(|(k, pr)| (k.clone(), pr.value)).collect();
                 let geom_xml = match &feat.kind {
                     CadFeatureKind::PrimitiveBox { center, size, .. } => {
                         let sx = size[0].eval(&pmap).unwrap_or(0.1);
                         let sy = size[1].eval(&pmap).unwrap_or(0.1);
                         let sz = size[2].eval(&pmap).unwrap_or(0.1);
-                        Some((
-                            *center,
-                            format!("<box size=\"{sx:.6} {sy:.6} {sz:.6}\"/>"),
-                        ))
+                        Some((*center, format!("<box size=\"{sx:.6} {sy:.6} {sz:.6}\"/>")))
                     }
                     CadFeatureKind::PrimitiveCylinder { center, radius, height, .. } => {
                         let r = radius.eval(&pmap).unwrap_or(0.05);
                         let h = height.eval(&pmap).unwrap_or(0.1);
-                        Some((
-                            *center,
-                            format!("<cylinder radius=\"{r:.6}\" length=\"{h:.6}\"/>"),
-                        ))
+                        Some((*center, format!("<cylinder radius=\"{r:.6}\" length=\"{h:.6}\"/>")))
                     }
                     CadFeatureKind::PrimitiveSphere { center, radius, .. } => {
                         let r = radius.eval(&pmap).unwrap_or(0.05);
@@ -562,35 +489,28 @@ pub fn export_urdf(asm: &AssemblyAsset) -> String {
         let jtype = match &j.kind {
             JointKind::Fixed => "fixed",
             JointKind::Revolute => {
-                if j.limits.is_some() { "revolute" } else { "continuous" }
+                if j.limits.is_some() {
+                    "revolute"
+                } else {
+                    "continuous"
+                }
             }
             JointKind::Prismatic => "prismatic",
             JointKind::Planar => "planar",
-            JointKind::Generic6Dof { lock_t, lock_r }
-                if !lock_t.iter().any(|&b| b) && !lock_r.iter().any(|&b| b) =>
-            {
+            JointKind::Generic6Dof { lock_t, lock_r } if !lock_t.iter().any(|&b| b) && !lock_r.iter().any(|&b| b) => {
                 "floating"
             }
             _ => "fixed",
         };
         let parent_name = j.part_a.as_deref().unwrap_or("world");
-        let p_tf = j
-            .part_a
-            .as_deref()
-            .and_then(|id| inst_tf.get(id).copied())
-            .unwrap_or_else(Transform3D::identity);
-        let c_tf = inst_tf
-            .get(j.part_b.as_str())
-            .copied()
-            .unwrap_or_else(|| Transform3D::from_translation(j.frame_origin));
+        let p_tf = j.part_a.as_deref().and_then(|id| inst_tf.get(id).copied()).unwrap_or_else(Transform3D::identity);
+        let c_tf =
+            inst_tf.get(j.part_b.as_str()).copied().unwrap_or_else(|| Transform3D::from_translation(j.frame_origin));
         let rel = p_tf.inverse().compose(&c_tf);
         let rpy = rel.to_rpy();
         let local_axis = norm3(c_tf.inverse().rotate_dir(j.axis));
 
-        s.push_str(&format!(
-            "  <joint name=\"{}\" type=\"{jtype}\">\n",
-            xml_escape(&j.name)
-        ));
+        s.push_str(&format!("  <joint name=\"{}\" type=\"{jtype}\">\n", xml_escape(&j.name)));
         s.push_str(&format!("    <parent link=\"{}\"/>\n", xml_escape(parent_name)));
         s.push_str(&format!("    <child link=\"{}\"/>\n", xml_escape(&j.part_b)));
         s.push_str(&format!(
@@ -604,9 +524,7 @@ pub fn export_urdf(asm: &AssemblyAsset) -> String {
             ));
         }
         if let Some([lo, hi]) = j.limits {
-            s.push_str(&format!(
-                "    <limit lower=\"{lo:.6}\" upper=\"{hi:.6}\" effort=\"100\" velocity=\"10\"/>\n"
-            ));
+            s.push_str(&format!("    <limit lower=\"{lo:.6}\" upper=\"{hi:.6}\" effort=\"100\" velocity=\"10\"/>\n"));
         }
         s.push_str("  </joint>\n");
     }
@@ -627,22 +545,12 @@ fn parse_f64_attr(node: &XmlNode, key: &str) -> Option<f64> {
 
 fn parse_vec3_attr(node: &XmlNode, key: &str) -> Option<[f64; 3]> {
     let txt = node.attrs.get(key)?;
-    let vals: Vec<f64> = txt
-        .split_whitespace()
-        .filter_map(|s| s.parse::<f64>().ok())
-        .collect();
-    if vals.len() >= 3 {
-        Some([vals[0], vals[1], vals[2]])
-    } else {
-        None
-    }
+    let vals: Vec<f64> = txt.split_whitespace().filter_map(|s| s.parse::<f64>().ok()).collect();
+    if vals.len() >= 3 { Some([vals[0], vals[1], vals[2]]) } else { None }
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 // =========================================================================
@@ -654,17 +562,17 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
     let entries = read_zip_entries(bytes)?;
     let model_bytes = entries
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("3d/3dmodel.model") || name.to_ascii_lowercase().ends_with(".model"))
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case("3d/3dmodel.model") || name.to_ascii_lowercase().ends_with(".model")
+        })
         .map(|(_, data)| data)
         .ok_or_else(|| "3MF archive missing 3D/3dmodel.model".to_string())?;
-    let xml = std::str::from_utf8(model_bytes)
-        .map_err(|e| format!("3MF model XML is not valid UTF-8: {e}"))?;
+    let xml = std::str::from_utf8(model_bytes).map_err(|e| format!("3MF model XML is not valid UTF-8: {e}"))?;
     let root = parse_xml(xml)?;
     let model = if root.tag == "model" {
         &root
     } else {
-        root.find_child("model")
-            .ok_or_else(|| "3MF XML missing <model> element".to_string())?
+        root.find_child("model").ok_or_else(|| "3MF XML missing <model> element".to_string())?
     };
 
     // Unit scaling to SI meters (3MF default unit is millimeter).
@@ -683,16 +591,8 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
 
     if let Some(resources) = model.find_child("resources") {
         for obj in resources.children_named("object") {
-            let oid = obj
-                .attrs
-                .get("id")
-                .cloned()
-                .unwrap_or_else(|| format!("obj_{}", asm.parts.len() + 1));
-            let oname = obj
-                .attrs
-                .get("name")
-                .cloned()
-                .unwrap_or_else(|| format!("object_{oid}"));
+            let oid = obj.attrs.get("id").cloned().unwrap_or_else(|| format!("obj_{}", asm.parts.len() + 1));
+            let oname = obj.attrs.get("name").cloned().unwrap_or_else(|| format!("object_{oid}"));
 
             if let Some(mesh) = obj.find_child("mesh") {
                 let mut verts = Vec::new();
@@ -710,10 +610,7 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
                         let v1 = t.attrs.get("v1").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                         let v2 = t.attrs.get("v2").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                         let v3 = t.attrs.get("v3").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                        if (v1 as usize) < verts.len()
-                            && (v2 as usize) < verts.len()
-                            && (v3 as usize) < verts.len()
-                        {
+                        if (v1 as usize) < verts.len() && (v2 as usize) < verts.len() && (v3 as usize) < verts.len() {
                             tris.push([v1, v2, v3]);
                         }
                     }
@@ -722,12 +619,7 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
                 let mut part = CadPart::new(pid.clone(), oname);
                 part.add_feature(
                     "3mf_mesh",
-                    CadFeatureKind::ImportedMesh {
-                        verts,
-                        tris,
-                        tag: "3mf_surface".into(),
-                        face_ids: Vec::new(),
-                    },
+                    CadFeatureKind::ImportedMesh { verts, tris, tag: "3mf_surface".into(), face_ids: Vec::new() },
                 );
                 asm.parts.push(part);
                 obj_part_ids.insert(oid, pid);
@@ -743,10 +635,7 @@ pub fn import_3mf(bytes: &[u8]) -> Result<AssemblyAsset, String> {
                     .attrs
                     .get("transform")
                     .and_then(|s| {
-                        let nums: Vec<f64> = s
-                            .split_whitespace()
-                            .filter_map(|t| t.parse::<f64>().ok())
-                            .collect();
+                        let nums: Vec<f64> = s.split_whitespace().filter_map(|t| t.parse::<f64>().ok()).collect();
                         if nums.len() == 12 {
                             let mut arr = [0.0; 12];
                             arr.copy_from_slice(&nums);
@@ -813,12 +702,9 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
     let eocd_pos = eocd.ok_or_else(|| "invalid ZIP: missing EOCD signature".to_string())?;
     let entry_count = u16::from_le_bytes([bytes[eocd_pos + 10], bytes[eocd_pos + 11]]) as usize;
-    let cd_offset = u32::from_le_bytes([
-        bytes[eocd_pos + 16],
-        bytes[eocd_pos + 17],
-        bytes[eocd_pos + 18],
-        bytes[eocd_pos + 19],
-    ]) as usize;
+    let cd_offset =
+        u32::from_le_bytes([bytes[eocd_pos + 16], bytes[eocd_pos + 17], bytes[eocd_pos + 18], bytes[eocd_pos + 19]])
+            as usize;
 
     let mut pos = cd_offset;
     let mut out = Vec::with_capacity(entry_count);
@@ -828,21 +714,13 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             return Err("invalid ZIP central directory entry".into());
         }
         let method = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
-        let comp_size = u32::from_le_bytes([
-            bytes[pos + 20],
-            bytes[pos + 21],
-            bytes[pos + 22],
-            bytes[pos + 23],
-        ]) as usize;
+        let comp_size =
+            u32::from_le_bytes([bytes[pos + 20], bytes[pos + 21], bytes[pos + 22], bytes[pos + 23]]) as usize;
         let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
-        let local_off = u32::from_le_bytes([
-            bytes[pos + 42],
-            bytes[pos + 43],
-            bytes[pos + 44],
-            bytes[pos + 45],
-        ]) as usize;
+        let local_off =
+            u32::from_le_bytes([bytes[pos + 42], bytes[pos + 43], bytes[pos + 44], bytes[pos + 45]]) as usize;
 
         if pos + 46 + name_len > bytes.len() {
             return Err("truncated ZIP filename".into());
@@ -866,8 +744,7 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             8 => {
                 let mut dec = DeflateDecoder::new(raw);
                 let mut buf = Vec::new();
-                dec.read_to_end(&mut buf)
-                    .map_err(|e| format!("ZIP deflate error on '{name}': {e}"))?;
+                dec.read_to_end(&mut buf).map_err(|e| format!("ZIP deflate error on '{name}': {e}"))?;
                 buf
             }
             _ => return Err(format!("unsupported ZIP compression method {method} on '{name}'")),
@@ -928,10 +805,7 @@ fn import_stl_ascii(text: &str) -> Result<EvaluatedSolid, String> {
     for line in text.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("vertex") {
-            let nums: Vec<f64> = rest
-                .split_whitespace()
-                .filter_map(|w| w.parse::<f64>().ok())
-                .collect();
+            let nums: Vec<f64> = rest.split_whitespace().filter_map(|w| w.parse::<f64>().ok()).collect();
             if nums.len() >= 3 {
                 tri_buf.push([nums[0], nums[1], nums[2]]);
                 if tri_buf.len() == 3 {
@@ -1120,11 +994,7 @@ impl<'a> XmlParser<'a> {
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
         self.pos += 1;
-        Ok(raw
-            .replace("&quot;", "\"")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&"))
+        Ok(raw.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
     }
 
     fn parse_element(&mut self) -> Result<XmlNode, String> {
@@ -1184,8 +1054,7 @@ impl<'a> XmlParser<'a> {
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'<' {
                     self.pos += 1;
                 }
-                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|e| e.to_string())?;
+                let chunk = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
                 text.push_str(chunk);
             }
         }
@@ -1245,11 +1114,7 @@ pub fn measure_interference(
         if solid.verts.is_empty() || solid.tris.is_empty() {
             continue;
         }
-        let verts: Vec<[f64; 3]> = solid
-            .verts
-            .iter()
-            .map(|&v| inst.transform.transform_point(v))
-            .collect();
+        let verts: Vec<[f64; 3]> = solid.verts.iter().map(|&v| inst.transform.transform_point(v)).collect();
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
         for &v in &verts {
@@ -1266,16 +1131,8 @@ pub fn measure_interference(
                 let p1 = verts[i1 as usize];
                 let p2 = verts[i2 as usize];
                 (
-                    [
-                        p0[0].min(p1[0]).min(p2[0]),
-                        p0[1].min(p1[1]).min(p2[1]),
-                        p0[2].min(p1[2]).min(p2[2]),
-                    ],
-                    [
-                        p0[0].max(p1[0]).max(p2[0]),
-                        p0[1].max(p1[1]).max(p2[1]),
-                        p0[2].max(p1[2]).max(p2[2]),
-                    ],
+                    [p0[0].min(p1[0]).min(p2[0]), p0[1].min(p1[1]).min(p2[1]), p0[2].min(p1[2]).min(p2[2])],
+                    [p0[0].max(p1[0]).max(p2[0]), p0[1].max(p1[1]).max(p2[1]), p0[2].max(p1[2]).max(p2[2])],
                 )
             })
             .collect();
@@ -1301,19 +1158,11 @@ pub fn measure_interference(
 
             for (ta, &[a0, a1, a2]) in ma.tris.iter().enumerate() {
                 let ba = ma.tri_bboxes[ta];
-                let va = [
-                    ma.verts[a0 as usize],
-                    ma.verts[a1 as usize],
-                    ma.verts[a2 as usize],
-                ];
+                let va = [ma.verts[a0 as usize], ma.verts[a1 as usize], ma.verts[a2 as usize]];
                 for (tb, &[b0, b1, b2]) in mb.tris.iter().enumerate() {
                     let bb = mb.tri_bboxes[tb];
                     if aabb_overlap && aabb_intersects(ba, bb) {
-                        let vb = [
-                            mb.verts[b0 as usize],
-                            mb.verts[b1 as usize],
-                            mb.verts[b2 as usize],
-                        ];
+                        let vb = [mb.verts[b0 as usize], mb.verts[b1 as usize], mb.verts[b2 as usize]];
                         if let Some(cp) = moller_tri_tri_intersect(va, vb) {
                             hit_count += 1;
                             contact_sum = add3(contact_sum, cp);
@@ -1324,11 +1173,7 @@ pub fn measure_interference(
                     if hit_count == 0 {
                         let lb = aabb_distance(ba, bb);
                         if lb < min_dist {
-                            let vb = [
-                                mb.verts[b0 as usize],
-                                mb.verts[b1 as usize],
-                                mb.verts[b2 as usize],
-                            ];
+                            let vb = [mb.verts[b0 as usize], mb.verts[b1 as usize], mb.verts[b2 as usize]];
                             let (d, mid) = tri_tri_distance(va, vb);
                             if d < min_dist {
                                 min_dist = d;
@@ -1341,24 +1186,14 @@ pub fn measure_interference(
 
             let intersects = hit_count > 0;
             let (penetration_depth, overlap_volume_est, contact_point) = if intersects {
-                let ov_min = [
-                    ma.bbox.0[0].max(mb.bbox.0[0]),
-                    ma.bbox.0[1].max(mb.bbox.0[1]),
-                    ma.bbox.0[2].max(mb.bbox.0[2]),
-                ];
-                let ov_max = [
-                    ma.bbox.1[0].min(mb.bbox.1[0]),
-                    ma.bbox.1[1].min(mb.bbox.1[1]),
-                    ma.bbox.1[2].min(mb.bbox.1[2]),
-                ];
+                let ov_min =
+                    [ma.bbox.0[0].max(mb.bbox.0[0]), ma.bbox.0[1].max(mb.bbox.0[1]), ma.bbox.0[2].max(mb.bbox.0[2])];
+                let ov_max =
+                    [ma.bbox.1[0].min(mb.bbox.1[0]), ma.bbox.1[1].min(mb.bbox.1[1]), ma.bbox.1[2].min(mb.bbox.1[2])];
                 let dx = (ov_max[0] - ov_min[0]).max(0.0);
                 let dy = (ov_max[1] - ov_min[1]).max(0.0);
                 let dz = (ov_max[2] - ov_min[2]).max(0.0);
-                (
-                    dx.min(dy).min(dz),
-                    dx * dy * dz,
-                    scale3(contact_sum, 1.0 / (hit_count as f64)),
-                )
+                (dx.min(dy).min(dz), dx * dy * dz, scale3(contact_sum, 1.0 / (hit_count as f64)))
             } else {
                 (0.0, 0.0, closest_mid)
             };
@@ -1414,14 +1249,8 @@ pub fn moller_tri_tri_intersect(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> Option<
     }
     let n1 = scale3(n1, 1.0 / n1_len);
     let d1 = -dot3(n1, t1[0]);
-    let du = [
-        dot3(n1, t2[0]) + d1,
-        dot3(n1, t2[1]) + d1,
-        dot3(n1, t2[2]) + d1,
-    ];
-    if (du[0] > EPS && du[1] > EPS && du[2] > EPS)
-        || (du[0] < -EPS && du[1] < -EPS && du[2] < -EPS)
-    {
+    let du = [dot3(n1, t2[0]) + d1, dot3(n1, t2[1]) + d1, dot3(n1, t2[2]) + d1];
+    if (du[0] > EPS && du[1] > EPS && du[2] > EPS) || (du[0] < -EPS && du[1] < -EPS && du[2] < -EPS) {
         return None;
     }
 
@@ -1433,14 +1262,8 @@ pub fn moller_tri_tri_intersect(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> Option<
     }
     let n2 = scale3(n2, 1.0 / n2_len);
     let d2 = -dot3(n2, t2[0]);
-    let dv = [
-        dot3(n2, t1[0]) + d2,
-        dot3(n2, t1[1]) + d2,
-        dot3(n2, t1[2]) + d2,
-    ];
-    if (dv[0] > EPS && dv[1] > EPS && dv[2] > EPS)
-        || (dv[0] < -EPS && dv[1] < -EPS && dv[2] < -EPS)
-    {
+    let dv = [dot3(n2, t1[0]) + d2, dot3(n2, t1[1]) + d2, dot3(n2, t1[2]) + d2];
+    if (dv[0] > EPS && dv[1] > EPS && dv[2] > EPS) || (dv[0] < -EPS && dv[1] < -EPS && dv[2] < -EPS) {
         return None;
     }
 
@@ -1457,19 +1280,11 @@ pub fn moller_tri_tri_intersect(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> Option<
 
     let s1_a = dot3(p1_a, dir);
     let s1_b = dot3(p1_b, dir);
-    let (s1_lo, s1_hi, q1_lo, q1_hi) = if s1_a <= s1_b {
-        (s1_a, s1_b, p1_a, p1_b)
-    } else {
-        (s1_b, s1_a, p1_b, p1_a)
-    };
+    let (s1_lo, s1_hi, q1_lo, q1_hi) = if s1_a <= s1_b { (s1_a, s1_b, p1_a, p1_b) } else { (s1_b, s1_a, p1_b, p1_a) };
 
     let s2_a = dot3(p2_a, dir);
     let s2_b = dot3(p2_b, dir);
-    let (s2_lo, s2_hi, q2_lo, q2_hi) = if s2_a <= s2_b {
-        (s2_a, s2_b, p2_a, p2_b)
-    } else {
-        (s2_b, s2_a, p2_b, p2_a)
-    };
+    let (s2_lo, s2_hi, q2_lo, q2_hi) = if s2_a <= s2_b { (s2_a, s2_b, p2_a, p2_b) } else { (s2_b, s2_a, p2_b, p2_a) };
 
     if s1_hi < s2_lo - EPS || s2_hi < s1_lo - EPS {
         return None;
@@ -1544,9 +1359,7 @@ fn coplanar_tri_tri_overlap(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3], n: [f64; 3]) -
 }
 
 fn seg_seg_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
     let o1 = orient(a, b, c);
     let o2 = orient(a, b, d);
     let o3 = orient(c, d, a);
@@ -1646,12 +1459,7 @@ fn closest_pt_on_tri(p: [f64; 3], t: [[f64; 3]; 3]) -> [f64; 3] {
     add3(a, add3(scale3(ab, v), scale3(ac, w)))
 }
 
-fn closest_pts_seg_seg(
-    p1: [f64; 3],
-    q1: [f64; 3],
-    p2: [f64; 3],
-    q2: [f64; 3],
-) -> ([f64; 3], [f64; 3]) {
+fn closest_pts_seg_seg(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let d1 = sub3(q1, p1);
     let d2 = sub3(q2, p2);
     let r = sub3(p1, p2);
@@ -1670,11 +1478,7 @@ fn closest_pts_seg_seg(
         } else {
             let b = dot3(d1, d2);
             let denom = a * e - b * b;
-            let mut s = if denom.abs() > 1e-18 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let mut s = if denom.abs() > 1e-18 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
             let mut t = (b * s + f) / e;
             if t < 0.0 {
                 t = 0.0;

@@ -50,9 +50,7 @@ impl SizePreset {
             "small" | "sm" | "s" | "compact" => Ok(Self::Small),
             "" | "default" | "medium" | "med" | "std" | "standard" | "m" => Ok(Self::Default),
             "large" | "lg" | "l" | "heavy" => Ok(Self::Large),
-            other => Err(format!(
-                "unknown size preset '{other}'; valid presets: Small, Default, Large"
-            )),
+            other => Err(format!("unknown size preset '{other}'; valid presets: Small, Default, Large")),
         }
     }
 
@@ -248,10 +246,7 @@ impl SimReadyMetadata {
     /// Find a connection port by exact or case-insensitive name.
     pub fn port(&self, name: &str) -> Option<&ConnectionPort> {
         let q = name.trim();
-        self.ports
-            .iter()
-            .find(|p| p.name == q)
-            .or_else(|| self.ports.iter().find(|p| p.name.eq_ignore_ascii_case(q)))
+        self.ports.iter().find(|p| p.name == q).or_else(|| self.ports.iter().find(|p| p.name.eq_ignore_ascii_case(q)))
     }
 
     /// Return a copy of this metadata with all port frames transformed by `xf`.
@@ -295,8 +290,7 @@ pub fn material_density_kg_m3(material_id: Option<&str>) -> f64 {
     let key = raw.to_ascii_lowercase();
     match key.as_str() {
         "cast_iron" | "gray_cast_iron" | "ductile_iron" => 7200.0,
-        "steel_s355" | "steel" | "carbon_steel" | "tool_steel" | "alloy_steel"
-        | "structural_steel" => 7850.0,
+        "steel_s355" | "steel" | "carbon_steel" | "tool_steel" | "alloy_steel" | "structural_steel" => 7850.0,
         "steel_aisi304" | "stainless_steel" | "steel_304" | "steel_316" => 7930.0,
         "al_6061_t6" | "aluminum" | "aluminium" | "cast_aluminum" => 2700.0,
         "al_extrusion" | "al_hollow_frame" => 1150.0,
@@ -309,8 +303,7 @@ pub fn material_density_kg_m3(material_id: Option<&str>) -> f64 {
         "cu_c11000" | "copper" => 8960.0,
         "brass_c360" | "brass" => 8500.0,
         "granite" | "metrology_granite" => 2950.0,
-        "polycarbonate" | "pc_glazing" | "safety_glass" | "led_red" | "led_amber"
-        | "led_green" | "led_blue" => 1200.0,
+        "polycarbonate" | "pc_glazing" | "safety_glass" | "led_red" | "led_amber" | "led_green" | "led_blue" => 1200.0,
         "nbk7" | "bk7" | "soda_lime_glass" | "fused_silica" | "glass" => 2510.0,
         "safety_yellow" | "safety_orange" => 2700.0,
         "abs" | "nylon_66" | "peek" | "polymer" | "hdpe" | "belt_pvc" => 1150.0,
@@ -336,8 +329,12 @@ pub fn material_density_kg_m3(material_id: Option<&str>) -> f64 {
                 8500.0
             } else if key.contains("granite") {
                 2950.0
-            } else if key.contains("rubber") || key.contains("belt") || key.contains("poly")
-                || key.contains("glass") || key.contains("abs") || key.contains("nylon")
+            } else if key.contains("rubber")
+                || key.contains("belt")
+                || key.contains("poly")
+                || key.contains("glass")
+                || key.contains("abs")
+                || key.contains("nylon")
             {
                 1180.0
             } else if key.contains("enclosure") || key.contains("cabinet") {
@@ -354,10 +351,7 @@ pub fn material_density_kg_m3(material_id: Option<&str>) -> f64 {
 /// Checks evaluated polyhedral mass, center of mass, world bounding box, lowest Z contact plane,
 /// kinematic joint validity and travel-limit containment, and Möller triangle-triangle solid
 /// interference.
-pub fn verify_asset_physics_report(
-    asm: &AssemblyAsset,
-    meta: &SimReadyMetadata,
-) -> AssetPhysicsReport {
+pub fn verify_asset_physics_report(asm: &AssemblyAsset, meta: &SimReadyMetadata) -> AssetPhysicsReport {
     let mut notes: Vec<String> = Vec::new();
     let mut evaluated_solids: BTreeMap<String, EvaluatedSolid> = BTreeMap::new();
     let mut eval_failures = 0usize;
@@ -369,10 +363,7 @@ pub fn verify_asset_physics_report(
             }
             Err(err) => {
                 eval_failures += 1;
-                notes.push(format!(
-                    "Part '{}' evaluation failed ({err}); does not meet geometry criterion.",
-                    part.id
-                ));
+                notes.push(format!("Part '{}' evaluation failed ({err}); does not meet geometry criterion.", part.id));
             }
         }
     }
@@ -389,15 +380,10 @@ pub fn verify_asset_physics_report(
             continue;
         }
         let Some(solid) = evaluated_solids.get(&inst.part_id) else {
-            notes.push(format!(
-                "Instance '{}' references missing or unevaluated part '{}'.",
-                inst.id, inst.part_id
-            ));
+            notes.push(format!("Instance '{}' references missing or unevaluated part '{}'.", inst.id, inst.part_id));
             continue;
         };
-        let part_mat = asm
-            .part(&inst.part_id)
-            .and_then(|p| p.material_id.as_deref());
+        let part_mat = asm.part(&inst.part_id).and_then(|p| p.material_id.as_deref());
         let rho = material_density_kg_m3(inst.material_override.as_deref().or(part_mat));
         let mp = compute_mass_props(solid, rho);
         let mass = mp.mass.abs();
@@ -425,11 +411,7 @@ pub fn verify_asset_physics_report(
     }
 
     let com_m = if total_mass_kg > 1e-12 {
-        [
-            com_num[0] / total_mass_kg,
-            com_num[1] / total_mass_kg,
-            com_num[2] / total_mass_kg,
-        ]
+        [com_num[0] / total_mass_kg, com_num[1] / total_mass_kg, com_num[2] / total_mass_kg]
     } else {
         [0.0; 3]
     };
@@ -443,11 +425,7 @@ pub fn verify_asset_physics_report(
 
     // Joint validity and initial-pose limit containment check.
     let inst_ids: HashSet<&str> = asm.instances.iter().map(|i| i.id.as_str()).collect();
-    let exposed_map: BTreeMap<&str, f64> = asm
-        .exposed_params
-        .iter()
-        .map(|p| (p.name.as_str(), p.value))
-        .collect();
+    let exposed_map: BTreeMap<&str, f64> = asm.exposed_params.iter().map(|p| (p.name.as_str(), p.value)).collect();
     let joint_count = asm.joints.len();
     let mut joints_within_limits = 0usize;
 
@@ -455,25 +433,16 @@ pub fn verify_asset_physics_report(
         let mut ok = true;
         if !inst_ids.contains(j.part_b.as_str()) {
             ok = false;
-            notes.push(format!(
-                "Joint '{}' references unknown child instance '{}'.",
-                j.id, j.part_b
-            ));
+            notes.push(format!("Joint '{}' references unknown child instance '{}'.", j.id, j.part_b));
         }
         if let Some(ref pa) = j.part_a {
             if !inst_ids.contains(pa.as_str()) {
                 ok = false;
-                notes.push(format!(
-                    "Joint '{}' references unknown parent instance '{pa}'.",
-                    j.id
-                ));
+                notes.push(format!("Joint '{}' references unknown parent instance '{pa}'.", j.id));
             }
             if pa == &j.part_b {
                 ok = false;
-                notes.push(format!(
-                    "Joint '{}' connects instance '{}' to itself.",
-                    j.id, j.part_b
-                ));
+                notes.push(format!("Joint '{}' connects instance '{}' to itself.", j.id, j.part_b));
             }
         }
         let ax_len = (j.axis[0] * j.axis[0] + j.axis[1] * j.axis[1] + j.axis[2] * j.axis[2]).sqrt();
@@ -484,16 +453,9 @@ pub fn verify_asset_physics_report(
         if let Some([lo, hi]) = j.limits {
             if !lo.is_finite() || !hi.is_finite() || lo > hi {
                 ok = false;
-                notes.push(format!(
-                    "Joint '{}' has invalid travel limits [{lo:.4}, {hi:.4}].",
-                    j.id
-                ));
+                notes.push(format!("Joint '{}' has invalid travel limits [{lo:.4}, {hi:.4}].", j.id));
             } else {
-                let q0 = j
-                    .offset_param
-                    .as_deref()
-                    .and_then(|k| exposed_map.get(k).copied())
-                    .unwrap_or(0.0);
+                let q0 = j.offset_param.as_deref().and_then(|k| exposed_map.get(k).copied()).unwrap_or(0.0);
                 if q0 < lo - 1e-9 || q0 > hi + 1e-9 {
                     ok = false;
                     notes.push(format!(
@@ -531,10 +493,7 @@ pub fn verify_asset_physics_report(
         }
     }
     if interference_count > 8 {
-        notes.push(format!(
-            "... and {} additional volumetric interference pair(s).",
-            interference_count - 8
-        ));
+        notes.push(format!("... and {} additional volumetric interference pair(s).", interference_count - 8));
     }
     if flush_touch_count > 0 {
         notes.push(format!(
@@ -543,9 +502,8 @@ pub fn verify_asset_physics_report(
     }
 
     // Criterion verdicts (neutral wording per omp::attest guidelines).
-    let mass_ok = total_mass_kg.is_finite()
-        && total_mass_kg > 0.0
-        && (meta.target_mass_kg <= 1e-12 || mass_rel_err <= 0.35);
+    let mass_ok =
+        total_mass_kg.is_finite() && total_mass_kg > 0.0 && (meta.target_mass_kg <= 1e-12 || mass_rel_err <= 0.35);
     if mass_ok {
         notes.push(format!(
             "Mass budget meets criterion: evaluated {:.2} kg vs target {:.2} kg ({:.1}% relative diff).",
@@ -575,9 +533,7 @@ pub fn verify_asset_physics_report(
 
     let interference_ok = interference_count == 0;
     if interference_ok {
-        notes.push(
-            "Interference check meets criterion: 0 volumetric solid overlaps (> 0.1 mm).".into(),
-        );
+        notes.push("Interference check meets criterion: 0 volumetric solid overlaps (> 0.1 mm).".into());
     } else {
         notes.push(format!(
             "Interference check does not meet criterion: {interference_count} volumetric solid overlap(s) detected."
@@ -615,31 +571,19 @@ pub fn generate_hookup_markdown(meta: &SimReadyMetadata, report: &AssetPhysicsRe
         md,
         "- **PLC-Ready:** {}",
         if meta.plc_io.plc_ready {
-            format!(
-                "Yes ({} signals, nominal scan {:.1} ms)",
-                meta.plc_io.signals.len(),
-                meta.plc_io.scan_ms
-            )
+            format!("Yes ({} signals, nominal scan {:.1} ms)", meta.plc_io.signals.len(), meta.plc_io.scan_ms)
         } else {
             "No (passive / mechanical assembly)".into()
         }
     );
-    let _ = writeln!(
-        md,
-        "- **Target Mass Reference:** {:.2} kg ({})\n",
-        meta.target_mass_kg, meta.mass_source
-    );
+    let _ = writeln!(md, "- **Target Mass Reference:** {:.2} kg ({})\n", meta.target_mass_kg, meta.mass_source);
 
     // 1. Physics Verification Summary
     let _ = writeln!(md, "## 1. Automated Physics Verification Summary\n");
     let _ = writeln!(
         md,
         "- **Overall Criterion Status:** {}",
-        if report.meets_criteria {
-            "Meets criteria"
-        } else {
-            "Does not meet criteria"
-        }
+        if report.meets_criteria { "Meets criteria" } else { "Does not meet criteria" }
     );
     let _ = writeln!(
         md,
@@ -667,16 +611,9 @@ pub fn generate_hookup_markdown(meta: &SimReadyMetadata, report: &AssetPhysicsRe
         report.bbox_max_m[2] - report.bbox_min_m[2],
     );
     let _ = writeln!(md, "- **Lowest Z Plane:** `{:.4}` m", report.lowest_z_m);
-    let _ = writeln!(
-        md,
-        "- **Kinematic Joints Within Limits:** {}/{}",
-        report.joints_within_limits, report.joint_count
-    );
-    let _ = writeln!(
-        md,
-        "- **Volumetric Interferences (> 0.1 mm):** {}\n",
-        report.interference_count
-    );
+    let _ =
+        writeln!(md, "- **Kinematic Joints Within Limits:** {}/{}", report.joints_within_limits, report.joint_count);
+    let _ = writeln!(md, "- **Volumetric Interferences (> 0.1 mm):** {}\n", report.interference_count);
 
     if !report.notes.is_empty() {
         let _ = writeln!(md, "### Verification Notes\n");
@@ -707,10 +644,7 @@ pub fn generate_hookup_markdown(meta: &SimReadyMetadata, report: &AssetPhysicsRe
         let _ = writeln!(md, "| Port | Kind | Position [m] | Outward Normal | Up Vector | Mating Dia [m] |");
         let _ = writeln!(md, "|---|---|---|---|---|---:|");
         for p in &meta.ports {
-            let dia = p
-                .mating_diameter_m
-                .map(|d| format!("{d:.4}"))
-                .unwrap_or_else(|| "—".into());
+            let dia = p.mating_diameter_m.map(|d| format!("{d:.4}")).unwrap_or_else(|| "—".into());
             let _ = writeln!(
                 md,
                 "| `{}` | `{}` | `[{:.3}, {:.3}, {:.3}]` | `[{:.3}, {:.3}, {:.3}]` | `[{:.3}, {:.3}, {:.3}]` | {} |",
@@ -739,10 +673,7 @@ pub fn generate_hookup_markdown(meta: &SimReadyMetadata, report: &AssetPhysicsRe
     if meta.plc_io.signals.is_empty() {
         let _ = writeln!(md, "_No PLC I/O signals declared (passive mechanical asset)._\n");
     } else {
-        let _ = writeln!(
-            md,
-            "| Tag | Dir | Type | Unit | Default | OMP Binding | Description |"
-        );
+        let _ = writeln!(md, "| Tag | Dir | Type | Unit | Default | OMP Binding | Description |");
         let _ = writeln!(md, "|---|---|---|---|---:|---|---|");
         for s in &meta.plc_io.signals {
             let binding = if s.target_component.is_empty() {
@@ -771,11 +702,7 @@ pub fn generate_hookup_markdown(meta: &SimReadyMetadata, report: &AssetPhysicsRe
         let _ = writeln!(md, "| Instance | Mass [kg] | Share [%] |");
         let _ = writeln!(md, "|---|---:|---:|");
         for (id, m) in &report.body_masses_kg {
-            let pct = if report.total_mass_kg > 1e-12 {
-                100.0 * (*m / report.total_mass_kg)
-            } else {
-                0.0
-            };
+            let pct = if report.total_mass_kg > 1e-12 { 100.0 * (*m / report.total_mass_kg) } else { 0.0 };
             let _ = writeln!(md, "| `{id}` | {m:.3} | {pct:.1}% |");
         }
         let _ = writeln!(md);
@@ -787,9 +714,5 @@ pub fn generate_hookup_markdown(meta: &SimReadyMetadata, report: &AssetPhysicsRe
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if l > 1e-12 {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
 }

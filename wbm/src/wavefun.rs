@@ -29,14 +29,37 @@ pub struct CartFn {
 
 #[derive(Clone, Debug)]
 pub enum WaveSet {
-    Cartesian { dim3: bool, origin: V3, funcs: Vec<CartFn>, kmax: f64 },
-    Hankel2D { c: V3, r: f64, k: f64, nmax: usize, href: Vec<C64> },
-    SphHankel3D { c: V3, r: f64, k: f64, nmax: usize, href: Vec<C64>, norms: Vec<f64> },
+    Cartesian {
+        dim3: bool,
+        origin: V3,
+        funcs: Vec<CartFn>,
+        kmax: f64,
+    },
+    Hankel2D {
+        c: V3,
+        r: f64,
+        k: f64,
+        nmax: usize,
+        href: Vec<C64>,
+    },
+    SphHankel3D {
+        c: V3,
+        r: f64,
+        k: f64,
+        nmax: usize,
+        href: Vec<C64>,
+        norms: Vec<f64>,
+    },
     /// Subset of another set (e.g. the baffle-symmetric functions of a semi-unbounded
     /// subdomain, Bergen 2010, eq. 5.1/5.3).
-    Subset { inner: Box<WaveSet>, keep: Vec<usize> },
+    Subset {
+        inner: Box<WaveSet>,
+        keep: Vec<usize>,
+    },
     /// Placeholder for an FE region (its unknowns are nodal values, not wave functions).
-    Fe { nodes: usize },
+    Fe {
+        nodes: usize,
+    },
 }
 
 impl WaveSet {
@@ -392,7 +415,11 @@ mod tests {
             for i in 0..n {
                 let fd = (pp[i] - pm[i]) / (2.0 * h);
                 let scale = 1.0 + grad[i][a].norm() + phi[i].norm() * k.norm();
-                assert!((fd - grad[i][a]).norm() < 1e-5 * scale, "grad mismatch fn {i} axis {a}: fd={fd} an={}", grad[i][a]);
+                assert!(
+                    (fd - grad[i][a]).norm() < 1e-5 * scale,
+                    "grad mismatch fn {i} axis {a}: fd={fd} an={}",
+                    grad[i][a]
+                );
                 lap[i] += (pp[i] - 2.0 * phi[i] + pm[i]) / (h * h);
             }
         }

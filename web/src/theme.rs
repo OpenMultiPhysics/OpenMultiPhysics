@@ -194,20 +194,15 @@ pub fn picker(ui: &mut egui::Ui) {
         ThemePreference::Light => "Theme: Light",
         ThemePreference::Dark => "Theme: Dark",
     };
-    egui::ComboBox::from_id_salt("web_theme_picker")
-        .selected_text(label)
-        .width(104.0)
-        .show_ui(ui, |ui| {
-            for (pref, text) in [
-                (ThemePreference::System, "System"),
-                (ThemePreference::Light, "Light"),
-                (ThemePreference::Dark, "Dark"),
-            ] {
-                if ui.selectable_label(current == pref, text).clicked() {
-                    ui.ctx().set_theme(pref);
-                }
+    egui::ComboBox::from_id_salt("web_theme_picker").selected_text(label).width(104.0).show_ui(ui, |ui| {
+        for (pref, text) in
+            [(ThemePreference::System, "System"), (ThemePreference::Light, "Light"), (ThemePreference::Dark, "Dark")]
+        {
+            if ui.selectable_label(current == pref, text).clicked() {
+                ui.ctx().set_theme(pref);
             }
-        });
+        }
+    });
 }
 
 // ------------------------------------------------------------------ number formatting

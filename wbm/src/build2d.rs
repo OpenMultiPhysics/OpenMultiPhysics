@@ -233,7 +233,8 @@ pub fn auto_partition(region: &Region2) -> Result<Vec<Subdomain>, String> {
                 }
             }
         }
-        let (_, hi, mi, vi) = best.ok_or("could not connect an obstacle to the outer boundary (overlapping obstacles?)")?;
+        let (_, hi, mi, vi) =
+            best.ok_or("could not connect an obstacle to the outer boundary (overlapping obstacles?)")?;
         let h = holes.remove(hi);
         let mut newring = Vec::with_capacity(ring.len() + h.len() + 2);
         newring.extend_from_slice(&ring[..vi]);
@@ -515,11 +516,12 @@ fn hertel_mehlhorn(tris: Vec<Tri>, c: P2) -> Vec<Vec<RV>> {
         }
         for (&(ka, kb), &(pi, i)) in &edge_map {
             if let Some(&(qi, j)) = edge_map.get(&(kb, ka))
-                && pi < qi {
-                    let p = polys[pi].as_ref().unwrap();
-                    let len = dist(p[i].p, p[(i + 1) % p.len()].p);
-                    cands.push((len, pi, i, qi, j));
-                }
+                && pi < qi
+            {
+                let p = polys[pi].as_ref().unwrap();
+                let len = dist(p[i].p, p[(i + 1) % p.len()].p);
+                cands.push((len, pi, i, qi, j));
+            }
         }
         cands.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
@@ -640,7 +642,8 @@ mod tests {
         let a_holes = h1.signed_area().abs() + h2.signed_area().abs();
         assert!((area_of(&subs) - (PI - a_holes)).abs() < 1e-6);
         // L-shaped interior
-        let outer = Poly2::uniform(vec![[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]], Bc::Rigid);
+        let outer =
+            Poly2::uniform(vec![[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 2.0], [0.0, 2.0]], Bc::Rigid);
         let subs = auto_partition(&Region2 { outer: Some(outer), holes: vec![], circle: None }).unwrap();
         assert!((area_of(&subs) - 3.0).abs() < 1e-9);
         assert!(subs.len() <= 3, "{} pieces", subs.len());

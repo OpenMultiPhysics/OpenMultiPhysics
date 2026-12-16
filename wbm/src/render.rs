@@ -270,7 +270,14 @@ pub fn draw_line(img: &mut [u8], w: usize, h: usize, a: (f64, f64), b: (f64, f64
 }
 
 /// Render a 2D solution to an RGBA image with subdomain outlines.
-pub fn render_2d(sol: &Solution, view: [f64; 4], width: usize, q: Quantity, c: Component, outlines: bool) -> (Vec<u8>, usize, usize) {
+pub fn render_2d(
+    sol: &Solution,
+    view: [f64; 4],
+    width: usize,
+    q: Quantity,
+    c: Component,
+    outlines: bool,
+) -> (Vec<u8>, usize, usize) {
     let (x0, y0, x1, y1) = (view[0], view[1], view[2], view[3]);
     let height = ((y1 - y0) / (x1 - x0) * width as f64).round() as usize;
     let grid = FieldGrid::compute(sol, V3::xy(x0, y0), V3::xy(x1 - x0, 0.0), V3::xy(0.0, y1 - y0), width, height);
@@ -283,7 +290,8 @@ pub fn render_2d(sol: &Solution, view: [f64; 4], width: usize, q: Quantity, c: C
             for f in &sd.faces {
                 for strip in f.geom.outline() {
                     for w in strip.windows(2) {
-                        let col = if f.bc == crate::model::Bc::Interface { [255, 255, 255, 110] } else { [0, 0, 0, 255] };
+                        let col =
+                            if f.bc == crate::model::Bc::Interface { [255, 255, 255, 110] } else { [0, 0, 0, 255] };
                         draw_line(&mut img, width, height, map(w[0]), map(w[1]), col, 1.0);
                     }
                 }

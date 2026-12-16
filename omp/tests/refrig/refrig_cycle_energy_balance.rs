@@ -16,11 +16,37 @@ fn steady_cycle_closes_the_energy_balance() {
         "Compressor",
         0.0,
         0.0,
-        &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("disp", n(disp)), ("eta_is", n(eta_is)), ("f_loss", n(0.0)), ("eta_motor", n(1.0)), ("subcool", n(3.0)), ("rpm", f(FnSpec::Const { v: rpm }))],
+        &[
+            ("fluid", ch("R-134a (Tillner-Roth EOS)")),
+            ("disp", n(disp)),
+            ("eta_is", n(eta_is)),
+            ("f_loss", n(0.0)),
+            ("eta_motor", n(1.0)),
+            ("subcool", n(3.0)),
+            ("rpm", f(FnSpec::Const { v: rpm })),
+        ],
     );
-    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 308.15 }))]);
-    let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
-    let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(150.0)), ("flow", n(0.15)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 300.0 }))]);
+    let cond = b.add(
+        "ref_condenser",
+        "Condenser",
+        200.0,
+        0.0,
+        &[("ua", n(120.0)), ("flow", n(0.25)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 308.15 }))],
+    );
+    let valve = b.add(
+        "ref_valve",
+        "Valve",
+        400.0,
+        0.0,
+        &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))],
+    );
+    let evap = b.add(
+        "ref_evaporator",
+        "Evaporator",
+        200.0,
+        200.0,
+        &[("ua", n(150.0)), ("flow", n(0.15)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 300.0 }))],
+    );
     b.con(comp, "out", cond, "in");
     b.con(cond, "out", valve, "in");
     b.con(valve, "out", evap, "in");
@@ -35,10 +61,12 @@ fn steady_cycle_closes_the_energy_balance() {
     assert!(rel(qh, qc + pw) < 1e-4, "Q_cond {qh} W vs Q_evap + P {} W", qc + pw);
     // secondary streams
     let qcond = last(&r, "Condenser", "heat rejected");
-    let dt_cond = last(&r, "Condenser", "secondary outlet temperature") - last(&r, "Condenser", "secondary inlet temperature");
+    let dt_cond =
+        last(&r, "Condenser", "secondary outlet temperature") - last(&r, "Condenser", "secondary inlet temperature");
     assert!(rel(qcond, c_cond * dt_cond) < 1e-3, "condenser air {} W vs {qcond} W", c_cond * dt_cond);
     let qevap = last(&r, "Evaporator", "heat absorbed");
-    let dt_evap = last(&r, "Evaporator", "secondary inlet temperature") - last(&r, "Evaporator", "secondary outlet temperature");
+    let dt_evap =
+        last(&r, "Evaporator", "secondary inlet temperature") - last(&r, "Evaporator", "secondary outlet temperature");
     assert!(rel(qevap, c_evap * dt_evap) < 1e-3, "evaporator air {} W vs {qevap} W", c_evap * dt_evap);
     // compressor: positive displacement flow and isentropic-efficiency work, from the property table
     let fl = fluid("R-134a (Tillner-Roth EOS)").unwrap();
@@ -50,11 +78,19 @@ fn steady_cycle_closes_the_energy_balance() {
     assert!(rel(md, md_th) < 0.005, "ṁ {md} vs η_v·ρ·V_d·n {md_th} kg/s");
     assert!(rel(c("volumetric efficiency"), eta_v) < 1e-3);
     let h2s = fl.h_ps(pd, s1.s);
-    assert!(rel(pw, md * (h2s - h1) / eta_is) < 0.005, "shaft power {pw} vs ṁ(h2s − h1)/η_is {} W", md * (h2s - h1) / eta_is);
+    assert!(
+        rel(pw, md * (h2s - h1) / eta_is) < 0.005,
+        "shaft power {pw} vs ṁ(h2s − h1)/η_is {} W",
+        md * (h2s - h1) / eta_is
+    );
     // superheat and subcooling closures
     assert!((c("suction superheat") - 5.0).abs() < 0.05, "superheat {}", c("suction superheat"));
     let t3 = last(&r, "Valve", "inlet temperature");
-    assert!((last(&r, "Valve", "inlet subcooling") - 3.0).abs() < 0.05, "subcooling {}", last(&r, "Valve", "inlet subcooling"));
+    assert!(
+        (last(&r, "Valve", "inlet subcooling") - 3.0).abs() < 0.05,
+        "subcooling {}",
+        last(&r, "Valve", "inlet subcooling")
+    );
     let h3 = fl.h_pt(pd, t3);
     let cop_hand = (h1 - h3) * eta_is / (h2s - h1);
     let cop = c("COP cooling");

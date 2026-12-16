@@ -35,9 +35,23 @@ fn rigid_wall_limit_is_the_plain_duct() {
         let cx = Ctx { gas: g, w: 2.0 * PI * f, q_mean: 0.0 };
         let t = perf(Some(C::new(1.0e6, 0.0))).matrix(&cx).unwrap();
         let tp = duct(0.3).matrix(&cx).unwrap();
-        let scale = [t[0].norm(), t[3].norm(), t[1].norm() / (g.rho * g.c / (PI * 0.05 * 0.05 / 4.0)), t[2].norm() * (g.rho * g.c / (PI * 0.05 * 0.05 / 4.0))].iter().cloned().fold(0.0, f64::max);
+        let scale = [
+            t[0].norm(),
+            t[3].norm(),
+            t[1].norm() / (g.rho * g.c / (PI * 0.05 * 0.05 / 4.0)),
+            t[2].norm() * (g.rho * g.c / (PI * 0.05 * 0.05 / 4.0)),
+        ]
+        .iter()
+        .cloned()
+        .fold(0.0, f64::max);
         for i in 0..4 {
-            let sc = if i == 1 { g.rho * g.c / (PI * 0.05 * 0.05 / 4.0) } else if i == 2 { 1.0 / (g.rho * g.c / (PI * 0.05 * 0.05 / 4.0)) } else { 1.0 };
+            let sc = if i == 1 {
+                g.rho * g.c / (PI * 0.05 * 0.05 / 4.0)
+            } else if i == 2 {
+                1.0 / (g.rho * g.c / (PI * 0.05 * 0.05 / 4.0))
+            } else {
+                1.0
+            };
             assert!((t[i] - tp[i]).norm() / sc / scale < 1e-4, "{f} Hz, element {i}: {} vs {}", t[i], tp[i]);
         }
     }
@@ -46,7 +60,13 @@ fn rigid_wall_limit_is_the_plain_duct() {
 #[test]
 fn plate_impedance_model_is_passive() {
     let g = gas();
-    let m = Muffler { gas: g, mach_in: 0.0, elems: vec![duct(0.2), perf(None), duct(0.2)], source: Source::Anechoic, end: EndKind::Anechoic };
+    let m = Muffler {
+        gas: g,
+        mach_in: 0.0,
+        elems: vec![duct(0.2), perf(None), duct(0.2)],
+        source: Source::Anechoic,
+        end: EndKind::Anechoic,
+    };
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for i in 1..=300 {
         let f = 7.3 * i as f64;
@@ -76,11 +96,20 @@ fn reactive_wall_is_lossless_and_resistive_wall_is_not() {
         assert!((d_react - C::new(1.0, 0.0)).norm() < 1e-8, "{f} Hz: det (reactive) = {d_react}");
         assert!((e_react - 1.0).abs() < 1e-8, "{f} Hz: reactive wall |t|² + |r|² = {e_react}");
         let (e_res, d_res) = kept(C::new(2.0, 0.0), f);
-        assert!((d_res - C::new(1.0, 0.0)).norm() < 1e-8, "{f} Hz: a resistive wall is still reciprocal, det = {d_res}");
+        assert!(
+            (d_res - C::new(1.0, 0.0)).norm() < 1e-8,
+            "{f} Hz: a resistive wall is still reciprocal, det = {d_res}"
+        );
         assert!(e_res < 0.7, "{f} Hz: resistive wall |t|² + |r|² = {e_res} (absorbs)");
     }
     // resistive wall: passive and attenuating
-    let m = Muffler { gas: g, mach_in: 0.0, elems: vec![duct(0.2), perf(Some(C::new(2.0, 0.0))), duct(0.2)], source: Source::Anechoic, end: EndKind::Anechoic };
+    let m = Muffler {
+        gas: g,
+        mach_in: 0.0,
+        elems: vec![duct(0.2), perf(Some(C::new(2.0, 0.0))), duct(0.2)],
+        source: Source::Anechoic,
+        end: EndKind::Anechoic,
+    };
     let tl: Vec<f64> = (1..=100).map(|i| m.response(15.7 * i as f64).unwrap().tl).collect();
     assert!(tl.iter().all(|t| *t > -1e-6) && tl.iter().cloned().fold(0.0, f64::max) > 1.0);
 }

@@ -10,7 +10,22 @@ use crate::common::*;
 fn bst_plate_bending_stress() {
     let (a, h, e, nu, q) = (0.5f64, 0.002f64, 2.1e11f64, 0.3f64, 2.0f64);
     let mut bld = B::new("plate", "");
-    let sh = bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch("BST thin shell (triangle)")), ("size", n(0.02)), ("min_size", n(0.02)), ("t", n(h)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let sh = bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("BST thin shell (triangle)")),
+            ("size", n(0.02)),
+            ("min_size", n(0.02)),
+            ("t", n(h)),
+            ("E", n(e)),
+            ("nu", n(nu)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     let edges = ["x0", "x1", "y0", "y1"];
     let areas = vec![
         plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
@@ -21,7 +36,8 @@ fn bst_plate_bending_stress() {
     ];
     bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * a, 0.5 * a], size: [a, a], angle: 0.0 })], areas));
     for (k, edge) in edges.iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(!c.starts_with("cr")))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(!c.starts_with("cr")))).collect();
         let s = bld.add("fixed_support", &format!("Pin {edge}"), 100.0, 60.0 + 80.0 * k as f32, &prm);
         bld.con(s, "to", sh, edge);
     }

@@ -20,7 +20,12 @@ fn metric(r: &CaseResult, name: &str) -> f64 {
     r.metrics
         .iter()
         .find(|m| m.0 == "Air cavity" && m.1 == name)
-        .unwrap_or_else(|| panic!("metric {name} (have {:?})", r.metrics.iter().filter(|m| m.0 == "Air cavity").map(|m| m.1.clone()).collect::<Vec<_>>()))
+        .unwrap_or_else(|| {
+            panic!(
+                "metric {name} (have {:?})",
+                r.metrics.iter().filter(|m| m.0 == "Air cavity").map(|m| m.1.clone()).collect::<Vec<_>>()
+            )
+        })
         .2
 }
 
@@ -35,7 +40,8 @@ fn plate_backed_cavity_modes_match_the_closed_forms_and_dowell() {
     // in vacuo plate modes
     let (e, nu, rho, h, a, b): (f64, f64, f64, f64, f64, f64) = (7.0e10, 0.3, 2700.0, 0.001, 0.5, 0.4);
     let d = e * h.powi(3) / (12.0 * (1.0 - nu * nu));
-    let f_mn = |m: f64, n: f64| 0.5 * std::f64::consts::PI * (d / (rho * h)).sqrt() * ((m / a).powi(2) + (n / b).powi(2));
+    let f_mn =
+        |m: f64, n: f64| 0.5 * std::f64::consts::PI * (d / (rho * h)).sqrt() * ((m / a).powi(2) + (n / b).powi(2));
     let in_vacuo = [f_mn(1.0, 1.0), f_mn(2.0, 1.0), f_mn(1.0, 2.0), f_mn(2.0, 2.0), f_mn(3.0, 1.0)];
     for (k, f) in in_vacuo.iter().enumerate() {
         check(&format!("in vacuo f {}", k + 1), metric(&r, &format!("in vacuo f {}", k + 1)), *f, 0.012);
@@ -51,12 +57,31 @@ fn plate_backed_cavity_modes_match_the_closed_forms_and_dowell() {
     // rigid-wall cavity modes
     let c = 343.0;
     let f_ijk = |i: f64, j: f64, k: f64| 0.5 * c * ((i / 0.5).powi(2) + (j / 0.4).powi(2) + (k / 0.1).powi(2)).sqrt();
-    let cavity = [f_ijk(1.0, 0.0, 0.0), f_ijk(0.0, 1.0, 0.0), f_ijk(1.0, 1.0, 0.0), f_ijk(2.0, 0.0, 0.0), f_ijk(2.0, 1.0, 0.0), f_ijk(0.0, 2.0, 0.0), f_ijk(1.0, 2.0, 0.0), f_ijk(3.0, 0.0, 0.0), f_ijk(2.0, 2.0, 0.0)];
+    let cavity = [
+        f_ijk(1.0, 0.0, 0.0),
+        f_ijk(0.0, 1.0, 0.0),
+        f_ijk(1.0, 1.0, 0.0),
+        f_ijk(2.0, 0.0, 0.0),
+        f_ijk(2.0, 1.0, 0.0),
+        f_ijk(0.0, 2.0, 0.0),
+        f_ijk(1.0, 2.0, 0.0),
+        f_ijk(3.0, 0.0, 0.0),
+        f_ijk(2.0, 2.0, 0.0),
+    ];
     assert!(metric(&r, "cavity f 1 (rigid walls)").abs() < 1.0, "constant pressure mode at 0 Hz");
     for (k, f) in cavity.iter().enumerate() {
-        check(&format!("cavity f {} (rigid walls)", k + 2), metric(&r, &format!("cavity f {} (rigid walls)", k + 2)), *f, 0.005);
+        check(
+            &format!("cavity f {} (rigid walls)", k + 2),
+            metric(&r, &format!("cavity f {} (rigid walls)", k + 2)),
+            *f,
+            0.005,
+        );
     }
 
     assert!((metric(&r, "interface coverage") - 1.0).abs() < 1e-9, "the panel covers the whole cavity opening");
-    assert!(metric(&r, "power balance error (relative)").abs() < 1e-8, "power balance {}", metric(&r, "power balance error (relative)"));
+    assert!(
+        metric(&r, "power balance error (relative)").abs() < 1e-8,
+        "power balance {}",
+        metric(&r, "power balance error (relative)")
+    );
 }

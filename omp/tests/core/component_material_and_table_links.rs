@@ -97,7 +97,10 @@ fn linear_1d_table_link_gives_the_table_points() {
     let xs = vec![0.0, 1.0, 2.0, 4.0];
     let ys = vec![3.0, 5.0, 4.0, 10.0];
     let mut p = Project::default();
-    p.tables.push(TableAsset::new_1d("t_lin", "t", "s", xs.clone(), ys.clone(), "K", TableInterp::Linear, TableExtrap::Clamp).unwrap());
+    p.tables.push(
+        TableAsset::new_1d("t_lin", "t", "s", xs.clone(), ys.clone(), "K", TableInterp::Linear, TableExtrap::Clamp)
+            .unwrap(),
+    );
     let id = th_temperature(&mut p);
     p.comp_mut(id).unwrap().table_links.insert("T".into(), "t_lin".into());
 
@@ -148,7 +151,11 @@ fn unknown_or_non_1d_table_link_leaves_the_attribute_alone() {
     assert_eq!(r.comp(id).unwrap().params.get("T"), Some(&before), "missing table: attribute unchanged");
     p.comp_mut(id).unwrap().table_links.insert("T".into(), "map2d".into());
     let r = p.resolve_choice_params(0);
-    assert_eq!(r.comp(id).unwrap().params.get("T"), Some(&before), "2D table cannot drive a curve: attribute unchanged");
+    assert_eq!(
+        r.comp(id).unwrap().params.get("T"),
+        Some(&before),
+        "2D table cannot drive a curve: attribute unchanged"
+    );
 }
 
 #[test]
@@ -156,7 +163,10 @@ fn akima_table_link_is_resampled_and_matches_the_table_at_the_knots() {
     let xs: Vec<f64> = (0..=8).map(|k| k as f64).collect();
     let ys: Vec<f64> = xs.iter().map(|x| x.sin()).collect();
     let mut p = Project::default();
-    p.tables.push(TableAsset::new_1d("t_akima", "t", "s", xs.clone(), ys.clone(), "-", TableInterp::Akima, TableExtrap::Clamp).unwrap());
+    p.tables.push(
+        TableAsset::new_1d("t_akima", "t", "s", xs.clone(), ys.clone(), "-", TableInterp::Akima, TableExtrap::Clamp)
+            .unwrap(),
+    );
     let id = th_temperature(&mut p);
     p.comp_mut(id).unwrap().table_links.insert("T".into(), "t_akima".into());
 
@@ -165,7 +175,10 @@ fn akima_table_link_is_resampled_and_matches_the_table_at_the_knots() {
     assert!(pts.len() > xs.len(), "an Akima table is resampled, not copied: {} points", pts.len());
     assert!(pts.len() <= 513, "resampling is capped (512 intervals): {} points", pts.len());
     assert!(pts.windows(2).all(|w| w[1][0] > w[0][0]), "x must ascend strictly");
-    assert!((pts[0][0] - 0.0).abs() < 1e-12 && (pts[pts.len() - 1][0] - 8.0).abs() < 1e-12, "curve spans the table axis");
+    assert!(
+        (pts[0][0] - 0.0).abs() < 1e-12 && (pts[pts.len() - 1][0] - 8.0).abs() < 1e-12,
+        "curve spans the table axis"
+    );
 
     let t = p.table("t_akima").unwrap();
     // sample points are values of the table's own interpolation
@@ -190,9 +203,22 @@ fn akima_table_link_is_resampled_and_matches_the_table_at_the_knots() {
 fn pchip_table_link_keeps_its_shape_and_the_point_cap() {
     // 100 knots (cap case): monotone smoothed step 0 -> 1
     let xs: Vec<f64> = (0..100).map(|k| k as f64 * 0.1).collect();
-    let ys: Vec<f64> = xs.iter().map(|&x| if x < 4.0 { 0.0 } else if x < 6.0 { (x - 4.0) / 2.0 } else { 1.0 }).collect();
+    let ys: Vec<f64> = xs
+        .iter()
+        .map(|&x| {
+            if x < 4.0 {
+                0.0
+            } else if x < 6.0 {
+                (x - 4.0) / 2.0
+            } else {
+                1.0
+            }
+        })
+        .collect();
     let mut p = Project::default();
-    p.tables.push(TableAsset::new_1d("t_pchip", "t", "s", xs, ys, "-", TableInterp::MonotonicCubic, TableExtrap::Clamp).unwrap());
+    p.tables.push(
+        TableAsset::new_1d("t_pchip", "t", "s", xs, ys, "-", TableInterp::MonotonicCubic, TableExtrap::Clamp).unwrap(),
+    );
     let id = th_temperature(&mut p);
     p.comp_mut(id).unwrap().table_links.insert("T".into(), "t_pchip".into());
 
@@ -227,7 +253,19 @@ fn el_solenoid_lut_attribute_naming_a_2d_table_becomes_lut_json() {
         )
         .unwrap(),
     );
-    p.tables.push(TableAsset::new_1d("one_d", "t", "s", vec![0.0, 1.0], vec![0.0, 1.0], "", TableInterp::Linear, TableExtrap::Clamp).unwrap());
+    p.tables.push(
+        TableAsset::new_1d(
+            "one_d",
+            "t",
+            "s",
+            vec![0.0, 1.0],
+            vec![0.0, 1.0],
+            "",
+            TableInterp::Linear,
+            TableExtrap::Clamp,
+        )
+        .unwrap(),
+    );
     let id = p.add("el_solenoid", [0.0, 0.0]);
     p.set(id, "psi_lut", Value::Text("psi_tbl".into()));
     p.set(id, "force_lut", Value::Text("PSI_TBL".into()));
@@ -236,7 +274,9 @@ fn el_solenoid_lut_attribute_naming_a_2d_table_becomes_lut_json() {
     for key in ["psi_lut", "force_lut"] {
         let Some(Value::Text(s)) = r.comp(id).unwrap().params.get(key) else { panic!("{key} is not text") };
         let j: Json = serde_json::from_str(s).unwrap_or_else(|e| panic!("{key}: {e}: {s}"));
-        let nums = |k: &str| -> Vec<f64> { j[k].as_array().unwrap_or_else(|| panic!("{key}: no {k}")).iter().map(|v| v.as_f64().unwrap()).collect() };
+        let nums = |k: &str| -> Vec<f64> {
+            j[k].as_array().unwrap_or_else(|| panic!("{key}: no {k}")).iter().map(|v| v.as_f64().unwrap()).collect()
+        };
         assert_eq!(nums("i_grid"), i_grid, "{key}: i_grid is axis 0");
         assert_eq!(nums("x_grid"), x_grid, "{key}: x_grid is axis 1");
         assert_eq!(nums("vals"), vals, "{key}: vals are the row-major table values");
@@ -249,5 +289,8 @@ fn el_solenoid_lut_attribute_naming_a_2d_table_becomes_lut_json() {
     p.set(id, "force_lut", Value::Text("{\"i_grid\":[0],\"x_grid\":[0],\"vals\":[0]}".into()));
     let r = p.resolve_choice_params(0);
     assert_eq!(r.comp(id).unwrap().params.get("psi_lut"), Some(&Value::Text("one_d".into())));
-    assert_eq!(r.comp(id).unwrap().params.get("force_lut"), Some(&Value::Text("{\"i_grid\":[0],\"x_grid\":[0],\"vals\":[0]}".into())));
+    assert_eq!(
+        r.comp(id).unwrap().params.get("force_lut"),
+        Some(&Value::Text("{\"i_grid\":[0],\"x_grid\":[0],\"vals\":[0]}".into()))
+    );
 }

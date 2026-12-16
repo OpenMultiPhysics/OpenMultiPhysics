@@ -62,7 +62,14 @@ fn plate(model: Turbulence, tu: f64) -> Vec<(f64, f64, f64)> {
             _ => PatchBc::Symmetry,
         })
         .collect();
-    let set = Settings { rho: 1.0, mu: nu, turbulence: model, wall: WallTreatment::Automatic, alpha_u: 0.9, ..Settings::default() };
+    let set = Settings {
+        rho: 1.0,
+        mu: nu,
+        turbulence: model,
+        wall: WallTreatment::Automatic,
+        alpha_u: 0.9,
+        ..Settings::default()
+    };
     let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k, omega: w, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(4000, 1e-5, &mut |_, _| true);
     assert!(conv, "{model:?} (Tu={tu}): not converged after {it} iterations");
@@ -124,7 +131,10 @@ fn fvm_flat_plate_turbulent_cf() {
         );
         assert!((cf_geko / cf_sst - 1.0).abs() < 0.05, "GEKO {cf_geko} vs SST {cf_sst} at Re_x {re}");
         if re >= 3e6 {
-            assert!(rt_sst > 3500.0 && rt_geko > 3500.0, "unexpectedly small Re_θ at Re_x {re}: SST {rt_sst}, GEKO {rt_geko}");
+            assert!(
+                rt_sst > 3500.0 && rt_geko > 3500.0,
+                "unexpectedly small Re_θ at Re_x {re}: SST {rt_sst}, GEKO {rt_geko}"
+            );
             // k-ω SST matches Kármán–Schoenherr Cf(Re_θ) and Cf(Re_x) within ±5% (NASA TMR SST-2003 sits at ~0.00287 at Re_x = 3e6).
             // Default 6-parameter GEKO (C_SEP = 1.75, Menter, Matyushenko & Lechner 2020; Menter & Matyushenko 2025)
             // sits ~2% below SST on a ZPG flat plate; check GEKO against SST (< 5%, above) and against Kármán–Schoenherr within ±8%.
@@ -153,10 +163,19 @@ fn fvm_flat_plate_turbulent_cf() {
         let rel_ks = a_low / ks - 1.0;
         println!("Tu=1% Re_x {re:.0e}: Cf SST {a_low:.5} (Re_θ={rt_low:.0}, {rel_ks:+.3} vs KS, Tu=5% {a_tripped:.5})");
         if re <= 1.5e6 {
-            assert!(a_low < a_tripped, "expected delayed self-transition at Tu=1% to give lower Cf near leading edge (Re_x={re:.0e}): {a_low} vs {a_tripped}");
+            assert!(
+                a_low < a_tripped,
+                "expected delayed self-transition at Tu=1% to give lower Cf near leading edge (Re_x={re:.0e}): {a_low} vs {a_tripped}"
+            );
         } else {
-            assert!((a_low / a_tripped - 1.0).abs() < 0.02, "expected Tu=1% and Tu=5% to collapse in the fully developed turbulent region (Re_x={re:.0e}): {a_low} vs {a_tripped}");
+            assert!(
+                (a_low / a_tripped - 1.0).abs() < 0.02,
+                "expected Tu=1% and Tu=5% to collapse in the fully developed turbulent region (Re_x={re:.0e}): {a_low} vs {a_tripped}"
+            );
         }
-        assert!(rel_ks > -0.12 && rel_ks < 0.02, "Tu=1% SST Cf {a_low} at Re_x {re} vs Kármán–Schoenherr {ks} (rel {rel_ks:+.3})");
+        assert!(
+            rel_ks > -0.12 && rel_ks < 0.02,
+            "Tu=1% SST Cf {a_low} at Re_x {re} vs Kármán–Schoenherr {ks} (rel {rel_ks:+.3})"
+        );
     }
 }

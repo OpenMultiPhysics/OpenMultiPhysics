@@ -22,7 +22,12 @@ fn driveline_motor_rotor_and_stator_react_equally() {
     assert_rel_close(last(&r, "Spindle", "speed"), wr - ws, 1e-3, "motor speed is the relative speed");
     assert_rel_close(last(&r, "Spindle", "torque"), tq, 1e-3, "motor torque");
     // the other rotation axes and the translations stay at rest
-    for (body, axis) in [("Rotor", "angular velocity y"), ("Rotor", "angular velocity z"), ("Stator", "angular velocity y"), ("Stator", "angular velocity z")] {
+    for (body, axis) in [
+        ("Rotor", "angular velocity y"),
+        ("Rotor", "angular velocity z"),
+        ("Stator", "angular velocity y"),
+        ("Stator", "angular velocity z"),
+    ] {
         close(last(&r, body, axis), 0.0, 1e-6 * wr, &format!("{body} {axis}"));
     }
     // linear lane

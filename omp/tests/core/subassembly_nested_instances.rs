@@ -49,7 +49,13 @@ fn subassembly_nested_instances() {
 
     let r = run(&p, 0);
     // (path, R [ohm], C [F])
-    let caps = [("Branch 1/C", 1e3, 1e-6), ("Pair A/Branch 2/C", 2e3, 1e-6), ("Pair A/Branch 3/C", 2e3, 2e-6), ("Pair B/Branch 2/C", 4e3, 1e-6), ("Pair B/Branch 3/C", 0.5e3, 2e-6)];
+    let caps = [
+        ("Branch 1/C", 1e3, 1e-6),
+        ("Pair A/Branch 2/C", 2e3, 1e-6),
+        ("Pair A/Branch 3/C", 2e3, 2e-6),
+        ("Pair B/Branch 2/C", 4e3, 1e-6),
+        ("Pair B/Branch 3/C", 0.5e3, 2e-6),
+    ];
     for (path, res, cap) in caps {
         let tau = res * cap;
         let vc = channel(&r, path, "voltage");

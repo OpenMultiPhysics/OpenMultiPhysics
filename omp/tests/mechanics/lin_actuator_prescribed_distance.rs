@@ -31,7 +31,11 @@ fn lin_actuator_prescribed_distance() {
         if k > 0 {
             assert!((az[k] - a_exact).abs() < 0.02 * amp * w * w, "t = {t}: z̈ = {} vs {a_exact}", az[k]);
             let f_exact = -m * (g + a_exact);
-            assert!((fz[k] - f_exact).abs() < 0.02 * m * g, "t = {t}: actuator reaction {} N vs −m·(g + z̈) = {f_exact}", fz[k]);
+            assert!(
+                (fz[k] - f_exact).abs() < 0.02 * m * g,
+                "t = {t}: actuator reaction {} N vs −m·(g + z̈) = {f_exact}",
+                fz[k]
+            );
         }
         assert!(cv[k] < 1e-4, "t = {t}: constraint violation {} m", cv[k]);
         zmin = zmin.min(z[k]);

@@ -35,7 +35,11 @@ fn strong_coupling_matches_staggered_on_heavy_cylinder() {
     let decay = |r: &CaseResult, y: &[f64]| {
         let mean = y.iter().sum::<f64>() / y.len() as f64;
         let pk: Vec<(f64, f64)> = (1..y.len() - 1)
-            .filter(|&i| r.time[i] > 0.2 && (y[i] - mean).abs() >= (y[i - 1] - mean).abs() && (y[i] - mean).abs() >= (y[i + 1] - mean).abs())
+            .filter(|&i| {
+                r.time[i] > 0.2
+                    && (y[i] - mean).abs() >= (y[i - 1] - mean).abs()
+                    && (y[i] - mean).abs() >= (y[i + 1] - mean).abs()
+            })
             .map(|i| (r.time[i], (y[i] - mean).abs().ln()))
             .collect();
         let n = pk.len() as f64;
@@ -51,7 +55,11 @@ fn strong_coupling_matches_staggered_on_heavy_cylinder() {
     let m_tot = m_s * (2.0 * std::f64::consts::PI * 2.5f64).powi(2) / (w * w);
     let sigma = (m_tot - m_s) * p.study.dt * w * w / (2.0 * m_tot);
     assert!(s4 > 0.0 && s1 > s4, "decay rates: strong {s4} 1/s, staggered {s1} 1/s");
-    assert!(rel(s1 - s4, sigma) < 0.35, "staggered − strong decay rate {} 1/s, expected the one-step lag damping {sigma} 1/s", s1 - s4);
+    assert!(
+        rel(s1 - s4, sigma) < 0.35,
+        "staggered − strong decay rate {} 1/s, expected the one-step lag damping {sigma} 1/s",
+        s1 - s4
+    );
     // a heavy body converges in one or two sub-iterations
     let its = channel(&r4, "Channel", "coupling iterations");
     let mean_its = its.iter().skip(1).sum::<f64>() / (its.len() - 1) as f64;

@@ -134,7 +134,12 @@ fn fvm_choice_label_migration_direct_values() {
     let mut p = Project::default();
     let ids: Vec<u32> = (0..4).map(|i| p.add("mag_core", [100.0 * i as f32, 0.0])).collect();
     let old = ["Silicon steel M19", "M270-35A", "Ferrite N87", "Permendur 49"];
-    let new = ["Non-oriented electrical steel (M19-class)", "Non-oriented electrical steel (0.35 mm)", "MnZn power ferrite", "Fe-49Co-2V alloy"];
+    let new = [
+        "Non-oriented electrical steel (M19-class)",
+        "Non-oriented electrical steel (0.35 mm)",
+        "MnZn power ferrite",
+        "Fe-49Co-2V alloy",
+    ];
     for (id, o) in ids.iter().zip(old) {
         p.set(*id, "material", Value::Choice(o.into()));
     }

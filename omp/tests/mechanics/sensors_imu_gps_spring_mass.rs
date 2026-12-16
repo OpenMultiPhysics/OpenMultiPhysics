@@ -8,7 +8,9 @@ use crate::common::*;
 #[test]
 fn imu_and_gps_read_a_spring_mass_oscillator() {
     if omp::chrono::sensor_available() == 0 {
-        eprintln!("skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)");
+        eprintln!(
+            "skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)"
+        );
         return;
     }
     let p = demo_id("sens_imu_gps_spring_mass");
@@ -20,8 +22,17 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
         assert!((xi - x(*ti)).abs() < 5e-3, "cart x {xi} vs {} at t = {ti}", x(*ti));
     }
     // IMU: held samples with their time stamps
-    let (st, ax, ay, az) = (channel(&r, "IMU", "sample time"), channel(&r, "IMU", "acceleration x"), channel(&r, "IMU", "acceleration y"), channel(&r, "IMU", "acceleration z"));
-    let (wx, wy, wz) = (channel(&r, "IMU", "angular velocity x"), channel(&r, "IMU", "angular velocity y"), channel(&r, "IMU", "angular velocity z"));
+    let (st, ax, ay, az) = (
+        channel(&r, "IMU", "sample time"),
+        channel(&r, "IMU", "acceleration x"),
+        channel(&r, "IMU", "acceleration y"),
+        channel(&r, "IMU", "acceleration z"),
+    );
+    let (wx, wy, wz) = (
+        channel(&r, "IMU", "angular velocity x"),
+        channel(&r, "IMU", "angular velocity y"),
+        channel(&r, "IMU", "angular velocity z"),
+    );
     let mut n = 0;
     for i in 0..st.len() {
         if st[i] < 0.05 {
@@ -31,7 +42,13 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
         assert!((ax[i] + 25.0 * x(st[i])).abs() < 0.3, "a_x {} vs {} at t = {}", ax[i], -25.0 * x(st[i]), st[i]);
         assert!(ay[i].abs() < 1e-3, "a_y {}", ay[i]);
         assert!((az[i] - 9.81).abs() < 0.05, "a_z {} vs g", az[i]);
-        assert!(wx[i].abs() < 1e-4 && wy[i].abs() < 1e-4 && wz[i].abs() < 1e-4, "gyroscope {} {} {}", wx[i], wy[i], wz[i]);
+        assert!(
+            wx[i].abs() < 1e-4 && wy[i].abs() < 1e-4 && wz[i].abs() < 1e-4,
+            "gyroscope {} {} {}",
+            wx[i],
+            wy[i],
+            wz[i]
+        );
     }
     assert!(n > 100, "the IMU delivered only {n} samples");
     // GPS: east offset, north and up, longitude from the spherical conversion

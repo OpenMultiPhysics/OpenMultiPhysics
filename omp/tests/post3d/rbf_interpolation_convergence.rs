@@ -28,7 +28,9 @@ fn grid(n: usize) -> Vec<[f64; 3]> {
 }
 
 fn test_points() -> Vec<[f64; 3]> {
-    (0..300).map(|i| [0.03 + 0.94 * unit_hash(5, i, 0), 0.03 + 0.94 * unit_hash(5, i, 1), 0.03 + 0.94 * unit_hash(5, i, 2)]).collect()
+    (0..300)
+        .map(|i| [0.03 + 0.94 * unit_hash(5, i, 0), 0.03 + 0.94 * unit_hash(5, i, 1), 0.03 + 0.94 * unit_hash(5, i, 2)])
+        .collect()
 }
 
 #[test]
@@ -54,7 +56,8 @@ fn wendland_c2_converges_and_reproduces_data() {
 fn linear_field_at_scattered_points_is_exact_and_vectors_work() {
     let pts: Vec<[f64; 3]> = (0..120).map(|i| [unit_hash(9, i, 0), unit_hash(9, i, 1), unit_hash(9, i, 2)]).collect();
     let lin = |p: [f64; 3]| 1.0 + 2.0 * p[0] - p[1] + 3.0 * p[2];
-    let cols = vec![pts.iter().map(|p| lin(*p)).collect::<Vec<f64>>(), pts.iter().map(|p| p[0] * 2.0).collect::<Vec<f64>>()];
+    let cols =
+        vec![pts.iter().map(|p| lin(*p)).collect::<Vec<f64>>(), pts.iter().map(|p| p[0] * 2.0).collect::<Vec<f64>>()];
     for kernel in [Kernel::WendlandC2, Kernel::WendlandC4, Kernel::Polyharmonic] {
         let radius = if kernel.compact() { 0.6 } else { 1.0 };
         let rbf = RbfInterpolator::fit(&pts, &cols, kernel, radius, Poly::Linear).unwrap();

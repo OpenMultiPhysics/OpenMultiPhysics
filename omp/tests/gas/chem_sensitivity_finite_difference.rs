@@ -54,7 +54,10 @@ fn reaction_entries(text: &str) -> Vec<(String, bool)> {
         } else if in_reactions && let Some(rest) = line.strip_prefix("- equation:") {
             let eq = rest.split('#').next().unwrap_or("").trim().to_string();
             out.push((eq, false));
-        } else if in_reactions && line.trim_start().starts_with("rate-constant:") && let Some(last) = out.last_mut() {
+        } else if in_reactions
+            && line.trim_start().starts_with("rate-constant:")
+            && let Some(last) = out.last_mut()
+        {
             last.1 = true;
         }
     }
@@ -118,7 +121,11 @@ fn ignition_sensitivities_match_central_finite_differences_of_the_rate_constants
         (h.t[0], h.y[0][i_h2o])
     };
     let (t_base, y_base) = state(&gas);
-    assert!(t_base - T0 > 20.0, "at 0.88 of the ignition delay ({tau:.3e} s) the reactor has risen by {:.1} K only", t_base - T0);
+    assert!(
+        t_base - T0 > 20.0,
+        "at 0.88 of the ignition delay ({tau:.3e} s) the reactor has risen by {:.1} K only",
+        t_base - T0
+    );
 
     // reactions of largest |S_T| with a plain rate-constant entry and an equation that matches the file entry
     let mut chosen = Vec::new();
@@ -131,7 +138,11 @@ fn ignition_sensitivities_match_central_finite_differences_of_the_rate_constants
             break;
         }
     }
-    assert!(chosen.len() >= 2, "fewer than two plain reactions among the top sensitivities: {:?}", sens.top_temp_sensitivities(12));
+    assert!(
+        chosen.len() >= 2,
+        "fewer than two plain reactions among the top sensitivities: {:?}",
+        sens.top_temp_sensitivities(12)
+    );
 
     let tmp = std::env::temp_dir();
     let run_scaled = |rxn: usize, factor: f64, tag: &str| -> (f64, f64) {

@@ -90,24 +90,48 @@ fn thermal_fe_parallel_plates_radiation() {
             let (h1, h2) = (last(&r, "Plate1", "held temperature mean"), last(&r, "Plate2", "held temperature mean"));
             assert!((h1 - held1).abs() < 1e-6 && (h2 - held2).abs() < 1e-6, "{label}: held faces {h1} K, {h2} K");
             let flow = |c: &str| last(&r, c, "heat flow");
-            let (q_12, q_1e, q_2e) = (flow("Plates [bottom-top]"), flow("Plates [bottom-env]"), flow("Plates [top-env]"));
+            let (q_12, q_1e, q_2e) =
+                (flow("Plates [bottom-top]"), flow("Plates [bottom-env]"), flow("Plates [top-env]"));
             // radiosity solution at the measured face temperatures
             let q = radiosity(t1, t2, 293.15, 0.8, 0.5, f12);
             let (net1, net2) = (q_12 + q_1e, -q_12 + q_2e);
-            assert!((net1 - q[0]).abs() < 2e-3 * q_12.abs(), "{label}: plate 1 radiates {net1} W vs radiosity {} W", q[0]);
-            assert!((net2 - q[1]).abs() < 2e-3 * q_12.abs(), "{label}: plate 2 radiates {net2} W vs radiosity {} W", q[1]);
+            assert!(
+                (net1 - q[0]).abs() < 2e-3 * q_12.abs(),
+                "{label}: plate 1 radiates {net1} W vs radiosity {} W",
+                q[0]
+            );
+            assert!(
+                (net2 - q[1]).abs() < 2e-3 * q_12.abs(),
+                "{label}: plate 2 radiates {net2} W vs radiosity {} W",
+                q[1]
+            );
             // infinite plates
             let ideal = SIGMA * (t1.powi(4) - t2.powi(4)) / (1.0 / 0.8 + 1.0 / 0.5 - 1.0) * AREA;
             assert!(rel(q_12, ideal) < 0.01, "{label}: exchange {q_12} W vs infinite plates {ideal} W");
-            assert!(q_12 * (held1 - held2) > 0.0, "{label}: heat must flow from the hotter plate to the colder one ({q_12} W)");
+            assert!(
+                q_12 * (held1 - held2) > 0.0,
+                "{label}: heat must flow from the hotter plate to the colder one ({q_12} W)"
+            );
             // energy across the interface: conduction through each plate = radiation at its face
             let cond1 = KA_D * (h1 - t1);
             let cond2 = KA_D * (t2 - h2);
-            assert!((cond1 - net1).abs() < 5e-3 * q_12.abs(), "{label}: plate 1 conducts {cond1} W, its face radiates {net1} W");
-            assert!((cond2 + net2).abs() < 5e-3 * q_12.abs(), "{label}: plate 2 conducts {cond2} W, its face receives {} W", -net2);
+            assert!(
+                (cond1 - net1).abs() < 5e-3 * q_12.abs(),
+                "{label}: plate 1 conducts {cond1} W, its face radiates {net1} W"
+            );
+            assert!(
+                (cond2 + net2).abs() < 5e-3 * q_12.abs(),
+                "{label}: plate 2 conducts {cond2} W, its face receives {} W",
+                -net2
+            );
             q12_dt.push(q_12);
         }
-        assert!(rel(q12_dt[0], q12_dt[1]) < 1e-4, "case {case}: exchange {} W at dt = 4 s, {} W at dt = 1 s", q12_dt[0], q12_dt[1]);
+        assert!(
+            rel(q12_dt[0], q12_dt[1]) < 1e-4,
+            "case {case}: exchange {} W at dt = 4 s, {} W at dt = 1 s",
+            q12_dt[0],
+            q12_dt[1]
+        );
         q12.push(q12_dt[1]);
     }
     assert!(rel(q12[0], -q12[1]) < 1e-3, "mirrored exchange {} W vs {} W", q12[0], q12[1]);

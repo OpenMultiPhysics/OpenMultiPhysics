@@ -14,11 +14,18 @@ use crate::common::*;
 
 fn rack(tau: f64, j: f64, ms: f64, mass: f64, torque: f64) -> Project {
     let mut bld = B::new("rack and pinion from shafts", "");
-    let slide = bld.add("body", "Slide", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))]);
+    let slide = bld.add(
+        "body",
+        "Slide",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
     let pinion = bld.add("shaft", "Pinion", 100.0, 0.0, &[("inertia", n(j))]);
     let rack = bld.add("shaft", "Rack", 200.0, 0.0, &[("inertia", n(ms))]);
     let gear = bld.add("gear", "Gear", 150.0, 0.0, &[("ratio", n(tau))]);
-    let link = bld.add("shaft_body_trans", "Link", 250.0, 0.0, &[("axis", v3(1.0, 0.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
+    let link =
+        bld.add("shaft_body_trans", "Link", 250.0, 0.0, &[("axis", v3(1.0, 0.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let drive = bld.add("applied_torque", "Drive", 50.0, 0.0, &[("torque", f(FnSpec::Const { v: torque }))]);
     bld.add("energy_probe", "Energy", 0.0, 100.0, &[]);
     bld.con(gear, "in", pinion, "shaft");
@@ -53,7 +60,13 @@ fn shaft_body_trans_gear_ratio() {
     let p_in = torque * w;
     for k in 1..r.time.len() {
         let net = r1[k] * w1[k] + r2[k] * w2[k];
-        assert!(net.abs() < 1e-3 * p_in.max(1e-9), "t = {}: gear net power {net} W (R1·ω1 = {}, R2·ω2 = {})", r.time[k], r1[k] * w1[k], r2[k] * w2[k]);
+        assert!(
+            net.abs() < 1e-3 * p_in.max(1e-9),
+            "t = {}: gear net power {net} W (R1·ω1 = {}, R2·ω2 = {})",
+            r.time[k],
+            r1[k] * w1[k],
+            r2[k] * w2[k]
+        );
     }
 
     // work of the input torque = kinetic energy of body + shafts

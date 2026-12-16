@@ -15,7 +15,8 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -41,11 +42,16 @@ fn osc_holds_a_raised_two_link_arm_without_drift_and_the_arm_falls_without_it() 
     let (px, pz) = (channel(&r, "TcpProbe", "position x"), channel(&r, "TcpProbe", "position z"));
     close(px[0], tip.0, 2e-3, "start tip x");
     close(pz[0], tip.1, 2e-3, "start tip z");
-    let drift = (0..t.len()).map(|i| ((px[i] - px[0]).powi(2) + (pz[i] - pz[0]).powi(2)).sqrt()).fold(0.0_f64, f64::max);
+    let drift =
+        (0..t.len()).map(|i| ((px[i] - px[0]).powi(2) + (pz[i] - pz[0]).powi(2)).sqrt()).fold(0.0_f64, f64::max);
     assert!(drift < 1e-3, "tip drift {drift} m");
     for name in ["Shoulder", "Elbow"] {
         let q = channel(&r, name, "angle");
-        assert!(q.iter().all(|x| x.abs() < 2e-3), "{name} angle up to {}", q.iter().fold(0.0_f64, |a, b| a.max(b.abs())));
+        assert!(
+            q.iter().all(|x| x.abs() < 2e-3),
+            "{name} angle up to {}",
+            q.iter().fold(0.0_f64, |a, b| a.max(b.abs()))
+        );
     }
     // settled torques (mean of the last second)
     let tail: Vec<usize> = (0..t.len()).filter(|&i| t[i] >= 2.0).collect();
@@ -65,6 +71,7 @@ fn osc_holds_a_raised_two_link_arm_without_drift_and_the_arm_falls_without_it() 
     q.study.t_end = 0.5;
     let rf = run(&q, 0);
     let (fx, fz) = (channel(&rf, "TcpProbe", "position x"), channel(&rf, "TcpProbe", "position z"));
-    let moved = (0..fx.len()).map(|i| ((fx[i] - fx[0]).powi(2) + (fz[i] - fz[0]).powi(2)).sqrt()).fold(0.0_f64, f64::max);
+    let moved =
+        (0..fx.len()).map(|i| ((fx[i] - fx[0]).powi(2) + (fz[i] - fz[0]).powi(2)).sqrt()).fold(0.0_f64, f64::max);
     assert!(moved > 0.1, "the unpowered arm moved only {moved} m");
 }

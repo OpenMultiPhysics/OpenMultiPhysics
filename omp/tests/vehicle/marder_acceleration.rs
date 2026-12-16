@@ -25,9 +25,38 @@ fn marder_acceleration() {
         return;
     }
     let mut bld = B::new("Marder acceleration", "");
-    let v = bld.add("vehicle_tracked", "Marder", 300.0, 100.0, &[("model", ch("Marder")), ("engine", ch("Simple map")), ("transmission", ch("Automatic (simple map)")), ("brake", ch("Simple")), ("init_pos", v3(0.0, 0.0, 0.9))]);
-    let t = bld.add("vehicle_terrain", "Ground", 100.0, 250.0, &[("type", ch("Rigid box patch")), ("length", n(200.0)), ("width", n(40.0))]);
-    let d = bld.add("vehicle_driver", "Driver", 500.0, 250.0, &[("type", ch("Path follower")), ("path", ch("Straight line")), ("path_length", n(200.0)), ("speed", f(FnSpec::Const { v: 1000.0 }))]);
+    let v = bld.add(
+        "vehicle_tracked",
+        "Marder",
+        300.0,
+        100.0,
+        &[
+            ("model", ch("Marder")),
+            ("engine", ch("Simple map")),
+            ("transmission", ch("Automatic (simple map)")),
+            ("brake", ch("Simple")),
+            ("init_pos", v3(0.0, 0.0, 0.9)),
+        ],
+    );
+    let t = bld.add(
+        "vehicle_terrain",
+        "Ground",
+        100.0,
+        250.0,
+        &[("type", ch("Rigid box patch")), ("length", n(200.0)), ("width", n(40.0))],
+    );
+    let d = bld.add(
+        "vehicle_driver",
+        "Driver",
+        500.0,
+        250.0,
+        &[
+            ("type", ch("Path follower")),
+            ("path", ch("Straight line")),
+            ("path_length", n(200.0)),
+            ("speed", f(FnSpec::Const { v: 1000.0 })),
+        ],
+    );
     bld.con(t, "vehicle", v, "systems");
     bld.con(d, "vehicle", v, "systems");
     let mut p = bld.p;
@@ -50,8 +79,16 @@ fn marder_acceleration() {
     let p_eng_max = 2298.0 * (2195.0 * std::f64::consts::PI / 30.0); // peak map power at 2195 rpm (~528.2 kW)
     let a_max_low_rpm = (700.0 / (0.1708 * 0.275)) / m_chassis; // 700 N·m idle-ramp ceiling below 702 rpm
     assert!(0.5 * m_chassis * v3s * v3s < p_eng_max * 3.0, "kinetic energy at 3 s exceeds engine power bound");
-    assert!(v3s > 0.0 && v3s < a_max_low_rpm * 3.0, "v(3 s) = {v3s} m/s exceeds low-rpm tractive bound {}", a_max_low_rpm * 3.0);
-    assert!(dx > 0.0 && dx < 0.5 * a_max_low_rpm * 9.0, "dx = {dx} m exceeds low-rpm tractive bound {}", 0.5 * a_max_low_rpm * 9.0);
+    assert!(
+        v3s > 0.0 && v3s < a_max_low_rpm * 3.0,
+        "v(3 s) = {v3s} m/s exceeds low-rpm tractive bound {}",
+        a_max_low_rpm * 3.0
+    );
+    assert!(
+        dx > 0.0 && dx < 0.5 * a_max_low_rpm * 9.0,
+        "dx = {dx} m exceeds low-rpm tractive bound {}",
+        0.5 * a_max_low_rpm * 9.0
+    );
 
     // Regression guard (origin: Chrono::Vehicle Marder template baseline run on rigid ground, corroborated by the
     // lossless 1st-gear low-rpm tractive estimate a ≈ 0.406 m/s² over 2.71 s after the ~0.29 s drop from z = 0.9 m)
@@ -59,7 +96,8 @@ fn marder_acceleration() {
     assert!(rel(v3s, 1.10) < 0.12, "speed at 3 s {v3s} m/s vs regression-guard baseline 1.10 m/s");
     assert!(speed[at(3.0)] > speed[at(1.0)], "speed {} -> {}", speed[at(1.0)], speed[at(3.0)]);
     // kinematic consistency: displacement equals integral of forward speed
-    let dx_int: f64 = r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
+    let dx_int: f64 =
+        r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
     assert!(rel(dx, dx_int) < 0.03, "distance {dx} m vs integral of speed {dx_int} m");
     let drift = y.iter().fold(0.0f64, |m, v| m.max((v - y[0]).abs()));
     assert!(drift < 0.08, "lateral drift {drift} m");

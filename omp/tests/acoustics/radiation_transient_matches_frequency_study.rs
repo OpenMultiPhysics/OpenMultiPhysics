@@ -16,7 +16,13 @@ fn model(transient: bool) -> Project {
     let mut bld = B::new("radiator", "");
     let id = bld.add("body", "Box", 200.0, 100.0, &[("density", n(rho))]);
     bld.set_geom(id, box_asset("Box", [0.0; 3], [a, a, a], [0.0; 3]));
-    let shaker = bld.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, 10.0)), ("fn", f(FnSpec::Sine { amp: 1.0, freq: 200.0, phase: 0.0, offset: 0.0 }))]);
+    let shaker = bld.add(
+        "force",
+        "Shaker",
+        50.0,
+        100.0,
+        &[("dir", v3(0.0, 0.0, 10.0)), ("fn", f(FnSpec::Sine { amp: 1.0, freq: 200.0, phase: 0.0, offset: 0.0 }))],
+    );
     bld.con(shaker, "to", id, "frame");
     let ac = bld.add(
         "wbm_acoustics",
@@ -56,12 +62,23 @@ fn model(transient: bool) -> Project {
 fn transient_radiation_matches_the_frequency_study_at_the_forcing_frequency() {
     let rf = run(&model(false), 0);
     let rt = run(&model(true), 0);
-    let spl = |r: &CaseResult, mic: &str| r.spectra.iter().find(|s| s.name == format!("SPL at ({mic})")).unwrap_or_else(|| panic!("{:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>())).clone();
+    let spl = |r: &CaseResult, mic: &str| {
+        r.spectra
+            .iter()
+            .find(|s| s.name == format!("SPL at ({mic})"))
+            .unwrap_or_else(|| panic!("{:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>()))
+            .clone()
+    };
     for mic in ["0, 0, 1", "0.6, 0, 0.8"] {
         let (sf, st) = (spl(&rf, mic), spl(&rt, mic));
         assert_eq!(sf.freq.len(), 3, "three sweep lines");
         assert_eq!(st.freq.len(), 3, "three transient lines");
-        assert!((sf.freq[1] - 200.0).abs() < 1e-6 && (st.freq[1] - 200.0).abs() < 1e-6, "forcing line at 200 Hz: {:?} / {:?}", sf.freq, st.freq);
+        assert!(
+            (sf.freq[1] - 200.0).abs() < 1e-6 && (st.freq[1] - 200.0).abs() < 1e-6,
+            "forcing line at 200 Hz: {:?} / {:?}",
+            sf.freq,
+            st.freq
+        );
         let (x, y) = (sf.data[1], st.data[1]);
         assert!(x.is_finite() && y.is_finite() && x > 20.0, "mic ({mic}): frequency study {x} dB, transient {y} dB");
         assert!((x - y).abs() <= 0.5, "mic ({mic}): frequency study {x} dB vs transient study {y} dB at 200 Hz");

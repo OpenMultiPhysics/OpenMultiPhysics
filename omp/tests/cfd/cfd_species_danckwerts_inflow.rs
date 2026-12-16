@@ -71,11 +71,17 @@ fn species_inflow_face_supplies_the_convected_flux_only() {
     };
     let y_in = 2.8055e-4;
     let burned = mean("Channel", "H2 burned");
-    assert!(rel(burned, 4.133e-8) < 0.015, "H2 burned {burned} kg/s vs ṁ·Y_in·X = 4.133e-8 kg/s (Dirichlet inflow: 5.66e-8)");
+    assert!(
+        rel(burned, 4.133e-8) < 0.015,
+        "H2 burned {burned} kg/s vs ṁ·Y_in·X = 4.133e-8 kg/s (Dirichlet inflow: 5.66e-8)"
+    );
     let x = mean("Channel", "H2 conversion");
     assert!((x - 0.7919).abs() < 0.01, "conversion {x} vs Wehner–Wilhelm 0.7919");
     let x_mid = 1.0 - mean("Mid", "Y_H2") / y_in;
-    assert!((x_mid - 0.6532).abs() < 0.01, "mid-length conversion {x_mid} vs Wehner–Wilhelm 0.6532 (Dirichlet inflow: 0.53)");
+    assert!(
+        (x_mid - 0.6532).abs() < 0.01,
+        "mid-length conversion {x_mid} vs Wehner–Wilhelm 0.6532 (Dirichlet inflow: 0.53)"
+    );
     let x_exit = 1.0 - mean("Exit", "Y_H2") / y_in;
     assert!((x_exit - 0.7919).abs() < 0.01, "exit conversion {x_exit} vs Wehner–Wilhelm 0.7919");
     // mass: what leaves = what enters − what burns

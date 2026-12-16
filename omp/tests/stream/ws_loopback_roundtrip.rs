@@ -29,7 +29,9 @@ fn client(addr: std::net::SocketAddr, format: Format, stop: Arc<AtomicBool>) -> 
                     hello = Some(h);
                     let send = match format {
                         Format::Json => Ws::text(r#"{"type":"u","v":{"u":2.0}}"#),
-                        _ => Ws::binary(encode_binary(&Frame::indexed(Kind::Input, 1, 0.0, vec![0], vec![2.0])).unwrap()),
+                        _ => {
+                            Ws::binary(encode_binary(&Frame::indexed(Kind::Input, 1, 0.0, vec![0], vec![2.0])).unwrap())
+                        }
                     };
                     ws.send(send).map_err(|e| format!("send: {e}"))?;
                 }
@@ -63,7 +65,14 @@ fn websocket_clients_receive_frames_and_drive_inputs() {
         };
 
         let mut plant = Lag::new(0.05, 0.01);
-        let cfg = StreamConfig { rate_hz: 50.0, speed: 1.0, t_end: Some(8.0), max_wall_s: Some(8.0), format, ..Default::default() };
+        let cfg = StreamConfig {
+            rate_hz: 50.0,
+            speed: 1.0,
+            t_end: Some(8.0),
+            max_wall_s: Some(8.0),
+            format,
+            ..Default::default()
+        };
         let stats = run(&mut plant, &mut server, &cfg, None, &stop, &mut |l| eprintln!("{l}")).unwrap();
         server.close();
         let (hello, frames) = handle.join().unwrap().unwrap_or_else(|e| panic!("{format:?} client: {e}"));

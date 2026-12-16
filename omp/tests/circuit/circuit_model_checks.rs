@@ -10,7 +10,18 @@ fn errors(p: &Project) -> Vec<String> {
 #[test]
 fn circuit_model_checks() {
     // all circuit examples are valid
-    for id in ["el_rc_step", "el_rlc_step", "el_rlc_ac", "el_buck", "el_boost", "el_inverter_rl", "el_rectifier", "el_induction_vhz", "el_pmsm_foc", "el_dc_motor_arm"] {
+    for id in [
+        "el_rc_step",
+        "el_rlc_step",
+        "el_rlc_ac",
+        "el_buck",
+        "el_boost",
+        "el_inverter_rl",
+        "el_rectifier",
+        "el_induction_vhz",
+        "el_pmsm_foc",
+        "el_dc_motor_arm",
+    ] {
         assert!(errors(&demo_id(id)).is_empty(), "{id}: {:?}", errors(&demo_id(id)));
     }
     // no ground

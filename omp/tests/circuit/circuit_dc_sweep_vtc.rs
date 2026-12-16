@@ -71,11 +71,8 @@ fn dc_sweep_vtc_and_nested_iv_family() {
     pn.study.dc_sweep.secondary_values = vec![0.6, 1.0, 1.4, 1.8];
     let rn = run(&pn, 0);
 
-    let id_curves: Vec<&omp::run::Curve> = rn
-        .curves
-        .iter()
-        .filter(|c| c.comp == "M1" && c.name.starts_with("Ids"))
-        .collect();
+    let id_curves: Vec<&omp::run::Curve> =
+        rn.curves.iter().filter(|c| c.comp == "M1" && c.name.starts_with("Ids")).collect();
     assert_eq!(id_curves.len(), 4, "Expected 4 nested Ids curves, got {}", id_curves.len());
     for w in id_curves.windows(2) {
         let y_lo = *w[0].y.last().unwrap();

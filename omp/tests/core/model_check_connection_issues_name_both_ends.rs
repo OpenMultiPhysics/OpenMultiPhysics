@@ -13,7 +13,14 @@ fn model_check_connection_issues_name_both_ends() {
     p.rename(sh, "Flywheel");
     p.rename(body, "Arm");
     // such a connection cannot be made in the app; a hand-edited file can contain it
-    p.connections.push(Connection { a: InterfaceRef { comp: sh, interface: "shaft".into() }, b: InterfaceRef { comp: body, interface: "frame".into() }, pts: vec![], ends: None, auto_sides: false, free_segs: vec![] });
+    p.connections.push(Connection {
+        a: InterfaceRef { comp: sh, interface: "shaft".into() },
+        b: InterfaceRef { comp: body, interface: "frame".into() },
+        pts: vec![],
+        ends: None,
+        auto_sides: false,
+        free_segs: vec![],
+    });
     let t = validation_texts(&p);
     let m = t.iter().find(|m| m.contains("joins a")).unwrap_or_else(|| panic!("{t:?}"));
     assert!(m.contains("Flywheel.shaft — Arm.frame") && m.contains("shaft_body"), "{m}");

@@ -31,11 +31,39 @@ fn fe_radiation_exact() {
             exact += res / (k / l + 4.0 * SIGMA * exact.powi(3));
         }
         let mut bld = B::new("radiating bar", "");
-        let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("k", n(k)), ("rho", n(1000.0)), ("cp", n(100.0)), ("T0", n(t0))]);
-        bld.set_fe(bar, solid_box([0.0; 3], [l, side, side], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+        let bar = bld.add(
+            "fe_solid",
+            "Bar",
+            300.0,
+            100.0,
+            &[
+                ("physics", ch("Thermal (multiphysics)")),
+                ("element", ch("Hexa 8 (corotational)")),
+                ("size", n(0.01)),
+                ("min_size", n(0.01)),
+                ("k", n(k)),
+                ("rho", n(1000.0)),
+                ("cp", n(100.0)),
+                ("T0", n(t0)),
+            ],
+        );
+        bld.set_fe(
+            bar,
+            solid_box(
+                [0.0; 3],
+                [l, side, side],
+                vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            ),
+        );
         let tb = bld.add("temperature_bc", "Root", 100.0, 100.0, &[("T", f(FnSpec::Const { v: t0 }))]);
         bld.con(tb, "surface", bar, "x0");
-        let rad = bld.add("radiation_bc", "Radiation", 500.0, 100.0, &[("Tenv", f(FnSpec::Const { v: tenv })), ("emissivity", n(1.0))]);
+        let rad = bld.add(
+            "radiation_bc",
+            "Radiation",
+            500.0,
+            100.0,
+            &[("Tenv", f(FnSpec::Const { v: tenv })), ("emissivity", n(1.0))],
+        );
         bld.con(rad, "surface", bar, "x1");
         let mut p = bld.p;
         p.study.kind = StudyKind::Transient;
@@ -48,7 +76,9 @@ fn fe_radiation_exact() {
         let tl = last(&r, "Bar", "x1 temperature mean");
         let q = last(&r, "Radiation", "heat flow into part");
         let q_exact = k * side * side * (exact - t0) / l;
-        println!("T0 = {t0} K, T_env = {tenv} K: end temperature {tl:.4} K (exact {exact:.4} K), radiation heat flow {q:.4} W (exact {q_exact:.4} W)");
+        println!(
+            "T0 = {t0} K, T_env = {tenv} K: end temperature {tl:.4} K (exact {exact:.4} K), radiation heat flow {q:.4} W (exact {q_exact:.4} W)"
+        );
         if (tl - exact).abs() > 0.05 {
             fails.push(format!("T0 = {t0} K, T_env = {tenv} K: end temperature {tl} K vs {exact} K"));
         }

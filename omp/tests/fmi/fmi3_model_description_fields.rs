@@ -35,13 +35,26 @@ fn fmi3_model_description_uses_float64_start_children_and_output_references() {
     assert_eq!(time_var.attribute("causality"), Some("independent"));
     let heater_in = find("Heater | P");
     assert_eq!(heater_in.tag_name().name(), "Float64");
-    assert_eq!((heater_in.attribute("causality"), heater_in.attribute("start"), heater_in.attribute("unit")), (Some("input"), Some("0"), Some("W")));
+    assert_eq!(
+        (heater_in.attribute("causality"), heater_in.attribute("start"), heater_in.attribute("unit")),
+        (Some("input"), Some("0"), Some("W"))
+    );
     let fid = find("fidelity");
     assert_eq!(fid.tag_name().name(), "String");
-    assert_eq!(fid.children().find(|n| n.has_tag_name("Start")).expect("<Start value>").attribute("value"), Some("default"));
+    assert_eq!(
+        fid.children().find(|n| n.has_tag_name("Start")).expect("<Start value>").attribute("value"),
+        Some("default")
+    );
     assert!(fid.attribute("start").is_none(), "a String's start is a child element in FMI 3");
 
-    let out_refs: Vec<u32> = root.children().find(|n| n.has_tag_name("ModelStructure")).unwrap().children().filter(|n| n.has_tag_name("Output")).map(|n| n.attribute("valueReference").unwrap().parse().unwrap()).collect();
+    let out_refs: Vec<u32> = root
+        .children()
+        .find(|n| n.has_tag_name("ModelStructure"))
+        .unwrap()
+        .children()
+        .filter(|n| n.has_tag_name("Output"))
+        .map(|n| n.attribute("valueReference").unwrap().parse().unwrap())
+        .collect();
     let expected: Vec<u32> = spec.outputs.iter().map(|o| o.vr).collect();
     assert_eq!(out_refs, expected);
 }

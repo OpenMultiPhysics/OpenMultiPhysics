@@ -17,9 +17,35 @@ fn relative_probe_spinning_point() {
     let (xa0, va) = ([0.0, 0.0, 0.0], [0.4, 0.0, 0.2]);
     let (xb0, vb) = ([2.0, 1.0, 0.5], [-0.3, 0.2, 0.1]);
     let mut bld = B::new("relative probe", "");
-    let a = bld.add("body", "A", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, 0.1)), ("pos", v3(xa0[0], xa0[1], xa0[2])), ("vel", v3(va[0], va[1], va[2])), ("angvel", v3(0.0, 0.0, w))]);
-    let b = bld.add("body", "B", 100.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, 0.1)), ("pos", v3(xb0[0], xb0[1], xb0[2])), ("vel", v3(vb[0], vb[1], vb[2]))]);
-    let probe = bld.add("relative_probe", "Rel", 50.0, 100.0, &[("pa", v3(ra, 0.0, 0.0)), ("pb", v3(pb[0], pb[1], pb[2]))]);
+    let a = bld.add(
+        "body",
+        "A",
+        0.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(1.0)),
+            ("inertia", v3(0.1, 0.1, 0.1)),
+            ("pos", v3(xa0[0], xa0[1], xa0[2])),
+            ("vel", v3(va[0], va[1], va[2])),
+            ("angvel", v3(0.0, 0.0, w)),
+        ],
+    );
+    let b = bld.add(
+        "body",
+        "B",
+        100.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(1.0)),
+            ("inertia", v3(0.1, 0.1, 0.1)),
+            ("pos", v3(xb0[0], xb0[1], xb0[2])),
+            ("vel", v3(vb[0], vb[1], vb[2])),
+        ],
+    );
+    let probe =
+        bld.add("relative_probe", "Rel", 50.0, 100.0, &[("pa", v3(ra, 0.0, 0.0)), ("pb", v3(pb[0], pb[1], pb[2]))]);
     bld.con(probe, "A", a, "frame");
     bld.con(probe, "B", b, "frame");
     let mut p = bld.p;
@@ -42,10 +68,20 @@ fn relative_probe_spinning_point() {
         let rel_v = [vb[0] - vp[0], vb[1] - vp[1], vb[2] - vp[2]];
         let d = (rel_x[0] * rel_x[0] + rel_x[1] * rel_x[1] + rel_x[2] * rel_x[2]).sqrt();
         let dd = (rel_x[0] * rel_v[0] + rel_x[1] * rel_v[1] + rel_x[2] * rel_v[2]) / d;
-        for (name, got, exact) in [("relative position x", px[k], rel_x[0]), ("relative position y", py[k], rel_x[1]), ("relative position z", pz[k], rel_x[2]), ("distance", dist[k], d)] {
+        for (name, got, exact) in [
+            ("relative position x", px[k], rel_x[0]),
+            ("relative position y", py[k], rel_x[1]),
+            ("relative position z", pz[k], rel_x[2]),
+            ("distance", dist[k], d),
+        ] {
             assert!((got - exact).abs() < 1e-4, "t = {t}: {name} = {got} vs {exact}");
         }
-        for (name, got, exact) in [("relative velocity x", vx[k], rel_v[0]), ("relative velocity y", vy[k], rel_v[1]), ("relative velocity z", vz[k], rel_v[2]), ("distance rate", rate[k], dd)] {
+        for (name, got, exact) in [
+            ("relative velocity x", vx[k], rel_v[0]),
+            ("relative velocity y", vy[k], rel_v[1]),
+            ("relative velocity z", vz[k], rel_v[2]),
+            ("distance rate", rate[k], dd),
+        ] {
             assert!((got - exact).abs() < 1e-4, "t = {t}: {name} = {got} vs {exact}");
         }
     }

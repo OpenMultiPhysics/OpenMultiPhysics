@@ -50,7 +50,13 @@ fn spring_balances_field_force_on_armature() {
     assert!(o.fy < -5.0, "armature must be attracted toward the core: F_y = {} N", o.fy);
     assert!((K * o.x - o.fy).abs() < 1e-4 * o.fy.abs(), "spring k x = {} N vs field force {} N", K * o.x, o.fy);
     let f_gap = -(o.bl * o.bl + o.br * o.br) * A_G / (2.0 * MU0);
-    assert!(rel(o.fy, f_gap) < 0.18, "F_y = {} N vs gap-field estimate {f_gap} N (B_l = {}, B_r = {})", o.fy, o.bl, o.br);
+    assert!(
+        rel(o.fy, f_gap) < 0.18,
+        "F_y = {} N vs gap-field estimate {f_gap} N (B_l = {}, B_r = {})",
+        o.fy,
+        o.bl,
+        o.br
+    );
 
     let half = solve(&with_current(&p, 1.5));
     assert_rel_close(half.fy, 0.25 * o.fy, 1e-6, "force at half current");

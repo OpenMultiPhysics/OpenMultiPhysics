@@ -13,7 +13,13 @@ const TH: f64 = 300.0;
 fn cooler(i: f64, q_load: f64) -> Project {
     let mut b = B::new("Peltier cooler", "");
     let src = b.add("el_isource", "Drive", 0.0, 0.0, &[("dc", n(i))]);
-    let tec = b.add("el_peltier", "TEC", 150.0, 0.0, &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))]);
+    let tec = b.add(
+        "el_peltier",
+        "TEC",
+        150.0,
+        0.0,
+        &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))],
+    );
     let gnd = b.add("el_ground", "GND", 75.0, 120.0, &[]);
     let hot = b.add("th_temperature", "Sink", 300.0, 120.0, &[("T", f(FnSpec::Const { v: TH }))]);
     let cold = b.add("th_mass", "ColdPlate", 300.0, -120.0, &[("c", n(10.0)), ("T0", n(TH))]);
@@ -60,7 +66,13 @@ fn peltier_cooler_and_generator() {
 
     // generator on a matched load between 400 K and 300 K
     let mut b = B::new("TEG", "");
-    let tec = b.add("el_peltier", "TEG", 150.0, 0.0, &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))]);
+    let tec = b.add(
+        "el_peltier",
+        "TEG",
+        150.0,
+        0.0,
+        &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(ALPHA)), ("r", n(R)), ("k", n(K))],
+    );
     let rl = b.add("el_resistor", "Load", 300.0, 0.0, &[("r", n(R))]);
     let gnd = b.add("el_ground", "GND", 150.0, 120.0, &[]);
     let hot = b.add("th_temperature", "Exhaust", 0.0, 120.0, &[("T", f(FnSpec::Const { v: 400.0 }))]);

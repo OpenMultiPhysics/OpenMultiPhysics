@@ -48,9 +48,21 @@ fn plate_surface() -> ModalSurface {
     }
     let shapes: Vec<Vec<[f64; 3]>> = sm
         .iter()
-        .map(|&(m, n, _)| verts.iter().map(|v| [0.0, 0.0, -(m as f64 * PI * v[0] / a).sin() * (n as f64 * PI * v[1] / b).sin()]).collect())
+        .map(|&(m, n, _)| {
+            verts
+                .iter()
+                .map(|v| [0.0, 0.0, -(m as f64 * PI * v[0] / a).sin() * (n as f64 * PI * v[1] / b).sin()])
+                .collect()
+        })
         .collect();
-    ModalSurface { name: "plate".into(), verts, tris, freqs: sm.iter().map(|s| s.2).collect(), mass: vec![rp * h * a * b / 4.0; 12], shapes }
+    ModalSurface {
+        name: "plate".into(),
+        verts,
+        tris,
+        freqs: sm.iter().map(|s| s.2).collect(),
+        mass: vec![rp * h * a * b / 4.0; 12],
+        shapes,
+    }
 }
 
 fn config() -> Config {
@@ -102,5 +114,8 @@ fn pde_vibroacoustic_cavity_component() {
     assert!(out.balance_error < 1e-8, "source response power balance {}", out.balance_error);
     let src = out.spectra.iter().find(|s| s.name == "source power").expect("source power");
     let wall = out.spectra.iter().find(|s| s.name == "power absorbed by the walls").expect("wall power");
-    assert!(src.data.iter().all(|&p| p > 0.0) && wall.data.iter().all(|&p| p > 0.0), "a monopole in an absorbing cavity delivers and the walls absorb power");
+    assert!(
+        src.data.iter().all(|&p| p > 0.0) && wall.data.iter().all(|&p| p > 0.0),
+        "a monopole in an absorbing cavity delivers and the walls absorb power"
+    );
 }

@@ -27,11 +27,7 @@ fn demo_temperature_follows_the_lagged_heater_response() {
     }
     assert!(worst < 0.35, "demo (dt = 0.5 s) largest transient deviation {worst} K (expected ~0.311 K)");
     let t_end = *temp.last().unwrap();
-    assert!(
-        (t_end - analytic(300.0)).abs() < 0.02,
-        "demo T(300 s) = {t_end} K, analytic {} K",
-        analytic(300.0)
-    );
+    assert!((t_end - analytic(300.0)).abs() < 0.02, "demo T(300 s) = {t_end} K, analytic {} K", analytic(300.0));
 
     // Exact discrete ZOH + backward-Euler reference at dt = 0.5 s matches to < 1e-5 K.
     let dt = p.study.dt;
@@ -64,10 +60,7 @@ fn demo_temperature_follows_the_lagged_heater_response() {
     for (t, v) in r_fine.time.iter().zip(&temp_fine) {
         worst_fine = worst_fine.max((v - analytic(*t)).abs());
     }
-    assert!(
-        worst_fine < 0.05,
-        "refined (dt = 0.05 s) largest transient deviation {worst_fine} K (limit 0.05 K)"
-    );
+    assert!(worst_fine < 0.05, "refined (dt = 0.05 s) largest transient deviation {worst_fine} K (limit 0.05 K)");
     let t_end_fine = *temp_fine.last().unwrap();
     assert!(
         (t_end_fine - analytic(300.0)).abs() < 0.02,

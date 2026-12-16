@@ -16,10 +16,10 @@
 //!   coupling): Room A (ROM wall) follows Room B (full wall) to 0.02 K, both end at the analytic temperature, the
 //!   heat the network gave to the ROM closes the room's energy balance and the coupling residual is at round-off.
 
-use omp::demos::rom_kit::{train_wall_rom, Wall};
-use omp::rom::interface::{admittance, scheme, steady_affine, output_gain};
+use omp::demos::rom_kit::{Wall, train_wall_rom};
+use omp::rom::interface::{admittance, output_gain, scheme, steady_affine};
 use omp::rom::linalg::{DMat, Lu};
-use omp::rom::{passivity, ReducedSystem};
+use omp::rom::{ReducedSystem, passivity};
 
 const T_OUT: f64 = 273.15;
 
@@ -124,7 +124,11 @@ fn wall_rom_implicit_coupling_is_stable_and_conserves_energy() {
         let dmax = ta.iter().zip(&full).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         assert!(dmax < 0.02, "Δt = {dt} s: room temperature off the full model by {dmax} K");
         let t_last = *ta.last().unwrap();
-        assert!((t_last - T_OUT - dtheta).abs() < 0.01, "Δt = {dt} s: final rise {} K vs analytic {dtheta} K", t_last - T_OUT);
+        assert!(
+            (t_last - T_OUT - dtheta).abs() < 0.01,
+            "Δt = {dt} s: final rise {} K vs analytic {dtheta} K",
+            t_last - T_OUT
+        );
         let closure = w.p * t_end - w.c_room * (t_last - T_OUT) - e;
         assert!(closure.abs() < 1e-9 * w.p * t_end, "Δt = {dt} s: energy balance off by {closure} J");
         assert!(resid < 1e-8 * w.p, "Δt = {dt} s: ROM heat flow differs from the network's by {resid} W");
@@ -136,7 +140,10 @@ fn wall_rom_implicit_coupling_is_stable_and_conserves_energy() {
     assert!((w.p * 4320.0 * 60.0 - 500.0 * (t_last - T_OUT) - e).abs() < 1e-9 * w.p * 4320.0 * 60.0);
     let (tx, _, _) = coupled(&sys, 500.0, w.p, 60.0, 200, true);
     let last = *tx.last().unwrap();
-    assert!(!last.is_finite() || (last - T_OUT).abs() > 1e3, "the explicit exchange was expected to diverge (C = 500 J/K, Δt = 60 s); final {last} K");
+    assert!(
+        !last.is_finite() || (last - T_OUT).abs() > 1e3,
+        "the explicit exchange was expected to diverge (C = 500 J/K, Δt = 60 s); final {last} K"
+    );
 }
 
 #[test]
@@ -149,7 +156,11 @@ fn wall_rom_example_matches_the_full_wall() {
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}", r.error);
     let ch = |comp: &str, name: &str| -> Vec<f64> {
-        let k = r.channels.iter().position(|c| c.comp == comp && c.name == name).unwrap_or_else(|| panic!("channel {comp}:{name}"));
+        let k = r
+            .channels
+            .iter()
+            .position(|c| c.comp == comp && c.name == name)
+            .unwrap_or_else(|| panic!("channel {comp}:{name}"));
         r.data[k].clone()
     };
     let (ta, tb) = (ch("Room A", "temperature"), ch("Room B", "temperature"));
@@ -165,7 +176,8 @@ fn wall_rom_example_matches_the_full_wall() {
     // Σ C_i (T_i − T_out) (both start at T_out)
     let e = *ch("Wall ROM", "heat absorbed").last().unwrap();
     let (cap, _, _, _) = w.matrices();
-    let stored: f64 = (0..w.n).map(|i| cap[i] * (ch(&format!("Slice {}", i + 1), "temperature").last().unwrap() - T_OUT)).sum();
+    let stored: f64 =
+        (0..w.n).map(|i| cap[i] * (ch(&format!("Slice {}", i + 1), "temperature").last().unwrap() - T_OUT)).sum();
     assert!((e - stored).abs() < 5e-3 * stored, "ROM wall took up {e} J, the full wall stores {stored} J");
     let resid = ch("Wall ROM", "coupling residual").iter().cloned().fold(0.0, f64::max);
     assert!(resid < 1e-6 * w.p, "coupling residual {resid} W");

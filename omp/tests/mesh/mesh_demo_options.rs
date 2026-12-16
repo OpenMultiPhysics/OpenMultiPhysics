@@ -53,13 +53,45 @@ fn e7a_l_bracket_example_refines_towards_the_corner() {
     let base = mesh_asset(&plain, &env).unwrap();
     assert!(fine.elems.len() > 2 * base.elems.len(), "{} -> {} elements", base.elems.len(), fine.elems.len());
     assert_eq!(hanging_nodes(&fine), 0, "refined mesh must be conforming");
-    let vol = |m: &fe::Mesh| m.elems.iter().map(|e| tet_volume(m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize], m.nodes[e[3] as usize])).sum::<f64>();
+    let vol = |m: &fe::Mesh| {
+        m.elems
+            .iter()
+            .map(|e| {
+                tet_volume(
+                    m.nodes[e[0] as usize],
+                    m.nodes[e[1] as usize],
+                    m.nodes[e[2] as usize],
+                    m.nodes[e[3] as usize],
+                )
+            })
+            .sum::<f64>()
+    };
     assert!((vol(&fine) - 6.0e-4).abs() < 1e-9, "volume {}", vol(&fine));
     assert!((vol(&base) - 6.0e-4).abs() < 1e-9, "volume {}", vol(&base));
     // size at the re-entrant edge (x = y = 0) versus far from it
     let l = longest_edges(&fine);
-    let near = fine.elems.iter().zip(&l).filter(|(e, _)| { let c = (0..3).map(|d| e.iter().map(|k| fine.nodes[*k as usize][d]).sum::<f64>() / 4.0).collect::<Vec<f64>>(); c[0].hypot(c[1]) < 0.01 }).map(|(_, l)| *l).fold(f64::INFINITY, f64::min);
-    let far = fine.elems.iter().zip(&l).filter(|(e, _)| { let c = (0..3).map(|d| e.iter().map(|k| fine.nodes[*k as usize][d]).sum::<f64>() / 4.0).collect::<Vec<f64>>(); c[0].hypot(c[1]) > 0.1 }).map(|(_, l)| *l).fold(0.0, f64::max);
+    let near = fine
+        .elems
+        .iter()
+        .zip(&l)
+        .filter(|(e, _)| {
+            let c =
+                (0..3).map(|d| e.iter().map(|k| fine.nodes[*k as usize][d]).sum::<f64>() / 4.0).collect::<Vec<f64>>();
+            c[0].hypot(c[1]) < 0.01
+        })
+        .map(|(_, l)| *l)
+        .fold(f64::INFINITY, f64::min);
+    let far = fine
+        .elems
+        .iter()
+        .zip(&l)
+        .filter(|(e, _)| {
+            let c =
+                (0..3).map(|d| e.iter().map(|k| fine.nodes[*k as usize][d]).sum::<f64>() / 4.0).collect::<Vec<f64>>();
+            c[0].hypot(c[1]) > 0.1
+        })
+        .map(|(_, l)| *l)
+        .fold(0.0, f64::max);
     assert!(near < 0.006, "longest edge near the corner {near}");
     assert!(far > 0.01, "elements far from the corner stay coarse: {far}");
     assert!(omp::fe::quality::mesh_report(&fine).n_inverted == 0);

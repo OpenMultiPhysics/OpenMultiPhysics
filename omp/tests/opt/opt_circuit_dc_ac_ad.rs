@@ -18,10 +18,7 @@ use std::f64::consts::TAU;
 fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);
     let err = (got - expected).abs() / denom;
-    assert!(
-        err < tol,
-        "{label}: adjoint = {got:.12e}, ref = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}"
-    );
+    assert!(err < tol, "{label}: adjoint = {got:.12e}, ref = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}");
 }
 
 fn build_dc_circuit(v1: f64, r1: f64, r2: f64, i1: f64) -> Circuit {
@@ -29,7 +26,16 @@ fn build_dc_circuit(v1: f64, r1: f64, r2: f64, i1: f64) -> Circuit {
         omp::circuit::engine::Elem::new(
             "V1",
             "",
-            Kind::V(Src { p: 1, n: 0, wave: Waveform::Dc(v1), ac_mag: 0.0, ac_phase: 0.0, last: v1, e_del: 0.0, p_prev: 0.0 }),
+            Kind::V(Src {
+                p: 1,
+                n: 0,
+                wave: Waveform::Dc(v1),
+                ac_mag: 0.0,
+                ac_phase: 0.0,
+                last: v1,
+                e_del: 0.0,
+                p_prev: 0.0,
+            }),
         ),
         omp::circuit::engine::Elem::new("R1", "", Kind::R { a: 1, b: 2, r: r1, r0: r1, heat: None }),
         omp::circuit::engine::Elem::new(
@@ -41,7 +47,16 @@ fn build_dc_circuit(v1: f64, r1: f64, r2: f64, i1: f64) -> Circuit {
         omp::circuit::engine::Elem::new(
             "I1",
             "",
-            Kind::I(Src { p: 3, n: 0, wave: Waveform::Dc(i1), ac_mag: 0.0, ac_phase: 0.0, last: i1, e_del: 0.0, p_prev: 0.0 }),
+            Kind::I(Src {
+                p: 3,
+                n: 0,
+                wave: Waveform::Dc(i1),
+                ac_mag: 0.0,
+                ac_phase: 0.0,
+                last: i1,
+                e_del: 0.0,
+                p_prev: 0.0,
+            }),
         ),
     ];
     Circuit::new(4, elems, vec![], vec![], Options::default()).expect("construct DC circuit")
@@ -65,7 +80,16 @@ fn build_ac_circuit(v_mag: f64, r1: f64, rw: f64, l_val: f64, c_val: f64, r_load
         omp::circuit::engine::Elem::new(
             "Vac",
             "",
-            Kind::V(Src { p: 1, n: 0, wave: Waveform::Dc(0.0), ac_mag: v_mag, ac_phase: 15.0, last: 0.0, e_del: 0.0, p_prev: 0.0 }),
+            Kind::V(Src {
+                p: 1,
+                n: 0,
+                wave: Waveform::Dc(0.0),
+                ac_mag: v_mag,
+                ac_phase: 15.0,
+                last: 0.0,
+                e_del: 0.0,
+                p_prev: 0.0,
+            }),
         ),
         omp::circuit::engine::Elem::new("R1", "", Kind::R { a: 1, b: 2, r: r1, r0: r1, heat: None }),
         omp::circuit::engine::Elem::new("L1", "", Kind::Ind(ind)),
@@ -74,11 +98,7 @@ fn build_ac_circuit(v_mag: f64, r1: f64, rw: f64, l_val: f64, c_val: f64, r_load
             "",
             Kind::C { a: 3, b: 0, c: c_val, ic: 0.0, v0: 0.0, vm: 0.0, i0: 0.0, i: 0.0 },
         ),
-        omp::circuit::engine::Elem::new(
-            "Rload",
-            "",
-            Kind::R { a: 3, b: 0, r: r_load, r0: r_load, heat: None },
-        ),
+        omp::circuit::engine::Elem::new("Rload", "", Kind::R { a: 3, b: 0, r: r_load, r0: r_load, heat: None }),
     ];
     Circuit::new(4, elems, vec![], vec![], Options::default()).expect("construct AC circuit")
 }

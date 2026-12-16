@@ -21,11 +21,24 @@ use crate::common::*;
 fn motor_driveline_inertia() {
     let (jr, jsr, js, jss, torque) = (0.2f64, 0.1f64, 0.4f64, 0.3f64, 2.0f64);
     let mut bld = B::new("driveline motor", "");
-    let rotor = bld.add("body", "Rotor", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, jr))]);
-    let stator = bld.add("body", "Stator", 0.0, 100.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, js))]);
+    let rotor = bld.add(
+        "body",
+        "Rotor",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, jr))],
+    );
+    let stator = bld.add(
+        "body",
+        "Stator",
+        0.0,
+        100.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, js))],
+    );
     let sr = bld.add("shaft", "RotorShaft", 200.0, 0.0, &[("inertia", n(jsr))]);
     let ss = bld.add("shaft", "StatorShaft", 200.0, 100.0, &[("inertia", n(jss))]);
-    let drv = bld.add("motor_driveline", "Drive", 100.0, 50.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
+    let drv =
+        bld.add("motor_driveline", "Drive", 100.0, 50.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
     let src = bld.add("torque_source", "Torque", 300.0, 50.0, &[("torque", f(FnSpec::Const { v: torque }))]);
     bld.con(drv, "rotor", rotor, "frame");
     bld.con(drv, "stator", stator, "frame");
@@ -63,9 +76,16 @@ fn motor_driveline_lin_inertia() {
     let (mass, ms, force) = (2.0f64, 0.5f64, 5.0f64);
     let a = force / (mass + ms);
     let mut bld = B::new("linear driveline motor", "");
-    let slider = bld.add("body", "Slider", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))]);
+    let slider = bld.add(
+        "body",
+        "Slider",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
     let sh = bld.add("shaft", "SliderShaft", 200.0, 0.0, &[("inertia", n(ms))]);
-    let drv = bld.add("motor_driveline_lin", "Drive", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
+    let drv =
+        bld.add("motor_driveline_lin", "Drive", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
     let src = bld.add("applied_torque", "Force", 300.0, 0.0, &[("torque", f(FnSpec::Const { v: force }))]);
     bld.con(drv, "slider", slider, "frame");
     bld.con(drv, "slider shaft", sh, "shaft");

@@ -12,8 +12,8 @@ use omp::fe::select::DEFAULT_CREASE_ANGLE;
 use omp::geom::eval::{empty_env, eval_preview};
 use omp::geom::mesh::{mesh_asset, mesh_topology_hash, record_node_override, resolve_interfaces};
 use omp::geom::{
-    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector,
-    GeometryAsset, MeshPreset, MeshSpec, NodeOverride, RegionTag, v3_num,
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset,
+    MeshPreset, MeshSpec, NodeOverride, RegionTag, v3_num,
 };
 use omp::library::Domain;
 
@@ -54,11 +54,7 @@ fn geom_node_override() {
         interfaces: vec![GeomInterfaceDef {
             name: "left".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: [0.0, 0.1, 0.1],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-4,
-            }],
+            selectors: vec![GeomSelector::Plane { point: [0.0, 0.1, 0.1], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -125,8 +121,10 @@ fn geom_node_override() {
     assert!(!is_box_corner(m2.nodes[add_nid2 as usize], [0.0; 3], [0.4, 0.2, 0.2]));
     assert!(!is_box_corner(m2.nodes[rm_nid2 as usize], [0.0; 3], [0.4, 0.2, 0.2]));
     let me2 = m2.mean_edge();
-    let add_shifted = [m2.nodes[add_nid2 as usize][0], m2.nodes[add_nid2 as usize][1] + 0.12 * me2, m2.nodes[add_nid2 as usize][2]];
-    let rm_shifted = [m2.nodes[rm_nid2 as usize][0], m2.nodes[rm_nid2 as usize][1], m2.nodes[rm_nid2 as usize][2] + 0.12 * me2];
+    let add_shifted =
+        [m2.nodes[add_nid2 as usize][0], m2.nodes[add_nid2 as usize][1] + 0.12 * me2, m2.nodes[add_nid2 as usize][2]];
+    let rm_shifted =
+        [m2.nodes[rm_nid2 as usize][0], m2.nodes[rm_nid2 as usize][1], m2.nodes[rm_nid2 as usize][2] + 0.12 * me2];
     asset.node_overrides = vec![NodeOverride {
         interface_name: "left".into(),
         topology_hash: Some(mesh_topology_hash(&m1)),
@@ -191,11 +189,7 @@ fn geom_node_override_preset_uses_mean_edge() {
         interfaces: vec![GeomInterfaceDef {
             name: "left".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: [0.0, 2.5, 2.5],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-4,
-            }],
+            selectors: vec![GeomSelector::Plane { point: [0.0, 2.5, 2.5], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -255,21 +249,13 @@ fn geom_node_override_preset_uses_mean_edge() {
             enabled: true,
             op: BoolOpOrMod::Union,
             region: None,
-            shape: GeomOp::Box {
-                center: v3_num([0.0025; 3]),
-                size: v3_num([0.005; 3]),
-                rot_deg: v3_num([0.0; 3]),
-            },
+            shape: GeomOp::Box { center: v3_num([0.0025; 3]), size: v3_num([0.005; 3]), rot_deg: v3_num([0.0; 3]) },
         }],
         regions: Vec::new(),
         interfaces: vec![GeomInterfaceDef {
             name: "left".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: [0.0, 0.0025, 0.0025],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-6,
-            }],
+            selectors: vec![GeomSelector::Plane { point: [0.0, 0.0025, 0.0025], normal: [1.0, 0.0, 0.0], tol: 1e-6 }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -349,11 +335,7 @@ fn geom_node_override_multiregion() {
             GeomInterfaceDef {
                 name: "core_x_pos".into(),
                 entity_kind: GeomEntityKind::Face,
-                selectors: vec![GeomSelector::Plane {
-                    point: [0.08, 0.0, 0.0],
-                    normal: [1.0, 0.0, 0.0],
-                    tol: 1e-4,
-                }],
+                selectors: vec![GeomSelector::Plane { point: [0.08, 0.0, 0.0], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
                 surface_only: true,
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),

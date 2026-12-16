@@ -91,7 +91,11 @@ fn restart_from_checkpoint_equals_continuous_run() {
     let a = run(&first, 0);
     assert!(cp.0.is_file(), "checkpoint '{}' was not written", cp.0.display());
     let saved = omp::run::load_checkpoint(&cp.0).expect("checkpoint reads back");
-    assert_eq!((saved.thermal_temps.len(), saved.gas_states.len(), saved.shaft_speeds.len()), (1, 1, 1), "stored states: {saved:?}");
+    assert_eq!(
+        (saved.thermal_temps.len(), saved.gas_states.len(), saved.shaft_speeds.len()),
+        (1, 1, 1),
+        "stored states: {saved:?}"
+    );
     assert!((saved.time - 4.0).abs() < 1e-6, "checkpoint time {} s, expected 4 s", saved.time);
 
     let mut second = combo();
@@ -110,18 +114,37 @@ fn restart_from_checkpoint_equals_continuous_run() {
     // restart sample i is continuous sample n + i
     let n0 = a.time.len() - 1;
     assert!((full.time[n0] - 4.0).abs() < 1e-6, "continuous sample {n0} is at t = {}", full.time[n0]);
-    assert_eq!(b.time.len(), full.time.len() - n0, "restart samples {}, continuous second half {}", b.time.len(), full.time.len() - n0);
-    let checks: [(&str, &str, usize); 6] =
-        [("Block", "temperature", 0), ("Rotor", "speed", 0), ("Tank", "pressure", 0), ("Tank", "temperature", 0), ("Tank", "mass", 0), ("Orifice", "mass flow", 1)];
+    assert_eq!(
+        b.time.len(),
+        full.time.len() - n0,
+        "restart samples {}, continuous second half {}",
+        b.time.len(),
+        full.time.len() - n0
+    );
+    let checks: [(&str, &str, usize); 6] = [
+        ("Block", "temperature", 0),
+        ("Rotor", "speed", 0),
+        ("Tank", "pressure", 0),
+        ("Tank", "temperature", 0),
+        ("Tank", "mass", 0),
+        ("Orifice", "mass flow", 1),
+    ];
     for (comp, name, first_sample) in checks {
         let c = channel(&full, comp, name);
         let r = channel(&b, comp, name);
         let tail = &c[n0..];
-        let range = tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - tail.iter().cloned().fold(f64::INFINITY, f64::min);
+        let range =
+            tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - tail.iter().cloned().fold(f64::INFINITY, f64::min);
         assert!(range > 0.0, "{comp}:{name} does not change in the second half; the comparison would prove nothing");
         for i in first_sample..r.len() {
             let err = (r[i] - tail[i]).abs() / range;
-            assert!(err <= 1e-6, "{comp}:{name} sample {i} (t = {:.3} s after restart): restart {:.9e}, continuous {:.9e}, error {err:.2e} of range {range:.3e}", b.time[i], r[i], tail[i]);
+            assert!(
+                err <= 1e-6,
+                "{comp}:{name} sample {i} (t = {:.3} s after restart): restart {:.9e}, continuous {:.9e}, error {err:.2e} of range {range:.3e}",
+                b.time[i],
+                r[i],
+                tail[i]
+            );
         }
     }
 }
@@ -176,7 +199,15 @@ fn model_check_warns_that_mechanics_is_not_restored() {
     let msgs = validation_texts(&p);
     let said = msgs.iter().any(|m| {
         let l = m.to_lowercase();
-        l.contains("restart") && (l.contains("mechanic") || l.contains("not restored") || l.contains("not stored") || l.contains("initial state") || l.contains("rigid"))
+        l.contains("restart")
+            && (l.contains("mechanic")
+                || l.contains("not restored")
+                || l.contains("not stored")
+                || l.contains("initial state")
+                || l.contains("rigid"))
     });
-    assert!(said, "restart file set on a model with rigid-body mechanics, which the checkpoint does not store, and the model check does not say that the mechanical state starts from its initial configuration. Messages: {msgs:#?}");
+    assert!(
+        said,
+        "restart file set on a model with rigid-body mechanics, which the checkpoint does not store, and the model check does not say that the mechanical state starts from its initial configuration. Messages: {msgs:#?}"
+    );
 }

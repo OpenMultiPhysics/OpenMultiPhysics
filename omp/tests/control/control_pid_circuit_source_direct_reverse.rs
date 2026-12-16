@@ -37,7 +37,14 @@ fn pid_drives_a_current_source_with_direct_and_reverse_action() {
         "PIDd",
         0.0,
         -150.0,
-        &[("meas", pid_text("Rd | voltage")), ("sp", f(FnSpec::Const { v: 6.0 })), ("target", pid_text("Idirect | dc")), ("kp", n(kp)), ("u_min", n(0.0)), ("u_max", n(10.0))],
+        &[
+            ("meas", pid_text("Rd | voltage")),
+            ("sp", f(FnSpec::Const { v: 6.0 })),
+            ("target", pid_text("Idirect | dc")),
+            ("kp", n(kp)),
+            ("u_min", n(0.0)),
+            ("u_max", n(10.0)),
+        ],
     );
     // reverse branch: the source draws current out of the node
     let ir = m.add("el_isource", "Ireverse", 0.0, 300.0, &[("dc", n(0.0))]);
@@ -82,7 +89,11 @@ fn pid_drives_a_current_source_with_direct_and_reverse_action() {
     for (pid, src_i, src, node) in [("PIDd", 0.05, "Idirect", "Rd"), ("PIDr", 0.05, "Ireverse", "Rr")] {
         let u = last(&r, pid, "output");
         assert!(rel(u, src_i) < 1e-3, "{pid}: output {u} A vs {src_i} A");
-        assert!(rel(last(&r, src, "current"), u) < 1e-3, "{src}: current {} A vs controller output {u} A", last(&r, src, "current"));
+        assert!(
+            rel(last(&r, src, "current"), u) < 1e-3,
+            "{src}: current {} A vs controller output {u} A",
+            last(&r, src, "current")
+        );
         assert!(rel(last(&r, node, "current").abs(), u) < 1e-3, "{node}: current {} A", last(&r, node, "current"));
     }
 }

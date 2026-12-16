@@ -49,11 +49,7 @@ fn electrothermal_self_heating_nmos_npn_diode() {
                 "Conv",
                 460.0,
                 60.0,
-                &[
-                    ("h", n(1.0 / (r_th_val * area))),
-                    ("area", n(area)),
-                    ("Tf", f(FnSpec::Const { v: t_amb_k })),
-                ],
+                &[("h", n(1.0 / (r_th_val * area))), ("area", n(area)), ("Tf", f(FnSpec::Const { v: t_amb_k }))],
             );
             b.con(m1, "heat", tm, "node");
             b.con(conv, "surface", tm, "node");

@@ -60,19 +60,11 @@ fn wankel_4rotor_tuned_exhaust_wot_sweep_orders_and_dyno_law() {
         assert!(imep_max > 9.0e5, "Rotor{k} peak IMEP {imep_max:.0} Pa < 9 bar");
         peak_ind_power_total += p_max;
     }
-    assert!(
-        peak_ind_power_total > 3.5e5,
-        "combined 4-rotor peak indicated power {peak_ind_power_total:.0} W < 350 kW"
-    );
+    assert!(peak_ind_power_total > 3.5e5, "combined 4-rotor peak indicated power {peak_ind_power_total:.0} W < 350 kW");
 
     // Quadratic water-brake dynamometer law at peak speed: T = -3.5e-4 * omega^2
     let t_dyno = channel(&r, "WaterBrakeDyno", "applied torque");
-    let i_peak = rpm
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap();
+    let i_peak = rpm.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
     let expected_t = -3.5e-4 * omega[i_peak] * omega[i_peak].abs();
     assert!(
         rel(t_dyno[i_peak], expected_t) < 0.02,

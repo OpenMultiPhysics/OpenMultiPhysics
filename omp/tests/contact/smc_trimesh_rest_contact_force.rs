@@ -18,8 +18,30 @@ fn rest(floor_pos: [f64; 3], floor_rot: f64, local: [f64; 2]) -> (f64, f64, f64)
     let dir = std::env::temp_dir().join("omp_test_smc_trimesh_slab");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("slab.obj");
-    let v = [[-1.0, -1.0, -0.1], [1.0, -1.0, -0.1], [1.0, 1.0, -0.1], [-1.0, 1.0, -0.1], [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
-    let faces = [[1, 3, 2], [1, 4, 3], [5, 6, 7], [5, 7, 8], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 4, 8], [3, 8, 7], [4, 1, 5], [4, 5, 8]];
+    let v = [
+        [-1.0, -1.0, -0.1],
+        [1.0, -1.0, -0.1],
+        [1.0, 1.0, -0.1],
+        [-1.0, 1.0, -0.1],
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let faces = [
+        [1, 3, 2],
+        [1, 4, 3],
+        [5, 6, 7],
+        [5, 7, 8],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 4, 8],
+        [3, 8, 7],
+        [4, 1, 5],
+        [4, 5, 8],
+    ];
     let mut obj = String::new();
     for p in v {
         obj += &format!("v {} {} {}\n", p[0], p[1], p[2]);
@@ -38,18 +60,32 @@ fn rest(floor_pos: [f64; 3], floor_rot: f64, local: [f64; 2]) -> (f64, f64, f64)
         "Slab",
         0.0,
         0.0,
-        &[("density", n(rho)), ("fixed", b(true)), ("collide", b(true)), ("pos", v3(floor_pos[0], floor_pos[1], floor_pos[2])), ("rot", v3(0.0, 0.0, floor_rot))],
+        &[
+            ("density", n(rho)),
+            ("fixed", b(true)),
+            ("collide", b(true)),
+            ("pos", v3(floor_pos[0], floor_pos[1], floor_pos[2])),
+            ("rot", v3(0.0, 0.0, floor_rot)),
+        ],
     );
     bld.set_geom(
         slab,
         GeometryAsset {
             name: "Slab".into(),
             dim: GeomDim::D3,
-            features: vec![geom_union(GeomOp::SurfaceImport { src: omp::geom::ImportSource::from_path(path.display().to_string()) })],
+            features: vec![geom_union(GeomOp::SurfaceImport {
+                src: omp::geom::ImportSource::from_path(path.display().to_string()),
+            })],
             ..Default::default()
         },
     );
-    let ball = bld.add("body", "Ball", 100.0, 0.0, &[("density", n(rho)), ("pos", v3(world[0], world[1], floor_pos[2] + r)), ("collide", b(true))]);
+    let ball = bld.add(
+        "body",
+        "Ball",
+        100.0,
+        0.0,
+        &[("density", n(rho)), ("pos", v3(world[0], world[1], floor_pos[2] + r)), ("collide", b(true))],
+    );
     bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;

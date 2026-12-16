@@ -32,7 +32,13 @@ fn circuit_temperature_channel_equals_the_node_temperature() {
     let (tc, tr) = (channel(&res, "Case", "temperature"), channel(&res, "R1", "temperature"));
     assert!(tc.len() > 100);
     for q in 0..tc.len() {
-        assert!((tc[q] - (tr[q] + 273.15)).abs() < 1e-6, "t = {}: node {} K vs resistor {} °C", res.time[q], tc[q], tr[q]);
+        assert!(
+            (tc[q] - (tr[q] + 273.15)).abs() < 1e-6,
+            "t = {}: node {} K vs resistor {} °C",
+            res.time[q],
+            tc[q],
+            tr[q]
+        );
         let ex = 300.0 + 10.0 * (1.0 - (-res.time[q] / 20.0).exp());
         assert!((tc[q] - ex).abs() < 0.1, "t = {}: node {} K vs {ex} K", res.time[q], tc[q]);
     }

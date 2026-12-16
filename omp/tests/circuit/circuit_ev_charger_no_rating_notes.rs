@@ -14,7 +14,8 @@ fn ev_charger_examples_stay_within_the_device_ratings() {
         assert!(!cases.is_empty());
         for k in cases {
             let r = run(&p, k);
-            let notes: Vec<&str> = r.log.iter().flat_map(|l| l.lines()).filter(|l| l.contains("exceeds the rat")).collect();
+            let notes: Vec<&str> =
+                r.log.iter().flat_map(|l| l.lines()).filter(|l| l.contains("exceeds the rat")).collect();
             assert!(notes.is_empty(), "{id} case {k}: {notes:?}");
         }
     }

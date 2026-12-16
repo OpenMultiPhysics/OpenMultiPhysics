@@ -7,8 +7,8 @@
 //! greedy fit meets its tolerance with fewer centres than boundary nodes and the morphed mesh stays
 //! valid, and `rebuild` reproduces the moved geometry with the same patches.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, structured_3d, V3};
-use omp::pde::fvm::morph::{boundary_nodes, morph_points, patch_nodes, quality, rebuild, RbfMorph};
+use omp::pde::fvm::mesh::{V3, graded, structured_2d, structured_3d};
+use omp::pde::fvm::morph::{RbfMorph, boundary_nodes, morph_points, patch_nodes, quality, rebuild};
 
 fn affine(a: [[f64; 3]; 3], t: V3, x: V3) -> V3 {
     // displacement (A − I) x + t
@@ -23,7 +23,18 @@ fn fvm_rbf_morph_rigid_linear() {
     let xs = graded(12, 1.0, 2.0);
     let ys = graded(8, 0.6, 1.0);
     let mesh = structured_2d(&xs, &ys, 0.1, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[1] < e { "bottom".into() } else if c[1] > 0.6 - e { "top".into() } else { "side".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[1] < e {
+                    "bottom".into()
+                } else if c[1] > 0.6 - e {
+                    "top".into()
+                } else {
+                    "side".into()
+                }
+            },
+            &[],
+        )
         .unwrap();
     let bn = boundary_nodes(&mesh);
     let th = 20f64.to_radians();
@@ -44,7 +55,13 @@ fn fvm_rbf_morph_rigid_linear() {
                 }
             }
             let q = quality(&mesh, &pts);
-            println!("2D det {det}: greedy {greedy:?} centres {} / {}, max error {err:.2e}, volume ratio {:.12}..{:.12}", m.centres.len(), bn.len(), q.min_volume_ratio, q.max_volume_ratio);
+            println!(
+                "2D det {det}: greedy {greedy:?} centres {} / {}, max error {err:.2e}, volume ratio {:.12}..{:.12}",
+                m.centres.len(),
+                bn.len(),
+                q.min_volume_ratio,
+                q.max_volume_ratio
+            );
             assert!(err < 1e-12, "affine motion not reproduced: {err}");
             assert_eq!(q.inverted, 0);
             assert!((q.min_volume_ratio - det).abs() < 1e-10 && (q.max_volume_ratio - det).abs() < 1e-10);
@@ -59,7 +76,11 @@ fn fvm_rbf_morph_rigid_linear() {
         .iter()
         .map(|&i| {
             let x = mesh.points[i];
-            if bot.contains(&i) && x[0] > 0.3 && x[0] < 0.7 { [0.0, 0.04 * (std::f64::consts::PI * (x[0] - 0.3) / 0.4).sin().powi(2), 0.0] } else { [0.0; 3] }
+            if bot.contains(&i) && x[0] > 0.3 && x[0] < 0.7 {
+                [0.0, 0.04 * (std::f64::consts::PI * (x[0] - 0.3) / 0.4).sin().powi(2), 0.0]
+            } else {
+                [0.0; 3]
+            }
         })
         .collect();
     let tol = 1e-4; // 0.25 % of the 40 mm bump height
@@ -71,7 +92,12 @@ fn fvm_rbf_morph_rigid_linear() {
         berr = berr.max(((d[0] - disp[k][0]).powi(2) + (d[1] - disp[k][1]).powi(2)).sqrt());
     }
     let q = quality(&mesh, &pts);
-    println!("bump: {} of {} centres (full fit {}), boundary error {berr:.2e}, quality {q:?}", m.centres.len(), bn.len(), full.centres.len());
+    println!(
+        "bump: {} of {} centres (full fit {}), boundary error {berr:.2e}, quality {q:?}",
+        m.centres.len(),
+        bn.len(),
+        full.centres.len()
+    );
     assert!(berr <= tol * 1.0001);
     assert!(m.centres.len() < bn.len());
     assert!(q.acceptable(3.0, 45.0), "{q:?}");

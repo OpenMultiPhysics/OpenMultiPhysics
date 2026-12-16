@@ -1,8 +1,8 @@
 //! 0D flammable refrigerant leak-to-LFL concentration and ventilation decay analytic checks,
 //! floor-layer stratification factors, and charge-limit screening for A3/A2L/B2L refrigerants.
 
-use omp::attest::{checks::Status, DISCLAIMER};
-use omp::refrig::safety::{lookup_refrigerant, sample_leak_trajectory, screen_leak_scenario, LeakScenario};
+use omp::attest::{DISCLAIMER, checks::Status};
+use omp::refrig::safety::{LeakScenario, lookup_refrigerant, sample_leak_trajectory, screen_leak_scenario};
 
 #[test]
 fn r290_0d_leak_concentration_and_ventilation_decay_exact() {
@@ -34,11 +34,8 @@ fn r290_0d_leak_concentration_and_ventilation_decay_exact() {
     let res = screen_leak_scenario(&sc);
     assert!((res.peak_local_kg_m3 - 1.5 * exact_peak).abs() < 1e-12);
     let c_safe = 0.25 * sc.refrigerant.lfl_kg_per_m3;
-    let expected_decay = if res.peak_local_kg_m3 > c_safe {
-        Some((res.peak_local_kg_m3 / c_safe).ln() / lam)
-    } else {
-        Some(0.0)
-    };
+    let expected_decay =
+        if res.peak_local_kg_m3 > c_safe { Some((res.peak_local_kg_m3 / c_safe).ln() / lam) } else { Some(0.0) };
     assert!(
         (res.decay_time_to_safe_s.unwrap() - expected_decay.unwrap()).abs() < 1e-9,
         "decay time {:?} vs {:?}",

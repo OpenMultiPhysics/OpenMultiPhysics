@@ -34,7 +34,10 @@ fn elastic_gear_mesh_frequency() {
     let (wa, wb) = (channel(&r, "Pinion", "speed"), channel(&r, "Wheel", "speed"));
 
     // mesh frequency: spacing of the force zero crossings
-    let cross: Vec<f64> = (0..fm.len() - 1).filter(|&i| fm[i] * fm[i + 1] < 0.0).map(|i| r.time[i] + (r.time[i + 1] - r.time[i]) * fm[i].abs() / (fm[i].abs() + fm[i + 1].abs())).collect();
+    let cross: Vec<f64> = (0..fm.len() - 1)
+        .filter(|&i| fm[i] * fm[i + 1] < 0.0)
+        .map(|i| r.time[i] + (r.time[i + 1] - r.time[i]) * fm[i].abs() / (fm[i].abs() + fm[i + 1].abs()))
+        .collect();
     assert!(cross.len() >= 10, "too few oscillations: {} crossings", cross.len());
     let half = std::f64::consts::PI / wm;
     for w in cross.windows(2) {
@@ -56,6 +59,12 @@ fn elastic_gear_mesh_frequency() {
         let (qa, qb) = (ja * (wa[i] - w0) / ra, jb * wb[i] / rb);
         assert!((qa - qb).abs() < 2e-3 * ja * w0 / ra, "t = {}: J_A·Δω_A/r_A = {qa} vs J_B·ω_B/r_B = {qb}", r.time[i]);
         // both equal ∓∫F dt
-        assert!((qa.abs() - impulse.abs()).abs() < 5e-3 * ja * w0 / ra, "t = {}: |J_A·Δω_A/r_A| = {} vs |∫F dt| = {}", r.time[i], qa.abs(), impulse.abs());
+        assert!(
+            (qa.abs() - impulse.abs()).abs() < 5e-3 * ja * w0 / ra,
+            "t = {}: |J_A·Δω_A/r_A| = {} vs |∫F dt| = {}",
+            r.time[i],
+            qa.abs(),
+            impulse.abs()
+        );
     }
 }

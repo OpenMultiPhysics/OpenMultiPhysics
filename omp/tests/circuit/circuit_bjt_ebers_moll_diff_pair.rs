@@ -55,14 +55,8 @@ fn bjt_ebers_moll_and_diff_pair() {
     let vbc = vbe - vce;
     let ic_exact = is0 * ((vbe / vt).exp() - 1.0) * (1.0 - vbc / vaf);
     let ib_exact = is0 * ((vbe / vt).exp() - 1.0) / bf;
-    assert!(
-        rel(ic_sim, ic_exact) < 5e-3,
-        "NPN Ic={ic_sim:.6e} A vs Ebers-Moll+Early {ic_exact:.6e} A"
-    );
-    assert!(
-        rel(ib_sim, ib_exact) < 5e-3,
-        "NPN Ib={ib_sim:.6e} A vs {ib_exact:.6e} A"
-    );
+    assert!(rel(ic_sim, ic_exact) < 5e-3, "NPN Ic={ic_sim:.6e} A vs Ebers-Moll+Early {ic_exact:.6e} A");
+    assert!(rel(ib_sim, ib_exact) < 5e-3, "NPN Ib={ib_sim:.6e} A vs {ib_exact:.6e} A");
 
     // 2. Differential pair tanh transfer curve via DcSweep
     let (i_ee, r_c, v_cc) = (1.0e-3, 2.0e3, 5.0);
@@ -135,11 +129,7 @@ fn bjt_ebers_moll_and_diff_pair() {
     pa.study.n_freq = 1;
     let ra = run(&pa, 0);
 
-    let rc1_v = ra
-        .spectra
-        .iter()
-        .find(|s| s.comp == "Rc1" && s.name == "voltage amplitude")
-        .expect("Rc1 AC voltage");
+    let rc1_v = ra.spectra.iter().find(|s| s.comp == "Rc1" && s.name == "voltage amplitude").expect("Rc1 AC voltage");
     let ic_q = 0.5 * alpha_f * i_ee;
     let gm = ic_q / vt;
     let gain_exact = 0.5 * gm * r_c;

@@ -42,7 +42,9 @@ fn pde_fe_tri6_vs_tri3_coax() {
     let (p2b, q2, q2o) = solve(16, true);
     let r1 = (p1a / p1b).log2();
     let r2 = (p2a / p2b).log2();
-    println!("P1 {p1a:.3e} → {p1b:.3e} rate {r1:.3}; P2 {p2a:.3e} → {p2b:.3e} rate {r2:.3}; Q P1 {q1:.6} P2 {q2:.8} exact {q_exact:.8}");
+    println!(
+        "P1 {p1a:.3e} → {p1b:.3e} rate {r1:.3}; P2 {p2a:.3e} → {p2b:.3e} rate {r2:.3}; Q P1 {q1:.6} P2 {q2:.8} exact {q_exact:.8}"
+    );
     assert!((r1 - 2.0).abs() < 0.15, "P1 rate {r1}");
     assert!((r2 - 3.0).abs() < 0.15, "P2 rate {r2}");
     assert!(p2a * 30.0 < p1a, "P2 {p2a} not 30× better than P1 {p1a}");

@@ -37,13 +37,11 @@ use omp::opt::kpi::{
     dfm_min_wall_thickness, eval_measurement, workcell_joint_margin,
 };
 use omp::opt::run_optimization;
-use omp::opt::schema::{
-    DesignVar, GradMode, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind,
-};
+use omp::opt::schema::{DesignVar, GradMode, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind};
 use omp::run::{ChannelMeta, EvalMode, run_case_with_mode};
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadPart, DimValue, FeatureOp, JointKind,
-    PartInstance, PhysicsRole, Transform3D,
+    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadPart, DimValue, FeatureOp, JointKind, PartInstance, PhysicsRole,
+    Transform3D,
 };
 use serde_json::json;
 use solidcraft_embed::SolidCraftHost;
@@ -87,6 +85,9 @@ fn blank_case_result(channels: Vec<ChannelMeta>, time: Vec<f64>, data: Vec<Vec<f
         sensor_raw: vec![],
         audit: None,
         topopt: None,
+        store: None,
+        store_key: omp::run::StoreKey::fresh(),
+        sections: Default::default(),
     }
 }
 
@@ -98,8 +99,7 @@ fn shape_fd_sensitivity_matches_analytic_box_mass_derivative() {
 
     // 1. Build parametric SolidCraft box assembly anchored rigidly to ground.
     let mut host = SolidCraftHost::new("ShapeFdBox");
-    host.add_parameter("bar_len", "250 mm", "mm", "Parametric box length")
-        .expect("add bar_len");
+    host.add_parameter("bar_len", "250 mm", "mm", "Parametric box length").expect("add bar_len");
     host.execute(
         "solid.box",
         json!({
@@ -131,9 +131,7 @@ fn shape_fd_sensitivity_matches_analytic_box_mass_derivative() {
         source_mate: "solidcraft:fixed".into(),
     });
 
-    let mats = find_builtin_material("steel_s355")
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mats = find_builtin_material("steel_s355").into_iter().collect::<Vec<_>>();
     let mut project = convert_assembly_to_project(&asm, &mats, &ConvertOptions::default())
         .expect("convert_assembly_to_project")
         .project;
@@ -156,41 +154,23 @@ fn shape_fd_sensitivity_matches_analytic_box_mass_derivative() {
 
     let eval_mass_at = |len_m: f64| -> (f64, f64) {
         let mut trial = project.clone();
-        trial.cases = trial
-            .cases
-            .with_overrides(0, &[("bar_len".to_string(), len_m)]);
+        trial.cases = trial.cases.with_overrides(0, &[("bar_len".to_string(), len_m)]);
 
         // Direct CadLink synced mass on the body component.
         let mut sync_trial = trial.clone();
         sync_assemblies_for_case(&mut sync_trial, 0).expect("sync_assemblies_for_case");
-        let synced_mass = match sync_trial
-            .components
-            .iter()
-            .find(|c| c.kind == "body")
-            .and_then(|c| c.params.get("mass"))
-        {
-            Some(Value::Num(m)) => *m,
-            other => panic!("unexpected synced body mass: {other:?}"),
-        };
+        let synced_mass =
+            match sync_trial.components.iter().find(|c| c.kind == "body").and_then(|c| c.params.get("mass")) {
+                Some(Value::Num(m)) => *m,
+                other => panic!("unexpected synced body mass: {other:?}"),
+            };
 
         // End-to-end Chrono physics reaction force F_R / g.
-        let res = run_case_with_mode(
-            &trial,
-            0,
-            EvalMode::KpiOnly,
-            &cancel,
-            &mut |_| {},
-            &mut |_| {},
-            None,
-        );
+        let res = run_case_with_mode(&trial, 0, EvalMode::KpiOnly, &cancel, &mut |_| {}, &mut |_| {}, None);
         assert!(res.error.is_none(), "KpiOnly run at L={len_m}: {:?}", res.error);
-        let phys_mass = eval_measurement(
-            "final(\"Anchor.reaction |F|\") / 9.81",
-            &res,
-            &[("bar_len".to_string(), len_m)],
-            "",
-        )
-        .expect("eval_measurement reaction mass");
+        let phys_mass =
+            eval_measurement("final(\"Anchor.reaction |F|\") / 9.81", &res, &[("bar_len".to_string(), len_m)], "")
+                .expect("eval_measurement reaction mass");
         (synced_mass, phys_mass)
     };
 
@@ -245,11 +225,7 @@ fn shape_fd_sensitivity_matches_analytic_box_mass_derivative() {
         "ShapeFd converged length L = {:.6} m vs exact L* = {l_target:.6} m",
         best.params[0]
     );
-    assert!(
-        best.objectives[0] < 1e-4,
-        "ShapeFd residual objective = {:.4e}, expected < 1e-4",
-        best.objectives[0]
-    );
+    assert!(best.objectives[0] < 1e-4, "ShapeFd residual objective = {:.4e}, expected < 1e-4", best.objectives[0]);
 }
 
 #[test]
@@ -261,11 +237,7 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
             "Box",
             CadFeatureKind::PrimitiveBox {
                 center: [0.0, 0.0, 0.0],
-                size: [
-                    DimValue::Value(size[0]),
-                    DimValue::Value(size[1]),
-                    DimValue::Value(size[2]),
-                ],
+                size: [DimValue::Value(size[0]), DimValue::Value(size[1]), DimValue::Value(size[2])],
                 op: FeatureOp::NewBody,
             },
         );
@@ -300,20 +272,8 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
     ];
 
     let mut bld = B::new("CadKpiCheck", "");
-    bld.add(
-        "revolute",
-        "J1",
-        100.0,
-        100.0,
-        &[("limits", b(true)), ("lim_min", n(-1.5)), ("lim_max", n(1.5))],
-    );
-    bld.add(
-        "revolute",
-        "J2",
-        250.0,
-        100.0,
-        &[("limits", b(true)), ("lim_min", n(-0.5)), ("lim_max", n(1.0))],
-    );
+    bld.add("revolute", "J1", 100.0, 100.0, &[("limits", b(true)), ("lim_min", n(-1.5)), ("lim_max", n(1.5))]);
+    bld.add("revolute", "J2", 250.0, 100.0, &[("limits", b(true)), ("lim_min", n(-0.5)), ("lim_max", n(1.0))]);
     let mut sep_proj = bld.p;
     sep_proj.assemblies.push(sep_asm);
 
@@ -328,31 +288,19 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
             vec![-0.35, 0.2, 0.85], // margin = min(0.15, 0.15) = 0.15 rad
         ],
     );
-    sep_res
-        .metrics
-        .extend(compute_project_cad_kpi_metrics(&sep_proj, 0, &sep_res));
+    sep_res.metrics.extend(compute_project_cad_kpi_metrics(&sep_proj, 0, &sep_res));
 
     let exact_mass = 2700.0 * (0.10 * 0.06 * 0.02) + 7850.0 * (0.08 * 0.05 * 0.01); // 0.638 kg
     let exact_clear = 0.075 - 0.050; // 0.025 m
 
-    assert_rel_close(
-        cad_total_mass(&sep_res, None).unwrap(),
-        exact_mass,
-        1e-9,
-        "cad_total_mass()",
-    );
+    assert_rel_close(cad_total_mass(&sep_res, None).unwrap(), exact_mass, 1e-9, "cad_total_mass()");
     assert_rel_close(
         eval_measurement("cad_total_mass(\"SepAsm\")", &sep_res, &[], "kg").unwrap(),
         exact_mass,
         1e-9,
         "eval cad_total_mass(\"SepAsm\")",
     );
-    assert_rel_close(
-        cad_min_clearance(&sep_res, None).unwrap(),
-        exact_clear,
-        1e-9,
-        "cad_min_clearance()",
-    );
+    assert_rel_close(cad_min_clearance(&sep_res, None).unwrap(), exact_clear, 1e-9, "cad_min_clearance()");
     assert_rel_close(
         eval_measurement("cad_min_clearance()", &sep_res, &[], "mm").unwrap(),
         25.0,
@@ -364,10 +312,7 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
         0.0,
         "separated boxes must have zero interference volume"
     );
-    assert_eq!(
-        eval_measurement("cad_interference_volume(\"SepAsm\")", &sep_res, &[], "").unwrap(),
-        0.0
-    );
+    assert_eq!(eval_measurement("cad_interference_volume(\"SepAsm\")", &sep_res, &[], "").unwrap(), 0.0);
 
     assert_rel_close(
         dfm_min_wall_thickness(&sep_res, Some("box_a")).unwrap(),
@@ -401,16 +346,13 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
         "eval workcell_joint_margin(\"J1\")",
     );
     assert_rel_close(
-        eval_measurement("workcell_joint_margin(\"J1.angle\", -1.5, 1.5)", &sep_res, &[], "")
-            .unwrap(),
+        eval_measurement("workcell_joint_margin(\"J1.angle\", -1.5, 1.5)", &sep_res, &[], "").unwrap(),
         0.30,
         1e-12,
         "eval 3-arg workcell_joint_margin inside limits",
     );
     // Out-of-limits margin: J2 reaches -0.35 and 0.85 against [-0.30, 0.80] -> margin = -0.05 rad.
-    let viol_margin =
-        eval_measurement("workcell_joint_margin(\"J2.angle\", -0.3, 0.8)", &sep_res, &[], "")
-            .unwrap();
+    let viol_margin = eval_measurement("workcell_joint_margin(\"J2.angle\", -0.3, 0.8)", &sep_res, &[], "").unwrap();
     close(viol_margin, -0.05, 1e-12, "3-arg workcell_joint_margin violation");
 
     // 2. Overlapping boxes: x overlap [0.03, 0.05] (0.02 m), y [-0.02, 0.02] (0.04 m),
@@ -442,9 +384,7 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
     let mut clash_proj = Project::default();
     clash_proj.assemblies.push(clash_asm);
     let mut clash_res = blank_case_result(vec![], vec![], vec![]);
-    clash_res
-        .metrics
-        .extend(compute_project_cad_kpi_metrics(&clash_proj, 0, &clash_res));
+    clash_res.metrics.extend(compute_project_cad_kpi_metrics(&clash_proj, 0, &clash_res));
 
     assert_eq!(
         eval_measurement("cad_min_clearance(\"ClashAsm\")", &clash_res, &[], "").unwrap(),
@@ -466,10 +406,7 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
 
     // 1. Model & OptSetup must validate with zero errors.
     let errs = validation_errors(&p);
-    assert!(
-        errs.is_empty(),
-        "mfg_workcell_reach_tipping_opt validation errors: {errs:?}"
-    );
+    assert!(errs.is_empty(), "mfg_workcell_reach_tipping_opt validation errors: {errs:?}");
 
     // Use a 1.5 s horizon with dt = 5 ms so even t_move = 1.20 s has a 0.30 s static dwell while
     // keeping test runtime under a few seconds.
@@ -490,13 +427,9 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
 
     // Verify embedded SimReady assembly CAD KPI metrics are recorded and finite.
     let asm_mass = cad_total_mass(&r0, None).expect("workcell CAD total_mass metric");
-    let asm_ivol =
-        cad_interference_volume(&r0, None).expect("workcell CAD interference_volume metric");
+    let asm_ivol = cad_interference_volume(&r0, None).expect("workcell CAD interference_volume metric");
     assert!(asm_mass.is_finite() && asm_mass > 0.0, "workcell CAD mass = {asm_mass}");
-    assert!(
-        asm_ivol.is_finite() && asm_ivol >= 0.0,
-        "workcell CAD interference_volume = {asm_ivol}"
-    );
+    assert!(asm_ivol.is_finite() && asm_ivol >= 0.0, "workcell CAD interference_volume = {asm_ivol}");
 
     // 3. Fast constrained Bayesian optimization run verifying feasibility and convergence.
     let opt = p.opt.as_mut().expect("demo must have OptSetup");
@@ -507,19 +440,12 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
 
     let cancel = AtomicBool::new(false);
     let opt_res = run_optimization(&p, &cancel, None).expect("workcell run_optimization");
-    let best_idx = opt_res
-        .best_index
-        .expect("workcell optimization must find a feasible candidate");
+    let best_idx = opt_res.best_index.expect("workcell optimization must find a feasible candidate");
     let best = &opt_res.candidates[best_idx];
 
+    assert!(best.feasible, "best workcell candidate must be feasible (constraints = {:?})", best.constraints);
     assert!(
-        best.feasible,
-        "best workcell candidate must be feasible (constraints = {:?})",
-        best.constraints
-    );
-    assert!(
-        best.objectives.iter().all(|v| v.is_finite())
-            && best.constraints.iter().all(|v| v.is_finite()),
+        best.objectives.iter().all(|v| v.is_finite()) && best.constraints.iter().all(|v| v.is_finite()),
         "workcell optimization KPIs must be finite: obj={:?}, con={:?}",
         best.objectives,
         best.constraints

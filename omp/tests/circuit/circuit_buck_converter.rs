@@ -23,8 +23,7 @@ fn mean_after(r: &CaseResult, comp: &str, name: &str, t0: f64) -> f64 {
 fn peak_to_peak_after(r: &CaseResult, comp: &str, name: &str, t0: f64) -> f64 {
     let d = channel(r, comp, name);
     let tail: Vec<f64> = r.time.iter().zip(&d).filter(|(t, _)| **t >= t0 - 1e-12).map(|(_, y)| *y).collect();
-    tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-        - tail.iter().cloned().fold(f64::INFINITY, f64::min)
+    tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - tail.iter().cloned().fold(f64::INFINITY, f64::min)
 }
 
 #[test]
@@ -45,38 +44,32 @@ fn buck_converter() {
 
     let t0 = 9e-4;
     let vout = mean_after(&r, "C1", "voltage", t0);
-    assert!(
-        rel(vout, vout_ref) < 0.005,
-        "Vout {vout:.4} V vs conduction-loss-adjusted {vout_ref:.4} V"
-    );
+    assert!(rel(vout, vout_ref) < 0.005, "Vout {vout:.4} V vs conduction-loss-adjusted {vout_ref:.4} V");
     let il_mean = mean_after(&r, "L1", "current", t0);
-    assert!(
-        rel(il_mean, il_ref) < 0.005,
-        "I_L mean {il_mean:.4} A vs Vout_ref/R={il_ref:.4} A"
-    );
+    assert!(rel(il_mean, il_ref) < 0.005, "I_L mean {il_mean:.4} A vs Vout_ref/R={il_ref:.4} A");
 
     // Independent analytical inductor current and output voltage ripples over the final switching period (10 µs)
     let t_rip = p.study.t_end - 1.0 / fsw;
     let ripple_i = peak_to_peak_after(&r, "L1", "current", t_rip);
     let di_ref = (vin - vout_ref - il_ref * (r_on + r_l)) * duty / (l * fsw);
-    assert!(
-        rel(ripple_i, di_ref) < 0.01,
-        "I_L ripple {ripple_i:.5} A vs independent {di_ref:.5} A"
-    );
+    assert!(rel(ripple_i, di_ref) < 0.01, "I_L ripple {ripple_i:.5} A vs independent {di_ref:.5} A");
     let ripple_v = peak_to_peak_after(&r, "C1", "voltage", t_rip);
     let dv_ref = di_ref / (8.0 * c * fsw);
-    assert!(
-        rel(ripple_v, dv_ref) < 0.02,
-        "Vout ripple {ripple_v:.5} V vs ΔI/(8*C*f_sw)={dv_ref:.5} V"
-    );
+    assert!(rel(ripple_v, dv_ref) < 0.02, "Vout ripple {ripple_v:.5} V vs ΔI/(8*C*f_sw)={dv_ref:.5} V");
 
     // power balance: input = output + losses of the devices and the inductor. The input power is pulsed at
     // the switching frequency, so the balance uses the energy integrated over every solver step by ammeters
     // in the input and output lines.
     let mut b = B::new("x", "");
     b.p = demo_id("el_buck");
-    let (vin_id, q) = (b.p.components.iter().find(|c| c.name == "Vin").unwrap().id, b.p.components.iter().find(|c| c.name == "Q1").unwrap().id);
-    b.p.connections.retain(|x| !((x.a.comp == vin_id && x.a.interface == "p" && x.b.comp == q) || (x.b.comp == vin_id && x.b.interface == "p" && x.a.comp == q)));
+    let (vin_id, q) = (
+        b.p.components.iter().find(|c| c.name == "Vin").unwrap().id,
+        b.p.components.iter().find(|c| c.name == "Q1").unwrap().id,
+    );
+    b.p.connections.retain(|x| {
+        !((x.a.comp == vin_id && x.a.interface == "p" && x.b.comp == q)
+            || (x.b.comp == vin_id && x.b.interface == "p" && x.a.comp == q))
+    });
     let am = b.add("el_ammeter", "Iin", 0.0, 0.0, &[]);
     b.con(vin_id, "p", am, "p");
     b.con(am, "n", q, "d");
@@ -88,7 +81,11 @@ fn buck_converter() {
         (e.last().unwrap() - e[k]) / (r2.time.last().unwrap() - r2.time[k])
     };
     let (pin, pout) = (window("Iin"), window("Iout"));
-    println!("input {pin} W, output {pout} W, efficiency {} (sampled input power {})", pout / pin, mean_after(&r, "Vin", "power delivered", t0));
+    println!(
+        "input {pin} W, output {pout} W, efficiency {} (sampled input power {})",
+        pout / pin,
+        mean_after(&r, "Vin", "power delivered", t0)
+    );
     assert!(pin > pout && pout / pin > 0.9 && pout / pin < 0.99, "efficiency {}", pout / pin);
     let loss_q = last(&r, "Q1", "total loss (average)");
     let loss_d = last(&r, "D1", "total loss (average)");

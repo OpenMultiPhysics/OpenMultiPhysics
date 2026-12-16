@@ -33,8 +33,8 @@
 use crate::common::*;
 use omp::chrono::{Sim, shell_plasticity_eval};
 use omp::comp::{
-    FailureCriterion, LaminateLayup, PlyLayer, PlyMaterial, PuckIffMode, compute_abd,
-    evaluate_ply_failure, first_ply_failure, parse_stackup_notation, solve_clt,
+    FailureCriterion, LaminateLayup, PlyLayer, PlyMaterial, PuckIffMode, compute_abd, evaluate_ply_failure,
+    first_ply_failure, parse_stackup_notation, solve_clt,
 };
 use std::collections::HashMap;
 
@@ -69,12 +69,7 @@ fn run_laminate_cantilever(
         let mut c = Vec::with_capacity(4 * nx * ny);
         for iy in 0..ny {
             for ix in 0..nx {
-                c.extend_from_slice(&[
-                    nid(ix, iy),
-                    nid(ix + 1, iy),
-                    nid(ix + 1, iy + 1),
-                    nid(ix, iy + 1),
-                ]);
+                c.extend_from_slice(&[nid(ix, iy), nid(ix + 1, iy), nid(ix + 1, iy + 1), nid(ix, iy + 1)]);
             }
         }
         (c, 4)
@@ -96,10 +91,7 @@ fn run_laminate_cantilever(
         for (ei, e) in tris.iter().enumerate() {
             for k in 0..3 {
                 let (a, b_nd) = (e[k], e[(k + 1) % 3]);
-                edge_map
-                    .entry((a.min(b_nd), a.max(b_nd)))
-                    .or_default()
-                    .push((ei, e[(k + 2) % 3]));
+                edge_map.entry((a.min(b_nd), a.max(b_nd))).or_default().push((ei, e[(k + 2) % 3]));
             }
         }
         let mut c = Vec::with_capacity(6 * tris.len());
@@ -125,18 +117,7 @@ fn run_laminate_cantilever(
     sim.set_solver(0); // SparseLU
     let mesh = sim.mesh_add(false).expect("add FE mesh");
     let (first, count, part) = sim
-        .fe_shell_laminate_add(
-            mesh,
-            code,
-            &xyz,
-            Some(&dirs),
-            None,
-            &conn,
-            npe,
-            plies_flat,
-            15,
-            None,
-        )
+        .fe_shell_laminate_add(mesh, code, &xyz, Some(&dirs), None, &conn, npe, plies_flat, 15, None)
         .expect("fe_shell_laminate_add");
     assert_eq!(count as usize, n_nodes, "created node count mismatch");
     let n_layers = sim.fe_shell_num_layers(part);
@@ -150,23 +131,15 @@ fn run_laminate_cantilever(
     }
     if code == 24 {
         let clamped = sim.bst_clamp_edges(&root_nodes).expect("bst_clamp_edges");
-        assert_eq!(
-            clamped as usize, ny,
-            "expected {ny} clamped BST root edges, got {clamped}"
-        );
+        assert_eq!(clamped as usize, ny, "expected {ny} clamped BST root edges, got {clamped}");
     }
 
     // Apply uniform tip line load along x = l with trapezoidal nodal weights summing to 1.0
     let fn_one = sim.function(0, &[1.0]).expect("constant load function");
     for iy in 0..=ny {
-        let w = if iy == 0 || iy == ny {
-            0.5 / ny as f64
-        } else {
-            1.0 / ny as f64
-        };
+        let w = if iy == 0 || iy == ny { 0.5 / ny as f64 } else { 1.0 / ny as f64 };
         let g = first + nid(nx, iy);
-        sim.node_load(g, [0.0, 0.0, -p_tip * w], fn_one)
-            .expect("node_load");
+        sim.node_load(g, [0.0, 0.0, -p_tip * w], fn_one).expect("node_load");
     }
 
     sim.do_static(false).expect("linear static solve");
@@ -207,30 +180,20 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
         plasticity_kind: omp::comp::PlasticityKind::None,
     };
     let layup = LaminateLayup {
-        layers: angles
-            .iter()
-            .map(|&a| PlyLayer { thickness: t_p, angle_deg: a, material: mat.clone() })
-            .collect(),
+        layers: angles.iter().map(|&a| PlyLayer { thickness: t_p, angle_deg: a, material: mat.clone() }).collect(),
         symmetric: false,
         offset: 0.0,
     };
     let abd = compute_abd(&layup).expect("compute_abd");
     let h = 4.0 * t_p;
     let d11_exact = (h.powi(3) / 12.0) * (7.0 / 8.0 * e1 + 1.0 / 8.0 * e2);
-    assert!(
-        rel(abd.d[0][0], d11_exact) < 1e-12,
-        "CLT D11 mismatch: got {:.9} vs exact {:.9}",
-        abd.d[0][0],
-        d11_exact
-    );
+    assert!(rel(abd.d[0][0], d11_exact) < 1e-12, "CLT D11 mismatch: got {:.9} vs exact {:.9}", abd.d[0][0], d11_exact);
 
     // Pack 4 plies into stride-15 flat array for Sim::fe_shell_laminate_add:
     // [t, ortho, E, nu, Ex, Ey, nuxy, Gxy, Gxz, Gyz, rho, damp, theta_deg, yield_s, hard_H]
     let mut plies_flat = Vec::with_capacity(4 * 15);
     for &ang in &angles {
-        plies_flat.extend_from_slice(&[
-            t_p, 1.0, e1, nu12, e1, e2, nu12, g12, g12, g12, rho, 0.0, ang, 0.0, 0.0,
-        ]);
+        plies_flat.extend_from_slice(&[t_p, 1.0, e1, nu12, e1, e2, nu12, g12, g12, g12, rho, 0.0, ang, 0.0, 0.0]);
     }
 
     let (l, b, p_tip) = (0.4_f64, 0.04_f64, 0.2_f64);
@@ -240,10 +203,7 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
         // 1. Small 2x1 mesh: verify 4 layers stacked and coarse-mesh deflection bound (22% covers
         // the coarse 2-element curvature stiffening plus the 4-triangle BST rotation-free patch).
         let (n_layers_2x1, w_2x1) = run_laminate_cantilever(code, 2, 1, l, b, p_tip, &plies_flat);
-        assert_eq!(
-            n_layers_2x1, 4,
-            "{label} (2x1): fe_shell_num_layers = {n_layers_2x1}, expected 4"
-        );
+        assert_eq!(n_layers_2x1, 4, "{label} (2x1): fe_shell_num_layers = {n_layers_2x1}, expected 4");
         assert!(
             rel(w_2x1, w_clt) < 0.22,
             "{label} (2x1): tip deflection {w_2x1:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
@@ -253,10 +213,7 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
         // 2. Converged 8x2 mesh (27 nodes): verify tight agreement with CLT D11 and monotonic
         // refinement (< 3% for 4-node Reissner, < 6% for rotation-free BST triangle patch).
         let (n_layers_8x2, w_8x2) = run_laminate_cantilever(code, 8, 2, l, b, p_tip, &plies_flat);
-        assert_eq!(
-            n_layers_8x2, 4,
-            "{label} (8x2): fe_shell_num_layers = {n_layers_8x2}, expected 4"
-        );
+        assert_eq!(n_layers_8x2, 4, "{label} (8x2): fe_shell_num_layers = {n_layers_8x2}, expected 4");
         let tol_8x2 = if code == 20 { 0.03 } else { 0.06 };
         assert!(
             rel(w_8x2, w_clt) < tol_8x2,
@@ -300,9 +257,8 @@ fn chrono_shell_j2_plasticity_return_mapping() {
 
     for (kind, name) in [(1, "Reissner"), (0, "Kirchhoff")] {
         // Elastic check
-        let (yld_el, st_el, eqp_el) =
-            shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 0.0, strain_el)
-                .expect("elastic shell_plasticity_eval");
+        let (yld_el, st_el, eqp_el) = shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 0.0, strain_el)
+            .expect("elastic shell_plasticity_eval");
         assert!(!yld_el, "{name} elastic: unexpected yielding");
         assert_eq!(eqp_el, 0.0, "{name} elastic: eq_p = {eqp_el}, expected 0.0");
         assert!(
@@ -311,16 +267,11 @@ fn chrono_shell_j2_plasticity_return_mapping() {
             st_el[0],
             n11_el_exact
         );
-        assert!(
-            st_el[1].abs() < 1e-6 * n11_el_exact,
-            "{name} elastic N22: got {:.6e}, expected 0",
-            st_el[1]
-        );
+        assert!(st_el[1].abs() < 1e-6 * n11_el_exact, "{name} elastic N22: got {:.6e}, expected 0", st_el[1]);
 
         // Plastic uniaxial check
-        let (yld_pl, st_pl, eqp_pl) =
-            shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 0.0, strain_pl)
-                .expect("plastic shell_plasticity_eval");
+        let (yld_pl, st_pl, eqp_pl) = shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 0.0, strain_pl)
+            .expect("plastic shell_plasticity_eval");
         assert!(yld_pl, "{name} plastic: expected yielding at eps11 = 3*eps_y");
         assert!(
             rel(st_pl[0], n11_pl_exact) < 1e-6,
@@ -329,11 +280,7 @@ fn chrono_shell_j2_plasticity_return_mapping() {
             n11_pl_exact,
             rel(st_pl[0], n11_pl_exact)
         );
-        assert!(
-            st_pl[1].abs() < 1e-6 * n11_pl_exact,
-            "{name} plastic N22: got {:.6e}, expected ~0",
-            st_pl[1]
-        );
+        assert!(st_pl[1].abs() < 1e-6 * n11_pl_exact, "{name} plastic N22: got {:.6e}, expected ~0", st_pl[1]);
         assert!(
             rel(eqp_pl, eq_p_exact) < 1e-6,
             "{name} plastic eq_p: got {:.9e} vs exact {:.9e} (rel err {:.3e})",
@@ -369,30 +316,13 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
     let cf = PlyMaterial::carbon_epoxy_as4_3501_6();
     let qi = parse_stackup_notation("[0/45/-45/90]s", 0.125e-3, &cf).expect("parse [0/45/-45/90]s");
     let qi_angles: Vec<f64> = qi.effective_layers().iter().map(|l| l.angle_deg).collect();
-    assert_eq!(
-        qi_angles,
-        vec![0.0, 45.0, -45.0, 90.0, 90.0, -45.0, 45.0, 0.0],
-        "unexpected expanded ply angles"
-    );
-    assert!(
-        (qi.total_thickness() - 1.0e-3).abs() < 1e-15,
-        "total thickness {} vs 1e-3",
-        qi.total_thickness()
-    );
+    assert_eq!(qi_angles, vec![0.0, 45.0, -45.0, 90.0, 90.0, -45.0, 45.0, 0.0], "unexpected expanded ply angles");
+    assert!((qi.total_thickness() - 1.0e-3).abs() < 1e-15, "total thickness {} vs 1e-3", qi.total_thickness());
     let qi_abd = compute_abd(&qi).expect("QI ABD");
-    assert!(
-        rel(qi_abd.ex, qi_abd.ey) < 1e-12,
-        "quasi-isotropic Ex={} vs Ey={}",
-        qi_abd.ex,
-        qi_abd.ey
-    );
+    assert!(rel(qi_abd.ex, qi_abd.ey) < 1e-12, "quasi-isotropic Ex={} vs Ey={}", qi_abd.ex, qi_abd.ey);
     for i in 0..3 {
         for j in 0..3 {
-            assert!(
-                qi_abd.b[i][j].abs() < 1e-9,
-                "symmetric layup B[{i}][{j}] = {} != 0",
-                qi_abd.b[i][j]
-            );
+            assert!(qi_abd.b[i][j].abs() < 1e-9, "symmetric layup B[{i}][{j}] = {} != 0", qi_abd.b[i][j]);
         }
     }
 
@@ -474,7 +404,11 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
 
     // 3b. Half transverse tension (sigma_2 = 0.5 * Yt => RF = 2.0 across all 5 criteria, Puck Mode A)
     let rep_yt = evaluate_ply_failure([0.0, 0.5 * cf.yt, 0.0], [0.0, 0.5 * cf.yt / cf.e2, 0.0], &cf);
-    assert!((rep_yt.tsai_wu.strength_ratio - 2.0).abs() < 1e-12, "Tsai-Wu SR(0.5 Yt)={}", rep_yt.tsai_wu.strength_ratio);
+    assert!(
+        (rep_yt.tsai_wu.strength_ratio - 2.0).abs() < 1e-12,
+        "Tsai-Wu SR(0.5 Yt)={}",
+        rep_yt.tsai_wu.strength_ratio
+    );
     assert!((rep_yt.hashin.reserve_factor - 2.0).abs() < 1e-12, "Hashin RF(0.5 Yt)={}", rep_yt.hashin.reserve_factor);
     assert_eq!(rep_yt.puck.iff_mode, PuckIffMode::ModeA);
     assert!((rep_yt.puck.reserve_factor - 2.0).abs() < 1e-12, "Puck RF(0.5 Yt)={}", rep_yt.puck.reserve_factor);

@@ -43,8 +43,14 @@ fn solid_thermal_interface_wiring() {
     let (cold, hot) = (solve(0), solve(1));
     for c in COMPS {
         assert!(cold.metrics.iter().any(|m| m.0 == c), "component {c} produced no metrics");
-        assert!((metric(&cold, c, "operating temperature") - T_COLD).abs() < 1e-9, "{c}: cold operating temperature mismatch");
-        assert!((metric(&hot, c, "operating temperature") - T_HOT).abs() < 1e-9, "{c}: hot operating temperature mismatch");
+        assert!(
+            (metric(&cold, c, "operating temperature") - T_COLD).abs() < 1e-9,
+            "{c}: cold operating temperature mismatch"
+        );
+        assert!(
+            (metric(&hot, c, "operating temperature") - T_HOT).abs() < 1e-9,
+            "{c}: hot operating temperature mismatch"
+        );
     }
 
     let dt_ratio = (T_HOT - T_REF) / (T_COLD - T_REF);
@@ -63,14 +69,17 @@ fn solid_thermal_interface_wiring() {
     );
 
     // 2. solid_crack_2d: plane-strain thermal expansion Δu_y(h) = (1 + ν) α ΔT h, invariant K_I
-    let du_crack = metric(&hot, "Cracked panel", "top-edge mean u_y") - metric(&cold, "Cracked panel", "top-edge mean u_y");
+    let du_crack =
+        metric(&hot, "Cracked panel", "top-edge mean u_y") - metric(&cold, "Cracked panel", "top-edge mean u_y");
     let du_crack_exact = (1.0 + 0.33) * 12.0e-6 * dt_step * 0.3;
     assert!(
         (du_crack - du_crack_exact).abs() < 1e-5 * du_crack_exact,
         "Cracked panel Δu_y = {du_crack:.6e} m vs (1+ν) α ΔT h = {du_crack_exact:.6e} m"
     );
     assert!(
-        (metric(&hot, "Cracked panel", "K_I (interaction integral)") - metric(&cold, "Cracked panel", "K_I (interaction integral)")).abs()
+        (metric(&hot, "Cracked panel", "K_I (interaction integral)")
+            - metric(&cold, "Cracked panel", "K_I (interaction integral)"))
+        .abs()
             < 1e-6 * metric(&cold, "Cracked panel", "K_I (interaction integral)").abs(),
         "Cracked panel K_I must stay invariant under uniform free thermal expansion"
     );
@@ -78,7 +87,8 @@ fn solid_thermal_interface_wiring() {
     // 3. solid_cohesive_2d: thermal softening of arm stiffness & toughness scales compliance and peak load
     let s_cold = 1.0 - 5.0e-4 * (T_COLD - T_REF);
     let s_hot = 1.0 - 5.0e-4 * (T_HOT - T_REF);
-    let c_ratio = metric(&hot, "DCB specimen", "initial compliance") / metric(&cold, "DCB specimen", "initial compliance");
+    let c_ratio =
+        metric(&hot, "DCB specimen", "initial compliance") / metric(&cold, "DCB specimen", "initial compliance");
     assert!(
         (c_ratio - s_cold / s_hot).abs() < 1e-3,
         "DCB compliance ratio hot/cold = {c_ratio:.6} vs s_cold/s_hot = {:.6}",
@@ -125,13 +135,19 @@ fn solid_thermal_interface_wiring() {
     assert!((eps1_h / eps1_c - dt_ratio).abs() < 1e-10, "RVE ε_th1 ratio {} vs {dt_ratio}", eps1_h / eps1_c);
     let sig1_c = metric(&cold, "RVE", "clamped thermal stress σ_th1");
     let sig1_h = metric(&hot, "RVE", "clamped thermal stress σ_th1");
-    assert!(sig1_h < sig1_c && sig1_c < 0.0, "RVE clamped thermal stress must be compressive on heating ({sig1_c} -> {sig1_h} Pa)");
+    assert!(
+        sig1_h < sig1_c && sig1_c < 0.0,
+        "RVE clamped thermal stress must be compressive on heating ({sig1_c} -> {sig1_h} Pa)"
+    );
     assert!((sig1_h / sig1_c - dt_ratio).abs() < 1e-10, "RVE σ_th1 ratio {} vs {dt_ratio}", sig1_h / sig1_c);
 
     // 5. solid_drape: CLT thermal resultants N_Tx, shear-induced N_Txy, and exact flat cross-ply strain
     let ntx_c = metric(&cold, "Dome ply", "N_Tx flat");
     let ntx_h = metric(&hot, "Dome ply", "N_Tx flat");
-    assert!(ntx_h.abs() > ntx_c.abs() && ntx_c.abs() > 0.0, "Dome ply N_Tx flat must scale with ΔT ({ntx_c} -> {ntx_h} N/m)");
+    assert!(
+        ntx_h.abs() > ntx_c.abs() && ntx_c.abs() > 0.0,
+        "Dome ply N_Tx flat must scale with ΔT ({ntx_c} -> {ntx_h} N/m)"
+    );
     assert!((ntx_h / ntx_c - dt_ratio).abs() < 1e-10, "Dome ply N_Tx ratio {} vs {dt_ratio}", ntx_h / ntx_c);
     let eps_flat_h = metric(&hot, "Dome ply", "thermal strain ε_Tx flat");
     let a11_flat = metric(&hot, "Dome ply", "A11 flat");
@@ -142,7 +158,10 @@ fn solid_thermal_interface_wiring() {
         "Dome ply flat ε_Tx = {eps_flat_h:.6e} vs N_Tx/(A11+A12) = {eps_flat_exact:.6e}"
     );
     let ntxy_h = metric(&hot, "Dome ply", "N_Txy draped (most sheared)");
-    assert!(ntxy_h.abs() > 1.0e3, "sheared draped laminate at 600 K must develop non-zero thermal shear N_Txy, got {ntxy_h} N/m");
+    assert!(
+        ntxy_h.abs() > 1.0e3,
+        "sheared draped laminate at 600 K must develop non-zero thermal shear N_Txy, got {ntxy_h} N/m"
+    );
 
     // Mechanical benchmarks remain satisfied at both temperatures
     for (label, r) in [("300 K", &cold), ("600 K", &hot)] {
@@ -150,7 +169,8 @@ fn solid_thermal_interface_wiring() {
         assert!(kt_dev.abs() < 0.06, "{label}: K_t deviates {kt_dev} from Heywood");
         let k_dev = metric(r, "Cracked panel", "K_I deviation from Tada");
         assert!(k_dev.abs() < 5e-3, "{label}: K_I deviates {k_dev} from Tada");
-        let (c, c_bt) = (metric(r, "DCB specimen", "initial compliance"), metric(r, "DCB specimen", "beam-theory compliance"));
+        let (c, c_bt) =
+            (metric(r, "DCB specimen", "initial compliance"), metric(r, "DCB specimen", "beam-theory compliance"));
         assert!((c / c_bt - 1.0).abs() < 0.02, "{label}: DCB compliance {c} vs beam theory {c_bt} m/N");
         let e1_dev = metric(r, "RVE", "E1 deviation from the rule of mixtures");
         assert!(e1_dev.abs() < 3e-3, "{label}: E1 deviates {e1_dev} from the rule of mixtures");

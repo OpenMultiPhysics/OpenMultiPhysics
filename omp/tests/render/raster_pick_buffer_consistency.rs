@@ -13,11 +13,11 @@
 //!   about 3 % of the diagonal at these image sizes and camera distances).
 
 use crate::util::*;
+use emath::Pos2;
 use omp::render::baseline::baseline_scene;
 use omp::render::cpu_raster::rasterize;
 use omp::render::project::project;
 use omp::render::scene::{BG_ID, RenderScene};
-use emath::Pos2;
 use std::collections::HashSet;
 
 const W: usize = 320;
@@ -76,18 +76,28 @@ fn pick_buffer_agrees_with_image_and_geometry() {
                     let center = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
                     if pid == BG_ID {
                         assert_eq!(iz, 0.0, "{tag}: background pixel ({x}, {y}) has a depth");
-                        assert!(pick.lookup(center).is_none(), "{tag}: lookup finds a surface on the background ({x}, {y})");
+                        assert!(
+                            pick.lookup(center).is_none(),
+                            "{tag}: lookup finds a surface on the background ({x}, {y})"
+                        );
                         continue;
                     }
                     picked_pixels += 1;
                     assert!(iz > 0.0 && iz.is_finite(), "{tag}: pixel ({x}, {y}) id {pid} has inverse depth {iz}");
-                    assert!(valid.contains(&pid), "{tag}: pixel ({x}, {y}) has id {pid}, which is no component of the scene");
-                    let (lid, depth) = pick.lookup(center).unwrap_or_else(|| panic!("{tag}: lookup misses the surface at ({x}, {y})"));
+                    assert!(
+                        valid.contains(&pid),
+                        "{tag}: pixel ({x}, {y}) has id {pid}, which is no component of the scene"
+                    );
+                    let (lid, depth) =
+                        pick.lookup(center).unwrap_or_else(|| panic!("{tag}: lookup misses the surface at ({x}, {y})"));
                     assert_eq!(lid, pid, "{tag}: lookup id at ({x}, {y})");
                     assert_eq!(depth, 1.0 / iz, "{tag}: lookup depth at ({x}, {y})");
                     let w = b.cam.unproject(center, depth as f64);
                     for a in 0..3 {
-                        assert!(w[a] >= lo[a] - margin && w[a] <= hi[a] + margin, "{tag}: pixel ({x}, {y}) depth {depth} gives the point {w:?} outside the scene box {lo:?} .. {hi:?}");
+                        assert!(
+                            w[a] >= lo[a] - margin && w[a] <= hi[a] + margin,
+                            "{tag}: pixel ({x}, {y}) depth {depth} gives the point {w:?} outside the scene box {lo:?} .. {hi:?}"
+                        );
                     }
                 }
             }
@@ -103,7 +113,12 @@ fn pick_buffer_agrees_with_image_and_geometry() {
                 sc.spheres.len(),
                 sc.segs.len()
             );
-            for p in [Pos2::new(-1.0, 10.0), Pos2::new(10.0, -1.0), Pos2::new(W as f32 + 1.0, 10.0), Pos2::new(10.0, H as f32 + 1.0)] {
+            for p in [
+                Pos2::new(-1.0, 10.0),
+                Pos2::new(10.0, -1.0),
+                Pos2::new(W as f32 + 1.0, 10.0),
+                Pos2::new(10.0, H as f32 + 1.0),
+            ] {
                 assert!(pick.lookup(p).is_none(), "{tag}: lookup outside the image at {p:?}");
             }
         }

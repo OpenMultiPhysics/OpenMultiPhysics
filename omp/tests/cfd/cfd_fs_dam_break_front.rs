@@ -77,10 +77,7 @@ fn fs_dam_break_front() {
     let m0 = mass[1];
     let m_end = *mass.last().unwrap();
     let mass_err = (m_end - m0).abs() / m0;
-    assert!(
-        mass_err < 1.0e-4,
-        "dam break mass error = {mass_err:.3e} >= 1e-4"
-    );
+    assert!(mass_err < 1.0e-4, "dam break mass error = {mass_err:.3e} >= 1e-4");
 
     let viz = r.cfd.as_ref().expect("CFD viz missing");
     let frames = &viz.domains[0].frames;
@@ -110,14 +107,8 @@ fn fs_dam_break_front() {
     for (tau_target, ref_x) in [(1.0, 1.45), (2.0, 2.65), (2.5, 3.28)] {
         let t_target = tau_target / scale_t;
         let x_a = front_over_a(t_target);
-        assert!(
-            x_a > prev_x,
-            "dam break front must advance monotonically at τ={tau_target}: {x_a:.3} <= {prev_x:.3}"
-        );
-        assert!(
-            rel(x_a, ref_x) < 0.12,
-            "dam break at τ={tau_target}: X/a = {x_a:.3} vs Martin & Moyce {ref_x:.3}"
-        );
+        assert!(x_a > prev_x, "dam break front must advance monotonically at τ={tau_target}: {x_a:.3} <= {prev_x:.3}");
+        assert!(rel(x_a, ref_x) < 0.12, "dam break at τ={tau_target}: X/a = {x_a:.3} vs Martin & Moyce {ref_x:.3}");
         prev_x = x_a;
     }
 }

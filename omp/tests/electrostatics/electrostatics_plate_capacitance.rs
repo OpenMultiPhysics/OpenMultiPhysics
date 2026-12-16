@@ -10,8 +10,27 @@ fn electrostatics_plate_capacitance() {
     let (d, w, v, eps_r) = (0.01f64, 0.05f64, 100.0f64, 4.0f64);
     let eps = eps_r * 8.8541878128e-12;
     let mut bld = B::new("plate capacitor", "");
-    let bl = bld.add("fe_solid", "Dielectric", 300.0, 100.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.004)), ("min_size", n(0.004)), ("eps", n(eps))]);
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let bl = bld.add(
+        "fe_solid",
+        "Dielectric",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.004)),
+            ("min_size", n(0.004)),
+            ("eps", n(eps)),
+        ],
+    );
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     let v1 = bld.add("voltage_bc", "Plus", 100.0, 100.0, &[("V", f(FnSpec::Const { v }))]);
     bld.con(v1, "surface", bl, "plus");
     let v0 = bld.add("voltage_bc", "Ground", 500.0, 100.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);

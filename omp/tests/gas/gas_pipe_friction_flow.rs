@@ -8,12 +8,45 @@ use crate::common::*;
 fn pipe_flow_with_friction_and_exit_loss() {
     let (l, d, fd, p_amb, dp) = (2.0, 0.04, 0.02, 1.0e5, 1000.0);
     let mut b = B::new("pipe friction", "");
-    let src = b.add("gas_ambient", "Reservoir", 0.0, 0.0, &[("p", f(FnSpec::Const { v: p_amb + dp })), ("T", f(FnSpec::Const { v: 300.0 }))]);
-    let pipe = b.add("gas_pipe", "Pipe", 200.0, 0.0, &[("length", n(l)), ("d_a", n(d)), ("d_b", n(d)), ("ncells", i(40)), ("friction", ch("Constant Darcy factor")), ("f_d", n(fd)), ("p0", n(p_amb)), ("T0", n(300.0))]);
-    let out = b.add("gas_ambient", "Ambient", 400.0, 0.0, &[("p", f(FnSpec::Const { v: p_amb })), ("T", f(FnSpec::Const { v: 300.0 }))]);
+    let src = b.add(
+        "gas_ambient",
+        "Reservoir",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: p_amb + dp })), ("T", f(FnSpec::Const { v: 300.0 }))],
+    );
+    let pipe = b.add(
+        "gas_pipe",
+        "Pipe",
+        200.0,
+        0.0,
+        &[
+            ("length", n(l)),
+            ("d_a", n(d)),
+            ("d_b", n(d)),
+            ("ncells", i(40)),
+            ("friction", ch("Constant Darcy factor")),
+            ("f_d", n(fd)),
+            ("p0", n(p_amb)),
+            ("T0", n(300.0)),
+        ],
+    );
+    let out = b.add(
+        "gas_ambient",
+        "Ambient",
+        400.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: p_amb })), ("T", f(FnSpec::Const { v: 300.0 }))],
+    );
     b.con(src, "node", pipe, "a");
     b.con(pipe, "b", out, "node");
-    b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text(String::new())), ("p_amb", n(p_amb)), ("T_amb", n(300.0))]);
+    b.add(
+        "gas_setup",
+        "GasSetup",
+        0.0,
+        200.0,
+        &[("species_out", Value::Text(String::new())), ("p_amb", n(p_amb)), ("T_amb", n(300.0))],
+    );
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];

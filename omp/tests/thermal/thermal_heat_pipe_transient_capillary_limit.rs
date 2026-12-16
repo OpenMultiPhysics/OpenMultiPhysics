@@ -16,7 +16,13 @@ fn heat_pipe_flow_never_exceeds_the_capillary_limit() {
     let mut b = B::new("heat pipe cooldown", "");
     let m = b.add("th_mass", "Hot", 0.0, 0.0, &[("c", n(c)), ("T0", n(330.0))]);
     let s = b.add("th_temperature", "Sink", 300.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    let hp = b.add("th_heat_pipe", "Pipe", 150.0, 0.0, &[("g", n(g)), ("q_max", n(q_max)), ("g_off", n(0.05)), ("T_min", n(278.15)), ("T_max", n(523.15))]);
+    let hp = b.add(
+        "th_heat_pipe",
+        "Pipe",
+        150.0,
+        0.0,
+        &[("g", n(g)), ("q_max", n(q_max)), ("g_off", n(0.05)), ("T_min", n(278.15)), ("T_max", n(523.15))],
+    );
     b.con(hp, "evap", m, "node");
     b.con(hp, "cond", s, "node");
     let mut p = b.p;
@@ -36,7 +42,12 @@ fn heat_pipe_flow_never_exceeds_the_capillary_limit() {
             assert!((temp[i] - exact).abs() < 1e-6, "t = {}: T = {} vs {exact}", t[i], temp[i]);
         } else if t[i] >= 300.0 {
             let exact = 300.0 + 6.0 * (-(t[i] - 240.0) * g / c).exp();
-            assert!((temp[i] - 300.0) < 1.03 * (exact - 300.0) + 1e-6 && (temp[i] - 300.0) > 0.97 * (exact - 300.0) - 1e-6, "t = {}: T = {} vs {exact}", t[i], temp[i]);
+            assert!(
+                (temp[i] - 300.0) < 1.03 * (exact - 300.0) + 1e-6 && (temp[i] - 300.0) > 0.97 * (exact - 300.0) - 1e-6,
+                "t = {}: T = {} vs {exact}",
+                t[i],
+                temp[i]
+            );
         }
     }
 }

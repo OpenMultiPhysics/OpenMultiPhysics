@@ -28,7 +28,8 @@ fn heavy_top_precession() {
     p.study.out_dt = 1e-2;
     p.study.integrator = Integrator::Hht;
     let res = run(&p, 0);
-    let (x, y, z) = (channel(&res, "Disc", "position x"), channel(&res, "Disc", "position y"), channel(&res, "Disc", "position z"));
+    let (x, y, z) =
+        (channel(&res, "Disc", "position x"), channel(&res, "Disc", "position y"), channel(&res, "Disc", "position z"));
     let mut psi = vec![0.0];
     for k in 1..x.len() {
         let a = y[k].atan2(x[k]);

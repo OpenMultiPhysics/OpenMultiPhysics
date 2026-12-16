@@ -32,7 +32,11 @@ fn sampling_time_holds_the_output_between_samples() {
         let uk = kp * (r - wk);
         let pred = uk / bd + (wk - uk / bd) * a;
         let got = w[(k + 1) * steps];
-        assert!((got - pred).abs() < 0.01, "sample {k} (t = {} s): speed {got} rad/s vs the ZOH map {pred} rad/s from {wk} rad/s", res.time[k * steps]);
+        assert!(
+            (got - pred).abs() < 0.01,
+            "sample {k} (t = {} s): speed {got} rad/s vs the ZOH map {pred} rad/s from {wk} rad/s",
+            res.time[k * steps]
+        );
         k += 1;
     }
     assert!(k >= 14, "only {k} sampling intervals checked");
@@ -50,5 +54,8 @@ fn sampling_time_holds_the_output_between_samples() {
         }
         x
     };
-    assert!(rel(w_end, w_map) < 1e-3, "final speed {w_end} rad/s vs the discrete map {w_map} rad/s (fixed point {w_ss} rad/s)");
+    assert!(
+        rel(w_end, w_map) < 1e-3,
+        "final speed {w_end} rad/s vs the discrete map {w_map} rad/s (fixed point {w_ss} rad/s)"
+    );
 }

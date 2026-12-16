@@ -19,9 +19,27 @@ use crate::common::*;
 
 fn parked(obj: &str, yaw: f64) -> (f64, f64) {
     let mut bld = B::new("HMMWV on a slope", "");
-    let v = bld.add("vehicle_wheeled", "HMMWV", 300.0, 100.0, &[("model", ch("HMMWV (full)")), ("tire", ch("TMeasy")), ("init_pos", v3(0.0, 0.0, 0.7)), ("init_yaw", n(yaw))]);
-    let t = bld.add("vehicle_terrain", "Slope", 100.0, 250.0, &[("type", ch("Rigid mesh (OBJ)")), ("file", Value::Text(obj.to_string()))]);
-    let d = bld.add("vehicle_driver", "Driver", 500.0, 250.0, &[("throttle", f(FnSpec::Const { v: 0.0 })), ("braking", f(FnSpec::Const { v: 1.0 }))]);
+    let v = bld.add(
+        "vehicle_wheeled",
+        "HMMWV",
+        300.0,
+        100.0,
+        &[("model", ch("HMMWV (full)")), ("tire", ch("TMeasy")), ("init_pos", v3(0.0, 0.0, 0.7)), ("init_yaw", n(yaw))],
+    );
+    let t = bld.add(
+        "vehicle_terrain",
+        "Slope",
+        100.0,
+        250.0,
+        &[("type", ch("Rigid mesh (OBJ)")), ("file", Value::Text(obj.to_string()))],
+    );
+    let d = bld.add(
+        "vehicle_driver",
+        "Driver",
+        500.0,
+        250.0,
+        &[("throttle", f(FnSpec::Const { v: 0.0 })), ("braking", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(t, "vehicle", v, "systems");
     bld.con(d, "vehicle", v, "systems");
     let mut p = bld.p;
@@ -44,7 +62,21 @@ fn vehicle_roll_pitch_on_slope() {
     }
     let theta = 10f64.to_radians();
     let (l, tn) = (60.0, theta.tan());
-    let obj = format!("v {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nf 1 2 3\nf 1 3 4\n", -l, -l, -l * tn, l, -l, l * tn, l, l, l * tn, -l, l, -l * tn);
+    let obj = format!(
+        "v {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nf 1 2 3\nf 1 3 4\n",
+        -l,
+        -l,
+        -l * tn,
+        l,
+        -l,
+        l * tn,
+        l,
+        l,
+        l * tn,
+        -l,
+        l,
+        -l * tn
+    );
     let path = std::env::temp_dir().join(format!("omp_slope_{}.obj", std::process::id()));
     std::fs::write(&path, obj).expect("write the slope mesh");
     let path = path.to_string_lossy().to_string();

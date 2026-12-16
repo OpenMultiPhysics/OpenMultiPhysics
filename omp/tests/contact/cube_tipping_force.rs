@@ -18,9 +18,27 @@ fn cube(method: ContactMethod, force: f64) -> (f64, f64) {
     let side = 0.05;
     let mut bld = B::new("tipping cube", "");
     bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.8)), ("restitution", n(0.0))]);
-    let c = bld.add("body", "Cube", 200.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, side / 2.0)), ("collide", b(true)), ("friction", n(0.8)), ("restitution", n(0.0))]);
+    let c = bld.add(
+        "body",
+        "Cube",
+        200.0,
+        0.0,
+        &[
+            ("density", n(1000.0)),
+            ("pos", v3(0.0, 0.0, side / 2.0)),
+            ("collide", b(true)),
+            ("friction", n(0.8)),
+            ("restitution", n(0.0)),
+        ],
+    );
     bld.set_geom(c, box_asset("Cube", [0.0; 3], [side, side, side], [0.0; 3]));
-    let push = bld.add("force", "Push", 400.0, 0.0, &[("dir", v3(force, 0.0, 0.0)), ("point", v3(0.0, 0.0, side)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let push = bld.add(
+        "force",
+        "Push",
+        400.0,
+        0.0,
+        &[("dir", v3(force, 0.0, 0.0)), ("point", v3(0.0, 0.0, side)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(push, "to", c, "frame");
     let mut p = bld.p;
     p.study.contact_method = method;
@@ -47,7 +65,9 @@ fn cube_tipping_force() {
         let (dz, w) = cube(method, 1.05 * f_tip);
         println!("{method:?} 1.05·F_tip: center rise {dz:.3e} m, angular velocity {w:.3e} rad/s");
         if dz < 1e-3 || w < 0.5 {
-            fails.push(format!("{method:?}: the cube does not tip at 1.05·F_tip (center rise {dz:.3e} m, ω = {w:.3e} rad/s)"));
+            fails.push(format!(
+                "{method:?}: the cube does not tip at 1.05·F_tip (center rise {dz:.3e} m, ω = {w:.3e} rad/s)"
+            ));
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));

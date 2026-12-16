@@ -17,7 +17,12 @@ fn ev_cooling_energy_balance() {
     let t = &r.time;
     let pack = channel(&r, "ColdPlate", "wall temperature");
     let k = t.len() - 1;
-    assert!((pack[k] - pack[k - t.len() / 10]).abs() < 0.2, "the pack has not settled: {} vs {}", pack[k], pack[k - t.len() / 10]);
+    assert!(
+        (pack[k] - pack[k - t.len() / 10]).abs() < 0.2,
+        "the pack has not settled: {} vs {}",
+        pack[k],
+        pack[k - t.len() / 10]
+    );
     let q_rad = last(&r, "Radiator", "heat from side 1 to side 2");
     let p_shaft = last(&r, "Pump", "shaft power");
     assert!(rel(q_rad, 3000.0 + p_shaft) < 0.015, "radiator {q_rad} W vs {} W", 3000.0 + p_shaft);
@@ -25,7 +30,11 @@ fn ev_cooling_energy_balance() {
     // volume flows at the densities of their branches: the plate liquid is 0.4 K warmer than the pump liquid (beta =
     // 3.5e-4 1/K) and 0.1 bar apart in pressure (1/B = 4.5e-10 1/Pa), which separates them by 2e-4; the mass flows are
     // equal to the solver residual
-    assert!(rel(q_pump, last(&r, "ColdPlate", "flow")) < 1e-3, "flow of the plate {} vs {q_pump}", last(&r, "ColdPlate", "flow"));
+    assert!(
+        rel(q_pump, last(&r, "ColdPlate", "flow")) < 1e-3,
+        "flow of the plate {} vs {q_pump}",
+        last(&r, "ColdPlate", "flow")
+    );
     let q = q_pump / 60000.0;
     let dp = last(&r, "ColdPlate", "pressure drop");
     let d_t = last(&r, "ColdPlate", "outlet temperature") - last(&r, "ColdPlate", "inlet temperature");
@@ -35,6 +44,10 @@ fn ev_cooling_energy_balance() {
     assert!(rise > dp, "pump pressure rise {rise} Pa must exceed the plate drop {dp} Pa");
     let eta = last(&r, "Pump", "efficiency");
     let p_hyd = rise * q;
-    assert!(rel(last(&r, "Pump", "hydraulic power"), p_hyd) < 0.01, "hydraulic power {} vs {p_hyd}", last(&r, "Pump", "hydraulic power"));
+    assert!(
+        rel(last(&r, "Pump", "hydraulic power"), p_hyd) < 0.01,
+        "hydraulic power {} vs {p_hyd}",
+        last(&r, "Pump", "hydraulic power")
+    );
     assert!(rel(p_hyd / eta, p_shaft) < 0.01, "shaft power {p_shaft} W vs {} W", p_hyd / eta);
 }

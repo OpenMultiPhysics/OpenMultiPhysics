@@ -3,7 +3,7 @@
 //! same balance with the support reaction (sum of applied and reaction forces = 0), including the sign of the direction.
 
 use crate::common::*;
-use omp::audit::{audit_case, AuditStatus};
+use omp::audit::{AuditStatus, audit_case};
 use omp::model::{Case, CaseParam};
 
 /// Clamped Euler beam, static, tip load of 750 N with the given `dir` attribute.
@@ -31,7 +31,8 @@ fn cantilever(dir: Value) -> Project {
     let load = b.add("force", "TipLoad", 520.0, 200.0, &[("dir", dir)]);
     b.con(load, "to", beam, "end B");
     b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
-    b.p.cases.params = vec![CaseParam { name: "f".into(), unit: "N".into(), description: "tip load".into(), values: vec![750.0] }];
+    b.p.cases.params =
+        vec![CaseParam { name: "f".into(), unit: "N".into(), description: "tip load".into(), values: vec![750.0] }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Static;
     s.static_nonlinear = false;
@@ -43,11 +44,9 @@ fn cantilever(dir: Value) -> Project {
 fn equilibrium(p: &Project) -> (AuditStatus, f64) {
     let r = run(p, 0);
     let a = audit_case(p, &r);
-    let c = a
-        .checks
-        .iter()
-        .find(|c| c.name == "Static force equilibrium")
-        .unwrap_or_else(|| panic!("no static equilibrium check in {:?}", a.checks.iter().map(|c| &c.name).collect::<Vec<_>>()));
+    let c = a.checks.iter().find(|c| c.name == "Static force equilibrium").unwrap_or_else(|| {
+        panic!("no static equilibrium check in {:?}", a.checks.iter().map(|c| &c.name).collect::<Vec<_>>())
+    });
     (c.status, c.residual.unwrap_or(0.0))
 }
 

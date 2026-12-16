@@ -26,12 +26,19 @@ fn published_cycle_durations_and_distances() {
     assert!((n.max_speed_kmh() - 120.0).abs() < 1e-9, "NEDC maximum {} km/h", n.max_speed_kmh());
     let dn = n.distance_m() / 1e3;
     assert!(dn > 10.5 && dn < 11.2, "NEDC distance {dn} km");
-    assert!(DriveCycle::by_name("WLTP").is_some() && DriveCycle::by_name("ftp-75").is_some() && DriveCycle::by_name("xyz").is_none());
+    assert!(
+        DriveCycle::by_name("WLTP").is_some()
+            && DriveCycle::by_name("ftp-75").is_some()
+            && DriveCycle::by_name("xyz").is_none()
+    );
 }
 
 #[test]
 fn wltp_energy_with_the_traction_map() {
-    let drive = MotorDrive::new(PmsmSpec::linear(4.0, 0.015, 0.2e-3, 0.6e-3, 0.095), DriveLimits { vdc: 400.0, k_u: 0.95, svpwm: true, i_max: 400.0 });
+    let drive = MotorDrive::new(
+        PmsmSpec::linear(4.0, 0.015, 0.2e-3, 0.6e-3, 0.095),
+        DriveLimits { vdc: 400.0, k_u: 0.95, svpwm: true, i_max: 400.0 },
+    );
     let map = compute_map(&drive, &EffMapSettings { speed_max_rpm: 12000.0, n_speed: 25, n_torque: 21 }).expect("map");
     let cycle = DriveCycle::wltp_class3();
     let car = VehicleSpec::default();

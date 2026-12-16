@@ -30,7 +30,17 @@ const DEPTH: f64 = 1.0;
 const CURRENT: f64 = 10.0;
 
 fn region(id: u32, name: &str, material: &str, features: Vec<Feature>, sigma: Option<f64>) -> MagInlineRegion {
-    MagInlineRegion { id: Some(id), name: name.into(), material: material.into(), features, sigma, j_src: None, pm_dir: None, bh_points: None, use_total_potential: None }
+    MagInlineRegion {
+        id: Some(id),
+        name: name.into(),
+        material: material.into(),
+        features,
+        sigma,
+        j_src: None,
+        pm_dir: None,
+        bh_points: None,
+        use_total_potential: None,
+    }
 }
 
 fn circle(r: f64) -> Shape {
@@ -40,7 +50,19 @@ fn circle(r: f64) -> Shape {
 /// Inductance [H] and stored energy [J] of the coaxial pair with elements `elem` of `size`.
 fn coax(elem: &str, size: f64) -> (f64, f64) {
     let regions = vec![
-        region(0, "air", "Air", vec![union(circle(R_BOX)), subtract(circle(R1_OUT)), union(circle(R1_IN)), subtract(circle(R2_OUT)), union(circle(R2_IN))], None),
+        region(
+            0,
+            "air",
+            "Air",
+            vec![
+                union(circle(R_BOX)),
+                subtract(circle(R1_OUT)),
+                union(circle(R1_IN)),
+                subtract(circle(R2_OUT)),
+                union(circle(R2_IN)),
+            ],
+            None,
+        ),
         region(1, "inner", "Copper", vec![union(circle(R1_OUT)), subtract(circle(R1_IN))], Some(0.0)),
         region(2, "outer", "Copper", vec![union(circle(R2_OUT)), subtract(circle(R2_IN))], Some(0.0)),
     ];
@@ -50,14 +72,27 @@ fn coax(elem: &str, size: f64) -> (f64, f64) {
         "Dom2D",
         200.0,
         100.0,
-        &[("formulation", ch("Magnetostatic")), ("depth", n(DEPTH)), ("elem", ch(elem)), ("size", n(size)), ("air_bc", ch("Dirichlet A=0")), ("regions", Value::Text(serde_json::to_string(&regions).unwrap()))],
+        &[
+            ("formulation", ch("Magnetostatic")),
+            ("depth", n(DEPTH)),
+            ("elem", ch(elem)),
+            ("size", n(size)),
+            ("air_bc", ch("Dirichlet A=0")),
+            ("regions", Value::Text(serde_json::to_string(&regions).unwrap())),
+        ],
     );
     let w = bld.add(
         "mag_winding",
         "Coax",
         400.0,
         100.0,
-        &[("region", Value::Text("inner".into())), ("return_region", Value::Text("outer".into())), ("type", ch("Stranded")), ("turns", i(1)), ("i_src", f(FnSpec::Const { v: CURRENT }))],
+        &[
+            ("region", Value::Text("inner".into())),
+            ("return_region", Value::Text("outer".into())),
+            ("type", ch("Stranded")),
+            ("turns", i(1)),
+            ("i_src", f(FnSpec::Const { v: CURRENT })),
+        ],
     );
     bld.con(w, "domain", dom, "domain");
     let mut p = bld.p;
@@ -83,12 +118,19 @@ fn mag_coaxial_inductance_convergence() {
         let mut err = vec![];
         for size in [0.008, 0.004, 0.002] {
             let (l, w) = coax(elem, size);
-            assert!(rel(w, 0.5 * l * CURRENT * CURRENT) < 1e-3, "{elem} size {size}: W = {w:.6e} J vs L I²/2 = {:.6e} J", 0.5 * l * CURRENT * CURRENT);
+            assert!(
+                rel(w, 0.5 * l * CURRENT * CURRENT) < 1e-3,
+                "{elem} size {size}: W = {w:.6e} J vs L I²/2 = {:.6e} J",
+                0.5 * l * CURRENT * CURRENT
+            );
             err.push(w / w_exact - 1.0);
         }
         let p01 = (err[0] / err[1]).abs().log2();
         let p12 = (err[1] / err[2]).abs().log2();
-        println!("{elem}: W / exact ({w_exact:.5e} J) − 1 = {:+.5} / {:+.5} / {:+.5} at 8 / 4 / 2 mm, observed order {p01:.2} and {p12:.2}", err[0], err[1], err[2]);
+        println!(
+            "{elem}: W / exact ({w_exact:.5e} J) − 1 = {:+.5} / {:+.5} / {:+.5} at 8 / 4 / 2 mm, observed order {p01:.2} and {p12:.2}",
+            err[0], err[1], err[2]
+        );
         assert!(err[2].abs() < tol_fine, "{elem}: stored energy error {:+.5} at 2 mm", err[2]);
         assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "{elem}: error not decreasing ({err:?})");
         if elem == "Tri6" {
@@ -96,7 +138,10 @@ fn mag_coaxial_inductance_convergence() {
         } else {
             // 8 mm has min_size = 2 mm matching the 2 mm shell wall thickness (pre-asymptotic),
             // while 4 -> 2 mm is cleanly asymptotic and must hit order ~2 (>= 1.85).
-            assert!(p01 >= 1.25 && p12 >= 1.85, "{elem}: observed order {p01:.2} / {p12:.2} below 1.25 / 1.85 (errors {err:?})");
+            assert!(
+                p01 >= 1.25 && p12 >= 1.85,
+                "{elem}: observed order {p01:.2} / {p12:.2} below 1.25 / 1.85 (errors {err:?})"
+            );
         }
     }
 
@@ -116,14 +161,26 @@ fn mag_coaxial_inductance_convergence() {
             "Dom2D",
             200.0,
             100.0,
-            &[("formulation", ch("Magnetostatic")), ("depth", n(DEPTH)), ("elem", ch("Tri3")), ("size", n(size)), ("air_bc", ch("Dirichlet A=0")), ("regions", Value::Text(serde_json::to_string(&regions).unwrap()))],
+            &[
+                ("formulation", ch("Magnetostatic")),
+                ("depth", n(DEPTH)),
+                ("elem", ch("Tri3")),
+                ("size", n(size)),
+                ("air_bc", ch("Dirichlet A=0")),
+                ("regions", Value::Text(serde_json::to_string(&regions).unwrap())),
+            ],
         );
         let w = bld.add(
             "mag_winding",
             "Wire",
             400.0,
             100.0,
-            &[("region", Value::Text("wire".into())), ("type", ch("Stranded")), ("turns", i(1)), ("i_src", f(FnSpec::Const { v: CURRENT }))],
+            &[
+                ("region", Value::Text("wire".into())),
+                ("type", ch("Stranded")),
+                ("turns", i(1)),
+                ("i_src", f(FnSpec::Const { v: CURRENT })),
+            ],
         );
         bld.con(w, "domain", dom, "domain");
         let mut p = bld.p;
@@ -134,5 +191,8 @@ fn mag_coaxial_inductance_convergence() {
     let pw01 = (w_err[0] / w_err[1]).abs().log2();
     let pw12 = (w_err[1] / w_err[2]).abs().log2();
     assert!(w_err[2].abs() < 2e-3, "solid wire Tri3 error {:+.5} at 2 mm", w_err[2]);
-    assert!(pw01 >= 1.5 && pw12 >= 1.85, "solid wire Tri3 order {pw01:.2} / {pw12:.2} below 1.5 / 1.85 (errors {w_err:?})");
+    assert!(
+        pw01 >= 1.5 && pw12 >= 1.85,
+        "solid wire Tri3 order {pw01:.2} / {pw12:.2} below 1.5 / 1.85 (errors {w_err:?})"
+    );
 }

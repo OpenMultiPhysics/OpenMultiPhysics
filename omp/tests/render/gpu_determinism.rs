@@ -12,7 +12,12 @@ use crate::util::*;
 #[test]
 fn gpu_images_are_bit_identical_for_equal_seeds() {
     let Some(c) = gpu_check("determinism") else { return };
-    for key in ["run_vs_run_bit_identical", "tile_256_vs_32_bit_identical", "rebuilt_scene_bit_identical", "other_seed_differs"] {
+    for key in [
+        "run_vs_run_bit_identical",
+        "tile_256_vs_32_bit_identical",
+        "rebuilt_scene_bit_identical",
+        "other_seed_differs",
+    ] {
         assert_eq!(c[key].as_bool(), Some(true), "{key}: {c}");
     }
     assert_eq!(num(&c["bad_samples"]), 0.0, "NaN or infinite samples in the demo scene");

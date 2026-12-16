@@ -15,8 +15,24 @@ fn cascade(b_first: bool) -> CaseResult {
     let drag = b.add("torsion_spring", "Drag", 300.0, 150.0, &[("k", n(0.0)), ("c", n(0.5))]);
     let drive = b.add("torque_source", "Drive", 100.0, 0.0, &[("torque", f(FnSpec::Const { v: 0.0 }))]);
     let aux = b.add("torque_source", "Aux", 100.0, 150.0, &[("torque", f(FnSpec::Const { v: 0.0 }))]);
-    let a_attrs: Vec<(&str, Value)> = vec![("meas", pid_text("Wheel | speed")), ("sp", f(FnSpec::Const { v: 10.0 })), ("target", pid_text("Aux | torque")), ("kp", n(2.0)), ("ki", n(0.0)), ("u_min", n(-100.0)), ("u_max", n(100.0))];
-    let b_attrs: Vec<(&str, Value)> = vec![("meas", pid_text("CtlA | output")), ("sp", f(FnSpec::Const { v: 30.0 })), ("target", pid_text("Drive | torque")), ("kp", n(3.0)), ("ki", n(0.0)), ("u_min", n(-100.0)), ("u_max", n(100.0))];
+    let a_attrs: Vec<(&str, Value)> = vec![
+        ("meas", pid_text("Wheel | speed")),
+        ("sp", f(FnSpec::Const { v: 10.0 })),
+        ("target", pid_text("Aux | torque")),
+        ("kp", n(2.0)),
+        ("ki", n(0.0)),
+        ("u_min", n(-100.0)),
+        ("u_max", n(100.0)),
+    ];
+    let b_attrs: Vec<(&str, Value)> = vec![
+        ("meas", pid_text("CtlA | output")),
+        ("sp", f(FnSpec::Const { v: 30.0 })),
+        ("target", pid_text("Drive | torque")),
+        ("kp", n(3.0)),
+        ("ki", n(0.0)),
+        ("u_min", n(-100.0)),
+        ("u_max", n(100.0)),
+    ];
     if b_first {
         b.add("ctl_pid", "CtlB", 0.0, -150.0, &b_attrs);
         b.add("ctl_pid", "CtlA", 0.0, -300.0, &a_attrs);
@@ -43,14 +59,30 @@ fn cascade_result_does_not_depend_on_insertion_order() {
         let (x, y) = (channel(&ab, comp, name), channel(&ba, comp, name));
         assert_eq!(x.len(), y.len());
         for k in 0..x.len() {
-            assert!((x[k] - y[k]).abs() < 1e-12 * (1.0 + x[k].abs()), "{comp}:{name} sample {k}: {} (A first) vs {} (B first)", x[k], y[k]);
+            assert!(
+                (x[k] - y[k]).abs() < 1e-12 * (1.0 + x[k].abs()),
+                "{comp}:{name} sample {k}: {} (A first) vs {} (B first)",
+                x[k],
+                y[k]
+            );
         }
     }
     for r in [&ab, &ba] {
-        let (ua, mb, ub) = (channel(r, "CtlA", "output"), channel(r, "CtlB", "measurement"), channel(r, "CtlB", "output"));
-        assert!((ua[0] - 20.0).abs() < 1e-12 && (ub[0] - 30.0).abs() < 1e-12, "t = 0: u_A = {}, u_B = {} vs 20, 30", ua[0], ub[0]);
+        let (ua, mb, ub) =
+            (channel(r, "CtlA", "output"), channel(r, "CtlB", "measurement"), channel(r, "CtlB", "output"));
+        assert!(
+            (ua[0] - 20.0).abs() < 1e-12 && (ub[0] - 30.0).abs() < 1e-12,
+            "t = 0: u_A = {}, u_B = {} vs 20, 30",
+            ua[0],
+            ub[0]
+        );
         for k in 0..ua.len() {
-            assert!((mb[k] - ua[k]).abs() < 1e-12 * (1.0 + ua[k].abs()), "sample {k}: B measures {} but A outputs {}", mb[k], ua[k]);
+            assert!(
+                (mb[k] - ua[k]).abs() < 1e-12 * (1.0 + ua[k].abs()),
+                "sample {k}: B measures {} but A outputs {}",
+                mb[k],
+                ua[k]
+            );
         }
     }
 }

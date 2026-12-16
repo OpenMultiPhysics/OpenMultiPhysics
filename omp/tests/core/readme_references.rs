@@ -106,7 +106,9 @@ fn cli_calls(seg: &str) -> Vec<(String, Option<String>)> {
         let before = seg[..at].chars().next_back();
         let after = seg[from..].chars().next();
         // skip `omp-cli-foo`, `omp-clip`, `x/omp-cli` path pieces and the bare word at the end
-        if before.is_some_and(|c| is_id_char(c) || c == '-' || c == '/') || after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if before.is_some_and(|c| is_id_char(c) || c == '-' || c == '/')
+            || after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             continue;
         }
         let mut toks = seg[from..].split_whitespace().peekable();
@@ -119,7 +121,8 @@ fn cli_calls(seg: &str) -> Vec<(String, Option<String>)> {
         }
         let cmd: String = cmd.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         // Only the immediate positional token after `<cmd>` can be an example id; tokens after `--flag` are option values.
-        let arg = toks.next().filter(|t| !t.starts_with('-')).map(|t| t.trim_end_matches(['`', ')', ';', ',']).to_string());
+        let arg =
+            toks.next().filter(|t| !t.starts_with('-')).map(|t| t.trim_end_matches(['`', ')', ';', ',']).to_string());
         out.push((cmd, arg));
     }
     out
@@ -138,7 +141,10 @@ fn documented_cli_subcommands_exist_in_usage_text() {
             for (cmd, _) in cli_calls(&seg) {
                 seen += 1;
                 if !cmds.contains(&cmd) && !alias.contains(&cmd.as_str()) {
-                    missing.push(format!("{file}: `omp-cli {cmd}` (usage commands: {})", cmds.iter().cloned().collect::<Vec<_>>().join(" ")));
+                    missing.push(format!(
+                        "{file}: `omp-cli {cmd}` (usage commands: {})",
+                        cmds.iter().cloned().collect::<Vec<_>>().join(" ")
+                    ));
                 }
             }
         }
@@ -151,7 +157,21 @@ fn documented_cli_subcommands_exist_in_usage_text() {
 fn documented_example_ids_are_registered() {
     let ids: BTreeSet<String> = demos().iter().map(|d| d.id.to_string()).collect();
     // verbs whose first positional argument is an example id or a model file
-    let verbs = ["run", "check", "render", "export", "audio", "export-usd", "export-fmu", "visuals", "psycho", "opt", "mc", "doe", "show"];
+    let verbs = [
+        "run",
+        "check",
+        "render",
+        "export",
+        "audio",
+        "export-usd",
+        "export-fmu",
+        "visuals",
+        "psycho",
+        "opt",
+        "mc",
+        "doe",
+        "show",
+    ];
     let mut missing = Vec::new();
     let mut checked = 0usize;
     for file in ["../README.md", "README.md"] {
@@ -162,7 +182,8 @@ fn documented_example_ids_are_registered() {
                 }
                 let Some(arg) = arg else { continue };
                 // file names, placeholders and ellipses are not ids
-                if arg.is_empty() || !arg.chars().all(is_id_char) || !arg.starts_with(|c: char| c.is_ascii_lowercase()) {
+                if arg.is_empty() || !arg.chars().all(is_id_char) || !arg.starts_with(|c: char| c.is_ascii_lowercase())
+                {
                     continue;
                 }
                 checked += 1;
@@ -173,7 +194,12 @@ fn documented_example_ids_are_registered() {
         }
     }
     assert!(checked >= 10, "only {checked} example ids found in the docs; the extraction is broken");
-    assert!(missing.is_empty(), "example ids quoted in the docs are not registered ({} examples exist):\n{}", ids.len(), missing.join("\n"));
+    assert!(
+        missing.is_empty(),
+        "example ids quoted in the docs are not registered ({} examples exist):\n{}",
+        ids.len(),
+        missing.join("\n")
+    );
 }
 
 /// Quoted interface or attribute identifiers chained after a kind: `kind 'a' / 'b'`, `kind ('a', 'b')`.
@@ -259,7 +285,11 @@ fn prompt_interface_and_attribute_quotes_exist_on_the_kind() {
         }
     }
     assert!(checked >= 20, "only {checked} quoted names found after kinds; the extraction is broken");
-    assert!(missing.is_empty(), "prompt quotes interface or attribute names the kind does not have:\n{}", missing.join("\n"));
+    assert!(
+        missing.is_empty(),
+        "prompt quotes interface or attribute names the kind does not have:\n{}",
+        missing.join("\n")
+    );
 }
 
 #[test]
@@ -276,12 +306,21 @@ fn prompt_tool_names_are_registered_tools() {
         if !verbs.contains(verb) || w.ends_with('_') {
             continue;
         }
-        if tools.contains(w.as_str()) || kinds.contains(w.as_str()) || study_keys.contains(&w) || NOT_NAMES.contains(&w.as_str()) {
+        if tools.contains(w.as_str())
+            || kinds.contains(w.as_str())
+            || study_keys.contains(&w)
+            || NOT_NAMES.contains(&w.as_str())
+        {
             continue;
         }
         missing.push(w);
     }
-    assert!(missing.is_empty(), "prompt names tools that are not registered ({} tools exist): {}", tools.len(), missing.join(", "));
+    assert!(
+        missing.is_empty(),
+        "prompt names tools that are not registered ({} tools exist): {}",
+        tools.len(),
+        missing.join(", ")
+    );
 }
 
 /// Property keys of the `set_study` tool schema.
@@ -313,12 +352,21 @@ fn prompt_kind_prefixed_names_resolve() {
         if !prefixes.contains(p) || w.ends_with('_') {
             continue;
         }
-        if kinds.contains(&w) || tools.contains(&w) || ids.contains(&w) || study.contains(&w) || NOT_NAMES.contains(&w.as_str()) {
+        if kinds.contains(&w)
+            || tools.contains(&w)
+            || ids.contains(&w)
+            || study.contains(&w)
+            || NOT_NAMES.contains(&w.as_str())
+        {
             continue;
         }
         missing.push(w);
     }
-    assert!(missing.is_empty(), "kind-like names in the prompt that no kind, example, tool or study key has: {}", missing.join(", "));
+    assert!(
+        missing.is_empty(),
+        "kind-like names in the prompt that no kind, example, tool or study key has: {}",
+        missing.join(", ")
+    );
 }
 
 /// Integer written directly before `suffix` (digits only), for each occurrence in `text`.
@@ -328,7 +376,8 @@ fn counts_before(text: &str, suffix: &str) -> Vec<(usize, usize)> {
     while let Some(k) = text[from..].find(suffix) {
         let at = from + k;
         from = at + suffix.len();
-        let digits: String = text[..at].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+        let digits: String =
+            text[..at].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
         if let Ok(n) = digits.parse::<usize>() {
             let line = text[..at].matches('\n').count() + 1;
             out.push((line, n));
@@ -347,14 +396,19 @@ fn documented_counts_match_registries() {
     let mut found = 0usize;
     for file in ["../README.md", "README.md"] {
         let t = doc(file);
-        for (suffix, want, what) in [(" tools", n_tools, "tools"), ("-case", n_bench, "scorecard cases"), (" library components", n_kinds, "library components")] {
+        for (suffix, want, what) in [
+            (" tools", n_tools, "tools"),
+            ("-case", n_bench, "scorecard cases"),
+            (" library components", n_kinds, "library components"),
+        ] {
             for (line, n) in counts_before(&t, suffix) {
                 // " tools" is also used for unrelated things; only count claims about the MCP server
                 let l = t.lines().nth(line - 1).unwrap_or("");
                 if suffix == " tools" && !l.contains("omp-mcp") && !l.contains("MCP") {
                     continue;
                 }
-                if suffix == "-case" && !l.contains("cenario") && !l.contains("corecard") && !l.contains("verification") {
+                if suffix == "-case" && !l.contains("cenario") && !l.contains("corecard") && !l.contains("verification")
+                {
                     continue;
                 }
                 found += 1;
@@ -367,7 +421,9 @@ fn documented_counts_match_registries() {
     for (line, n) in counts_before(&usage, " built-in analytic benchmarks") {
         found += 1;
         if n != n_bench {
-            wrong.push(format!("omp-cli usage text line {line}: says {n} built-in analytic benchmarks, scorecard has {n_bench}"));
+            wrong.push(format!(
+                "omp-cli usage text line {line}: says {n} built-in analytic benchmarks, scorecard has {n_bench}"
+            ));
         }
     }
     assert!(found >= 4, "only {found} documented counts found; the extraction is broken");

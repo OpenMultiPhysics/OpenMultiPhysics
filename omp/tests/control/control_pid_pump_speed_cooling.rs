@@ -39,14 +39,30 @@ fn pump_speed_control_holds_the_plate_with_the_energy_balance_speed() {
     let t_sp = 338.15;
     let w_ss = pump_speed_for(2000.0, t_sp);
     // end of the run: set-point held, pump speed and flow rate from the energy balance of the ring
-    assert!((last(&res, "ColdPlate", "temperature") - t_sp).abs() < 0.02, "plate {} K", last(&res, "ColdPlate", "temperature"));
+    assert!(
+        (last(&res, "ColdPlate", "temperature") - t_sp).abs() < 0.02,
+        "plate {} K",
+        last(&res, "ColdPlate", "temperature")
+    );
     let w = last(&res, "PlatePID", "output");
     assert!(rel(w, w_ss) < 5e-3, "pump speed {w} rad/s vs {w_ss}");
-    assert!(rel(last(&res, "Pump", "flow rate"), 5.0 * w_ss / 300.0) < 5e-3, "flow {} L/min", last(&res, "Pump", "flow rate"));
-    assert!(rel(last(&res, "PumpShaft", "speed"), w_ss) < 5e-3, "shaft speed {} rad/s", last(&res, "PumpShaft", "speed"));
+    assert!(
+        rel(last(&res, "Pump", "flow rate"), 5.0 * w_ss / 300.0) < 5e-3,
+        "flow {} L/min",
+        last(&res, "Pump", "flow rate")
+    );
+    assert!(
+        rel(last(&res, "PumpShaft", "speed"), w_ss) < 5e-3,
+        "shaft speed {} rad/s",
+        last(&res, "PumpShaft", "speed")
+    );
     // the radiator rejects Q plus the pump losses: T_rad = T_amb + (Q + P_pump)/UA
     let t_rad = 308.15 + (2000.0 + 20.0 * (w_ss / 300.0).powi(3)) / 250.0;
-    assert!((last(&res, "Radiator", "temperature") - t_rad).abs() < 0.1, "radiator {} K vs {t_rad}", last(&res, "Radiator", "temperature"));
+    assert!(
+        (last(&res, "Radiator", "temperature") - t_rad).abs() < 0.1,
+        "radiator {} K vs {t_rad}",
+        last(&res, "Radiator", "temperature")
+    );
     // light load: 0.6 kW would need 25 rad/s, below the 60 rad/s minimum: the pump idles, the plate sits at its open-loop temperature,
     // the output is at the limit and the integral term is held at zero
     let t = &res.time;
@@ -58,7 +74,10 @@ fn pump_speed_control_holds_the_plate_with_the_energy_balance_speed() {
     let out = channel(&res, "PlatePID", "output");
     let integ = channel(&res, "PlatePID", "integral term");
     assert!((out[k] - 60.0).abs() < 1e-9, "output {} rad/s", out[k]);
-    assert!(integ[..=k].iter().all(|x| x.abs() < 1e-9), "the integrator must not wind up while the output is at the limit");
+    assert!(
+        integ[..=k].iter().all(|x| x.abs() < 1e-9),
+        "the integrator must not wind up while the output is at the limit"
+    );
     // limits hold all the time; the load step overshoots by a few kelvin only (without anti-windup: 89 °C)
     assert!(out.iter().all(|x| *x >= 60.0 - 1e-9 && *x <= 300.0 + 1e-9));
     let peak = temp.iter().cloned().fold(f64::MIN, f64::max);

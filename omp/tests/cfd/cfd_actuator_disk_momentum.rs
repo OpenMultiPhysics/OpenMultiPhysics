@@ -13,7 +13,8 @@ fn actuator_disk_inflow_matches_momentum_theory() {
     }
     let mut p = demo_id("cfd_propeller");
     // the flow and the rotor only (no acoustic model)
-    let drop: Vec<u32> = p.components.iter().filter(|c| c.kind.starts_with("ac_") || c.kind.starts_with("wbm")).map(|c| c.id).collect();
+    let drop: Vec<u32> =
+        p.components.iter().filter(|c| c.kind.starts_with("ac_") || c.kind.starts_with("wbm")).map(|c| c.id).collect();
     p.components.retain(|c| !drop.contains(&c.id));
     p.connections.retain(|x| !drop.contains(&x.a.comp) && !drop.contains(&x.b.comp));
     let dom = p.components.iter().find(|c| c.kind == "cfd_domain").unwrap().id;

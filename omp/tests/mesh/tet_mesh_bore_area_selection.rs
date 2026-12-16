@@ -24,8 +24,19 @@ fn tet_mesh_bore_area_selection() {
             s(Shape::Box { center: [0.0, -0.5, l / 2.0], size: [2.0, 1.0, 1.0], rot: [0.0; 3] }),
         ],
     );
-    let pts: Vec<[f64; 3]> = (0..=60).flat_map(|j| (0..360).map(move |k| { let t = TAU * k as f64 / 360.0; [ri * t.cos(), ri * t.sin(), l * j as f64 / 60.0] })).collect();
-    let bore = |r: f64| fe::Area { name: "bore".into(), sel: vec![fe::Selector::Paint { pts: pts.clone(), radius: r }], surface_only: true };
+    let pts: Vec<[f64; 3]> = (0..=60)
+        .flat_map(|j| {
+            (0..360).map(move |k| {
+                let t = TAU * k as f64 / 360.0;
+                [ri * t.cos(), ri * t.sin(), l * j as f64 / 60.0]
+            })
+        })
+        .collect();
+    let bore = |r: f64| fe::Area {
+        name: "bore".into(),
+        sel: vec![fe::Selector::Paint { pts: pts.clone(), radius: r }],
+        surface_only: true,
+    };
     let exact = FRAC_PI_2 * ri * l;
     for shape in [ElemShape::Tet10, ElemShape::Tet4] {
         let mut last_flat = f64::INFINITY;
@@ -65,7 +76,10 @@ fn tet_mesh_bore_area_selection() {
                 assert_eq!(wrong, 0, "{shape:?} h {h} brush {brush}: faces off the bore selected");
                 assert_eq!(wrong_nodes, 0, "{shape:?} h {h} brush {brush}: nodes off the bore selected");
                 assert_eq!(sel.len(), all_bore, "{shape:?} h {h} brush {brush}: bore faces missed");
-                assert!(rel(-va[0], ri * l) < 1e-9 && rel(-va[1], ri * l) < 1e-9 && va[2].abs() < 2e-3 * ri * l, "{shape:?} h {h}: vector area {va:?}");
+                assert!(
+                    rel(-va[0], ri * l) < 1e-9 && rel(-va[1], ri * l) < 1e-9 && va[2].abs() < 2e-3 * ri * l,
+                    "{shape:?} h {h}: vector area {va:?}"
+                );
                 if shape == ElemShape::Tet10 {
                     assert!(rel(area, exact) < 1e-5, "h {h}: curved bore area off by {:.2e}", rel(area, exact));
                 }

@@ -26,10 +26,20 @@ fn support_reaction_sign_roller() {
     let applied = last(&r, "Load", "applied force");
     assert!(rel(applied, load) < 1e-9, "applied load {applied} N");
     // the pin at the left joint is the Fixed Support that is neither the roller nor the in-plane guide
-    let pin = p.components.iter().find(|c| c.kind == "fixed_support" && c.name != "Roller" && c.name != "In-plane guide").expect("left support").name.clone();
+    let pin = p
+        .components
+        .iter()
+        .find(|c| c.kind == "fixed_support" && c.name != "Roller" && c.name != "In-plane guide")
+        .expect("left support")
+        .name
+        .clone();
     let (fl, fr) = (last(&r, &pin, "reaction Fz"), last(&r, "Roller", "reaction Fz"));
     assert!((fl - 0.5 * load).abs() < 1e-3 * load, "left support: Fz = {fl} N vs +{} N", 0.5 * load);
-    assert!((fr - 0.5 * load).abs() < 1e-3 * load, "roller: Fz = {fr} N vs +{} N (the sign was reversed before the fix)", 0.5 * load);
+    assert!(
+        (fr - 0.5 * load).abs() < 1e-3 * load,
+        "roller: Fz = {fr} N vs +{} N (the sign was reversed before the fix)",
+        0.5 * load
+    );
     assert!((fl + fr - load).abs() < 1e-3 * load, "vertical equilibrium: {fl} + {fr} N vs {load} N");
     // the roller leaves x free: no horizontal force; the guide carries nothing
     assert!(last(&r, "Roller", "reaction Fx").abs() < 1e-3 * load, "roller Fx = {}", last(&r, "Roller", "reaction Fx"));

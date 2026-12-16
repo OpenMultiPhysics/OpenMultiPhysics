@@ -8,7 +8,7 @@
 //!   grading exponent beta = 1 - mu/2 = 2/3 (size r^(2/3) towards the corner).
 
 use crate::common::*;
-use omp::fe::sizing::{BoundaryGeom, SizeField, Singular, SizingSpec, build_size_field, resample_curve};
+use omp::fe::sizing::{BoundaryGeom, Singular, SizeField, SizingSpec, build_size_field, resample_curve};
 use std::f64::consts::PI;
 
 fn close(a: f64, b: f64, tol: f64, what: &str) {
@@ -16,7 +16,9 @@ fn close(a: f64, b: f64, tol: f64, what: &str) {
 }
 
 fn polygon(m: usize, r: f64) -> Vec<[f64; 3]> {
-    (0..m).map(|i| [r * (2.0 * PI * i as f64 / m as f64).cos(), r * (2.0 * PI * i as f64 / m as f64).sin(), 0.0]).collect()
+    (0..m)
+        .map(|i| [r * (2.0 * PI * i as f64 / m as f64).cos(), r * (2.0 * PI * i as f64 / m as f64).sin(), 0.0])
+        .collect()
 }
 
 #[test]
@@ -90,7 +92,8 @@ fn e7a_proximity_size_between_parallel_walls() {
 
 #[test]
 fn e7a_singular_corner_of_the_l_shape() {
-    let l = vec![[-1.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
+    let l =
+        vec![[-1.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
     let bg = BoundaryGeom::from_polyline(&l, true);
     let corners = bg.reentrant_corners(20.0);
     assert_eq!(corners.len(), 1, "{corners:?}");

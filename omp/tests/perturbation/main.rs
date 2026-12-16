@@ -27,28 +27,17 @@ use omp::audit::{AuditStatus, PhysicsAudit, audit_case};
 
 /// Returns all validation error messages (`issue.error == true`) of `p`.
 pub fn validation_error_texts(p: &Project) -> Vec<String> {
-    omp::validate::validate(p)
-        .into_iter()
-        .filter(|i| i.error)
-        .map(|i| i.text(p))
-        .collect()
+    omp::validate::validate(p).into_iter().filter(|i| i.error).map(|i| i.text(p)).collect()
 }
 
 /// Returns all validation warning messages (`issue.error == false`) of `p`.
 pub fn validation_warning_texts(p: &Project) -> Vec<String> {
-    omp::validate::validate(p)
-        .into_iter()
-        .filter(|i| !i.error)
-        .map(|i| i.text(p))
-        .collect()
+    omp::validate::validate(p).into_iter().filter(|i| !i.error).map(|i| i.text(p)).collect()
 }
 
 /// Asserts that every time sample, channel series, metric, curve, spectrum, and mode in `r` is finite.
 pub fn assert_all_finite(label: &str, r: &CaseResult) {
-    assert!(
-        r.time.iter().all(|t| t.is_finite()),
-        "{label}: non-finite time sample"
-    );
+    assert!(r.time.iter().all(|t| t.is_finite()), "{label}: non-finite time sample");
     for (ch, series) in r.channels.iter().zip(&r.data) {
         assert!(
             series.iter().all(|v| v.is_finite()),
@@ -58,10 +47,7 @@ pub fn assert_all_finite(label: &str, r: &CaseResult) {
         );
     }
     for (comp, name, val, _) in &r.metrics {
-        assert!(
-            val.is_finite(),
-            "{label}: non-finite metric '{comp} | {name}' = {val}"
-        );
+        assert!(val.is_finite(), "{label}: non-finite metric '{comp} | {name}' = {val}");
     }
     for cv in &r.curves {
         assert!(
@@ -106,12 +92,7 @@ pub fn assert_audit_pass(label: &str, p: &Project, r: &CaseResult) -> PhysicsAud
 /// Runs [`audit_case`] and asserts the audit status is not [`AuditStatus::Fail`].
 pub fn assert_audit_not_fail(label: &str, p: &Project, r: &CaseResult) -> PhysicsAudit {
     let audit = audit_case(p, r);
-    assert_ne!(
-        audit.status,
-        AuditStatus::Fail,
-        "{label}: physics audit failed ({})",
-        audit.summary
-    );
+    assert_ne!(audit.status, AuditStatus::Fail, "{label}: physics audit failed ({})", audit.summary);
     audit
 }
 
@@ -265,10 +246,7 @@ pub fn extend_transient_5x(p: &mut Project) {
             || k.starts_with("vbd_")
             || matches!(k, "fe_solid" | "dem_cloud" | "particle_cloud")
     });
-    if is_heavy_3d
-        && p.study.t_end > 0.0
-        && (p.study.out_dt <= 0.0 || p.study.t_end / p.study.out_dt > 600.0)
-    {
+    if is_heavy_3d && p.study.t_end > 0.0 && (p.study.out_dt <= 0.0 || p.study.t_end / p.study.out_dt > 600.0) {
         p.study.out_dt = (p.study.t_end / 600.0).max(p.study.dt);
     }
 }

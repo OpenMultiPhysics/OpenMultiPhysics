@@ -26,11 +26,7 @@ fn voice_coil_housing_recoil_conserves_momentum_and_energy() {
     let vh = channel(&r, "Housing", "velocity z");
 
     // Linear momentum conservation at every recorded frame.
-    let max_mom = vc
-        .iter()
-        .zip(vh.iter())
-        .map(|(&a, &b)| (m_c * a + m_h * b).abs())
-        .fold(0.0_f64, f64::max);
+    let max_mom = vc.iter().zip(vh.iter()).map(|(&a, &b)| (m_c * a + m_h * b).abs()).fold(0.0_f64, f64::max);
     assert!(max_mom < 1e-4, "linear momentum m_c*v_c + m_h*v_h drifted by {max_mom:.3e} N*s");
 
     let vc_end = *vc.last().unwrap();

@@ -30,7 +30,23 @@ fn cantilever_generalized_modal_masses() {
     let mass = rho * area * l;
 
     let mut bld = B::new("cantilever", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(0.05)), ("min_size", n(0.05)), ("wy", n(wy)), ("wz", n(wz)), ("E", n(e)), ("nu", n(0.3)), ("rho", n(rho)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("wy", n(wy)),
+            ("wz", n(wz)),
+            ("E", n(e)),
+            ("nu", n(0.3)),
+            ("rho", n(rho)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [l, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
     let mut p = bld.p;

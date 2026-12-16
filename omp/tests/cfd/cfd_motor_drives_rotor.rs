@@ -15,13 +15,37 @@ fn motor_drives_rotor_to_torque_balance() {
         return;
     }
     let mut b = B::new("Motor drives rotor", "");
-    let d = b.add("cfd_domain", "Air", 0.0, 0.0, &[("dim", ch("3D (D3Q19)")), ("cells", i(48)), ("u_inf", f(FnSpec::Const { v: 0.0 })), ("frame_px", i(16)), ("vol_cells", i(0))]);
+    let d = b.add(
+        "cfd_domain",
+        "Air",
+        0.0,
+        0.0,
+        &[
+            ("dim", ch("3D (D3Q19)")),
+            ("cells", i(48)),
+            ("u_inf", f(FnSpec::Const { v: 0.0 })),
+            ("frame_px", i(16)),
+            ("vol_cells", i(0)),
+        ],
+    );
     b.set_geom(d, box_asset("Air", [0.0; 3], [0.6, 0.6, 0.6], [0.0; 3]));
-    let rot = b.add("cfd_rotor", "Prop", 100.0, 0.0, &[("diameter", n(0.254)), ("pitch", n(0.114)), ("axis", v3(0.0, 0.0, 1.0)), ("rpm_max", n(7000.0))]);
+    let rot = b.add(
+        "cfd_rotor",
+        "Prop",
+        100.0,
+        0.0,
+        &[("diameter", n(0.254)), ("pitch", n(0.114)), ("axis", v3(0.0, 0.0, 1.0)), ("rpm_max", n(7000.0))],
+    );
     let sh = b.add("shaft", "Rotor", 200.0, 0.0, &[("inertia", n(2e-4))]);
     let v = b.add("el_vsource", "Battery", 0.0, 100.0, &[("dc", n(V))]);
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 100.0, 100.0, &[("preset", ch("Custom")), ("ra", n(R)), ("la", n(1e-4)), ("k", n(K))]);
+    let m = b.add(
+        "el_dc_motor",
+        "Motor",
+        100.0,
+        100.0,
+        &[("preset", ch("Custom")), ("ra", n(R)), ("la", n(1e-4)), ("k", n(K))],
+    );
     let am = b.add("el_ammeter", "Current", 200.0, 100.0, &[]);
     b.con(v, "p", am, "p");
     b.con(am, "n", m, "p");

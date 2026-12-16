@@ -18,7 +18,18 @@ fn log_of(out_dt: f64) -> Vec<String> {
         "Acoustics",
         400.0,
         100.0,
-        &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1".into())), ("h", n(0.03)), ("patches", i(4)), ("c", n(343.0)), ("rho", n(1.21)), ("store_fields", Value::Bool(false)), ("f_min", n(50.0)), ("f_max", n(400.0)), ("n_freq", i(3))],
+        &[
+            ("mode", ch("Radiation of the connected body (rigid or FE solid)")),
+            ("mics", Value::Text("0 0 1".into())),
+            ("h", n(0.03)),
+            ("patches", i(4)),
+            ("c", n(343.0)),
+            ("rho", n(1.21)),
+            ("store_fields", Value::Bool(false)),
+            ("f_min", n(50.0)),
+            ("f_max", n(400.0)),
+            ("n_freq", i(3)),
+        ],
     );
     b.con(ac, "body", s, "frame");
     let mut p = b.p;

@@ -26,17 +26,23 @@ fn bad_options_are_refused_with_the_usage() {
     worker(&["--max-job-secs"]).fails(2, &["--max-job-secs needs a value", "usage: omp-worker"]);
     worker(&["--jobs"]).fails(2, &["--jobs needs a value", "usage: omp-worker"]);
     // an empty --token clears OMP_WORKER_TOKEN, so the refusal does not depend on the environment
-    worker(&["--bind", "0.0.0.0:0", "--token", ""]).fails(2, &["refusing to listen on 0.0.0.0:0 without a token", "--token"]);
+    worker(&["--bind", "0.0.0.0:0", "--token", ""])
+        .fails(2, &["refusing to listen on 0.0.0.0:0 without a token", "--token"]);
     worker(&["--help"]).succeeds(&["usage: omp-worker", "--max-queue", "--jobs", "--max-job-secs"]);
     worker(&["--version"]).succeeds(&["omp-worker "]);
 }
 
 #[test]
 fn jobs_token_and_queue_options_take_effect() {
-    let d = Daemon::start(WORKER, &["--bind", "127.0.0.1:0", "--token", "cmd-token", "--jobs", "2", "--max-queue", "3", "--max-job-secs", "45"]);
+    let d = Daemon::start(
+        WORKER,
+        &["--bind", "127.0.0.1:0", "--token", "cmd-token", "--jobs", "2", "--max-queue", "3", "--max-job-secs", "45"],
+    );
     let a = agent(Duration::from_secs(60));
     let auth = vec![("Authorization".to_string(), "Bearer cmd-token".to_string())];
-    let get = |path: &str, h: &[(String, String)]| http_request(&a, "GET", &format!("{}{path}", d.url), h, None, 1 << 24).unwrap();
+    let get = |path: &str, h: &[(String, String)]| {
+        http_request(&a, "GET", &format!("{}{path}", d.url), h, None, 1 << 24).unwrap()
+    };
 
     let health = get("/v1/health", &[]);
     assert_eq!(health.status, 200, "health needs no token");

@@ -53,7 +53,10 @@ impl Riemann {
                 ((p - pk) * q, q * (1.0 - (p - pk) / (2.0 * (p + b))))
             } else {
                 let r = p / pk;
-                (2.0 * ck / (g - 1.0) * (r.powf((g - 1.0) / (2.0 * g)) - 1.0), r.powf(-(g + 1.0) / (2.0 * g)) / (rho * ck))
+                (
+                    2.0 * ck / (g - 1.0) * (r.powf((g - 1.0) / (2.0 * g)) - 1.0),
+                    r.powf(-(g + 1.0) / (2.0 * g)) / (rho * ck),
+                )
             }
         };
         let mut p = 0.5 * (p_l + p_r);
@@ -96,11 +99,7 @@ impl Riemann {
             let pr = self.p_star / self.p_r;
             let gm = (g - 1.0) / (g + 1.0);
             let s_shock = c_r * ((g + 1.0) / (2.0 * g) * pr + (g - 1.0) / (2.0 * g)).sqrt();
-            if s > s_shock {
-                (self.p_r, self.rho_r)
-            } else {
-                (self.p_star, self.rho_r * (pr + gm) / (gm * pr + 1.0))
-            }
+            if s > s_shock { (self.p_r, self.rho_r) } else { (self.p_star, self.rho_r * (pr + gm) / (gm * pr + 1.0)) }
         }
     }
 }
@@ -142,7 +141,8 @@ fn l1_errors(total: usize, gas_r: f64, gamma: f64) -> (f64, f64) {
                 continue;
             }
             if let Some(label) = ch.name.strip_prefix("pressure @ ") {
-                let x: f64 = label.trim_end_matches(" m").parse().unwrap_or_else(|_| panic!("probe position in '{}'", ch.name));
+                let x: f64 =
+                    label.trim_end_matches(" m").parse().unwrap_or_else(|_| panic!("probe position in '{}'", ch.name));
                 let numeric = *r.data[k].last().expect("probe samples");
                 let avg = (0..sub)
                     .map(|m| {
@@ -154,7 +154,8 @@ fn l1_errors(total: usize, gas_r: f64, gamma: f64) -> (f64, f64) {
                 l1_p += (numeric - avg).abs() * dx;
                 n_p += 1;
             } else if let Some(label) = ch.name.strip_prefix("density @ ") {
-                let x: f64 = label.trim_end_matches(" m").parse().unwrap_or_else(|_| panic!("probe position in '{}'", ch.name));
+                let x: f64 =
+                    label.trim_end_matches(" m").parse().unwrap_or_else(|_| panic!("probe position in '{}'", ch.name));
                 let numeric = *r.data[k].last().expect("probe samples");
                 let avg = (0..sub)
                     .map(|m| {
@@ -184,7 +185,10 @@ fn sod_pressure_l1_error_converges_at_first_order() {
     let err_p: Vec<f64> = errs.iter().map(|e| e.0).collect();
     let err_rho: Vec<f64> = errs.iter().map(|e| e.1).collect();
     for w in 0..2 {
-        assert!(err_p[w + 1] < err_p[w], "pressure L1 errors must fall with refinement: {err_p:?} Pa m for {cells:?} cells");
+        assert!(
+            err_p[w + 1] < err_p[w],
+            "pressure L1 errors must fall with refinement: {err_p:?} Pa m for {cells:?} cells"
+        );
         let order_p = (err_p[w] / err_p[w + 1]).log2();
         assert!(
             (0.7..=1.2).contains(&order_p),
@@ -194,7 +198,10 @@ fn sod_pressure_l1_error_converges_at_first_order() {
             err_p[w],
             err_p[w + 1]
         );
-        assert!(err_rho[w + 1] < err_rho[w], "density L1 errors must fall with refinement: {err_rho:?} kg/m² for {cells:?} cells");
+        assert!(
+            err_rho[w + 1] < err_rho[w],
+            "density L1 errors must fall with refinement: {err_rho:?} kg/m² for {cells:?} cells"
+        );
         let order_rho = (err_rho[w] / err_rho[w + 1]).log2();
         assert!(
             (0.55..=1.15).contains(&order_rho),

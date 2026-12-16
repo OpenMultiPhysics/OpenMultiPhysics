@@ -15,8 +15,30 @@ use crate::common::*;
 
 fn bar(b: &mut B) -> u32 {
     let (l, side) = (0.2f64, 0.02f64);
-    let bar = b.add("fe_solid", "Bar", 300.0, 0.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("rho", n(1000.0)), ("k", n(50.0)), ("cp", n(100.0)), ("T0", n(300.0))]);
-    b.set_fe(bar, solid_box([0.0; 3], [l, side, side], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let bar = b.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        0.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(0.01)),
+            ("min_size", n(0.01)),
+            ("rho", n(1000.0)),
+            ("k", n(50.0)),
+            ("cp", n(100.0)),
+            ("T0", n(300.0)),
+        ],
+    );
+    b.set_fe(
+        bar,
+        solid_box(
+            [0.0; 3],
+            [l, side, side],
+            vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bar
 }
 
@@ -63,7 +85,13 @@ fn fe_direct_fixed_temperature_and_heat_source_slab() {
 fn fe_direct_heat_source_pulse_conserves_energy() {
     let mut b = B::new("pulse", "");
     let bar = bar(&mut b);
-    let src = b.add("th_heat_source", "Heater", 500.0, 0.0, &[("P", f(FnSpec::Pulse { t_on: 0.5, t_off: 100.5, value: 4.0 }))]);
+    let src = b.add(
+        "th_heat_source",
+        "Heater",
+        500.0,
+        0.0,
+        &[("P", f(FnSpec::Pulse { t_on: 0.5, t_off: 100.5, value: 4.0 }))],
+    );
     b.con(src, "node", bar, "x1");
     let mut p = b.p;
     transient(&mut p, 400.0, 1.0);

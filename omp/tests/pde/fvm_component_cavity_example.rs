@@ -16,7 +16,9 @@ fn fvm_component_cavity_example() {
     let p = (d.build)();
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Cavity" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Cavity" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let eu = m("max |u/U − Ghia 1982| (vertical centreline)");
     let ev = m("max |v/U − Ghia 1982| (horizontal centreline)");
     println!("Ghia deviation u {eu:.4}, v {ev:.4}");

@@ -8,7 +8,13 @@ use crate::common::*;
 fn tank_filling_follows_the_first_law() {
     let (v, p0, t0, p_in, t_in) = (0.01, 1.0e4, 300.0, 1.0e6, 300.0);
     let mut b = B::new("tank filling", "");
-    let sup = b.add("gas_ambient", "Supply", 0.0, 0.0, &[("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: t_in }))]);
+    let sup = b.add(
+        "gas_ambient",
+        "Supply",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: t_in }))],
+    );
     let ori = b.add("gas_orifice", "Orifice", 200.0, 0.0, &[("d", n(0.002)), ("cd", n(0.8))]);
     let tank = b.add("gas_volume", "Tank", 400.0, 0.0, &[("v", n(v)), ("p0", n(p0)), ("T0", n(t0))]);
     b.con(sup, "node", ori, "a");

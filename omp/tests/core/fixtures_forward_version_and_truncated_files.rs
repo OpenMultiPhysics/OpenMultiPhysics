@@ -43,19 +43,29 @@ impl Drop for Dir {
 fn model_from_a_newer_format_opens_and_warns() {
     let text = std::fs::read_to_string(RC_FIXTURE).unwrap();
     let future = FORMAT_PLUS_ONE;
-    let edited = text.replacen("\"format\":3", &format!("\"format\":{future},\"future_field\":{{\"x\":1,\"y\":[1,2,3]}}"), 1);
+    let edited =
+        text.replacen("\"format\":3", &format!("\"format\":{future},\"future_field\":{{\"x\":1,\"y\":[1,2,3]}}"), 1);
     assert_ne!(edited, text, "the fixture has no \"format\":3 to replace");
     let dir = Dir::new("future");
     let path = dir.0.join("future.json");
     std::fs::write(&path, edited).unwrap();
 
     let opened = catch_unwind(AssertUnwindSafe(|| omp::run::load_file(&path)));
-    let (mut p, results) = opened.expect("reading a newer-format model panicked").expect("a newer-format model with unknown fields must still open");
+    let (mut p, results) = opened
+        .expect("reading a newer-format model panicked")
+        .expect("a newer-format model with unknown fields must still open");
     assert!(results.is_empty());
     assert_eq!(p.format, future, "the format number was changed on reading");
-    let log = catch_unwind(AssertUnwindSafe(|| omp::migrate::migrate(&mut p))).expect("migrating a newer-format model panicked");
-    let warn = log.iter().find(|l| l.contains("newer")).unwrap_or_else(|| panic!("no warning about the newer format in the migration log: {log:?}"));
-    assert!(warn.contains(&format!("v{future}")) && warn.contains(&format!("v{}", omp::model::FORMAT)), "the warning must name both format numbers: {warn}");
+    let log = catch_unwind(AssertUnwindSafe(|| omp::migrate::migrate(&mut p)))
+        .expect("migrating a newer-format model panicked");
+    let warn = log
+        .iter()
+        .find(|l| l.contains("newer"))
+        .unwrap_or_else(|| panic!("no warning about the newer format in the migration log: {log:?}"));
+    assert!(
+        warn.contains(&format!("v{future}")) && warn.contains(&format!("v{}", omp::model::FORMAT)),
+        "the warning must name both format numbers: {warn}"
+    );
     assert_eq!(p.format, future, "migration relabeled a newer-format model as format {}: {}", p.format, warn);
     // the content is the RC step: it still runs and gives the closed-form result
     let r = run(&p, 0);
@@ -82,7 +92,11 @@ fn truncated_results_file_gives_a_clear_error() {
     let full = dir.0.join("full.ompr");
     omp::run::save_file(&full, &p, Some(std::slice::from_ref(&r))).unwrap();
     let bytes = std::fs::read(&full).unwrap();
-    assert!(bytes.len() > 1000 && bytes.starts_with(b"\x89HDF\r\n\x1a\n"), "the saved file is not an HDF5 file of useful size ({} bytes)", bytes.len());
+    assert!(
+        bytes.len() > 1000 && bytes.starts_with(b"\x89HDF\r\n\x1a\n"),
+        "the saved file is not an HDF5 file of useful size ({} bytes)",
+        bytes.len()
+    );
     // the untouched file loads
     assert_eq!(load_error(&full).unwrap(), "loaded without error");
 
@@ -103,7 +117,10 @@ fn truncated_results_file_gives_a_clear_error() {
             continue;
         }
         let low = msg.to_lowercase();
-        let names_problem = low.contains("truncated") || low.contains("empty") || low.contains("not a valid hdf5") || low.contains("corrupt");
+        let names_problem = low.contains("truncated")
+            || low.contains("empty")
+            || low.contains("not a valid hdf5")
+            || low.contains("corrupt");
         let raw_parse_error = low.contains("expected value") || low.contains("eof while parsing");
         let false_signature_claim = n >= 8 && low.contains("missing signature");
         if !names_problem || raw_parse_error || false_signature_claim {
@@ -114,5 +131,11 @@ fn truncated_results_file_gives_a_clear_error() {
             ));
         }
     }
-    assert!(problems.is_empty(), "unclear or wrong messages for cut files ({} of {} cuts):\n  {}", problems.len(), cuts.len(), problems.join("\n  "));
+    assert!(
+        problems.is_empty(),
+        "unclear or wrong messages for cut files ({} of {} cuts):\n  {}",
+        problems.len(),
+        cuts.len(),
+        problems.join("\n  ")
+    );
 }

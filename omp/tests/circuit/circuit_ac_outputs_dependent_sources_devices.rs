@@ -76,7 +76,13 @@ fn ac_sweep_reports_dependent_sources_transformer_diodes_and_legs() {
     // piecewise-linear diode
     let vp = m.add("el_vsource", "Vp", 500.0, 100.0, &[("dc", n(5.0)), ("ac_mag", n(1.0))]);
     let rp = m.add("el_resistor", "Rp", 600.0, 100.0, &[("r", n(1000.0))]);
-    let d2 = m.add("el_diode", "D2", 700.0, 100.0, &[("preset", ch("Custom")), ("vf", n(0.7)), ("rd", n(0.01)), ("thermal", b(false))]);
+    let d2 = m.add(
+        "el_diode",
+        "D2",
+        700.0,
+        100.0,
+        &[("preset", ch("Custom")), ("vf", n(0.7)), ("rd", n(0.01)), ("thermal", b(false))],
+    );
     m.con(vp, "p", rp, "p");
     m.con(rp, "n", d2, "p");
     m.con(d2, "n", g, "p");
@@ -97,7 +103,14 @@ fn ac_sweep_reports_dependent_sources_transformer_diodes_and_legs() {
     p.study.n_freq = 2;
     p.study.freq_log = false;
     let res = run(&p, 0);
-    let amp = |comp: &str, name: &str| -> Vec<f64> { res.spectra.iter().find(|s| s.comp == comp && s.name == name).unwrap_or_else(|| panic!("spectrum {comp}:{name}")).data.clone() };
+    let amp = |comp: &str, name: &str| -> Vec<f64> {
+        res.spectra
+            .iter()
+            .find(|s| s.comp == comp && s.name == name)
+            .unwrap_or_else(|| panic!("spectrum {comp}:{name}"))
+            .data
+            .clone()
+    };
     let check = |comp: &str, name: &str, ex: f64| {
         for a in amp(comp, name) {
             assert!(rel(a, ex) < 1e-4, "{comp} {name}: {a} vs {ex}");

@@ -5,7 +5,13 @@
 use crate::common::*;
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).unwrap_or_else(|| panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())).2
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .unwrap_or_else(|| {
+            panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())
+        })
+        .2
 }
 
 /// Independent polydyne flank lift/deceleration for kinematic float speed and peak closing deceleration.
@@ -80,7 +86,8 @@ fn closing_arm_holds_the_valve_at_the_cam_profile() {
     // kinematic float speed of the spring-closed valve (valve 60 g + spring 25/3 g + finger 25 kg·mm²/30² mm²)
     let r_arm = 30.0 / 20.0;
     let m_eff_spr = 0.060 + 0.025 / 3.0 + 25.0 / (30.0 * 30.0);
-    let (nf_exact, max_decel) = polydyne_spring_float_and_decel(6.0e-3, 60.0, 0.15e-3, 18.0, 4.0, r_arm, 0.15e-3, 200.0, 30.0e3, m_eff_spr);
+    let (nf_exact, max_decel) =
+        polydyne_spring_float_and_decel(6.0e-3, 60.0, 0.15e-3, 18.0, 4.0, r_arm, 0.15e-3, 200.0, 30.0e3, m_eff_spr);
     let nf_spr = metric(&r, "Spring valve", "kinematic float speed (cam)");
     assert!(rel(nf_spr, nf_exact) < 0.03, "spring valve float speed {nf_spr} rpm vs analytic {nf_exact} rpm");
     // spring valve below its float speed (cam below 2300 rpm, t < 0.2 s): follows the kinematic lift, no bounce
@@ -105,8 +112,14 @@ fn closing_arm_holds_the_valve_at_the_cam_profile() {
     let f_inert_cam = (0.060 + m_arm) * max_decel * w_top * w_top;
     let close_peak = max(&channel(&r, "Desmo valve", "closing force"));
     let ccam_peak = max(&channel(&r, "Closing cam", "contact force"));
-    assert!(close_peak >= f_inert_valve && close_peak < 20_000.0, "desmo closing force peak {close_peak} N vs rigid inertial floor {f_inert_valve} N");
-    assert!(ccam_peak >= f_inert_cam && ccam_peak < 30_000.0, "closing cam contact peak {ccam_peak} N vs rigid inertial floor {f_inert_cam} N");
+    assert!(
+        close_peak >= f_inert_valve && close_peak < 20_000.0,
+        "desmo closing force peak {close_peak} N vs rigid inertial floor {f_inert_valve} N"
+    );
+    assert!(
+        ccam_peak >= f_inert_cam && ccam_peak < 30_000.0,
+        "closing cam contact peak {ccam_peak} N vs rigid inertial floor {f_inert_cam} N"
+    );
     // and it hardly bounces (a few bounces at the highest speeds only) with a bounded seating velocity
     assert!(*db.last().unwrap() < 30.0, "desmodromic valve bounces {}", db.last().unwrap());
     let sv = max(&channel(&r, "Desmo valve", "seating velocity"));

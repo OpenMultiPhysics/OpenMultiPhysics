@@ -25,7 +25,14 @@ fn smc_restitution_hooke_hertz() {
                 "Ball",
                 100.0,
                 0.0,
-                &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1 + 1e-6)), ("vel", v3(0.0, 0.0, -v0)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))],
+                &[
+                    ("density", n(1000.0)),
+                    ("pos", v3(0.0, 0.0, 0.1 + 1e-6)),
+                    ("vel", v3(0.0, 0.0, -v0)),
+                    ("collide", b(true)),
+                    ("restitution", n(e)),
+                    ("friction", n(0.0)),
+                ],
             );
             bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
             let mut p = bld.p;

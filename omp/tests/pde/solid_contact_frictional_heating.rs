@@ -29,8 +29,10 @@ fn solid_contact_frictional_heating() {
     let mut mesh = lower;
     mesh.append(&upper);
     let at = |y: f64| move |q: [f64; 2]| (q[1] - y).abs() < 1e-12;
-    let slave = mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem >= nl).collect::<Vec<_>>()).unwrap();
-    let master = mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem < nl).collect::<Vec<_>>()).unwrap();
+    let slave =
+        mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem >= nl).collect::<Vec<_>>()).unwrap();
+    let master =
+        mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem < nl).collect::<Vec<_>>()).unwrap();
     let d = iso_plane(1.0e9, 0.3, PlaneKind::Strain);
     let solid = Solid2d::new(mesh.clone(), vec![d, d], 1.0);
     let mortar = Mortar2d::new(&mesh.nodes, &slave, &master, LmBasis::Standard, 1.0, 4, f64::INFINITY).unwrap();
@@ -55,7 +57,10 @@ fn solid_contact_frictional_heating() {
     let n = mesh.n_nodes();
     let (qn, q_tot) = mortar.frictional_heat(&st.lambda_t, &|_| v, fs, n);
     let q_expect = mu * v * n_force;
-    println!("N = {n_force:.6e} N, Q = {q_tot:.6e} W (μvN = {q_expect:.6e}), Σ loads = {:.6e}, f_slave = {fs:.4}", qn.iter().sum::<f64>());
+    println!(
+        "N = {n_force:.6e} N, Q = {q_tot:.6e} W (μvN = {q_expect:.6e}), Σ loads = {:.6e}, f_slave = {fs:.4}",
+        qn.iter().sum::<f64>()
+    );
     assert!((q_tot - q_expect).abs() < 1e-9 * q_expect, "frictional power μ v N");
     assert!((qn.iter().sum::<f64>() - q_expect).abs() < 1e-9 * q_expect, "loads add up to Q");
     assert!((fs - 0.4868).abs() < 1e-4);
@@ -76,7 +81,10 @@ fn solid_contact_frictional_heating() {
         let out_bot: f64 = -bot_n.iter().map(|&i| r[i]).sum::<f64>();
         let out_top: f64 = -top_n.iter().map(|&i| r[i]).sum::<f64>();
         let t_max = temp.iter().cloned().fold(f64::MIN, f64::max);
-        println!("h = {h:.1e}: out bottom {out_bot:.6e} W, out top {out_top:.6e} W, sum/Q − 1 = {:.2e}, T_max {t_max:.2} K", (out_bot + out_top) / q_expect - 1.0);
+        println!(
+            "h = {h:.1e}: out bottom {out_bot:.6e} W, out top {out_top:.6e} W, sum/Q − 1 = {:.2e}, T_max {t_max:.2} K",
+            (out_bot + out_top) / q_expect - 1.0
+        );
         assert!(((out_bot + out_top) - q_expect).abs() < 1e-8 * q_expect, "energy balance");
         if h == 0.0 {
             assert!((out_top - fs * q_expect).abs() < 1e-8 * q_expect, "block gets f·Q");

@@ -45,9 +45,7 @@ fn run_case_errors(p: &Project, sign: f64) -> (f64, f64) {
     let t = &r.time;
     let i = channel(&r, "Winding", "current");
     let tau = tau();
-    let e_i = (0..t.len())
-        .map(|k| (i[k] - sign * V / R * (1.0 - (-t[k] / tau).exp())).abs())
-        .fold(0.0_f64, f64::max);
+    let e_i = (0..t.len()).map(|k| (i[k] - sign * V / R * (1.0 - (-t[k] / tau).exp())).abs()).fold(0.0_f64, f64::max);
     let mmf = channel(&r, "Winding", "MMF");
     let flux = channel(&r, "Winding", "flux");
     let last_k = t.len() - 1;
@@ -88,12 +86,21 @@ fn winding_on_circuit_follows_rl_step_response_and_balances_energy() {
             V - R * i[k],
             emf[k]
         );
-        assert!((phi_probe[k] - phi_w[k]).abs() < 1e-12 + 1e-9 * phi_w[k].abs(), "series flux probe must read the winding flux");
+        assert!(
+            (phi_probe[k] - phi_w[k]).abs() < 1e-12 + 1e-9 * phi_w[k].abs(),
+            "series flux probe must read the winding flux"
+        );
     }
     // the electrical current is the winding current (one loop)
     let i_src = channel(&r, "Supply", "current");
     for k in 1..t.len() {
-        assert!((i_src[k].abs() - i[k].abs()).abs() < 1e-3, "supply current {} A vs winding current {} A at t = {}", i_src[k], i[k], t[k]);
+        assert!(
+            (i_src[k].abs() - i[k].abs()).abs() < 1e-3,
+            "supply current {} A vs winding current {} A at t = {}",
+            i_src[k],
+            i[k],
+            t[k]
+        );
     }
 
     let (e_i, e_w) = run_case_errors(&p, 1.0);
@@ -105,7 +112,10 @@ fn winding_on_circuit_follows_rl_step_response_and_balances_energy() {
     p_half.study.dt *= 0.5;
     let (e_i_half, e_w_half) = run_case_errors(&p_half, 1.0);
     let ratio = e_i / e_i_half;
-    assert!(ratio > 1.6 && ratio < 2.4, "current error ratio dt / (dt/2) = {ratio:.2} (errors {e_i:.3e}, {e_i_half:.3e})");
+    assert!(
+        ratio > 1.6 && ratio < 2.4,
+        "current error ratio dt / (dt/2) = {ratio:.2} (errors {e_i:.3e}, {e_i_half:.3e})"
+    );
     assert!(e_w_half < e_w, "energy residual must fall with dt: {e_w:.3e} -> {e_w_half:.3e}");
 
     // reversed polarity + unrelated i_src: electrical pins p/n are wired so i_src must be ignored.
@@ -122,5 +132,8 @@ fn winding_on_circuit_follows_rl_step_response_and_balances_energy() {
     }
     assert!(*i_rev.last().unwrap() < -0.99 * V / R * (1.0 - (-t[t.len() - 1] / tau()).exp()), "reversed final current");
     let (e_i_rev, e_w_rev) = run_case_errors(&p_rev, -1.0);
-    assert!(e_i_rev < 3e-3 && e_w_rev < 0.015, "reversed case: current error {e_i_rev:.3e}, energy residual {e_w_rev:.3e}");
+    assert!(
+        e_i_rev < 3e-3 && e_w_rev < 0.015,
+        "reversed case: current error {e_i_rev:.3e}, energy residual {e_w_rev:.3e}"
+    );
 }

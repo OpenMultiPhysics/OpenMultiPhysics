@@ -47,7 +47,13 @@ fn model(follow: bool) -> Project {
     b.set_geom(fixed, circle_asset("Fixed", [-0.12, 0.0], R));
     b.con(fixed, "domain", dom, "objects");
     // two probes 0.2 m apart vertically: the pressure difference includes the hydrostatic part ρ·g·Δh
-    let lo = b.add("cfd_probe", "Low", 0.0, 200.0, &[("pos", v3(-0.12, -0.1, 0.0)), ("ref_probe", Value::Text("High".into()))]);
+    let lo = b.add(
+        "cfd_probe",
+        "Low",
+        0.0,
+        200.0,
+        &[("pos", v3(-0.12, -0.1, 0.0)), ("ref_probe", Value::Text("High".into()))],
+    );
     let hi = b.add("cfd_probe", "High", 100.0, 200.0, &[("pos", v3(-0.12, 0.1, 0.0))]);
     b.con(lo, "domain", dom, "objects");
     b.con(hi, "domain", dom, "objects");
@@ -102,8 +108,14 @@ fn buoyancy_and_added_mass_in_still_water() {
         let vy = at("Sinker", "velocity y");
         // following: the box is not an inertial frame; without the fictitious force on the fluid it sank 50 % too fast
         let tol = 0.05;
-        assert!(rel(vy, v_exact) < tol, "follow = {follow}: sinking velocity {vy} m/s at t = {t1} s vs (g/3)·t = {v_exact} m/s");
+        assert!(
+            rel(vy, v_exact) < tol,
+            "follow = {follow}: sinking velocity {vy} m/s at t = {t1} s vs (g/3)·t = {v_exact} m/s"
+        );
         // the history force can only slow it down (velocities are negative: downward)
-        assert!(vy > 1.005 * v_exact, "follow = {follow}: sinking velocity {vy} m/s faster than (g/3)·t = {v_exact} m/s");
+        assert!(
+            vy > 1.005 * v_exact,
+            "follow = {follow}: sinking velocity {vy} m/s faster than (g/3)·t = {v_exact} m/s"
+        );
     }
 }

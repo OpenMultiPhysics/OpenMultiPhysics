@@ -20,11 +20,35 @@ pub(crate) const VN: f64 = 1e-3;
 /// Pulsating sphere of radius `a` at the origin, microphones `mics` ("x y z; …"), 20 … 1000 Hz in 6 lines.
 pub(crate) fn pulsating_sphere(a: f64, mics: &str) -> Project {
     let mut b = B::new("pulsating sphere", "");
-    let dom = b.add("ac_domain", "Fluid", 380.0, 320.0, &[("adim", ch("3D")), ("region", ch("Unbounded (radiation / scattering)")), ("radius", n(0.0)), ("c", n(C0)), ("rho", n(RHO0))]);
+    let dom = b.add(
+        "ac_domain",
+        "Fluid",
+        380.0,
+        320.0,
+        &[
+            ("adim", ch("3D")),
+            ("region", ch("Unbounded (radiation / scattering)")),
+            ("radius", n(0.0)),
+            ("c", n(C0)),
+            ("rho", n(RHO0)),
+        ],
+    );
     let sph = b.add("ac_obstacle", "Sphere", 80.0, 130.0, &[("bc", ch("Normal velocity (vibrating)")), ("vn", n(VN))]);
     b.set_geom(sph, sphere_asset("Sphere", [0.0; 3], a));
-    let mic = b.add("ac_mic", "Microphones", 380.0, 130.0, &[("layout", ch("Point list")), ("points", Value::Text(mics.into()))]);
-    let ac = b.add("wbm_acoustics", "Acoustics", 640.0, 320.0, &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.0)), ("store_fields", Value::Bool(false))]);
+    let mic = b.add(
+        "ac_mic",
+        "Microphones",
+        380.0,
+        130.0,
+        &[("layout", ch("Point list")), ("points", Value::Text(mics.into()))],
+    );
+    let ac = b.add(
+        "wbm_acoustics",
+        "Acoustics",
+        640.0,
+        320.0,
+        &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.0)), ("store_fields", Value::Bool(false))],
+    );
     b.con(sph, "domain", dom, "boundaries");
     b.con(mic, "domain", dom, "boundaries");
     b.con(ac, "model", dom, "boundaries");
@@ -55,11 +79,19 @@ fn pulsating_sphere_spl_spreading() {
     for a in [0.1f64, 0.2, 0.4] {
         let res = run(&pulsating_sphere(a, "0.5 0 0; 1 0 0; 2 0 0; 4 0 0"), 0);
         let spectra: Vec<_> = res.spectra.iter().filter(|s| s.name.starts_with("SPL at (")).collect();
-        assert_eq!(spectra.len(), radii.len(), "a = {a}: spectra {:?}", res.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            spectra.len(),
+            radii.len(),
+            "a = {a}: spectra {:?}",
+            res.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
         for (s, r) in spectra.iter().zip(radii) {
             for (fr, got) in s.freq.iter().zip(&s.data) {
                 let exact = spl(pulsating_sphere_pressure(a, r, *fr));
-                assert!((got - exact).abs() < 0.01, "a = {a} m, r = {r} m, {fr} Hz: SPL {got:.3} dB vs exact {exact:.3} dB");
+                assert!(
+                    (got - exact).abs() < 0.01,
+                    "a = {a} m, r = {r} m, {fr} Hz: SPL {got:.3} dB vs exact {exact:.3} dB"
+                );
             }
         }
         // spherical spreading: 6.0206 dB per doubling of the distance, at every frequency
@@ -67,7 +99,13 @@ fn pulsating_sphere_spl_spreading() {
             for j in 1..spectra.len() {
                 let drop = spectra[j - 1].data[k] - spectra[j].data[k];
                 let expect = 20.0 * (radii[j] / radii[j - 1]).log10();
-                assert!((drop - expect).abs() < 0.01, "a = {a} m, {} Hz, r {} → {} m: {drop:.3} dB vs {expect:.3} dB", spectra[0].freq[k], radii[j - 1], radii[j]);
+                assert!(
+                    (drop - expect).abs() < 0.01,
+                    "a = {a} m, {} Hz, r {} → {} m: {drop:.3} dB vs {expect:.3} dB",
+                    spectra[0].freq[k],
+                    radii[j - 1],
+                    radii[j]
+                );
             }
         }
     }

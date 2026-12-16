@@ -48,13 +48,20 @@ fn check<P: Primitive>(label: &str, prims: &[P], bvh: &FlatBvh) {
                 let s = slot as usize;
                 assert!(s < n && !slot_used[s], "{label}: leaf slot {s} out of range or used twice");
                 slot_used[s] = true;
-                assert!(contains(boxn, prims[bvh.order[s] as usize].bounds()), "{label}: leaf {i} does not contain primitive {}", bvh.order[s]);
+                assert!(
+                    contains(boxn, prims[bvh.order[s] as usize].bounds()),
+                    "{label}: leaf {i} does not contain primitive {}",
+                    bvh.order[s]
+                );
             }
         } else {
             let (l, r) = (i + 1, node.a as usize);
             assert!(r > l && r < bvh.nodes.len() && l < bvh.nodes.len(), "{label}: node {i} has children {l} and {r}");
             for c in [l, r] {
-                assert!(contains(boxn, (bvh.nodes[c].bmin, bvh.nodes[c].bmax)), "{label}: node {i} does not contain its child {c}");
+                assert!(
+                    contains(boxn, (bvh.nodes[c].bmin, bvh.nodes[c].bmax)),
+                    "{label}: node {i} does not contain its child {c}"
+                );
                 stack.push((c, depth + 1));
             }
         }
@@ -64,7 +71,11 @@ fn check<P: Primitive>(label: &str, prims: &[P], bvh: &FlatBvh) {
     assert_eq!(bvh.nodes.len(), 2 * leaves - 1, "{label}: node count of a binary tree with {leaves} leaves");
     assert!(deepest <= MAX_DEPTH, "{label}: deepest leaf at {deepest} (cap {MAX_DEPTH})");
     assert_eq!(bvh.stats.max_depth, deepest, "{label}: stats.max_depth");
-    assert_eq!((bvh.stats.nodes, bvh.stats.leaves, bvh.stats.primitives), (bvh.nodes.len(), leaves, n), "{label}: stats counts");
+    assert_eq!(
+        (bvh.stats.nodes, bvh.stats.leaves, bvh.stats.primitives),
+        (bvh.nodes.len(), leaves, n),
+        "{label}: stats counts"
+    );
 }
 
 fn build_and_check<P: Primitive>(label: &str, prims: &[P]) {
@@ -87,6 +98,7 @@ fn bvh_structure_holds_for_all_primitive_kinds_and_degenerate_inputs() {
     }
     let same = vec![GpuSphere { center: [0.5, -0.25, 0.125], radius: 0.05 }; 2000];
     build_and_check("coincident spheres", &same);
-    let chain: Vec<GpuSphere> = (0..60).map(|i| GpuSphere { center: [1.5f32.powi(i), 0.0, 0.0], radius: 0.1 * 1.5f32.powi(i) }).collect();
+    let chain: Vec<GpuSphere> =
+        (0..60).map(|i| GpuSphere { center: [1.5f32.powi(i), 0.0, 0.0], radius: 0.1 * 1.5f32.powi(i) }).collect();
     build_and_check("exponential chain", &chain);
 }

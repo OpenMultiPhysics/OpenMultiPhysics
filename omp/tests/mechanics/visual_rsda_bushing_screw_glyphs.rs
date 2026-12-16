@@ -9,14 +9,26 @@
 //! * results saved before the glyph had a pitch (glyphs without the field) still deserialize, with pitch 0.
 
 use crate::common::*;
-use omp::assemble::{assemble, Visual};
+use omp::assemble::{Visual, assemble};
 use omp::mechviz::glyph::{Glyph, GlyphKind};
 
 fn rsda_project() -> (Project, u32) {
     let mut bld = B::new("rsda glyph", "");
-    let body = bld.add("body", "Rotor", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, 0.5))]);
+    let body = bld.add(
+        "body",
+        "Rotor",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, 0.5))],
+    );
     let hinge = bld.add("revolute", "Hinge", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
-    let spring = bld.add("rsda", "Spring", 100.0, 100.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("k", n(50.0)), ("c", n(1.0))]);
+    let spring = bld.add(
+        "rsda",
+        "Spring",
+        100.0,
+        100.0,
+        &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("k", n(50.0)), ("c", n(1.0))],
+    );
     bld.con(hinge, "A", body, "frame");
     bld.con(spring, "A", body, "frame");
     (bld.p, spring)
@@ -25,9 +37,27 @@ fn rsda_project() -> (Project, u32) {
 fn bushing_project() -> (Project, u32) {
     let mut bld = B::new("bushing glyph", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let blk = bld.add("body", "Block", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(2.0)), ("pos", v3(0.0, 0.0, 1.0))]);
+    let blk = bld.add(
+        "body",
+        "Block",
+        100.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(2.0)), ("pos", v3(0.0, 0.0, 1.0))],
+    );
     bld.set_geom(blk, box_asset("Block", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
-    let bu = bld.add("bushing", "Mount", 50.0, 0.0, &[("pos", v3(0.0, 0.0, 1.0)), ("kt", v3(1e6, 1e6, 1e4)), ("kr", v3(1e4, 1e4, 100.0)), ("ct", v3(10.0, 10.0, 10.0)), ("cr", v3(1.0, 1.0, 1.0))]);
+    let bu = bld.add(
+        "bushing",
+        "Mount",
+        50.0,
+        0.0,
+        &[
+            ("pos", v3(0.0, 0.0, 1.0)),
+            ("kt", v3(1e6, 1e6, 1e4)),
+            ("kr", v3(1e4, 1e4, 100.0)),
+            ("ct", v3(10.0, 10.0, 10.0)),
+            ("cr", v3(1.0, 1.0, 1.0)),
+        ],
+    );
     bld.con(bu, "A", blk, "frame");
     bld.con(bu, "B", gnd, "frame");
     (bld.p, bu)
@@ -37,7 +67,13 @@ fn screw_project(pitch: f64) -> (Project, u32) {
     let mut bld = B::new("screw glyph", "");
     let nut = bld.add("body", "Nut", 100.0, 0.0, &[("density", n(7800.0))]);
     bld.set_geom(nut, cyl_asset("Nut", [0.0, 0.0, -0.015], [0.0, 0.0, 0.015], 0.05));
-    let sc = bld.add("screw", "Thread", 0.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("pitch", n(pitch))]);
+    let sc = bld.add(
+        "screw",
+        "Thread",
+        0.0,
+        0.0,
+        &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("pitch", n(pitch))],
+    );
     bld.con(sc, "A", nut, "frame");
     (bld.p, sc)
 }
@@ -104,7 +140,11 @@ fn glyph_saved_without_the_pitch_still_loads() {
     let (p, sc) = screw_project(0.01);
     let v = glyph_of(&p, sc);
     let mut j = serde_json::to_value(&v).unwrap();
-    let glyph = j.get_mut("Glyph").and_then(|x| x.get_mut("glyph")).and_then(|x| x.as_object_mut()).expect("externally tagged Glyph");
+    let glyph = j
+        .get_mut("Glyph")
+        .and_then(|x| x.get_mut("glyph"))
+        .and_then(|x| x.as_object_mut())
+        .expect("externally tagged Glyph");
     assert!(glyph.remove("pitch").is_some(), "the new glyph writes its pitch");
     let old: Visual = serde_json::from_value(j).expect("old glyph without pitch");
     let Visual::Glyph { glyph, comp, .. } = old else { panic!("not a glyph: {old:?}") };

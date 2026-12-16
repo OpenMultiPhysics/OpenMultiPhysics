@@ -7,12 +7,14 @@
 //! 20-mode ROM predicts in a few milliseconds (design budget 2 ms on an idle machine).
 
 use omp::opt::schema::SurrogateKind;
-use omp::rom::{train_vector_rom, FieldLocation, FieldMesh, FieldMeta, FieldRom, FieldRomOptions};
+use omp::rom::{FieldLocation, FieldMesh, FieldMeta, FieldRom, FieldRomOptions, train_vector_rom};
 use std::f64::consts::PI;
 use std::time::Instant;
 
 fn field(x: &[f64], mu: &[f64]) -> Vec<f64> {
-    x.iter().map(|&xi| mu[0] * (PI * xi).sin() + mu[1] * mu[1] * (2.0 * PI * xi).cos() + mu[0] * mu[1] * xi * xi).collect()
+    x.iter()
+        .map(|&xi| mu[0] * (PI * xi).sin() + mu[1] * mu[1] * (2.0 * PI * xi).cos() + mu[0] * mu[1] * xi * xi)
+        .collect()
 }
 
 fn rel(a: &[f64], b: &[f64]) -> f64 {
@@ -35,8 +37,22 @@ fn gp_field_rom_predicts_unseen_parameters() {
         }
     }
     let mesh = FieldMesh { nodes: x.iter().map(|&xi| [xi, 0.0, 0.0]).collect(), tris: vec![] };
-    let meta = FieldMeta { name: "u".into(), unit: "K".into(), location: FieldLocation::Nodes, mesh: Some(mesh), labels: vec![] };
-    let rom = FieldRom::train(&params, &fields, vec!["mu1".into(), "mu2".into()], Some(vec![(1.0, 3.0), (0.5, 1.5)]), meta, &FieldRomOptions::default()).unwrap();
+    let meta = FieldMeta {
+        name: "u".into(),
+        unit: "K".into(),
+        location: FieldLocation::Nodes,
+        mesh: Some(mesh),
+        labels: vec![],
+    };
+    let rom = FieldRom::train(
+        &params,
+        &fields,
+        vec!["mu1".into(), "mu2".into()],
+        Some(vec![(1.0, 3.0), (0.5, 1.5)]),
+        meta,
+        &FieldRomOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rom.param_names(), &["mu1".to_string(), "mu2".to_string()]);
     assert_eq!(rom.bounds(), &[(1.0, 3.0), (0.5, 1.5)]);
     assert_eq!(rom.mesh().map(|m| m.nodes.len()), Some(n));
@@ -76,7 +92,15 @@ fn pce_field_rom_reproduces_quadratic_coefficient_laws() {
         }
     }
     let opts = FieldRomOptions { kind: SurrogateKind::Pce, ..Default::default() };
-    let rom = FieldRom::train(&params, &fields, vec!["mu1".into(), "mu2".into()], Some(vec![(1.0, 3.0), (0.5, 1.5)]), FieldMeta::default(), &opts).unwrap();
+    let rom = FieldRom::train(
+        &params,
+        &fields,
+        vec!["mu1".into(), "mu2".into()],
+        Some(vec![(1.0, 3.0), (0.5, 1.5)]),
+        FieldMeta::default(),
+        &opts,
+    )
+    .unwrap();
     for mu in [[1.3, 0.62], [2.55, 1.21], [1.9, 0.97], [2.9, 0.55]] {
         let (f, _) = rom.predict(&mu);
         let e = rel(&f, &field(&x, &mu));
@@ -96,7 +120,15 @@ fn pce_vector_rom_reproduces_polynomial_outputs() {
             outputs.push(vec![1.0 + 2.0 * a - b + 0.5 * a * b, a * a - 0.1 * b * b]);
         }
     }
-    let rom = train_vector_rom(vec!["a".into(), "b".into()], vec![(-1.0, 1.0), (0.0, 4.0)], vec!["y1".into(), "y2".into()], &inputs, &outputs, "pce").unwrap();
+    let rom = train_vector_rom(
+        vec!["a".into(), "b".into()],
+        vec![(-1.0, 1.0), (0.0, 4.0)],
+        vec!["y1".into(), "y2".into()],
+        &inputs,
+        &outputs,
+        "pce",
+    )
+    .unwrap();
     let (y, _) = rom.predict(&[0.3, 2.7]);
     let (a, b) = (0.3, 2.7);
     let want = [1.0 + 2.0 * a - b + 0.5 * a * b, a * a - 0.1 * b * b];
@@ -111,7 +143,15 @@ fn large_field_prediction_is_fast() {
     // Σ_k cos(k π μ₁ / 2) (1 + μ₂) / k · sin(k π x): on μ₁ ∈ [0, 2] the cosines are a full-period Fourier family, so
     // the 20 modes stay well separated (cos(k μ₁) over the same range is nearly dependent beyond k ≈ 13)
     let f = |mu: &[f64]| -> Vec<f64> {
-        x.iter().map(|&xi| (1..=20).map(|k| (0.5 * PI * (k as f64) * mu[0]).cos() * (1.0 + mu[1]) / k as f64 * (k as f64 * PI * xi).sin()).sum()).collect()
+        x.iter()
+            .map(|&xi| {
+                (1..=20)
+                    .map(|k| {
+                        (0.5 * PI * (k as f64) * mu[0]).cos() * (1.0 + mu[1]) / k as f64 * (k as f64 * PI * xi).sin()
+                    })
+                    .sum()
+            })
+            .collect()
     };
     let mut params = vec![];
     let mut fields = vec![];
@@ -122,7 +162,15 @@ fn large_field_prediction_is_fast() {
     }
     let mut opts = FieldRomOptions::default();
     opts.pod.max_rank = 20;
-    let rom = FieldRom::train(&params, &fields, vec!["p".into(), "q".into()], Some(vec![(0.0, 2.0), (0.0, 1.0)]), FieldMeta::default(), &opts).unwrap();
+    let rom = FieldRom::train(
+        &params,
+        &fields,
+        vec!["p".into(), "q".into()],
+        Some(vec![(0.0, 2.0), (0.0, 1.0)]),
+        FieldMeta::default(),
+        &opts,
+    )
+    .unwrap();
     assert_eq!(rom.rank(), 20);
     let mut field = vec![0.0; n];
     let mut std = vec![0.0; n];

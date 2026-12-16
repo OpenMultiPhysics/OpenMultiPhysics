@@ -10,7 +10,13 @@ fn errors(p: &Project) -> Vec<String> {
 
 #[test]
 fn duct_models_are_validated() {
-    for id in ["ac1d_expansion_chamber_tl", "ac1d_side_branch_resonators", "ac1d_extended_tube_perforated_silencers", "ac1d_narrow_tube_lns_losses", "ac1d_baffled_radiation"] {
+    for id in [
+        "ac1d_expansion_chamber_tl",
+        "ac1d_side_branch_resonators",
+        "ac1d_extended_tube_perforated_silencers",
+        "ac1d_narrow_tube_lns_losses",
+        "ac1d_baffled_radiation",
+    ] {
         let e = errors(&demo_id(id));
         assert!(e.is_empty(), "{id}: {e:?}");
     }

@@ -28,7 +28,15 @@ impl Pool {
     }
 
     fn start_with_timeout(jobs: usize, max_queue: usize, max_job_secs: Option<f64>) -> Pool {
-        let worker = Worker::new(WorkerConfig { bind: "127.0.0.1:0".into(), token: None, jobs, max_queue, max_body_mb: 16, max_job_secs });
+        omp::init_runtime();
+        let worker = Worker::new(WorkerConfig {
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            jobs,
+            max_queue,
+            max_body_mb: 16,
+            max_job_secs,
+        });
         let w = worker.clone();
         let h: Arc<http::Handler> = Arc::new(move |r: &Request| w.handle(r));
         let (addr, stop) = http::spawn(ServerOptions::default(), h).expect("bind a loopback port");
@@ -38,7 +46,15 @@ impl Pool {
     fn req(&self, method: &str, path: &str, body: Option<&Json>) -> HttpReply {
         let h = vec![("Content-Type".to_string(), "application/json".to_string())];
         let bytes = body.map(|b| serde_json::to_vec(b).unwrap());
-        http_request(&agent(Duration::from_secs(60)), method, &format!("{}{path}", self.url), &h, bytes.as_deref(), 1 << 24).unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+        http_request(
+            &agent(Duration::from_secs(60)),
+            method,
+            &format!("{}{path}", self.url),
+            &h,
+            bytes.as_deref(),
+            1 << 24,
+        )
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
     }
 
     fn json(&self, method: &str, path: &str, body: Option<&Json>) -> (u16, Json) {
@@ -126,7 +142,9 @@ fn queue_limit_and_cancel_of_waiting_and_running_jobs() {
     let t0 = Instant::now();
     let (st, c) = pool.json("DELETE", &format!("/v1/jobs/{id1}"), None);
     assert_eq!((st, c["state"].as_str()), (202, Some("cancelling")), "{c}");
-    pool.until("the running job to be cancelled", |p| p.json("GET", &format!("/v1/jobs/{id1}"), None).1["state"] == "cancelled");
+    pool.until("the running job to be cancelled", |p| {
+        p.json("GET", &format!("/v1/jobs/{id1}"), None).1["state"] == "cancelled"
+    });
     assert!(t0.elapsed() < Duration::from_secs(20), "cancel took {:?}", t0.elapsed());
     pool.until("the worker to be idle", |p| p.counts() == (0, 0));
 }

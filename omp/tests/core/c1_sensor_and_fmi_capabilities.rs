@@ -19,9 +19,7 @@
 //!    `fmi_available()`, and `tdpf_available()` return cleanly, and invalid/unavailable calls to
 //!    `tdpf_create` / `FmiInstance::load` return `Err(...)` instead of crashing.
 
-use omp::chrono::{
-    BodySpec, FmiInstance, Sim, fmi_available, sensor_available, tdpf_available,
-};
+use omp::chrono::{BodySpec, FmiInstance, Sim, fmi_available, sensor_available, tdpf_available};
 
 #[test]
 fn sensor_imu_and_gps_dynamic_tracking() {
@@ -73,30 +71,20 @@ fn sensor_imu_and_gps_dynamic_tracking() {
         })
         .expect("add fixed body");
 
-    sim.sensor_manager_init(1, false)
-        .expect("sensor_manager_init");
+    sim.sensor_manager_init(1, false).expect("sensor_manager_init");
 
     let id_q = [1.0, 0.0, 0.0, 0.0];
-    let acc_fall = sim
-        .sensor_add_imu(0, fall_body, 100.0, [0.0; 3], id_q, None, None)
-        .expect("add falling accelerometer");
-    let gyro_fall = sim
-        .sensor_add_imu(1, fall_body, 100.0, [0.0; 3], id_q, None, None)
-        .expect("add falling gyroscope");
-    let gps_fall = sim
-        .sensor_add_gps(fall_body, 50.0, [0.0; 3], id_q, gps_ref, None)
-        .expect("add falling GPS");
-    let acc_fixed = sim
-        .sensor_add_imu(0, fixed_body, 100.0, [0.0; 3], id_q, None, None)
-        .expect("add fixed accelerometer");
+    let acc_fall =
+        sim.sensor_add_imu(0, fall_body, 100.0, [0.0; 3], id_q, None, None).expect("add falling accelerometer");
+    let gyro_fall = sim.sensor_add_imu(1, fall_body, 100.0, [0.0; 3], id_q, None, None).expect("add falling gyroscope");
+    let gps_fall = sim.sensor_add_gps(fall_body, 50.0, [0.0; 3], id_q, gps_ref, None).expect("add falling GPS");
+    let acc_fixed =
+        sim.sensor_add_imu(0, fixed_body, 100.0, [0.0; 3], id_q, None, None).expect("add fixed accelerometer");
 
     sim.initialize().expect("initialize");
     sim.sensor_update().expect("initial sensor_update");
 
-    let gps0 = sim
-        .sensor_get_gps(gps_fall)
-        .expect("sensor_get_gps initial")
-        .expect("initial GPS buffer at t=0");
+    let gps0 = sim.sensor_get_gps(gps_fall).expect("sensor_get_gps initial").expect("initial GPS buffer at t=0");
     let expected_alt0 = gps_ref[2] + z0;
     assert!(
         (gps0[2] - expected_alt0).abs() < 1e-3,
@@ -114,10 +102,7 @@ fn sensor_imu_and_gps_dynamic_tracking() {
     }
 
     // 1. Free-falling accelerometer reads ~0 specific force (a - g = 0)
-    let af = sim
-        .sensor_get_imu(acc_fall)
-        .expect("get falling accel")
-        .expect("falling accel sample");
+    let af = sim.sensor_get_imu(acc_fall).expect("get falling accel").expect("falling accel sample");
     let af_mag = (af[0] * af[0] + af[1] * af[1] + af[2] * af[2]).sqrt();
     assert!(
         af_mag < 0.05,
@@ -125,10 +110,7 @@ fn sensor_imu_and_gps_dynamic_tracking() {
     );
 
     // 2. Stationary accelerometer reads [0, 0, +g] (+9.81 m/s^2 upward specific force)
-    let as_ = sim
-        .sensor_get_imu(acc_fixed)
-        .expect("get fixed accel")
-        .expect("fixed accel sample");
+    let as_ = sim.sensor_get_imu(acc_fixed).expect("get fixed accel").expect("fixed accel sample");
     assert!(
         (as_[2] - g).abs() < 0.05 && as_[0].abs() < 0.05 && as_[1].abs() < 0.05,
         "stationary accelerometer = [{:.4}, {:.4}, {:.4}] m/s^2, expected [0, 0, +{g}]",
@@ -138,10 +120,7 @@ fn sensor_imu_and_gps_dynamic_tracking() {
     );
 
     // 3. Gyroscope reports constant spin [0, 0, omega_z]
-    let gf = sim
-        .sensor_get_imu(gyro_fall)
-        .expect("get falling gyro")
-        .expect("falling gyro sample");
+    let gf = sim.sensor_get_imu(gyro_fall).expect("get falling gyro").expect("falling gyro sample");
     assert!(
         (gf[2] - omega_z).abs() < 1e-2 && gf[0].abs() < 1e-2 && gf[1].abs() < 1e-2,
         "falling gyroscope = [{:.4}, {:.4}, {:.4}] rad/s, expected [0, 0, {omega_z}]",
@@ -151,15 +130,9 @@ fn sensor_imu_and_gps_dynamic_tracking() {
     );
 
     // 4. GPS altitude drops by 0.5 * g * t_gps^2
-    let gps_end = sim
-        .sensor_get_gps(gps_fall)
-        .expect("get final GPS")
-        .expect("final GPS sample");
+    let gps_end = sim.sensor_get_gps(gps_fall).expect("get final GPS").expect("final GPS sample");
     let t_gps = gps_end[3];
-    assert!(
-        (t_gps - 0.2).abs() < 0.025,
-        "final GPS timestamp {t_gps:.4} s not near t_end = 0.2 s"
-    );
+    assert!((t_gps - 0.2).abs() < 0.025, "final GPS timestamp {t_gps:.4} s not near t_end = 0.2 s");
     let alt_drop = gps0[2] - gps_end[2];
     let drop_exact = 0.5 * g * t_gps * t_gps;
     let rel_err = (alt_drop - drop_exact).abs() / drop_exact;
@@ -197,10 +170,7 @@ fn fmi_and_tdpf_availability_queries() {
         "tdpf_create should return Err for unavailable module or nonexistent H5 (tdpf_available={t_avail})"
     );
     let tdpf_err = tdpf_res.unwrap_err();
-    assert!(
-        !tdpf_err.is_empty(),
-        "tdpf_create returned empty error string"
-    );
+    assert!(!tdpf_err.is_empty(), "tdpf_create returned empty error string");
 
     // Similarly, FmiInstance::load on a nonexistent FMU must return Err cleanly without crashing.
     let fmi_res = FmiInstance::load(None, "probe_fmu", "nonexistent_model.fmu", "");
@@ -209,8 +179,5 @@ fn fmi_and_tdpf_availability_queries() {
         "FmiInstance::load should return Err for unavailable module or nonexistent FMU (fmi_available={f_avail})"
     );
     let fmi_err = fmi_res.err().unwrap();
-    assert!(
-        !fmi_err.is_empty(),
-        "FmiInstance::load returned empty error string"
-    );
+    assert!(!fmi_err.is_empty(), "FmiInstance::load returned empty error string");
 }

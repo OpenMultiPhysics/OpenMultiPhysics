@@ -36,9 +36,27 @@ const T_END: f64 = 0.5;
 
 fn model() -> Project {
     let mut b = B::new("turbine on a shaft", "");
-    let sup = b.add("gas_ambient", "Supply", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))]);
-    let tur = b.add("gas_turbine", "Turbine", 200.0, 0.0, &[("area", n(AREA)), ("cd", n(1.0)), ("r_tip", n(R_TIP)), ("eta_max", n(ETA_MAX)), ("bsr_opt", n(BSR_OPT))]);
-    let exh = b.add("gas_ambient", "Exhaust", 400.0, 0.0, &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let sup = b.add(
+        "gas_ambient",
+        "Supply",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
+    let tur = b.add(
+        "gas_turbine",
+        "Turbine",
+        200.0,
+        0.0,
+        &[("area", n(AREA)), ("cd", n(1.0)), ("r_tip", n(R_TIP)), ("eta_max", n(ETA_MAX)), ("bsr_opt", n(BSR_OPT))],
+    );
+    let exh = b.add(
+        "gas_ambient",
+        "Exhaust",
+        400.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     let spool = b.add("shaft", "Spool", 200.0, 150.0, &[("inertia", n(J)), ("speed0", n(W0))]);
     b.con(sup, "node", tur, "in");
     b.con(tur, "out", exh, "node");

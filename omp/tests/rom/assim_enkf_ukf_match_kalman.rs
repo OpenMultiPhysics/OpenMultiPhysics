@@ -13,7 +13,13 @@ fn model() -> LinearModel {
     let (dt, w, z) = (0.1_f64, 1.0_f64, 0.1_f64);
     let ac = DMat::from_rows(&[vec![0.0, 1.0], vec![-w * w, -2.0 * z * w]]).unwrap();
     let f = DMat::identity(2).add(&ac.scale(dt)).add(&ac.matmul(&ac).scale(0.5 * dt * dt));
-    LinearModel { f, g: DMat::zeros(2, 0), h: DMat::from_rows(&[vec![1.0, 0.0]]).unwrap(), q: DMat::diag(&[1e-4, 1e-3]), dt_model: dt }
+    LinearModel {
+        f,
+        g: DMat::zeros(2, 0),
+        h: DMat::from_rows(&[vec![1.0, 0.0]]).unwrap(),
+        q: DMat::diag(&[1e-4, 1e-3]),
+        dt_model: dt,
+    }
 }
 
 fn measurements(m: &LinearModel) -> Vec<f64> {

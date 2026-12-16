@@ -14,7 +14,8 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -31,7 +32,12 @@ fn slope(t: &[f64], y: &[f64], t0: f64, t1: f64) -> f64 {
 #[test]
 fn winch_hoist_follows_the_rigid_body_balance_and_conserves_energy() {
     let p = demo_id("tendon_winch_shaft_hoist");
-    let (m, j, rad, k) = (num_of(&p, "Load", "mass"), num_of(&p, "Drum", "inertia"), num_of(&p, "Cable", "winch_radius"), num_of(&p, "Cable", "stiffness"));
+    let (m, j, rad, k) = (
+        num_of(&p, "Load", "mass"),
+        num_of(&p, "Drum", "inertia"),
+        num_of(&p, "Cable", "winch_radius"),
+        num_of(&p, "Cable", "stiffness"),
+    );
     let tau0 = match p.components.iter().find(|c| c.name == "Motor").unwrap().params.get("torque") {
         Some(Value::Func(FnSpec::Const { v })) => *v,
         other => panic!("torque = {other:?}"),
@@ -40,7 +46,7 @@ fn winch_hoist_follows_the_rigid_body_balance_and_conserves_energy() {
     let alpha = (tau0 - m * g * rad) / (j + m * rad * rad);
     let a = rad * alpha;
     let ten = m * (g + a);
-    assert!((alpha - 10.95).abs() < 1e-9 && (ten - 54.5).abs() < 0.01, "example constants changed: {alpha} {ten}");
+    assert!((alpha - 10.95).abs() < 1e-9 && (ten - 54.525).abs() < 1e-9, "example constants changed: {alpha} {ten}");
     let r = run(&p, 0);
     let t = r.time.clone();
     assert!(t[t.len() - 1] >= 0.999);
@@ -56,7 +62,12 @@ fn winch_hoist_follows_the_rigid_body_balance_and_conserves_energy() {
         assert_rel_close(tq[i], rad * ts[i], 1e-6, &format!("winch torque r T at t = {}", t[i]));
     }
     let tq_mean = win.iter().map(|&i| tq[i]).sum::<f64>() / win.len() as f64;
-    assert_rel_close(tq_mean, tau0 - j * slope(&t, &wd, 0.3, 0.9), 0.01, "reaction torque on the drum = tau0 - J alpha");
+    assert_rel_close(
+        tq_mean,
+        tau0 - j * slope(&t, &wd, 0.3, 0.9),
+        0.01,
+        "reaction torque on the drum = tau0 - J alpha",
+    );
     // energy balance at the end
     let (ang, z) = (channel(&r, "Drum", "angle"), channel(&r, "Load", "position z"));
     let e = t.len() - 1;
@@ -67,10 +78,11 @@ fn winch_hoist_follows_the_rigid_body_balance_and_conserves_energy() {
     let spring = 0.5 * (ts[e] * ts[e] - ts[0] * ts[0]) / k;
     assert!(work > 30.0 && work < 36.0, "motor work {work} J (expected about 32.9 J)");
     assert_rel_close(ke + pe + spring, work, 0.01, "energy balance: motor work = kinetic + potential + spring");
-    // the load rises by r theta (plus the small change of the cable stretch)
-    close(z[e] - z[0], rad * theta + (ts[e] - ts[0]) / k, 1e-4, "load rise = r theta + stretch change");
+    // the load rises by r theta minus the small increase in cable stretch (L = L0 - r theta + T/k)
+    close(z[e] - z[0], rad * theta - (ts[e] - ts[0]) / k, 1e-4, "load rise = r theta - stretch change");
     // monitors on the tendon's signal outputs; length = minus the load height
-    let (tm, lm, len) = (channel(&r, "TensionMon", "out"), channel(&r, "LengthMon", "out"), channel(&r, "Cable", "length"));
+    let (tm, lm, len) =
+        (channel(&r, "TensionMon", "out"), channel(&r, "LengthMon", "out"), channel(&r, "Cable", "length"));
     for i in 1..t.len() - 1 {
         let tol_t = (ts[i] - ts[i - 1]).abs().max((ts[i + 1] - ts[i]).abs()) + 1e-6;
         let tol_l = (len[i] - len[i - 1]).abs().max((len[i + 1] - len[i]).abs()) + 1e-9;

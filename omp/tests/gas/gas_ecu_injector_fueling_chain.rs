@@ -36,7 +36,15 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let fa = 16.043 / (2.0 * (31.998 + 3.76 * 28.013));
-    let ve = |rpm: f64| if rpm <= 2000.0 { 0.85 } else if rpm >= 4000.0 { 0.92 } else { 0.85 + (rpm - 2000.0) / 2000.0 * 0.07 };
+    let ve = |rpm: f64| {
+        if rpm <= 2000.0 {
+            0.85
+        } else if rpm >= 4000.0 {
+            0.92
+        } else {
+            0.85 + (rpm - 2000.0) / 2000.0 * 0.07
+        }
+    };
 
     let rpm = channel(&r, "ECU", "engine speed (rpm)");
     let map = channel(&r, "ECU", "manifold pressure"); // bar
@@ -53,12 +61,24 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
         let mp = map[j] * 1e5;
         let m_ref = ve(rpm[j]) * (1.0 - 0.55 * (1.0 - mp / 101325.0).clamp(0.0, 1.0)) * mp * VD / (air.r * tm[j]) * fa;
         let m = fuel[j] * 1e-6;
-        assert!(rel(m, m_ref) < 1e-3, "t = {} s: ECU fuel {:.4} mg vs speed-density {:.4} mg (MAP {mp:.0} Pa, T {} K, {} rpm)", t[j], 1e6 * m, 1e6 * m_ref, tm[j], rpm[j]);
+        assert!(
+            rel(m, m_ref) < 1e-3,
+            "t = {} s: ECU fuel {:.4} mg vs speed-density {:.4} mg (MAP {mp:.0} Pa, T {} K, {} rpm)",
+            t[j],
+            1e6 * m,
+            1e6 * m_ref,
+            tm[j],
+            rpm[j]
+        );
         assert!(rel(pw[j], m / RATE * 1e3) < 1e-6, "pulse width {} ms vs fuel/rate {} ms", pw[j], m / RATE * 1e3);
     }
     assert!((rpm[k - 1] - 3000.0).abs() < 1.0, "engine speed {} rpm", rpm[k - 1]);
     // spark advance of the case reaches the cylinder
-    assert!((last(&r, "ECU", "spark advance") - 20.0).abs() < 1e-9 && (last(&r, "Cylinder1", "spark advance") - 20.0).abs() < 1e-9, "spark advance");
+    assert!(
+        (last(&r, "ECU", "spark advance") - 20.0).abs() < 1e-9
+            && (last(&r, "Cylinder1", "spark advance") - 20.0).abs() < 1e-9,
+        "spark advance"
+    );
 
     // pulses: first and last sample of every open window of the injector (the first window is a partial one)
     let open: Vec<bool> = rate_ch.iter().map(|x| *x > 0.5 * RATE).collect();
@@ -82,9 +102,25 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
         let m_cmd = fuel[*a] * 1e-6; // commanded mass latched at the start of the pulse
         let w_deg = rpm[*a] * 6.0;
         let start_ref = EOI - m_cmd / RATE * w_deg;
-        assert!((ang[*a] - start_ref).abs() < 1.0, "pulse starts at {}° vs eoi − m/ṁ·ω = {start_ref}° (t = {} s)", ang[*a], t[*a]);
-        assert!((ang[*e - 1] - EOI).abs() < 1.0 && (ang[*e] - EOI).abs() < 1.5, "pulse ends at {}° / {}° vs eoi = {EOI}°", ang[*e - 1], ang[*e]);
+        assert!(
+            (ang[*a] - start_ref).abs() < 1.0,
+            "pulse starts at {}° vs eoi − m/ṁ·ω = {start_ref}° (t = {} s)",
+            ang[*a],
+            t[*a]
+        );
+        assert!(
+            (ang[*e - 1] - EOI).abs() < 1.0 && (ang[*e] - EOI).abs() < 1.5,
+            "pulse ends at {}° / {}° vs eoi = {EOI}°",
+            ang[*e - 1],
+            ang[*e]
+        );
         let dose: f64 = (*a..*e).map(|j| 0.5 * (rate_ch[j] + rate_ch[j + 1]) * (t[j + 1] - t[j])).sum();
-        assert!(rel(dose, m_cmd) < 0.015, "pulse at t = {} s delivers {:.4} mg vs commanded {:.4} mg", t[*a], 1e6 * dose, 1e6 * m_cmd);
+        assert!(
+            rel(dose, m_cmd) < 0.015,
+            "pulse at t = {} s delivers {:.4} mg vs commanded {:.4} mg",
+            t[*a],
+            1e6 * dose,
+            1e6 * m_cmd
+        );
     }
 }

@@ -44,11 +44,7 @@ fn fs_hydrostatic_rest() {
         "Water",
         0.0,
         120.0,
-        &[
-            ("source", ch("Box / rectangle")),
-            ("center", v3(0.0, -0.075, 0.0)),
-            ("size", v3(0.24, 0.17, 1.0)),
-        ],
+        &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.075, 0.0)), ("size", v3(0.24, 0.17, 1.0))],
     );
     let p_bot = bld.add("cfd_probe", "Bottom", 150.0, 0.0, &[("pos", v3(0.0, -0.135, 0.0))]);
     let p_top = bld.add("cfd_probe", "Top", 150.0, -80.0, &[("pos", v3(0.0, -0.025, 0.0))]);
@@ -69,25 +65,16 @@ fn fs_hydrostatic_rest() {
     let m1 = *mass.last().unwrap();
     let mass_err = (m1 - m0).abs() / m0;
     assert!(m0 > 30.0, "initial liquid mass too small: {m0} kg");
-    assert!(
-        mass_err < 1.0e-5,
-        "hydrostatic tank mass error = {mass_err:.3e} >= 1e-5"
-    );
+    assert!(mass_err < 1.0e-5, "hydrostatic tank mass error = {mass_err:.3e} >= 1e-5");
 
     let viz = r.cfd.as_ref().expect("CFD viz missing");
     let d_viz = &viz.domains[0];
     let u_max = last(&r, "Tank", "max. flow speed");
     let u_max_lat = u_max * d_viz.dt / d_viz.dx;
-    assert!(
-        u_max_lat < 1.0e-4,
-        "residual max_u_lat = {u_max_lat:.3e} >= 1e-4 ({u_max:.3e} m/s)"
-    );
+    assert!(u_max_lat < 1.0e-4, "residual max_u_lat = {u_max_lat:.3e} >= 1e-4 ({u_max:.3e} m/s)");
 
     let dp_meas = last(&r, "Bottom", "gauge pressure") - last(&r, "Top", "gauge pressure");
     let dp_exact = rho * g * 0.11; // 0.11 m vertical separation
     let dp_err = rel(dp_meas, dp_exact);
-    assert!(
-        dp_err < 0.05,
-        "hydrostatic Δp = {dp_meas:.2} Pa vs ρ·g·Δy = {dp_exact:.2} Pa (rel err {dp_err:.4})"
-    );
+    assert!(dp_err < 0.05, "hydrostatic Δp = {dp_meas:.2} Pa vs ρ·g·Δy = {dp_exact:.2} Pa (rel err {dp_err:.4})");
 }

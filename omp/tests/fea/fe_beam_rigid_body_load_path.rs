@@ -21,7 +21,23 @@ fn fe_beam_rigid_body_load_path() {
     let mut fails = vec![];
     for el in ["Euler beam", "IGA beam (Cosserat rod)", "Tapered Timoshenko beam"] {
         let mut bld = B::new("beam with hub", "");
-        let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(el)), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(w)), ("wz", n(w)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(7800.0)), ("gravity", b(false))]);
+        let bm = bld.add(
+            "fe_line",
+            "Beam",
+            300.0,
+            100.0,
+            &[
+                ("element", ch(el)),
+                ("size", n(0.1)),
+                ("min_size", n(0.1)),
+                ("wy", n(w)),
+                ("wz", n(w)),
+                ("E", n(e)),
+                ("nu", n(0.0)),
+                ("rho", n(7800.0)),
+                ("gravity", b(false)),
+            ],
+        );
         bld.set_fe(bm, line(vec![[0.0; 3], [l, 0.0, 0.0]], vec![]));
         let root = bld.add("fixed_support", "Root", 100.0, 100.0, &[]);
         bld.con(root, "to", bm, "end A");
@@ -32,7 +48,8 @@ fn fe_beam_rigid_body_load_path() {
         static_study(&mut p);
         p.study.gravity = [0.0, 0.0, -g];
         let r = run(&p, 0);
-        let (fz, fx, my) = (last(&r, "Root", "reaction Fz"), last(&r, "Root", "reaction Fx"), last(&r, "Root", "reaction Ty"));
+        let (fz, fx, my) =
+            (last(&r, "Root", "reaction Fz"), last(&r, "Root", "reaction Fx"), last(&r, "Root", "reaction Ty"));
         let (tip, hub_z) = (last(&r, "Beam", "end B displacement z"), last(&r, "Hub", "position z"));
         if rel(fz, weight) >= 1e-3 || fx.abs() > 1e-3 * weight {
             fails.push(format!("{el}: root force (Fx, Fz) = ({fx:.3e}, {fz:.4}) N vs (0, {weight:.4}) N"));

@@ -13,7 +13,9 @@
 //!   * `solve_topopt` keeps the uniform design x = V_f = 0.4 (to 1e-4, the tolerance of the optimality-criteria bisection) and reports the
 //!     compliance F² L/(A (E_min + V_f^p ΔE)) (1e-3) with the same initial compliance (1e-8).
 
-use omp::pde::topopt::{TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, eval_compliance_and_sensitivity, solve_topopt};
+use omp::pde::topopt::{
+    TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, eval_compliance_and_sensitivity, solve_topopt,
+};
 
 const NX: usize = 10;
 const F: f64 = 1000.0;
@@ -80,7 +82,11 @@ fn uniform_density_is_the_compliance_optimum_of_the_axial_bar() {
     // the optimizer stays at the uniform design
     let res = solve_topopt(&p).expect("optimization");
     let exact = F * F * NX as f64 * HX / (AREA * modulus(0.4));
-    assert!((res.initial_compliance / exact - 1.0).abs() < 1e-8, "initial compliance {} vs {exact}", res.initial_compliance);
+    assert!(
+        (res.initial_compliance / exact - 1.0).abs() < 1e-8,
+        "initial compliance {} vs {exact}",
+        res.initial_compliance
+    );
     assert!((res.compliance / exact - 1.0).abs() < 1e-3, "final compliance {} vs {exact}", res.compliance);
     assert!(res.x_phys.iter().all(|&v| (v - 0.4).abs() < 1e-4), "design {:?}", res.x_phys);
     assert!((res.volume_fraction - 0.4).abs() < 1e-4, "volume fraction {}", res.volume_fraction);

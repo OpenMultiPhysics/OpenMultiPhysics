@@ -34,8 +34,34 @@ fn neo_hookean_uniaxial_closed_form() {
     let e = 2.0 * mu * (1.0 + nu);
     for p in [0.15e6, 0.5e6, 1.0e6] {
         let mut bld = B::new("strip", "");
-        let bar = bld.add("fe_solid", "Strip", 300.0, 100.0, &[("physics", ch("Hyperelastic Neo-Hookean (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.0025)), ("min_size", n(0.0025)), ("E", n(e)), ("nu", n(nu)), ("rho", n(1100.0)), ("gravity", b(false))]);
-        bld.set_fe(bar, solid_box([0.0; 3], [l, 0.01, 0.01], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("mid", [0.5 * l, 0.0, 0.0], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+        let bar = bld.add(
+            "fe_solid",
+            "Strip",
+            300.0,
+            100.0,
+            &[
+                ("physics", ch("Hyperelastic Neo-Hookean (multiphysics)")),
+                ("element", ch("Hexa 8 (corotational)")),
+                ("size", n(0.0025)),
+                ("min_size", n(0.0025)),
+                ("E", n(e)),
+                ("nu", n(nu)),
+                ("rho", n(1100.0)),
+                ("gravity", b(false)),
+            ],
+        );
+        bld.set_fe(
+            bar,
+            solid_box(
+                [0.0; 3],
+                [l, 0.01, 0.01],
+                vec![
+                    plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]),
+                    plane_area("mid", [0.5 * l, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                    plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                ],
+            ),
+        );
         bld.fix(bar, "root", 100.0, 100.0);
         let pl = bld.add("pressure", "Pull", 500.0, 100.0, &[("p", n(p)), ("flip", b(true))]);
         bld.con(pl, "surface", bar, "tip");
@@ -46,9 +72,18 @@ fn neo_hookean_uniaxial_closed_form() {
         let u_mid = last(&r, "Strip", "mid mean displacement x");
         let lam = 1.0 + (u_tip - u_mid) / (0.5 * l);
         let exact = stretch(p, mu);
-        println!("P = {p:.3e} Pa: gauge stretch {lam:.5} vs closed form {exact:.5} ({:+.4} %), Cauchy stress mu (l^2 - 1/l) = {:.4e} Pa", 100.0 * (lam / exact - 1.0), mu * (lam * lam - 1.0 / lam));
+        println!(
+            "P = {p:.3e} Pa: gauge stretch {lam:.5} vs closed form {exact:.5} ({:+.4} %), Cauchy stress mu (l^2 - 1/l) = {:.4e} Pa",
+            100.0 * (lam / exact - 1.0),
+            mu * (lam * lam - 1.0 / lam)
+        );
         assert!(rel(lam, exact) < 1e-3, "P = {p}: stretch {lam} vs {exact}");
         // the Cauchy stress of the measured stretch is the nominal stress times the stretch (area contraction)
-        assert!(rel(mu * (lam * lam - 1.0 / lam), p * lam) < 3e-3, "P = {p}: Cauchy stress {} Pa vs P·λ = {} Pa", mu * (lam * lam - 1.0 / lam), p * lam);
+        assert!(
+            rel(mu * (lam * lam - 1.0 / lam), p * lam) < 3e-3,
+            "P = {p}: Cauchy stress {} Pa vs P·λ = {} Pa",
+            mu * (lam * lam - 1.0 / lam),
+            p * lam
+        );
     }
 }

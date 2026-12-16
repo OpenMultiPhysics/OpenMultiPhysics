@@ -76,7 +76,10 @@ fn axial_strain(case: usize, pa: f64) -> f64 {
             }
             "Axial pressure" => {
                 c.params.insert("p".into(), n(pa));
-                c.params.insert("fn".into(), f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.4, 0.0], [1.4, 1.0], [2.4, 1.0]] }));
+                c.params.insert(
+                    "fn".into(),
+                    f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.4, 0.0], [1.4, 1.0], [2.4, 1.0]] }),
+                );
             }
             _ => {}
         }

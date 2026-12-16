@@ -24,7 +24,7 @@
 
 use omp::assemble::NodeSet;
 use omp::cfd::fsi::{Anchor, Flex, FlexKind, Markers};
-use omp::cfd::geom::{add, cross, norm, qaxis, qrot, scale, sub, V3};
+use omp::cfd::geom::{V3, add, cross, norm, qaxis, qrot, scale, sub};
 
 const RHO: f64 = 1000.0;
 const G: f64 = 9.81;
@@ -57,7 +57,15 @@ fn empty_set(label: &str, nodes: Vec<i32>, pos: Vec<V3>, part_dim: u8) -> NodeSe
 
 /// Cube of edge `A` centred at `C0`: node i = ix + 2 iy + 4 iz, six outward facets.
 fn cube() -> (NodeSet, Vec<V3>) {
-    let pos: Vec<V3> = (0..8).map(|i| [C0[0] + A * ((i & 1) as f64 - 0.5), C0[1] + A * (((i >> 1) & 1) as f64 - 0.5), C0[2] + A * (((i >> 2) & 1) as f64 - 0.5)]).collect();
+    let pos: Vec<V3> = (0..8)
+        .map(|i| {
+            [
+                C0[0] + A * ((i & 1) as f64 - 0.5),
+                C0[1] + A * (((i >> 1) & 1) as f64 - 0.5),
+                C0[2] + A * (((i >> 2) & 1) as f64 - 0.5),
+            ]
+        })
+        .collect();
     let a2 = A * A;
     let faces: [([i32; 4], V3); 6] = [
         ([0, 2, 6, 4], [-a2, 0.0, 0.0]),
@@ -129,7 +137,9 @@ fn hydrostatic_cube_gets_archimedes_force_and_no_moment() {
     let vol = A * A * A;
     let archimedes = RHO * G * vol;
     let z_s = C0[2] + 0.5;
-    for (label, ang, axis, shift) in [("reference", 0.0, [0.0, 0.0, 1.0], [0.0; 3]), ("turned and moved", 0.7, [1.0, 1.0, 0.0], [0.3, -0.2, 0.1])] {
+    for (label, ang, axis, shift) in
+        [("reference", 0.0, [0.0, 0.0, 1.0], [0.0; 3]), ("turned and moved", 0.7, [1.0, 1.0, 0.0], [0.3, -0.2, 0.1])]
+    {
         move_cube(&mut f, ang, axis, shift);
         let forces = pressure_forces(&f, &m, |x| RHO * G * (z_s - x[2]));
         // marker forces to the nodes: the part sees the same resultant
@@ -157,8 +167,11 @@ fn hydrostatic_cube_gets_archimedes_force_and_no_moment() {
 fn arbitrary_traction_keeps_force_and_moment_on_the_nodes() {
     let (mut f, m) = cube_flex();
     // not symmetric: varies linearly and with a swirl, different on every marker
-    let traction = |x: V3| -> V3 { [200.0 + 50.0 * x[1] - 30.0 * x[2], -120.0 + 80.0 * x[0], 75.0 * x[0] - 40.0 * x[1] + 10.0] };
-    for (label, ang, axis, shift) in [("reference", 0.0, [0.0, 0.0, 1.0], [0.0; 3]), ("turned and moved", 1.1, [0.3, -1.0, 0.5], [1.0, 0.5, -0.7])] {
+    let traction =
+        |x: V3| -> V3 { [200.0 + 50.0 * x[1] - 30.0 * x[2], -120.0 + 80.0 * x[0], 75.0 * x[0] - 40.0 * x[1] + 10.0] };
+    for (label, ang, axis, shift) in
+        [("reference", 0.0, [0.0, 0.0, 1.0], [0.0; 3]), ("turned and moved", 1.1, [0.3, -1.0, 0.5], [1.0, 0.5, -0.7])]
+    {
         move_cube(&mut f, ang, axis, shift);
         let forces: Vec<V3> = (0..m.len()).map(|k| scale(traction(f.marker_state(&m.at[k]).0), m.area[k])).collect();
         let (fm, tm) = marker_resultant(&f, &m, &forces, f.c);

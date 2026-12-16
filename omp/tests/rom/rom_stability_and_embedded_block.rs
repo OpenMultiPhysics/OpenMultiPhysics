@@ -11,7 +11,7 @@
 //!    §3.1: series thermal resistances of a plane wall).
 
 use omp::demos::rom_kit::Wall;
-use omp::demos::{ch, fc, txt, B};
+use omp::demos::{B, ch, fc, txt};
 use omp::model::{Project, StudyKind};
 use omp::rom::io::RomFile;
 use omp::rom::linalg::DMat;
@@ -22,7 +22,12 @@ use std::sync::atomic::AtomicBool;
 const T_OUT: f64 = 273.15;
 
 fn one_state_rom(lambda: f64) -> String {
-    let mut sys = ReducedSystem::linear("lag", DMat::from_rows(&[vec![lambda]]).unwrap(), DMat::from_rows(&[vec![1.0]]).unwrap(), TimeMode::Continuous { max_step: 0.0 });
+    let mut sys = ReducedSystem::linear(
+        "lag",
+        DMat::from_rows(&[vec![lambda]]).unwrap(),
+        DMat::from_rows(&[vec![1.0]]).unwrap(),
+        TimeMode::Continuous { max_step: 0.0 },
+    );
     sys.outputs.names = vec!["heat flow".into()];
     sys.outputs.units = vec!["W".into()];
     sys.input_units = vec!["K".into()];
@@ -32,7 +37,18 @@ fn one_state_rom(lambda: f64) -> String {
 fn model(lambda: f64, passivity: &str) -> Project {
     let mut b = B::new("ROM stability gate", "");
     let amb = b.add("th_temperature", "Ambient", 0.0, 0.0, &[("T", fc(300.0))]);
-    let rom = b.add("rom_thermal", "ROM", 200.0, 0.0, &[("source", ch("Embedded in the model")), ("rom_data", txt(&one_state_rom(lambda))), ("passivity", ch(passivity)), ("init", ch("Initial state stored in the ROM"))]);
+    let rom = b.add(
+        "rom_thermal",
+        "ROM",
+        200.0,
+        0.0,
+        &[
+            ("source", ch("Embedded in the model")),
+            ("rom_data", txt(&one_state_rom(lambda))),
+            ("passivity", ch(passivity)),
+            ("init", ch("Initial state stored in the ROM")),
+        ],
+    );
     b.con(rom, "heat1", amb, "node");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
@@ -69,14 +85,21 @@ fn unstable_rom_step_map_is_an_error_unless_the_check_is_off() {
 #[test]
 fn embedded_ctl_rom_virtual_sensor_reaches_the_wall_steady_state() {
     let w = Wall::default();
-    let d = omp::demos::demos().into_iter().find(|d| d.id == "ctl_rom_wall_virtual_sensor").expect("example ctl_rom_wall_virtual_sensor");
+    let d = omp::demos::demos()
+        .into_iter()
+        .find(|d| d.id == "ctl_rom_wall_virtual_sensor")
+        .expect("example ctl_rom_wall_virtual_sensor");
     let p = (d.build)();
     let errors: Vec<String> = omp::validate::validate(&p).into_iter().filter(|i| i.error).map(|i| i.msg).collect();
     assert!(errors.is_empty(), "{errors:?}");
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}", r.error);
     let last = |comp: &str, name: &str| -> f64 {
-        let k = r.channels.iter().position(|c| c.comp == comp && c.name == name).unwrap_or_else(|| panic!("channel {comp}:{name}"));
+        let k = r
+            .channels
+            .iter()
+            .position(|c| c.comp == comp && c.name == name)
+            .unwrap_or_else(|| panic!("channel {comp}:{name}"));
         *r.data[k].last().unwrap()
     };
     let room = last("Room", "temperature");

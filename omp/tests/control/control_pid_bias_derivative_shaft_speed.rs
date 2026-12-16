@@ -26,11 +26,18 @@ fn bias_and_derivative_action_follow_the_closed_form() {
     for (k, t) in res.time.iter().enumerate() {
         worst = worst.max((w[k] - w_ss * (1.0 - (-t / tau).exp())).abs());
     }
-    assert!(worst < 0.005 * w_ss, "largest deviation from the closed form {worst} rad/s (ω_ss = {w_ss} rad/s, τ = {tau} s)");
+    assert!(
+        worst < 0.005 * w_ss,
+        "largest deviation from the closed form {worst} rad/s (ω_ss = {w_ss} rad/s, τ = {tau} s)"
+    );
     // the derivative really slows the response: at t = 0.3 s the speed is that of τ = 0.6 s, not of τ = 0.4 s
     let k3 = res.time.iter().position(|t| *t >= 0.3 - 1e-9).unwrap();
     let w_no_kd = w_ss * (1.0 - (-0.3 / (j / (kp + bd))).exp());
-    assert!((w[k3] - w_no_kd).abs() > 0.5, "speed at 0.3 s {} rad/s is that of the loop without derivative action ({w_no_kd} rad/s)", w[k3]);
+    assert!(
+        (w[k3] - w_no_kd).abs() > 0.5,
+        "speed at 0.3 s {} rad/s is that of the loop without derivative action ({w_no_kd} rad/s)",
+        w[k3]
+    );
     // the control law at the end of the run: u = bias + K_p·(r − ω) − K_d·ω', ω' = ω_ss·exp(−t/τ)/τ from the closed form
     let w_end = w[w.len() - 1];
     let t_end = res.time[res.time.len() - 1];

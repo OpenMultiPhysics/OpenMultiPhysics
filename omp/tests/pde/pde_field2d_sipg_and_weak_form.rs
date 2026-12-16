@@ -40,7 +40,11 @@ fn run(p: &omp::model::Project) -> CaseResult {
 }
 
 fn metric(r: &CaseResult, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric '{name}' missing: {:?}", r.metrics.iter().map(|m| &m.1).collect::<Vec<_>>()))
+    r.metrics
+        .iter()
+        .find(|m| m.1 == name)
+        .map(|m| m.2)
+        .unwrap_or_else(|| panic!("metric '{name}' missing: {:?}", r.metrics.iter().map(|m| &m.1).collect::<Vec<_>>()))
 }
 
 #[test]
@@ -54,12 +58,17 @@ fn pde_field2d_sipg_and_weak_form() {
     let q = metric(&r, "heat inflow top");
     let sum: f64 = ["left", "right", "bottom", "top"].iter().map(|g| metric(&r, &format!("heat inflow {g}"))).sum();
     let bal = metric(&r, "balance error (relative)");
-    println!("SIPG P2: T = {t:.5} K (exact {t_exact:.5}), top inflow {q:.3} W (exact {q_top:.3}), Σ inflow {sum:.3e} W, balance {bal:.2e}");
+    println!(
+        "SIPG P2: T = {t:.5} K (exact {t_exact:.5}), top inflow {q:.3} W (exact {q_top:.3}), Σ inflow {sum:.3e} W, balance {bal:.2e}"
+    );
     assert!((t - t_exact).abs() < 0.01, "SIPG T probe {t}");
     assert!((q / q_top - 1.0).abs() < 2e-3, "SIPG top inflow {q}");
     assert!(sum.abs() < 1e-9 * q_top && bal < 1e-9, "SIPG conservation: Σ {sum}, balance {bal}");
     assert_eq!(metric(&r, "DOFs") as usize, 20 * 10 * 2 * 6, "broken P2 unknowns");
-    assert!(r.pde_fields.first().is_some_and(|f| f.nodes.len() == 2400 && f.frames[0].values.len() == 2400), "dG display field");
+    assert!(
+        r.pde_fields.first().is_some_and(|f| f.nodes.len() == 2400 && f.frames[0].values.len() == 2400),
+        "dG display field"
+    );
 
     let mut cg = sipg.clone();
     set(&mut cg, "Plate", &[("scheme", Value::Choice("Continuous Galerkin".into()))]);
@@ -73,7 +82,12 @@ fn pde_field2d_sipg_and_weak_form() {
         set(&mut p1, "Plate", &[("element", Value::Choice("P1 (Tri3)".into())), ("h", Value::Num(h))]);
         err.push((metric(&run(&p1), "T probe") - t_exact).abs());
     }
-    println!("SIPG P1 centre errors {:.3e} (h = 0.02 m), {:.3e} (h = 0.01 m): ratio {:.2}", err[0], err[1], err[0] / err[1]);
+    println!(
+        "SIPG P1 centre errors {:.3e} (h = 0.02 m), {:.3e} (h = 0.01 m): ratio {:.2}",
+        err[0],
+        err[1],
+        err[0] / err[1]
+    );
     assert!(err[0] / err[1] > 3.0, "SIPG P1 convergence {err:?}");
 
     // ---- weak-form example
@@ -89,7 +103,14 @@ fn pde_field2d_sipg_and_weak_form() {
 
     // weak form = coefficient form on the same mesh
     let mut w = cg.clone();
-    set(&mut w, "Plate", &[("physics", Value::Choice("Weak form (expression)".into())), ("weak_form", Value::Text("15*dot(grad(u), grad(v))".into()))]);
+    set(
+        &mut w,
+        "Plate",
+        &[
+            ("physics", Value::Choice("Weak form (expression)".into())),
+            ("weak_form", Value::Text("15*dot(grad(u), grad(v))".into())),
+        ],
+    );
     let u_w = metric(&run(&w), "u probe");
     assert!((u_w - t_cg).abs() < 1e-9, "weak form {u_w} vs coefficient form {t_cg}");
 
@@ -103,5 +124,8 @@ fn pde_field2d_sipg_and_weak_form() {
     }
     let mut tr = sipg.clone();
     tr.study.kind = StudyKind::Transient;
-    assert!(omp::validate::validate(&tr).iter().any(|i| i.error && i.msg.contains("SIPG")), "SIPG in a Transient study");
+    assert!(
+        omp::validate::validate(&tr).iter().any(|i| i.error && i.msg.contains("SIPG")),
+        "SIPG in a Transient study"
+    );
 }

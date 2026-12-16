@@ -13,7 +13,10 @@ use crate::common::*;
 fn expect(label: &str, p: &Project, error: bool, needle: &str) {
     let prefix = if error { "ERROR " } else { "warning " };
     let t = validation_texts(p);
-    assert!(t.iter().any(|x| x.starts_with(prefix) && x.contains(needle)), "{label}: expected {prefix}containing '{needle}', got {t:#?}");
+    assert!(
+        t.iter().any(|x| x.starts_with(prefix) && x.contains(needle)),
+        "{label}: expected {prefix}containing '{needle}', got {t:#?}"
+    );
 }
 
 fn absent(label: &str, p: &Project, needle: &str) {
@@ -94,8 +97,18 @@ fn wiring_model_checks() {
     b.con(hb, "dcn", g, "p");
     b.con(foc, "cmd", hb, "cmd");
     b.con(foc, "meas", im, "sense");
-    expect("foc cmd on H-bridge", &b.p, true, "the cmd interface must be wired to the cmd interface of a Three-Phase Inverter");
-    expect("foc meas on induction machine", &b.p, true, "the meas interface must be wired to the sense interface of a PMSM");
+    expect(
+        "foc cmd on H-bridge",
+        &b.p,
+        true,
+        "the cmd interface must be wired to the cmd interface of a Three-Phase Inverter",
+    );
+    expect(
+        "foc meas on induction machine",
+        &b.p,
+        true,
+        "the meas interface must be wired to the sense interface of a PMSM",
+    );
 
     // correctly wired single controller: no controller wiring error
     let mut b = B::new("foc_ok", "");
@@ -109,7 +122,13 @@ fn wiring_model_checks() {
     phases(&mut b, inv, m);
     b.con(foc, "cmd", inv, "cmd");
     b.con(foc, "meas", m, "sense");
-    for needle in ["the cmd interface must be wired", "the meas interface must be wired", "several converters", "several machines", "more than one controller"] {
+    for needle in [
+        "the cmd interface must be wired",
+        "the meas interface must be wired",
+        "several converters",
+        "several machines",
+        "more than one controller",
+    ] {
         absent("valid FOC wiring", &b.p, needle);
     }
 
@@ -166,7 +185,12 @@ fn wiring_model_checks() {
     b.con(hb, "dcn", g, "p");
     b.con(dab, "cmd", hb, "cmd");
     expect("AFE without a, b, c", &b.p, true, "the grid voltage sense pins a, b, c must be connected");
-    expect("DAB without pri", &b.p, true, "the pri interface must be wired to the cmd interface of the primary H-Bridge");
+    expect(
+        "DAB without pri",
+        &b.p,
+        true,
+        "the pri interface must be wired to the cmd interface of the primary H-Bridge",
+    );
     // the sense pins wired literally to the three inverter phases
     for ph in ["a", "b", "c"] {
         b.con(afe, ph, inv, ph);
@@ -193,16 +217,43 @@ fn wiring_model_checks() {
     expect("two shafts", &b.p, false, "the shaft interface is wired more than once");
 
     // study kinds that do not carry circuit machines
-    expect("PMSM in Static", &machine_with_shaft("el_pmsm", StudyKind::Static), false, "three-phase machines carry no current");
-    absent("DC motor in Static", &machine_with_shaft("el_dc_motor", StudyKind::Static), "three-phase machines carry no current");
-    absent("PMSM in Transient", &machine_with_shaft("el_pmsm", StudyKind::Transient), "three-phase machines carry no current");
+    expect(
+        "PMSM in Static",
+        &machine_with_shaft("el_pmsm", StudyKind::Static),
+        false,
+        "three-phase machines carry no current",
+    );
+    absent(
+        "DC motor in Static",
+        &machine_with_shaft("el_dc_motor", StudyKind::Static),
+        "three-phase machines carry no current",
+    );
+    absent(
+        "PMSM in Transient",
+        &machine_with_shaft("el_pmsm", StudyKind::Transient),
+        "three-phase machines carry no current",
+    );
     for k in [StudyKind::Modal, StudyKind::Frequency] {
-        expect("PMSM in modal / frequency", &machine_with_shaft("el_pmsm", k), false, "take no part in modal and frequency-domain analyses");
+        expect(
+            "PMSM in modal / frequency",
+            &machine_with_shaft("el_pmsm", k),
+            false,
+            "take no part in modal and frequency-domain analyses",
+        );
     }
-    absent("PMSM in Transient", &machine_with_shaft("el_pmsm", StudyKind::Transient), "take no part in modal and frequency-domain analyses");
+    absent(
+        "PMSM in Transient",
+        &machine_with_shaft("el_pmsm", StudyKind::Transient),
+        "take no part in modal and frequency-domain analyses",
+    );
     let mut b = B::new("pure_modal", "");
     source_resistor(&mut b);
-    expect("pure circuit Modal", &study(b, StudyKind::Modal), true, "a modal analysis does not apply to a pure circuit");
+    expect(
+        "pure circuit Modal",
+        &study(b, StudyKind::Modal),
+        true,
+        "a modal analysis does not apply to a pure circuit",
+    );
 
     // Run Setup: non-positive steps per switching period and tolerances
     let mut b = B::new("runsetup", "");

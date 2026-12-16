@@ -21,9 +21,36 @@ fn electrostatics_space_charge_slab_gauss() {
     let eps = 3.0 * e0;
     let area = w * w;
     let mut bld = B::new("space charge slab", "");
-    let bl = bld.add("fe_solid", "Dielectric", 300.0, 100.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.001)), ("min_size", n(0.001)), ("eps", n(eps))]);
-    let slab = fe::Area { name: "slab".into(), sel: vec![fe::Selector::Box { min: [-1.0; 3], max: [1.0; 3] }], surface_only: false };
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]), slab]));
+    let bl = bld.add(
+        "fe_solid",
+        "Dielectric",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.001)),
+            ("min_size", n(0.001)),
+            ("eps", n(eps)),
+        ],
+    );
+    let slab = fe::Area {
+        name: "slab".into(),
+        sel: vec![fe::Selector::Box { min: [-1.0; 3], max: [1.0; 3] }],
+        surface_only: false,
+    };
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                slab,
+            ],
+        ),
+    );
     let v1 = bld.add("voltage_bc", "Plus", 100.0, 100.0, &[("V", f(FnSpec::Const { v: v0 }))]);
     bld.con(v1, "surface", bl, "plus");
     let v2 = bld.add("voltage_bc", "Ground", 500.0, 100.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
@@ -49,7 +76,11 @@ fn electrostatics_space_charge_slab_gauss() {
     let free = last(&r, "Dielectric", "free charge (total)");
     assert!((free - rho * area * d).abs() < tol, "free charge {free} C, expected ρ A d = {} C", rho * area * d);
     let injected = last(&r, "Cloud", "total charge");
-    assert!((injected - rho * area * d).abs() < tol, "total charge of the cloud {injected} C, expected ρ A d = {} C", rho * area * d);
+    assert!(
+        (injected - rho * area * d).abs() < tol,
+        "total charge of the cloud {injected} C, expected ρ A d = {} C",
+        rho * area * d
+    );
     assert!(rel(last(&r, "Cloud", "applied charge density"), rho) < 1e-12);
     // the two-terminal capacitance is that of the charge-free gap
     let got_c = last(&r, "Dielectric", "capacitance C");

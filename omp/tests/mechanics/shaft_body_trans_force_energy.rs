@@ -18,9 +18,16 @@ fn shaft_body_trans_force_energy() {
     let a = force / (mass + ms);
     let d = [0.6, 0.8, 0.0];
     let mut bld = B::new("shaft-body translation", "");
-    let cart = bld.add("body", "Cart", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))]);
+    let cart = bld.add(
+        "body",
+        "Cart",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
     let sh = bld.add("shaft", "Rod", 100.0, 0.0, &[("inertia", n(ms))]);
-    let link = bld.add("shaft_body_trans", "Link", 50.0, 0.0, &[("axis", v3(3.0, 4.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
+    let link =
+        bld.add("shaft_body_trans", "Link", 50.0, 0.0, &[("axis", v3(3.0, 4.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let drive = bld.add("applied_torque", "Drive", 150.0, 0.0, &[("torque", f(FnSpec::Const { v: force }))]);
     bld.add("energy_probe", "Energy", 0.0, 100.0, &[]);
     bld.con(link, "shaft", sh, "shaft");
@@ -52,7 +59,15 @@ fn shaft_body_trans_force_energy() {
     let ke_b = last(&r, "Energy", "kinetic energy (bodies)");
     let ke_s = last(&r, "Energy", "kinetic energy (shafts)");
     let e_exact = 0.5 * (mass + ms) * v_exact * v_exact;
-    assert!(rel(ke_b, 0.5 * mass * v_exact * v_exact) < 1e-3, "body kinetic energy {ke_b} vs {}", 0.5 * mass * v_exact * v_exact);
-    assert!(rel(ke_s, 0.5 * ms * v_exact * v_exact) < 1e-3, "shaft kinetic energy {ke_s} vs {}", 0.5 * ms * v_exact * v_exact);
+    assert!(
+        rel(ke_b, 0.5 * mass * v_exact * v_exact) < 1e-3,
+        "body kinetic energy {ke_b} vs {}",
+        0.5 * mass * v_exact * v_exact
+    );
+    assert!(
+        rel(ke_s, 0.5 * ms * v_exact * v_exact) < 1e-3,
+        "shaft kinetic energy {ke_s} vs {}",
+        0.5 * ms * v_exact * v_exact
+    );
     assert!(rel(work, e_exact) < 1e-3, "work of the force {work} J vs total kinetic energy {e_exact} J");
 }

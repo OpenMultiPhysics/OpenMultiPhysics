@@ -33,7 +33,11 @@ fn edge_element_eddy_loss_heats_the_mass_connected_to_the_domain() {
     assert_rel_close(rise * C_MASS, e_loss, 1e-3, "heat stored in the mass vs integral of the eddy loss");
     assert!(temp.windows(2).all(|w| w[1] >= w[0] - 1e-12), "an adiabatic mass only warms");
     assert!(p[0].abs() < 1e-9, "no loss before the step: {} W", p[0]);
-    assert!(p[n - 1] < 1e-3 * p.iter().cloned().fold(0.0, f64::max), "the loss dies out after the field has soaked in: {} W", p[n - 1]);
+    assert!(
+        p[n - 1] < 1e-3 * p.iter().cloned().fold(0.0, f64::max),
+        "the loss dies out after the field has soaked in: {} W",
+        p[n - 1]
+    );
 
     let w_sphere = std::f64::consts::PI * A_SPHERE.powi(3) * b0 * b0 / MU0;
     assert_rel_close(e_loss, w_sphere, 0.25, "Joule heat pi a^3 B0^2 / mu0");

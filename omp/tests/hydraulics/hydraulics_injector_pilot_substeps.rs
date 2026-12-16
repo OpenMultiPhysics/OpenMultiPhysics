@@ -17,7 +17,12 @@ use crate::common::*;
 fn pilot(n_couple: i64) -> (f64, f64) {
     let mut p = demo_id("hyd_injector_cylinder");
     let inj = p.components.iter_mut().find(|c| c.name == "Injector").expect("Injector");
-    inj.params.insert("lift".into(), f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.039, 0.0], [0.03903, 60.0], [0.03907, 60.0], [0.0391, 0.0], [1.0, 0.0]] }));
+    inj.params.insert(
+        "lift".into(),
+        f(FnSpec::Table {
+            pts: vec![[0.0, 0.0], [0.039, 0.0], [0.03903, 60.0], [0.03907, 60.0], [0.0391, 0.0], [1.0, 0.0]],
+        }),
+    );
     inj.params.insert("n_couple".into(), i(n_couple));
     p.study.dt = 5e-5;
     p.study.out_dt = 1e-4;

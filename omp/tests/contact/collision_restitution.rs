@@ -11,7 +11,20 @@ fn collision_restitution() {
         let (r1, rho, v1, v2) = (0.1, 1000.0, 1.0, -0.5);
         let mut bld = B::new("collision", "");
         let mk = |bld: &mut B, name: &str, r: f64, x: f64, v: f64| {
-            let id = bld.add("body", name, 0.0, 0.0, &[("density", n(rho)), ("pos", v3(x, 0.0, 0.0)), ("vel", v3(v, 0.0, 0.0)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))]);
+            let id = bld.add(
+                "body",
+                name,
+                0.0,
+                0.0,
+                &[
+                    ("density", n(rho)),
+                    ("pos", v3(x, 0.0, 0.0)),
+                    ("vel", v3(v, 0.0, 0.0)),
+                    ("collide", b(true)),
+                    ("restitution", n(e)),
+                    ("friction", n(0.0)),
+                ],
+            );
             bld.set_geom(id, sphere_asset(name, [0.0; 3], r));
             id
         };
@@ -31,14 +44,29 @@ fn collision_restitution() {
         let eb = ((m2 - e * m1) * v2 + (1.0 + e) * m1 * v1) / (m1 + m2);
         let mom = m1 * v1 + m2 * v2;
         assert!(rel(m1 * a + m2 * bv, mom) < 1e-3, "e = {e}: momentum {} vs {mom}", m1 * a + m2 * bv);
-        assert!((a - ea).abs() < 0.02 * (v1 - v2) && (bv - eb).abs() < 0.02 * (v1 - v2), "e = {e}, r2 = {r2}: v1' = {a} (exact {ea}), v2' = {bv} (exact {eb})");
+        assert!(
+            (a - ea).abs() < 0.02 * (v1 - v2) && (bv - eb).abs() < 0.02 * (v1 - v2),
+            "e = {e}, r2 = {r2}: v1' = {a} (exact {ea}), v2' = {bv} (exact {eb})"
+        );
     }
 
     // ball dropped from 1 m (bottom) on a floor of restitution 1: rebound to e²·h
     let (e, h) = (0.5, 1.0);
     let mut bld = B::new("drop", "");
     bld.add("floor", "Floor", 0.0, 0.0, &[("restitution", n(1.0)), ("friction", n(0.0))]);
-    let ball = bld.add("body", "Ball", 100.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1 + h)), ("collide", b(true)), ("restitution", n(e)), ("friction", n(0.0))]);
+    let ball = bld.add(
+        "body",
+        "Ball",
+        100.0,
+        0.0,
+        &[
+            ("density", n(1000.0)),
+            ("pos", v3(0.0, 0.0, 0.1 + h)),
+            ("collide", b(true)),
+            ("restitution", n(e)),
+            ("friction", n(0.0)),
+        ],
+    );
     bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
     let mut p = bld.p;
     p.study.contact_method = ContactMethod::Nsc;

@@ -31,7 +31,8 @@ fn param(p: &Project, comp: &str, key: &str) -> f64 {
 fn co2_components_balance_their_refrigerant_and_secondary_sides() {
     let mut p = demo_id("ref_co2_heat_pump");
     crate::set_comp_fluid(&mut p, "R-744 (Span-Wagner EOS)");
-    let (disp, eta_is, f_loss) = (param(&p, "Compressor", "disp") * 1e-6, param(&p, "Compressor", "eta_is"), param(&p, "Compressor", "f_loss"));
+    let (disp, eta_is, f_loss) =
+        (param(&p, "Compressor", "disp") * 1e-6, param(&p, "Compressor", "eta_is"), param(&p, "Compressor", "f_loss"));
     let (flow_gc, cp_gc) = (param(&p, "GasCooler", "flow"), param(&p, "GasCooler", "cp"));
     let (flow_ev, cp_ev) = (param(&p, "Evaporator", "flow"), param(&p, "Evaporator", "cp"));
     let r = run(&p, 2); // 90 bar
@@ -48,15 +49,25 @@ fn co2_components_balance_their_refrigerant_and_secondary_sides() {
     assert!(rel(md, md_th) < 5e-3, "ṁ {md} vs η_v·ρ·V_d·n {md_th} kg/s");
     let h2s = fl.h_ps(ph, s1.s);
     let pw = c("shaft power");
-    assert!(rel(pw, md * (h2s - h1) / eta_is) < 5e-3, "shaft power {pw} W vs ṁ(h2s − h1)/η_is {} W", md * (h2s - h1) / eta_is);
+    assert!(
+        rel(pw, md * (h2s - h1) / eta_is) < 5e-3,
+        "shaft power {pw} W vs ṁ(h2s − h1)/η_is {} W",
+        md * (h2s - h1) / eta_is
+    );
     let h2 = fl.h_pt(ph, c("discharge temperature"));
-    assert!(rel(md * (h2 - h1), (1.0 - f_loss) * pw) < 5e-3, "ṁ(h2 − h1) {} W vs (1 − f_loss)·P {} W", md * (h2 - h1), (1.0 - f_loss) * pw);
+    assert!(
+        rel(md * (h2 - h1), (1.0 - f_loss) * pw) < 5e-3,
+        "ṁ(h2 − h1) {} W vs (1 − f_loss)·P {} W",
+        md * (h2 - h1),
+        (1.0 - f_loss) * pw
+    );
 
     // gas cooler, refrigerant side and water side
     let q_gc = last(&r, "GasCooler", "heat rejected");
     let h3 = fl.h_pt(ph, last(&r, "GasCooler", "refrigerant outlet temperature"));
     assert!(rel(md * (h2 - h3), q_gc) < 5e-3, "gas cooler ṁ·Δh {} W vs {q_gc} W", md * (h2 - h3));
-    let dt_w = last(&r, "GasCooler", "secondary outlet temperature") - last(&r, "GasCooler", "secondary inlet temperature");
+    let dt_w =
+        last(&r, "GasCooler", "secondary outlet temperature") - last(&r, "GasCooler", "secondary inlet temperature");
     assert!(rel(flow_gc * cp_gc * dt_w, q_gc) < 5e-3, "gas cooler water {} W vs {q_gc} W", flow_gc * cp_gc * dt_w);
 
     // valve: isenthalpic
@@ -71,15 +82,25 @@ fn co2_components_balance_their_refrigerant_and_secondary_sides() {
 
     // accumulator: saturated vapor at the suction pressure
     assert!(rel(last(&r, "Accumulator", "pressure"), pl) < 1e-6);
-    assert!(rel(last(&r, "Accumulator", "temperature"), fl.tsat(pl)) < 1e-4, "accumulator {} K vs T_sat {} K", last(&r, "Accumulator", "temperature"), fl.tsat(pl));
+    assert!(
+        rel(last(&r, "Accumulator", "temperature"), fl.tsat(pl)) < 1e-4,
+        "accumulator {} K vs T_sat {} K",
+        last(&r, "Accumulator", "temperature"),
+        fl.tsat(pl)
+    );
     assert!(last(&r, "Evaporator", "outlet quality") > 0.999 && last(&r, "Evaporator", "outlet superheat") < 0.01);
 
     // evaporator
     let q_ev = last(&r, "Evaporator", "heat absorbed");
     assert!(rel(md * (sat.hv - h_out), q_ev) < 5e-3, "evaporator ṁ·Δh {} W vs {q_ev} W", md * (sat.hv - h_out));
-    let dt_a = last(&r, "Evaporator", "secondary inlet temperature") - last(&r, "Evaporator", "secondary outlet temperature");
+    let dt_a =
+        last(&r, "Evaporator", "secondary inlet temperature") - last(&r, "Evaporator", "secondary outlet temperature");
     assert!(rel(flow_ev * cp_ev * dt_a, q_ev) < 5e-3, "evaporator air {} W vs {q_ev} W", flow_ev * cp_ev * dt_a);
 
     // first law of the loop
-    assert!(rel(q_gc, q_ev + (1.0 - f_loss) * pw) < 5e-3, "Q_gc {q_gc} W vs Q_evap + (1 − f_loss)·P {} W", q_ev + (1.0 - f_loss) * pw);
+    assert!(
+        rel(q_gc, q_ev + (1.0 - f_loss) * pw) < 5e-3,
+        "Q_gc {q_gc} W vs Q_evap + (1 − f_loss)·P {} W",
+        q_ev + (1.0 - f_loss) * pw
+    );
 }

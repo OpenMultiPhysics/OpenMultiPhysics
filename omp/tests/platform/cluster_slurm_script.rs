@@ -61,7 +61,11 @@ fn script_text_is_the_expected_one() {
     assert_eq!(l.files[0].0, "rc-pool.sbatch");
     assert_eq!(l.files[0].1, FULL);
     assert_eq!(l.submit, vec!["sbatch".to_string(), "rc-pool.sbatch".to_string()]);
-    assert!(l.hint.contains("omp-cli cluster endpoints $HOME/.omp-workers") && l.hint.contains("OMP_REMOTE_TOKEN"), "{}", l.hint);
+    assert!(
+        l.hint.contains("omp-cli cluster endpoints $HOME/.omp-workers") && l.hint.contains("OMP_REMOTE_TOKEN"),
+        "{}",
+        l.hint
+    );
 
     // the defaults: no memory, partition or account line; four workers on port 7878; the name is the job and file name
     let d = slurm(&ClusterSpec::default()).unwrap();
@@ -71,7 +75,11 @@ fn script_text_is_the_expected_one() {
     for absent in ["--mem", "--partition", "--account"] {
         assert!(!t.contains(absent), "{absent} only appears when it is set:\n{t}");
     }
-    assert!(t.contains("PORT=$(( 7878 + SLURM_ARRAY_TASK_ID ))") && t.contains("'omp-worker' --bind \"0.0.0.0:$PORT\" --jobs 1\n"), "{t}");
+    assert!(
+        t.contains("PORT=$(( 7878 + SLURM_ARRAY_TASK_ID ))")
+            && t.contains("'omp-worker' --bind \"0.0.0.0:$PORT\" --jobs 1\n"),
+        "{t}"
+    );
     assert!(t.ends_with("--jobs 1\n"), "the worker is the last command, so the job ends with it: {t}");
 }
 
@@ -79,7 +87,11 @@ fn script_text_is_the_expected_one() {
 fn token_stays_out_of_the_script_and_input_cannot_inject_code() {
     // the script only refers to the token variable by name
     let t = slurm(&full_spec()).unwrap().files.remove(0).1;
-    assert_eq!(t.matches("OMP_WORKER_TOKEN").count(), 4, "named in the usage comment, twice in the check and in the export, and nowhere else:\n{t}");
+    assert_eq!(
+        t.matches("OMP_WORKER_TOKEN").count(),
+        4,
+        "named in the usage comment, twice in the check and in the export, and nowhere else:\n{t}"
+    );
     assert!(!t.contains("--token"), "no token argument on the command line:\n{t}");
 
     let bad = |f: &dyn Fn(&mut ClusterSpec)| {
@@ -106,9 +118,38 @@ fn token_stays_out_of_the_script_and_input_cannot_inject_code() {
 
 #[test]
 fn command_line_writes_the_script_and_reports_bad_options() {
-    let dir = std::env::temp_dir().join(format!("omp-test-slurm-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let dir = std::env::temp_dir().join(format!(
+        "omp-test-slurm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let out = cli(&args(&["slurm", "--name", "rc-pool", "--workers", "3", "--jobs", "2", "--cpus", "4", "--mem", "16G", "--time", "01:30:00", "--partition", "short", "--account", "proj-1", "--exe", "/opt/omp/bin/omp-worker", "--port", "7900", "--out", dir.to_str().unwrap()])).expect("slurm");
+    let out = cli(&args(&[
+        "slurm",
+        "--name",
+        "rc-pool",
+        "--workers",
+        "3",
+        "--jobs",
+        "2",
+        "--cpus",
+        "4",
+        "--mem",
+        "16G",
+        "--time",
+        "01:30:00",
+        "--partition",
+        "short",
+        "--account",
+        "proj-1",
+        "--exe",
+        "/opt/omp/bin/omp-worker",
+        "--port",
+        "7900",
+        "--out",
+        dir.to_str().unwrap(),
+    ]))
+    .expect("slurm");
     let written = std::fs::read_to_string(dir.join("rc-pool.sbatch")).expect("the script file");
     assert_eq!(written, FULL, "the command line gives the same text as the library call");
     assert!(out.contains("rc-pool.sbatch") && out.contains("submit: sbatch rc-pool.sbatch"), "{out}");
@@ -118,7 +159,10 @@ fn command_line_writes_the_script_and_reports_bad_options() {
     assert!(err(&["slurm", "--workers", "many"]).contains("--workers needs a number"));
     assert!(err(&["slurm", "--workers"]).contains("--workers needs a value"));
     let unknown = err(&["slurm", "--bogus", "1"]);
-    assert!(unknown.contains("unknown option '--bogus'") && unknown.contains("usage: omp-cli cluster slurm"), "{unknown}");
+    assert!(
+        unknown.contains("unknown option '--bogus'") && unknown.contains("usage: omp-cli cluster slurm"),
+        "{unknown}"
+    );
     assert!(err(&["k8s"]).contains("not part of this build"));
     assert!(err(&["frobnicate"]).contains("unknown launcher 'frobnicate'"));
     assert!(err(&[]).contains("usage: omp-cli cluster slurm"));

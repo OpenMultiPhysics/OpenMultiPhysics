@@ -17,7 +17,8 @@ use omp::render::export::write_png16;
 fn png16_keeps_sixteen_bits_and_clamps() {
     let (w, h) = (64u32, 4u32);
     let n = (w * h) as usize;
-    let mut rgb: Vec<f32> = (0..3 * n).map(|i| ((i / 3) % w as usize) as f32 / (w - 1) as f32 * 0.9 + (i % 3) as f32 * 0.0031).collect();
+    let mut rgb: Vec<f32> =
+        (0..3 * n).map(|i| ((i / 3) % w as usize) as f32 / (w - 1) as f32 * 0.9 + (i % 3) as f32 * 0.0031).collect();
     // out-of-range values clamp, exact ends and the half-level case are kept
     rgb[0] = -0.25;
     rgb[1] = 1.75;
@@ -42,7 +43,11 @@ fn png16_keeps_sixteen_bits_and_clamps() {
     assert_eq!(&got.as_raw()[..3], &[0, 65535, 65535], "clamping of -0.25, 1.75 and 1.0");
     assert_eq!(got.as_raw()[3], 0);
     assert_eq!(got.as_raw()[4], 32768, "0.5 maps to round(32767.5) = 32768");
-    assert!(off_grid > n, "only {off_grid} of {} samples are off the 8-bit grid: the file carries 8 bits, not 16", 3 * n);
+    assert!(
+        off_grid > n,
+        "only {off_grid} of {} samples are off the 8-bit grid: the file carries 8 bits, not 16",
+        3 * n
+    );
 
     // a buffer of the wrong size is an error, not a panic
     assert!(write_png16(&file.with_file_name("bad.png"), w, h, &rgb[..3 * n - 3]).is_err());

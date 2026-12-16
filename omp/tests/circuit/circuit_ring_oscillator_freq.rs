@@ -47,7 +47,13 @@ fn ring_osc_project(c_load: f64, tp_pd: f64) -> Project {
             // Seed asymmetry on stage 0 (ic = 1.8 V) and optional C_L on every stage
             let c_val = c_load.max(10.0e-15);
             let ic = if k == 0 { 1.8 } else { 0.0 };
-            let cap = b.add("el_capacitor", &format!("CL{}", k + 1), 120.0 + 110.0 * k as f32, 160.0, &[("c", n(c_val)), ("ic", n(ic))]);
+            let cap = b.add(
+                "el_capacitor",
+                &format!("CL{}", k + 1),
+                120.0 + 110.0 * k as f32,
+                160.0,
+                &[("c", n(c_val)), ("ic", n(ic))],
+            );
             b.con(gid, "out", cap, "p");
             b.con(cap, "n", gnd, "p");
         }
@@ -110,8 +116,5 @@ fn ring_oscillator_sub_ns_step_and_cap_scaling() {
     // Check period delta ΔT = 2 * N * ln(2) * R_out * ΔC_L within 8%
     let dt_meas = t_slow - t_fast;
     let dt_rc = 2.0 * 5.0 * std::f64::consts::LN_2 * r_out * (500.0e-15 - 10.0e-15);
-    assert!(
-        rel(dt_meas, dt_rc) < 0.08,
-        "Ring period shift ΔT={dt_meas:.3e} s vs 2N·ln(2)·R·ΔC={dt_rc:.3e} s"
-    );
+    assert!(rel(dt_meas, dt_rc) < 0.08, "Ring period shift ΔT={dt_meas:.3e} s vs 2N·ln(2)·R·ΔC={dt_rc:.3e} s");
 }

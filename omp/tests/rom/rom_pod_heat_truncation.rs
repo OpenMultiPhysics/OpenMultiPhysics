@@ -16,7 +16,15 @@ fn snapshots() -> (Vec<f64>, Vec<Vec<f64>>) {
         .map(|j| {
             let t = 0.1 * j as f64;
             x.iter()
-                .map(|&xi| (1..=7).map(|k| (1.0 / k as f64) * (-ALPHA * (k as f64 * PI / L).powi(2) * t).exp() * (k as f64 * PI * xi / L).sin()).sum())
+                .map(|&xi| {
+                    (1..=7)
+                        .map(|k| {
+                            (1.0 / k as f64)
+                                * (-ALPHA * (k as f64 * PI / L).powi(2) * t).exp()
+                                * (k as f64 * PI * xi / L).sin()
+                        })
+                        .sum()
+                })
                 .collect()
         })
         .collect();
@@ -31,7 +39,10 @@ fn pod_projection_error_equals_discarded_energy() {
     for r in [1usize, 2, 3, 5] {
         let pod = Pod::fit(&snaps, &PodOptions { energy: 1.0, max_rank: r, center: false, weights: None }).unwrap();
         assert_eq!(pod.rank, r);
-        let err2: f64 = snaps.iter().map(|s| s.iter().zip(pod.reconstruct(&pod.project(s))).map(|(a, b)| (a - b) * (a - b)).sum::<f64>()).sum();
+        let err2: f64 = snaps
+            .iter()
+            .map(|s| s.iter().zip(pod.reconstruct(&pod.project(s))).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())
+            .sum();
         let tail = pod.discarded_energy();
         let rel = (err2 - tail).abs() / tail;
         println!("r = {r}: ||X - X_r||_F^2 = {err2:.6e}, sum of discarded sigma^2 = {tail:.6e}, rel. diff {rel:.1e}");
@@ -45,7 +56,11 @@ fn energy_criterion_picks_smallest_sufficient_rank() {
     for eps in [0.9, 0.99, 0.9999, 0.999999] {
         let pod = Pod::fit(&snaps, &PodOptions { energy: eps, max_rank: 0, center: true, weights: None }).unwrap();
         assert!(pod.energy_fraction(pod.rank) >= eps * (1.0 - 1e-12));
-        assert!(pod.rank == 1 || pod.energy_fraction(pod.rank - 1) < eps, "energy {eps}: rank {} is not minimal", pod.rank);
+        assert!(
+            pod.rank == 1 || pod.energy_fraction(pod.rank - 1) < eps,
+            "energy {eps}: rank {} is not minimal",
+            pod.rank
+        );
         println!("energy {eps}: rank {}", pod.rank);
     }
 }
@@ -57,7 +72,8 @@ fn weighted_pod_basis_is_w_orthonormal() {
     let h = x[1] - x[0];
     // trapezoidal quadrature weights [m]
     let w: Vec<f64> = (0..n).map(|i| if i == 0 || i == n - 1 { 0.5 * h } else { h }).collect();
-    let pod = Pod::fit(&snaps, &PodOptions { energy: 1.0, max_rank: 0, center: true, weights: Some(w.clone()) }).unwrap();
+    let pod =
+        Pod::fit(&snaps, &PodOptions { energy: 1.0, max_rank: 0, center: true, weights: Some(w.clone()) }).unwrap();
     for a in 0..pod.rank {
         for b in 0..pod.rank {
             let (pa, pb) = (pod.mode(a), pod.mode(b));

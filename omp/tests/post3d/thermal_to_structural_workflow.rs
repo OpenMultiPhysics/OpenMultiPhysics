@@ -9,8 +9,8 @@
 //! body has no load at interior nodes.
 
 use crate::util::*;
-use omp::post3d::workflow::{demo_report_text, thermal_load_vector, thermal_to_structural_demo};
 use omp::post3d::TetMesh;
+use omp::post3d::workflow::{demo_report_text, thermal_load_vector, thermal_to_structural_demo};
 
 #[test]
 fn mapped_temperatures_and_thermal_loads() {

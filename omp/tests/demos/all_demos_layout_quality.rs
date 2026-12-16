@@ -16,11 +16,8 @@ use omp::layout_flow::quality;
 
 /// Examples with lines through boxes: (id, count of connection-and-box pairs). Fix the layout of an entry and lower or
 /// delete it; never raise a number or add an id.
-const KNOWN_LINE_THROUGH_BOX: &[(&str, usize)] = &[
-    ("cfd_drone", 1),
-    ("gas_engine_v8_ecu", 14),
-    ("mfg_virtual_welding_cell_flagship", 2),
-];
+const KNOWN_LINE_THROUGH_BOX: &[(&str, usize)] =
+    &[("cfd_drone", 1), ("gas_engine_v8_ecu", 14), ("mfg_virtual_welding_cell_flagship", 2)];
 
 /// Examples with name-label collisions (a label on a box or on another label): (id, count). Same rule.
 const KNOWN_LABEL_COLLISION: &[(&str, usize)] = &[("el_cmos_adder_4bit", 2)];
@@ -47,9 +44,15 @@ fn every_example_map_has_no_overlaps_and_no_new_lines_through_boxes() {
         ] {
             let ok = allowed(list, d.id);
             if got > ok {
-                problems.push(format!("{}: {got} {what}, at most {ok} allowed (fix the layout; do not raise the list)", d.id));
+                problems.push(format!(
+                    "{}: {got} {what}, at most {ok} allowed (fix the layout; do not raise the list)",
+                    d.id
+                ));
             } else if got < ok {
-                problems.push(format!("{}: {got} {what}, the ratchet list still allows {ok}: lower or remove its entry", d.id));
+                problems.push(format!(
+                    "{}: {got} {what}, the ratchet list still allows {ok}: lower or remove its entry",
+                    d.id
+                ));
             }
             if got > 0 {
                 *seen += 1;
@@ -62,14 +65,18 @@ fn every_example_map_has_no_overlaps_and_no_new_lines_through_boxes() {
             problems.push(format!("{id}: listed in the layout ratchet but not in the library"));
         }
     }
-    eprintln!("layout quality of {} examples: {seen_lb} with lines through boxes, {seen_label} with label collisions", all.len());
+    eprintln!(
+        "layout quality of {} examples: {seen_lb} with lines through boxes, {seen_label} with label collisions",
+        all.len()
+    );
     assert!(problems.is_empty(), "layout quality problems:\n{}", problems.join("\n"));
 }
 
 /// RC ladder with 20 components: source, ground, 9 series resistors and 9 shunt capacitors. All boxes start on top of
 /// each other (a 5 x 4 grid with a 40 / 30 pitch, boxes are 76 x 60), the way a model built without positions looks.
 fn ladder20() -> Project {
-    let mut b = B::new("RC ladder (20 components)", "Nine-section RC ladder driven by a voltage source, for the layout check.");
+    let mut b =
+        B::new("RC ladder (20 components)", "Nine-section RC ladder driven by a voltage source, for the layout check.");
     let pos = |k: usize| ((k % 5) as f32 * 40.0, (k / 5) as f32 * 30.0);
     let mut k = 0usize;
     let mut next = || {
@@ -78,7 +85,13 @@ fn ladder20() -> Project {
         p
     };
     let (x, y) = next();
-    let v = b.add("el_vsource", "V1", x, y, &[("wave", ch("Pulse")), ("v1", n(0.0)), ("v2", n(5.0)), ("width", n(1.0)), ("period", n(0.0))]);
+    let v = b.add(
+        "el_vsource",
+        "V1",
+        x,
+        y,
+        &[("wave", ch("Pulse")), ("v1", n(0.0)), ("v2", n(5.0)), ("width", n(1.0)), ("period", n(0.0))],
+    );
     let (x, y) = next();
     let g = b.add("el_ground", "GND", x, y, &[]);
     b.con(v, "n", g, "p");

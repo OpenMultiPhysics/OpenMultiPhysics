@@ -14,7 +14,10 @@ fn fourbar_grashof_limits() {
     let (x, z) = (channel(&r, "Rocker", "position x"), channel(&r, "Rocker", "position z"));
     let ang: Vec<f64> = x.iter().zip(&z).map(|(x, z)| z.atan2(x - gl).to_degrees()).collect();
     let (mn, mx) = ang.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-    assert!((mn - lo).abs() < 0.3 && (mx - hi).abs() < 0.3, "rocker range [{mn:.2}°, {mx:.2}°] vs [{lo:.2}°, {hi:.2}°]");
+    assert!(
+        (mn - lo).abs() < 0.3 && (mx - hi).abs() < 0.3,
+        "rocker range [{mn:.2}°, {mx:.2}°] vs [{lo:.2}°, {hi:.2}°]"
+    );
     // the crank turns at the motor speed (full revolutions)
     let w = channel(&r, "Crank", "angular speed |ω|");
     assert!(w.iter().skip(5).all(|v| rel(*v, 2.0) < 1e-3), "crank speed");

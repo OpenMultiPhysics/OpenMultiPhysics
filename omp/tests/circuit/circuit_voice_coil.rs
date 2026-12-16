@@ -13,7 +13,13 @@ const RMS: f64 = 1.5;
 const KMS: f64 = 2000.0;
 
 fn coil(b: &mut B) -> u32 {
-    b.add("el_voice_coil", "Driver", 150.0, 0.0, &[("re", n(RE)), ("le", n(0.0)), ("bl", n(BL)), ("mms", n(M)), ("b", n(RMS)), ("kms", n(KMS))])
+    b.add(
+        "el_voice_coil",
+        "Driver",
+        150.0,
+        0.0,
+        &[("re", n(RE)), ("le", n(0.0)), ("bl", n(BL)), ("mms", n(M)), ("b", n(RMS)), ("kms", n(KMS))],
+    )
 }
 
 #[test]
@@ -42,7 +48,8 @@ fn loudspeaker_impedance_and_static_force() {
     p.study.freq_log = true;
     let res = run(&p, 0);
     let sp = res.spectra.iter().find(|s| s.comp == "Z" && s.name == "|Z|").expect("|Z| spectrum");
-    let (k, zm) = sp.data.iter().enumerate().fold((0, 0.0), |(kb, zb), (k, z)| if *z > zb { (k, *z) } else { (kb, zb) });
+    let (k, zm) =
+        sp.data.iter().enumerate().fold((0, 0.0), |(kb, zb), (k, z)| if *z > zb { (k, *z) } else { (kb, zb) });
     let f_pk = sp.freq[k];
     assert!(rel(f_pk, fs) < 0.01, "resonance {f_pk} vs {fs}");
     assert!(rel(zm, zmax) < 0.01, "Z_max {zm} vs {zmax}");

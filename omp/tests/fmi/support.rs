@@ -16,13 +16,25 @@ pub fn thermal_plant(t_end: f64, dt: f64, heater_w: f64) -> Project {
 pub fn thermal_plant_builder(t_end: f64, dt: f64, heater_w: f64) -> B {
     let mut b = B::new("RC plant", "Heater, thermal mass and conductance to ambient");
     let heater = b.add("th_heat_source", "Heater", 100.0, 100.0, &[("P", f(FnSpec::Const { v: heater_w }))]);
-    let plant = b.add("th_mass", "Plant", 300.0, 100.0, &[("mode", ch("Heat capacity")), ("c", n(500.0)), ("T0", n(300.0))]);
-    let loss = b.add("th_conduction", "Loss", 500.0, 100.0, &[("mode", ch("Thermal conductance")), ("g", Value::Param("g".into()))]);
+    let plant =
+        b.add("th_mass", "Plant", 300.0, 100.0, &[("mode", ch("Heat capacity")), ("c", n(500.0)), ("T0", n(300.0))]);
+    let loss = b.add(
+        "th_conduction",
+        "Loss",
+        500.0,
+        100.0,
+        &[("mode", ch("Thermal conductance")), ("g", Value::Param("g".into()))],
+    );
     let amb = b.add("th_temperature", "Ambient", 700.0, 100.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     b.con(heater, "node", plant, "node");
     b.con(loss, "a", plant, "node");
     b.con(loss, "b", amb, "node");
-    b.p.cases.params = vec![omp::model::CaseParam { name: "g".into(), unit: "W/K".into(), description: "conductance to ambient".into(), values: vec![10.0] }];
+    b.p.cases.params = vec![omp::model::CaseParam {
+        name: "g".into(),
+        unit: "W/K".into(),
+        description: "conductance to ambient".into(),
+        values: vec![10.0],
+    }];
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = t_end;
@@ -48,16 +60,64 @@ pub fn sample_spec() -> FmuSpec {
         dt: 0.01,
         t_end: 5.0,
         inputs: vec![
-            FmuInput { name: "Heater | P".into(), unit: "W".into(), start: 0.0, min: 0.0, max: 1200.0, vr: 0, description: "P of Heater".into() },
-            FmuInput { name: "Valve | opening".into(), unit: "-".into(), start: 0.5, min: 0.0, max: 1.0, vr: 0, description: String::new() },
+            FmuInput {
+                name: "Heater | P".into(),
+                unit: "W".into(),
+                start: 0.0,
+                min: 0.0,
+                max: 1200.0,
+                vr: 0,
+                description: "P of Heater".into(),
+            },
+            FmuInput {
+                name: "Valve | opening".into(),
+                unit: "-".into(),
+                start: 0.5,
+                min: 0.0,
+                max: 1.0,
+                vr: 0,
+                description: String::new(),
+            },
         ],
         outputs: vec![
-            FmuOutput { name: "Plant | temperature".into(), channel: "Plant | temperature".into(), unit: "K".into(), vr: 0, description: String::new() },
-            FmuOutput { name: "Heater | P".into(), channel: "Heater | P".into(), unit: "W".into(), vr: 0, description: String::new() },
+            FmuOutput {
+                name: "Plant | temperature".into(),
+                channel: "Plant | temperature".into(),
+                unit: "K".into(),
+                vr: 0,
+                description: String::new(),
+            },
+            FmuOutput {
+                name: "Heater | P".into(),
+                channel: "Heater | P".into(),
+                unit: "W".into(),
+                vr: 0,
+                description: String::new(),
+            },
         ],
         params: vec![
-            FmuParam { name: "g".into(), case_param: "g".into(), kind: FmuParamKind::Real, unit: "W/K".into(), start_real: 10.0, start_str: String::new(), options: vec![], vr: 0, description: String::new() },
-            FmuParam { name: "fidelity".into(), case_param: "fidelity".into(), kind: FmuParamKind::String, unit: String::new(), start_real: 0.0, start_str: "default".into(), options: vec!["default".into(), "lumped".into()], vr: 0, description: String::new() },
+            FmuParam {
+                name: "g".into(),
+                case_param: "g".into(),
+                kind: FmuParamKind::Real,
+                unit: "W/K".into(),
+                start_real: 10.0,
+                start_str: String::new(),
+                options: vec![],
+                vr: 0,
+                description: String::new(),
+            },
+            FmuParam {
+                name: "fidelity".into(),
+                case_param: "fidelity".into(),
+                kind: FmuParamKind::String,
+                unit: String::new(),
+                start_real: 0.0,
+                start_str: "default".into(),
+                options: vec!["default".into(), "lumped".into()],
+                vr: 0,
+                description: String::new(),
+            },
         ],
     };
     s.assign_references();
@@ -74,10 +134,15 @@ pub fn scratch(name: &str) -> std::path::PathBuf {
 
 /// The input of the exported thermal plant that sets the heater power.
 pub fn heater_input(spec: &FmuSpec) -> &FmuInput {
-    spec.inputs.iter().find(|i| i.name.starts_with("Heater")).unwrap_or_else(|| panic!("no heater input in {:?}", spec.inputs.iter().map(|i| &i.name).collect::<Vec<_>>()))
+    spec.inputs
+        .iter()
+        .find(|i| i.name.starts_with("Heater"))
+        .unwrap_or_else(|| panic!("no heater input in {:?}", spec.inputs.iter().map(|i| &i.name).collect::<Vec<_>>()))
 }
 
 /// The output of the exported thermal plant that returns the plant temperature.
 pub fn temperature_output(spec: &FmuSpec) -> &FmuOutput {
-    spec.outputs.iter().find(|o| o.name == "Plant | temperature").unwrap_or_else(|| panic!("no Plant temperature output in {:?}", spec.outputs.iter().map(|o| &o.name).collect::<Vec<_>>()))
+    spec.outputs.iter().find(|o| o.name == "Plant | temperature").unwrap_or_else(|| {
+        panic!("no Plant temperature output in {:?}", spec.outputs.iter().map(|o| &o.name).collect::<Vec<_>>())
+    })
 }

@@ -99,10 +99,7 @@ fn particles_momentum_balance() {
     assert!(px1 > 0.0, "particle should cross x = 0 seam: x = {px1}");
 
     let p_tot = pf1 + m_p * vx1;
-    assert!(
-        rel(p_tot, p_init) < 0.01,
-        "momentum balance P_fluid + m_p·vx = {p_tot:.8e} vs initial {p_init:.8e}"
-    );
+    assert!(rel(p_tot, p_init) < 0.01, "momentum balance P_fluid + m_p·vx = {p_tot:.8e} vs initial {p_init:.8e}");
 
     let vx2 = last(&r2, "Particle", "mean vx");
     let px2 = last(&r2, "Particle", "mean x");

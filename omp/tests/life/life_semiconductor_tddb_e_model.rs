@@ -33,7 +33,12 @@ fn tddb_monitor_matches_the_e_model_on_the_recorded_channels() {
         let r = run_life_case(&p, case);
         let name = "GateOxide_TDDB";
         assert_rel_close(metric(&r, name, "area Weibull factor"), area_scale, 1e-9, "area Weibull factor");
-        assert_rel_close(metric(&r, name, "peak oxide field"), 10.0 * v_gs[case] / 50.0, 1e-6, &format!("case {case} peak oxide field"));
+        assert_rel_close(
+            metric(&r, name, "peak oxide field"),
+            10.0 * v_gs[case] / 50.0,
+            1e-6,
+            &format!("case {case} peak oxide field"),
+        );
 
         let n = r.time.len();
         let t_cut = r.time[n - 1] - 12.0;
@@ -46,7 +51,8 @@ fn tddb_monitor_matches_the_e_model_on_the_recorded_channels() {
             if e <= 0.0 {
                 return 0.0;
             }
-            let l_h = 1.0e5 * (-1.5 * (e - 3.0)).exp() * ((0.7 / k_b) * (1.0 / tj[k] - 1.0 / 423.15)).exp() * area_scale;
+            let l_h =
+                1.0e5 * (-1.5 * (e - 3.0)).exp() * ((0.7 / k_b) * (1.0 / tj[k] - 1.0 / 423.15)).exp() * area_scale;
             1.0 / (l_h * 3600.0)
         };
         let mut damage = 0.0;
@@ -58,10 +64,22 @@ fn tddb_monitor_matches_the_e_model_on_the_recorded_channels() {
         // life = window / damage in hours (one pulse period repeats)
         assert_rel_close(metric(&r, name, "life"), span / 3600.0 / damage, 1e-6, &format!("case {case} life"));
         let t_peak = tj.iter().cloned().fold(f64::MIN, f64::max);
-        assert_rel_close(metric(&r, name, "peak junction temperature"), t_peak, 1e-9, &format!("case {case} peak junction temperature"));
+        assert_rel_close(
+            metric(&r, name, "peak junction temperature"),
+            t_peak,
+            1e-9,
+            &format!("case {case} peak junction temperature"),
+        );
         damage_by_case.push(damage);
     }
     // the overvoltage and the hot coolant of the accelerated test raise the damage by more than two orders of magnitude (about 690 times)
-    assert!(damage_by_case[0] < damage_by_case[1] && damage_by_case[1] < damage_by_case[2], "damage by case: {damage_by_case:?}");
-    assert!(damage_by_case[2] / damage_by_case[0] > 100.0, "accelerated / city damage {:.3e}", damage_by_case[2] / damage_by_case[0]);
+    assert!(
+        damage_by_case[0] < damage_by_case[1] && damage_by_case[1] < damage_by_case[2],
+        "damage by case: {damage_by_case:?}"
+    );
+    assert!(
+        damage_by_case[2] / damage_by_case[0] > 100.0,
+        "accelerated / city damage {:.3e}",
+        damage_by_case[2] / damage_by_case[0]
+    );
 }

@@ -53,10 +53,7 @@ fn sph_sump_heat_lost_by_body_equals_liquid_energy_gain() {
         let q = channel(&r, "Hot block FSI", "heat transfer to fluid");
         let e_q: f64 = (1..q.len()).map(|i| q[i] * (r.time[i] - r.time[i - 1])).sum();
         assert!(q.iter().all(|x| x * dt_sign >= -1e-9), "{label}: heat must flow from the hotter to the colder side");
-        assert!(
-            rel(e_q, e_body) < 0.02,
-            "{label}: integral of Q = {e_q:.2} J vs C (T_b0 - T_b) = {e_body:.2} J"
-        );
+        assert!(rel(e_q, e_body) < 0.02, "{label}: integral of Q = {e_q:.2} J vs C (T_b0 - T_b) = {e_body:.2} J");
 
         // Internal energy gained by the liquid: M c_p (mean probe temperature - T_f0).
         let probes: Vec<f64> = (1..=4)

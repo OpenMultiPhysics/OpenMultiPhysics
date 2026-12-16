@@ -7,7 +7,15 @@ use omp::demos::{Complexity, Demo};
 use std::collections::HashSet;
 
 fn tagged(dim: &'static str) -> Demo {
-    Demo { id: "x", dim, topic: "Applications", name: "X", chrono: "", complexity: Complexity::Intermediate, build: || Project::default() }
+    Demo {
+        id: "x",
+        dim,
+        topic: "Applications",
+        name: "X",
+        chrono: "",
+        complexity: Complexity::Intermediate,
+        build: || Project::default(),
+    }
 }
 
 #[test]
@@ -40,8 +48,15 @@ fn has_dim_agrees_with_every_registered_dim_string() {
 
 #[test]
 fn complexity_levels_are_ordered_named_and_all_used() {
-    assert!(Complexity::Simple < Complexity::Intermediate && Complexity::Intermediate < Complexity::Advanced && Complexity::Advanced < Complexity::Flagship);
-    assert_eq!(Complexity::ALL, [Complexity::Simple, Complexity::Intermediate, Complexity::Advanced, Complexity::Flagship]);
+    assert!(
+        Complexity::Simple < Complexity::Intermediate
+            && Complexity::Intermediate < Complexity::Advanced
+            && Complexity::Advanced < Complexity::Flagship
+    );
+    assert_eq!(
+        Complexity::ALL,
+        [Complexity::Simple, Complexity::Intermediate, Complexity::Advanced, Complexity::Flagship]
+    );
     assert_eq!(Complexity::ALL.map(|c| c.name()), ["Simple", "Intermediate", "Advanced", "Flagship"]);
     let all = demos();
     for c in Complexity::ALL {

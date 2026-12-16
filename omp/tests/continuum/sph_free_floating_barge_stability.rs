@@ -17,9 +17,7 @@
 //! 3. Conserve liquid mass identically.
 
 use crate::common::*;
-use omp::sph::defs::{
-    BODY_SOURCES, DETAIL_LEVELS, DIMS, FLUIDS, LIQUID_SOURCES, OUTPUT_DETAILS, SOLVERS, WALL_MODES,
-};
+use omp::sph::defs::{BODY_SOURCES, DETAIL_LEVELS, DIMS, FLUIDS, LIQUID_SOURCES, OUTPUT_DETAILS, SOLVERS, WALL_MODES};
 
 fn mean_after(t: &[f64], y: &[f64], t0: f64) -> f64 {
     let v: Vec<f64> = t.iter().zip(y).filter(|(t, _)| **t >= t0).map(|(_, y)| *y).collect();
@@ -27,11 +25,7 @@ fn mean_after(t: &[f64], y: &[f64], t0: f64) -> f64 {
 }
 
 fn max_abs_after(t: &[f64], y: &[f64], t0: f64) -> f64 {
-    t.iter()
-        .zip(y)
-        .filter(|(t, _)| **t >= t0)
-        .map(|(_, y)| y.abs())
-        .fold(0.0_f64, f64::max)
+    t.iter().zip(y).filter(|(t, _)| **t >= t0).map(|(_, y)| y.abs()).fold(0.0_f64, f64::max)
 }
 
 #[test]
@@ -62,22 +56,11 @@ fn sph_free_floating_barge_floats_upright_at_half_draft() {
         "Barge",
         120.0,
         320.0,
-        &[
-            ("density", n(500.0)),
-            ("pos", v3(0.20, H_WATER, 0.0)),
-            ("rot", v3(0.0, 0.0, 4.0)),
-            ("fixed", b(false)),
-        ],
+        &[("density", n(500.0)), ("pos", v3(0.20, H_WATER, 0.0)), ("rot", v3(0.0, 0.0, 4.0)), ("fixed", b(false))],
     );
     bld.set_geom(barge, box_asset("Barge", [0.0; 3], [0.12, 0.06, 0.05], [0.0; 3]));
 
-    let fsi = bld.add(
-        "sph_body",
-        "Barge FSI",
-        340.0,
-        320.0,
-        &[("source", ch(BODY_SOURCES[0])), ("loads", b(true))],
-    );
+    let fsi = bld.add("sph_body", "Barge FSI", 340.0, 320.0, &[("source", ch(BODY_SOURCES[0])), ("loads", b(true))]);
 
     let dom = bld.add(
         "sph_domain",
@@ -121,15 +104,9 @@ fn sph_free_floating_barge_floats_upright_at_half_draft() {
     // 2. Barge floats stably at half-draft without sinking
     let y = channel(&r, "Barge", "position y");
     let vy = channel(&r, "Barge", "velocity y");
-    assert!(
-        y.iter().all(|v| v.is_finite()) && vy.iter().all(|v| v.is_finite()),
-        "non-finite barge heave kinematics"
-    );
+    assert!(y.iter().all(|v| v.is_finite()) && vy.iter().all(|v| v.is_finite()), "non-finite barge heave kinematics");
     let y_min = y.iter().copied().fold(f64::INFINITY, f64::min);
-    assert!(
-        y_min > 0.12,
-        "barge sank excessively: min centre y = {y_min:.4} m (equilibrium {H_WATER:.4} m)"
-    );
+    assert!(y_min > 0.12, "barge sank excessively: min centre y = {y_min:.4} m (equilibrium {H_WATER:.4} m)");
     let y_mean = mean_after(&r.time, &y, 0.6);
     assert!(
         (y_mean - H_WATER).abs() < DX,
@@ -139,24 +116,12 @@ fn sph_free_floating_barge_floats_upright_at_half_draft() {
     // 3. Metacentric roll stability (no roll blowup / unbounded ringing)
     let yaw = channel(&r, "Barge", "orientation yaw (Z)");
     let wz = channel(&r, "Barge", "angular velocity z");
-    assert!(
-        yaw.iter().all(|v| v.is_finite()) && wz.iter().all(|v| v.is_finite()),
-        "non-finite barge roll kinematics"
-    );
+    assert!(yaw.iter().all(|v| v.is_finite()) && wz.iter().all(|v| v.is_finite()), "non-finite barge roll kinematics");
     let max_yaw = yaw.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    assert!(
-        max_yaw < 15.0,
-        "barge roll exceeded stability bound: peak |yaw| = {max_yaw:.2} deg"
-    );
+    assert!(max_yaw < 15.0, "barge roll exceeded stability bound: peak |yaw| = {max_yaw:.2} deg");
     let late_yaw_abs: Vec<f64> = yaw.iter().map(|v| v.abs()).collect();
     let mean_late_yaw = mean_after(&r.time, &late_yaw_abs, 0.8);
-    assert!(
-        mean_late_yaw < 6.0,
-        "barge failed to remain upright: mean |yaw| (t >= 0.8 s) = {mean_late_yaw:.2} deg"
-    );
+    assert!(mean_late_yaw < 6.0, "barge failed to remain upright: mean |yaw| (t >= 0.8 s) = {mean_late_yaw:.2} deg");
     let late_wz = max_abs_after(&r.time, &wz, 0.8);
-    assert!(
-        late_wz < 2.0,
-        "late-time roll angular velocity too large: max |omega_z| = {late_wz:.3} rad/s"
-    );
+    assert!(late_wz < 2.0, "late-time roll angular velocity too large: max |omega_z| = {late_wz:.3} rad/s");
 }

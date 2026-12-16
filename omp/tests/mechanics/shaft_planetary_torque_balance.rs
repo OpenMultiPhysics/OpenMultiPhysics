@@ -26,5 +26,10 @@ fn planetary_gear_torque_and_power_balance() {
     let pw = ts * ws + tr * wr + tc * wc;
     close(pw, 0.0, 1e-9 * (tc * wc).abs(), "net power of the gear set");
     // the speed sources supply what the load takes
-    assert_rel_close(last(&r, "SunDrive", "power") + last(&r, "RingDrive", "power"), 5.0 * wc, 1e-4, "source power against load power");
+    assert_rel_close(
+        last(&r, "SunDrive", "power") + last(&r, "RingDrive", "power"),
+        5.0 * wc,
+        1e-4,
+        "source power against load power",
+    );
 }

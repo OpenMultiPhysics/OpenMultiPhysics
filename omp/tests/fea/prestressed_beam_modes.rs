@@ -7,13 +7,36 @@ use crate::common::*;
 
 fn first_mode(axial: f64) -> f64 {
     let mut bld = B::new("pre-loaded beam", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(0.05)), ("min_size", n(0.05)), ("wy", n(0.01)), ("wz", n(0.01)), ("E", n(2e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("wy", n(0.01)),
+            ("wz", n(0.01)),
+            ("E", n(2e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![]));
     let pin = bld.add("fixed_support", "Pin", 100.0, 100.0, &[("cry", b(false)), ("crz", b(false))]);
     bld.con(pin, "to", bm, "end A");
-    let roller = bld.add("fixed_support", "Roller", 100.0, 200.0, &[("cx", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
+    let roller = bld.add(
+        "fixed_support",
+        "Roller",
+        100.0,
+        200.0,
+        &[("cx", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))],
+    );
     bld.con(roller, "to", bm, "end B");
-    let ld = bld.add("force", "Axial", 500.0, 100.0, &[("dir", v3(axial, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let ld =
+        bld.add("force", "Axial", 500.0, 100.0, &[("dir", v3(axial, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(ld, "to", bm, "end B");
     let mut p = bld.p;
     p.study.kind = StudyKind::Modal;

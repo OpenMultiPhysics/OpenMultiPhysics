@@ -11,8 +11,26 @@ fn multiphysics_gravity() {
     let mut fails = vec![];
     for physics in ["Hyperelastic Neo-Hookean (multiphysics)", "Thermo-elastic (multiphysics)"] {
         let mut bld = B::new("block", "");
-        let blk = bld.add("fe_solid", "Block", 300.0, 100.0, &[("physics", ch(physics)), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.025)), ("min_size", n(0.025)), ("E", n(1e7)), ("nu", n(0.3)), ("rho", n(rho)), ("gravity", b(true))]);
-        bld.set_fe(blk, solid_box([0.0; 3], [a, a, a], vec![plane_area("base", [0.0; 3], [0.0, 0.0, 1.0]), all_area("all")]));
+        let blk = bld.add(
+            "fe_solid",
+            "Block",
+            300.0,
+            100.0,
+            &[
+                ("physics", ch(physics)),
+                ("element", ch("Hexa 8 (corotational)")),
+                ("size", n(0.025)),
+                ("min_size", n(0.025)),
+                ("E", n(1e7)),
+                ("nu", n(0.3)),
+                ("rho", n(rho)),
+                ("gravity", b(true)),
+            ],
+        );
+        bld.set_fe(
+            blk,
+            solid_box([0.0; 3], [a, a, a], vec![plane_area("base", [0.0; 3], [0.0, 0.0, 1.0]), all_area("all")]),
+        );
         bld.fix(blk, "base", 100.0, 100.0);
         if physics.starts_with("Thermo") {
             // a static analysis needs every temperature imposed (here the initial one)
@@ -25,7 +43,8 @@ fn multiphysics_gravity() {
         p.study.gravity = [0.0, 0.0, -g];
         let r = run(&p, 0);
         let sup = r.channels.iter().find(|c| c.name == "reaction Fz").map(|c| c.comp.clone()).expect("support");
-        let (fx, fy, fz) = (last(&r, &sup, "reaction Fx"), last(&r, &sup, "reaction Fy"), last(&r, &sup, "reaction Fz"));
+        let (fx, fy, fz) =
+            (last(&r, &sup, "reaction Fx"), last(&r, &sup, "reaction Fy"), last(&r, &sup, "reaction Fz"));
         if rel(fz, weight) >= 1e-3 || fx.abs() > 1e-3 * weight || fy.abs() > 1e-3 * weight {
             fails.push(format!("{physics}: reaction ({fx:.4}, {fy:.4}, {fz:.4}) N vs (0, 0, {weight:.4})"));
         }

@@ -11,11 +11,17 @@ use crate::common::*;
 #[test]
 fn bst_plate_clamped_circular() {
     let (ra, q, size) = (0.2f64, 0.02f64, 0.005f64);
-    let ring: Vec<[f64; 3]> = (0..720).map(|k| {
-        let t = (k as f64 * 0.5).to_radians();
-        [ra * t.cos(), ra * t.sin(), 0.0]
-    }).collect();
-    let edge = fe::Area { name: "edge".into(), sel: vec![fe::Selector::Paint { pts: ring, radius: 0.45 * size }], surface_only: true };
+    let ring: Vec<[f64; 3]> = (0..720)
+        .map(|k| {
+            let t = (k as f64 * 0.5).to_radians();
+            [ra * t.cos(), ra * t.sin(), 0.0]
+        })
+        .collect();
+    let edge = fe::Area {
+        name: "edge".into(),
+        sel: vec![fe::Selector::Paint { pts: ring, radius: 0.45 * size }],
+        surface_only: true,
+    };
     let mut bld = B::new("circular plate", "");
     let sh = bst_shell(&mut bld, 0.3, size);
     bld.set_fe(sh, shell(vec![union(Shape::Circle { center: [0.0, 0.0], r: ra })], vec![edge, all_area("all")]));

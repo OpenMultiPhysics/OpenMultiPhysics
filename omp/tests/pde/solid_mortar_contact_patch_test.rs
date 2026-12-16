@@ -45,7 +45,17 @@ fn solid_mortar_contact_patch_test() {
         // rigid x-translation of the upper block (frictionless interface)
         let ul = m.nodes_where(|x| x[0].abs() < 1e-12 && (x[1] - 1.0).abs() < 1e-12)[0];
         fixed.push((2 * ul, 0.0));
-        let st = solve_contact(solid.ndof(), &k, &f, &fixed, &mortar, ContactMode::Frictionless, None, ContactOptions::default()).unwrap();
+        let st = solve_contact(
+            solid.ndof(),
+            &k,
+            &f,
+            &fixed,
+            &mortar,
+            ContactMode::Frictionless,
+            None,
+            ContactOptions::default(),
+        )
+        .unwrap();
         let max_err = st.lambda_n.iter().map(|l| (l - p).abs() / p).fold(0.0f64, f64::max);
         println!("{basis:?}: PDAS iterations {}, max |λ_j − p|/p = {max_err:.2e}", st.iterations);
         assert!(st.active.iter().all(|a| *a), "all slave nodes must be in contact");
@@ -55,7 +65,11 @@ fn solid_mortar_contact_patch_test() {
         let sig = solid.gauss_stress(&st.u);
         for (e, gps) in sig.iter().enumerate() {
             for (_, s) in gps {
-                assert!((s[1] + p).abs() < 1e-7 * p && s[0].abs() < 1e-7 * p && s[2].abs() < 1e-7 * p, "element {e} (lower: {}) stress {s:?}", e < nl);
+                assert!(
+                    (s[1] + p).abs() < 1e-7 * p && s[0].abs() < 1e-7 * p && s[2].abs() < 1e-7 * p,
+                    "element {e} (lower: {}) stress {s:?}",
+                    e < nl
+                );
             }
         }
     }
@@ -64,16 +78,21 @@ fn solid_mortar_contact_patch_test() {
     let s = 5.0e6;
     let (solid, _, slave, master) = two_blocks(1.0e9);
     let m = &solid.mesh;
-    let mortar = Mortar2d::new(&m.nodes, &slave, &master, LmBasis::Standard, solid.thickness, 4, f64::INFINITY).unwrap();
+    let mortar =
+        Mortar2d::new(&m.nodes, &slave, &master, LmBasis::Standard, solid.thickness, 4, f64::INFINITY).unwrap();
     let k = solid.stiffness();
     let right: Vec<_> = m.edges_where(|x| (x[0] - 1.0).abs() < 1e-12);
     let f = solid.edge_load(&right, &|_, _| [s, 0.0]);
     let mut fixed = fix_nodes(&m.nodes_where(|x| x[0].abs() < 1e-12), Some(0), 0.0);
     fixed.push((2 * m.nodes_where(|x| x[0].abs() < 1e-12 && x[1].abs() < 1e-12)[0] + 1, 0.0));
-    let st = solve_contact(solid.ndof(), &k, &f, &fixed, &mortar, ContactMode::Tied, None, ContactOptions::default()).unwrap();
+    let st = solve_contact(solid.ndof(), &k, &f, &fixed, &mortar, ContactMode::Tied, None, ContactOptions::default())
+        .unwrap();
     for gps in solid.gauss_stress(&st.u) {
         for (_, sg) in gps {
-            assert!((sg[0] - s).abs() < 1e-7 * s && sg[1].abs() < 1e-7 * s && sg[2].abs() < 1e-7 * s, "tied stress {sg:?}");
+            assert!(
+                (sg[0] - s).abs() < 1e-7 * s && sg[1].abs() < 1e-7 * s && sg[2].abs() < 1e-7 * s,
+                "tied stress {sg:?}"
+            );
         }
     }
 }

@@ -66,26 +66,12 @@ fn thermal_channel(frozen_flow_after: f64) -> Project {
         &[
             ("source", ch("Geometry asset")),
             ("heat", ch("Resolved (LBM temperature field)")),
-            (
-                "T_wall",
-                f(FnSpec::Step {
-                    t0: 0.60,
-                    y0: 300.0,
-                    t1: 0.62,
-                    y1: 350.0,
-                }),
-            ),
+            ("T_wall", f(FnSpec::Step { t0: 0.60, y0: 300.0, t1: 0.62, y1: 350.0 })),
         ],
     );
     bld.set_geom(heater, circle_asset("Heater", [-0.04, 0.0], 0.015));
 
-    let wake = bld.add(
-        "cfd_probe",
-        "Wake",
-        100.0,
-        120.0,
-        &[("pos", v3(0.025, 0.0, 0.0))],
-    );
+    let wake = bld.add("cfd_probe", "Wake", 100.0, 120.0, &[("pos", v3(0.025, 0.0, 0.0))]);
     bld.con(heater, "domain", dom, "objects");
     bld.con(wake, "domain", dom, "objects");
 
@@ -115,11 +101,7 @@ fn frozen_flow_keeps_velocity_stationary_and_advances_thermal_field() {
     );
 
     // 2. Fluid speed strictly stationary after t_freeze
-    let i_freeze = r_fr
-        .time
-        .iter()
-        .position(|t| *t >= t_freeze - 1e-9)
-        .expect("freeze sample index");
+    let i_freeze = r_fr.time.iter().position(|t| *t >= t_freeze - 1e-9).expect("freeze sample index");
     let vx = channel(&r_fr, "Wake", "velocity x");
     let vy = channel(&r_fr, "Wake", "velocity y");
     let umax = channel(&r_fr, "Channel", "max. flow speed");
@@ -153,10 +135,7 @@ fn frozen_flow_keeps_velocity_stationary_and_advances_thermal_field() {
         (t_before - 300.0).abs() < 1e-2,
         "wake temperature before heating should be T0 = 300 K, got {t_before:.4} K"
     );
-    assert!(
-        t_end > 305.0,
-        "thermal wake did not advance under frozen flow: T(t_end) = {t_end:.3} K"
-    );
+    assert!(t_end > 305.0, "thermal wake did not advance under frozen flow: T(t_end) = {t_end:.3} K");
     for (ti, &tv) in r_fr.time.iter().zip(&temp) {
         assert!(
             tv.is_finite() && (299.9..=350.1).contains(&tv),

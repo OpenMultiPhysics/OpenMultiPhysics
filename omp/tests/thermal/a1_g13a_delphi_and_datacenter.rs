@@ -39,9 +39,9 @@
 
 use crate::common::*;
 use omp::delphi_dc::{
-    dc_crac_macro, dc_perforated_tile_macro, dc_rack_airflow_m3s, dc_rack_macro,
-    distribute_tile_flows, tile_airflow_from_dp, tile_loss_coeff, tile_pressure_drop, DcCracSpec,
-    DcPerforatedTileSpec, DcRackSpec, AIR_CP_STD, AIR_RHO_STD, DELPHI_MODES,
+    AIR_CP_STD, AIR_RHO_STD, DELPHI_MODES, DcCracSpec, DcPerforatedTileSpec, DcRackSpec, dc_crac_macro,
+    dc_perforated_tile_macro, dc_rack_airflow_m3s, dc_rack_macro, distribute_tile_flows, tile_airflow_from_dp,
+    tile_loss_coeff, tile_pressure_drop,
 };
 
 /// Local Gaussian elimination with partial pivoting for independent 7x7 nodal conductance checks.
@@ -139,14 +139,8 @@ fn jedec_2r_delphi_live_network_matches_analytic() {
         "2R junction temperature {tj} K vs analytic {tj_exact} K (rel err {:.4e})",
         rel(tj, tj_exact)
     );
-    assert!(
-        rel(q_jc, qc_exact) < 1e-3,
-        "2R case heat split {q_jc} W vs analytic {qc_exact} W"
-    );
-    assert!(
-        rel(q_jb, qb_exact) < 1e-3,
-        "2R board heat split {q_jb} W vs analytic {qb_exact} W"
-    );
+    assert!(rel(q_jc, qc_exact) < 1e-3, "2R case heat split {q_jc} W vs analytic {qc_exact} W");
+    assert!(rel(q_jb, qb_exact) < 1e-3, "2R board heat split {q_jb} W vs analytic {qb_exact} W");
     assert!(
         rel(q_case_sink + q_board_sink, p_diss) < 1e-3,
         "2R first-law balance: Q_case ({q_case_sink}) + Q_board ({q_board_sink}) vs P_diss ({p_diss} W)"
@@ -257,18 +251,12 @@ fn delphi_7port_star_shunt_live_network_energy_balance() {
     let q_bo = last(&r, "T_bo", "heat flow out");
     let q_l = last(&r, "T_l", "heat flow out");
     let q_sum = q_ti + q_bi + q_bo + q_l;
-    assert!(
-        rel(q_sum, p_diss) < 1e-3,
-        "DELPHI 7-port energy balance: sum(Q_i) = {q_sum} W vs P_diss = {p_diss} W"
-    );
+    assert!(rel(q_sum, p_diss) < 1e-3, "DELPHI 7-port energy balance: sum(Q_i) = {q_sum} W vs P_diss = {p_diss} W");
 
     // Verify individual boundary flows and lateral shunt heat spreading match independent 7x7 solve (< 0.2%).
     for ((idx, port, _), q_live) in fixed.iter().zip([q_ti, q_bi, q_bo, q_l]) {
         let q_ref = net_into[*idx];
-        assert!(
-            rel(q_live, q_ref) < 2e-3,
-            "DELPHI boundary flow '{port}': live {q_live} W vs ref {q_ref} W"
-        );
+        assert!(rel(q_live, q_ref) < 2e-3, "DELPHI boundary flow '{port}': live {q_live} W vs ref {q_ref} W");
     }
     let q_shunt_live = last(&r, "BGA7 [ti-to]", "heat flow");
     let q_shunt_ref = (t_ref[1] - t_ref[2]) / 5.0;
@@ -334,10 +322,7 @@ fn datacenter_rack_crac_and_tile_macros_run_cleanly() {
         ..DcCracSpec::default()
     };
 
-    let mut p = Project {
-        name: "Data-center closed air loop (CRAC + Tile + Rack)".into(),
-        ..Default::default()
-    };
+    let mut p = Project { name: "Data-center closed air loop (CRAC + Tile + Rack)".into(), ..Default::default() };
     p.subs.push(dc_crac_macro(&crac_spec));
     p.subs.push(dc_perforated_tile_macro(&tile_spec));
     p.subs.push(dc_rack_macro(&rack_spec));
@@ -402,8 +387,14 @@ fn datacenter_rack_crac_and_tile_macros_run_cleanly() {
     assert!(rel(dt_rack_live, delta_t_design) < 2e-3, "rack air delta T {dt_rack_live} K vs design {delta_t_design} K");
     assert!(rel(t_srv_live, t_server_exact) < 2e-3, "server chassis temp {t_srv_live} K vs exact {t_server_exact} K");
     assert!(rel(t_cp_live, t_cold_plate_exact) < 2e-3, "cold-plate temp {t_cp_live} K vs exact {t_cold_plate_exact} K");
-    assert!(rel(q_coil_live, q_coil_exact) < 2e-3, "CRAC coil heat rejection {q_coil_live} W vs exact {q_coil_exact} W");
-    assert!(rel(q_liq_live, q_liq_exact) < 2e-3, "liquid cold-plate heat capture {q_liq_live} W vs exact {q_liq_exact} W");
+    assert!(
+        rel(q_coil_live, q_coil_exact) < 2e-3,
+        "CRAC coil heat rejection {q_coil_live} W vs exact {q_coil_exact} W"
+    );
+    assert!(
+        rel(q_liq_live, q_liq_exact) < 2e-3,
+        "liquid cold-plate heat capture {q_liq_live} W vs exact {q_liq_exact} W"
+    );
     assert!(rel(pue_live, pue_exact) < 2e-3, "live facility PUE {pue_live:.5} vs exact {pue_exact:.5}");
 
     // 2. Parallel raised-floor perforated-tile flow conservation & independent orifice dP(Q) verification.
@@ -434,8 +425,17 @@ fn datacenter_rack_crac_and_tile_macros_run_cleanly() {
         let q_ref = total_flow * c_ref / sum_cond;
         let dp_ref = k_ref * 0.5 * AIR_RHO_STD * (res.airflow_m3s / spec.area).powi(2);
         assert!(rel(res.airflow_m3s, q_ref) < 1e-12, "{}: flow {} vs exact {q_ref}", spec.name, res.airflow_m3s);
-        assert!(rel(res.delta_p, dp_plenum_exact) < 1e-12, "{}: plenum dP {} vs exact {dp_plenum_exact}", spec.name, res.delta_p);
-        assert!(rel(dp_ref, dp_plenum_exact) < 1e-12, "{}: independent orifice dP(Q) {dp_ref} vs {dp_plenum_exact}", spec.name);
+        assert!(
+            rel(res.delta_p, dp_plenum_exact) < 1e-12,
+            "{}: plenum dP {} vs exact {dp_plenum_exact}",
+            spec.name,
+            res.delta_p
+        );
+        assert!(
+            rel(dp_ref, dp_plenum_exact) < 1e-12,
+            "{}: independent orifice dP(Q) {dp_ref} vs {dp_plenum_exact}",
+            spec.name
+        );
     }
     assert!(
         dist[0].airflow_m3s < dist[1].airflow_m3s && dist[1].airflow_m3s < dist[2].airflow_m3s,

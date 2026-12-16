@@ -57,16 +57,27 @@ fn phase_deg(c: f64, s: f64) -> f64 {
 #[test]
 fn hydro_wave_velocity_airy() {
     if !omp::chrono::tdpf_available() {
-        eprintln!("skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)");
+        eprintln!(
+            "skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)"
+        );
         return;
     }
     let (a, period, depth) = (2.5, 5.0, 100.0);
     let mut p = demo_id("hydro_sphere_regular_waves");
-    p.components.iter_mut().find(|c| c.name == "Waves").expect("hydro_body Waves").params.insert("depth".into(), Value::Num(depth));
+    p.components
+        .iter_mut()
+        .find(|c| c.name == "Waves")
+        .expect("hydro_body Waves")
+        .params
+        .insert("depth".into(), Value::Num(depth));
     let g = p.study.gravity.iter().map(|x| x * x).sum::<f64>().sqrt();
     let r = run(&p, 0);
     let (t, eta) = (&r.time, channel(&r, "Waves", "wave elevation"));
-    let (ux, uy, uz) = (channel(&r, "Waves", "wave velocity x"), channel(&r, "Waves", "wave velocity y"), channel(&r, "Waves", "wave velocity z"));
+    let (ux, uy, uz) = (
+        channel(&r, "Waves", "wave velocity x"),
+        channel(&r, "Waves", "wave velocity y"),
+        channel(&r, "Waves", "wave velocity z"),
+    );
     let heave = channel(&r, "Waves", "heave");
     let omega = 2.0 * PI / period;
     let k = wavenumber(omega, g, depth);
@@ -91,8 +102,16 @@ fn hydro_wave_velocity_airy() {
         }
         assert!(uy[i].abs() < 1e-6 * omega * a, "wave along +x has no y velocity: {} m/s at t = {}", uy[i], t[i]);
     }
-    assert!(worst < 0.01 * omega * a, "horizontal wave velocity: worst deviation {worst} m/s from Airy (limit {} m/s)", 0.01 * omega * a);
-    assert!(worst_z < 0.05 * omega * a, "vertical wave velocity: worst deviation {worst_z} m/s from Wheeler-stretched Airy (limit {} m/s)", 0.05 * omega * a);
+    assert!(
+        worst < 0.01 * omega * a,
+        "horizontal wave velocity: worst deviation {worst} m/s from Airy (limit {} m/s)",
+        0.01 * omega * a
+    );
+    assert!(
+        worst_z < 0.05 * omega * a,
+        "vertical wave velocity: worst deviation {worst_z} m/s from Wheeler-stretched Airy (limit {} m/s)",
+        0.05 * omega * a
+    );
 
     // 2. phase of u_x and w relative to the elevation, and a nonzero vertical velocity
     let (ce, se) = project(t, &eta, omega, 25.0, 40.0);
@@ -100,8 +119,16 @@ fn hydro_wave_velocity_airy() {
     let (cw, sw) = project(t, &uz, omega, 25.0, 40.0);
     let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
     let (phi_e, phi_u, phi_w) = (phase_deg(ce, se), phase_deg(cu, su), phase_deg(cw, sw));
-    assert!(wrap(phi_u - phi_e).abs() < 10.0, "u_x phase relative to the elevation {} deg (expected 0)", wrap(phi_u - phi_e));
-    assert!((wrap(phi_w - phi_e) - 90.0).abs() < 10.0, "w phase relative to the elevation {} deg (expected +90)", wrap(phi_w - phi_e));
+    assert!(
+        wrap(phi_u - phi_e).abs() < 10.0,
+        "u_x phase relative to the elevation {} deg (expected 0)",
+        wrap(phi_u - phi_e)
+    );
+    assert!(
+        (wrap(phi_w - phi_e) - 90.0).abs() < 10.0,
+        "w phase relative to the elevation {} deg (expected +90)",
+        wrap(phi_w - phi_e)
+    );
     let amp_u = (cu * cu + su * su).sqrt();
     let amp_w = (cw * cw + sw * sw).sqrt();
     // deep-water amplitudes at the sphere: omega A e^(k z) = 2.3 m/s for u_x and w alike (stretching and heave change the

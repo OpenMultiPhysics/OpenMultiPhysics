@@ -30,7 +30,11 @@ fn run_stream(tau: f64, offset: bool, dipole: bool, n_per: usize, periods: usize
         let mut p = vec![];
         let mut u = vec![];
         for pan in &panels {
-            let (pp, _, uu) = if dipole { analytic::dipole_field(pan.pos, t, f0, omega, rho0, c0) } else { analytic::monopole_field(pan.pos, t, q0, omega, rho0, c0) };
+            let (pp, _, uu) = if dipole {
+                analytic::dipole_field(pan.pos, t, f0, omega, rho0, c0)
+            } else {
+                analytic::monopole_field(pan.pos, t, q0, omega, rho0, c0)
+            };
             // steady loading: hydrostatic-like gradient and a uniform drift of the fluid
             let off = if offset { 5000.0 * pan.pos[2] } else { 0.0 };
             let drift = if offset { [0.3, 0.1, 0.0] } else { [0.0; 3] };
@@ -39,7 +43,11 @@ fn run_stream(tau: f64, offset: bool, dipole: bool, n_per: usize, periods: usize
         }
         stream.push(t, &p, &u).unwrap();
         sim.push(stream.pressure_at(obs, t));
-        exact.push(if dipole { analytic::dipole_field(obs, t, f0, omega, rho0, c0).0 } else { analytic::monopole_p(norm3(obs), t, q0, omega, rho0, c0) });
+        exact.push(if dipole {
+            analytic::dipole_field(obs, t, f0, omega, rho0, c0).0
+        } else {
+            analytic::monopole_p(norm3(obs), t, q0, omega, rho0, c0)
+        });
     }
     (sim, exact, period / dt)
 }

@@ -29,7 +29,13 @@ fn zeotropic_blends_glide_at_constant_pressure() {
         let m = blend(id).unwrap();
         let (b, d) = m.bubble_dew(p, None).unwrap();
         let mid = m.flash_p_beta(p, 0.5, Some(&b)).unwrap();
-        assert!((b.t - tb).abs() < 1e-3 && (mid.t - tm).abs() < 1e-3 && (d.t - td).abs() < 1e-3, "{id} at {p} Pa: bubble {} mid {} dew {} K vs CoolProp {tb} {tm} {td}", b.t, mid.t, d.t);
+        assert!(
+            (b.t - tb).abs() < 1e-3 && (mid.t - tm).abs() < 1e-3 && (d.t - td).abs() < 1e-3,
+            "{id} at {p} Pa: bubble {} mid {} dew {} K vs CoolProp {tb} {tm} {td}",
+            b.t,
+            mid.t,
+            d.t
+        );
         let glide = d.t - b.t;
         match id {
             "R454B" => assert!(glide > 1.3 && glide < 1.55, "R-454B glide {glide} K at {p} Pa"),
@@ -47,7 +53,12 @@ fn zeotropic_blends_glide_at_constant_pressure() {
         let tab = fluid(label).unwrap();
         assert!(tab.glide, "{label} is tabulated with glide");
         let sat = tab.sat(p);
-        assert!((sat.t - td).abs() < 0.03 && (sat.tl - tb).abs() < 0.03, "{label}: table bubble {} dew {} vs {tb} {td}", sat.tl, sat.t);
+        assert!(
+            (sat.t - td).abs() < 0.03 && (sat.tl - tb).abs() < 0.03,
+            "{label}: table bubble {} dew {} vs {tb} {td}",
+            sat.tl,
+            sat.t
+        );
         assert!((tab.tsat(p) - sat.t).abs() < 1e-12, "{label}: T_sat is the dew point");
         let mut last = sat.tl - 1e-9;
         for k in 0..=20 {

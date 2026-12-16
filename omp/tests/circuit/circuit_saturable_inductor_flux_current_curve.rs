@@ -44,15 +44,21 @@ fn saturable_inductor_flux_current_curve() {
     for k in 0..i.len() {
         close(psi[k], smooth(i[k]), 1e-9, &format!("smooth psi(i) at sample {k}"));
         let x = i[k] / i_sat;
-        assert_rel_close(l_diff[k], l_inf + (l0 - l_inf) / (1.0 + x * x), 1e-9, &format!("smooth L_diff at sample {k}"));
+        assert_rel_close(
+            l_diff[k],
+            l_inf + (l0 - l_inf) / (1.0 + x * x),
+            1e-9,
+            &format!("smooth L_diff at sample {k}"),
+        );
     }
     assert!(*i.last().unwrap() > 3.0, "the choke must be driven into saturation: i = {}", i.last().unwrap());
 
     // flux table
-    let table = match p.components.iter().find(|c| c.kind == "el_saturable_inductor").and_then(|c| c.params.get("psi_table")) {
-        Some(Value::Func(FnSpec::Table { pts })) => pts.clone(),
-        other => panic!("psi_table of the choke: {other:?}"),
-    };
+    let table =
+        match p.components.iter().find(|c| c.kind == "el_saturable_inductor").and_then(|c| c.params.get("psi_table")) {
+            Some(Value::Func(FnSpec::Table { pts })) => pts.clone(),
+            other => panic!("psi_table of the choke: {other:?}"),
+        };
     let r = run(&p, 1);
     let (_, i, psi) = faraday(&r, "table");
     for k in 0..i.len() {
@@ -60,10 +66,19 @@ fn saturable_inductor_flux_current_curve() {
         if let Some(w) = table.windows(2).find(|w| x >= w[0][0] && x <= w[1][0]) {
             let (lo, hi) = (w[0][1].min(w[1][1]), w[0][1].max(w[1][1]));
             let tol = 1e-9;
-            assert!(psi[k].abs() >= lo - tol && psi[k].abs() <= hi + tol, "table psi {} Wb outside nodes [{lo}, {hi}] at i = {x} A", psi[k]);
+            assert!(
+                psi[k].abs() >= lo - tol && psi[k].abs() <= hi + tol,
+                "table psi {} Wb outside nodes [{lo}, {hi}] at i = {x} A",
+                psi[k]
+            );
         }
         if x > 1e-3 {
-            assert!((psi[k] - smooth(i[k])).abs() <= 0.02 * smooth(i[k]).abs(), "table psi {} vs smooth {} at i = {x} A", psi[k], smooth(i[k]));
+            assert!(
+                (psi[k] - smooth(i[k])).abs() <= 0.02 * smooth(i[k]).abs(),
+                "table psi {} vs smooth {} at i = {x} A",
+                psi[k],
+                smooth(i[k])
+            );
         }
     }
 
@@ -73,5 +88,11 @@ fn saturable_inductor_flux_current_curve() {
     let l_diff = channel(&r, "Choke", "inductance L_diff");
     assert!(psi.windows(2).all(|w| w[1] > w[0]), "flux linkage must grow monotonically under a positive voltage");
     let (k_max, _) = i.iter().enumerate().fold((0, f64::MIN), |a, (k, &x)| if x > a.1 { (k, x) } else { a });
-    assert!(l_diff[k_max] < 0.05 * l_diff[1], "core L_diff must collapse in saturation: {} H at i = {} A vs {} H at start", l_diff[k_max], i[k_max], l_diff[1]);
+    assert!(
+        l_diff[k_max] < 0.05 * l_diff[1],
+        "core L_diff must collapse in saturation: {} H at i = {} A vs {} H at start",
+        l_diff[k_max],
+        i[k_max],
+        l_diff[1]
+    );
 }

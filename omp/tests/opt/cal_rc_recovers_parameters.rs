@@ -24,13 +24,20 @@ fn measurement(shift: f64) -> DaqFile {
     let t: Vec<f64> = (0..=180).map(|k| k as f64).collect();
     let y: Vec<f64> = t.iter().map(|&tt| response(tt - shift, R_TRUE, C_TRUE) + 0.08 * lcg(&mut st)).collect();
     let mut f = DaqFile::new(DaqFormat::Csv, "synthetic");
-    f.groups.push(DaqGroup { name: "bench".into(), channels: vec![DaqChannel::new("T", "K", y).with_time(t)], props: Default::default() });
+    f.groups.push(DaqGroup {
+        name: "bench".into(),
+        channels: vec![DaqChannel::new("T", "K", y).with_time(t)],
+        props: Default::default(),
+    });
     f
 }
 
 fn setup(method: CalMethod) -> CalSetup {
     let mut s = CalSetup::default();
-    s.params = vec![CalParam::new("r_th", 0.1, 5.0).with_initial(0.3).log(), CalParam::new("c_th", 5.0, 300.0).with_initial(120.0).log()];
+    s.params = vec![
+        CalParam::new("r_th", 0.1, 5.0).with_initial(0.3).log(),
+        CalParam::new("c_th", 5.0, 300.0).with_initial(120.0).log(),
+    ];
     s.channels = vec![CalChannel::new("T", "Chip.temperature")];
     s.method = method;
     s.max_evals = 400;
@@ -47,7 +54,8 @@ fn model(p: &[f64]) -> Result<ModelTrace, String> {
 fn calibration_recovers_known_parameters() {
     let data = measurement(0.0);
     for method in [CalMethod::Auto, CalMethod::NelderMead, CalMethod::LbfgsB, CalMethod::LevenbergMarquardt] {
-        let res = calibrate(&setup(method), &data, &mut |p| model(p), None).unwrap_or_else(|e| panic!("{method:?}: {e}"));
+        let res =
+            calibrate(&setup(method), &data, &mut |p| model(p), None).unwrap_or_else(|e| panic!("{method:?}: {e}"));
         let (r, c) = (res.params[0].value, res.params[1].value);
         assert!((r - R_TRUE).abs() < 0.03 * R_TRUE, "{method:?}: R = {r}");
         assert!((c - C_TRUE).abs() < 0.03 * C_TRUE, "{method:?}: C = {c}");

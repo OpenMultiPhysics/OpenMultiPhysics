@@ -57,7 +57,12 @@ fn winding_copper_loss_heats_mass_with_temperature_dependent_resistance() {
 
     // The warm winding dissipates more: P = P0 (1 + alpha dT).
     let d_final = last(&r, "Body", "temperature") - T_AMB;
-    assert_rel_close(last(&r, "Coil", "copper loss"), p0 * (1.0 + ALPHA * d_final), 1e-3, "copper loss at the final temperature");
+    assert_rel_close(
+        last(&r, "Coil", "copper loss"),
+        p0 * (1.0 + ALPHA * d_final),
+        1e-3,
+        "copper loss at the final temperature",
+    );
     assert_rel_close(last(&r, "Leak", "heat flow"), G * d_final, 1e-3, "heat flow into the ambient");
 
     // Energy across the interface, first order in dt.

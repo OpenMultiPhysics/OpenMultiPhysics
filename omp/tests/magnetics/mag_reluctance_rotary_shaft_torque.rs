@@ -115,7 +115,12 @@ fn reluctance_torque_on_shaft_matches_closed_form_and_balances_energy() {
     rev.set(sup, "dc", n(-V));
     rev.set(coil, "i_src", f(FnSpec::Const { v: 42.0 }));
     let rr = run(&rev, 0);
-    assert_rel_close(channel(&rr, "Coil", "current")[0], -V / R, 1e-3, "t = 0 current from circuit DC OP ignoring i_src");
+    assert_rel_close(
+        channel(&rr, "Coil", "current")[0],
+        -V / R,
+        1e-3,
+        "t = 0 current from circuit DC OP ignoring i_src",
+    );
     assert_rel_close(last(&rr, "Rotor", "angle"), th, 1e-6, "angle with reversed polarity");
     assert_rel_close(last(&rr, "Coil", "current"), -V / R, 1e-3, "reversed steady current");
     assert!(last(&rr, "Gap", "flux") < 0.0 && last(&r, "Gap", "flux") > 0.0, "flux follows the sign of the current");

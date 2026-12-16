@@ -17,23 +17,19 @@ use omp::fe::{BFace, Mesh, Plane};
 use omp::geom::eval::{empty_env, eval_preview};
 use omp::geom::mesh::{mesh_asset, mesh_asset_with_spec, resolve_interfaces};
 use omp::geom::sync::{
-    prune_dangling_geom_connections, rename_feature, rename_interface, rename_region,
-    sync_geometries,
+    prune_dangling_geom_connections, rename_feature, rename_interface, rename_region, sync_geometries,
 };
 use omp::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp,
-    GeomSelector, GeometryAsset, MeshSpec, NodeOverride, RegionTag, v2_num, v3_num,
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector,
+    GeometryAsset, MeshSpec, NodeOverride, RegionTag, v2_num, v3_num,
 };
 use omp::library::Domain;
 
 fn facet_area(mesh: &Mesh, f: &BFace) -> f64 {
     let nc = mesh.facet_corners();
     if nc == 3 {
-        let (a, b, c) = (
-            mesh.nodes[f.nodes[0] as usize],
-            mesh.nodes[f.nodes[1] as usize],
-            mesh.nodes[f.nodes[2] as usize],
-        );
+        let (a, b, c) =
+            (mesh.nodes[f.nodes[0] as usize], mesh.nodes[f.nodes[1] as usize], mesh.nodes[f.nodes[2] as usize]);
         0.5 * norm(cross(sub(b, a), sub(c, a)))
     } else if nc == 4 {
         let (p0, p1, p2, p3) = (
@@ -51,11 +47,8 @@ fn facet_area(mesh: &Mesh, f: &BFace) -> f64 {
 fn facet_outward_normal(mesh: &Mesh, f: &BFace) -> [f64; 3] {
     let nc = mesh.facet_corners();
     if nc == 3 {
-        let (a, b, c) = (
-            mesh.nodes[f.nodes[0] as usize],
-            mesh.nodes[f.nodes[1] as usize],
-            mesh.nodes[f.nodes[2] as usize],
-        );
+        let (a, b, c) =
+            (mesh.nodes[f.nodes[0] as usize], mesh.nodes[f.nodes[1] as usize], mesh.nodes[f.nodes[2] as usize]);
         cross(sub(b, a), sub(c, a))
     } else {
         let (p0, p1, p2, p3) = (
@@ -70,9 +63,7 @@ fn facet_outward_normal(mesh: &Mesh, f: &BFace) -> [f64; 3] {
 
 fn facet_centroid(mesh: &Mesh, f: &BFace) -> [f64; 3] {
     let nc = mesh.facet_corners();
-    let sum = f.nodes[..nc]
-        .iter()
-        .fold([0.0; 3], |acc, &nid| add(acc, mesh.nodes[nid as usize]));
+    let sum = f.nodes[..nc].iter().fold([0.0; 3], |acc, &nid| add(acc, mesh.nodes[nid as usize]));
     [sum[0] / nc as f64, sum[1] / nc as f64, sum[2] / nc as f64]
 }
 
@@ -111,22 +102,14 @@ fn geom_interface_persistence() {
         .tris
         .iter()
         .zip(&prev.face_ids)
-        .find_map(|(t, &fid)| {
-            t.iter()
-                .all(|&vi| (prev.verts[vi as usize][0] - 0.4).abs() < 1e-4)
-                .then_some(fid)
-        })
+        .find_map(|(t, &fid)| t.iter().all(|&vi| (prev.verts[vi as usize][0] - 0.4).abs() < 1e-4).then_some(fid))
         .expect("x = 0.4 face in preview");
 
     asset.interfaces = vec![
         GeomInterfaceDef {
             name: "plane_x0".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: [0.0, 0.15, 0.15],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-4,
-            }],
+            selectors: vec![GeomSelector::Plane { point: [0.0, 0.15, 0.15], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -134,10 +117,7 @@ fn geom_interface_persistence() {
         GeomInterfaceDef {
             name: "cad_x1".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::CadFace {
-                feature: 0,
-                face: x1_face,
-            }],
+            selectors: vec![GeomSelector::CadFace { feature: 0, face: x1_face }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -145,10 +125,7 @@ fn geom_interface_persistence() {
         GeomInterfaceDef {
             name: "tangent_z1".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Tangent {
-                seed: [0.2, 0.15, 0.3],
-                angle_deg: 20.0,
-            }],
+            selectors: vec![GeomSelector::Tangent { seed: [0.2, 0.15, 0.3], angle_deg: 20.0 }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -188,10 +165,7 @@ fn geom_interface_persistence() {
             assert_eq!(resolved.len(), 4);
 
             let by_name = |name: &str| {
-                resolved
-                    .iter()
-                    .find(|r| r.name == name)
-                    .unwrap_or_else(|| panic!("missing interface {name}"))
+                resolved.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("missing interface {name}"))
             };
 
             let min_face_nodes = ((0.3 / size).floor() as usize).pow(2);
@@ -200,7 +174,11 @@ fn geom_interface_persistence() {
             let r_plane = by_name("plane_x0");
             let area_plane: f64 = r_plane.facets.iter().map(|&fi| facet_area(&mesh, &rb_facets[fi])).sum();
             assert!(rel(area_plane, 0.09) < 1e-6, "{shape:?} size={size}: plane_x0 area {area_plane} vs 0.09");
-            assert!(r_plane.nodes.len() >= min_face_nodes, "{shape:?} size={size}: plane_x0 nodes {}", r_plane.nodes.len());
+            assert!(
+                r_plane.nodes.len() >= min_face_nodes,
+                "{shape:?} size={size}: plane_x0 nodes {}",
+                r_plane.nodes.len()
+            );
             for &nid in &r_plane.nodes {
                 let p = mesh.nodes[nid as usize];
                 assert!(p[0].abs() <= tol, "{shape:?} size={size}: plane_x0 node {p:?} off x=0");
@@ -212,26 +190,28 @@ fn geom_interface_persistence() {
             assert!(r_cad.nodes.len() >= min_face_nodes, "{shape:?} size={size}: cad_x1 nodes {}", r_cad.nodes.len());
             for &nid in &r_cad.nodes {
                 let p = mesh.nodes[nid as usize];
-                assert!(
-                    (p[0] - 0.4).abs() <= tol,
-                    "{shape:?} size={size}: cad_x1 node {p:?} off x=0.4"
-                );
+                assert!((p[0] - 0.4).abs() <= tol, "{shape:?} size={size}: cad_x1 node {p:?} off x=0.4");
             }
 
             let r_tan = by_name("tangent_z1");
             let area_tan: f64 = r_tan.facets.iter().map(|&fi| facet_area(&mesh, &rb_facets[fi])).sum();
             assert!(rel(area_tan, 0.12) < 1e-6, "{shape:?} size={size}: tangent_z1 area {area_tan} vs 0.12");
-            assert!(r_tan.nodes.len() >= min_face_nodes, "{shape:?} size={size}: tangent_z1 nodes {}", r_tan.nodes.len());
+            assert!(
+                r_tan.nodes.len() >= min_face_nodes,
+                "{shape:?} size={size}: tangent_z1 nodes {}",
+                r_tan.nodes.len()
+            );
             for &nid in &r_tan.nodes {
                 let p = mesh.nodes[nid as usize];
-                assert!(
-                    (p[2] - 0.3).abs() <= tol,
-                    "{shape:?} size={size}: tangent_z1 node {p:?} off z=0.3"
-                );
+                assert!((p[2] - 0.3).abs() <= tol, "{shape:?} size={size}: tangent_z1 node {p:?} off z=0.3");
             }
 
             let r_edge = by_name("edge_y0_z1");
-            assert!(r_edge.nodes.len() >= min_edge_nodes, "{shape:?} size={size}: edge_y0_z1 nodes {}", r_edge.nodes.len());
+            assert!(
+                r_edge.nodes.len() >= min_edge_nodes,
+                "{shape:?} size={size}: edge_y0_z1 nodes {}",
+                r_edge.nodes.len()
+            );
             let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
             for &nid in &r_edge.nodes {
                 let p = mesh.nodes[nid as usize];
@@ -308,11 +288,7 @@ fn geom_interface_multiregion_selectors() {
             GeomInterfaceDef {
                 name: "core_plane_x_pos".into(),
                 entity_kind: GeomEntityKind::Face,
-                selectors: vec![GeomSelector::Plane {
-                    point: [0.08, 0.0, 0.0],
-                    normal: [1.0, 0.0, 0.0],
-                    tol: 1e-4,
-                }],
+                selectors: vec![GeomSelector::Plane { point: [0.08, 0.0, 0.0], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
                 surface_only: true,
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),
@@ -320,10 +296,7 @@ fn geom_interface_multiregion_selectors() {
             GeomInterfaceDef {
                 name: "core_box_vol".into(),
                 entity_kind: GeomEntityKind::Volume,
-                selectors: vec![GeomSelector::Box {
-                    min: [-0.081, -0.081, -0.081],
-                    max: [0.081, 0.081, 0.081],
-                }],
+                selectors: vec![GeomSelector::Box { min: [-0.081, -0.081, -0.081], max: [0.081, 0.081, 0.081] }],
                 surface_only: false,
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),
@@ -401,10 +374,7 @@ fn geom_interface_multiregion_selectors() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("core".into()),
-                shape: GeomOp::Circle {
-                    center: v2_num([0.0, 0.0]),
-                    radius: omp::geom::ParamNum::Num(0.12),
-                },
+                shape: GeomOp::Circle { center: v2_num([0.0, 0.0]), radius: omp::geom::ParamNum::Num(0.12) },
             },
         ],
         regions: vec![
@@ -414,10 +384,7 @@ fn geom_interface_multiregion_selectors() {
         interfaces: vec![GeomInterfaceDef {
             name: "core_interior_2d".into(),
             entity_kind: GeomEntityKind::Volume,
-            selectors: vec![GeomSelector::Box {
-                min: [-0.13, -0.13, -0.01],
-                max: [0.13, 0.13, 0.01],
-            }],
+            selectors: vec![GeomSelector::Box { min: [-0.13, -0.13, -0.01], max: [0.13, 0.13, 0.01] }],
             surface_only: false,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -449,7 +416,10 @@ fn geom_interface_multiregion_selectors() {
             (p[0] * p[0] + p[1] * p[1]).sqrt() < 0.09
         })
         .count();
-    assert!(interior_count > 3, "2D multi-region Box selector (surface_only=false) lost interior nodes: count={interior_count}");
+    assert!(
+        interior_count > 3,
+        "2D multi-region Box selector (surface_only=false) lost interior nodes: count={interior_count}"
+    );
 }
 
 #[test]
@@ -511,10 +481,7 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
             op: BoolOpOrMod::Union,
             region: None,
             shape: GeomOp::Extrude2D {
-                profile: Box::new(ExtrudeTarget::Profile {
-                    asset_id: prof_aid,
-                    profile: Some("ProfRect".into()),
-                }),
+                profile: Box::new(ExtrudeTarget::Profile { asset_id: prof_aid, profile: Some("ProfRect".into()) }),
                 origin: v3_num([0.0; 3]),
                 rot_deg: v3_num([0.0; 3]),
                 dir: v3_num([0.0, 0.0, 0.4]),
@@ -525,11 +492,7 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
             GeomInterfaceDef {
                 name: "left".into(),
                 entity_kind: GeomEntityKind::Face,
-                selectors: vec![GeomSelector::Plane {
-                    point: [-0.1, 0.0, 0.2],
-                    normal: [1.0, 0.0, 0.0],
-                    tol: 1e-4,
-                }],
+                selectors: vec![GeomSelector::Plane { point: [-0.1, 0.0, 0.2], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
                 surface_only: true,
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),
@@ -537,11 +500,7 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
             GeomInterfaceDef {
                 name: "top".into(),
                 entity_kind: GeomEntityKind::Face,
-                selectors: vec![GeomSelector::Plane {
-                    point: [0.0, 0.0, 0.4],
-                    normal: [0.0, 0.0, 1.0],
-                    tol: 1e-4,
-                }],
+                selectors: vec![GeomSelector::Plane { point: [0.0, 0.0, 0.4], normal: [0.0, 0.0, 1.0], tol: 1e-4 }],
                 surface_only: true,
                 frame_axis: None,
                 default_domain: Some(Domain::Mech),
@@ -568,7 +527,10 @@ fn geom_interface_sync_rename_prune_and_project_roundtrip() {
 
     p.connect((fix_id, "to"), (solid_id, "left"));
     p.connect((force_id, "to"), (solid_id, "top"));
-    p.comp_mut(solid_id).unwrap().interface_places.insert("left".into(), omp::model::InterfacePlace { side: omp::library::Side::Left, order: 0.0 });
+    p.comp_mut(solid_id)
+        .unwrap()
+        .interface_places
+        .insert("left".into(), omp::model::InterfacePlace { side: omp::library::Side::Left, order: 0.0 });
 
     // Project JSON save/load round-trip + sync_geometries preserves bindings and connections
     let json = serde_json::to_string(&p).unwrap();

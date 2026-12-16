@@ -2,7 +2,9 @@
 //! functions (a first-order lag), so no shared library is needed.
 
 use omp::fmu_export::FmiVersion;
-use omp::fmu_import::{Fmi2Api, Fmi2CallbackFunctions, Fmi2Slave, FmuUnit, ModelDescription, file_uri_to_path, path_to_file_uri};
+use omp::fmu_import::{
+    Fmi2Api, Fmi2CallbackFunctions, Fmi2Slave, FmuUnit, ModelDescription, file_uri_to_path, path_to_file_uri,
+};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,17 +23,43 @@ struct Mock {
     mode: CString,
 }
 
-unsafe extern "C" fn instantiate(name: *const c_char, ty: c_int, guid: *const c_char, res: *const c_char, cb: *const Fmi2CallbackFunctions, _visible: c_int, _logging: c_int) -> *mut c_void {
-    let (name, guid, res) = unsafe { (CStr::from_ptr(name).to_str().unwrap(), CStr::from_ptr(guid).to_str().unwrap(), CStr::from_ptr(res).to_str().unwrap()) };
+unsafe extern "C" fn instantiate(
+    name: *const c_char,
+    ty: c_int,
+    guid: *const c_char,
+    res: *const c_char,
+    cb: *const Fmi2CallbackFunctions,
+    _visible: c_int,
+    _logging: c_int,
+) -> *mut c_void {
+    let (name, guid, res) = unsafe {
+        (
+            CStr::from_ptr(name).to_str().unwrap(),
+            CStr::from_ptr(guid).to_str().unwrap(),
+            CStr::from_ptr(res).to_str().unwrap(),
+        )
+    };
     let cb = unsafe { &*cb };
-    note(format!("instantiate {name} type={ty} guid={guid} res={res} alloc={} free={}", cb.allocate_memory.is_some(), cb.free_memory.is_some()));
-    Box::into_raw(Box::new(Mock { u: 0.0, y: 0.0, tau: 1.0, k: 1.0, mode: CString::new("lag").unwrap() })) as *mut c_void
+    note(format!(
+        "instantiate {name} type={ty} guid={guid} res={res} alloc={} free={}",
+        cb.allocate_memory.is_some(),
+        cb.free_memory.is_some()
+    ));
+    Box::into_raw(Box::new(Mock { u: 0.0, y: 0.0, tau: 1.0, k: 1.0, mode: CString::new("lag").unwrap() }))
+        as *mut c_void
 }
 unsafe extern "C" fn free_instance(c: *mut c_void) {
     note("free".into());
     drop(unsafe { Box::from_raw(c as *mut Mock) });
 }
-unsafe extern "C" fn setup_experiment(_c: *mut c_void, tol_def: c_int, tol: f64, start: f64, stop_def: c_int, stop: f64) -> c_int {
+unsafe extern "C" fn setup_experiment(
+    _c: *mut c_void,
+    tol_def: c_int,
+    tol: f64,
+    start: f64,
+    stop_def: c_int,
+    stop: f64,
+) -> c_int {
     note(format!("setup tol={tol_def}:{tol} start={start} stop={stop_def}:{stop}"));
     0
 }
@@ -50,7 +78,8 @@ unsafe extern "C" fn terminate(_c: *mut c_void) -> c_int {
     0
 }
 unsafe extern "C" fn set_real(c: *mut c_void, vr: *const u32, n: usize, v: *const f64) -> c_int {
-    let (m, vr, v) = unsafe { (&mut *(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts(v, n)) };
+    let (m, vr, v) =
+        unsafe { (&mut *(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts(v, n)) };
     note(format!("set_real {vr:?} {v:?}"));
     for (r, x) in vr.iter().zip(v) {
         match r {
@@ -63,7 +92,8 @@ unsafe extern "C" fn set_real(c: *mut c_void, vr: *const u32, n: usize, v: *cons
     0
 }
 unsafe extern "C" fn get_real(c: *mut c_void, vr: *const u32, n: usize, v: *mut f64) -> c_int {
-    let (m, vr, v) = unsafe { (&*(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts_mut(v, n)) };
+    let (m, vr, v) =
+        unsafe { (&*(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts_mut(v, n)) };
     for (r, o) in vr.iter().zip(v.iter_mut()) {
         *o = match r {
             0 => m.u,
@@ -82,7 +112,8 @@ unsafe extern "C" fn set_boolean(_c: *mut c_void, _vr: *const u32, _n: usize, _v
     3
 }
 unsafe extern "C" fn set_string(c: *mut c_void, vr: *const u32, n: usize, v: *const *const c_char) -> c_int {
-    let (m, vr, v) = unsafe { (&mut *(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts(v, n)) };
+    let (m, vr, v) =
+        unsafe { (&mut *(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts(v, n)) };
     for (r, s) in vr.iter().zip(v) {
         if *r != 4 {
             return 3;
@@ -94,7 +125,8 @@ unsafe extern "C" fn set_string(c: *mut c_void, vr: *const u32, n: usize, v: *co
     0
 }
 unsafe extern "C" fn get_string(c: *mut c_void, vr: *const u32, n: usize, v: *mut *const c_char) -> c_int {
-    let (m, vr, v) = unsafe { (&*(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts_mut(v, n)) };
+    let (m, vr, v) =
+        unsafe { (&*(c as *mut Mock), std::slice::from_raw_parts(vr, n), std::slice::from_raw_parts_mut(v, n)) };
     for (r, o) in vr.iter().zip(v.iter_mut()) {
         if *r != 4 {
             return 3;
@@ -172,7 +204,10 @@ fn importer_calls_the_fmi2_functions_in_order_with_the_right_arguments() {
     drop(unit);
 
     let calls = CALLS.lock().unwrap().clone();
-    assert_eq!(calls[0], "instantiate inst type=1 guid={mock-guid} res=file:///tmp/my%20fmu/resources alloc=true free=true", "Co-Simulation instance, GUID and resource location");
+    assert_eq!(
+        calls[0], "instantiate inst type=1 guid={mock-guid} res=file:///tmp/my%20fmu/resources alloc=true free=true",
+        "Co-Simulation instance, GUID and resource location"
+    );
     assert_eq!(calls[1], "setup tol=1:0.000001 start=0 stop=1:40");
     assert_eq!(calls[2], "enter_init");
     assert_eq!(calls[3], "set_real [2] [4.0]");

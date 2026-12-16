@@ -24,15 +24,26 @@ fn dc_motor_reaction_and_winding_heat() {
     }
     assert!(wf.last().unwrap() * wb.last().unwrap() < 0.0, "frame turns with the flywheel");
     // energy
-    let trapz = |y: &[f64]| -> f64 { (1..r.time.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (r.time[k] - r.time[k - 1])).sum() };
+    let trapz =
+        |y: &[f64]| -> f64 { (1..r.time.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (r.time[k] - r.time[k - 1])).sum() };
     let cu = trapz(&channel(&r, "Motor", "copper loss"));
     let ke = 0.5 * jf * wf.last().unwrap().powi(2) + 0.5 * jb * wb.last().unwrap().powi(2);
-    assert_rel_close(ke + cu, last(&r, "Battery", "energy delivered"), 0.02, "supply energy = kinetic energy + copper loss");
+    assert_rel_close(
+        ke + cu,
+        last(&r, "Battery", "energy delivered"),
+        0.02,
+        "supply energy = kinetic energy + copper loss",
+    );
     // heat
     let t_node = channel(&r, "Winding", "temperature");
     let stored = c_th * (t_node.last().unwrap() - 298.15);
     let passed = last(&r, "Rth", "heat transferred");
     assert!(stored > 10.0, "the winding node did not warm: {stored} J stored");
     assert_rel_close(stored + passed, cu, 0.02, "heat in the node + heat to the ambient = copper loss");
-    close(last(&r, "Motor", "winding temperature") + 273.15, *t_node.last().unwrap(), 1e-3, "motor winding temperature against the node");
+    close(
+        last(&r, "Motor", "winding temperature") + 273.15,
+        *t_node.last().unwrap(),
+        1e-3,
+        "motor winding temperature against the node",
+    );
 }

@@ -52,5 +52,9 @@ fn coolant_mass_balance_and_static_heat_sinks() {
     b.con(k, "b", k2, "a");
     b.con(k2, "b", q, "node");
     b.p.study.kind = StudyKind::Transient;
-    assert!(issues(&b.p, false).iter().any(|e| e.contains("neither a heat sink nor any heat capacity")), "{:?}", issues(&b.p, false));
+    assert!(
+        issues(&b.p, false).iter().any(|e| e.contains("neither a heat sink nor any heat capacity")),
+        "{:?}",
+        issues(&b.p, false)
+    );
 }

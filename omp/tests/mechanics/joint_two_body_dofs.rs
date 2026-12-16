@@ -61,7 +61,11 @@ fn num(p: &Project, comp: &str, key: &str) -> f64 {
 }
 
 fn mask(v: [f64; 3], axes: &str) -> Value {
-    v3(if locked(axes, 0) { v[0] } else { 0.0 }, if locked(axes, 1) { v[1] } else { 0.0 }, if locked(axes, 2) { v[2] } else { 0.0 })
+    v3(
+        if locked(axes, 0) { v[0] } else { 0.0 },
+        if locked(axes, 1) { v[1] } else { 0.0 },
+        if locked(axes, 2) { v[2] } else { 0.0 },
+    )
 }
 
 /// The example with its loads replaced: `force` on the locked translation axes, `moment` on the locked rotation axes, the
@@ -97,7 +101,10 @@ fn lock_joints_between_two_bodies_share_locked_axes_only() {
             close(va, acc * t, 1e-3 * (acc * t).abs() + 1e-9, &format!("{kind}: A velocity {}", AX[k]));
             close(vb, acc * t, 1e-3 * (acc * t).abs() + 1e-9, &format!("{kind}: B velocity {}", AX[k]));
             let x_exact = 0.5 * acc * t * t;
-            let (xa, xb) = (last(&r, &a, &format!("position {}", AX[k])) - y0[k], last(&r, &b, &format!("position {}", AX[k])) - y0[k]);
+            let (xa, xb) = (
+                last(&r, &a, &format!("position {}", AX[k])) - y0[k],
+                last(&r, &b, &format!("position {}", AX[k])) - y0[k],
+            );
             close(xa, x_exact, 4e-3 * x_exact.abs() + 1e-9, &format!("{kind}: A position {}", AX[k]));
             close(xb, x_exact, 4e-3 * x_exact.abs() + 1e-9, &format!("{kind}: B position {}", AX[k]));
             let fr = last(&r, name, &format!("reaction F{}", AX[k]));
@@ -115,7 +122,10 @@ fn lock_joints_between_two_bodies_share_locked_axes_only() {
         for k in 0..3 {
             let mom = if locked(lr, k) { MOMENT[k] } else { 0.0 };
             let alpha = mom / (IA + IB);
-            let (wa, wb) = (last(&r, &a, &format!("angular velocity {}", AX[k])), last(&r, &b, &format!("angular velocity {}", AX[k])));
+            let (wa, wb) = (
+                last(&r, &a, &format!("angular velocity {}", AX[k])),
+                last(&r, &b, &format!("angular velocity {}", AX[k])),
+            );
             close(wa, alpha * t, 2e-3 * (alpha * t) + 1e-9, &format!("{kind}: A spin {}", AX[k]));
             close(wb, alpha * t, 2e-3 * (alpha * t) + 1e-9, &format!("{kind}: B spin {}", AX[k]));
             let tr = last(&r, name, &format!("reaction T{}", AX[k]));
@@ -155,7 +165,10 @@ fn lock_joints_between_two_bodies_free_axes_keep_their_motion() {
         let tilts = matches!(kind, "rev_prismatic" | "parallel");
         let tol = if tilts { 6e-3 } else { 1e-5 };
         for k in 0..3 {
-            let (wa, wb) = (last(&r, &a, &format!("angular velocity {}", AX[k])), last(&r, &b, &format!("angular velocity {}", AX[k])));
+            let (wa, wb) = (
+                last(&r, &a, &format!("angular velocity {}", AX[k])),
+                last(&r, &b, &format!("angular velocity {}", AX[k])),
+            );
             let share = IA * W0[k] / (IA + IB);
             let (ea, eb) = if locked(lr, k) { (share, share) } else { (W0[k], 0.0) };
             close(wa, ea, tol, &format!("{kind}: A spin {}", AX[k]));

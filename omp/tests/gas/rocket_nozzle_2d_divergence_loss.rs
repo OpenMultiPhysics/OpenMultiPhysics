@@ -24,7 +24,8 @@ fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
     if !crate::require_cantera() {
         return;
     }
-    let p = nozzle_fv(omp::gas::nozzle::MODEL_2D, omp::gas::nozzle::CHEM_FROZEN, true, 1197.0, 1.5e-3, 3e-4, (80, 12, 16));
+    let p =
+        nozzle_fv(omp::gas::nozzle::MODEL_2D, omp::gas::nozzle::CHEM_FROZEN, true, 1197.0, 1.5e-3, 3e-4, (80, 12, 16));
     let r = run(&p, 1);
     let m = |name: &str| metric(&r, "Nozzle", name);
 
@@ -46,7 +47,9 @@ fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
 
     // thrust coefficient against the ideal-rocket equations with the frozen chamber γ
     let (g, eps, pb) = (1.198f64, 40.0f64, 1197.0f64);
-    let area_ratio = |mach: f64| (1.0 / mach) * (2.0 / (g + 1.0) * (1.0 + 0.5 * (g - 1.0) * mach * mach)).powf((g + 1.0) / (2.0 * (g - 1.0)));
+    let area_ratio = |mach: f64| {
+        (1.0 / mach) * (2.0 / (g + 1.0) * (1.0 + 0.5 * (g - 1.0) * mach * mach)).powf((g + 1.0) / (2.0 * (g - 1.0)))
+    };
     let (mut lo, mut hi) = (1.0001f64, 30.0f64);
     for _ in 0..100 {
         let mid = 0.5 * (lo + hi);
@@ -59,7 +62,11 @@ fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
     let me = lo;
     let pc = m("chamber pressure (final, transient)");
     let pe = pc * (1.0 + 0.5 * (g - 1.0) * me * me).powf(-g / (g - 1.0));
-    let cf_ideal = (2.0 * g * g / (g - 1.0) * (2.0 / (g + 1.0)).powf((g + 1.0) / (g - 1.0)) * (1.0 - (pe / pc).powf((g - 1.0) / g))).sqrt() + (pe - pb) / pc * eps;
+    let cf_ideal = (2.0 * g * g / (g - 1.0)
+        * (2.0 / (g + 1.0)).powf((g + 1.0) / (g - 1.0))
+        * (1.0 - (pe / pc).powf((g - 1.0) / g)))
+    .sqrt()
+        + (pe - pb) / pc * eps;
     assert!((me - 4.228).abs() < 0.01 && (cf_ideal - 1.8795).abs() < 0.003, "ideal rocket M_e {me}, C_F {cf_ideal}");
     // Variable γ(T) of the real mixture lowers the 1D value by 1.3 % (1.855), the divergence loss by another 1.3 %.
     let cf = m("thrust coefficient (final, transient)");

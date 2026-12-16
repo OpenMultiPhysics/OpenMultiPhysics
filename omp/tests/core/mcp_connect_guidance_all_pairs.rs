@@ -99,13 +99,20 @@ fn every_pair_of_domains_names_the_bridging_kinds_or_says_none_exists() {
             let l = Local::new();
             ok(&l, "add_component", json!({"kind": ka, "name": "A"}));
             ok(&l, "add_component", json!({"kind": kb, "name": "B"}));
-            let e = call(&l, "connect", json!({"a": "A", "b": "B"})).expect_err(&format!("{ka} ({}) and {kb} ({}) must not connect", da.name(), db.name()));
+            let e = call(&l, "connect", json!({"a": "A", "b": "B"})).expect_err(&format!(
+                "{ka} ({}) and {kb} ({}) must not connect",
+                da.name(),
+                db.name()
+            ));
             let ctx = format!("{ka} ({}) - {kb} ({}):\n{e}", da.name(), db.name());
             pairs += 1;
 
             assert!(e.contains("cannot connect A and B"), "{ctx}");
             assert!(e.contains("different domains"), "{ctx}");
-            assert!(e.contains(&format!("(A: {}; B: {})", da.name(), db.name())), "the message names the domain of each component\n{ctx}");
+            assert!(
+                e.contains(&format!("(A: {}; B: {})", da.name(), db.name())),
+                "the message names the domain of each component\n{ctx}"
+            );
             assert!(e.contains("only interfaces of the same domain connect"), "{ctx}");
             assert!(e.contains("Interfaces of A: ") && e.contains("interfaces of B: "), "{ctx}");
 
@@ -118,7 +125,8 @@ fn every_pair_of_domains_names_the_bridging_kinds_or_says_none_exists() {
                 continue;
             }
             with_bridge += 1;
-            let tail = e.split("Components that bridge them: ").nth(1).unwrap_or_else(|| panic!("no bridge list\n{ctx}"));
+            let tail =
+                e.split("Components that bridge them: ").nth(1).unwrap_or_else(|| panic!("no bridge list\n{ctx}"));
             let listed: Vec<&str> = tail.split(" (describe_component shows how)").next().unwrap().split(", ").collect();
             assert_eq!(listed, expected, "every bridging library kind must be listed without truncation\n{ctx}");
             max_bridges = max_bridges.max(listed.len());
@@ -126,7 +134,9 @@ fn every_pair_of_domains_names_the_bridging_kinds_or_says_none_exists() {
 
             // every named kind couples the two domains, as the description says
             for k in listed.iter().copied() {
-                let d = described.entry(k.to_string()).or_insert_with(|| ok(&Local::new(), "describe_component", json!({"kind": k})));
+                let d = described
+                    .entry(k.to_string())
+                    .or_insert_with(|| ok(&Local::new(), "describe_component", json!({"kind": k})));
                 assert!(
                     d.contains("couples:") && d.contains(da.name()) && d.contains(db.name()),
                     "{k} is named as a bridge of {} / {} but its description does not say so:\n{d}",
@@ -136,9 +146,14 @@ fn every_pair_of_domains_names_the_bridging_kinds_or_says_none_exists() {
             }
         }
     }
-    eprintln!("{pairs} domain pairs: {with_bridge} with bridging kinds (max {max_bridges} bridges), {without_bridge} without");
+    eprintln!(
+        "{pairs} domain pairs: {with_bridge} with bridging kinds (max {max_bridges} bridges), {without_bridge} without"
+    );
     assert_eq!(pairs, reps.len() * (reps.len() - 1) / 2);
-    assert!(max_bridges > 8, "expected at least one domain pair with more than 8 bridging kinds to exercise non-truncation (max {max_bridges})");
+    assert!(
+        max_bridges > 8,
+        "expected at least one domain pair with more than 8 bridging kinds to exercise non-truncation (max {max_bridges})"
+    );
     // the shaft to 3D bridge is the documented one
     assert!(with_bridge > 0 && without_bridge > 0, "both outcomes expected");
 }
@@ -162,7 +177,10 @@ fn ambiguous_connected_already_and_self_connections_say_what_to_do() {
     assert!(e.contains("R1 has no interface 'plus'") && e.contains("interfaces: p (electrical pin"), "{e}");
 
     // a pair given explicitly connects; the same pair again, in either order, is refused as connected already
-    assert_eq!(ok(&l, "connect", json!({"a": "R1", "b": "R2", "interface_a": "p", "interface_b": "p"})), "connected R1.p — R2.p");
+    assert_eq!(
+        ok(&l, "connect", json!({"a": "R1", "b": "R2", "interface_a": "p", "interface_b": "p"})),
+        "connected R1.p — R2.p"
+    );
     let e = call(&l, "connect", json!({"a": "R1", "b": "R2", "interface_a": "p", "interface_b": "p"})).unwrap_err();
     assert!(e.contains("these interfaces are already connected"), "{e}");
     let e = call(&l, "connect", json!({"a": "R2", "b": "R1", "interface_a": "p", "interface_b": "p"})).unwrap_err();

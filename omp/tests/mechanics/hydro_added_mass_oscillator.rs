@@ -22,16 +22,34 @@ fn oscillator(axis: usize, m_a: [f64; 3], frame: &str, yaw: f64) -> CaseResult {
     let at = |s: f64| v3(s * u[0], s * u[1], s * u[2]);
     let mut bld = B::new("added mass", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.0)), ("pos", at(1.1)), ("rot", v3(0.0, 0.0, yaw))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        100.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass (scaled inertia)")),
+            ("mass", n(1.0)),
+            ("pos", at(1.1)),
+            ("rot", v3(0.0, 0.0, yaw)),
+        ],
+    );
     bld.set_geom(mass, sphere_asset("Mass", [0.0; 3], 0.05));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", at(1.0))]);
     bld.con(guide, "A", mass, "frame");
     bld.con(guide, "B", gnd, "frame");
     // the spring is stretched by 0.1 m at the start: its second end is on the body at its initial position
-    let sp = bld.add("tsda", "Spring", 0.0, 100.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", at(1.1)), ("k", n(400.0)), ("c", n(0.0)), ("l0", n(1.0))]);
+    let sp = bld.add(
+        "tsda",
+        "Spring",
+        0.0,
+        100.0,
+        &[("pa", v3(0.0, 0.0, 0.0)), ("pb", at(1.1)), ("k", n(400.0)), ("c", n(0.0)), ("l0", n(1.0))],
+    );
     bld.con(sp, "A", gnd, "frame");
     bld.con(sp, "B", mass, "frame");
-    let ha = bld.add("hydro_added_mass", "Added", 200.0, 0.0, &[("m", v3(m_a[0], m_a[1], m_a[2])), ("frame", ch(frame))]);
+    let ha =
+        bld.add("hydro_added_mass", "Added", 200.0, 0.0, &[("m", v3(m_a[0], m_a[1], m_a[2])), ("frame", ch(frame))]);
     bld.con(ha, "body", mass, "frame");
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
@@ -59,7 +77,9 @@ fn hydro_added_mass_oscillator() {
         let w = (400.0 / (1.0 + added)).sqrt();
         let worst = r.time.iter().zip(&pos).map(|(t, x)| (x - (1.0 + 0.1 * (w * t).cos())).abs()).fold(0.0, f64::max);
         if worst >= 1e-3 {
-            fails.push(format!("{what}: largest deviation {worst:.2e} m from 1 + 0.1·cos(ωt), ω = sqrt(k/(m + {added})) = {w:.3} rad/s"));
+            fails.push(format!(
+                "{what}: largest deviation {worst:.2e} m from 1 + 0.1·cos(ωt), ω = sqrt(k/(m + {added})) = {w:.3} rad/s"
+            ));
         }
     }
     assert!(fails.is_empty(), "{fails:#?}");

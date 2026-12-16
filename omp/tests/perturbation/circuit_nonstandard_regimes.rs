@@ -42,10 +42,7 @@ fn circuit_method_and_sparse_dense_parity() {
             let exact = 5.0 * (1.0 - (-t / 1.0e-3).exp());
             max_err = max_err.max((v - exact).abs());
         }
-        assert!(
-            max_err < tol,
-            "{label}: max |V_C - exact| = {max_err:.4e} V exceeds tolerance {tol:.4e} V"
-        );
+        assert!(max_err < tol, "{label}: max |V_C - exact| = {max_err:.4e} V exceeds tolerance {tol:.4e} V");
     }
 
     // 2. el_sram_6t: all 4 integration methods must preserve the write-1 / read-1 / write-0 bit flip.
@@ -85,15 +82,8 @@ fn circuit_method_and_sparse_dense_parity() {
         let vs = channel(&rs, comp, chan);
         let vd = channel(&rd, comp, chan);
         assert_eq!(vs.len(), vd.len(), "{id}: sparse vs dense sample count mismatch");
-        let max_diff = vs
-            .iter()
-            .zip(&vd)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_diff < tol,
-            "{id} ({comp}:{chan}): sparse vs dense max diff = {max_diff:.3e} >= {tol:.1e}"
-        );
+        let max_diff = vs.iter().zip(&vd).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(max_diff < tol, "{id} ({comp}:{chan}): sparse vs dense max diff = {max_diff:.3e} >= {tol:.1e}");
     }
 
     // Frequency-domain AC sweep sparse vs dense parity on el_rlc_ac.
@@ -104,19 +94,8 @@ fn circuit_method_and_sparse_dense_parity() {
         assert!(!rs.spectra.is_empty(), "el_rlc_ac: expected non-empty AC spectra");
         for (ss, sd) in rs.spectra.iter().zip(&rd.spectra) {
             assert_eq!(ss.data.len(), sd.data.len());
-            let scale = sd
-                .data
-                .iter()
-                .copied()
-                .map(f64::abs)
-                .fold(0.0_f64, f64::max)
-                .max(1.0);
-            let max_diff = ss
-                .data
-                .iter()
-                .zip(&sd.data)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
+            let scale = sd.data.iter().copied().map(f64::abs).fold(0.0_f64, f64::max).max(1.0);
+            let max_diff = ss.data.iter().zip(&sd.data).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
             assert!(
                 max_diff / scale < 1.0e-6,
                 "el_rlc_ac ({}:{}): sparse vs dense rel diff {:.3e} >= 1e-6",
@@ -176,10 +155,7 @@ fn adaptive_circuit_rms_and_step_budget() {
         let wall = t0.elapsed().as_secs_f64();
         assert_all_finite("pcb_buck_hot_loop_thermal/adaptive", &r);
         assert_audit_not_fail("pcb_buck_hot_loop_thermal/adaptive", &p, &r);
-        assert!(
-            wall < 5.0,
-            "pcb_buck_hot_loop_thermal (adaptive): wall time {wall:.2} s exceeded 5 s budget"
-        );
+        assert!(wall < 5.0, "pcb_buck_hot_loop_thermal (adaptive): wall time {wall:.2} s exceeded 5 s budget");
         let v_out = last(&r, "V_Out", "voltage");
         assert!(
             (v_out - 5.0).abs() < 0.75,
@@ -234,10 +210,7 @@ fn circuit_parameter_scaling_robustness() {
         let i_end = last(&r, "Solenoid", "current");
         let x_end = last(&r, "Solenoid", "position");
         let f_end = last(&r, "Solenoid", "force");
-        assert!(
-            rel(i_end, 6.0) < 0.01,
-            "el_solenoid_flux_lut: steady current {i_end:.4} A vs V/R = 6.0 A"
-        );
+        assert!(rel(i_end, 6.0) < 0.01, "el_solenoid_flux_lut: steady current {i_end:.4} A vs V/R = 6.0 A");
         assert!(
             (x_end - 4.715e-4).abs() < 1.0e-4,
             "el_solenoid_flux_lut: steady plunger position {x_end:.6} m vs x* = 4.715e-4 m"

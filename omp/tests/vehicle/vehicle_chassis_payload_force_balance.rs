@@ -45,7 +45,9 @@ fn mean_from(r: &CaseResult, y: &[f64], t0: f64, t1: f64) -> f64 {
 }
 
 fn tire_load(r: &CaseResult) -> f64 {
-    let sum: Vec<f64> = (0..r.time.len()).map(|i| WHEELS.iter().map(|w| channel(r, "JSONVehicle", &format!("{w} tire force Fz"))[i]).sum()).collect();
+    let sum: Vec<f64> = (0..r.time.len())
+        .map(|i| WHEELS.iter().map(|w| channel(r, "JSONVehicle", &format!("{w} tire force Fz"))[i]).sum())
+        .collect();
     mean_from(r, &sum, 3.0, 3.5)
 }
 
@@ -57,15 +59,29 @@ fn chassis_payload_mount_force_is_the_weight_at_rest_and_the_tires_carry_it() {
     let (heavy, light) = (1000.0, 200.0);
     let rh = run(&parked(heavy), 0);
     let fz = mean_from(&rh, &channel(&rh, "Mount", "bushing Fz (local)"), 3.0, 3.5);
-    let (fx, fy) = (mean_from(&rh, &channel(&rh, "Mount", "bushing Fx (local)"), 3.0, 3.5), mean_from(&rh, &channel(&rh, "Mount", "bushing Fy (local)"), 3.0, 3.5));
-    assert!(rel(-fz, heavy * G) < 5e-3, "mount force {fz} N vs the weight {} N (the chassis carries it downwards)", heavy * G);
-    assert!(fx.abs() < 1e-2 * heavy * G && fy.abs() < 1e-2 * heavy * G, "horizontal mount force ({fx}, {fy}) N at rest");
+    let (fx, fy) = (
+        mean_from(&rh, &channel(&rh, "Mount", "bushing Fx (local)"), 3.0, 3.5),
+        mean_from(&rh, &channel(&rh, "Mount", "bushing Fy (local)"), 3.0, 3.5),
+    );
+    assert!(
+        rel(-fz, heavy * G) < 5e-3,
+        "mount force {fz} N vs the weight {} N (the chassis carries it downwards)",
+        heavy * G
+    );
+    assert!(
+        fx.abs() < 1e-2 * heavy * G && fy.abs() < 1e-2 * heavy * G,
+        "horizontal mount force ({fx}, {fy}) N at rest"
+    );
     let rl = run(&parked(light), 0);
     let fz_l = mean_from(&rl, &channel(&rl, "Mount", "bushing Fz (local)"), 3.0, 3.5);
     assert!(rel(-fz_l, light * G) < 5e-3, "light payload: mount force {fz_l} N vs {} N", light * G);
     // the ground reaction rises by the same amount
     let rise = tire_load(&rh) - tire_load(&rl);
-    assert!(rel(rise, (heavy - light) * G) < 1e-2, "tire loads rise by {rise} N vs (m1 - m2) g = {} N", (heavy - light) * G);
+    assert!(
+        rel(rise, (heavy - light) * G) < 1e-2,
+        "tire loads rise by {rise} N vs (m1 - m2) g = {} N",
+        (heavy - light) * G
+    );
 }
 
 #[test]
@@ -76,21 +92,34 @@ fn chassis_payload_mount_force_is_mass_times_acceleration_under_braking() {
     let m = 1000.0;
     let r = run(&demo_id("veh_chassis_payload"), 0);
     let n_s = r.time.len();
-    let (fx, fy, fz) = (channel(&r, "Mount", "bushing Fx (local)"), channel(&r, "Mount", "bushing Fy (local)"), channel(&r, "Mount", "bushing Fz (local)"));
+    let (fx, fy, fz) = (
+        channel(&r, "Mount", "bushing Fx (local)"),
+        channel(&r, "Mount", "bushing Fy (local)"),
+        channel(&r, "Mount", "bushing Fz (local)"),
+    );
     let acc = ["x", "y", "z"].map(|a| channel(&r, "Payload", &format!("acceleration {a}")));
     // Newton's law of the payload: the bushing force has the size of m (a - g) at every output (the first sample has no force yet)
     for i in 1..n_s {
         let force = (fx[i].powi(2) + fy[i].powi(2) + fz[i].powi(2)).sqrt();
         let newton = m * (acc[0][i].powi(2) + acc[1][i].powi(2) + (acc[2][i] + G).powi(2)).sqrt();
-        assert!((force - newton).abs() < 1e-3 * m * G, "t = {} s: bushing force {force} N vs m |a - g| = {newton} N", r.time[i]);
+        assert!(
+            (force - newton).abs() < 1e-3 * m * G,
+            "t = {} s: bushing force {force} N vs m |a - g| = {newton} N",
+            r.time[i]
+        );
     }
     let (t0, t1) = (1.7, 2.3);
     let at = |t: f64| r.time.iter().position(|v| *v >= t - 1e-9).unwrap();
     let (i0, i1) = (at(t0), at(t1));
-    let decel = |name: &str| -(channel(&r, name, "velocity x")[i1] - channel(&r, name, "velocity x")[i0]) / (r.time[i1] - r.time[i0]);
+    let decel = |name: &str| {
+        -(channel(&r, name, "velocity x")[i1] - channel(&r, name, "velocity x")[i0]) / (r.time[i1] - r.time[i0])
+    };
     let (a_payload, a_vehicle) = (decel("Payload"), decel("JSONVehicle"));
     assert!(a_vehicle > 2.5, "the vehicle brakes at {a_vehicle} m/s2");
-    assert!(rel(a_payload, a_vehicle) < 2e-2, "payload decelerates at {a_payload} m/s2, the vehicle at {a_vehicle} m/s2");
+    assert!(
+        rel(a_payload, a_vehicle) < 2e-2,
+        "payload decelerates at {a_payload} m/s2, the vehicle at {a_vehicle} m/s2"
+    );
     let force = mean_from(&r, &fx, t0, t1);
     assert!(force > 0.0, "the payload pushes the chassis forward under braking: {force} N");
     assert!(rel(force, m * a_payload) < 2e-2, "mean mount force {force} N vs m a (payload) = {} N", m * a_payload);

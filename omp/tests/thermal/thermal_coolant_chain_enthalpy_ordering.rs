@@ -16,7 +16,13 @@ use crate::common::*;
 fn chain(p2: f64, speed: f64) -> Project {
     let mut b = B::new("coolant chain", "");
     let inlet = b.add("th_temperature", "Inlet", 0.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    let fin = b.add("th_flow", "In", 150.0, 0.0, &[("q", n(6.0)), ("rho", n(1000.0)), ("cp", n(4000.0)), ("speed", f(FnSpec::Const { v: speed }))]);
+    let fin = b.add(
+        "th_flow",
+        "In",
+        150.0,
+        0.0,
+        &[("q", n(6.0)), ("rho", n(1000.0)), ("cp", n(4000.0)), ("speed", f(FnSpec::Const { v: speed }))],
+    );
     let m1 = b.add("th_mass", "M1", 300.0, 0.0, &[]);
     let q1 = b.add("th_heat_source", "Q1", 300.0, 120.0, &[("P", f(FnSpec::Const { v: 800.0 }))]);
     let f2 = b.add("th_flow", "Mid", 450.0, 0.0, &[("same_as", Value::Text("In".into()))]);
@@ -49,7 +55,12 @@ fn thermal_coolant_chain_enthalpy_ordering() {
     for (c, t) in [("In", 300.0), ("Mid", 302.0), ("Out", 303.0)] {
         assert!(rel(h(c), g * (t - 273.15)) < 1e-6, "{c}: enthalpy flow {} W vs {} W", h(c), g * (t - 273.15));
     }
-    assert!((h("Mid") - h("In") - 800.0).abs() < 1e-4 && (h("Out") - h("Mid") - 400.0).abs() < 1e-4, "enthalpy steps {} W, {} W", h("Mid") - h("In"), h("Out") - h("Mid"));
+    assert!(
+        (h("Mid") - h("In") - 800.0).abs() < 1e-4 && (h("Out") - h("Mid") - 400.0).abs() < 1e-4,
+        "enthalpy steps {} W, {} W",
+        h("Mid") - h("In"),
+        h("Out") - h("Mid")
+    );
     let net = last(&r, "Drain", "heat flow out") + last(&r, "Inlet", "heat flow out");
     assert!((net - 1200.0).abs() < 1e-4, "net heat absorbed by the fixed temperatures {net} W vs 1200 W");
     assert!(rel(last(&r, "Out", "flow rate"), 6.0) < 1e-9);
@@ -57,11 +68,17 @@ fn thermal_coolant_chain_enthalpy_ordering() {
     // ordering: no heat in M2 leaves M1 untouched
     let r0 = run(&chain(0.0, 1.0), 0);
     let (a1, a2) = (last(&r0, "M1", "temperature"), last(&r0, "M2", "temperature"));
-    assert!((a1 - 302.0).abs() < 1e-6 && (a2 - 302.0).abs() < 1e-6, "without P2: T1 = {a1} K, T2 = {a2} K vs 302 K, 302 K");
+    assert!(
+        (a1 - 302.0).abs() < 1e-6 && (a2 - 302.0).abs() < 1e-6,
+        "without P2: T1 = {a1} K, T2 = {a2} K vs 302 K, 302 K"
+    );
 
     // half speed: the sections follow the leader
     let rh = run(&chain(400.0, 0.5), 0);
     let (h1, h2) = (last(&rh, "M1", "temperature"), last(&rh, "M2", "temperature"));
-    assert!((h1 - 304.0).abs() < 1e-6 && (h2 - 306.0).abs() < 1e-6, "half speed: T1 = {h1} K, T2 = {h2} K vs 304 K, 306 K");
+    assert!(
+        (h1 - 304.0).abs() < 1e-6 && (h2 - 306.0).abs() < 1e-6,
+        "half speed: T1 = {h1} K, T2 = {h2} K vs 304 K, 306 K"
+    );
     assert!(rel(last(&rh, "Out", "flow rate"), 3.0) < 1e-9, "flow rate {}", last(&rh, "Out", "flow rate"));
 }

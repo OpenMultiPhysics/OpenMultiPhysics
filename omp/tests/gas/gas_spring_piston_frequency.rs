@@ -32,7 +32,13 @@ fn gas_spring_frequency() {
             ("comp", ch("Air (Gas Setup oxidizer)")),
         ],
     );
-    let piston = b.add("body", "Piston", 200.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(mass)), ("pos", v3(0.0, 0.0, 0.0))]);
+    let piston = b.add(
+        "body",
+        "Piston",
+        200.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(mass)), ("pos", v3(0.0, 0.0, 0.0))],
+    );
     b.set_geom(piston, box_asset("Piston", [0.0; 3], [0.05, 0.05, 0.05], [0.0; 3]));
     let gnd = b.add("ground", "Ground", 400.0, 0.0, &[]);
     let guide = b.add("prismatic", "Guide", 300.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);

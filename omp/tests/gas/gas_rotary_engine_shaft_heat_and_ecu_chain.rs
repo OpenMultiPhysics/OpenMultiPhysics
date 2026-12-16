@@ -43,7 +43,11 @@ fn rotor_shaft_wall_heat_and_fueling_chain_are_consistent() {
     // work, IMEP and swept volume
     let (imep, work) = (metric(&r, "Rotor1", "IMEP (last cycle)"), metric(&r, "Rotor1", "indicated work per cycle"));
     assert!(work > 50.0, "indicated work per chamber cycle {work} J (engine not firing?)");
-    assert!(metric(&r, "Rotor1", "misfires") == 0.0, "{} misfires: the stoichiometric charge must fire in every chamber cycle", metric(&r, "Rotor1", "misfires"));
+    assert!(
+        metric(&r, "Rotor1", "misfires") == 0.0,
+        "{} misfires: the stoichiometric charge must fire in every chamber cycle",
+        metric(&r, "Rotor1", "misfires")
+    );
     assert!(imep > 4.0e5, "IMEP {imep} Pa of a stoichiometric, fully fired chamber");
     assert!(rel(imep * VD, work) < 1e-6, "IMEP {imep} Pa x V_d = {} J vs work {work} J", imep * VD);
 
@@ -51,30 +55,63 @@ fn rotor_shaft_wall_heat_and_fueling_chain_are_consistent() {
     let t_rev = 2.0 * std::f64::consts::PI / w;
     let k0 = t.iter().position(|&x| x >= t[k_end] - 3.0 * t_rev).unwrap();
     let mean = |y: &[f64]| y[k0..].iter().sum::<f64>() / (y.len() - k0) as f64;
-    let (t_ind, t_fric, t_net) = (channel(&r, "Rotor1", "indicated torque"), channel(&r, "Rotor1", "friction torque"), channel(&r, "Rotor1", "net torque"));
+    let (t_ind, t_fric, t_net) = (
+        channel(&r, "Rotor1", "indicated torque"),
+        channel(&r, "Rotor1", "friction torque"),
+        channel(&r, "Rotor1", "net torque"),
+    );
     for k in 0..t.len() {
-        assert!((t_net[k] - (t_ind[k] + t_fric[k])).abs() < 1e-6 * (1.0 + t_ind[k].abs()), "t = {}: net {} vs indicated {} + friction {} (friction torque is negative)", t[k], t_net[k], t_ind[k], t_fric[k]);
+        assert!(
+            (t_net[k] - (t_ind[k] + t_fric[k])).abs() < 1e-6 * (1.0 + t_ind[k].abs()),
+            "t = {}: net {} vs indicated {} + friction {} (friction torque is negative)",
+            t[k],
+            t_net[k],
+            t_ind[k],
+            t_fric[k]
+        );
     }
     let p_ind = metric(&r, "Rotor1", "indicated power");
-    assert!(rel(mean(&t_ind) * w, p_ind) < 0.02, "mean indicated torque x omega = {} W vs 'indicated power' {p_ind} W", mean(&t_ind) * w);
+    assert!(
+        rel(mean(&t_ind) * w, p_ind) < 0.02,
+        "mean indicated torque x omega = {} W vs 'indicated power' {p_ind} W",
+        mean(&t_ind) * w
+    );
     assert!(rel(p_ind, work / t_rev) < 1e-3, "indicated power {p_ind} W vs W_cycle/T_rev = {} W", work / t_rev);
     // FMEP = IMEP - BMEP equals -mean(friction torque) * 2*pi / V_d (one firing per eccentric rev)
     let bmep = last(&r, "Rotor1", "BMEP");
     let fmep_ref = -mean(&t_fric) * std::f64::consts::TAU / VD;
-    assert!(rel(imep - bmep, fmep_ref) < 0.02, "FMEP = IMEP - BMEP ({} Pa) vs -mean(T_fric)*2pi/V_d = {fmep_ref} Pa", imep - bmep);
+    assert!(
+        rel(imep - bmep, fmep_ref) < 0.02,
+        "FMEP = IMEP - BMEP ({} Pa) vs -mean(T_fric)*2pi/V_d = {fmep_ref} Pa",
+        imep - bmep
+    );
 
     // the speed motor carries the opposite of the net torque
     let (tm, pm) = (channel(&r, "Dyno", "motor torque"), channel(&r, "Dyno", "power"));
     assert!(mean(&t_net) > 5.0, "mean net torque {} N·m", mean(&t_net));
-    assert!(rel(mean(&tm), -mean(&t_net)) < 5e-3, "motor torque {} N·m vs −net torque {} N·m", mean(&tm), -mean(&t_net));
-    assert!(rel(mean(&pm), -mean(&t_net) * w) < 5e-3, "motor power {} W vs −net power {} W", mean(&pm), -mean(&t_net) * w);
+    assert!(
+        rel(mean(&tm), -mean(&t_net)) < 5e-3,
+        "motor torque {} N·m vs −net torque {} N·m",
+        mean(&tm),
+        -mean(&t_net)
+    );
+    assert!(
+        rel(mean(&pm), -mean(&t_net) * w) < 5e-3,
+        "motor power {} W vs −net power {} W",
+        mean(&pm),
+        -mean(&t_net) * w
+    );
 
     // wall heat of the rotor is the heat gained by the housing node
     let (q, th) = (channel(&r, "Rotor1", "heat loss"), channel(&r, "Housing", "temperature"));
     let dt = t[1] - t[0];
     let q_gas: f64 = q.iter().skip(1).map(|x| x * dt).sum();
     let q_node = 500.0 * (th[k_end] - th[0]);
-    assert!(q_gas > 500.0 && th[k_end] > th[0] + 0.5, "rotor lost {q_gas} J, housing warmed by {} K", th[k_end] - th[0]);
+    assert!(
+        q_gas > 500.0 && th[k_end] > th[0] + 0.5,
+        "rotor lost {q_gas} J, housing warmed by {} K",
+        th[k_end] - th[0]
+    );
     assert!(rel(q_node, q_gas) < 5e-3, "housing gained {q_node} J vs rotor wall loss {q_gas} J");
 
     // lambda sensor in the exhaust and trapped charge equivalence ratio track stoichiometric target
@@ -101,6 +138,18 @@ fn ecu_fuel_command_reaches_the_rotor_charge_in_proportion_to_the_equivalence_ra
     }
     let ratio_ref = 0.85 / 0.68;
     assert!(fuel[0] > 2.0 && energy[0] > 100.0, "fuel {} mg, charge energy {} J", fuel[0], energy[0]);
-    assert!(rel(fuel[1] / fuel[0], ratio_ref) < 0.03, "ECU fuel per cycle {} → {} mg, ratio {} vs {ratio_ref:.4}", fuel[0], fuel[1], fuel[1] / fuel[0]);
-    assert!(rel(energy[1] / energy[0], ratio_ref) < 0.05, "fuel energy of the charge {} → {} J, ratio {} vs {ratio_ref:.4}", energy[0], energy[1], energy[1] / energy[0]);
+    assert!(
+        rel(fuel[1] / fuel[0], ratio_ref) < 0.03,
+        "ECU fuel per cycle {} → {} mg, ratio {} vs {ratio_ref:.4}",
+        fuel[0],
+        fuel[1],
+        fuel[1] / fuel[0]
+    );
+    assert!(
+        rel(energy[1] / energy[0], ratio_ref) < 0.05,
+        "fuel energy of the charge {} → {} J, ratio {} vs {ratio_ref:.4}",
+        energy[0],
+        energy[1],
+        energy[1] / energy[0]
+    );
 }

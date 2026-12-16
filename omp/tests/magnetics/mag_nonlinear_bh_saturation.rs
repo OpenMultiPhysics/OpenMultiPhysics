@@ -36,13 +36,8 @@ fn nonlinear_bh_saturation_0d_and_2d() {
     for &mmf in &[50.0, 250.0, 1000.0, 5000.0] {
         let mut b = B::new("core_0d", "");
         let gnd = b.add("mag_ground", "MGND", 0.0, 0.0, &[]);
-        let src = b.add(
-            "mag_mmf",
-            "MMF",
-            100.0,
-            0.0,
-            &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: mmf }))],
-        );
+        let src =
+            b.add("mag_mmf", "MMF", 100.0, 0.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: mmf }))]);
         let core = b.add(
             "mag_core",
             "Core",
@@ -55,13 +50,8 @@ fn nonlinear_bh_saturation_0d_and_2d() {
                 ("material", ch("Non-oriented electrical steel (M19-class)")),
             ],
         );
-        let gap = b.add(
-            "mag_reluctance",
-            "Gap",
-            400.0,
-            0.0,
-            &[("model", ch("Geometry")), ("gap", n(g)), ("area", n(a_g))],
-        );
+        let gap =
+            b.add("mag_reluctance", "Gap", 400.0, 0.0, &[("model", ch("Geometry")), ("gap", n(g)), ("area", n(a_g))]);
         b.con(gnd, "m", src, "a");
         b.con(src, "b", core, "a");
         b.con(core, "b", gap, "a");
@@ -72,17 +62,16 @@ fn nonlinear_bh_saturation_0d_and_2d() {
 
         let b_sim = last(&res, "Core", "flux density");
         let b_ref = solve_0d_core_gap_b(&bh, l_c, a_c, k_stack, g, a_g, mmf);
-        assert!(
-            (b_sim - b_ref).abs() < 1e-8,
-            "0D MMF={mmf}: Core B={b_sim:.9} T vs exact {b_ref:.9} T"
-        );
+        assert!((b_sim - b_ref).abs() < 1e-8, "0D MMF={mmf}: Core B={b_sim:.9} T vs exact {b_ref:.9} T");
     }
 
     // 2. 2D Planar M19 closed annular core (R_1 = 0.04 m, R_2 = 0.05 m, R_m = 0.045 m)
     // Inner go-coil r in [0.015, 0.030], outer return-coil r in [0.060, 0.075].
     let (r_i, r_o) = (0.040, 0.050);
     let r_m = 0.5 * (r_i + r_o);
-    let ann = |a: f64, b: f64| vec![union(Shape::Circle { center: [0.0, 0.0], r: b }), subtract(Shape::Circle { center: [0.0, 0.0], r: a })];
+    let ann = |a: f64, b: f64| {
+        vec![union(Shape::Circle { center: [0.0, 0.0], r: b }), subtract(Shape::Circle { center: [0.0, 0.0], r: a })]
+    };
     let air = vec![
         union(Shape::Circle { center: [0.0, 0.0], r: 0.11 }),
         subtract(Shape::Circle { center: [0.0, 0.0], r: 0.075 }),
@@ -170,13 +159,8 @@ fn nonlinear_bh_saturation_0d_and_2d() {
                 ("i_src", f(FnSpec::Const { v: ni / 100.0 })),
             ],
         );
-        let pr = b2.add(
-            "mag_field_probe",
-            "MidCore",
-            400.0,
-            150.0,
-            &[("pos", v3(r_m, 0.0, 0.0)), ("component", ch("|B|"))],
-        );
+        let pr =
+            b2.add("mag_field_probe", "MidCore", 400.0, 150.0, &[("pos", v3(r_m, 0.0, 0.0)), ("component", ch("|B|"))]);
         b2.con(w, "domain", dom, "domain");
         b2.con(pr, "domain", dom, "domain");
         let mut p2 = b2.p;

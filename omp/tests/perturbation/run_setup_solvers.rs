@@ -63,14 +63,8 @@ fn direct_solver_parity_spring_chain() {
                 baseline_min = Some(z_min);
             }
             (Some(bf), Some(bm)) => {
-                assert!(
-                    (z_final - bf).abs() < 1.0e-3,
-                    "{label}: final mean z {z_final:.6} m vs SparseQR {bf:.6} m"
-                );
-                assert!(
-                    (z_min - bm).abs() < 1.0e-3,
-                    "{label}: min mean z {z_min:.6} m vs SparseQR {bm:.6} m"
-                );
+                assert!((z_final - bf).abs() < 1.0e-3, "{label}: final mean z {z_final:.6} m vs SparseQR {bf:.6} m");
+                assert!((z_min - bm).abs() < 1.0e-3, "{label}: min mean z {z_min:.6} m vs SparseQR {bm:.6} m");
             }
             _ => unreachable!(),
         }
@@ -152,10 +146,7 @@ fn direct_solver_parity_fea_contacts() {
             (bz - (-0.148)).abs() < 0.01,
             "{label}: Block final mean z displacement {bz:.5} m vs expected ~-0.148 m"
         );
-        assert!(
-            (cz - 0.050).abs() < 0.005,
-            "{label}: Cube final z {cz:.5} m vs expected ~0.050 m"
-        );
+        assert!((cz - 0.050).abs() < 0.005, "{label}: Cube final z {cz:.5} m vs expected ~0.050 m");
 
         match (ref_block_z, ref_cube_z) {
             (None, None) => {
@@ -165,14 +156,8 @@ fn direct_solver_parity_fea_contacts() {
             (Some(rb), Some(rc)) => {
                 // Tight parity across direct factorizations (small pivoting differences accumulate
                 // through explicit SMC penalty impacts over 2000 steps).
-                assert!(
-                    (bz - rb).abs() < 2.0e-3,
-                    "{label}: Block z {bz:.6} m vs SparseQR {rb:.6} m"
-                );
-                assert!(
-                    (cz - rc).abs() < 2.0e-3,
-                    "{label}: Cube z {cz:.6} m vs SparseQR {rc:.6} m"
-                );
+                assert!((bz - rb).abs() < 2.0e-3, "{label}: Block z {bz:.6} m vs SparseQR {rb:.6} m");
+                assert!((cz - rc).abs() < 2.0e-3, "{label}: Cube z {cz:.6} m vs SparseQR {rc:.6} m");
             }
             _ => unreachable!(),
         }
@@ -198,10 +183,7 @@ fn boxed_vi_solver_parity_induction_brake() {
         let slip = last(&r, "Brake", "slip speed");
         let idc = last(&r, "Vdc", "current");
 
-        assert!(
-            (tau - (-10.0)).abs() < 0.1,
-            "{label}: Brake transmitted torque {tau:.4} N·m vs expected -10.0 N·m"
-        );
+        assert!((tau - (-10.0)).abs() < 0.1, "{label}: Brake transmitted torque {tau:.4} N·m vs expected -10.0 N·m");
         assert!(
             slip > 100.0 && slip < 160.0,
             "{label}: Brake slip speed {slip:.2} rad/s indicates brake locked or stalled (expected ~153 rad/s)"
@@ -248,10 +230,7 @@ fn thread_determinism_single_vs_four_threads() {
         ("spring_mass_cases", &[("Mass", "position z"), ("Mass", "velocity z")]),
         ("el_rc_step", &[("C1", "voltage"), ("R1", "current")]),
         ("thermal", &[("Slab", "hot temperature mean"), ("Slab", "cold temperature mean")]),
-        (
-            "ref_co2_heat_pump",
-            &[("GasCooler", "heat rejected"), ("Compressor", "COP heating")],
-        ),
+        ("ref_co2_heat_pump", &[("GasCooler", "heat rejected"), ("Compressor", "COP heating")]),
     ];
 
     for &(id, chans) in checks {
@@ -261,17 +240,8 @@ fn thread_determinism_single_vs_four_threads() {
             let v1 = channel(&r1, comp, name);
             let v4 = channel(&r4, comp, name);
             assert_eq!(v1.len(), v4.len(), "{id}: length mismatch on {comp}:{name}");
-            let scale = v1
-                .iter()
-                .copied()
-                .map(f64::abs)
-                .fold(0.0_f64, f64::max)
-                .max(1.0);
-            let max_diff = v1
-                .iter()
-                .zip(&v4)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
+            let scale = v1.iter().copied().map(f64::abs).fold(0.0_f64, f64::max).max(1.0);
+            let max_diff = v1.iter().zip(&v4).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
             assert!(
                 max_diff / scale < 1e-4,
                 "{id} ({comp}:{name}): max |t4 - t1| / scale = {:.3e} >= 1e-4 (max_diff={max_diff:.3e}, scale={scale:.3e})",
@@ -294,7 +264,11 @@ fn admm_zero_dof_and_damped_modal_fea() {
         p.study.t_end = 0.25;
         let t0 = Instant::now();
         let r = run(&p, 0);
-        assert!(t0.elapsed().as_secs_f64() < 10.0, "vbd_cloth_drape_contact/Admm took {:.2} s", t0.elapsed().as_secs_f64());
+        assert!(
+            t0.elapsed().as_secs_f64() < 10.0,
+            "vbd_cloth_drape_contact/Admm took {:.2} s",
+            t0.elapsed().as_secs_f64()
+        );
         assert_all_finite("vbd_cloth_drape_contact/Admm", &r);
         assert_audit_not_fail("vbd_cloth_drape_contact/Admm", &p, &r);
     }

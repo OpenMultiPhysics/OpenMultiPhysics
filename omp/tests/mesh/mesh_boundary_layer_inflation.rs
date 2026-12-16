@@ -58,7 +58,8 @@ fn e7a_inflation_heights_on_quads() {
     let mut m = quad_grid(6, 8, 1.0, 0.5);
     let area0 = total_measure(&m);
     let n0 = m.elems.len();
-    let spec = InflationSpec { first_height: 0.01, growth: 1.2, layers: 5, wall: bottom_wall(1e-9), ..Default::default() };
+    let spec =
+        InflationSpec { first_height: 0.01, growth: 1.2, layers: 5, wall: bottom_wall(1e-9), ..Default::default() };
     let heights = spec.layer_heights().unwrap();
     // h_i = h1 g^i, sum = h1 (g^n - 1) / (g - 1)
     for (i, h) in heights.iter().enumerate() {
@@ -111,7 +112,8 @@ fn e7a_inflation_from_total_thickness_and_cap() {
     assert!(InflationSpec { growth: 0.9, first_height: 0.1, ..Default::default() }.layer_heights().is_err());
     assert!(InflationSpec::default().layer_heights().is_err(), "neither first height nor thickness");
     // uniform layers
-    let h = InflationSpec { total_thickness: 0.06, growth: 1.0, layers: 3, ..Default::default() }.layer_heights().unwrap();
+    let h =
+        InflationSpec { total_thickness: 0.06, growth: 1.0, layers: 3, ..Default::default() }.layer_heights().unwrap();
     for x in h {
         close(x, 0.02, 1e-15, "uniform");
     }
@@ -122,7 +124,8 @@ fn e7a_inflation_on_triangles_and_collision_stop() {
     let mut m = tri_grid(4);
     let area0 = total_measure(&m);
     let n0 = m.elems.len();
-    let spec = InflationSpec { first_height: 0.02, growth: 1.3, layers: 4, wall: bottom_wall(1e-9), ..Default::default() };
+    let spec =
+        InflationSpec { first_height: 0.02, growth: 1.3, layers: 4, wall: bottom_wall(1e-9), ..Default::default() };
     let rep = inflate(&mut m, &spec).unwrap();
     assert_eq!(m.elems.len(), n0 + 4 * 4 * 2, "two triangles per wall facet and layer");
     close(total_measure(&m), area0, 1e-12, "area");
@@ -133,8 +136,18 @@ fn e7a_inflation_on_triangles_and_collision_stop() {
     // collision stop: layers asked for are 0.4 thick on a channel of height 0.5 with both walls
     // inflated: each wall may use frac * gap = 0.4 * 0.5 = 0.2 at most
     let mut m = quad_grid(6, 10, 1.0, 0.5);
-    let sel = vec![Selector::Plane { point: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], tol: 1e-9 }, Selector::Plane { point: [0.0, 0.5, 0.0], normal: [0.0, 1.0, 0.0], tol: 1e-9 }];
-    let spec = InflationSpec { total_thickness: 0.4, growth: 1.2, layers: 6, collision_fraction: 0.4, wall: sel, ..Default::default() };
+    let sel = vec![
+        Selector::Plane { point: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], tol: 1e-9 },
+        Selector::Plane { point: [0.0, 0.5, 0.0], normal: [0.0, 1.0, 0.0], tol: 1e-9 },
+    ];
+    let spec = InflationSpec {
+        total_thickness: 0.4,
+        growth: 1.2,
+        layers: 6,
+        collision_fraction: 0.4,
+        wall: sel,
+        ..Default::default()
+    };
     let rep = inflate(&mut m, &spec).unwrap();
     assert!(rep.n_limited > 0, "proximity of the opposite wall must limit the layers: {rep:?}");
     assert!(rep.total_thickness < 0.25, "layers of both walls must not meet (channel height 0.5): {rep:?}");
@@ -146,11 +159,19 @@ fn e7a_inflation_on_triangles_and_collision_stop() {
 #[test]
 fn e7a_inflation_on_hexahedra() {
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
-    let mut m = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 }).unwrap()).clone();
+    let mut m = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 })
+        .unwrap())
+    .clone();
     let vol0 = total_measure(&m);
     close(vol0, 0.2 * 0.1 * 0.1, 1e-12, "box volume");
     let n0 = m.elems.len();
-    let spec = InflationSpec { first_height: 0.004, growth: 1.2, layers: 4, wall: vec![Selector::Plane { point: [0.0, 0.0, -0.05], normal: [0.0, 0.0, 1.0], tol: 1e-9 }], ..Default::default() };
+    let spec = InflationSpec {
+        first_height: 0.004,
+        growth: 1.2,
+        layers: 4,
+        wall: vec![Selector::Plane { point: [0.0, 0.0, -0.05], normal: [0.0, 0.0, 1.0], tol: 1e-9 }],
+        ..Default::default()
+    };
     let rep = inflate(&mut m, &spec).unwrap();
     assert!(rep.wall_facets > 0 && rep.cells_added == rep.wall_facets * 4, "{rep:?}");
     assert_eq!(m.elems.len(), n0 + rep.cells_added);
@@ -160,7 +181,8 @@ fn e7a_inflation_on_hexahedra() {
     // the flat bottom stays at z = -0.05 and the first level above it is at the first height
     let zmin = m.nodes.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
     close(zmin, -0.05, 1e-12, "wall");
-    let mut zs: Vec<f64> = m.nodes.iter().filter(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9).map(|p| p[2] + 0.05).collect();
+    let mut zs: Vec<f64> =
+        m.nodes.iter().filter(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9).map(|p| p[2] + 0.05).collect();
     zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     close(zs[1], 0.004, 1e-10, "first layer");
     close(zs[2] - zs[1], 0.0048, 1e-10, "second layer");
@@ -205,9 +227,29 @@ fn e7a_prism_layers_from_a_surface() {
     // split into tetrahedra: same volume, conforming (the boundary consists of the base, the top
     // and the side quads cut once: no hanging faces inside)
     let tets = pl.to_tets();
-    let vol: f64 = tets.elems.iter().map(|e| tet_volume(tets.nodes[e[0] as usize], tets.nodes[e[1] as usize], tets.nodes[e[2] as usize], tets.nodes[e[3] as usize])).sum();
+    let vol: f64 = tets
+        .elems
+        .iter()
+        .map(|e| {
+            tet_volume(
+                tets.nodes[e[0] as usize],
+                tets.nodes[e[1] as usize],
+                tets.nodes[e[2] as usize],
+                tets.nodes[e[3] as usize],
+            )
+        })
+        .sum();
     close(vol, t, 1e-12, "tet volume");
-    assert!(tets.elems.iter().all(|e| tet_volume(tets.nodes[e[0] as usize], tets.nodes[e[1] as usize], tets.nodes[e[2] as usize], tets.nodes[e[3] as usize]) > 0.0));
+    assert!(tets.elems.iter().all(|e| tet_volume(
+        tets.nodes[e[0] as usize],
+        tets.nodes[e[1] as usize],
+        tets.nodes[e[2] as usize],
+        tets.nodes[e[3] as usize]
+    ) > 0.0));
     let perimeter_edges = 4 * n;
-    assert_eq!(tets.bfaces.len(), 2 * tris.len() + 2 * 3 * perimeter_edges, "boundary of the tet split of the prism layers");
+    assert_eq!(
+        tets.bfaces.len(),
+        2 * tris.len() + 2 * 3 * perimeter_edges,
+        "boundary of the tet split of the prism layers"
+    );
 }

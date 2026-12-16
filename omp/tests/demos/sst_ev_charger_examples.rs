@@ -116,8 +116,16 @@ fn dab_single_phase_shift_law_reproduces_the_description_numbers() {
 fn opt_sst_examples_define_the_documented_design_variables_and_bounds() {
     // (example id, [(parameter, lo, hi, baseline)], objective goals)
     let specs: [(&str, Vec<(&str, f64, f64, f64)>, Vec<OptGoal>); 2] = [
-        ("opt_sst_dab_design", vec![("n_hft", 0.8, 2.4, 0.8), ("l_dab", 30e-6, 160e-6, 50e-6), ("f_dab", 12e3, 40e3, 20e3)], vec![OptGoal::Maximize]),
-        ("opt_sst_afe_filter", vec![("f_afe", 8e3, 20e3, 10e3), ("l_boost", 0.5e-3, 2e-3, 1e-3)], vec![OptGoal::Minimize, OptGoal::Minimize]),
+        (
+            "opt_sst_dab_design",
+            vec![("n_hft", 0.8, 2.4, 0.8), ("l_dab", 30e-6, 160e-6, 50e-6), ("f_dab", 12e3, 40e3, 20e3)],
+            vec![OptGoal::Maximize],
+        ),
+        (
+            "opt_sst_afe_filter",
+            vec![("f_afe", 8e3, 20e3, 10e3), ("l_boost", 0.5e-3, 2e-3, 1e-3)],
+            vec![OptGoal::Minimize, OptGoal::Minimize],
+        ),
     ];
     for (id, vars, goals) in specs {
         let p = demo_id(id);
@@ -127,14 +135,20 @@ fn opt_sst_examples_define_the_documented_design_variables_and_bounds() {
             assert_eq!(v.param, *name, "{id}");
             match &v.kind {
                 VarKind::Continuous { lo: l, hi: h, .. } => {
-                    assert!((l - lo).abs() <= 1e-12 * lo.abs() && (h - hi).abs() <= 1e-12 * hi.abs(), "{id}.{name}: bounds [{l}, {h}] vs [{lo}, {hi}]");
+                    assert!(
+                        (l - lo).abs() <= 1e-12 * lo.abs() && (h - hi).abs() <= 1e-12 * hi.abs(),
+                        "{id}.{name}: bounds [{l}, {h}] vs [{lo}, {hi}]"
+                    );
                 }
                 other => panic!("{id}.{name}: expected a continuous variable, got {other:?}"),
             }
             assert_eq!(v.initial, Some(*base), "{id}.{name}: baseline");
             // the variable is a case parameter and its baseline lies inside the bounds
             let cv = case_values(&p, name);
-            assert!(cv.len() == 1 && (cv[0] - base).abs() <= 1e-12 * base.abs() && cv[0] >= *lo && cv[0] <= *hi, "{id}.{name}: case value {cv:?}");
+            assert!(
+                cv.len() == 1 && (cv[0] - base).abs() <= 1e-12 * base.abs() && cv[0] >= *lo && cv[0] <= *hi,
+                "{id}.{name}: case value {cv:?}"
+            );
         }
         let got: Vec<OptGoal> = o.objectives.iter().map(|x| x.goal).collect();
         assert_eq!(got, goals, "{id}: objectives");
@@ -159,7 +173,10 @@ fn el_sst_ev_dcfc_800v_case_runs_to_the_dab_phase_shift_and_the_dc_link_setpoint
     let x: f64 = 50.0 / 320.0;
     let loss_free = (1.0 - (1.0 - 4.0 * x).sqrt()) / 2.0 * 180.0;
     let ps = window_mean(&r, "DAB_Ctrl", "phase shift", 0.04, 0.05);
-    assert!(ps > loss_free - 2.0 && ps < loss_free + 3.0, "DAB phase shift {ps} deg vs loss-free {loss_free} deg (description: within a few degrees)");
+    assert!(
+        ps > loss_free - 2.0 && ps < loss_free + 3.0,
+        "DAB phase shift {ps} deg vs loss-free {loss_free} deg (description: within a few degrees)"
+    );
 
     // output power ≈ vset · I_cell = 810 V · 50 A = 40.5 kW; the output voltage is regulated to within about a volt of
     // 810 V, which moves the 0.2 Ω battery current by 5 A per volt, hence 10 %
@@ -168,7 +185,8 @@ fn el_sst_ev_dcfc_800v_case_runs_to_the_dab_phase_shift_and_the_dc_link_setpoint
     assert!(rel(pout, pout_ref) < 0.10, "output power {pout} W vs vset·I = {pout_ref} W");
 
     // energy balance: the grid delivers more than the output takes; efficiency 97.5 % in the twin example
-    let pgrid: f64 = ["GridA", "GridB", "GridC"].iter().map(|g| window_mean(&r, g, "power delivered", 0.04, 0.05)).sum();
+    let pgrid: f64 =
+        ["GridA", "GridB", "GridC"].iter().map(|g| window_mean(&r, g, "power delivered", 0.04, 0.05)).sum();
     let eff = pout / pgrid;
     assert!(eff > 0.95 && eff < 0.995, "cell efficiency {eff} (grid {pgrid} W, output {pout} W)");
 }

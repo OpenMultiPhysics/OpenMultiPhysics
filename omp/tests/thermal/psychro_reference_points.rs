@@ -41,5 +41,10 @@ fn psychrometric_points_match_ashrae() {
 
     // saturated air: all three temperatures coincide
     let ws = ps::w_sat(t, p);
-    assert!((ps::dew_point(ws, p) - t).abs() < 1e-3 && (ps::wet_bulb(t, ws, p) - t).abs() < 1e-3, "saturated air: dew point {} K, wet bulb {} K", ps::dew_point(ws, p), ps::wet_bulb(t, ws, p));
+    assert!(
+        (ps::dew_point(ws, p) - t).abs() < 1e-3 && (ps::wet_bulb(t, ws, p) - t).abs() < 1e-3,
+        "saturated air: dew point {} K, wet bulb {} K",
+        ps::dew_point(ws, p),
+        ps::wet_bulb(t, ws, p)
+    );
 }

@@ -23,5 +23,9 @@ fn index_one_sphere_is_invisible_and_index_one_and_a_half_is_not() {
     assert!(max1 < 1e-4, "index 1: the sphere changes the image by up to {max1:e} (relative), it must be invisible");
     let visible = num(&r["ior1_5_mean_rel_diff (must be visible)"]);
     assert!(visible > 2e-2, "index 1.5: mean change {visible:e}, a glass sphere must bend the background visibly");
-    assert_eq!(r["outside_pixels_bit_identical"].as_bool(), Some(true), "pixels that miss the sphere must be bit-identical: {r}");
+    assert_eq!(
+        r["outside_pixels_bit_identical"].as_bool(),
+        Some(true),
+        "pixels that miss the sphere must be bit-identical: {r}"
+    );
 }

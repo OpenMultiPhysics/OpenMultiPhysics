@@ -37,17 +37,14 @@ use num_complex::Complex64;
 use omp::gltf_export::{GlbOptions, export_case_to_glb, export_glb_to_html};
 use omp::model::base64_encode;
 use omp::post::{
-    CombinationRule, FeFieldSnapshot, combine_fe_fields, combine_load_cases, comac,
-    eval_mesh_field_expr, frac, linearize_stress_path, mac_matrix, mac_matrix_complex,
-    summarize_stress,
+    CombinationRule, FeFieldSnapshot, comac, combine_fe_fields, combine_load_cases, eval_mesh_field_expr, frac,
+    linearize_stress_path, mac_matrix, mac_matrix_complex, summarize_stress,
 };
 use omp::psychoacoustics::{
-    FieldType, HrtfModel, ListenerPose, TonalAdjustmentRule, Weighting, WindowKind,
-    analyze_tonality, analyze_tonality_with_rule, build_window,
-    compute_epnl_from_frames, compute_frf, db_spl_to_pa, fluctuation_strength, irfft,
-    order_tracking, phon_to_sone, render_binaural_trajectory, rfft, roughness, sharpness,
-    sone_to_phon, weighting_db,
-    woodworth_itd, write_stereo_wav, zwicker_loudness, zwicker_loudness_from_bands,
+    FieldType, HrtfModel, ListenerPose, TonalAdjustmentRule, Weighting, WindowKind, analyze_tonality,
+    analyze_tonality_with_rule, build_window, compute_epnl_from_frames, compute_frf, db_spl_to_pa,
+    fluctuation_strength, irfft, order_tracking, phon_to_sone, render_binaural_trajectory, rfft, roughness, sharpness,
+    sone_to_phon, weighting_db, woodworth_itd, write_stereo_wav, zwicker_loudness, zwicker_loudness_from_bands,
 };
 use omp::recorder::ActionRecorder;
 use omp::run::ChannelMeta;
@@ -59,11 +56,7 @@ fn synthetic_case(name: &str, values: Vec<f64>, metric_val: f64) -> CaseResult {
         case: 0,
         case_name: name.into(),
         kind: StudyKind::Static,
-        channels: vec![ChannelMeta {
-            comp: "Beam".into(),
-            name: "stress".into(),
-            unit: "MPa".into(),
-        }],
+        channels: vec![ChannelMeta { comp: "Beam".into(), name: "stress".into(), unit: "MPa".into() }],
         time: (0..values.len()).map(|k| k as f64).collect(),
         data: vec![values],
         frames: Vec::new(),
@@ -97,6 +90,9 @@ fn synthetic_case(name: &str, values: Vec<f64>, metric_val: f64) -> CaseResult {
         sensor_raw: Vec::new(),
         audit: None,
         topopt: None,
+        store: None,
+        store_key: omp::run::StoreKey::fresh(),
+        sections: Default::default(),
     }
 }
 
@@ -115,18 +111,13 @@ fn g1_asme_linearization_load_comb_mac_and_mesh_expr() {
     };
 
     for n_samples in [51usize, 50usize] {
-        let res = linearize_stress_path(p_start, p_end, n_samples, sampler)
-            .expect("linearize_stress_path");
+        let res = linearize_stress_path(p_start, p_end, n_samples, sampler).expect("linearize_stress_path");
         assert!(
             rel(res.membrane.tensor[0], 100.0e6) < 1e-10,
             "n={n_samples} Pm_xx: {} vs 100e6",
             res.membrane.tensor[0]
         );
-        assert!(
-            rel(res.bending.tensor[0], 200.0e6) < 1e-10,
-            "n={n_samples} Pb_xx: {} vs 200e6",
-            res.bending.tensor[0]
-        );
+        assert!(rel(res.bending.tensor[0], 200.0e6) < 1e-10, "n={n_samples} Pb_xx: {} vs 200e6", res.bending.tensor[0]);
         assert!(
             rel(res.membrane_plus_bending_end.tensor[0], 300.0e6) < 1e-10,
             "n={n_samples} (Pm+Pb)_end: {} vs 300e6",
@@ -172,19 +163,16 @@ fn g1_asme_linearization_load_comb_mac_and_mesh_expr() {
     let c1 = synthetic_case("Dead", vec![30.0, -60.0], 30.0);
     let c2 = synthetic_case("Live", vec![40.0, 80.0], 40.0);
 
-    let lin = combine_load_cases(&[(1.5, &c1), (-0.5, &c2)], CombinationRule::Linear)
-        .expect("Linear combination");
+    let lin = combine_load_cases(&[(1.5, &c1), (-0.5, &c2)], CombinationRule::Linear).expect("Linear combination");
     assert!((lin.data[0][0] - 25.0).abs() < 1e-12, "Linear[0]={} vs 25.0", lin.data[0][0]);
     assert!((lin.data[0][1] - (-130.0)).abs() < 1e-12, "Linear[1]={} vs -130.0", lin.data[0][1]);
     assert!((lin.metrics[0].2 - 25.0).abs() < 1e-12, "Linear metric={} vs 25.0", lin.metrics[0].2);
 
-    let srss = combine_load_cases(&[(1.0, &c1), (1.0, &c2)], CombinationRule::Srss)
-        .expect("SRSS combination");
+    let srss = combine_load_cases(&[(1.0, &c1), (1.0, &c2)], CombinationRule::Srss).expect("SRSS combination");
     assert!((srss.data[0][0] - 50.0).abs() < 1e-12, "SRSS[0]={} vs 50.0", srss.data[0][0]);
     assert!((srss.data[0][1] - 100.0).abs() < 1e-12, "SRSS[1]={} vs 100.0", srss.data[0][1]);
 
-    let abs_c = combine_load_cases(&[(1.0, &c1), (1.0, &c2)], CombinationRule::Abs)
-        .expect("Abs combination");
+    let abs_c = combine_load_cases(&[(1.0, &c1), (1.0, &c2)], CombinationRule::Abs).expect("Abs combination");
     assert!((abs_c.data[0][0] - 70.0).abs() < 1e-12, "Abs[0]={} vs 70.0", abs_c.data[0][0]);
     assert!((abs_c.data[0][1] - 140.0).abs() < 1e-12, "Abs[1]={} vs 140.0", abs_c.data[0][1]);
 
@@ -199,18 +187,13 @@ fn g1_asme_linearization_load_comb_mac_and_mesh_expr() {
         stresses: vec![[0.0, 100e6, 0.0, 0.0, 0.0, 0.0]],
         scalars: BTreeMap::new(),
     };
-    let fe_comb = combine_fe_fields(&[(1.0, &f1), (1.0, &f2)], CombinationRule::Linear)
-        .expect("combine_fe_fields");
+    let fe_comb = combine_fe_fields(&[(1.0, &f1), (1.0, &f2)], CombinationRule::Linear).expect("combine_fe_fields");
     assert!(
         rel(fe_comb.von_mises[0], 100e6) < 1e-10,
         "combined equibiaxial von Mises {} vs 100e6",
         fe_comb.von_mises[0]
     );
-    assert!(
-        rel(fe_comb.displacement_mag[0], 5e-3) < 1e-12,
-        "combined |u| {} vs 5e-3",
-        fe_comb.displacement_mag[0]
-    );
+    assert!(rel(fe_comb.displacement_mag[0], 5e-3) < 1e-12, "combined |u| {} vs 5e-3", fe_comb.displacement_mag[0]);
 
     // 3. MAC, complex MAC, COMAC, and FRAC identities
     let m1 = vec![1.0, 0.0, 0.0];
@@ -223,21 +206,10 @@ fn g1_asme_linearization_load_comb_mac_and_mesh_expr() {
     assert!((mac[1][1] - 1.0).abs() < 1e-12, "MAC[1][1]={}", mac[1][1]);
     assert!((mac[0][2] - 0.5).abs() < 1e-12, "MAC(45 deg)={} vs 0.5", mac[0][2]);
 
-    let cm = comac(
-        &[m1, m2.clone()],
-        &[vec![2.0, 0.0, 0.0], vec![0.0, -5.0, 0.0]],
-        &[(0, 0), (1, 1)],
-    );
-    assert!(
-        (cm[0] - 1.0).abs() < 1e-12 && (cm[1] - 1.0).abs() < 1e-12,
-        "COMAC mismatch: {cm:?}"
-    );
+    let cm = comac(&[m1, m2.clone()], &[vec![2.0, 0.0, 0.0], vec![0.0, -5.0, 0.0]], &[(0, 0), (1, 1)]);
+    assert!((cm[0] - 1.0).abs() < 1e-12 && (cm[1] - 1.0).abs() < 1e-12, "COMAC mismatch: {cm:?}");
 
-    let h_a = vec![
-        Complex64::new(1.0, 2.0),
-        Complex64::new(-0.5, 3.0),
-        Complex64::new(4.0, -1.0),
-    ];
+    let h_a = vec![Complex64::new(1.0, 2.0), Complex64::new(-0.5, 3.0), Complex64::new(4.0, -1.0)];
     let h_b: Vec<Complex64> = h_a.iter().map(|z| z * Complex64::new(0.0, 2.5)).collect();
     let fr = frac(&h_a, &h_b);
     assert!((fr - 1.0).abs() < 1e-12, "FRAC(scaled)={fr} vs 1.0");
@@ -250,8 +222,7 @@ fn g1_asme_linearization_load_comb_mac_and_mesh_expr() {
     fields.insert("syy".into(), vec![0.0, 250e6, 100e6]);
     fields.insert("txy".into(), vec![0.0, 0.0, 0.0]);
     let expr_res =
-        eval_mesh_field_expr("sqrt(sxx^2 + syy^2 - sxx*syy + 3*txy^2) / 250e6", &fields)
-            .expect("eval_mesh_field_expr");
+        eval_mesh_field_expr("sqrt(sxx^2 + syy^2 - sxx*syy + 3*txy^2) / 250e6", &fields).expect("eval_mesh_field_expr");
     assert_eq!(expr_res.count, 3);
     assert!((expr_res.values[0] - 1.0).abs() < 1e-12);
     assert!((expr_res.values[1] - 1.0).abs() < 1e-12);
@@ -260,19 +231,13 @@ fn g1_asme_linearization_load_comb_mac_and_mesh_expr() {
     assert!((expr_res.max - 1.0).abs() < 1e-12);
     assert!((expr_res.mean - 0.8).abs() < 1e-12);
     let rms_exact = ((1.0_f64 + 1.0 + 0.16) / 3.0).sqrt();
-    assert!(
-        (expr_res.rms - rms_exact).abs() < 1e-12,
-        "expr rms {} vs {rms_exact}",
-        expr_res.rms
-    );
+    assert!((expr_res.rms - rms_exact).abs() < 1e-12, "expr rms {} vs {rms_exact}", expr_res.rms);
 }
 
 fn sine_tone(freq_hz: f64, spl_db: f64, fs: f64, duration_s: f64) -> Vec<f64> {
     let n = (fs * duration_s).round() as usize;
     let amp = SQRT_2 * db_spl_to_pa(spl_db);
-    (0..n)
-        .map(|i| amp * (2.0 * PI * freq_hz * i as f64 / fs).sin())
-        .collect()
+    (0..n).map(|i| amp * (2.0 * PI * freq_hz * i as f64 / fs).sin()).collect()
 }
 
 #[test]
@@ -304,13 +269,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     // (L dB SPL = L phon within 0.5 phon across 40..80 dB; 10 dB ratio 2.0 within 3%, actual < 0.8%).
     let l50 = zwicker_loudness(&sine_tone(1000.0, 50.0, fs, 0.5), fs, FieldType::Free);
     let l70 = zwicker_loudness(&sine_tone(1000.0, 70.0, fs, 0.5), fs, FieldType::Free);
-    let steps = [
-        (40.0, &l40),
-        (50.0, &l50),
-        (60.0, &l60),
-        (70.0, &l70),
-        (80.0, &l80),
-    ];
+    let steps = [(40.0, &l40), (50.0, &l50), (60.0, &l60), (70.0, &l70), (80.0, &l80)];
     for &(lvl, res) in &steps {
         assert!(
             (res.loudness_phon - lvl).abs() < 0.5,
@@ -360,11 +319,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     };
     for f in [100.0, 4000.0, 10_000.0] {
         let a = weighting_db(f, Weighting::A);
-        assert!(
-            (a - a_closed(f)).abs() < 0.01,
-            "A-weighting({f} Hz) = {a:.4} dB vs closed form {:.4} dB",
-            a_closed(f)
-        );
+        assert!((a - a_closed(f)).abs() < 0.01, "A-weighting({f} Hz) = {a:.4} dB vs closed form {:.4} dB", a_closed(f));
     }
     assert!(
         weighting_db(100.0, Weighting::A) < weighting_db(1000.0, Weighting::A)
@@ -376,14 +331,8 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     let tone60 = sine_tone(1000.0, 60.0, fs, 1.0);
     let s_1k = sharpness(&tone60, fs, FieldType::Free);
     let s_4k = sharpness(&sine_tone(4000.0, 60.0, fs, 0.5), fs, FieldType::Free);
-    assert!(
-        (s_1k - 1.0).abs() < 0.15,
-        "DIN 45692 sharpness(1 kHz 60 dB) = {s_1k:.4} acum vs 1.0 +/- 0.15"
-    );
-    assert!(
-        s_4k > 1.5 * s_1k,
-        "expected 4 kHz sharpness ({s_4k:.3}) > 1.5 * 1 kHz sharpness ({s_1k:.3})"
-    );
+    assert!((s_1k - 1.0).abs() < 0.15, "DIN 45692 sharpness(1 kHz 60 dB) = {s_1k:.4} acum vs 1.0 +/- 0.15");
+    assert!(s_4k > 1.5 * s_1k, "expected 4 kHz sharpness ({s_4k:.3}) > 1.5 * 1 kHz sharpness ({s_1k:.3})");
 
     // 4. Roughness (70 Hz 100% AM @ 1 kHz 60 dB -> 1.0 +/- 0.15 asper)
     let n_1s = fs as usize;
@@ -402,22 +351,13 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
         x
     };
     let r70 = roughness(&make_am(70.0), fs);
-    assert!(
-        (r70 - 1.0).abs() < 0.15,
-        "roughness(70 Hz AM) = {r70:.4} asper vs 1.0 +/- 0.15"
-    );
+    assert!((r70 - 1.0).abs() < 0.15, "roughness(70 Hz AM) = {r70:.4} asper vs 1.0 +/- 0.15");
     let r_unmod = roughness(&tone60, fs);
-    assert!(
-        r_unmod < 0.05,
-        "unmodulated tone roughness = {r_unmod:.4} asper, expected < 0.05"
-    );
+    assert!(r_unmod < 0.05, "unmodulated tone roughness = {r_unmod:.4} asper, expected < 0.05");
 
     // 5. Fluctuation strength (4 Hz 100% AM @ 1 kHz 60 dB -> 1.0 +/- 0.15 vacil)
     let f4 = fluctuation_strength(&make_am(4.0), fs);
-    assert!(
-        (f4 - 1.0).abs() < 0.15,
-        "fluctuation_strength(4 Hz AM) = {f4:.4} vacil vs 1.0 +/- 0.15"
-    );
+    assert!((f4 - 1.0).abs() < 0.15, "fluctuation_strength(4 Hz AM) = {f4:.4} vacil vs 1.0 +/- 0.15");
 
     // 6. ECMA-74 Tonality (TNR/PR + tonal audibility) on 1 kHz 60 dB tone + 55 dB broadband noise
     let mut rng = 0x1234_5678_9abc_def0u64;
@@ -439,11 +379,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
         ton.tnr_db,
         ton.pr_db
     );
-    assert!(
-        (ton.tone_freq_hz - 1000.0).abs() < 5.0,
-        "detected tone freq {:.2} Hz vs 1000 Hz",
-        ton.tone_freq_hz
-    );
+    assert!((ton.tone_freq_hz - 1000.0).abs() < 5.0, "detected tone freq {:.2} Hz vs 1000 Hz", ton.tone_freq_hz);
     // The tonal adjustment K_T has no built-in table: 0 dB without a user-supplied rule, and the
     // rule is applied to the audibility of the tone (60 dB tone over 55 dB broadband noise).
     assert_eq!(ton.din_kt_db, 0.0);
@@ -461,11 +397,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     let mut b40 = [0.0; 24];
     b40[13] = 40.0;
     let epnl40 = compute_epnl_from_frames(&[b40], 0.5);
-    assert!(
-        (epnl40.pnl[0] - 40.0).abs() < 1e-6,
-        "EPNL PNL(1 kHz 40 dB) = {:.6} vs 40.0",
-        epnl40.pnl[0]
-    );
+    assert!((epnl40.pnl[0] - 40.0).abs() < 1e-6, "EPNL PNL(1 kHz 40 dB) = {:.6} vs 40.0", epnl40.pnl[0]);
     let mut b_tone = [60.0; 24];
     b_tone[13] = 80.0;
     let epnl_t = compute_epnl_from_frames(&[b_tone], 0.5);
@@ -478,9 +410,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     // 8. Tachometric order tracking on 600 -> 2400 RPM linear chirp (2nd & 6th orders)
     let fs_ot = 8000.0;
     let n_ot = (fs_ot * 2.0) as usize;
-    let rpm: Vec<f64> = (0..n_ot)
-        .map(|i| 600.0 + 1800.0 * (i as f64 / n_ot as f64))
-        .collect();
+    let rpm: Vec<f64> = (0..n_ot).map(|i| 600.0 + 1800.0 * (i as f64 / n_ot as f64)).collect();
     let mut th = 0.0;
     let mut sig_ot = Vec::with_capacity(n_ot);
     for &r in &rpm {
@@ -530,11 +460,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     let bin_50 = (50.0 / (fs_frf / 8192.0)).round() as usize;
     let w50 = 2.0 * PI * frf.freq_hz[bin_50];
     let h_ref = Complex64::new(1.0, 0.0) / Complex64::new(k_s - m * w50 * w50, c_d * w50);
-    assert!(
-        frf.coherence[bin_50] > 0.99,
-        "FRF coherence at 50 Hz = {:.5}, expected > 0.99",
-        frf.coherence[bin_50]
-    );
+    assert!(frf.coherence[bin_50] > 0.99, "FRF coherence at 50 Hz = {:.5}, expected > 0.99", frf.coherence[bin_50]);
     let h1_err = (frf.h1[bin_50] - h_ref).norm() / h_ref.norm();
     let h2_err = (frf.h2[bin_50] - h_ref).norm() / h_ref.norm();
     assert!(
@@ -559,14 +485,8 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     let n_dop = (fs * 0.6) as usize;
     let f0 = 1000.0;
     let v_s = 34.3; // Mach 0.1 approaching -> f' = f0 / (1 - M) = 1111.11 Hz
-    let mono: Vec<f64> = (0..n_dop)
-        .map(|i| (2.0 * PI * f0 * i as f64 / fs).sin())
-        .collect();
-    let hrtf = HrtfModel::SphericalKemar {
-        head_radius_m: a_head,
-        sound_speed_mps: c_snd,
-        pinna_cues: false,
-    };
+    let mono: Vec<f64> = (0..n_dop).map(|i| (2.0 * PI * f0 * i as f64 / fs).sin()).collect();
+    let hrtf = HrtfModel::SphericalKemar { head_radius_m: a_head, sound_speed_mps: c_snd, pinna_cues: false };
     let (left, right) = render_binaural_trajectory(
         &mono,
         fs,
@@ -581,18 +501,11 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     let win = build_window(WindowKind::Hann, seg.len());
     let wsig: Vec<f64> = seg.iter().zip(&win.coeffs).map(|(&s, &w)| s * w).collect();
     let spec = rfft(&wsig);
-    let peak_bin = spec
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.norm().partial_cmp(&b.1.norm()).unwrap())
-        .map(|(k, _)| k)
-        .unwrap();
+    let peak_bin =
+        spec.iter().enumerate().max_by(|a, b| a.1.norm().partial_cmp(&b.1.norm()).unwrap()).map(|(k, _)| k).unwrap();
     let f_meas = peak_bin as f64 * (fs / seg.len() as f64);
     let f_doppler = f0 / (1.0 - v_s / c_snd);
-    assert!(
-        (f_meas - f_doppler).abs() < 5.0,
-        "Doppler measured freq {f_meas:.2} Hz vs exact {f_doppler:.2} Hz"
-    );
+    assert!((f_meas - f_doppler).abs() < 5.0, "Doppler measured freq {f_meas:.2} Hz vs exact {f_doppler:.2} Hz");
 
     let wav = write_stereo_wav(&left, &right, fs as u32);
     assert_eq!(&wav[0..4], b"RIFF", "WAV missing RIFF magic");
@@ -600,11 +513,7 @@ fn g7_iso532_1_sound_quality_orders_frf_and_binaural() {
     assert_eq!(&wav[12..16], b"fmt ", "WAV missing fmt chunk");
     assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1, "WAV format != PCM(1)");
     assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 2, "WAV channels != 2 (stereo)");
-    assert_eq!(
-        u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
-        fs as u32,
-        "WAV sample rate mismatch"
-    );
+    assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), fs as u32, "WAV sample rate mismatch");
     assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16, "WAV bits/sample != 16");
     assert_eq!(&wav[36..40], b"data", "WAV missing data chunk");
     assert_eq!(wav.len(), 44 + n_dop * 4, "WAV byte length mismatch");
@@ -635,14 +544,8 @@ fn m3_glb_html3d_export_and_pyomp_recorder() {
     let json_val: serde_json::Value =
         serde_json::from_slice(&glb[20..20 + json_len]).expect("valid glTF 2.0 JSON chunk");
     assert_eq!(json_val["asset"]["version"], "2.0");
-    assert!(
-        json_val["meshes"].as_array().is_some_and(|m| !m.is_empty()),
-        "GLB JSON contains no meshes"
-    );
-    assert!(
-        json_val["accessors"].as_array().is_some_and(|a| !a.is_empty()),
-        "GLB JSON contains no accessors"
-    );
+    assert!(json_val["meshes"].as_array().is_some_and(|m| !m.is_empty()), "GLB JSON contains no meshes");
+    assert!(json_val["accessors"].as_array().is_some_and(|a| !a.is_empty()), "GLB JSON contains no accessors");
 
     // Chunk 1: BIN
     let bin_off = 20 + json_len;
@@ -683,20 +586,11 @@ fn m3_glb_html3d_export_and_pyomp_recorder() {
     rec.record_diff(&before, &after);
     rec.stop();
 
-    assert!(
-        !rec.actions.is_empty(),
-        "ActionRecorder::record_diff recorded no actions"
-    );
+    assert!(!rec.actions.is_empty(), "ActionRecorder::record_diff recorded no actions");
     let py = rec.to_pyomp_script();
     assert!(py.contains("import pyomp"), "pyomp script missing import:\n{py}");
-    assert!(
-        py.contains("proj.add_component(\"el_vsource\", name=\"V1\""),
-        "pyomp script missing V1:\n{py}"
-    );
-    assert!(
-        py.contains("proj.add_component(\"el_resistor\", name=\"R1\""),
-        "pyomp script missing R1:\n{py}"
-    );
+    assert!(py.contains("proj.add_component(\"el_vsource\", name=\"V1\""), "pyomp script missing V1:\n{py}");
+    assert!(py.contains("proj.add_component(\"el_resistor\", name=\"R1\""), "pyomp script missing R1:\n{py}");
     assert!(py.contains("set_param(\"dc\", 12.0)"), "pyomp script missing dc=12.0:\n{py}");
     assert!(py.contains("set_param(\"r\", 1000.0)"), "pyomp script missing r=1000.0:\n{py}");
     assert!(
@@ -704,10 +598,7 @@ fn m3_glb_html3d_export_and_pyomp_recorder() {
             || py.contains("proj.connect(\"V1\", \"p\", \"R1\", \"p\")"),
         "pyomp script missing V1-R1 connection:\n{py}"
     );
-    assert!(
-        py.contains("proj.set_study(kind=\"static\""),
-        "pyomp script missing static study:\n{py}"
-    );
+    assert!(py.contains("proj.set_study(kind=\"static\""), "pyomp script missing static study:\n{py}");
 
     // JSON serde round-trip of recorded session
     let ser = serde_json::to_string(&rec).expect("serialize ActionRecorder");

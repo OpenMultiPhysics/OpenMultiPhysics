@@ -41,8 +41,26 @@ fn rotor() -> (RotorTones, f64) {
         sum_sr += sh * r;
         shape.push((r, chord, sh));
     }
-    let elems = shape.into_iter().map(|(r, chord, sh)| Element { r, thrust: 2.814 * sh / sum_s, ftan: -0.03244 * sh / sum_sr, volume: blade_volume(chord, 0.1, w) }).collect();
-    let src = RotorSource { blades: 2, hub: [0.0; 3], axis: [1.0, 0.0, 0.0], ref_dir: [0.0, 1.0, 0.0], phase: 0.0, spin: 1.0, elems, c0: 343.0, rho0: 1.204 };
+    let elems = shape
+        .into_iter()
+        .map(|(r, chord, sh)| Element {
+            r,
+            thrust: 2.814 * sh / sum_s,
+            ftan: -0.03244 * sh / sum_sr,
+            volume: blade_volume(chord, 0.1, w),
+        })
+        .collect();
+    let src = RotorSource {
+        blades: 2,
+        hub: [0.0; 3],
+        axis: [1.0, 0.0, 0.0],
+        ref_dir: [0.0, 1.0, 0.0],
+        phase: 0.0,
+        spin: 1.0,
+        elems,
+        c0: 343.0,
+        rho0: 1.204,
+    };
     let omega = 6000.0 * PI / 30.0;
     (RotorTones { comp: "Prop".into(), src, omega, harmonics: 4 }, omega)
 }
@@ -53,16 +71,34 @@ fn model(floor: Option<f64>, sphere: [f64; 3], radius: f64, mics: &str) -> (Proj
     let mut bld = B::new("rotor tones", "");
     let rot = bld.add("cfd_rotor", "Prop", 100.0, 100.0, &[]);
     let center = [sphere[0], sphere[1], floor.unwrap_or(sphere[2])];
-    let dom = bld.add("ac_domain", "Air", 300.0, 100.0, &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(center[0], center[1], center[2]))]);
+    let dom = bld.add(
+        "ac_domain",
+        "Air",
+        300.0,
+        100.0,
+        &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(center[0], center[1], center[2]))],
+    );
     let obs = bld.add("ac_obstacle", "Sphere", 300.0, 250.0, &[]);
     bld.set_geom(obs, sphere_asset("Sphere", center, radius));
-    let mic = bld.add("ac_mic", "Observers", 500.0, 250.0, &[("layout", ch("Point list")), ("points", Value::Text(mics.into()))]);
+    let mic = bld.add(
+        "ac_mic",
+        "Observers",
+        500.0,
+        250.0,
+        &[("layout", ch("Point list")), ("points", Value::Text(mics.into()))],
+    );
     let ac = bld.add(
         "wbm_acoustics",
         "Rotor acoustics",
         500.0,
         100.0,
-        &[("mode", ch("Acoustic model built on the map")), ("f_min", n(100.0)), ("f_max", n(1000.0)), ("n_trunc", n(1.5)), ("store_fields", Value::Bool(false))],
+        &[
+            ("mode", ch("Acoustic model built on the map")),
+            ("f_min", n(100.0)),
+            ("f_max", n(1000.0)),
+            ("n_trunc", n(1.5)),
+            ("store_fields", Value::Bool(false)),
+        ],
     );
     bld.con(rot, "acoustic", dom, "boundaries");
     bld.con(obs, "domain", dom, "boundaries");
@@ -80,10 +116,16 @@ fn model(floor: Option<f64>, sphere: [f64; 3], radius: f64, mics: &str) -> (Proj
 
 /// Spectra of the rotor tones: (WBM SPL per microphone, FW-H direct SPL per microphone, frequencies). `stop` raises the
 /// cancel flag from the start: the analysis then ends before the first solve (for the checks made before it).
-fn solve(p: &Project, ac: u32, tones: &RotorTones, stop: bool) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>), String> {
+fn solve(
+    p: &Project,
+    ac: u32,
+    tones: &RotorTones,
+    stop: bool,
+) -> Result<(Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>), String> {
     let rotors = [tones.clone()];
     let signals = TransientSignals { time: &[], channels: &[], data: &[], t_end: 0.3, rotors: &rotors };
-    let (spectra, _) = omp::wbm_link::run(p, 0, ac, Radiator::None, Some(&signals), &AtomicBool::new(stop), &mut |_| {})?;
+    let (spectra, _) =
+        omp::wbm_link::run(p, 0, ac, Radiator::None, Some(&signals), &AtomicBool::new(stop), &mut |_| {})?;
     let wbm: Vec<&_> = spectra.iter().filter(|s| s.name.starts_with("SPL at (")).collect();
     let direct: Vec<&_> = spectra.iter().filter(|s| s.name.starts_with("FW-H direct SPL at (")).collect();
     assert_eq!(wbm.len(), direct.len(), "one WBM and one direct spectrum per microphone");
@@ -109,7 +151,12 @@ fn rotor_tones_in_wave_based_acoustics() {
     let (wbm, direct, freqs) = solve(&p, ac, &tones, false).expect("free-field rotor tones");
     assert_eq!(freqs.len(), 4, "the four harmonics inside the band 100 to 1000 Hz: {freqs:?}");
     for (m, f) in freqs.iter().enumerate() {
-        assert!((f - (m + 1) as f64 * bpf).abs() < 1e-6 * bpf, "tone {} at {f} Hz, expected {} Hz", m + 1, (m + 1) as f64 * bpf);
+        assert!(
+            (f - (m + 1) as f64 * bpf).abs() < 1e-6 * bpf,
+            "tone {} at {f} Hz, expected {} Hz",
+            m + 1,
+            (m + 1) as f64 * bpf
+        );
     }
     for (k, x) in obs.iter().enumerate().take(3) {
         let fw = tones.src.harmonics(w, *x, 4, None);
@@ -117,7 +164,12 @@ fn rotor_tones_in_wave_based_acoustics() {
             let want = spl(fw[m].norm() / 2f64.sqrt());
             assert!((wbm[k][m] - want).abs() < 0.5, "mic {k}, BPF{}: WBM {} dB vs FW-H {want} dB", m + 1, wbm[k][m]);
             // the reference the analysis reports is the same FW-H level
-            assert!((direct[k][m] - want).abs() < 0.01, "mic {k}, BPF{}: reported direct {} dB vs {want} dB", m + 1, direct[k][m]);
+            assert!(
+                (direct[k][m] - want).abs() < 0.01,
+                "mic {k}, BPF{}: reported direct {} dB vs {want} dB",
+                m + 1,
+                direct[k][m]
+            );
         }
     }
     // on the axis the steady tones vanish
@@ -135,7 +187,12 @@ fn rotor_tones_in_wave_based_acoustics() {
         let fw = tones.src.harmonics(w, *x, 4, Some(&mirror));
         for m in 0..4 {
             let want = spl(fw[m].norm() / 2f64.sqrt());
-            assert!((wbm[k][m] - want).abs() < 0.5, "floor, mic {k}, BPF{}: WBM {} dB vs FW-H {want} dB", m + 1, wbm[k][m]);
+            assert!(
+                (wbm[k][m] - want).abs() < 0.5,
+                "floor, mic {k}, BPF{}: WBM {} dB vs FW-H {want} dB",
+                m + 1,
+                wbm[k][m]
+            );
         }
     }
 
@@ -145,11 +202,28 @@ fn rotor_tones_in_wave_based_acoustics() {
     // > 60 GB at 800 Hz), exceeding the default 16 GB cap without mutating process environment variables in parallel tests.
     let mut bld = B::new("plate", "");
     let rot = bld.add("cfd_rotor", "Prop", 100.0, 100.0, &[]);
-    let dom = bld.add("ac_domain", "Air", 300.0, 100.0, &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(0.8, 0.0, 0.0))]);
+    let dom = bld.add(
+        "ac_domain",
+        "Air",
+        300.0,
+        100.0,
+        &[("adim", ch("3D")), ("c", n(343.0)), ("rho", n(1.204)), ("center", v3(0.8, 0.0, 0.0))],
+    );
     let plate = bld.add("ac_obstacle", "Plate", 300.0, 250.0, &[]);
     bld.set_geom(plate, box_asset("Plate", [0.8, 0.0, 0.0], [0.02, 1.2, 1.2], [0.0; 3]));
     let mic = bld.add("ac_mic", "Observer", 500.0, 250.0, &[("pos", v3(0.0, 1.0, 0.0))]);
-    let ac = bld.add("wbm_acoustics", "Rotor acoustics", 500.0, 100.0, &[("mode", ch("Acoustic model built on the map")), ("f_min", n(100.0)), ("f_max", n(1000.0)), ("store_fields", Value::Bool(false))]);
+    let ac = bld.add(
+        "wbm_acoustics",
+        "Rotor acoustics",
+        500.0,
+        100.0,
+        &[
+            ("mode", ch("Acoustic model built on the map")),
+            ("f_min", n(100.0)),
+            ("f_max", n(1000.0)),
+            ("store_fields", Value::Bool(false)),
+        ],
+    );
     bld.con(rot, "acoustic", dom, "boundaries");
     bld.con(plate, "domain", dom, "boundaries");
     bld.con(mic, "domain", dom, "boundaries");

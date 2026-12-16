@@ -31,11 +31,35 @@ const PHI_W: f64 = 0.4;
 fn model() -> Project {
     let w = RPM * std::f64::consts::PI / 30.0;
     let mut b = B::new("compressor on a speed-controlled shaft", "");
-    let atm = b.add("gas_ambient", "Atmosphere", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))]);
-    let comp = b.add("gas_compressor", "Compressor", 200.0, 0.0, &[("r_tip", n(R_TIP)), ("area", n(AREA)), ("eta_max", n(ETA_MAX)), ("phi_opt", n(PHI_OPT)), ("phi_w", n(PHI_W))]);
+    let atm = b.add(
+        "gas_ambient",
+        "Atmosphere",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))],
+    );
+    let comp = b.add(
+        "gas_compressor",
+        "Compressor",
+        200.0,
+        0.0,
+        &[
+            ("r_tip", n(R_TIP)),
+            ("area", n(AREA)),
+            ("eta_max", n(ETA_MAX)),
+            ("phi_opt", n(PHI_OPT)),
+            ("phi_w", n(PHI_W)),
+        ],
+    );
     let pl = b.add("gas_volume", "Plenum", 400.0, 0.0, &[("v", n(2e-3)), ("p0", n(P_AMB)), ("T0", n(T_AMB))]);
     let ori = b.add("gas_orifice", "Throttle", 600.0, 0.0, &[("d", n(0.07)), ("cd", n(0.7))]);
-    let out = b.add("gas_ambient", "Exhaust", 800.0, 0.0, &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+    let out = b.add(
+        "gas_ambient",
+        "Exhaust",
+        800.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))],
+    );
     let rotor = b.add("shaft", "Rotor", 200.0, 150.0, &[("inertia", n(1e-3)), ("speed0", n(w))]);
     let drive = b.add("motor_speed", "Drive", 200.0, 300.0, &[("speed", f(FnSpec::Const { v: w }))]);
     b.con(atm, "node", comp, "in");
@@ -81,10 +105,18 @@ fn compressor_power_is_the_enthalpy_rise_and_the_load_of_the_shaft() {
     let tq = last(&r, "Drive", "motor torque");
     assert!(tq > 0.0, "motor torque {tq} N·m (the compressor is a load)");
     assert!(rel(tq * w, pw) < 2e-3, "motor torque·ω = {} W vs compressor power {pw} W", tq * w);
-    assert!(rel(last(&r, "Drive", "power"), pw) < 2e-3, "motor power {} W vs compressor power {pw} W", last(&r, "Drive", "power"));
+    assert!(
+        rel(last(&r, "Drive", "power"), pw) < 2e-3,
+        "motor power {} W vs compressor power {pw} W",
+        last(&r, "Drive", "power")
+    );
     // delivered pressure ratio is the plenum pressure over the inlet total pressure
     let pr = last(&r, "Compressor", "pressure ratio");
-    assert!(rel(pr, last(&r, "Plenum", "pressure") / P_AMB) < 1e-3, "pressure ratio {pr} vs {}", last(&r, "Plenum", "pressure") / P_AMB);
+    assert!(
+        rel(pr, last(&r, "Plenum", "pressure") / P_AMB) < 1e-3,
+        "pressure ratio {pr} vs {}",
+        last(&r, "Plenum", "pressure") / P_AMB
+    );
     // flow coefficient and efficiency island
     let rho_in = P_AMB / (mix.r * T_AMB);
     let phi_ref = md / (rho_in * AREA * w * R_TIP);
@@ -103,7 +135,12 @@ fn compressor_temperature_ratio_follows_reported_pressure_ratio_and_efficiency()
     // η = Δh_s/Δh at the delivered pressure ratio: h(T_2) = h(T_1) + (h(T_2s) − h(T_1))/η
     let dh_s = mix.h(mix.t_isentropic(T_AMB, P_AMB, P_AMB * pr)) - mix.h(T_AMB);
     let t2_ref = mix.t_from_h(mix.h(T_AMB) + dh_s / eta, T_AMB * 1.2);
-    assert!(rel(t2, t2_ref) < 5e-3, "plenum temperature {t2} K vs T_1 + Δh_s(PR = {pr})/η, η = {eta}: {t2_ref} K (T_2/T_1 = {} vs {})", t2 / T_AMB, t2_ref / T_AMB);
+    assert!(
+        rel(t2, t2_ref) < 5e-3,
+        "plenum temperature {t2} K vs T_1 + Δh_s(PR = {pr})/η, η = {eta}: {t2_ref} K (T_2/T_1 = {} vs {})",
+        t2 / T_AMB,
+        t2_ref / T_AMB
+    );
 }
 
 #[test]
@@ -115,9 +152,21 @@ fn compressor_flywheel_coastdown_power_matches_kinetic_energy_loss_without_dropo
     let coastdown = |dt: f64| {
         let mut b = B::new("compressor flywheel coast-down", "");
         b.add("gas_setup", "GasSetup", 0.0, 0.0, &[]);
-        let inl = b.add("gas_ambient", "Intake", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+        let inl = b.add(
+            "gas_ambient",
+            "Intake",
+            0.0,
+            0.0,
+            &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))],
+        );
         let comp = b.add("gas_compressor", "Compressor", 200.0, 0.0, &[]);
-        let out = b.add("gas_ambient", "Discharge", 400.0, 0.0, &[("p", f(FnSpec::Const { v: 1.2e5 })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+        let out = b.add(
+            "gas_ambient",
+            "Discharge",
+            400.0,
+            0.0,
+            &[("p", f(FnSpec::Const { v: 1.2e5 })), ("T", f(FnSpec::Const { v: T_AMB }))],
+        );
         let fw = b.add("shaft", "Flywheel", 200.0, 150.0, &[("inertia", n(jf)), ("speed0", n(w0))]);
         b.con(inl, "node", comp, "in");
         b.con(comp, "out", out, "node");
@@ -169,11 +218,29 @@ fn compressor_free_casing_power_closes_net_mechanical_energy_balance() {
     let (jf, jb, w0) = (1e-3, 5e-3, 5000.0);
     let mut b = B::new("compressor on light free casing", "");
     b.add("gas_setup", "GasSetup", 0.0, 0.0, &[]);
-    let inl = b.add("gas_ambient", "Intake", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+    let inl = b.add(
+        "gas_ambient",
+        "Intake",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_AMB })), ("T", f(FnSpec::Const { v: T_AMB }))],
+    );
     let comp = b.add("gas_compressor", "Compressor", 200.0, 0.0, &[("housing_axis", v3(0.0, 0.0, 1.0))]);
-    let out = b.add("gas_ambient", "Discharge", 400.0, 0.0, &[("p", f(FnSpec::Const { v: 1.2e5 })), ("T", f(FnSpec::Const { v: T_AMB }))]);
+    let out = b.add(
+        "gas_ambient",
+        "Discharge",
+        400.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: 1.2e5 })), ("T", f(FnSpec::Const { v: T_AMB }))],
+    );
     let fw = b.add("shaft", "Flywheel", 200.0, 150.0, &[("inertia", n(jf)), ("speed0", n(w0))]);
-    let fr = b.add("body", "Frame", 200.0, -150.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(jb, jb, jb))]);
+    let fr = b.add(
+        "body",
+        "Frame",
+        200.0,
+        -150.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(jb, jb, jb))],
+    );
     b.set_geom(fr, box_asset("Frame", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     b.con(inl, "node", comp, "in");
     b.con(comp, "out", out, "node");
@@ -205,6 +272,9 @@ fn compressor_free_casing_power_closes_net_mechanical_energy_balance() {
     let e_pw: f64 = (1..pw.len()).map(|k| pw[k] * (r.time[k] - r.time[k - 1])).sum();
     let e_gas: f64 = (1..pw.len()).map(|k| (-h_out[k] - h_in[k]) * (r.time[k] - r.time[k - 1])).sum();
     assert!(e_fr > 20.0, "casing kinetic energy gain too small to discriminate ω_rel: {e_fr:.2} J");
-    assert!(rel(e_pw, e_net) < 3e-3, "integrated compressor power {e_pw:.2} J vs net mechanical ΔKE {e_net:.2} J (flywheel {e_fw:.2} J − casing {e_fr:.2} J)");
+    assert!(
+        rel(e_pw, e_net) < 3e-3,
+        "integrated compressor power {e_pw:.2} J vs net mechanical ΔKE {e_net:.2} J (flywheel {e_fw:.2} J − casing {e_fr:.2} J)"
+    );
     assert!(rel(e_gas, e_pw) < 1e-3, "gas enthalpy rise {e_gas:.2} J vs integrated compressor power {e_pw:.2} J");
 }

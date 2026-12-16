@@ -15,7 +15,9 @@ use crate::common::*;
 /// Centre height at the first rebound peak: the first local maximum after the first local minimum (the impact).
 fn first_rebound_apex(z: &[f64]) -> f64 {
     let i0 = (1..z.len() - 1).find(|&i| z[i] < z[i - 1] && z[i] <= z[i + 1]).expect("impact");
-    let j = (i0 + 1..z.len() - 1).find(|&i| z[i] > z[i0] + 0.02 && z[i] > z[i - 1] && z[i] >= z[i + 1]).expect("rebound apex");
+    let j = (i0 + 1..z.len() - 1)
+        .find(|&i| z[i] > z[i0] + 0.02 && z[i] > z[i - 1] && z[i] >= z[i + 1])
+        .expect("rebound apex");
     z[j]
 }
 
@@ -35,13 +37,26 @@ fn bouncing_balls_rebound_peaks() {
         let z_inst = radius + h_exact;
         // Finite-duration gravity lowers the peak below the instantaneous analytical height z_inst.
         if apex > z_inst + 0.002 || z_inst - apex > 0.010 {
-            fails.push(format!("{name} (e={e}): rebound apex {apex:.4} m vs analytical r + e²·h₀ = {z_inst:.4} m (shift {:+.4} m)", apex - z_inst));
+            fails.push(format!(
+                "{name} (e={e}): rebound apex {apex:.4} m vs analytical r + e²·h₀ = {z_inst:.4} m (shift {:+.4} m)",
+                apex - z_inst
+            ));
         }
         // For moderate/high restitution, rebound height above the floor matches e²·h₀ within 3 %.
         if e >= 0.6 && rel(apex - radius, h_exact) > 0.03 {
-            fails.push(format!("{name} (e={e}): rebound height {:.4} m vs e²·h₀ = {h_exact:.4} m ({:.2} % off)", apex - radius, 100.0 * rel(apex - radius, h_exact)));
+            fails.push(format!(
+                "{name} (e={e}): rebound height {:.4} m vs e²·h₀ = {h_exact:.4} m ({:.2} % off)",
+                apex - radius,
+                100.0 * rel(apex - radius, h_exact)
+            ));
         }
     }
-    assert!(apices[0] > apices[2] && apices[2] > apices[1] && apices[1] > radius, "rebound ordering failed: Rubber={}, Spinning={}, Clay={}", apices[0], apices[2], apices[1]);
+    assert!(
+        apices[0] > apices[2] && apices[2] > apices[1] && apices[1] > radius,
+        "rebound ordering failed: Rubber={}, Spinning={}, Clay={}",
+        apices[0],
+        apices[2],
+        apices[1]
+    );
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }

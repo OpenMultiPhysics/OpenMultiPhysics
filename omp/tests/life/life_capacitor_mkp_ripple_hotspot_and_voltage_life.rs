@@ -45,10 +45,25 @@ fn film_capacitor_monitor_matches_ripple_heating_and_wear_out_law() {
         // ripple heating
         let i_rms = i_amp[case] / 2f64.sqrt();
         let loss = i_rms * i_rms * 0.004;
-        assert_rel_close(metric(&r, name, "RMS ripple current"), i_rms, 1e-6, &format!("case {case} RMS ripple current"));
+        assert_rel_close(
+            metric(&r, name, "RMS ripple current"),
+            i_rms,
+            1e-6,
+            &format!("case {case} RMS ripple current"),
+        );
         assert_rel_close(metric(&r, name, "ESR power loss"), loss, 1e-6, &format!("case {case} ESR loss"));
-        assert_rel_close(metric(&r, name, "mean hotspot rise"), loss * 3.5, 1e-6, &format!("case {case} hot-spot rise"));
-        assert_rel_close(metric(&r, name, "mean voltage ratio"), v_bus[case] / 900.0, 1e-6, &format!("case {case} voltage ratio"));
+        assert_rel_close(
+            metric(&r, name, "mean hotspot rise"),
+            loss * 3.5,
+            1e-6,
+            &format!("case {case} hot-spot rise"),
+        );
+        assert_rel_close(
+            metric(&r, name, "mean voltage ratio"),
+            v_bus[case] / 900.0,
+            1e-6,
+            &format!("case {case} voltage ratio"),
+        );
 
         // wear-out by integration of the recorded channels
         let w = last_window(&r.time, 12.0);
@@ -58,7 +73,9 @@ fn film_capacitor_monitor_matches_ripple_heating_and_wear_out_law() {
         let rise = loss * 3.5;
         let rate = |k: usize| {
             let t_core = tb[k] + rise;
-            let l_h = 1.0e5 * ((0.85 / k_b) * (1.0 / t_core - 1.0 / 358.15)).exp() * (vb[k].abs() / 900.0).max(0.25).powf(-8.0);
+            let l_h = 1.0e5
+                * ((0.85 / k_b) * (1.0 / t_core - 1.0 / 358.15)).exp()
+                * (vb[k].abs() / 900.0).max(0.25).powf(-8.0);
             1.0 / (l_h * 3600.0)
         };
         let mut damage = 0.0;
@@ -69,10 +86,20 @@ fn film_capacitor_monitor_matches_ripple_heating_and_wear_out_law() {
         assert!((span - 12.0).abs() < 1e-9, "the window covers 12 s: {span}");
         assert_rel_close(metric(&r, name, "damage"), damage, 1e-9, &format!("case {case} damage"));
         let accel = damage * 1.0e5 * 3600.0 / span;
-        assert_rel_close(metric(&r, name, "mean aging acceleration"), accel, 1e-9, &format!("case {case} aging acceleration"));
+        assert_rel_close(
+            metric(&r, name, "mean aging acceleration"),
+            accel,
+            1e-9,
+            &format!("case {case} aging acceleration"),
+        );
         assert_rel_close(metric(&r, name, "life"), 1.0e5 / accel, 1e-9, &format!("case {case} life"));
         let t_core_peak = tb.iter().cloned().fold(f64::MIN, f64::max) + rise;
-        assert_rel_close(metric(&r, name, "peak core temperature"), t_core_peak, 1e-9, &format!("case {case} peak core temperature"));
+        assert_rel_close(
+            metric(&r, name, "peak core temperature"),
+            t_core_peak,
+            1e-9,
+            &format!("case {case} peak core temperature"),
+        );
         life.push(1.0e5 / accel);
     }
     // a hotter, higher-voltage, higher-ripple case ages faster: the cases are ordered by severity

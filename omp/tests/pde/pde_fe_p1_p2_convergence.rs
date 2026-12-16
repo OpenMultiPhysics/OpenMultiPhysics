@@ -25,13 +25,15 @@ fn solve(n: usize, kind: SpaceKind) -> (f64, f64) {
     let sys = assemble_scalar(&m, &sp, &pde, 0.0, false).unwrap();
     let u = sys.solve().unwrap();
     let ex = |x: [f64; 3]| (PI * x[0]).sin() * (PI * x[1]).sin();
-    let gx = |x: [f64; 3]| [PI * (PI * x[0]).cos() * (PI * x[1]).sin(), PI * (PI * x[0]).sin() * (PI * x[1]).cos(), 0.0];
+    let gx =
+        |x: [f64; 3]| [PI * (PI * x[0]).cos() * (PI * x[1]).sin(), PI * (PI * x[0]).sin() * (PI * x[1]).cos(), 0.0];
     errors(&m, &sp, &u, &ex, Some(&gx as &dyn Fn([f64; 3]) -> [f64; 3]), 8)
 }
 
 #[test]
 fn pde_fe_p1_p2_convergence() {
-    for (kind, p, l2_16, h1_16) in [(SpaceKind::P1, 1.0, 4.823e-3, 2.052e-1), (SpaceKind::P2, 2.0, 8.122e-5, 8.051e-3)] {
+    for (kind, p, l2_16, h1_16) in [(SpaceKind::P1, 1.0, 4.823e-3, 2.052e-1), (SpaceKind::P2, 2.0, 8.122e-5, 8.051e-3)]
+    {
         let (a0, a1) = solve(16, kind);
         let (b0, b1) = solve(32, kind);
         let r0 = (a0 / b0).log2();

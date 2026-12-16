@@ -8,11 +8,19 @@
 //! Reference SORM values (python, same formulas): Breitung 9.101e-4, Hohenbichler-Rackwitz 8.876e-4, Tvedt 8.770e-4.
 
 use omp::opt::copula::{norm_cdf, norm_pdf};
-use omp::opt::reliability::{crude_mc, form, sorm, FormSettings, LimitState, SamplingSettings, SormSettings, StdNormalMap};
+use omp::opt::reliability::{
+    FormSettings, LimitState, SamplingSettings, SormSettings, StdNormalMap, crude_mc, form, sorm,
+};
 use omp::opt::schema::{CorrelationSpec, Distribution, UncertainVar};
 
 fn std_normals(n: usize) -> Vec<UncertainVar> {
-    (0..n).map(|i| UncertainVar { param: format!("x{}", i + 1), unit: String::new(), dist: Distribution::Normal { mean: 0.0, std: 1.0 } }).collect()
+    (0..n)
+        .map(|i| UncertainVar {
+            param: format!("x{}", i + 1),
+            unit: String::new(),
+            dist: Distribution::Normal { mean: 0.0, std: 1.0 },
+        })
+        .collect()
 }
 
 fn g_par(x: &[f64]) -> f64 {
@@ -41,7 +49,11 @@ fn sorm_formulas_agree_with_the_exact_probability_and_monte_carlo() {
     assert!((f.beta - 3.0).abs() < 1e-6, "beta {}", f.beta);
     assert!((f.pf - norm_cdf(-3.0)).abs() < 1e-9);
     // design point (3/sqrt2, 3/sqrt2), equal importance
-    assert!((f.u_star[0] - 3.0 / 2.0f64.sqrt()).abs() < 1e-5 && (f.u_star[1] - 3.0 / 2.0f64.sqrt()).abs() < 1e-5, "u* = {:?}", f.u_star);
+    assert!(
+        (f.u_star[0] - 3.0 / 2.0f64.sqrt()).abs() < 1e-5 && (f.u_star[1] - 3.0 / 2.0f64.sqrt()).abs() < 1e-5,
+        "u* = {:?}",
+        f.u_star
+    );
     assert!((f.importance[0] - 0.5).abs() < 1e-6);
 
     let s = sorm(&ls, &map, &f, &SormSettings::default()).unwrap();
@@ -55,7 +67,11 @@ fn sorm_formulas_agree_with_the_exact_probability_and_monte_carlo() {
     assert!((exact - 8.7877e-4).abs() < 2e-8, "reference integral {exact}");
     let err = |p: f64| (p - exact).abs() / exact;
     assert!(err(s.pf_breitung) < 0.06, "Breitung rel. error {:.3}", err(s.pf_breitung));
-    assert!(err(s.pf_hohenbichler_rackwitz) < 0.03, "Hohenbichler-Rackwitz rel. error {:.3}", err(s.pf_hohenbichler_rackwitz));
+    assert!(
+        err(s.pf_hohenbichler_rackwitz) < 0.03,
+        "Hohenbichler-Rackwitz rel. error {:.3}",
+        err(s.pf_hohenbichler_rackwitz)
+    );
     assert!(err(s.pf_tvedt) < 0.01, "Tvedt rel. error {:.4}", err(s.pf_tvedt));
     // the three-term formula is the most accurate, and every SORM variant beats FORM (rel. error 54 %)
     assert!(err(s.pf_tvedt) < err(s.pf_hohenbichler_rackwitz) && err(s.pf_hohenbichler_rackwitz) < err(s.pf_breitung));
@@ -66,7 +82,10 @@ fn sorm_formulas_agree_with_the_exact_probability_and_monte_carlo() {
     let se = (exact / 400_000.0).sqrt();
     assert!((mc.pf - s.pf_tvedt).abs() < 4.0 * se, "MC {} vs Tvedt {} (se {se})", mc.pf, s.pf_tvedt);
     assert!(mc.ci95[0] < exact * 1.2 && mc.ci95[1] > exact * 0.8, "CI {:?}", mc.ci95);
-    assert!((mc.pf - f.pf).abs() > 4.0 * se, "FORM must differ from the MC probability by more than the sampling error");
+    assert!(
+        (mc.pf - f.pf).abs() > 4.0 * se,
+        "FORM must differ from the MC probability by more than the sampling error"
+    );
 }
 
 #[test]

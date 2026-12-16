@@ -53,10 +53,19 @@ fn nozzle_start_up_from_rest_conserves_mass() {
     let d_ch = ch.last().unwrap() - ch[0];
     // the N2 fill of the nozzle (2D axisymmetric volume of the bell at 1 atm, 300 K) leaves through the exit
     assert!(held[0] > 0.015 && held[0] < 0.022, "initial N2 in the nozzle {} kg", held[0]);
-    assert!(m_out > injected, "exit mass {m_out} kg must exceed the propellant injected {injected} kg (the fill leaves too)");
+    assert!(
+        m_out > injected,
+        "exit mass {m_out} kg must exceed the propellant injected {injected} kg (the fill leaves too)"
+    );
 
     let nozzle_balance = (m_in - d_noz - m_out) / injected;
-    assert!(nozzle_balance.abs() < 1e-3, "nozzle: ∫inlet {m_in} − Δheld {d_noz} − ∫exit {m_out} kg = {nozzle_balance} of the injected mass");
+    assert!(
+        nozzle_balance.abs() < 1e-3,
+        "nozzle: ∫inlet {m_in} − Δheld {d_noz} − ∫exit {m_out} kg = {nozzle_balance} of the injected mass"
+    );
     let network_balance = (injected - d_ch - d_noz - m_out) / injected;
-    assert!(network_balance.abs() < 1e-2, "network: injected {injected} kg vs Δchamber {d_ch} + Δnozzle {d_noz} + ∫exit {m_out} kg ({network_balance})");
+    assert!(
+        network_balance.abs() < 1e-2,
+        "network: injected {injected} kg vs Δchamber {d_ch} + Δnozzle {d_noz} + ∫exit {m_out} kg ({network_balance})"
+    );
 }

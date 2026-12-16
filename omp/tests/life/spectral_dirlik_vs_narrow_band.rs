@@ -59,7 +59,9 @@ fn dirlik_density_is_normalized_and_moment_matches_quadrature() {
 fn dirlik_approaches_narrow_band_for_a_narrow_psd() {
     let k = 1.0 / 0.09;
     let (kc, t) = (1.0e30, 10.0);
-    for (bw, expect, tol) in [(0.05, 0.998959, 5e-4), (0.1, 0.995973, 5e-4), (0.2, 0.985816, 1e-3), (0.4, 0.962270, 2e-3)] {
+    for (bw, expect, tol) in
+        [(0.05, 0.998959, 5e-4), (0.1, 0.995973, 5e-4), (0.2, 0.985816, 1e-3), (0.4, 0.962270, 2e-3)]
+    {
         let m = flat_psd(100.0 * (1.0 - bw / 2.0), 100.0 * (1.0 + bw / 2.0), 20001, 1e6);
         let r = damage_dirlik(&m, k, kc, t) / damage_narrow_band(&m, k, kc, t);
         assert!((r - expect).abs() < tol, "bandwidth {bw}: Dirlik/NB = {r}, expected {expect}");
@@ -83,7 +85,8 @@ fn wide_band_damage_is_below_narrow_band() {
     // Dirlik / NB = 0.8080 (k = 3) and 0.7516 (k = 5); Tovo-Benasciutti / NB = 0.8121 (k = 3) and 0.7066 (k = 5)
     let m = flat_psd(20.0, 2000.0, 40001, 1e6);
     assert!((m.alpha2() - 0.7491).abs() < 2e-3);
-    let ratio = |f: fn(&Moments, f64, f64, f64) -> f64, k: f64| f(&m, k, 1e20, 1.0) / damage_narrow_band(&m, k, 1e20, 1.0);
+    let ratio =
+        |f: fn(&Moments, f64, f64, f64) -> f64, k: f64| f(&m, k, 1e20, 1.0) / damage_narrow_band(&m, k, 1e20, 1.0);
     assert!((ratio(damage_dirlik, 3.0) - 0.8080).abs() < 2e-3, "{}", ratio(damage_dirlik, 3.0));
     assert!((ratio(damage_dirlik, 5.0) - 0.7516).abs() < 2e-3, "{}", ratio(damage_dirlik, 5.0));
     assert!((ratio(damage_tovo_benasciutti, 3.0) - 0.8121).abs() < 2e-3, "{}", ratio(damage_tovo_benasciutti, 3.0));

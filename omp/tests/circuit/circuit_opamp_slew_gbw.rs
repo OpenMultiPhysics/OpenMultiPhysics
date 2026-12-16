@@ -53,10 +53,7 @@ fn opamp_gain_gbw_and_slew_rate() {
     let gain_exact = -(rf / ri) / (1.0 + (1.0 + rf / ri) / a0);
     for (&x, &y) in c_vout.x.iter().zip(&c_vout.y) {
         let exact = gain_exact * x;
-        assert!(
-            (y - exact).abs() < 1e-3,
-            "DcSweep Vin={x}: Vout={y:.6} V vs {exact:.6} V"
-        );
+        assert!((y - exact).abs() < 1e-3, "DcSweep Vin={x}: Vout={y:.6} V vs {exact:.6} V");
     }
 
     // 1b. AC Frequency sweep: check gain at f = f_{-3dB} = 1.0 MHz equals |G_dc| / sqrt(2)
@@ -68,11 +65,8 @@ fn opamp_gain_gbw_and_slew_rate() {
     pf.study.n_freq = 2;
     pf.study.freq_log = true;
     let rf_res = run(&pf, 0);
-    let vout_ac = rf_res
-        .spectra
-        .iter()
-        .find(|s| s.comp == "U1" && s.name == "vout amplitude")
-        .expect("U1 vout AC amplitude");
+    let vout_ac =
+        rf_res.spectra.iter().find(|s| s.comp == "U1" && s.name == "vout amplitude").expect("U1 vout AC amplitude");
     let g_dc = vout_ac.data[0];
     let g_3db = vout_ac.data[1];
     assert!(rel(g_dc, rf / ri) < 1e-3, "Low-freq AC gain={g_dc} vs {}", rf / ri);
@@ -131,8 +125,5 @@ fn opamp_gain_gbw_and_slew_rate() {
     let i0 = index_at_time(&rs.time, 0.08e-6);
     let i1 = index_at_time(&rs.time, 0.30e-6);
     let slope = (vo[i1] - vo[i0]) / (rs.time[i1] - rs.time[i0]);
-    assert!(
-        rel(slope, sr) < 0.02,
-        "Op-amp slew rate dVout/dt = {slope:.4e} V/s vs SR = {sr:.4e} V/s"
-    );
+    assert!(rel(slope, sr) < 0.02, "Op-amp slew rate dVout/dt = {slope:.4e} V/s vs SR = {sr:.4e} V/s");
 }

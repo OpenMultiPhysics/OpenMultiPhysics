@@ -10,7 +10,13 @@ const JF: f64 = 1e-3;
 const JB: f64 = 0.1;
 
 fn free_body(b: &mut B) -> u32 {
-    let id = b.add("body", "Frame", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(JB, JB, JB))]);
+    let id = b.add(
+        "body",
+        "Frame",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(JB, JB, JB))],
+    );
     b.set_geom(id, box_asset("Frame", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     id
 }
@@ -30,7 +36,19 @@ fn housing_reaction_conserves_angular_momentum() {
     let frame = free_body(&mut b);
     let v = b.add("el_vsource", "Battery", 0.0, 100.0, &[("dc", n(12.0))]);
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 100.0, 100.0, &[("preset", ch("Custom")), ("ra", n(1.0)), ("la", n(1e-3)), ("k", n(0.05)), ("housing_axis", v3(0.0, 0.0, 1.0))]);
+    let m = b.add(
+        "el_dc_motor",
+        "Motor",
+        100.0,
+        100.0,
+        &[
+            ("preset", ch("Custom")),
+            ("ra", n(1.0)),
+            ("la", n(1e-3)),
+            ("k", n(0.05)),
+            ("housing_axis", v3(0.0, 0.0, 1.0)),
+        ],
+    );
     let sh = b.add("shaft", "Flywheel", 200.0, 100.0, &[("inertia", n(JF))]);
     b.con(v, "p", m, "p");
     b.con(m, "n", g, "p");

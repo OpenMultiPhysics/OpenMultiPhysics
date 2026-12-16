@@ -37,14 +37,9 @@ fn pmsm_linear_lut_matches_constant_parameters() {
     let iq_grid = vec![-15.0, -7.5, 0.0, 7.5, 15.0];
     let angles_rad = vec![0.0];
 
-    let psi_d: Vec<Vec<Vec<f64>>> = id_grid
-        .iter()
-        .map(|&id| iq_grid.iter().map(|_| vec![psif + ld * id]).collect())
-        .collect();
-    let psi_q: Vec<Vec<Vec<f64>>> = id_grid
-        .iter()
-        .map(|_| iq_grid.iter().map(|&iq| vec![lq * iq]).collect())
-        .collect();
+    let psi_d: Vec<Vec<Vec<f64>>> =
+        id_grid.iter().map(|&id| iq_grid.iter().map(|_| vec![psif + ld * id]).collect()).collect();
+    let psi_q: Vec<Vec<Vec<f64>>> = id_grid.iter().map(|_| iq_grid.iter().map(|&iq| vec![lq * iq]).collect()).collect();
     let torque: Vec<Vec<Vec<f64>>> = id_grid
         .iter()
         .map(|&id| {
@@ -78,12 +73,7 @@ fn pmsm_linear_lut_matches_constant_parameters() {
 
     let p_const = demo_id("el_pmsm_torque_flywheel");
     let mut p_lut = p_const.clone();
-    let motor_id = p_lut
-        .components
-        .iter()
-        .find(|c| c.name == "Motor")
-        .expect("Motor component")
-        .id;
+    let motor_id = p_lut.components.iter().find(|c| c.name == "Motor").expect("Motor component").id;
     p_lut.set(motor_id, "machine_lut", Value::Text(lut_json));
 
     let r_const = run(&p_const, 0);
@@ -101,16 +91,9 @@ fn pmsm_linear_lut_matches_constant_parameters() {
         let b = channel(&r_lut, "Motor", name);
         assert_eq!(a.len(), b.len(), "channel {name} sample count mismatch");
         let peak = a.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())).max(1e-12);
-        let max_abs = a
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0_f64, f64::max);
+        let max_abs = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0_f64, f64::max);
         let max_rel = max_abs / peak;
-        assert!(
-            max_rel < 1e-3,
-            "Motor | {name}: max_abs={max_abs:.3e}, peak={peak:.3e}, rel={max_rel:.3e} >= 1e-3"
-        );
+        assert!(max_rel < 1e-3, "Motor | {name}: max_abs={max_abs:.3e}, peak={peak:.3e}, rel={max_rel:.3e} >= 1e-3");
     }
 
     // Verify mapped flux-linkage channels match linear relations everywhere
@@ -121,16 +104,8 @@ fn pmsm_linear_lut_matches_constant_parameters() {
     for k in 0..id_ch.len() {
         let pd_ref = psif + ld * id_ch[k];
         let pq_ref = lq * iq_ch[k];
-        assert!(
-            (pd_ch[k] - pd_ref).abs() < 1e-6,
-            "frame {k}: psi_d={} vs {pd_ref}",
-            pd_ch[k]
-        );
-        assert!(
-            (pq_ch[k] - pq_ref).abs() < 1e-6,
-            "frame {k}: psi_q={} vs {pq_ref}",
-            pq_ch[k]
-        );
+        assert!((pd_ch[k] - pd_ref).abs() < 1e-6, "frame {k}: psi_d={} vs {pd_ref}", pd_ch[k]);
+        assert!((pq_ch[k] - pq_ref).abs() < 1e-6, "frame {k}: psi_q={} vs {pq_ref}", pq_ch[k]);
     }
 }
 
@@ -152,22 +127,14 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
             iq_grid
                 .iter()
                 .map(|&iq| {
-                    let pd = psif + ld * i_sat * (id / i_sat).tanh()
-                        - k_cross * (iq * iq) / (i_sat * i_sat + iq * iq);
+                    let pd = psif + ld * i_sat * (id / i_sat).tanh() - k_cross * (iq * iq) / (i_sat * i_sat + iq * iq);
                     vec![pd]
                 })
                 .collect()
         })
         .collect();
-    let psi_q: Vec<Vec<Vec<f64>>> = id_grid
-        .iter()
-        .map(|_| {
-            iq_grid
-                .iter()
-                .map(|&iq| vec![lq * i_sat * (iq / i_sat).tanh()])
-                .collect()
-        })
-        .collect();
+    let psi_q: Vec<Vec<Vec<f64>>> =
+        id_grid.iter().map(|_| iq_grid.iter().map(|&iq| vec![lq * i_sat * (iq / i_sat).tanh()]).collect()).collect();
     let torque: Vec<Vec<Vec<f64>>> = id_grid
         .iter()
         .enumerate()
@@ -180,33 +147,12 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
         })
         .collect();
 
-    let stator_core_loss_w: Vec<Vec<f64>> = id_grid
-        .iter()
-        .map(|&id| {
-            iq_grid
-                .iter()
-                .map(|&iq| p_core0 + 0.4 * (id * id + iq * iq))
-                .collect()
-        })
-        .collect();
-    let rotor_loss_w: Vec<Vec<f64>> = id_grid
-        .iter()
-        .map(|&id| {
-            iq_grid
-                .iter()
-                .map(|&iq| p_rot0 + 0.15 * (id * id + iq * iq))
-                .collect()
-        })
-        .collect();
-    let winding_ac_loss_w: Vec<Vec<f64>> = id_grid
-        .iter()
-        .map(|&id| {
-            iq_grid
-                .iter()
-                .map(|&iq| p_ac0 + 0.35 * (id * id + iq * iq))
-                .collect()
-        })
-        .collect();
+    let stator_core_loss_w: Vec<Vec<f64>> =
+        id_grid.iter().map(|&id| iq_grid.iter().map(|&iq| p_core0 + 0.4 * (id * id + iq * iq)).collect()).collect();
+    let rotor_loss_w: Vec<Vec<f64>> =
+        id_grid.iter().map(|&id| iq_grid.iter().map(|&iq| p_rot0 + 0.15 * (id * id + iq * iq)).collect()).collect();
+    let winding_ac_loss_w: Vec<Vec<f64>> =
+        id_grid.iter().map(|&id| iq_grid.iter().map(|&iq| p_ac0 + 0.35 * (id * id + iq * iq)).collect()).collect();
 
     let lut = MachineLut {
         domain: "analytic_saturating_pmsm".into(),
@@ -233,16 +179,7 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     p.set(
         foc_id,
         "ref",
-        f(FnSpec::Table {
-            pts: vec![
-                [0.0, 0.0],
-                [0.01, 0.0],
-                [0.0101, 12.0],
-                [0.3, 12.0],
-                [0.3001, 0.0],
-                [0.5, 0.0],
-            ],
-        }),
+        f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.01, 0.0], [0.0101, 12.0], [0.3, 12.0], [0.3001, 0.0], [0.5, 0.0]] }),
     );
     p.set(motor_id, "machine_lut", Value::Text(lut_json));
     p.set(motor_id, "alpha_r", n(0.0039));
@@ -281,22 +218,14 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     // 2. Component loss additivity at every frame
     for k in 0..p_tot.len() {
         let sum = p_cu[k] + p_core[k] + p_rot[k] + p_ac[k];
-        assert!(
-            (p_tot[k] - sum).abs() < 1e-9,
-            "frame {k}: total loss {} != sum {sum}",
-            p_tot[k]
-        );
+        assert!((p_tot[k] - sum).abs() < 1e-9, "frame {k}: total loss {} != sum {sum}", p_tot[k]);
     }
 
     // 3. Magnetic saturation under load (t = 0.2 s): psi_q noticeably below linear L_q * iq
     let k_load = index_at_time(&r.time, 0.2);
     assert!(iq[k_load] > 4.0, "expected load iq > 4 A, got {}", iq[k_load]);
     let pq_linear = lq * iq[k_load];
-    assert!(
-        pq[k_load] < 0.90 * pq_linear,
-        "expected saturated psi_q={} < 0.90 * L_q*iq={pq_linear}",
-        pq[k_load]
-    );
+    assert!(pq[k_load] < 0.90 * pq_linear, "expected saturated psi_q={} < 0.90 * L_q*iq={pq_linear}", pq[k_load]);
     let samp_load = lut.eval(id[k_load], iq[k_load], 0.0);
     assert!(
         (pd[k_load] - samp_load.psi[0]).abs() < 1e-6,
@@ -334,12 +263,8 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     );
 
     // 5. Adiabatic thermal energy balance: C_th * (T_end - T_0) = integral P_total dt
-    let e_trap: f64 = r
-        .time
-        .windows(2)
-        .zip(p_tot.windows(2))
-        .map(|(tw, pw)| 0.5 * (pw[0] + pw[1]) * (tw[1] - tw[0]))
-        .sum();
+    let e_trap: f64 =
+        r.time.windows(2).zip(p_tot.windows(2)).map(|(tw, pw)| 0.5 * (pw[0] + pw[1]) * (tw[1] - tw[0])).sum();
     let e_mass = c_th * (temp.last().unwrap() - temp[0]);
     assert!(e_mass > 50.0, "expected substantial thermal energy rise, got {e_mass} J");
     // Trapezoidal quadrature over out_dt = 2 ms across the 0.1 ms torque step edges contributes ~0.15% error

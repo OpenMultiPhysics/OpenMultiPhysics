@@ -11,14 +11,21 @@ fn coupled_dc_motor_gearbox_time_constant() {
     let mut b = B::new("gear drive", "");
     let src = b.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(v))]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k))]);
+    let m =
+        b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k))]);
     let s1 = b.add("shaft", "MotorShaft", 0.0, 0.0, &[("inertia", n(j1))]);
     let gear = b.add("gear", "Gear", 0.0, 0.0, &[("ratio", n(1.0 / nr))]);
     let s2 = b.add("shaft", "LoadShaft", 0.0, 0.0, &[("inertia", n(j2))]);
     // viscous load: a second DC machine as eddy-current brake into a resistor, b = k2²/(R2 + R_L)
     let (k2, r2, rl): (f64, f64, f64) = (0.5, 0.5, 4.5);
     assert!((k2 * k2 / (r2 + rl) - bl).abs() < 1e-12);
-    let brake = b.add("el_dc_motor", "Brake", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(r2)), ("la", n(1e-5)), ("k", n(k2))]);
+    let brake = b.add(
+        "el_dc_motor",
+        "Brake",
+        0.0,
+        0.0,
+        &[("preset", ch("Custom")), ("ra", n(r2)), ("la", n(1e-5)), ("k", n(k2))],
+    );
     let rload = b.add("el_resistor", "RL", 0.0, 0.0, &[("r", n(rl))]);
     b.con(src, "p", m, "p");
     b.con(src, "n", g, "p");

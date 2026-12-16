@@ -38,10 +38,25 @@ fn hht_and_newmark_follow_the_cardan_law() {
             n_checked += 1;
         }
         assert!(n_checked > 150, "{integrator:?}: only {n_checked} samples after the start-up");
-        assert!(worst < 2e-4, "{integrator:?}: output speed deviates from the Cardan law by {worst:.2e} rad/s (mean speed {w_mean:.3})");
+        assert!(
+            worst < 2e-4,
+            "{integrator:?}: output speed deviates from the Cardan law by {worst:.2e} rad/s (mean speed {w_mean:.3})"
+        );
         // the swing of the output speed is the closed-form pair of extremes
-        let (lo, hi) = w.iter().zip(&r.time).filter(|(_, t)| **t >= 0.2).fold((f64::MAX, f64::MIN), |a, (v, _)| (a.0.min(*v), a.1.max(*v)));
-        assert!((lo - w_in * beta.cos()).abs() < 2e-4, "{integrator:?}: slowest output speed {lo:.5} vs pi cos(beta) = {:.5}", w_in * beta.cos());
-        assert!((hi - w_in / beta.cos()).abs() < 2e-4, "{integrator:?}: fastest output speed {hi:.5} vs pi / cos(beta) = {:.5}", w_in / beta.cos());
+        let (lo, hi) = w
+            .iter()
+            .zip(&r.time)
+            .filter(|(_, t)| **t >= 0.2)
+            .fold((f64::MAX, f64::MIN), |a, (v, _)| (a.0.min(*v), a.1.max(*v)));
+        assert!(
+            (lo - w_in * beta.cos()).abs() < 2e-4,
+            "{integrator:?}: slowest output speed {lo:.5} vs pi cos(beta) = {:.5}",
+            w_in * beta.cos()
+        );
+        assert!(
+            (hi - w_in / beta.cos()).abs() < 2e-4,
+            "{integrator:?}: fastest output speed {hi:.5} vs pi / cos(beta) = {:.5}",
+            w_in / beta.cos()
+        );
     }
 }

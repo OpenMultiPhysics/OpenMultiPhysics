@@ -14,41 +14,21 @@ use num_complex::Complex64 as C64;
 use std::sync::Arc;
 use wbm::geom::{FaceGeom, V3};
 use wbm::model::{Bc, Dim, Face, Fluid, Model, Source, SourceKind, Subdomain};
-use wbm::solver::{solve, solve_with_adjoint, spl, Settings};
+use wbm::solver::{Settings, solve, solve_with_adjoint, spl};
 
 fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);
     let err = (got - expected).abs() / denom;
-    assert!(
-        err < tol,
-        "{label}: adjoint = {got:.10e}, FD = {expected:.10e}, rel_err = {err:.3e} >= {tol:.1e}"
-    );
+    assert!(err < tol, "{label}: adjoint = {got:.10e}, FD = {expected:.10e}, rel_err = {err:.3e} >= {tol:.1e}");
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_cavity(
-    vn: C64,
-    yn: C64,
-    p_top: C64,
-    src_q: C64,
-) -> Arc<wbm::model::Prepared> {
+fn build_cavity(vn: C64, yn: C64, p_top: C64, src_q: C64) -> Arc<wbm::model::Prepared> {
     let faces = vec![
-        Face {
-            geom: FaceGeom::Segment { a: [0.0, 0.0], b: [1.0, 0.0] },
-            bc: Bc::Velocity { vn },
-        },
-        Face {
-            geom: FaceGeom::Segment { a: [1.0, 0.0], b: [1.0, 0.6] },
-            bc: Bc::Impedance { z: 1.0 / yn },
-        },
-        Face {
-            geom: FaceGeom::Segment { a: [1.0, 0.6], b: [0.0, 0.6] },
-            bc: Bc::Pressure { p: p_top },
-        },
-        Face {
-            geom: FaceGeom::Segment { a: [0.0, 0.6], b: [0.0, 0.0] },
-            bc: Bc::Rigid,
-        },
+        Face { geom: FaceGeom::Segment { a: [0.0, 0.0], b: [1.0, 0.0] }, bc: Bc::Velocity { vn } },
+        Face { geom: FaceGeom::Segment { a: [1.0, 0.0], b: [1.0, 0.6] }, bc: Bc::Impedance { z: 1.0 / yn } },
+        Face { geom: FaceGeom::Segment { a: [1.0, 0.6], b: [0.0, 0.6] }, bc: Bc::Pressure { p: p_top } },
+        Face { geom: FaceGeom::Segment { a: [0.0, 0.6], b: [0.0, 0.0] }, bc: Bc::Rigid },
     ];
     let model = Model {
         name: "wbm_2d_adjoint_cavity".into(),
@@ -60,11 +40,7 @@ fn build_cavity(
         exteriors: vec![],
         baffle: None,
         fe: None,
-        sources: vec![Source {
-            pos: [0.35, 0.25, 0.0],
-            strength: src_q,
-            kind: SourceKind::VolumeVelocity,
-        }],
+        sources: vec![Source { pos: [0.35, 0.25, 0.0], strength: src_q, kind: SourceKind::VolumeVelocity }],
         incident: None,
         probes: vec![],
         analytic: None,

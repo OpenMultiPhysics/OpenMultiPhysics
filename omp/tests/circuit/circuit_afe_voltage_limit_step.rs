@@ -24,19 +24,48 @@ fn afe_reference_step_saturates_without_tail() {
     let e = 480.0 * 2f64.sqrt() / 3f64.sqrt();
     let mut grid = vec![];
     for (k, (ph, deg)) in [("A", 0.0), ("B", -120.0), ("C", 120.0)].into_iter().enumerate() {
-        grid.push(b.add("el_vsource", &format!("Grid{ph}"), 600.0, 100.0 * k as f32, &[("wave", ch("Sine")), ("amp", n(e)), ("freq", n(60.0)), ("phase", n(deg))]));
+        grid.push(b.add(
+            "el_vsource",
+            &format!("Grid{ph}"),
+            600.0,
+            100.0 * k as f32,
+            &[("wave", ch("Sine")), ("amp", n(e)), ("freq", n(60.0)), ("phase", n(deg))],
+        ));
     }
     b.con(grid[0], "n", grid[1], "n");
     b.con(grid[1], "n", grid[2], "n");
     let sw = ch("Switching (PWM, power devices)");
-    let inv = b.add("el_inverter3", "AFE", 300.0, 100.0, &[("model", sw), ("device", ch("Ideal switch")), ("r_on", n(1e-3)), ("fsw", n(10e3)), ("dead", n(0.0)), ("vdc_nom", n(850.0)), ("thermal", Value::Bool(false))]);
+    let inv = b.add(
+        "el_inverter3",
+        "AFE",
+        300.0,
+        100.0,
+        &[
+            ("model", sw),
+            ("device", ch("Ideal switch")),
+            ("r_on", n(1e-3)),
+            ("fsw", n(10e3)),
+            ("dead", n(0.0)),
+            ("vdc_nom", n(850.0)),
+            ("thermal", Value::Bool(false)),
+        ],
+    );
     let reference = FnSpec::Table { pts: vec![[0.0, 850.0], [0.04, 850.0], [0.040001, 740.0], [1.0, 740.0]] };
     let ctl = b.add(
         "el_afe_ctrl",
         "AFE_Ctrl",
         100.0,
         100.0,
-        &[("ref", f(reference)), ("l", n(1e-3)), ("r", n(0.01)), ("c_dc", n(2e-3)), ("f_grid", n(60.0)), ("alpha_c", n(400.0)), ("alpha_v", n(40.0)), ("i_max", n(130.0))],
+        &[
+            ("ref", f(reference)),
+            ("l", n(1e-3)),
+            ("r", n(0.01)),
+            ("c_dc", n(2e-3)),
+            ("f_grid", n(60.0)),
+            ("alpha_c", n(400.0)),
+            ("alpha_v", n(40.0)),
+            ("i_max", n(130.0)),
+        ],
     );
     let cdc = b.add("el_capacitor", "Cdc", 300.0, 300.0, &[("c", n(2e-3)), ("ic", n(850.0))]);
     let load = b.add("el_resistor", "Load", 400.0, 300.0, &[("r", n(36.0))]);

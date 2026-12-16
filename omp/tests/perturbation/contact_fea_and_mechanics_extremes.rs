@@ -45,40 +45,17 @@ fn frictionless_coulomb_contact_matches_frictionless() {
         rel(n_coul0, 4000.0) < 1.0e-3 && rel(n_coul0, n_fricl) < 1.0e-4,
         "solid_sliding mu=0: N = {n_coul0:.4} N vs Frictionless {n_fricl:.4} N (exact 4000 N)"
     );
-    assert!(
-        t_coul0.abs() < 1.0e-6,
-        "solid_sliding mu=0: tangential force T = {t_coul0:.3e} N must vanish"
-    );
-    assert!(
-        q_coul0.abs() < 1.0e-6,
-        "solid_sliding mu=0: frictional power Q = {q_coul0:.3e} W must vanish"
-    );
+    assert!(t_coul0.abs() < 1.0e-6, "solid_sliding mu=0: tangential force T = {t_coul0:.3e} N must vanish");
+    assert!(q_coul0.abs() < 1.0e-6, "solid_sliding mu=0: frictional power Q = {q_coul0:.3e} W must vanish");
 
     // Compare contact pressure profiles point-by-point.
-    let cp_coul = r_coul0
-        .curves
-        .iter()
-        .find(|c| c.name == "contact pressure")
-        .expect("contact pressure curve in Coulomb mu=0");
-    let cp_fricl = r_fricl
-        .curves
-        .iter()
-        .find(|c| c.name == "contact pressure")
-        .expect("contact pressure curve in Frictionless");
+    let cp_coul =
+        r_coul0.curves.iter().find(|c| c.name == "contact pressure").expect("contact pressure curve in Coulomb mu=0");
+    let cp_fricl =
+        r_fricl.curves.iter().find(|c| c.name == "contact pressure").expect("contact pressure curve in Frictionless");
     assert_eq!(cp_coul.y.len(), cp_fricl.y.len());
-    let p_scale = cp_fricl
-        .y
-        .iter()
-        .copied()
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let max_dp = cp_coul
-        .y
-        .iter()
-        .zip(&cp_fricl.y)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
+    let p_scale = cp_fricl.y.iter().copied().map(f64::abs).fold(0.0_f64, f64::max).max(1.0);
+    let max_dp = cp_coul.y.iter().zip(&cp_fricl.y).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
     assert!(
         max_dp / p_scale < 1.0e-4,
         "solid_sliding mu=0 vs Frictionless: contact pressure max rel diff {:.3e} >= 1e-4",
@@ -158,10 +135,7 @@ fn near_incompressible_and_stiffness_contrast_fea() {
         // Exact 1D conduction: T_hot = 300 + q * L / (200 * factor) = 300 + 100 / factor.
         let t_hot = last(&r, "Slab", "hot temperature mean");
         let t_exact = 300.0 + 100.0 / factor;
-        assert!(
-            rel(t_hot, t_exact) < 1.0e-3,
-            "{label}: hot temperature {t_hot:.4} K vs exact {t_exact:.4} K"
-        );
+        assert!(rel(t_hot, t_exact) < 1.0e-3, "{label}: hot temperature {t_hot:.4} K vs exact {t_exact:.4} K");
     }
 }
 
@@ -170,12 +144,7 @@ fn near_incompressible_and_stiffness_contrast_fea() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn concentric_clearance_joint_vi_solvers() {
-    for solver in [
-        LinearSolver::Psor,
-        LinearSolver::Apgd,
-        LinearSolver::BarzilaiBorwein,
-        LinearSolver::Admm,
-    ] {
+    for solver in [LinearSolver::Psor, LinearSolver::Apgd, LinearSolver::BarzilaiBorwein, LinearSolver::Admm] {
         let mut p = demo_id("clearance_pin_apgd");
         p.study.solver = Some(solver);
         p.study.solver_qr = false;
@@ -186,10 +155,7 @@ fn concentric_clearance_joint_vi_solvers() {
         assert_audit_pass(&label, &p, &r);
 
         let z_end = last(&r, "Rod", "position z");
-        assert!(
-            (z_end - (-0.502)).abs() < 1.0e-3,
-            "{label}: final Rod z = {z_end:.6} m vs expected -0.502 m"
-        );
+        assert!((z_end - (-0.502)).abs() < 1.0e-3, "{label}: final Rod z = {z_end:.6} m vs expected -0.502 m");
     }
 }
 
@@ -252,10 +218,7 @@ fn high_friction_contact_and_peridynamics_stability() {
 
         let vz = channel(&r, "Sphere", "velocity z");
         let vz_max = vz.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            vz_max > 0.5,
-            "peri_elastic/EulerImplicit_Ex2: Sphere did not rebound (max vz = {vz_max:.3} m/s)"
-        );
+        assert!(vz_max > 0.5, "peri_elastic/EulerImplicit_Ex2: Sphere did not rebound (max vz = {vz_max:.3} m/s)");
     }
 
     // 4. peri_implicit under 2x scaled bond stiffness (E = 900 MPa): implicit compliant bonds

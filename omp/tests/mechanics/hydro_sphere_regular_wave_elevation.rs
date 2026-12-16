@@ -8,7 +8,9 @@ use crate::common::*;
 #[test]
 fn sphere_in_regular_waves_follows_the_wave_period() {
     if !omp::chrono::tdpf_available() {
-        eprintln!("skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)");
+        eprintln!(
+            "skipped: Chrono was built without Chrono::FSI-TDPF (reconfigure Chrono with -DCH_ENABLE_MODULE_FSI=ON -DCH_ENABLE_MODULE_FSI_TDPF=ON)"
+        );
         return;
     }
     let p = demo_id("hydro_sphere_regular_waves");

@@ -7,9 +7,33 @@ use crate::common::*;
 #[test]
 fn closed_system_conserves_mass_species_and_energy() {
     let mut b = B::new("mixing", "");
-    let v1 = b.add("gas_volume", "V1", 0.0, 0.0, &[("v", n(1e-3)), ("p0", n(1e6)), ("T0", n(300.0)), ("comp", ch("Mole fractions")), ("x", Value::Text("N2".into()))]);
+    let v1 = b.add(
+        "gas_volume",
+        "V1",
+        0.0,
+        0.0,
+        &[
+            ("v", n(1e-3)),
+            ("p0", n(1e6)),
+            ("T0", n(300.0)),
+            ("comp", ch("Mole fractions")),
+            ("x", Value::Text("N2".into())),
+        ],
+    );
     let ori = b.add("gas_orifice", "Orifice", 200.0, 0.0, &[("d", n(0.003)), ("cd", n(0.7))]);
-    let v2 = b.add("gas_volume", "V2", 400.0, 0.0, &[("v", n(2e-3)), ("p0", n(1e5)), ("T0", n(600.0)), ("comp", ch("Mole fractions")), ("x", Value::Text("CO2".into()))]);
+    let v2 = b.add(
+        "gas_volume",
+        "V2",
+        400.0,
+        0.0,
+        &[
+            ("v", n(2e-3)),
+            ("p0", n(1e5)),
+            ("T0", n(600.0)),
+            ("comp", ch("Mole fractions")),
+            ("x", Value::Text("CO2".into())),
+        ],
+    );
     b.con(v1, "a", ori, "a");
     b.con(ori, "b", v2, "a");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text("N2, CO2".into()))]);

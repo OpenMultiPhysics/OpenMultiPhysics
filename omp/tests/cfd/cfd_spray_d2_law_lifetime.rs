@@ -14,7 +14,17 @@
 use omp::cfd::spray::*;
 
 fn cfg(evaporation: Evaporation, gas: Gas, t_end: f64) -> SprayConfig {
-    SprayConfig { liquid: Liquid::water(), gas, evaporation, drag: true, gravity: [0.0; 3], dt_max: 0.05, cfl: 0.5, t_end, d_min: 0.0 }
+    SprayConfig {
+        liquid: Liquid::water(),
+        gas,
+        evaporation,
+        drag: true,
+        gravity: [0.0; 3],
+        dt_max: 0.05,
+        cfl: 0.5,
+        t_end,
+        d_min: 0.0,
+    }
 }
 
 fn quiescent() -> FrozenField {
@@ -50,8 +60,17 @@ fn spray_d2_law_lifetime_and_wet_bulb() {
     // saturated air: B_M = 0
     // (saturated or supersaturated: Y_∞ above the surface value Y_s = 0.02576)
     let sat = Gas { y_inf: 0.03, ..gas };
-    assert!(spalding_bm(&liq, &sat, 300.0) < 0.0 && d2_law_constant(&liq, &sat, 300.0) == 0.0, "K in saturated air {}", d2_law_constant(&liq, &sat, 300.0));
-    let res = simulate(&field, &cfg(Evaporation::Isothermal(300.0), sat, 1.0), vec![Droplet::new([0.0; 3], [0.0; 3], d0, 300.0, 1.0)], vec![]);
+    assert!(
+        spalding_bm(&liq, &sat, 300.0) < 0.0 && d2_law_constant(&liq, &sat, 300.0) == 0.0,
+        "K in saturated air {}",
+        d2_law_constant(&liq, &sat, 300.0)
+    );
+    let res = simulate(
+        &field,
+        &cfg(Evaporation::Isothermal(300.0), sat, 1.0),
+        vec![Droplet::new([0.0; 3], [0.0; 3], d0, 300.0, 1.0)],
+        vec![],
+    );
     assert_eq!(res.droplets[0].fate, Fate::Airborne);
     assert!((res.droplets[0].d - d0).abs() < 1e-12 * d0, "diameter at saturation {}", res.droplets[0].d);
 

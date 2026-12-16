@@ -30,7 +30,15 @@ fn coffin_manson_and_norris_landzberg_life_ratios() {
     assert!(rel(sref.cycles(&NorrisLandzberg::SNPB, 165.0, 24.0, 398.15), 3000.0) < 1e-12);
     // use condition relative to the reference: (165/100)^1.9 (2/24)^(1/3) exp[1414 (1/348.15 - 1/398.15)]
     let n_use = sref.cycles(&NorrisLandzberg::SNPB, 100.0, 2.0, 348.15);
-    assert!(rel(n_use, 3000.0 * (165.0f64 / 100.0).powf(1.9) * (2.0f64 / 24.0).powf(1.0 / 3.0) * (1414.0f64 * (1.0 / 348.15 - 1.0 / 398.15)).exp()) < 1e-12);
+    assert!(
+        rel(
+            n_use,
+            3000.0
+                * (165.0f64 / 100.0).powf(1.9)
+                * (2.0f64 / 24.0).powf(1.0 / 3.0)
+                * (1414.0f64 * (1.0 / 348.15 - 1.0 / 398.15)).exp()
+        ) < 1e-12
+    );
 }
 
 #[test]

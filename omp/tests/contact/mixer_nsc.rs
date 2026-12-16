@@ -34,7 +34,19 @@ fn mixer_nsc() {
     // of them: the motor speed, or the object is pressed into the wall.)
     let paddle = bld.add("body", "Paddle", 600.0, 100.0, &mat(&[("pos", v3(0.0, 0.0, 0.35)), ("density", n(4000.0))]));
     bld.set_geom(paddle, box_asset("Paddle", [0.0; 3], [2.4, 0.2, 0.6], [0.0; 3]));
-    let m = bld.add("motor_rot", "Motor", 600.0, 200.0, &[("mode", ch("Speed")), ("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.35)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", f(FnSpec::Const { v: std::f64::consts::FRAC_PI_2 }))]);
+    let m = bld.add(
+        "motor_rot",
+        "Motor",
+        600.0,
+        200.0,
+        &[
+            ("mode", ch("Speed")),
+            ("loc_mode", ch("Absolute")),
+            ("pos", v3(0.0, 0.0, 0.35)),
+            ("axis", v3(0.0, 0.0, 1.0)),
+            ("fn", f(FnSpec::Const { v: std::f64::consts::FRAC_PI_2 })),
+        ],
+    );
     bld.con(m, "rotor", paddle, "frame");
     bld.con(m, "stator", gnd, "frame");
     let mut objs = vec![];
@@ -61,12 +73,17 @@ fn mixer_nsc() {
     // 3e-12, APGD 2e-12, Barzilai-Borwein 2e-10 rad/s). The bin walls overlap at the corners and are welded to
     // ground: bodies that cannot move do not collide with each other (before that was so, the wall-wall contacts
     // contradicted the welds, no solver could converge, and the paddle speed carried 0.06 rad/s rms of noise).
-    for (solver, tol) in [(omp::model::LinearSolver::Psor, 1e-6), (omp::model::LinearSolver::Apgd, 1e-6), (omp::model::LinearSolver::BarzilaiBorwein, 1e-6)] {
+    for (solver, tol) in [
+        (omp::model::LinearSolver::Psor, 1e-6),
+        (omp::model::LinearSolver::Apgd, 1e-6),
+        (omp::model::LinearSolver::BarzilaiBorwein, 1e-6),
+    ] {
         p.study.solver = Some(solver);
         let r = run(&p, 0);
         let w = channel(&r, "Paddle", "angular velocity z");
         // over the whole stirring phase (rms error), and at the end
-        let e: Vec<f64> = r.time.iter().zip(&w).filter(|(t, _)| **t > 0.5).map(|(_, w)| w - std::f64::consts::FRAC_PI_2).collect();
+        let e: Vec<f64> =
+            r.time.iter().zip(&w).filter(|(t, _)| **t > 0.5).map(|(_, w)| w - std::f64::consts::FRAC_PI_2).collect();
         let rms = (e.iter().map(|x| x * x).sum::<f64>() / e.len() as f64).sqrt();
         assert!(rms < tol, "{solver:?}: paddle speed rms error {rms} rad/s");
         assert!(e.last().unwrap().abs() < tol, "{solver:?}: paddle speed error {} rad/s at the end", e.last().unwrap());
@@ -76,7 +93,12 @@ fn mixer_nsc() {
         for o in &objs {
             let (x, y, z) = (channel(&r, o, "position x"), channel(&r, o, "position y"), channel(&r, o, "position z"));
             for k in 0..x.len() {
-                assert!(x[k].abs() < 1.82 && y[k].abs() < 1.82, "{solver:?}: {o} is pressed into a wall: ({}, {})", x[k], y[k]);
+                assert!(
+                    x[k].abs() < 1.82 && y[k].abs() < 1.82,
+                    "{solver:?}: {o} is pressed into a wall: ({}, {})",
+                    x[k],
+                    y[k]
+                );
                 assert!(z[k] > 0.17, "{solver:?}: {o} fell into the floor: z = {}", z[k]);
             }
         }

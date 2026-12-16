@@ -28,10 +28,17 @@ fn sdof(q: f64) -> Project {
     let gnd = b.add("ground", "Ground", 120.0, 420.0, &[]);
     let m1 = b.add("body", "Mass", 320.0, 260.0, &[("mass", n(M)), ("pos", v3(0.0, 0.0, 0.5))]);
     b.set_geom(m1, box_asset("Mass", [0.0; 3], [0.6, 0.4, 0.3], [0.0; 3]));
-    let k1 = b.add("tsda", "Mount", 220.0, 340.0, &[("pa", v3(0.0, 0.0, 0.35)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(c)), ("l0", n(0.35))]);
+    let k1 = b.add(
+        "tsda",
+        "Mount",
+        220.0,
+        340.0,
+        &[("pa", v3(0.0, 0.0, 0.35)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(c)), ("l0", n(0.35))],
+    );
     b.con(k1, "A", m1, "frame");
     b.con(k1, "B", gnd, "frame");
-    let g = b.add("prismatic", "Guide", 470.0, 300.0, &[("axis", v3(0.0, 0.0, 1.0)), ("loc_mode", ch("Relative to A"))]);
+    let g =
+        b.add("prismatic", "Guide", 470.0, 300.0, &[("axis", v3(0.0, 0.0, 1.0)), ("loc_mode", ch("Relative to A"))]);
     b.con(g, "A", m1, "frame");
     b.con(g, "B", gnd, "frame");
     let f = b.add("force", "Inertial load", 470.0, 400.0, &[("dir", v3(0.0, 0.0, M * 1.0))]);
@@ -51,7 +58,8 @@ fn miles_equation_follows_from_the_frequency_response_of_an_oscillator() {
     let asd = 0.04 * G * G;
     for q in [10.0, 25.0] {
         let r = run(&sdof(q), 0);
-        let amp = r.spectra.iter().find(|s| s.comp == "Mass" && s.name == "position z amplitude").expect("position spectrum");
+        let amp =
+            r.spectra.iter().find(|s| s.comp == "Mass" && s.name == "position z amplitude").expect("position spectrum");
         assert_eq!(amp.freq.len(), 991);
         let wn = 2.0 * std::f64::consts::PI * FN;
         let zeta = 0.5 / q;
@@ -66,7 +74,10 @@ fn miles_equation_follows_from_the_frequency_response_of_an_oscillator() {
             let t2 = (1.0 + (2.0 * zeta * rr).powi(2)) * (wn * wn * amp.data[i]).powi(2);
             if i > 0 {
                 let df = amp.freq[i] - amp.freq[i - 1];
-                let (h0, t0) = (amp.data[i - 1], (1.0 + (2.0 * zeta * amp.freq[i - 1] / FN).powi(2)) * (wn * wn * amp.data[i - 1]).powi(2));
+                let (h0, t0) = (
+                    amp.data[i - 1],
+                    (1.0 + (2.0 * zeta * amp.freq[i - 1] / FN).powi(2)) * (wn * wn * amp.data[i - 1]).powi(2),
+                );
                 ms_z += 0.5 * (h0 * h0 + amp.data[i] * amp.data[i]) * df * asd;
                 ms_a += 0.5 * (t0 + t2) * df * asd;
             }
@@ -75,6 +86,10 @@ fn miles_equation_follows_from_the_frequency_response_of_an_oscillator() {
         let a_rms = ms_a.sqrt();
         let z_rms = ms_z.sqrt();
         assert!((a_rms / miles - 1.0).abs() < 0.02, "Q = {q}: absolute acceleration rms {a_rms} vs Miles {miles}");
-        assert!((z_rms * wn * wn / miles - 1.0).abs() < 0.02, "Q = {q}: relative displacement rms {z_rms} m vs Miles {}", miles / (wn * wn));
+        assert!(
+            (z_rms * wn * wn / miles - 1.0).abs() < 0.02,
+            "Q = {q}: relative displacement rms {z_rms} m vs Miles {}",
+            miles / (wn * wn)
+        );
     }
 }

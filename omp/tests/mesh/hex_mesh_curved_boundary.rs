@@ -22,7 +22,16 @@ struct Q {
 
 /// Volume of a trilinear hexahedron (2×2×2 Gauss rule, exact for its det J).
 fn hex_volume(p: &[[f64; 3]]) -> f64 {
-    let c = [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0f64]];
+    let c = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0f64],
+    ];
     let g = 1.0 / 3f64.sqrt();
     let mut v = 0.0;
     for a in [-g, g] {
@@ -40,7 +49,9 @@ fn hex_volume(p: &[[f64; 3]]) -> f64 {
                         }
                     }
                 }
-                v += j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
+                v += j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1])
+                    - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
+                    + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
             }
         }
     }
@@ -61,7 +72,13 @@ fn check(name: &str, p: &FePart, h: f64, surf: &dyn Fn([f64; 3]) -> f64, exact: 
     }
     let span = m.face_patch.iter().filter(|k| **k == u32::MAX).count();
     let warned = m.warnings.iter().any(|w| w.contains("tetrahedra"));
-    println!("{name} h {h}: {} hexahedra, boundary nodes off ≤ {off:.2e}, volume {:+.3} %, min scaled Jacobian {sj:.3}, {invalid} invalid, {span} of {} faces across an edge, warnings {:?}", m.elems.len(), 100.0 * (vol / exact - 1.0), m.bfaces.len(), m.warnings);
+    println!(
+        "{name} h {h}: {} hexahedra, boundary nodes off ≤ {off:.2e}, volume {:+.3} %, min scaled Jacobian {sj:.3}, {invalid} invalid, {span} of {} faces across an edge, warnings {:?}",
+        m.elems.len(),
+        100.0 * (vol / exact - 1.0),
+        m.bfaces.len(),
+        m.warnings
+    );
     Q { off, vol: vol / exact - 1.0, invalid, span, elems: m.elems.len(), bfaces: m.bfaces.len(), warned }
 }
 
@@ -95,8 +112,19 @@ fn hex_mesh_curved_boundary() {
     // flat hexahedral faces under the sphere: chord error of the polyhedron
     assert!(q.vol.abs() < 0.04, "sphere: volume {:+.4}", q.vol);
     let (r, t) = (0.03, 0.04);
-    let plate = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, t], rot: [0.0; 3] }), s(Shape::Cylinder { a: [0.0, 0.0, -0.05], b: [0.0, 0.0, 0.05], r })]);
-    let plate_s = |x: [f64; 3]| [(x[0] * x[0] + x[1] * x[1]).sqrt() - r, x[0].abs() - 0.1, x[1].abs() - 0.05, x[2].abs() - t / 2.0].iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
+    let plate = part(
+        PartDim::Solid,
+        vec![
+            u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, t], rot: [0.0; 3] }),
+            s(Shape::Cylinder { a: [0.0, 0.0, -0.05], b: [0.0, 0.0, 0.05], r }),
+        ],
+    );
+    let plate_s = |x: [f64; 3]| {
+        [(x[0] * x[0] + x[1] * x[1]).sqrt() - r, x[0].abs() - 0.1, x[1].abs() - 0.05, x[2].abs() - t / 2.0]
+            .iter()
+            .map(|v| v.abs())
+            .fold(f64::INFINITY, f64::min)
+    };
     let (rc, rs) = (0.02, 0.035);
     let blk = part(
         PartDim::Solid,
@@ -107,9 +135,23 @@ fn hex_mesh_curved_boundary() {
             s(Shape::Sphere { center: [-0.03, 0.0, 0.05], r: rs }),
         ],
     );
-    let blk_s = |x: [f64; 3]| [x[0].abs() - 0.1, x[1].abs() - 0.06, x[2].abs() - 0.05, ((x[0] - (0.1 - rc)).powi(2) + (x[2] - (0.05 - rc)).powi(2)).sqrt() - rc, ((x[0] + 0.03).powi(2) + x[1] * x[1] + (x[2] - 0.05).powi(2)).sqrt() - rs].iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
+    let blk_s = |x: [f64; 3]| {
+        [
+            x[0].abs() - 0.1,
+            x[1].abs() - 0.06,
+            x[2].abs() - 0.05,
+            ((x[0] - (0.1 - rc)).powi(2) + (x[2] - (0.05 - rc)).powi(2)).sqrt() - rc,
+            ((x[0] + 0.03).powi(2) + x[1] * x[1] + (x[2] - 0.05).powi(2)).sqrt() - rs,
+        ]
+        .iter()
+        .map(|v| v.abs())
+        .fold(f64::INFINITY, f64::min)
+    };
     let blk_v = 0.2 * 0.12 * 0.1 - (rc * rc - PI * rc * rc / 4.0) * 0.12 - 2.0 / 3.0 * PI * rs.powi(3);
-    for (name, p, h, surf, exact) in [("plate with hole", &plate, 0.005, &plate_s as &dyn Fn([f64; 3]) -> f64, 0.2 * 0.1 * t - PI * r * r * t), ("block with round and pocket", &blk, 0.01, &blk_s, blk_v)] {
+    for (name, p, h, surf, exact) in [
+        ("plate with hole", &plate, 0.005, &plate_s as &dyn Fn([f64; 3]) -> f64, 0.2 * 0.1 * t - PI * r * r * t),
+        ("block with round and pocket", &blk, 0.01, &blk_s, blk_v),
+    ] {
         let q = check(name, p, h, surf, exact);
         assert!(q.off < 1e-9, "{name}: node {:.2e} off the surface", q.off);
         assert!(q.vol.abs() < 3e-3, "{name}: volume {:+.4}", q.vol);

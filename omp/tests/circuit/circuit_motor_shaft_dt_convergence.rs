@@ -28,7 +28,8 @@ fn speed_run(dt: f64) -> CaseResult {
     let mut b = B::new("dc motor on a flywheel", "");
     let src = b.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(V))]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(RA)), ("la", n(LA)), ("k", n(K))]);
+    let m =
+        b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(RA)), ("la", n(LA)), ("k", n(K))]);
     let sh = b.add("shaft", "Flywheel", 0.0, 0.0, &[("inertia", n(J))]);
     b.con(src, "p", m, "p");
     b.con(src, "n", g, "p");
@@ -58,7 +59,8 @@ fn motor_shaft_exchange_converges_with_the_step() {
             (r.time.clone(), channel(&r, "Flywheel", "speed"))
         })
         .collect();
-    let err = |(t, w): &(Vec<f64>, Vec<f64>)| t.iter().zip(w).map(|(t, w)| (w - exact(*t)).abs()).fold(0.0, f64::max) / w_inf;
+    let err =
+        |(t, w): &(Vec<f64>, Vec<f64>)| t.iter().zip(w).map(|(t, w)| (w - exact(*t)).abs()).fold(0.0, f64::max) / w_inf;
     let e: Vec<f64> = runs.iter().map(err).collect();
     let orders = [(e[0] / e[1]).log2(), (e[1] / e[2]).log2()];
     println!("relative speed errors {e:?}, observed orders {orders:?}");
@@ -67,6 +69,12 @@ fn motor_shaft_exchange_converges_with_the_step() {
     }
     // all runs sample the same times (out_dt 0.02 s)
     assert_eq!(runs[1].0.len(), runs[2].0.len());
-    let rich = runs[1].0.iter().zip(runs[1].1.iter().zip(&runs[2].1)).map(|(t, (wc, wf))| (2.0 * wf - wc - exact(*t)).abs()).fold(0.0, f64::max) / w_inf;
+    let rich = runs[1]
+        .0
+        .iter()
+        .zip(runs[1].1.iter().zip(&runs[2].1))
+        .map(|(t, (wc, wf))| (2.0 * wf - wc - exact(*t)).abs())
+        .fold(0.0, f64::max)
+        / w_inf;
     assert!(rich < 0.25 * e[2], "Richardson-extrapolated error {rich:.3e} vs the finest run {:.3e}", e[2]);
 }

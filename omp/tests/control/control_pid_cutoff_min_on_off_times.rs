@@ -39,7 +39,8 @@ fn minimum_on_and_off_times_hold_the_state_and_shift_the_limit_cycle() {
     let t_stop = T_INF + (t_start - T_INF) * ex;
     let temp = channel(&res, "Mass", "temperature");
     let late: Vec<f64> = res.time.iter().zip(&temp).filter(|(t, _)| **t > 1500.0).map(|(_, x)| *x).collect();
-    let (lo, hi) = (late.iter().cloned().fold(f64::INFINITY, f64::min), late.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    let (lo, hi) =
+        (late.iter().cloned().fold(f64::INFINITY, f64::min), late.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
     assert!((hi - t_start).abs() < 0.05, "restart temperature {hi} K vs {t_start} K");
     assert!((lo - t_stop).abs() < 0.05, "stop temperature {lo} K vs {t_stop} K");
 }

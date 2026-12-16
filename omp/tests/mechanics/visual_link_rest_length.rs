@@ -6,15 +6,27 @@
 //! * results saved before the fields existed (visuals without `l0` / `r`) still deserialize, with both 0.
 
 use crate::common::*;
-use omp::assemble::{assemble, LinkStyle, Visual};
+use omp::assemble::{LinkStyle, Visual, assemble};
 
 fn tsda_project(l0: f64) -> (Project, u32) {
     let mut bld = B::new("spring visual", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.0)), ("pos", v3(0.0, 0.0, -1.0))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        100.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.0)), ("pos", v3(0.0, 0.0, -1.0))],
+    );
     bld.set_geom(mass, sphere_asset("Mass", [0.0; 3], 0.05));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
-    let sp = bld.add("tsda", "Spring", 0.0, 100.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, -1.0)), ("k", n(100.0)), ("c", n(0.0)), ("l0", n(l0))]);
+    let sp = bld.add(
+        "tsda",
+        "Spring",
+        0.0,
+        100.0,
+        &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, -1.0)), ("k", n(100.0)), ("c", n(0.0)), ("l0", n(l0))],
+    );
     bld.con(guide, "A", mass, "frame");
     bld.con(guide, "B", gnd, "frame");
     bld.con(sp, "A", gnd, "frame");
@@ -26,7 +38,13 @@ fn hydraulic_project(l1: f64, l2: f64) -> (Project, u32) {
     let (m, g) = (500.0, 9.81);
     let mut bld = B::new("cylinder visual", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 0.5))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        100.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 0.5))],
+    );
     bld.set_geom(mass, box_asset("Mass", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     let cyl = bld.add(
@@ -34,7 +52,17 @@ fn hydraulic_project(l1: f64, l2: f64) -> (Project, u32) {
         "Cylinder",
         0.0,
         100.0,
-        &[("pt_mode", ch("Absolute")), ("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, 0.5)), ("l1", n(l1)), ("l2", n(l2)), ("f0", n(m * g)), ("piston_d", n(0.1)), ("rod_d", n(0.05)), ("input", f(FnSpec::Const { v: 0.0 }))],
+        &[
+            ("pt_mode", ch("Absolute")),
+            ("pa", v3(0.0, 0.0, 0.0)),
+            ("pb", v3(0.0, 0.0, 0.5)),
+            ("l1", n(l1)),
+            ("l2", n(l2)),
+            ("f0", n(m * g)),
+            ("piston_d", n(0.1)),
+            ("rod_d", n(0.05)),
+            ("input", f(FnSpec::Const { v: 0.0 })),
+        ],
     );
     bld.con(guide, "A", mass, "frame");
     bld.con(guide, "B", gnd, "frame");
@@ -46,7 +74,11 @@ fn hydraulic_project(l1: f64, l2: f64) -> (Project, u32) {
 /// The link visual of component `comp`.
 fn link_of(p: &Project, comp: u32) -> Visual {
     let built = assemble(p, 0).expect("assembly");
-    built.visuals.into_iter().find(|v| matches!(v, Visual::Link { comp: c, .. } if *c == comp)).unwrap_or_else(|| panic!("no link visual for component {comp}"))
+    built
+        .visuals
+        .into_iter()
+        .find(|v| matches!(v, Visual::Link { comp: c, .. } if *c == comp))
+        .unwrap_or_else(|| panic!("no link visual for component {comp}"))
 }
 
 #[test]

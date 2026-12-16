@@ -18,12 +18,29 @@ const T_LOAD: f64 = -5.0;
 
 fn gearbox_model(tau: f64, angled: bool) -> Project {
     let mut bld = B::new("gearbox on a welded housing", "");
-    let housing = bld.add("body", "Housing", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(20.0)), ("inertia", v3(0.5, 0.5, 0.5))]);
+    let housing = bld.add(
+        "body",
+        "Housing",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(20.0)), ("inertia", v3(0.5, 0.5, 0.5))],
+    );
     let weld = bld.add("fixed_joint", "Weld", 50.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0))]);
     let si = bld.add("shaft", "In", 100.0, 0.0, &[("inertia", n(0.01)), ("speed0", n(W_IN))]);
     let so = bld.add("shaft", "Out", 200.0, 0.0, &[("inertia", n(0.5)), ("speed0", n(tau * W_IN))]);
     let gb = if angled {
-        bld.add("gearbox", "Gb", 150.0, 0.0, &[("type", ch("Angled (bevel)")), ("ratio", n(tau)), ("dir1", v3(1.0, 0.0, 0.0)), ("dir2", v3(0.0, 1.0, 0.0))])
+        bld.add(
+            "gearbox",
+            "Gb",
+            150.0,
+            0.0,
+            &[
+                ("type", ch("Angled (bevel)")),
+                ("ratio", n(tau)),
+                ("dir1", v3(1.0, 0.0, 0.0)),
+                ("dir2", v3(0.0, 1.0, 0.0)),
+            ],
+        )
     } else {
         bld.add("gearbox", "Gb", 150.0, 0.0, &[("ratio", n(tau)), ("dir", v3(1.0, 0.0, 0.0))])
     };
@@ -48,9 +65,27 @@ fn check_torques(r: &CaseResult, tau: f64) {
     let (w1, w2) = (channel(r, "In", "speed"), channel(r, "Out", "speed"));
     let scale = T_LOAD.abs();
     for k in 1..r.time.len() {
-        assert!((w2[k] - tau * W_IN).abs() < 1e-3 * W_IN.abs(), "t = {}: output speed {} vs τ·ω_in = {}", r.time[k], w2[k], tau * W_IN);
-        assert!((r2[k] + T_LOAD).abs() < 1e-3 * scale, "t = {}: torque on output {} vs −T_L = {}", r.time[k], r2[k], -T_LOAD);
-        assert!((r1[k] - tau * T_LOAD).abs() < 1e-3 * scale, "t = {}: torque on input {} vs τ·T_L = {}", r.time[k], r1[k], tau * T_LOAD);
+        assert!(
+            (w2[k] - tau * W_IN).abs() < 1e-3 * W_IN.abs(),
+            "t = {}: output speed {} vs τ·ω_in = {}",
+            r.time[k],
+            w2[k],
+            tau * W_IN
+        );
+        assert!(
+            (r2[k] + T_LOAD).abs() < 1e-3 * scale,
+            "t = {}: torque on output {} vs −T_L = {}",
+            r.time[k],
+            r2[k],
+            -T_LOAD
+        );
+        assert!(
+            (r1[k] - tau * T_LOAD).abs() < 1e-3 * scale,
+            "t = {}: torque on input {} vs τ·T_L = {}",
+            r.time[k],
+            r1[k],
+            tau * T_LOAD
+        );
         let net = r1[k] * w1[k] + r2[k] * w2[k];
         assert!(net.abs() < 1e-3 * scale * W_IN, "t = {}: net power of the lossless gearbox {net} W", r.time[k]);
     }

@@ -15,7 +15,11 @@ fn quad4_ancf_3443_locking_warning() {
     let sh = b.add("fe_shell", "Plate", 0.0, 0.0, &[("element", ch("ANCF shell 3443 (4-node)")), ("nu", n(0.3))]);
     b.set_geom_mesh(
         sh,
-        shell_asset(vec![geom_union(GeomOp::Rect { center: pv2([0.5, 0.1]), size: pv2([1.0, 0.2]), angle_deg: pnum(0.0) })], vec![all_iface("all")], 0.05),
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([0.5, 0.1]), size: pv2([1.0, 0.2]), angle_deg: pnum(0.0) })],
+            vec![all_iface("all")],
+            0.05,
+        ),
         ElemShape::Quad4,
         0.05,
         0.05,
@@ -37,7 +41,11 @@ fn quad4_reissner_membrane_and_incompressible_locking_warnings() {
     let sh = b.add("fe_shell", "Plate", 0.0, 0.0, &[("element", ch("Reissner shell (4-node)")), ("nu", n(0.3))]);
     b.set_geom_mesh(
         sh,
-        shell_asset(vec![geom_union(GeomOp::Rect { center: pv2([0.5, 0.1]), size: pv2([1.0, 0.2]), angle_deg: pnum(0.0) })], vec![all_iface("all")], 0.1),
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([0.5, 0.1]), size: pv2([1.0, 0.2]), angle_deg: pnum(0.0) })],
+            vec![all_iface("all")],
+            0.1,
+        ),
         ElemShape::Quad4,
         0.1,
         0.1,
@@ -69,32 +77,66 @@ fn solid_linear_locking_and_thermal_exemption() {
     // Volumetric locking on Tet4 with nu = 0.48
     let mut b = B::new("Solid", "");
     let blk = b.add("fe_solid", "Block", 0.0, 0.0, &[("element", ch("Tetra 4 (corotational)")), ("nu", n(0.48))]);
-    b.set_geom_mesh(blk, solid_box_asset([0.0; 3], [0.2, 0.2, 0.2], vec![all_iface("all")], 0.05), ElemShape::Tet4, 0.05, 0.05, 1.3);
+    b.set_geom_mesh(
+        blk,
+        solid_box_asset([0.0; 3], [0.2, 0.2, 0.2], vec![all_iface("all")], 0.05),
+        ElemShape::Tet4,
+        0.05,
+        0.05,
+        1.3,
+    );
     b.p.study.integrator = Integrator::Hht;
     let w = warnings(&b.p);
     assert!(w.iter().any(|m| m.contains("volumetric locking")), "{w:?}");
     b.p.comp_mut(blk).unwrap().params.insert("element".into(), ch("Tetra 10 (corotational)"));
-    b.p.geometry_mut(b.p.comp(blk).unwrap().geom.as_ref().unwrap().asset_id).unwrap().mesh_spec.as_mut().unwrap().shape = ElemShape::Tet10;
+    b.p.geometry_mut(b.p.comp(blk).unwrap().geom.as_ref().unwrap().asset_id)
+        .unwrap()
+        .mesh_spec
+        .as_mut()
+        .unwrap()
+        .shape = ElemShape::Tet10;
     assert!(!warnings(&b.p).iter().any(|m| m.contains("volumetric locking")));
 
     // Slender solid bending/shear locking (Tet4 and Hex8), cleared by quadratic element
     let mut b2 = B::new("Slender", "");
     let bar = b2.add("fe_solid", "Bar", 0.0, 0.0, &[("element", ch("Tetra 4 (corotational)")), ("nu", n(0.3))]);
-    b2.set_geom_mesh(bar, solid_box_asset([0.0; 3], [1.0, 0.1, 0.1], vec![all_iface("all")], 0.05), ElemShape::Tet4, 0.05, 0.05, 1.3);
+    b2.set_geom_mesh(
+        bar,
+        solid_box_asset([0.0; 3], [1.0, 0.1, 0.1], vec![all_iface("all")], 0.05),
+        ElemShape::Tet4,
+        0.05,
+        0.05,
+        1.3,
+    );
     b2.p.study.integrator = Integrator::Hht;
     assert!(warnings(&b2.p).iter().any(|m| m.contains("shear (parasitic bending) locking")));
 
     b2.p.comp_mut(bar).unwrap().params.insert("element".into(), ch("Hexa 8 (corotational)"));
-    b2.p.geometry_mut(b2.p.comp(bar).unwrap().geom.as_ref().unwrap().asset_id).unwrap().mesh_spec.as_mut().unwrap().shape = ElemShape::Hex8;
+    b2.p.geometry_mut(b2.p.comp(bar).unwrap().geom.as_ref().unwrap().asset_id)
+        .unwrap()
+        .mesh_spec
+        .as_mut()
+        .unwrap()
+        .shape = ElemShape::Hex8;
     assert!(warnings(&b2.p).iter().any(|m| m.contains("shear (parasitic bending) locking")));
 
     b2.p.comp_mut(bar).unwrap().params.insert("element".into(), ch("Hexa 20 (corotational)"));
-    b2.p.geometry_mut(b2.p.comp(bar).unwrap().geom.as_ref().unwrap().asset_id).unwrap().mesh_spec.as_mut().unwrap().shape = ElemShape::Hex20;
+    b2.p.geometry_mut(b2.p.comp(bar).unwrap().geom.as_ref().unwrap().asset_id)
+        .unwrap()
+        .mesh_spec
+        .as_mut()
+        .unwrap()
+        .shape = ElemShape::Hex20;
     assert!(!warnings(&b2.p).iter().any(|m| m.contains("shear (parasitic bending) locking")));
 
     // Thermal multiphysics must not emit elasticity locking warnings
     b2.p.comp_mut(bar).unwrap().params.insert("element".into(), ch("Hexa 8 (corotational)"));
-    b2.p.geometry_mut(b2.p.comp(bar).unwrap().geom.as_ref().unwrap().asset_id).unwrap().mesh_spec.as_mut().unwrap().shape = ElemShape::Hex8;
+    b2.p.geometry_mut(b2.p.comp(bar).unwrap().geom.as_ref().unwrap().asset_id)
+        .unwrap()
+        .mesh_spec
+        .as_mut()
+        .unwrap()
+        .shape = ElemShape::Hex8;
     b2.p.comp_mut(bar).unwrap().params.insert("physics".into(), ch("Thermal (multiphysics)"));
     assert!(!warnings(&b2.p).iter().any(|m| m.contains("locking")));
 }
@@ -105,7 +147,11 @@ fn timestepper_and_solver_numerical_artifact_warnings() {
     let sh = b.add("fe_shell", "Plate", 0.0, 0.0, &[("element", ch("Reissner shell (4-node)"))]);
     b.set_geom_mesh(
         sh,
-        shell_asset(vec![geom_union(GeomOp::Rect { center: pv2([0.5, 0.5]), size: pv2([1.0, 1.0]), angle_deg: pnum(0.0) })], vec![all_iface("all")], 0.1),
+        shell_asset(
+            vec![geom_union(GeomOp::Rect { center: pv2([0.5, 0.5]), size: pv2([1.0, 1.0]), angle_deg: pnum(0.0) })],
+            vec![all_iface("all")],
+            0.1,
+        ),
         ElemShape::Quad4,
         0.1,
         0.1,
@@ -158,7 +204,13 @@ fn timestepper_and_solver_numerical_artifact_warnings() {
     assert!(!warnings(&b.p).iter().any(|m| m.contains("Anitescu–Tasora")));
 
     // Undersampled sine / pulse excitation
-    let f_id = b.add("force", "Load", 0.0, 0.0, &[("fn", f(FnSpec::Sine { amp: 10.0, freq: 500.0, phase: 0.0, offset: 0.0 }))]);
+    let f_id = b.add(
+        "force",
+        "Load",
+        0.0,
+        0.0,
+        &[("fn", f(FnSpec::Sine { amp: 10.0, freq: 500.0, phase: 0.0, offset: 0.0 }))],
+    );
     b.con(f_id, "to", ball, "frame");
     b.p.study.dt = 1e-3;
     assert!(warnings(&b.p).iter().any(|m| m.contains("sine excitation")));
@@ -168,14 +220,33 @@ fn timestepper_and_solver_numerical_artifact_warnings() {
     assert!(!warnings(&b.p).iter().any(|m| m.contains("sine excitation") || m.contains("pulse excitation")));
 
     // Oversized rolling / spinning friction lever arm (units: length [m])
-    let brick = b.add("body", "Brick", 0.0, 0.0, &[("collide", Value::Bool(true)), ("rolling_friction", n(0.8)), ("spinning_friction", n(0.2))]);
+    let brick = b.add(
+        "body",
+        "Brick",
+        0.0,
+        0.0,
+        &[("collide", Value::Bool(true)), ("rolling_friction", n(0.8)), ("spinning_friction", n(0.2))],
+    );
     b.set_geom(brick, box_asset("Brick", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
     let floor = b.add("floor", "Floor", 0.0, 0.0, &[("rolling_friction", n(0.5))]);
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [10.0, 10.0, 0.2], [0.0; 3]));
     let wrf = warnings(&b.p);
-    assert!(wrf.iter().any(|m| m.contains("Brick") && m.contains("rolling friction") && m.contains("characteristic half-extent")), "{wrf:?}");
-    assert!(wrf.iter().any(|m| m.contains("Brick") && m.contains("spinning friction") && m.contains("characteristic half-extent")), "{wrf:?}");
-    assert!(wrf.iter().any(|m| m.contains("Floor") && m.contains("rolling friction") && m.contains("characteristic half-extent")), "{wrf:?}");
+    assert!(
+        wrf.iter()
+            .any(|m| m.contains("Brick") && m.contains("rolling friction") && m.contains("characteristic half-extent")),
+        "{wrf:?}"
+    );
+    assert!(
+        wrf.iter().any(|m| m.contains("Brick")
+            && m.contains("spinning friction")
+            && m.contains("characteristic half-extent")),
+        "{wrf:?}"
+    );
+    assert!(
+        wrf.iter()
+            .any(|m| m.contains("Floor") && m.contains("rolling friction") && m.contains("characteristic half-extent")),
+        "{wrf:?}"
+    );
     b.p.comp_mut(brick).unwrap().params.insert("rolling_friction".into(), n(0.005));
     b.p.comp_mut(brick).unwrap().params.insert("spinning_friction".into(), n(0.005));
     b.p.comp_mut(floor).unwrap().params.insert("rolling_friction".into(), n(0.005));
@@ -208,7 +279,13 @@ fn static_nonlinear_frequency_damping_and_peridynamics_cfl_warnings() {
 
     // Peridynamics explicit CFL
     let mut bp = B::new("Peri", "");
-    let ps = bp.add("peri_solid", "Slab", 0.0, 0.0, &[("material", ch("Bond-based (ChMatterPeriBB)")), ("E", n(45e6)), ("density", n(1000.0)), ("spacing", n(0.2))]);
+    let ps = bp.add(
+        "peri_solid",
+        "Slab",
+        0.0,
+        0.0,
+        &[("material", ch("Bond-based (ChMatterPeriBB)")), ("E", n(45e6)), ("density", n(1000.0)), ("spacing", n(0.2))],
+    );
     bp.set_geom(ps, box_asset("Slab", [0.0; 3], [1.0, 1.0, 1.0], [0.0; 3]));
     bp.p.study.kind = StudyKind::Transient;
     bp.p.study.dt = 5e-3;
@@ -257,7 +334,13 @@ fn circuit_and_cfd_numerical_artifact_warnings() {
     bc.p.study.circuit.locate_events = true;
     bc.p.study.circuit.step = 0.0;
     let cw2 = warnings(&bc.p);
-    assert!(!cw2.iter().any(|m| m.contains("Trapezoidal") || m.contains("Locate switching") || m.contains("Backward Euler") || m.contains("switching period")), "{cw2:?}");
+    assert!(
+        !cw2.iter().any(|m| m.contains("Trapezoidal")
+            || m.contains("Locate switching")
+            || m.contains("Backward Euler")
+            || m.contains("switching period")),
+        "{cw2:?}"
+    );
 
     // CFD pre-run LBM warnings
     let mut bcfd = B::new("CFD", "");
@@ -266,7 +349,12 @@ fn circuit_and_cfd_numerical_artifact_warnings() {
         "Dom",
         0.0,
         0.0,
-        &[("dim", ch("2D (D2Q9, x–y plane)")), ("cells", i(200)), ("u_lat", n(0.22)), ("u_inf", f(FnSpec::Const { v: 10.0 }))],
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("cells", i(200)),
+            ("u_lat", n(0.22)),
+            ("u_inf", f(FnSpec::Const { v: 10.0 })),
+        ],
     );
     bcfd.set_geom(dom, rect_asset("Dom", [0.0, 0.0], [1.0, 0.5], 0.0));
     bcfd.p.study.kind = StudyKind::Transient;
@@ -290,21 +378,38 @@ fn chemistry_numerical_artifact_warnings() {
         "Ign",
         0.0,
         0.0,
-        &[("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")), ("fuel", Value::Text("H2".into())), ("t_a", n(950.0)), ("t_b", n(1500.0)), ("n", i(5)), ("t_max", n(0.1))],
+        &[
+            ("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")),
+            ("fuel", Value::Text("H2".into())),
+            ("t_a", n(950.0)),
+            ("t_b", n(1500.0)),
+            ("n", i(5)),
+            ("t_max", n(0.1)),
+        ],
     );
     let fl = b.add(
         "chem_flame",
         "Flame",
         0.0,
         0.0,
-        &[("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")), ("fuel", Value::Text("H2".into())), ("phi_a", n(0.6)), ("phi_b", n(1.4)), ("n", i(5))],
+        &[
+            ("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")),
+            ("fuel", Value::Text("H2".into())),
+            ("phi_a", n(0.6)),
+            ("phi_b", n(1.4)),
+            ("n", i(5)),
+        ],
     );
     let rx = b.add(
         "chem_reactor",
         "Rx",
         0.0,
         0.0,
-        &[("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")), ("fuel", Value::Text("H2".into())), ("n_out", i(20))],
+        &[
+            ("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)")),
+            ("fuel", Value::Text("H2".into())),
+            ("n_out", i(20)),
+        ],
     );
     let _ = (ig, fl);
     b.p.study.chem.rtol = 1e-4;
@@ -327,7 +432,13 @@ fn chemistry_numerical_artifact_warnings() {
     b.p.study.chem.flame_ratio = 10.0;
     b.p.comp_mut(rx).unwrap().params.insert("n_out".into(), i(500));
     let cw2 = warnings(&b.p);
-    assert!(!cw2.iter().any(|m| m.contains("ODE tolerances") || m.contains("ignition temperature-rise") || m.contains("flame grid-refinement") || m.contains("output points")), "{cw2:?}");
+    assert!(
+        !cw2.iter().any(|m| m.contains("ODE tolerances")
+            || m.contains("ignition temperature-rise")
+            || m.contains("flame grid-refinement")
+            || m.contains("output points")),
+        "{cw2:?}"
+    );
 
     // Coupled reactor + thermal mass splitting lag
     let mut bc = B::new("ChemWall", "");
@@ -383,7 +494,10 @@ fn magnetics_numerical_artifact_warnings() {
     assert!(w0.iter().any(|m| m.contains("Jiles–Atherton mean-field ratio")), "{w0:?}");
     assert!(w0.iter().any(|m| m.contains("Jiles–Atherton reversibility c")), "{w0:?}");
 
-    b0.p.comp_mut(core).unwrap().params.insert("bh_curve".into(), f(FnSpec::Table { pts: vec![[0.0, 0.0], [200.0, 0.8], [1e5, 2.0], [2e5, 2.13]] }));
+    b0.p.comp_mut(core)
+        .unwrap()
+        .params
+        .insert("bh_curve".into(), f(FnSpec::Table { pts: vec![[0.0, 0.0], [200.0, 0.8], [1e5, 2.0], [2e5, 2.13]] }));
     b0.p.comp_mut(core).unwrap().params.insert("alpha_ja".into(), n(1e-4));
     b0.p.comp_mut(core).unwrap().params.insert("c_ja".into(), n(0.2));
     let w0_ok = warnings(&b0.p);
@@ -414,7 +528,8 @@ fn magnetics_numerical_artifact_warnings() {
     // 2D sliding-band coarse circumferential resolution
     let mut b2 = B::new("Mag2D", "");
     let d2 = b2.add("mag_domain_2d", "Dom2D", 0.0, 0.0, &[("size", n(0.01))]);
-    let ml = b2.add("mag_motion_link", "Motion", 0.0, 0.0, &[("sliding_band", Value::Bool(true)), ("gap_radius", n(0.03))]);
+    let ml =
+        b2.add("mag_motion_link", "Motion", 0.0, 0.0, &[("sliding_band", Value::Bool(true)), ("gap_radius", n(0.03))]);
     b2.con(ml, "domain", d2, "domain");
     assert!(warnings(&b2.p).iter().any(|m| m.contains("sliding-band mortar interface")));
     b2.p.comp_mut(d2).unwrap().params.insert("size".into(), n(0.002));
@@ -422,7 +537,13 @@ fn magnetics_numerical_artifact_warnings() {
 
     // 3D Scalar potential omitting eddy currents in Transient MQS, and Regularized-only edge gauge
     let mut b3 = B::new("Mag3D", "");
-    let d3 = b3.add("mag_domain_3d", "Dom3D", 0.0, 0.0, &[("solver", ch("Scalar potential (φ_m/φ_r)")), ("formulation", ch("Transient (MQS)"))]);
+    let d3 = b3.add(
+        "mag_domain_3d",
+        "Dom3D",
+        0.0,
+        0.0,
+        &[("solver", ch("Scalar potential (φ_m/φ_r)")), ("formulation", ch("Transient (MQS)"))],
+    );
     let w3 = b3.add("mag_winding", "Solid", 0.0, 0.0, &[("type", ch("Solid conductor")), ("sigma", n(5.8e7))]);
     b3.con(w3, "domain", d3, "domain");
     b3.p.study.kind = StudyKind::Transient;

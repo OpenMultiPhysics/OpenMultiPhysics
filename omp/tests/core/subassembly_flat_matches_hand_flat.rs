@@ -10,7 +10,13 @@ const BRANCHES: [(&str, f64, f64); 3] = [("Branch 1", 1e3, 1e-6), ("Branch 2", 2
 /// The same circuit without subassemblies: resistors 'R1'..'R3' and capacitors 'C1'..'C3'.
 fn by_hand() -> Project {
     let mut b = B::new("RC bank by hand", "three RC branches on a 5 V step");
-    let v = b.add("el_vsource", "V1", 0.0, 0.0, &[("wave", ch("Pulse")), ("v1", n(0.0)), ("v2", n(5.0)), ("width", n(1.0)), ("period", n(0.0))]);
+    let v = b.add(
+        "el_vsource",
+        "V1",
+        0.0,
+        0.0,
+        &[("wave", ch("Pulse")), ("v1", n(0.0)), ("v2", n(5.0)), ("width", n(1.0)), ("period", n(0.0))],
+    );
     let g = b.add("el_ground", "GND", 0.0, 100.0, &[]);
     for (k, (_, r, c)) in BRANCHES.iter().enumerate() {
         let ri = b.add("el_resistor", &format!("R{}", k + 1), 100.0, 100.0 * k as f32, &[("r", n(*r))]);

@@ -46,12 +46,18 @@ fn industry_demos_mech() {
     let r = run(&demo_id("app_washing_machine"), 0);
     let x = channel(&r, "Tub", "position x");
     let k0 = at(&r, 14.0); // 1200 rpm is reached at 12.2 s
-    let amp = 0.5 * (x[k0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max) - x[k0..].iter().cloned().fold(f64::INFINITY, f64::min));
+    let amp = 0.5
+        * (x[k0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            - x[k0..].iter().cloned().fold(f64::INFINITY, f64::min));
     let (m, mu, e) = (43.0f64, 1.5, 0.18);
     let kx = 14_400.0 + m * 9.81 / std::f64::consts::SQRT_2 / (0.25 * std::f64::consts::SQRT_2); // spring + tension (geometric) stiffness
     let wn = (kx / m).sqrt();
     let zeta = 195.0 / (2.0 * m * wn);
     let rr = 1200.0 * std::f64::consts::PI / 30.0 / wn;
     let forced = mu * e / m * rr * rr / ((1.0 - rr * rr).powi(2) + (2.0 * zeta * rr).powi(2)).sqrt();
-    assert!(amp > mu * e / m && rel(amp, forced) < 0.02, "tub amplitude {amp} m vs forced response {forced} m (limit {})", mu * e / m);
+    assert!(
+        amp > mu * e / m && rel(amp, forced) < 0.02,
+        "tub amplitude {amp} m vs forced response {forced} m (limit {})",
+        mu * e / m
+    );
 }

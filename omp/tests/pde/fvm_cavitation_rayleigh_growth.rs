@@ -15,8 +15,8 @@
 //! asserted < 5·10⁻⁴. Condensation above p_v from a vapour fraction: α decreases, and α = 0 stays
 //! 0 (no spurious vapour above the vapour pressure).
 
-use omp::pde::fvm::cavitation::{schnerr_sauer_alpha, CavFluid, CavModel, MixtureCavitation};
-use omp::pde::fvm::mesh::{structured_2d, Mesh, V3};
+use omp::pde::fvm::cavitation::{CavFluid, CavModel, MixtureCavitation, schnerr_sauer_alpha};
+use omp::pde::fvm::mesh::{Mesh, V3, structured_2d};
 use omp::pde::fvm::ops::Bc;
 
 fn cell() -> Mesh {
@@ -53,7 +53,10 @@ fn fvm_cavitation_rayleigh_growth() {
     }
     let e1 = integrate(ss, fl, a0, p, t, 1000) / a_ex - 1.0;
     let e2 = integrate(ss, fl, a0, p, t, 2000) / a_ex - 1.0;
-    println!("Schnerr–Sauer: α₀ = {a0:.6}, exact {a_ex:.6}; errors {e1:.3e} (1000 steps), {e2:.3e} (2000), ratio {:.3}", e1 / e2);
+    println!(
+        "Schnerr–Sauer: α₀ = {a0:.6}, exact {a_ex:.6}; errors {e1:.3e} (1000 steps), {e2:.3e} (2000), ratio {:.3}",
+        e1 / e2
+    );
     assert!(e1.abs() < 7e-4);
     assert!(e1 / e2 > 1.8 && e1 / e2 < 2.2, "first-order convergence");
 

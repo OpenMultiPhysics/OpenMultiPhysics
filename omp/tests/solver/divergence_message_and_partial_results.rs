@@ -44,14 +44,22 @@ fn run_unchecked(p: &Project) -> CaseResult {
 fn explicit_step_far_above_the_limit_is_announced_and_reported() {
     let p = cantilever(Integrator::Leapfrog, 0.01, 10.0);
     // the model check warns about the step before the run
-    let warned: Vec<String> = validation_texts(&p).into_iter().filter(|t| t.contains("explicit stability limit")).collect();
+    let warned: Vec<String> =
+        validation_texts(&p).into_iter().filter(|t| t.contains("explicit stability limit")).collect();
     assert_eq!(warned.len(), 1, "one warning about the explicit stability limit: {warned:?}");
-    assert!(warned[0].starts_with("warning") && warned[0].contains("dt = 0.01 s") && warned[0].contains("diverge"), "{}", warned[0]);
+    assert!(
+        warned[0].starts_with("warning") && warned[0].contains("dt = 0.01 s") && warned[0].contains("diverge"),
+        "{}",
+        warned[0]
+    );
 
     let r = run_unchecked(&p);
     // the warning is also in the run log, before the assembly
     let at = |what: &str| r.log.iter().position(|l| l.contains(what));
-    let (w, a) = (at("explicit stability limit").expect("warning in the log"), at("assembling the Chrono system").expect("assembly line"));
+    let (w, a) = (
+        at("explicit stability limit").expect("warning in the log"),
+        at("assembling the Chrono system").expect("assembly line"),
+    );
     assert!(w < a, "the warning comes before the assembly (lines {w} and {a})");
 
     // the samples before the blow-up are kept: finite, and the free fall g t^2 / 2 of the tip over the first steps
@@ -62,14 +70,22 @@ fn explicit_step_far_above_the_limit_is_announced_and_reported() {
     assert!(finite >= 5, "only {finite} finite samples before the blow-up");
     for k in 1..4 {
         let free_fall = -0.5 * 9.81 * r.time[k].powi(2);
-        assert!((tip[k] - free_fall).abs() <= 0.02 * free_fall.abs(), "sample {k} (t = {} s): tip {} m vs the free fall {free_fall} m", r.time[k], tip[k]);
+        assert!(
+            (tip[k] - free_fall).abs() <= 0.02 * free_fall.abs(),
+            "sample {k} (t = {} s): tip {} m vs the free fall {free_fall} m",
+            r.time[k],
+            tip[k]
+        );
     }
     assert!(tip.iter().any(|v| !v.is_finite() || v.abs() > 1e6), "the run was expected to diverge at dt = 10 ms");
 
     // the failure must be reported as an error naming divergence (and never silently succeed)
     let err = r.error.as_deref().expect("a diverged / NaN run must populate CaseResult::error");
     assert!(err.contains("diverge"), "error must say that the state diverged: {err}");
-    assert!(err.contains("explicit stability limit") || err.contains("dt = 0.01"), "error should mention the explicit step / stability limit: {err}");
+    assert!(
+        err.contains("explicit stability limit") || err.contains("dt = 0.01"),
+        "error should mention the explicit step / stability limit: {err}"
+    );
 }
 
 #[test]
@@ -86,9 +102,14 @@ fn explicit_step_below_the_limit_runs_clean() {
 fn run_study_time_limit_returns_the_partial_results() {
     let l = Local::new();
     let cancel = Arc::new(AtomicBool::new(false));
-    let call = |tool: &str, args: serde_json::Value| call_tool(&l, tool, &args, &cancel).unwrap_or_else(|e| panic!("{tool} {args}: {e}"));
+    let call = |tool: &str, args: serde_json::Value| {
+        call_tool(&l, tool, &args, &cancel).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
+    };
     call("load_example", json!({"name": "pendulum"}));
-    call("set_study", json!({"kind": "transient", "stepping_mode": "fixed", "t_end": 2000.0, "dt": 1e-4, "out_dt": 0.2}));
+    call(
+        "set_study",
+        json!({"kind": "transient", "stepping_mode": "fixed", "t_end": 2000.0, "dt": 1e-4, "out_dt": 0.2}),
+    );
     let t0 = Instant::now();
     let s = call("run_study", json!({"timeout_s": 1}));
     let wall = t0.elapsed().as_secs_f64();
@@ -97,7 +118,12 @@ fn run_study_time_limit_returns_the_partial_results() {
     // "case [0] '...' (...): ok in 1.00 s wall; N samples, t = 0 ... T s": a partial result, not an error
     let line = s.lines().find(|l| l.starts_with("case [0]")).unwrap_or_else(|| panic!("case line in: {s}"));
     assert!(line.contains(": ok in"), "{line}");
-    let samples: usize = line.split(" samples").next().and_then(|h| h.rsplit(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("sample count in: {line}"));
+    let samples: usize = line
+        .split(" samples")
+        .next()
+        .and_then(|h| h.rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("sample count in: {line}"));
     assert!(samples >= 3 && samples < 10001, "{samples} samples of a 10001-sample run: {line}");
     // the partial results are in the session
     let got = call("get_results", json!({"query": "Rod", "samples": 2}));

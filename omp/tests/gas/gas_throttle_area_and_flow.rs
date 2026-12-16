@@ -22,15 +22,35 @@ const T0: f64 = 300.0;
 
 fn run_at(pos: f64, p_supply: f64) -> CaseResult {
     let mut b = B::new("throttle", "");
-    let sup = b.add("gas_ambient", "Supply", 0.0, 0.0, &[("p", f(FnSpec::Const { v: p_supply })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let sup = b.add(
+        "gas_ambient",
+        "Supply",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: p_supply })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     let thr = b.add(
         "gas_throttle",
         "Throttle",
         200.0,
         0.0,
-        &[("d", n(D)), ("theta0", n(THETA0)), ("bypass", n(BYPASS)), ("cd", n(CD)), ("control", ch("Position over time")), ("pos", f(FnSpec::Const { v: pos })), ("tau", n(0.02))],
+        &[
+            ("d", n(D)),
+            ("theta0", n(THETA0)),
+            ("bypass", n(BYPASS)),
+            ("cd", n(CD)),
+            ("control", ch("Position over time")),
+            ("pos", f(FnSpec::Const { v: pos })),
+            ("tau", n(0.02)),
+        ],
     );
-    let plen = b.add("gas_ambient", "Plenum", 400.0, 0.0, &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let plen = b.add(
+        "gas_ambient",
+        "Plenum",
+        400.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     b.con(sup, "node", thr, "a");
     b.con(thr, "b", plen, "node");
     let s = &mut b.p.study;
@@ -67,9 +87,16 @@ fn throttle_area_and_mass_flow_follow_the_plate_geometry() {
             assert!(rel(ar, area) < 1e-6, "position {pos} %: flow area {ar} m² vs {area} m²");
             let md = last(&r, "Throttle", "mass flow");
             let md_ref = CD * area * p_supply / (mix.r * T0).sqrt() * psi(PB / p_supply);
-            assert!(rel(md, md_ref) < 3e-3, "position {pos} %, supply {p_supply} Pa: mass flow {md} kg/s vs {md_ref} kg/s");
+            assert!(
+                rel(md, md_ref) < 3e-3,
+                "position {pos} %, supply {p_supply} Pa: mass flow {md} kg/s vs {md_ref} kg/s"
+            );
             // opening the throttle raises the flow
-            assert!(md > prev[k], "position {pos} %, supply {p_supply} Pa: flow {md} kg/s did not rise above {} kg/s", prev[k]);
+            assert!(
+                md > prev[k],
+                "position {pos} %, supply {p_supply} Pa: flow {md} kg/s did not rise above {} kg/s",
+                prev[k]
+            );
             prev[k] = md;
         }
     }

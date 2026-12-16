@@ -36,7 +36,9 @@ fn parallel_cases_match_serial_cases() {
         for m in rx {
             match m {
                 RunMsg::Done(r) => done.push(*r),
-                RunMsg::Log { line, .. } if without_stamp(&line).starts_with(&format!("{} cases, ", cases.len())) => plan_lines.push(line),
+                RunMsg::Log { line, .. } if without_stamp(&line).starts_with(&format!("{} cases, ", cases.len())) => {
+                    plan_lines.push(line)
+                }
                 _ => {}
             }
         }
@@ -55,7 +57,13 @@ fn parallel_cases_match_serial_cases() {
             }
             let range = a.data[k].iter().fold(0.0_f64, |m, v| m.max(v.abs())).max(1e-12);
             for (i, (x, y)) in a.data[k].iter().zip(&b.data[k]).enumerate() {
-                assert!((x - y).abs() <= 1e-9 * range, "case {} {}:{} sample {i}: {x:e} serial, {y:e} parallel", a.case, ch.comp, ch.name);
+                assert!(
+                    (x - y).abs() <= 1e-9 * range,
+                    "case {} {}:{} sample {i}: {x:e} serial, {y:e} parallel",
+                    a.case,
+                    ch.comp,
+                    ch.name
+                );
             }
         }
     }

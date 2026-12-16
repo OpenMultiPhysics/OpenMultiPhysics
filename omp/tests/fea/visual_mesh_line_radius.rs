@@ -4,7 +4,7 @@
 //! (thin line); solid parts 0. Results saved before the field existed deserialize with 0 (thin lines).
 
 use crate::common::*;
-use omp::assemble::{assemble, Visual};
+use omp::assemble::{Visual, assemble};
 
 /// `line_radius` of the mesh visual of a 1D part with the given element type and attributes.
 fn line_radius(element: &str, extra: &[(&str, Value)]) -> f32 {
@@ -58,7 +58,13 @@ fn spring_damper_element_is_a_thin_line() {
 #[test]
 fn solid_parts_have_no_line_radius() {
     let mut bld = B::new("block", "");
-    let blk = bld.add("fe_solid", "Block", 300.0, 100.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.1)), ("min_size", n(0.1))]);
+    let blk = bld.add(
+        "fe_solid",
+        "Block",
+        300.0,
+        100.0,
+        &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.1)), ("min_size", n(0.1))],
+    );
     bld.set_fe(blk, solid_box([0.0; 3], [0.2, 0.2, 0.2], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0])]));
     bld.fix(blk, "x0", 100.0, 100.0);
     near(mesh_radius(&bld.p, blk), 0.0);
@@ -67,11 +73,18 @@ fn solid_parts_have_no_line_radius() {
 #[test]
 fn mesh_visual_saved_without_line_radius_still_loads() {
     let mut bld = B::new("section", "");
-    let part = bld.add("fe_line", "Part", 300.0, 100.0, &[("element", ch("ANCF cable")), ("d", n(0.004)), ("size", n(0.25)), ("min_size", n(0.25))]);
+    let part = bld.add(
+        "fe_line",
+        "Part",
+        300.0,
+        100.0,
+        &[("element", ch("ANCF cable")), ("d", n(0.004)), ("size", n(0.25)), ("min_size", n(0.25))],
+    );
     bld.set_fe(part, line(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], vec![]));
     bld.fix(part, "end A", 100.0, 100.0);
     let built = assemble(&bld.p, 0).expect("assembly");
-    let v = built.visuals.iter().find(|v| matches!(v, Visual::Mesh { comp, .. } if *comp == part)).expect("mesh visual");
+    let v =
+        built.visuals.iter().find(|v| matches!(v, Visual::Mesh { comp, .. } if *comp == part)).expect("mesh visual");
     let mut j = serde_json::to_value(v).unwrap();
     let inner = j.get_mut("Mesh").and_then(|x| x.as_object_mut()).expect("externally tagged Mesh");
     assert!(inner.remove("line_radius").is_some(), "the new visual writes line_radius");

@@ -25,7 +25,22 @@ const P: f64 = 1000.0;
 /// Lowest buckling load factor of the plate.
 fn load_factor(element: &str, size: f64) -> f64 {
     let mut bld = B::new("plate", "");
-    let sh = bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch(element)), ("size", n(size)), ("min_size", n(size)), ("t", n(T)), ("E", n(E)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let sh = bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("t", n(T)),
+            ("E", n(E)),
+            ("nu", n(NU)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     let areas = vec![
         plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
         plane_area("x1", [A, 0.0, 0.0], [1.0, 0.0, 0.0]),
@@ -35,8 +50,19 @@ fn load_factor(element: &str, size: f64) -> f64 {
         near_area("m1", [A, 0.5 * A, 0.0]),
     ];
     bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * A, 0.5 * A], size: [A, A], angle: 0.0 })], areas));
-    for (k, (name, area, held)) in [("Edge x0", "x0", vec!["cx", "cz"]), ("Edge x1", "x1", vec!["cz"]), ("Edge y0", "y0", vec!["cz"]), ("Edge y1", "y1", vec!["cz"]), ("Pin m0", "m0", vec!["cy"]), ("Pin m1", "m1", vec!["cy"])].into_iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(held.contains(c)))).collect();
+    for (k, (name, area, held)) in [
+        ("Edge x0", "x0", vec!["cx", "cz"]),
+        ("Edge x1", "x1", vec!["cz"]),
+        ("Edge y0", "y0", vec!["cz"]),
+        ("Edge y1", "y1", vec!["cz"]),
+        ("Pin m0", "m0", vec!["cy"]),
+        ("Pin m1", "m1", vec!["cy"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(held.contains(c)))).collect();
         let sp = bld.add("fixed_support", name, 100.0, 100.0 + 60.0 * k as f32, &prm);
         bld.con(sp, "to", sh, area);
     }
@@ -54,9 +80,13 @@ fn load_factor(element: &str, size: f64) -> f64 {
 fn buckling_simply_supported_plate() {
     let d = E * T.powi(3) / (12.0 * (1.0 - NU * NU));
     let exact = 4.0 * std::f64::consts::PI.powi(2) * d / A / P;
-    let err: Vec<f64> = [0.05, 0.025, 0.0125].iter().map(|h| load_factor("Reissner shell (4-node)", *h) / exact - 1.0).collect();
+    let err: Vec<f64> =
+        [0.05, 0.025, 0.0125].iter().map(|h| load_factor("Reissner shell (4-node)", *h) / exact - 1.0).collect();
     let p12 = (err[1] / err[2]).abs().log2();
-    println!("Reissner: load factor / {exact:.3} − 1 = {:+.5} / {:+.5} / {:+.5} at 50 / 25 / 12.5 mm, last observed order {p12:.2}", err[0], err[1], err[2]);
+    println!(
+        "Reissner: load factor / {exact:.3} − 1 = {:+.5} / {:+.5} / {:+.5} at 50 / 25 / 12.5 mm, last observed order {p12:.2}",
+        err[0], err[1], err[2]
+    );
     assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "Reissner: error not decreasing ({err:?})");
     assert!(p12 >= 1.8, "Reissner: observed order {p12:.2} below 1.8 (errors {err:?})");
     assert!(err[2].abs() < 0.01, "Reissner: load factor error {:+.5} at 12.5 mm", err[2]);

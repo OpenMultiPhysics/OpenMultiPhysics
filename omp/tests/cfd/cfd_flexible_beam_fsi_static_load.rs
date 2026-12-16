@@ -66,12 +66,30 @@ fn clamped_plate_in_a_stream_bends_like_a_cantilever_under_the_lattice_force() {
         plate,
         line_asset(
             vec![[0.0, -0.5 * len, 0.0], [0.0, 0.5 * len, 0.0]],
-            vec![GeomInterfaceDef { name: "all nodes".into(), entity_kind: GeomEntityKind::Point, selectors: vec![GeomSelector::All], surface_only: true, frame_axis: None, default_domain: Some(Domain::Mech) }],
+            vec![GeomInterfaceDef {
+                name: "all nodes".into(),
+                entity_kind: GeomEntityKind::Point,
+                selectors: vec![GeomSelector::All],
+                surface_only: true,
+                frame_axis: None,
+                default_domain: Some(Domain::Mech),
+            }],
             0.0016,
         ),
     );
     b.fix(plate, "end A", 40.0, 300.0);
-    let fsi = b.add("cfd_body", "Plate flow", 360.0, 200.0, &[("coupling", ch(omp::cfd::defs::COUPLINGS[1])), ("spacing", n(0.7)), ("relax", n(1.0)), ("a_ref", n(len * span))]);
+    let fsi = b.add(
+        "cfd_body",
+        "Plate flow",
+        360.0,
+        200.0,
+        &[
+            ("coupling", ch(omp::cfd::defs::COUPLINGS[1])),
+            ("spacing", n(0.7)),
+            ("relax", n(1.0)),
+            ("a_ref", n(len * span)),
+        ],
+    );
     b.con(fsi, "body", plate, "all nodes");
     b.con(fsi, "domain", dom, "objects");
     let mut p = b.p;
@@ -102,6 +120,9 @@ fn clamped_plate_in_a_stream_bends_like_a_cantilever_under_the_lattice_force() {
     let delta_uniform = f_drag * len.powi(3) / (8.0 * e_mod * i_sec);
     let delta_tip_load = f_drag * len.powi(3) / (3.0 * e_mod * i_sec);
     assert!(tip < delta_tip_load, "tip deflection {tip} m exceeds the limit {delta_tip_load} m of a load at the tip");
-    assert!((tip / delta_uniform - 1.0).abs() < 0.20, "tip deflection {tip} m vs F L^3 / (8 E I) = {delta_uniform} m for the measured drag {f_drag} N");
+    assert!(
+        (tip / delta_uniform - 1.0).abs() < 0.20,
+        "tip deflection {tip} m vs F L^3 / (8 E I) = {delta_uniform} m for the measured drag {f_drag} N"
+    );
     assert!(tip / len < 5e-3, "outside the linear range: delta / L = {}", tip / len);
 }

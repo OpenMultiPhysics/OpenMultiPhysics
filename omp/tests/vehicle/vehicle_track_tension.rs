@@ -15,7 +15,13 @@ fn vehicle_track_tension() {
     }
     let mut bld = B::new("M113 at rest", "");
     let v = bld.add("vehicle_tracked", "M113", 300.0, 100.0, &[("model", ch("M113")), ("init_pos", v3(0.0, 0.0, 0.8))]);
-    let t = bld.add("vehicle_terrain", "Ground", 100.0, 250.0, &[("type", ch("Rigid box patch")), ("length", n(200.0)), ("width", n(200.0))]);
+    let t = bld.add(
+        "vehicle_terrain",
+        "Ground",
+        100.0,
+        250.0,
+        &[("type", ch("Rigid box patch")), ("length", n(200.0)), ("width", n(200.0))],
+    );
     let d = bld.add("vehicle_driver", "Driver", 500.0, 250.0, &[("throttle", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(t, "vehicle", v, "systems");
     bld.con(d, "vehicle", v, "systems");
@@ -32,5 +38,9 @@ fn vehicle_track_tension() {
     // the shorter 63-shoe left track develops strictly higher tension than the 64-shoe right track (~1.5-1.7x).
     assert!(rr > 2e4 && l > rr, "expected L > R > 20 kN preload (63 vs 64 shoes): L {l} N, R {rr} N");
     assert!(l < 2.5e5 && rr < 1.5e5, "track tensions out of physical range: L {l} N, R {rr} N");
-    assert!((1.2..=2.2).contains(&(l / rr)), "L/R tension ratio {:.3} outside expected 63-vs-64-shoe range [1.2, 2.2] (L {l} N, R {rr} N)", l / rr);
+    assert!(
+        (1.2..=2.2).contains(&(l / rr)),
+        "L/R tension ratio {:.3} outside expected 63-vs-64-shoe range [1.2, 2.2] (L {l} N, R {rr} N)",
+        l / rr
+    );
 }

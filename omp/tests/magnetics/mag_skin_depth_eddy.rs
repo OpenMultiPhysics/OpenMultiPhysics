@@ -12,13 +12,13 @@
 
 use crate::common::*;
 use num_complex::Complex64 as C64;
+use omp::fe::geom::Region;
+use omp::fe::mesh2d::mesh_multiregion_2d;
+use omp::fe::{ElemShape, MeshParams};
 use omp::mag::MU0;
 use omp::mag::fem2d::{Bc2D, Fem2dModel, RegionProp2D};
 use omp::mag::link::MagInlineRegion;
 use omp::mag::materials::{BhCurve, MagMaterial};
-use omp::fe::{ElemShape, MeshParams};
-use omp::fe::geom::Region;
-use omp::fe::mesh2d::mesh_multiregion_2d;
 use std::f64::consts::PI;
 
 /// Complex Bessel J_0(z) and J_1(z) via power series (converges rapidly for |z| < 15).
@@ -57,7 +57,8 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
     let h0 = b0 / MU0;
     let gamma = C64::new(1.0 / delta, 1.0 / delta);
 
-    let slab = Region::new(&[union(Shape::Rect { center: [0.0, 0.0], size: [2.0 * a, 2.0 * half_h], angle: 0.0 })]).unwrap();
+    let slab =
+        Region::new(&[union(Shape::Rect { center: [0.0, 0.0], size: [2.0 * a, 2.0 * half_h], angle: 0.0 })]).unwrap();
     // 5+ elements per skin depth (δ ≈ 2.52 mm -> h_elem = 0.5 mm)
     let mesh = mesh_multiregion_2d(
         &[(0, slab)],
@@ -87,7 +88,11 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
         let pairs = if fem.is_tri6 {
             [(elem[0], elem[1], elem[3]), (elem[1], elem[2], elem[4]), (elem[2], elem[0], elem[5])]
         } else {
-            [(elem[0], elem[1], u32::MAX as usize), (elem[1], elem[2], u32::MAX as usize), (elem[2], elem[0], u32::MAX as usize)]
+            [
+                (elem[0], elem[1], u32::MAX as usize),
+                (elem[1], elem[2], u32::MAX as usize),
+                (elem[2], elem[0], u32::MAX as usize),
+            ]
         };
         for (n0, n1, mid) in pairs {
             let x0 = fem.nodes[n0][0];
@@ -112,15 +117,9 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
         sol.total_eddy_loss,
         p_slab_exact
     );
-    let mid_b = fem
-        .eval_field_at_harmonic(&sol, [0.0, 0.0])
-        .map(|b| b[1].norm())
-        .unwrap();
+    let mid_b = fem.eval_field_at_harmonic(&sol, [0.0, 0.0]).map(|b| b[1].norm()).unwrap();
     let b_center_exact = (C64::new(b0, 0.0) / (gamma * a).cosh()).norm();
-    assert!(
-        rel(mid_b, b_center_exact) < 0.01,
-        "1D slab center |By(0)|: {mid_b:.6e} T vs {b_center_exact:.6e} T"
-    );
+    assert!(rel(mid_b, b_center_exact) < 0.01, "1D slab center |By(0)|: {mid_b:.6e} T vs {b_center_exact:.6e} T");
 
     // 2. End-to-end `mag_domain_axi` + `StudyKind::Frequency` on solid conducting cylinder inside solenoid
     let r_cyl = 0.008;
@@ -205,11 +204,8 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
     p.study.n_freq = 1;
     let res = run(&p, 0);
 
-    let eddy_spec = res
-        .spectra
-        .iter()
-        .find(|s| s.comp == "DomAxi" && s.name == "eddy loss")
-        .expect("eddy loss spectrum");
+    let eddy_spec =
+        res.spectra.iter().find(|s| s.comp == "DomAxi" && s.name == "eddy loss").expect("eddy loss spectrum");
     let p_axi = eddy_spec.data[0];
 
     let h0_ax = (turns_ax as f64) * i_peak / l_sol;
@@ -217,8 +213,5 @@ fn skin_depth_eddy_1d_slab_and_axi_cylinder() {
     let (j0, j1) = bessel_j0_j1(k * r_cyl);
     let p_bessel = -(PI * r_cyl * h_cyl * h0_ax * h0_ax / sigma_cyl) * (k * j1 / j0).re;
     // Finite billet/solenoid end effects (~5% relative to infinite-length Bessel formula)
-    assert!(
-        rel(p_axi, p_bessel) < 0.08,
-        "Axi cylinder eddy loss: {p_axi:.6} W vs infinite Bessel {p_bessel:.6} W"
-    );
+    assert!(rel(p_axi, p_bessel) < 0.08, "Axi cylinder eddy loss: {p_axi:.6} W vs infinite Bessel {p_bessel:.6} W");
 }

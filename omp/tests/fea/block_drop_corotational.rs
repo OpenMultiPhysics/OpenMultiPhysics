@@ -21,7 +21,5 @@ use crate::common::block_drop::drop_blocks;
 
 #[test]
 fn block_drop_corotational() {
-    drop_blocks(&[
-        ("Elastic (corotational / ANCF)", "Tetra 4 (corotational)"),
-    ]);
+    drop_blocks(&[("Elastic (corotational / ANCF)", "Tetra 4 (corotational)")]);
 }

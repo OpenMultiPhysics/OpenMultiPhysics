@@ -14,9 +14,12 @@ use num_complex::Complex64 as C;
 
 #[test]
 fn loudspeaker_radiated_spl() {
-    let (re, le, bl, mms, kms, rms, sd, rho, c) = (5.6f64, 0.6e-3f64, 7.4f64, 0.0185f64, 1540.0f64, 1.1f64, 0.0132f64, 1.204f64, 343.0f64);
+    let (re, le, bl, mms, kms, rms, sd, rho, c) =
+        (5.6f64, 0.6e-3f64, 7.4f64, 0.0185f64, 1540.0f64, 1.1f64, 0.0132f64, 1.204f64, 343.0f64);
     let res = run(&demo_id("el_loudspeaker_radiation"), 0);
-    let spl = res.spectra.iter().find(|s| s.comp == "Radiation" && s.name == "SPL at (1, 0, 0)").unwrap_or_else(|| panic!("spectra: {:?}", res.spectra.iter().map(|s| format!("{}|{}", s.comp, s.name)).collect::<Vec<_>>()));
+    let spl = res.spectra.iter().find(|s| s.comp == "Radiation" && s.name == "SPL at (1, 0, 0)").unwrap_or_else(|| {
+        panic!("spectra: {:?}", res.spectra.iter().map(|s| format!("{}|{}", s.comp, s.name)).collect::<Vec<_>>())
+    });
     let k = spl.freq.iter().position(|f| (*f - 300.0).abs() < 1e-6).expect("300 Hz line");
     let got = spl.data[k];
     // Simulated cone velocity amplitude over the last whole periods vs exact electro-mechanical steady state
@@ -33,9 +36,15 @@ fn loudspeaker_radiated_spl() {
     // Baffled small piston from exact analytical velocity (independent of simulated u_amp) and from u_amp:
     // 0.2 dB accounts for time-stepping amplitude attenuation (~0.08 dB) and weak scattering off the 2 cm dummy sphere (ka ~ 0.11)
     let spl_piston_exact = 20.0 * (rho * 300.0 * sd * u_exact / 2f64.sqrt() / 2e-5).log10();
-    assert!((got - spl_piston_exact).abs() < 0.2, "SPL {got:.3} dB vs exact baffled piston {spl_piston_exact:.3} dB (limit 0.2 dB)");
+    assert!(
+        (got - spl_piston_exact).abs() < 0.2,
+        "SPL {got:.3} dB vs exact baffled piston {spl_piston_exact:.3} dB (limit 0.2 dB)"
+    );
     let spl_piston_sim = 20.0 * (rho * 300.0 * sd * u_amp / 2f64.sqrt() / 2e-5).log10();
-    assert!((got - spl_piston_sim).abs() < 0.2, "SPL {got:.3} dB vs baffled piston (sim u) {spl_piston_sim:.3} dB (limit 0.2 dB)");
+    assert!(
+        (got - spl_piston_sim).abs() < 0.2,
+        "SPL {got:.3} dB vs baffled piston (sim u) {spl_piston_sim:.3} dB (limit 0.2 dB)"
+    );
     // Thiele-Small mass-controlled sensitivity (theoretical offset +0.091 dB at 300 Hz from finite Le, Kms, Rms)
     let fs = (kms / mms).sqrt() / std::f64::consts::TAU;
     let vas = rho * c * c * sd * sd / kms;

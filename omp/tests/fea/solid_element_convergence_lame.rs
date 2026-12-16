@@ -61,7 +61,20 @@ fn write_mesh(path: &str, kind: Kind, nr: usize, nt: usize) {
                 Kind::Hex8 => elems.push((5, cell.iter().map(|p| id(*p)).collect())),
                 Kind::Hex20 => {
                     // Gmsh edge order of the 20-node hexahedron: 01 03 04 12 15 23 26 37 45 47 56 67
-                    let edges = [(0, 1), (0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 6), (3, 7), (4, 5), (4, 7), (5, 6), (6, 7)];
+                    let edges = [
+                        (0, 1),
+                        (0, 3),
+                        (0, 4),
+                        (1, 2),
+                        (1, 5),
+                        (2, 3),
+                        (2, 6),
+                        (3, 7),
+                        (4, 5),
+                        (4, 7),
+                        (5, 6),
+                        (6, 7),
+                    ];
                     let mut v: Vec<usize> = cell.iter().map(|p| id(*p)).collect();
                     v.extend(edges.iter().map(|(p, q)| id(mid(cell[*p], cell[*q]))));
                     elems.push((17, v));
@@ -72,7 +85,9 @@ fn write_mesh(path: &str, kind: Kind, nr: usize, nt: usize) {
                     for t in [[0, 1, 2, 6], [0, 2, 3, 6], [0, 3, 7, 6], [0, 7, 4, 6], [0, 4, 5, 6], [0, 5, 1, 6]] {
                         let q: Vec<[usize; 3]> = t.iter().map(|k| cell[*k]).collect();
                         let mut v: Vec<usize> = q.iter().map(|p| id(*p)).collect();
-                        v.extend([(0, 1), (1, 2), (2, 0), (0, 3), (2, 3), (1, 3)].iter().map(|(p, r)| id(mid(q[*p], q[*r]))));
+                        v.extend(
+                            [(0, 1), (1, 2), (2, 0), (0, 3), (2, 3), (1, 3)].iter().map(|(p, r)| id(mid(q[*p], q[*r]))),
+                        );
                         elems.push((11, v));
                     }
                 }
@@ -94,26 +109,50 @@ fn bore_displacement(element: &str, kind: Kind, nr: usize, nt: usize) -> (f64, f
         Kind::Hex20 => "hex20",
         Kind::Tet10 => "tet10",
     };
-    let path = std::env::temp_dir().join(format!("omp_lame_{}_{tag}_{nr}.msh", std::process::id())).to_string_lossy().to_string();
+    let path = std::env::temp_dir()
+        .join(format!("omp_lame_{}_{tag}_{nr}.msh", std::process::id()))
+        .to_string_lossy()
+        .to_string();
     write_mesh(&path, kind, nr, nt);
-    let plane = |name: &str, normal: [f64; 3]| fe::Area { name: name.into(), sel: vec![fe::Selector::Plane { point: [0.0; 3], normal, tol: 1e-6 }], surface_only: true };
+    let plane = |name: &str, normal: [f64; 3]| fe::Area {
+        name: name.into(),
+        sel: vec![fe::Selector::Plane { point: [0.0; 3], normal, tol: 1e-6 }],
+        surface_only: true,
+    };
     // the bore faces: the nodes within a sphere around the mid-length point that reaches the bore corners (distance
     // sqrt(ri² + (L/2)²)) but not the first node layer inside the wall
-    let bore = fe::Area { name: "bore".into(), sel: vec![fe::Selector::Sphere { center: [0.0, 0.0, 0.5 * L], r: RI.hypot(0.5 * L) + 1e-4 }], surface_only: true };
+    let bore = fe::Area {
+        name: "bore".into(),
+        sel: vec![fe::Selector::Sphere { center: [0.0, 0.0, 0.5 * L], r: RI.hypot(0.5 * L) + 1e-4 }],
+        surface_only: true,
+    };
     let mut bld = B::new("cylinder", "");
-    let cy = bld.add("fe_solid", "Cylinder", 300.0, 100.0, &[("element", ch(element)), ("E", n(E)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let cy = bld.add(
+        "fe_solid",
+        "Cylinder",
+        300.0,
+        100.0,
+        &[("element", ch(element)), ("E", n(E)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))],
+    );
     bld.set_fe(
         cy,
         FePart {
             dim: PartDim::Solid,
             features: vec![u(Shape::VolumeMesh { path: path.clone(), scale: 1.0, offset: [0.0; 3] })],
             plane: fe::Plane::default(),
-            areas: vec![bore, near_area("probe", [RI, 0.0, 0.5 * L]), plane("x0", [1.0, 0.0, 0.0]), plane("y0", [0.0, 1.0, 0.0]), plane("z0", [0.0, 0.0, 1.0])],
+            areas: vec![
+                bore,
+                near_area("probe", [RI, 0.0, 0.5 * L]),
+                plane("x0", [1.0, 0.0, 0.0]),
+                plane("y0", [0.0, 1.0, 0.0]),
+                plane("z0", [0.0, 0.0, 1.0]),
+            ],
         },
     );
     // symmetry rollers: each holds the normal displacement of one flat face
     for (k, (area, mask)) in [("x0", "cx"), ("y0", "cy"), ("z0", "cz")].iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
         let sp = bld.add("fixed_support", &format!("Roller {area}"), 100.0, 100.0 + 80.0 * k as f32, &prm);
         bld.con(sp, "to", cy, area);
     }
@@ -131,11 +170,18 @@ fn bore_displacement(element: &str, kind: Kind, nr: usize, nt: usize) -> (f64, f
 fn solid_element_convergence_lame() {
     let exact = PR * RI / E * ((RO * RO + RI * RI) / (RO * RO - RI * RI) + NU);
     let fx_exact = PR * RI * L;
-    for (element, kind) in [("Hexa 8 (corotational)", Kind::Hex8), ("Hexa 20 (corotational)", Kind::Hex20), ("Tetra 10 (corotational)", Kind::Tet10)] {
+    for (element, kind) in [
+        ("Hexa 8 (corotational)", Kind::Hex8),
+        ("Hexa 20 (corotational)", Kind::Hex20),
+        ("Tetra 10 (corotational)", Kind::Tet10),
+    ] {
         let mut ur = vec![];
         for (nr, nt) in [(2, 3), (4, 6), (8, 12)] {
             let (u_r, fx) = bore_displacement(element, kind, nr, nt);
-            assert!(rel(fx, fx_exact) < 1e-4, "{element} nr = {nr}: pressure resultant {fx:.5e} N vs p·ri·L = {fx_exact:.5e} N");
+            assert!(
+                rel(fx, fx_exact) < 1e-4,
+                "{element} nr = {nr}: pressure resultant {fx:.5e} N vs p·ri·L = {fx_exact:.5e} N"
+            );
             ur.push(u_r);
         }
         let (min_order, rich_div) = match kind {
@@ -153,7 +199,10 @@ fn solid_element_convergence_lame() {
             err[2],
             limit / exact - 1.0
         );
-        assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "{element}: error not decreasing ({err:?})");
+        assert!(
+            err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(),
+            "{element}: error not decreasing ({err:?})"
+        );
         let p01_sign_cross = err[0] * err[1] < 0.0 && err[0].abs() < 1e-4;
         assert!(
             (p01 >= min_order || p01_sign_cross) && p12 >= min_order,

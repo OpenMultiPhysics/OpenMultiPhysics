@@ -19,17 +19,45 @@ fn decay_ratio(t: &[f64], y: &[f64], t0: f64, omega: f64) -> f64 {
     assert!(peaks.len() >= 8, "too few peaks ({})", peaks.len());
     let n = peaks.len() as f64;
     let (mx, my) = (peaks.iter().map(|p| p.0).sum::<f64>() / n, peaks.iter().map(|p| p.1).sum::<f64>() / n);
-    let slope = peaks.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / peaks.iter().map(|p| (p.0 - mx).powi(2)).sum::<f64>();
+    let slope = peaks.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>()
+        / peaks.iter().map(|p| (p.0 - mx).powi(2)).sum::<f64>();
     -slope / omega
 }
 
 fn run_decay(alpha: f64, beta: f64, integrator: Integrator, dt: f64) -> CaseResult {
     let mut bld = B::new("cantilever", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(0.05)), ("min_size", n(0.05)), ("wy", n(0.02)), ("wz", n(0.02)), ("E", n(2e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("alpha", n(alpha)), ("beta", n(beta)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("wy", n(0.02)),
+            ("wz", n(0.02)),
+            ("E", n(2e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("alpha", n(alpha)),
+            ("beta", n(beta)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
     // slow ramp (quasi-static), hold, sudden release at 0.3 s: free decay from the static shape
-    let ld = bld.add("force", "Load", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -10.0)), ("fn", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.25, 1.0], [0.3, 1.0], [0.3001, 0.0], [5.0, 0.0]] }))]);
+    let ld = bld.add(
+        "force",
+        "Load",
+        500.0,
+        100.0,
+        &[
+            ("dir", v3(0.0, 0.0, -10.0)),
+            ("fn", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.25, 1.0], [0.3, 1.0], [0.3001, 0.0], [5.0, 0.0]] })),
+        ],
+    );
     bld.con(ld, "to", bm, "end B");
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;

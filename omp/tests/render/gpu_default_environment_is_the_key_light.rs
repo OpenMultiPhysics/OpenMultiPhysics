@@ -14,5 +14,9 @@ fn default_environment_renders_bit_for_bit_like_the_key_light() {
     let Some(c) = gpu_check_cached("materials") else { return };
     let d = &c["default_env_identical"];
     assert_eq!(d["render_bits_equal"].as_bool(), Some(true), "the default environment changed the image: {d}");
-    assert_eq!(d["plain_appearance_is_pbr"].as_bool(), Some(true), "the default appearance is not the plain GGX material: {d}");
+    assert_eq!(
+        d["plain_appearance_is_pbr"].as_bool(),
+        Some(true),
+        "the default appearance is not the plain GGX material: {d}"
+    );
 }

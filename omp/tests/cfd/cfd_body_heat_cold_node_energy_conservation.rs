@@ -47,7 +47,13 @@ fn heat_link_conserves_energy_for_a_node_colder_than_the_fluid() {
         ],
     );
     b.set_geom(dom, rect_asset("Box", [0.0, 0.0], [0.1, 0.1], 0.0));
-    let cyl = b.add("cfd_body", "Cylinder", 0.0, 0.0, &[("source", ch("Geometry asset")), ("heat", ch("Resolved (LBM temperature field)"))]);
+    let cyl = b.add(
+        "cfd_body",
+        "Cylinder",
+        0.0,
+        0.0,
+        &[("source", ch("Geometry asset")), ("heat", ch("Resolved (LBM temperature field)"))],
+    );
     b.set_geom(cyl, circle_asset("Cylinder", [0.0, 0.0], 0.01));
     b.con(cyl, "domain", dom, "objects");
     let node = b.add("th_mass", "Node", 200.0, 0.0, &[("c", n(c_node)), ("T0", n(t_node0))]);
@@ -68,15 +74,30 @@ fn heat_link_conserves_energy_for_a_node_colder_than_the_fluid() {
     assert!(paid_end < -20.0, "the node barely warmed: {paid_end} J transferred, T_node = {} K", t_node[k_end]);
     let n1 = r.time.iter().position(|t| *t >= 1.0).unwrap();
     assert!(t_node[n1] > t_node0 + 0.05, "the node did not warm in the first second: {} K", t_node[n1]);
-    assert!(t_node[k_end] > t_node[n1] - 1e-6, "the node must keep warming towards the fluid: {} K at 1 s, {} K at the end", t_node[n1], t_node[k_end]);
-    assert!(q[..=n1].iter().all(|x| *x < 1e-3), "heat must flow from the warm fluid into the body: max {} W", q[..=n1].iter().cloned().fold(f64::MIN, f64::max));
+    assert!(
+        t_node[k_end] > t_node[n1] - 1e-6,
+        "the node must keep warming towards the fluid: {} K at 1 s, {} K at the end",
+        t_node[n1],
+        t_node[k_end]
+    );
+    assert!(
+        q[..=n1].iter().all(|x| *x < 1e-3),
+        "heat must flow from the warm fluid into the body: max {} W",
+        q[..=n1].iter().cloned().fold(f64::MIN, f64::max)
+    );
     assert!(h[k_end] < -20.0, "the fluid must have lost heat: {} J", h[k_end]);
     // energy conservation of the link at every output after the first 0.1 s
     let n0 = r.time.iter().position(|t| *t >= 0.1).unwrap();
     for k in n0..=k_end {
         let paid = c_node * (t_node0 - t_node[k]);
         let booked = paid + pend[k];
-        assert!((h[k] - booked).abs() < 0.03 * paid_end.abs(), "t = {} s: fluid heat content {} J vs node paid {paid} J + pending {} J = {booked} J", r.time[k], h[k], pend[k]);
+        assert!(
+            (h[k] - booked).abs() < 0.03 * paid_end.abs(),
+            "t = {} s: fluid heat content {} J vs node paid {paid} J + pending {} J = {booked} J",
+            r.time[k],
+            h[k],
+            pend[k]
+        );
     }
     // time integral of the heat flow
     let mut e_q = 0.0;
@@ -84,5 +105,9 @@ fn heat_link_conserves_energy_for_a_node_colder_than_the_fluid() {
         e_q += 0.5 * (q[k] + q[k - 1]) * (r.time[k] - r.time[k - 1]);
     }
     assert!(rel(e_q, h[k_end]) < 0.04, "∫Q dt = {e_q} J vs heat content of the fluid {} J", h[k_end]);
-    assert!(rel(e_q, paid_end + pend[k_end]) < 0.04, "∫Q dt = {e_q} J vs node paid + pending = {} J", paid_end + pend[k_end]);
+    assert!(
+        rel(e_q, paid_end + pend[k_end]) < 0.04,
+        "∫Q dt = {e_q} J vs node paid + pending = {} J",
+        paid_end + pend[k_end]
+    );
 }

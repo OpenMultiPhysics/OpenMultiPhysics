@@ -15,7 +15,13 @@ fn thermostat_cycles_between_its_switching_temperatures() {
     let h = b.add("el_resistor", "Heater", 300.0, 0.0, &[("r", n(r)), ("alpha_r", n(0.0))]);
     let gnd = b.add("el_ground", "GND", 150.0, 120.0, &[]);
     let m = b.add("th_mass", "Mass", 300.0, 120.0, &[("c", n(c)), ("T0", n(ta))]);
-    let cv = b.add("th_convection", "Loss", 450.0, 120.0, &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))]);
+    let cv = b.add(
+        "th_convection",
+        "Loss",
+        450.0,
+        120.0,
+        &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))],
+    );
     b.con(src, "p", ts, "p");
     b.con(ts, "n", h, "p");
     b.con(h, "n", gnd, "p");

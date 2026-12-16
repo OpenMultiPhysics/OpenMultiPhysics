@@ -23,8 +23,15 @@ fn stream(args: &[&str]) -> Out {
     std::thread::spawn(move || {
         let _ = tx.send(c.output());
     });
-    let o = rx.recv_timeout(Duration::from_secs(300)).unwrap_or_else(|_| panic!("omp-stream {args:?} ran longer than 300 s")).expect("start omp-stream");
-    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+    let o = rx
+        .recv_timeout(Duration::from_secs(300))
+        .unwrap_or_else(|_| panic!("omp-stream {args:?} ran longer than 300 s"))
+        .expect("start omp-stream");
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
 }
 
 impl Out {
@@ -55,11 +62,22 @@ fn arguments_that_cannot_be_used_exit_2_and_say_why() {
     stream(&["el_rc_step", "--format", "xml"]).fails(&["unknown format 'xml'", "json, bin, cdr"]);
 
     // an option that does not exist is named, and the usage follows
-    stream(&["el_rc_step", "--bogus"]).fails(&["unknown option '--bogus'", "usage: omp-stream", "--endpoint", "--rate"]);
+    stream(&["el_rc_step", "--bogus"]).fails(&[
+        "unknown option '--bogus'",
+        "usage: omp-stream",
+        "--endpoint",
+        "--rate",
+    ]);
 
     // endpoint: the text is named and the schemes are listed (nothing is opened for an unknown scheme)
-    stream(&["el_rc_step", "--endpoint", "bogus://x"]).fails(&["bogus://x", "unknown endpoint", "ws-listen://HOST:PORT", "mqtt://"]);
-    stream(&["el_rc_step", "--endpoint", "ws-listen://127.0.0.1:99999"]).fails(&["ws-listen://127.0.0.1:99999", "'99999' is not a port number"]);
+    stream(&["el_rc_step", "--endpoint", "bogus://x"]).fails(&[
+        "bogus://x",
+        "unknown endpoint",
+        "ws-listen://HOST:PORT",
+        "mqtt://",
+    ]);
+    stream(&["el_rc_step", "--endpoint", "ws-listen://127.0.0.1:99999"])
+        .fails(&["ws-listen://127.0.0.1:99999", "'99999' is not a port number"]);
 }
 
 #[test]
@@ -76,7 +94,16 @@ fn help_list_and_a_short_run() {
     for args in [&["--help"][..], &[][..]] {
         let o = stream(args);
         assert_eq!(o.code, 0, "{}", o.stderr);
-        for needle in ["usage: omp-stream", "--endpoint", "--rate", "--speed", "--format json|bin|cdr", "--per-channel", "endpoints:", "ws-listen://HOST:PORT"] {
+        for needle in [
+            "usage: omp-stream",
+            "--endpoint",
+            "--rate",
+            "--speed",
+            "--format json|bin|cdr",
+            "--per-channel",
+            "endpoints:",
+            "ws-listen://HOST:PORT",
+        ] {
             assert!(o.stdout.contains(needle), "{needle:?} missing in:\n{}", o.stdout);
         }
     }
@@ -85,16 +112,39 @@ fn help_list_and_a_short_run() {
     let l = stream(&["el_rc_step", "--list"]);
     assert_eq!(l.code, 0, "{}", l.stderr);
     let first = l.stdout.lines().next().unwrap();
-    let nums: Vec<f64> = first.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e')).filter_map(|t| t.parse().ok()).collect();
+    let nums: Vec<f64> = first
+        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e'))
+        .filter_map(|t| t.parse().ok())
+        .collect();
     assert_eq!(nums.len(), 2, "dt and t_end on the first line: {first}");
     assert!((nums[0] - 1e-5).abs() < 1e-12 && (nums[1] - 5e-3).abs() < 1e-12, "{first}");
     assert!(l.stdout.contains("inputs (1):") && l.stdout.contains("u[0] V1 | Voltage [V]"), "{}", l.stdout);
     assert!(l.stdout.contains("outputs (") && l.stdout.contains("C1 | voltage [V]"), "{}", l.stdout);
 
     // a run to 1 ms of simulated time, as fast as possible, binary frames, a prefix, to a server nobody connects to
-    let r = stream(&["el_rc_step", "--t-end", "0.001", "--speed", "0", "--rate", "1000", "--format", "bin", "--prefix", "rig", "--endpoint", "ws-listen://127.0.0.1:0", "--max-wall", "120"]);
+    let r = stream(&[
+        "el_rc_step",
+        "--t-end",
+        "0.001",
+        "--speed",
+        "0",
+        "--rate",
+        "1000",
+        "--format",
+        "bin",
+        "--prefix",
+        "rig",
+        "--endpoint",
+        "ws-listen://127.0.0.1:0",
+        "--max-wall",
+        "120",
+    ]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stderr.contains("ws-listen 127.0.0.1:"), "the transport reports its address: {}", r.stderr);
-    assert!(r.stderr.contains("1000 Hz frames") && r.stderr.contains("speed 0") && r.stderr.contains("Binary format"), "the settings are echoed: {}", r.stderr);
+    assert!(
+        r.stderr.contains("1000 Hz frames") && r.stderr.contains("speed 0") && r.stderr.contains("Binary format"),
+        "the settings are echoed: {}",
+        r.stderr
+    );
     assert!(r.stderr.contains("100 steps, 0.001 s simulated"), "t_end / dt = 100 steps: {}", r.stderr);
 }

@@ -11,7 +11,23 @@ fn motor_copper_loss_heats_mass() {
     let mut b = B::new("winding heat", "");
     let src = b.add("el_isource", "I", 0.0, 0.0, &[("dc", n(i))]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(r0)), ("la", n(1e-3)), ("k", n(0.06)), ("j", n(1e9)), ("thermal", Value::Bool(true)), ("c_th", n(0.0)), ("alpha_r", n(alpha)), ("T_ref", n(t_ref))]);
+    let m = b.add(
+        "el_dc_motor",
+        "Motor",
+        0.0,
+        0.0,
+        &[
+            ("preset", ch("Custom")),
+            ("ra", n(r0)),
+            ("la", n(1e-3)),
+            ("k", n(0.06)),
+            ("j", n(1e9)),
+            ("thermal", Value::Bool(true)),
+            ("c_th", n(0.0)),
+            ("alpha_r", n(alpha)),
+            ("T_ref", n(t_ref)),
+        ],
+    );
     let mass = b.add("th_mass", "Stator", 0.0, 0.0, &[("c", n(c)), ("T0", n(ta))]);
     let k = b.add("th_conduction", "Cooling", 0.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(gth))]);
     let amb = b.add("th_temperature", "Ambient", 0.0, 0.0, &[("T", f(FnSpec::Const { v: ta }))]);
@@ -31,7 +47,8 @@ fn motor_copper_loss_heats_mass() {
     let dt_inf = p0 * (1.0 + alpha * (ta - 273.15 - t_ref)) / (gth - p0 * alpha);
     let tau = c / (gth - p0 * alpha);
     let t = channel(&r, "Stator", "temperature");
-    let err = r.time.iter().zip(&t).map(|(s, x)| ((x - ta) - dt_inf * (1.0 - (-s / tau).exp())).abs()).fold(0.0, f64::max);
+    let err =
+        r.time.iter().zip(&t).map(|(s, x)| ((x - ta) - dt_inf * (1.0 - (-s / tau).exp())).abs()).fold(0.0, f64::max);
     println!("ΔT∞ {dt_inf} K, τ {tau} s, final ΔT {}, max deviation {err} K", t.last().unwrap() - ta);
     assert!(err < 0.01 * dt_inf, "max deviation {err} K of {dt_inf} K");
     // the winding (°C) takes the mass temperature (staggered exchange: one Run Setup step behind) and its

@@ -10,7 +10,13 @@ fn hydraulic_cylinder_hold() {
     let (dp, dr) = (0.1, 0.05);
     let mut bld = B::new("hydraulic hold", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 0.5))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        100.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 0.5))],
+    );
     bld.set_geom(mass, box_asset("Mass", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     let cyl = bld.add(
@@ -18,7 +24,15 @@ fn hydraulic_cylinder_hold() {
         "Cylinder",
         0.0,
         100.0,
-        &[("pt_mode", ch("Absolute")), ("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, 0.5)), ("f0", n(m * g)), ("piston_d", n(dp)), ("rod_d", n(dr)), ("input", f(FnSpec::Const { v: 0.0 }))],
+        &[
+            ("pt_mode", ch("Absolute")),
+            ("pa", v3(0.0, 0.0, 0.0)),
+            ("pb", v3(0.0, 0.0, 0.5)),
+            ("f0", n(m * g)),
+            ("piston_d", n(dp)),
+            ("rod_d", n(dr)),
+            ("input", f(FnSpec::Const { v: 0.0 })),
+        ],
     );
     bld.con(guide, "A", mass, "frame");
     bld.con(guide, "B", gnd, "frame");
@@ -38,7 +52,13 @@ fn hydraulic_cylinder_hold() {
     let z = channel(&r, "Mass", "position z");
     let drift = z.iter().fold(0.0f64, |a, x| a.max((x - 0.5).abs()));
     assert!(drift < 1e-3, "the mass moves by {drift} m");
-    assert!(rel(force[0], m * g) < 1e-2 && rel(*force.last().unwrap(), m * g) < 1e-2, "actuator force {} … {} vs {}", force[0], force.last().unwrap(), m * g);
+    assert!(
+        rel(force[0], m * g) < 1e-2 && rel(*force.last().unwrap(), m * g) < 1e-2,
+        "actuator force {} … {} vs {}",
+        force[0],
+        force.last().unwrap(),
+        m * g
+    );
     let k = r.time.len() - 1;
     assert!(rel(p1[k] * a1 - p2[k] * a2, m * g) < 1e-2, "p1·A1 − p2·A2 = {}", p1[k] * a1 - p2[k] * a2);
 }

@@ -109,15 +109,18 @@ fn logic_gates_schmitt_and_dff() {
                 "NOR" => !(va || vb),
                 "XOR" => va ^ vb,
                 "XNOR" => !(va ^ vb),
-                "MUX2" => if vb { true } else { va },
+                "MUX2" => {
+                    if vb {
+                        true
+                    } else {
+                        va
+                    }
+                }
                 _ => unreachable!(),
             };
             let lo_val = channel(&r, op, "logic_out")[k];
             let exp_f = if expected { 1.0 } else { 0.0 };
-            assert!(
-                (lo_val - exp_f).abs() < 0.1,
-                "Gate {op} at (A={va}, B={vb}): logic_out={lo_val} vs {exp_f}"
-            );
+            assert!((lo_val - exp_f).abs() < 0.1, "Gate {op} at (A={va}, B={vb}): logic_out={lo_val} vs {exp_f}");
         }
     }
 
@@ -182,13 +185,8 @@ fn logic_gates_schmitt_and_dff() {
     let st_s = channel(&rs, "SCH", "state");
     // Inverting Schmitt: state=1 initially, drops to 0 when Vin >= V_T+ = 1.17 V, rises back to 1 when Vin <= V_T- = 0.63 V
     let i_fall = st_s.windows(2).position(|w| w[0] > 0.5 && w[1] < 0.5).expect("Schmitt falling");
-    let i_rise = st_s
-        .windows(2)
-        .enumerate()
-        .skip(i_fall + 1)
-        .find(|(_, w)| w[0] < 0.5 && w[1] > 0.5)
-        .expect("Schmitt rising")
-        .0;
+    let i_rise =
+        st_s.windows(2).enumerate().skip(i_fall + 1).find(|(_, w)| w[0] < 0.5 && w[1] > 0.5).expect("Schmitt rising").0;
     assert!((vin_s[i_fall + 1] - 1.17).abs() < 0.03, "Schmitt V_T+={} vs 1.17 V", vin_s[i_fall + 1]);
     assert!((vin_s[i_rise + 1] - 0.63).abs() < 0.03, "Schmitt V_T-={} vs 0.63 V", vin_s[i_rise + 1]);
 

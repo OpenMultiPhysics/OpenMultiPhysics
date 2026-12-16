@@ -38,13 +38,19 @@ fn applied(method: ContactMethod, margin: f64, envelope: f64, split_box: bool) -
     p.study.collision_margin = margin;
     p.study.collision_envelope = envelope;
     let mut built = assemble(&p, 0).expect("assembly");
-    let bodies: Vec<(String, i32)> = built.visuals.iter().filter_map(|v| if let Visual::Body { id, name, .. } = v { Some((name.clone(), *id)) } else { None }).collect();
+    let bodies: Vec<(String, i32)> = built
+        .visuals
+        .iter()
+        .filter_map(|v| if let Visual::Body { id, name, .. } = v { Some((name.clone(), *id)) } else { None })
+        .collect();
     bodies.into_iter().map(|(name, id)| (name, built.sim.body_collision(id))).collect()
 }
 
 #[test]
 fn collision_margin_automatic() {
-    let get = |r: &[(String, [f64; 4])], name: &str| r.iter().find(|x| x.0 == name).unwrap_or_else(|| panic!("body {name} in {r:?}")).1;
+    let get = |r: &[(String, [f64; 4])], name: &str| {
+        r.iter().find(|x| x.0 == name).unwrap_or_else(|| panic!("body {name} in {r:?}")).1
+    };
     let near = |a: f64, e: f64| (a - e).abs() < 1e-6;
     let mut fails = vec![];
     let mut check = |what: &str, got: f64, want: f64| {

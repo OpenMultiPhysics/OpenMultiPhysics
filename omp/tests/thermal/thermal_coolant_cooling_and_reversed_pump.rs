@@ -29,17 +29,33 @@ fn thermal_coolant_cooling_and_reversed_pump() {
     let n = r.time.len();
     let tc = channel(&r, "CoolM", "temperature");
     let tw = channel(&r, "WarmM", "temperature");
-    assert!((tc[0] - 400.0).abs() < 1e-9 && (tw[0] - 200.0).abs() < 1e-9, "initial temperatures {} K and {} K", tc[0], tw[0]);
+    assert!(
+        (tc[0] - 400.0).abs() < 1e-9 && (tw[0] - 200.0).abs() < 1e-9,
+        "initial temperatures {} K and {} K",
+        tc[0],
+        tw[0]
+    );
     // first-order law, both directions
     for i in 0..n {
         let decay = 100.0 * (-r.time[i] / tau).exp();
         assert!((tc[i] - (T_IN + decay)).abs() < 1.0, "Cool at t = {} s: {} K vs {} K", r.time[i], tc[i], T_IN + decay);
         assert!((tw[i] - (T_IN - decay)).abs() < 1.0, "Warm at t = {} s: {} K vs {} K", r.time[i], tw[i], T_IN - decay);
         // mirror images
-        assert!(((tc[i] - T_IN) + (tw[i] - T_IN)).abs() < 1e-6, "mirror at t = {} s: {} K and {} K", r.time[i], tc[i], tw[i]);
+        assert!(
+            ((tc[i] - T_IN) + (tw[i] - T_IN)).abs() < 1e-6,
+            "mirror at t = {} s: {} K and {} K",
+            r.time[i],
+            tc[i],
+            tw[i]
+        );
     }
     let end = 100.0 * (-r.time[n - 1] / tau).exp();
-    assert!((tc[n - 1] - T_IN - end).abs() < 0.01 && (T_IN - tw[n - 1] - end).abs() < 0.01, "end state {} K / {} K vs +/- {end} K", tc[n - 1], tw[n - 1]);
+    assert!(
+        (tc[n - 1] - T_IN - end).abs() < 0.01 && (T_IN - tw[n - 1] - end).abs() < 0.01,
+        "end state {} K / {} K vs +/- {end} K",
+        tc[n - 1],
+        tw[n - 1]
+    );
     // enthalpy flows: net heat into the volume = G (T_in - T), on both sides of the sign change of the exchange
     for (tag, t) in [("Cool", &tc), ("Warm", &tw)] {
         let h_in = channel(&r, &format!("{tag}Pump"), "enthalpy flow (rel. 0 °C)");
@@ -49,7 +65,11 @@ fn thermal_coolant_cooling_and_reversed_pump() {
             let exact = G * (T_IN - t[i]);
             // the stream carries the volume temperature of the step it was solved in: allow the one internal step
             // (dt / tau = 0.8 %) by which an output sample can differ from it, which is far from a sign error
-            assert!((net - exact).abs() < 0.011 * exact.abs() + 1e-3, "{tag} at t = {} s: net enthalpy flow {net} W vs G (T_in - T) = {exact} W", r.time[i]);
+            assert!(
+                (net - exact).abs() < 0.011 * exact.abs() + 1e-3,
+                "{tag} at t = {} s: net enthalpy flow {net} W vs G (T_in - T) = {exact} W",
+                r.time[i]
+            );
         }
         // energy: heat given up by the volume = integral of G (T - T_in) dt
         let mut integral = 0.0;
@@ -57,16 +77,29 @@ fn thermal_coolant_cooling_and_reversed_pump() {
             integral += 0.5 * (t[i] + t[i - 1] - 2.0 * T_IN) * (r.time[i] - r.time[i - 1]);
         }
         let lost = C * (t[0] - t[n - 1]);
-        assert!((lost - G * integral).abs() < 0.01 * C * 100.0, "{tag}: volume lost {lost} J, stream carried {} J", G * integral);
+        assert!(
+            (lost - G * integral).abs() < 0.01 * C * 100.0,
+            "{tag}: volume lost {lost} J, stream carried {} J",
+            G * integral
+        );
     }
     // sense of rotation: speed, torque and flow rate change sign; shaft power stays positive
     let (sc, sw) = (last(&r, "CoolPump", "speed"), last(&r, "WarmPump", "speed"));
     assert!(sc > 2990.0 && sw < -2990.0 && (sc + sw).abs() < 1e-4, "speeds {sc} rpm and {sw} rpm");
     let (tqc, tqw) = (last(&r, "CoolPump", "load torque"), last(&r, "WarmPump", "load torque"));
-    assert!(tqc < 0.0 && tqw > 0.0 && (tqc + tqw).abs() < 1e-9, "load torques {tqc} N m and {tqw} N m oppose the rotation");
-    assert!(rel(tqw.abs(), 60.0 / (3000.0 * std::f64::consts::PI / 30.0)) < 1e-4, "torque magnitude {tqw} N m vs P_rated / omega_rated");
+    assert!(
+        tqc < 0.0 && tqw > 0.0 && (tqc + tqw).abs() < 1e-9,
+        "load torques {tqc} N m and {tqw} N m oppose the rotation"
+    );
+    assert!(
+        rel(tqw.abs(), 60.0 / (3000.0 * std::f64::consts::PI / 30.0)) < 1e-4,
+        "torque magnitude {tqw} N m vs P_rated / omega_rated"
+    );
     let (qc, qw) = (last(&r, "CoolPump", "flow rate"), last(&r, "WarmPump", "flow rate"));
-    assert!(rel(qc, 6.0) < 1e-3 && rel(qw, -6.0) < 1e-3 && (qc + qw).abs() < 1e-9, "signed flow rates {qc} and {qw} L/min");
+    assert!(
+        rel(qc, 6.0) < 1e-3 && rel(qw, -6.0) < 1e-3 && (qc + qw).abs() < 1e-9,
+        "signed flow rates {qc} and {qw} L/min"
+    );
     let q_ret = last(&r, "WarmReturn", "flow rate");
     assert!(rel(q_ret, -6.0) < 1e-3, "follower WarmReturn must reverse flow with WarmPump: {q_ret} L/min");
     // |torque| x |omega| = shaft power; shaft energy = integral of the pump power
@@ -75,7 +108,11 @@ fn thermal_coolant_cooling_and_reversed_pump() {
         let pw = channel(&r, &format!("{tag}Pump"), "shaft power");
         let tq = last(&r, &format!("{tag}Pump"), "load torque");
         let om = last(&r, &format!("{tag}Pump"), "speed") * std::f64::consts::PI / 30.0;
-        assert!(rel(tq.abs() * om.abs(), *pw.last().unwrap()) < 1e-9, "{tag}: torque {tq} N m, speed {om} rad/s, power {} W", pw.last().unwrap());
+        assert!(
+            rel(tq.abs() * om.abs(), *pw.last().unwrap()) < 1e-9,
+            "{tag}: torque {tq} N m, speed {om} rad/s, power {} W",
+            pw.last().unwrap()
+        );
         let ke = 0.5 * 1000.0 * (w[0] * w[0] - w[n - 1] * w[n - 1]);
         let e_pump: f64 = (1..n).map(|i| pw[i] * (r.time[i] - r.time[i - 1])).sum();
         assert!(rel(ke, e_pump) < 3e-3, "{tag}: shaft lost {ke} J, pump took {e_pump} J");
@@ -91,7 +128,20 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
     // Loop 1: shaft-driven pump turning backwards (-3000 rpm), with 20 W of pump heat entering its downstream ('in') node
     let shaft = b.add("shaft", "Shaft", 120.0, 200.0, &[("inertia", n(1000.0)), ("speed0", n(-w_r))]);
     let in1 = b.add("th_temperature", "Inlet1", 0.0, 100.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    let pump = b.add("th_pump", "RevPump", 120.0, 100.0, &[("q", n(6.0)), ("n_rated", n(3000.0)), ("p_rated", n(60.0)), ("heat_frac", n(0.0)), ("rho", n(1000.0)), ("cp", n(4000.0))]);
+    let pump = b.add(
+        "th_pump",
+        "RevPump",
+        120.0,
+        100.0,
+        &[
+            ("q", n(6.0)),
+            ("n_rated", n(3000.0)),
+            ("p_rated", n(60.0)),
+            ("heat_frac", n(0.0)),
+            ("rho", n(1000.0)),
+            ("cp", n(4000.0)),
+        ],
+    );
     let m1 = b.add("th_mass", "Vol1", 260.0, 100.0, &[("c", n(500.0)), ("T0", n(320.0))]);
     let ret1 = b.add("th_flow", "Ret1", 400.0, 100.0, &[("same_as", Value::Text("RevPump".into()))]);
     let dr1 = b.add("th_temperature", "Drain1", 540.0, 100.0, &[("T", f(FnSpec::Const { v: 400.0 }))]);
@@ -103,7 +153,13 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
 
     // Loop 2: th_flow with negative flow rate (-6 L/min) and matching follower
     let in2 = b.add("th_temperature", "Inlet2", 0.0, 340.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    let f_a = b.add("th_flow", "NegFlowA", 120.0, 340.0, &[("q", n(-6.0)), ("speed", f(FnSpec::Const { v: 1.0 })), ("rho", n(1000.0)), ("cp", n(4000.0))]);
+    let f_a = b.add(
+        "th_flow",
+        "NegFlowA",
+        120.0,
+        340.0,
+        &[("q", n(-6.0)), ("speed", f(FnSpec::Const { v: 1.0 })), ("rho", n(1000.0)), ("cp", n(4000.0))],
+    );
     let m2 = b.add("th_mass", "Vol2", 260.0, 340.0, &[("c", n(500.0)), ("T0", n(320.0))]);
     let f_b = b.add("th_flow", "NegFlowB", 400.0, 340.0, &[("same_as", Value::Text("NegFlowA".into()))]);
     let dr2 = b.add("th_temperature", "Drain2", 540.0, 340.0, &[("T", f(FnSpec::Const { v: 400.0 }))]);
@@ -122,10 +178,9 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
     let r = run(&b.p, 0);
 
     // Both loops draw 400 K fluid from Drain -> Vol -> Inlet, so Vol warms from 320 K to 400 K (not 300 K!)
-    for (vol, link_in, link_out, inlet, drain) in [
-        ("Vol1", "RevPump", "Ret1", "Inlet1", "Drain1"),
-        ("Vol2", "NegFlowA", "NegFlowB", "Inlet2", "Drain2"),
-    ] {
+    for (vol, link_in, link_out, inlet, drain) in
+        [("Vol1", "RevPump", "Ret1", "Inlet1", "Drain1"), ("Vol2", "NegFlowA", "NegFlowB", "Inlet2", "Drain2")]
+    {
         let tv = last(&r, vol, "temperature");
         let end_exact = 400.0 - 80.0 * (-10.0 / (C / G)).exp();
         assert!((tv - end_exact).abs() < 0.05, "{vol}: settled at {tv} K vs reversed-donor exact {end_exact} K");
@@ -136,7 +191,10 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
         let q_inlet_out = last(&r, inlet, "heat flow out");
         let h_in = last(&r, link_in, "enthalpy flow (rel. 0 °C)");
         let h_out = last(&r, link_out, "enthalpy flow (rel. 0 °C)");
-        assert!(h_in < 0.0 && h_out < 0.0, "{link_in}/{link_out}: reversed enthalpy flows must be negative ({h_in}, {h_out} W)");
+        assert!(
+            h_in < 0.0 && h_out < 0.0,
+            "{link_in}/{link_out}: reversed enthalpy flows must be negative ({h_in}, {h_out} W)"
+        );
         assert!(rel(q_drain_in, G * (400.0 - 273.15)) < 2e-3, "{drain}: heat flow in {q_drain_in} W");
         assert!(rel(q_inlet_out, G * (tv - 273.15)) < 2e-3, "{inlet}: heat flow out {q_inlet_out} W");
     }

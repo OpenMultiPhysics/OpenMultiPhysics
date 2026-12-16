@@ -52,7 +52,14 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
     );
     b.p.study.kind = StudyKind::Static;
     let r = run(&b.p, 0);
-    let curve = |name: &str| -> Vec<f64> { r.curves.iter().find(|c| c.comp == "Flame" && c.name == name).unwrap_or_else(|| panic!("curve {name}")).y.clone() };
+    let curve = |name: &str| -> Vec<f64> {
+        r.curves
+            .iter()
+            .find(|c| c.comp == "Flame" && c.name == name)
+            .unwrap_or_else(|| panic!("curve {name}"))
+            .y
+            .clone()
+    };
     let phis = r.curves.iter().find(|c| c.comp == "Flame" && c.name == "T_eq").expect("T_eq curve").x.clone();
     let t_eq = curve("T_eq");
     assert_eq!(phis.len(), N as usize);
@@ -63,7 +70,12 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
     let kmax = (0..t_eq.len()).fold(0, |b, k| if t_eq[k] > t_eq[b] { k } else { b });
     assert!(phis[kmax] >= 1.0 - 1e-9 && phis[kmax] <= 1.1 + 1e-9, "T_max at φ = {}", phis[kmax]);
     assert!((t_eq[kmax] - 2232.0).abs() < 10.0, "T_max = {} K vs 2232 K", t_eq[kmax]);
-    assert!((metric(&r, "Flame", "T_max") - t_eq[kmax]).abs() < 1e-9, "T_max metric {} vs curve {}", metric(&r, "Flame", "T_max"), t_eq[kmax]);
+    assert!(
+        (metric(&r, "Flame", "T_max") - t_eq[kmax]).abs() < 1e-9,
+        "T_max metric {} vs curve {}",
+        metric(&r, "Flame", "T_max"),
+        t_eq[kmax]
+    );
     // a single maximum
     for k in 0..kmax {
         assert!(t_eq[k + 1] > t_eq[k], "T_ad not rising at φ = {}: {} -> {}", phis[k], t_eq[k], t_eq[k + 1]);
@@ -81,7 +93,14 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
         assert!((tot - 1.0).abs() < 1e-4, "φ = {phi}: the listed species add up to {tot}");
         let hc = (2.0 * xs("H2O", k) + 2.0 * xs("H2", k) + xs("OH", k) + xs("H", k)) / (xs("CO2", k) + xs("CO", k));
         assert!((hc / 4.0 - 1.0).abs() < 2e-4, "φ = {phi}: H/C = {hc} vs 4");
-        let on = (2.0 * xs("CO2", k) + xs("H2O", k) + xs("CO", k) + 2.0 * xs("O2", k) + xs("NO", k) + xs("OH", k) + xs("O", k)) / (2.0 * xs("N2", k) + xs("NO", k));
+        let on = (2.0 * xs("CO2", k)
+            + xs("H2O", k)
+            + xs("CO", k)
+            + 2.0 * xs("O2", k)
+            + xs("NO", k)
+            + xs("OH", k)
+            + xs("O", k))
+            / (2.0 * xs("N2", k) + xs("NO", k));
         let on_ref = 4.0 / 15.04;
         assert!(rel(on, on_ref) < 2e-4, "φ = {phi}: O/N = {on} vs {on_ref}");
         // first law with the NASA polynomials of the solver

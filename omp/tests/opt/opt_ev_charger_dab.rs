@@ -9,8 +9,8 @@ use omp::opt::kpi::eval_measurement;
 use omp::opt::run_optimization;
 use omp::opt::schema::EvalStatus;
 use omp::run::CaseResult;
-use std::sync::atomic::AtomicBool;
 use std::f64::consts::TAU;
+use std::sync::atomic::AtomicBool;
 
 fn harmonic_case_result() -> CaseResult {
     let f0 = 60.0_f64;
@@ -27,7 +27,8 @@ fn harmonic_case_result() -> CaseResult {
         // Analytic THD for t >= 0.03 s (3 full cycles): sqrt(3^2 + 4^2) / 100 = 0.05 (5.0 %)
         // Analytic RMS for t >= 0.03 s: sqrt(2^2 + 0.5*(100^2 + 3^2 + 4^2)) = sqrt(5016.5) = 70.82725464...
         let dc = if t < 0.02 { 50.0 * (1.0 - t / 0.02) + 2.0 } else { 2.0 };
-        let val = dc + 100.0 * (TAU * f0 * t).sin() + 3.0 * (5.0 * TAU * f0 * t).sin() + 4.0 * (7.0 * TAU * f0 * t).cos();
+        let val =
+            dc + 100.0 * (TAU * f0 * t).sin() + 3.0 * (5.0 * TAU * f0 * t).sin() + 4.0 * (7.0 * TAU * f0 * t).cos();
         y.push(val);
     }
     CaseResult {
@@ -68,6 +69,9 @@ fn harmonic_case_result() -> CaseResult {
         sensor_raw: vec![],
         audit: None,
         topopt: None,
+        store: None,
+        store_key: omp::run::StoreKey::fresh(),
+        sections: Default::default(),
     }
 }
 
@@ -97,7 +101,8 @@ fn opt_ev_charger_dab_check_layout_nominal_and_pareto() {
 
     // Nominal 480 VAC -> 800 V / 75 kW case
     let res = run(&p, 0);
-    let rating_notes: Vec<&str> = res.log.iter().flat_map(|l| l.lines()).filter(|l| l.contains("exceeds the rat")).collect();
+    let rating_notes: Vec<&str> =
+        res.log.iter().flat_map(|l| l.lines()).filter(|l| l.contains("exceeds the rat")).collect();
     assert!(rating_notes.is_empty(), "unexpected device rating notes: {rating_notes:?}");
 
     let vout_ss = eval_measurement("mean(\"Vout.voltage\", 0.03, 0.08)", &res, &[], "").unwrap();
@@ -118,11 +123,7 @@ fn opt_ev_charger_dab_check_layout_nominal_and_pareto() {
         opt_cfg.settings.max_evals = 14;
     }
     let opt_res = run_optimization(&p_opt, &AtomicBool::new(false), None).expect("opt_ev_charger_dab optimization");
-    let feasible: Vec<_> = opt_res
-        .candidates
-        .iter()
-        .filter(|c| c.status == EvalStatus::Ok && c.feasible)
-        .collect();
+    let feasible: Vec<_> = opt_res.candidates.iter().filter(|c| c.status == EvalStatus::Ok && c.feasible).collect();
     assert!(feasible.len() >= 3, "expected >= 3 feasible candidates, got {}", feasible.len());
     for c in &feasible {
         assert!(c.objectives[0] > 97.0, "feasible efficiency too low: {}", c.objectives[0]);

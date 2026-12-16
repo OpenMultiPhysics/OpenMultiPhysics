@@ -45,7 +45,13 @@ fn correlation_body_heat_equals_enthalpy_gained_by_the_fluid() {
         ],
     );
     b.set_geom(dom, rect_asset("Duct", [0.0, 0.0], [0.3, 0.06], 0.0));
-    let cyl = b.add("cfd_body", "Cylinder", 120.0, 120.0, &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)"))]);
+    let cyl = b.add(
+        "cfd_body",
+        "Cylinder",
+        120.0,
+        120.0,
+        &[("source", ch("Geometry asset")), ("heat", ch("Forced convection correlation (local flow speed)"))],
+    );
     b.set_geom(cyl, circle_asset("Cylinder", [-0.06, 0.0], 0.5 * d_cyl));
     b.con(cyl, "domain", dom, "objects");
     let node = b.add("th_mass", "Node", 120.0, 300.0, &[("c", n(c_node)), ("T0", n(t0))]);
@@ -84,5 +90,9 @@ fn correlation_body_heat_equals_enthalpy_gained_by_the_fluid() {
     let area = std::f64::consts::PI * d_cyl * depth;
     let dt_film = mean(&t_node) - t0;
     let want = p_src / (mean(&h_film) * area);
-    assert!(rel(dt_film, want) < 0.05, "node excess {dt_film} K vs P / (h A) = {want} K (h = {} W/(m²·K))", mean(&h_film));
+    assert!(
+        rel(dt_film, want) < 0.05,
+        "node excess {dt_film} K vs P / (h A) = {want} K (h = {} W/(m²·K))",
+        mean(&h_film)
+    );
 }

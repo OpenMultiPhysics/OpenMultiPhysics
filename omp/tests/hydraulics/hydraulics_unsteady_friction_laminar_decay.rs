@@ -63,9 +63,16 @@ fn unsteady_friction_laminar_decay() {
     assert!(rel(sig_z, s_z) < 0.06, "Zielke decay {sig_z} 1/s vs analytic {s_z} 1/s");
     assert!(rel(sig_q, s_q) < 0.06, "quasi-steady decay {sig_q} 1/s vs analytic {s_q} 1/s");
     assert!(rel(sig_t, s_z) < 0.12, "Trikha decay {sig_t} 1/s vs analytic {s_z} 1/s");
-    assert!(sig_z > 1.3 * sig_q, "unsteady friction must damp the laminar transient more than quasi-steady friction ({sig_z} vs {sig_q})");
+    assert!(
+        sig_z > 1.3 * sig_q,
+        "unsteady friction must damp the laminar transient more than quasi-steady friction ({sig_z} vs {sig_q})"
+    );
     let t_z = period(&r.time, &pz, 0.08);
     let t_q = period(&r.time, &pq, 0.08);
-    assert!(rel(t_z, 2.0 * std::f64::consts::PI / w_z) < 0.03, "Zielke period {t_z} s vs {} s", 2.0 * std::f64::consts::PI / w_z);
+    assert!(
+        rel(t_z, 2.0 * std::f64::consts::PI / w_z) < 0.03,
+        "Zielke period {t_z} s vs {} s",
+        2.0 * std::f64::consts::PI / w_z
+    );
     assert!(rel(t_q, 4.0 * 20.0 / 1276.6) < 0.03, "quasi-steady period {t_q} s vs 4L/a");
 }

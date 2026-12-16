@@ -25,7 +25,11 @@ fn junction_conserves_the_myers_energy_flux() {
     let m2 = m1 * s1 / s2;
     let t = area_change(&g, s1, s2, m1, m2);
     // an arbitrary state [p; Q] on the downstream side (amplitudes of the order of 100 Pa, 1e-3 m³/s)
-    for x2 in [[C::new(100.0, 30.0), C::new(2.0e-3, -1.0e-3)], [C::new(-40.0, 75.0), C::new(-5.0e-4, 3.0e-3)], [C::new(1.0, 0.0), C::new(0.0, 0.0)]] {
+    for x2 in [
+        [C::new(100.0, 30.0), C::new(2.0e-3, -1.0e-3)],
+        [C::new(-40.0, 75.0), C::new(-5.0e-4, 3.0e-3)],
+        [C::new(1.0, 0.0), C::new(0.0, 0.0)],
+    ] {
         let x1 = [t[0] * x2[0] + t[1] * x2[1], t[2] * x2[0] + t[3] * x2[1]];
         let (e1, e2) = (flux(&g, x1, s1, m1), flux(&g, x2, s2, m2));
         assert!((e1 - e2).abs() <= 1e-10 * e1.abs().max(e2.abs()).max(1e-30), "E1 = {e1}, E2 = {e2}");

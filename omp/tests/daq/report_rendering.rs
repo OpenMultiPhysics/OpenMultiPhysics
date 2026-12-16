@@ -7,9 +7,13 @@ use omp::studies::drive_cycle::*;
 use omp::studies::effmap::*;
 
 fn result_for(mass: f64) -> (omp::run::CaseResult, DriveCycleResult) {
-    let drive = MotorDrive::new(PmsmSpec::linear(4.0, 0.015, 0.2e-3, 0.6e-3, 0.095), DriveLimits { vdc: 400.0, k_u: 0.95, svpwm: true, i_max: 400.0 });
+    let drive = MotorDrive::new(
+        PmsmSpec::linear(4.0, 0.015, 0.2e-3, 0.6e-3, 0.095),
+        DriveLimits { vdc: 400.0, k_u: 0.95, svpwm: true, i_max: 400.0 },
+    );
     let map = compute_map(&drive, &EffMapSettings { speed_max_rpm: 9000.0, n_speed: 13, n_torque: 11 }).unwrap();
-    let cycle = DriveCycle::from_speed_kmh("ramp", 1.0, &[0.0, 10.0, 20.0, 30.0, 40.0, 40.0, 30.0, 20.0, 10.0, 0.0, 0.0]);
+    let cycle =
+        DriveCycle::from_speed_kmh("ramp", 1.0, &[0.0, 10.0, 20.0, 30.0, 40.0, 40.0, 30.0, 20.0, 10.0, 0.0, 0.0]);
     let mut car = VehicleSpec::default();
     car.mass_kg = mass;
     let r = simulate_drive_cycle(&cycle, &car, &map).unwrap();
@@ -53,7 +57,9 @@ fn report_template_renders_and_refreshes() {
     assert!(rep.plots[0].png.starts_with(&[0x89, b'P', b'N', b'G']));
     assert!(rep.plots[0].svg.contains("<svg") && rep.plots[0].svg.contains("polyline"));
     // HTML with the inline SVG, table and heading
-    assert!(rep.html.contains("<h1>Cycle report: ramp</h1>") && rep.html.contains("<table>") && rep.html.contains("<svg"));
+    assert!(
+        rep.html.contains("<h1>Cycle report: ramp</h1>") && rep.html.contains("<table>") && rep.html.contains("<svg")
+    );
     // strict mode turns the unresolved pointer into an error
     assert!(render_report_opts(TEMPLATE, &ctx, true).is_err());
 

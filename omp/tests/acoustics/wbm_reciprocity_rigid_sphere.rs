@@ -13,12 +13,24 @@ use crate::common::*;
 
 fn sphere_with_source(src: [f64; 3], mic: [f64; 3]) -> Project {
     let mut b = B::new("reciprocity", "");
-    let dom = b.add("ac_domain", "Fluid", 380.0, 320.0, &[("adim", ch("3D")), ("region", ch("Unbounded (radiation / scattering)")), ("radius", n(0.0))]);
+    let dom = b.add(
+        "ac_domain",
+        "Fluid",
+        380.0,
+        320.0,
+        &[("adim", ch("3D")), ("region", ch("Unbounded (radiation / scattering)")), ("radius", n(0.0))],
+    );
     let sph = b.add("ac_obstacle", "Sphere", 80.0, 130.0, &[("bc", ch("Rigid"))]);
     b.set_geom(sph, sphere_asset("Sphere", [0.0; 3], 0.2));
     let s = b.add("ac_source", "Monopole", 230.0, 130.0, &[("pos", v3(src[0], src[1], src[2])), ("strength", n(1.0))]);
     let m = b.add("ac_mic", "Microphone", 380.0, 130.0, &[("pos", v3(mic[0], mic[1], mic[2]))]);
-    let ac = b.add("wbm_acoustics", "Acoustics", 640.0, 320.0, &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.0)), ("store_fields", Value::Bool(false))]);
+    let ac = b.add(
+        "wbm_acoustics",
+        "Acoustics",
+        640.0,
+        320.0,
+        &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.0)), ("store_fields", Value::Bool(false))],
+    );
     for id in [sph, s, m] {
         b.con(id, "domain", dom, "boundaries");
     }
@@ -38,14 +50,22 @@ fn wbm_reciprocity_rigid_sphere() {
     let (a, b) = ([-0.6, 0.1, 0.05], [0.4, 0.5, -0.2]);
     let spl = |r: &CaseResult| {
         let s: Vec<_> = r.spectra.iter().filter(|s| s.name.starts_with("SPL at (")).collect();
-        assert_eq!(s.len(), 1, "one microphone expected: {:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            s.len(),
+            1,
+            "one microphone expected: {:?}",
+            r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
         s[0].data.clone()
     };
     let ab = spl(&run(&sphere_with_source(a, b), 0));
     let ba = spl(&run(&sphere_with_source(b, a), 0));
     assert_eq!(ab.len(), ba.len());
     for (k, (x, y)) in ab.iter().zip(&ba).enumerate() {
-        assert!(x.is_finite() && y.is_finite() && (x - y).abs() < 0.01, "line {k}: source at A, mic at B: {x:.3} dB vs source at B, mic at A: {y:.3} dB");
+        assert!(
+            x.is_finite() && y.is_finite() && (x - y).abs() < 0.01,
+            "line {k}: source at A, mic at B: {x:.3} dB vs source at B, mic at A: {y:.3} dB"
+        );
     }
     // not the free-field value of the direct path (the sphere scatters): at the highest line it differs clearly
     let k = ab.len() - 1;

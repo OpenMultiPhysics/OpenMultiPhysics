@@ -8,9 +8,7 @@
 
 use omp::pde::linsolve::{LinearSolverConfig, Method, PrecondKind, solve};
 use omp::pde::sparse::gallery;
-use omp::pde::{
-    C64, CsrMatrix, IdentityPrecond, Jacobi, Scalar, SolverOptions, bicgstab, cg, cocg, gmres, minres,
-};
+use omp::pde::{C64, CsrMatrix, IdentityPrecond, Jacobi, Scalar, SolverOptions, bicgstab, cg, cocg, gmres, minres};
 
 struct Lcg(u64);
 impl Lcg {
@@ -90,7 +88,8 @@ fn pde_krylov_exact_vs_direct() {
     let i1 = C64::new(0.0, 1.0);
     let cre = random_sparse(n, 4, &mut rng);
     let cim = random_sparse(n, 4, &mut rng);
-    let c: CsrMatrix<C64> = cre.map(|v| C64::new(v, 0.0)).add_scaled(C64::new(1.0, 0.0), &cim.map(|v| C64::new(v, 0.0)), i1).unwrap();
+    let c: CsrMatrix<C64> =
+        cre.map(|v| C64::new(v, 0.0)).add_scaled(C64::new(1.0, 0.0), &cim.map(|v| C64::new(v, 0.0)), i1).unwrap();
     let eye: CsrMatrix<C64> = CsrMatrix::identity(n);
     let one = C64::new(1.0, 0.0);
     let bc: Vec<C64> = (0..n).map(|_| C64::new(rng.next() - 0.5, rng.next() - 0.5)).collect();
@@ -145,8 +144,19 @@ fn pde_krylov_exact_vs_direct() {
     let p: CsrMatrix<f64> = gallery::poisson_2d(40, 40);
     let bp = vec![1.0; 1600];
     let xd = p.direct_solve(&bp).unwrap();
-    for spec in ["direct", "cg+amg", "cg_ssor(1.2)", "pcg+sgs", "gmres(40)+ilu(1)", "bicgstab+ilu0", "minres+jacobi", "cocg+jacobi", "amg"] {
-        let cfg = LinearSolverConfig::parse(spec).unwrap_or_else(|e| panic!("parse {spec}: {e}")).with_tolerance(1e-11, 5000);
+    for spec in [
+        "direct",
+        "cg+amg",
+        "cg_ssor(1.2)",
+        "pcg+sgs",
+        "gmres(40)+ilu(1)",
+        "bicgstab+ilu0",
+        "minres+jacobi",
+        "cocg+jacobi",
+        "amg",
+    ] {
+        let cfg =
+            LinearSolverConfig::parse(spec).unwrap_or_else(|e| panic!("parse {spec}: {e}")).with_tolerance(1e-11, 5000);
         let mut x = vec![0.0; 1600];
         let s = solve(&p, &bp, &mut x, &cfg).unwrap_or_else(|e| panic!("{spec}: {e}"));
         assert!(s.converged, "{spec}: {:?} after {} iterations", s.reason, s.iterations);

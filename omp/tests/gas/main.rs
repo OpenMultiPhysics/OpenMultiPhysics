@@ -88,3 +88,4 @@ mod rocket_nozzle_fv_mass_balance;
 mod rocket_nozzle_fv_over_expanded_shock_enters_bell;
 mod rocket_nozzle_ideal;
 mod stirred_reactor_energy_balance;
+mod turbo_compressor_flutter;

@@ -40,7 +40,10 @@ fn ends_are_passive_and_reflect_less_with_frequency() {
             let z = zeta(kind, ka);
             assert!(z.re >= 0.0, "{kind:?} ka = {ka}: Re Z = {}", z.re);
             let r = ((z - C::new(1.0, 0.0)) / (z + C::new(1.0, 0.0))).norm();
-            assert!(r <= prev + 1e-9, "{kind:?} ka = {ka}: |R| = {r} is not below the value at the previous ka ({prev})");
+            assert!(
+                r <= prev + 1e-9,
+                "{kind:?} ka = {ka}: |R| = {r} is not below the value at the previous ka ({prev})"
+            );
             prev = r;
         }
     }

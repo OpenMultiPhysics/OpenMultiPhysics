@@ -5,13 +5,19 @@
 
 use crate::common::*;
 use omp::attest::checks::{self, CheckInput, CheckOpts, CheckReport, Status};
-use omp::attest::{DISCLAIMER, LEGACY_FORMAT, Manifest, PackOptions, SigBlock, build_pack, generate_key, sign, verify_pack};
+use omp::attest::{
+    DISCLAIMER, LEGACY_FORMAT, Manifest, PackOptions, SigBlock, build_pack, generate_key, sign, verify_pack,
+};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn scratch(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("omp-test-attest-{tag}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let d = std::env::temp_dir().join(format!(
+        "omp-test-attest-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -28,7 +34,15 @@ fn pack(out: &Path, key: Option<omp::attest::KeyFile>, zip: bool) -> omp::attest
     let mut o = BTreeMap::new();
     o.insert("width_mm".to_string(), "0.5".to_string());
     o.insert("current_a".to_string(), "0.01".to_string());
-    let po = PackOptions { name: "rc".into(), checks: vec!["ipc2152".into()], opts: CheckOpts(o), key, zip, out: out.to_path_buf(), ..Default::default() };
+    let po = PackOptions {
+        name: "rc".into(),
+        checks: vec!["ipc2152".into()],
+        opts: CheckOpts(o),
+        key,
+        zip,
+        out: out.to_path_buf(),
+        ..Default::default()
+    };
     build_pack(&p, vec![], &po).expect("pack")
 }
 
@@ -44,7 +58,10 @@ fn signed_pack_verifies_and_tampering_is_detected() {
     assert_eq!(s.manifest.format, "omp-attest-1");
     assert_eq!(s.manifest.overall, "meets", "{:?}", s.manifest.checks);
     assert_eq!(s.manifest.disclaimer, DISCLAIMER);
-    assert!(s.manifest.files.iter().any(|f| f.path == "model.omp.json") && s.manifest.files.iter().any(|f| f.path == "report.md"));
+    assert!(
+        s.manifest.files.iter().any(|f| f.path == "model.omp.json")
+            && s.manifest.files.iter().any(|f| f.path == "report.md")
+    );
     // the evidence-pack report and report.json carry the V&V statement; the verdict wording is not regulatory
     let md = std::fs::read_to_string(out.join("report.md")).unwrap();
     assert!(md.starts_with("# Evidence pack: rc") && md.contains(DISCLAIMER) && md.contains("meets criterion"), "{md}");
@@ -156,7 +173,12 @@ fn a_pack_of_the_former_format_still_verifies() {
     }
     m.signature = None;
     let sig = sign::sign(&key, &m.signed_bytes()).unwrap();
-    m.signature = Some(SigBlock { algorithm: "ed25519".into(), public_key: key.public.clone(), signature: sig, label: key.label.clone() });
+    m.signature = Some(SigBlock {
+        algorithm: "ed25519".into(),
+        public_key: key.public.clone(),
+        signature: sig,
+        label: key.label.clone(),
+    });
     std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
     let r = verify_pack(&out, Some(&key.public)).unwrap();
     assert!(r.ok && r.signature_valid == Some(true), "{:?}", r.problems);
@@ -200,7 +222,12 @@ fn standards_tables_are_public_or_user_supplied() {
     let mut o = BTreeMap::new();
     o.insert("voltage_channel".to_string(), "x|v".to_string());
     let root = scratch("ieee");
-    let po = PackOptions { checks: vec!["ieee1547".into()], opts: CheckOpts(o), out: root.join("pack"), ..Default::default() };
+    let po = PackOptions {
+        checks: vec!["ieee1547".into()],
+        opts: CheckOpts(o),
+        out: root.join("pack"),
+        ..Default::default()
+    };
     let e = build_pack(&demo_id("el_rc_step"), vec![], &po).unwrap_err();
     assert!(e.contains("envelope=<file.json>") && e.contains("not built in"), "{e}");
     let _ = std::fs::remove_dir_all(&root);
@@ -218,7 +245,12 @@ fn unknown_manifest_fields_are_signed() {
     m.signature = None;
     m.extra.insert("future_field".into(), serde_json::json!({"n": 1, "tags": ["a"]}));
     let sig = sign::sign(&key, &m.signed_bytes()).unwrap();
-    m.signature = Some(SigBlock { algorithm: "ed25519".into(), public_key: key.public.clone(), signature: sig, label: String::new() });
+    m.signature = Some(SigBlock {
+        algorithm: "ed25519".into(),
+        public_key: key.public.clone(),
+        signature: sig,
+        label: String::new(),
+    });
     std::fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
     let r = verify_pack(&out, Some(&key.public)).unwrap();
     assert!(r.ok && r.signature_valid == Some(true), "{:?}", r.problems);

@@ -29,14 +29,37 @@ const F: f64 = 100.0;
 
 fn hub_on_beam(integrator: Integrator, dt: f64, t_end: f64) -> CaseResult {
     let mut bld = B::new("beam with a heavy hub", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(0.02)), ("wz", n(0.02)), ("E", n(2e11)), ("nu", n(0.0)), ("rho", n(7800.0)), ("beta", n(0.0)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(0.1)),
+            ("min_size", n(0.1)),
+            ("wy", n(0.02)),
+            ("wz", n(0.02)),
+            ("E", n(2e11)),
+            ("nu", n(0.0)),
+            ("rho", n(7800.0)),
+            ("beta", n(0.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
     let hub = bld.add("body", "Hub", 500.0, 100.0, &[("density", n(160000.0)), ("pos", v3(1.0, 0.0, 0.0))]);
     bld.set_geom(hub, box_asset("Hub", [0.0; 3], [0.05, 0.05, 0.05], [0.0; 3]));
     bld.con(bm, "end B", hub, "frame");
     // the application point is the hub centre, so the force makes no moment about it
-    let ld = bld.add("force", "Load", 500.0, 250.0, &[("point", v3(1.0, 0.0, 0.0)), ("dir", v3(0.0, 0.0, -F)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let ld = bld.add(
+        "force",
+        "Load",
+        500.0,
+        250.0,
+        &[("point", v3(1.0, 0.0, 0.0)), ("dir", v3(0.0, 0.0, -F)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(ld, "to", hub, "frame");
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
@@ -51,7 +74,10 @@ fn hub_on_beam(integrator: Integrator, dt: f64, t_end: f64) -> CaseResult {
 
 /// Largest value of `y` over the samples with `t0 <= t <= t1`, and its time.
 fn peak(t: &[f64], y: &[f64], t0: f64, t1: f64) -> (f64, f64) {
-    t.iter().zip(y).filter(|(t, _)| **t >= t0 && **t <= t1).fold((f64::MIN, 0.0), |a, (t, y)| if *y > a.0 { (*y, *t) } else { a })
+    t.iter()
+        .zip(y)
+        .filter(|(t, _)| **t >= t0 && **t <= t1)
+        .fold((f64::MIN, 0.0), |a, (t, y)| if *y > a.0 { (*y, *t) } else { a })
 }
 
 #[test]

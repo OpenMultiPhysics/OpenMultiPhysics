@@ -57,28 +57,54 @@ fn aging_bond_wire_and_bearing_monitors_match_closed_forms() {
     // 10 K rule: <2^((T - 105)/10)> = 2^-2 I0(2 ln 2)
     let acc_10k = 0.25 * bessel_i0(2.0 * 2f64.ln());
     let d_10k = hours / 20000.0 * acc_10k;
-    assert!(rel(metric(&r0, "Rule10K", "damage"), d_10k) < 1e-3, "10 K rule damage {} vs {d_10k}", metric(&r0, "Rule10K", "damage"));
+    assert!(
+        rel(metric(&r0, "Rule10K", "damage"), d_10k) < 1e-3,
+        "10 K rule damage {} vs {d_10k}",
+        metric(&r0, "Rule10K", "damage")
+    );
     assert!(rel(metric(&r0, "Rule10K", "mean aging acceleration"), acc_10k) < 1e-3, "10 K rule acceleration");
     // electrolytic capacitor: the same temperature law, voltage derating 0.8^4, L_ref = 10 000 h
     let d_cap = hours / 10000.0 * acc_10k * 0.8f64.powi(4);
-    assert!(rel(metric(&r0, "Capacitor", "damage"), d_cap) < 1e-3, "capacitor damage {} vs {d_cap}", metric(&r0, "Capacitor", "damage"));
+    assert!(
+        rel(metric(&r0, "Capacitor", "damage"), d_cap) < 1e-3,
+        "capacitor damage {} vs {d_cap}",
+        metric(&r0, "Capacitor", "damage")
+    );
     // life = L_ref / acceleration
     assert!(rel(metric(&r0, "Capacitor", "life"), 10000.0 / (acc_10k * 0.8f64.powi(4))) < 1e-3, "capacitor life");
     // Arrhenius insulation: mean of exp[E_a/k (1/T_ref - 1/T)]
     let k_b = 8.617333262e-5;
     let acc_arr = quad(|t| (1.0 / k_b * (1.0 / 378.15 - 1.0 / (t_hot(t) + 273.15))).exp()) / T_RUN;
-    assert!(rel(metric(&r0, "Insulation", "mean aging acceleration"), acc_arr) < 1e-3, "Arrhenius acceleration {acc_arr}");
+    assert!(
+        rel(metric(&r0, "Insulation", "mean aging acceleration"), acc_arr) < 1e-3,
+        "Arrhenius acceleration {acc_arr}"
+    );
     assert!(rel(metric(&r0, "Insulation", "damage"), hours / 20000.0 * acc_arr) < 1e-3, "Arrhenius damage");
     assert_rel_close(metric(&r0, "Insulation", "peak temperature"), 378.15, 1e-9, "peak hot-spot temperature in K");
 
     // Bayerer: 40 K swing, T_min = 70 C
-    let bayerer = 9.34e14 * 40f64.powf(-4.416) * (1285.0 / 343.15f64).exp() * 10f64.powf(-0.463) * 100f64.powf(-0.716) * (1200.0f64 / 100.0).powf(-0.761) * 300f64.powf(-0.5);
+    let bayerer = 9.34e14
+        * 40f64.powf(-4.416)
+        * (1285.0 / 343.15f64).exp()
+        * 10f64.powf(-0.463)
+        * 100f64.powf(-0.716)
+        * (1200.0f64 / 100.0).powf(-0.761)
+        * 300f64.powf(-0.5);
     let nf = metric(&r0, "BondWires", "cycles to failure at the largest swing");
     assert!(rel(nf, bayerer) < 1e-3, "Bayerer cycles to failure {nf:.4e} vs {bayerer:.4e}");
     assert!((metric(&r0, "BondWires", "largest junction temperature swing") - 40.0).abs() < 0.1, "swing");
-    assert_rel_close(metric(&r0, "BondWires", "cycles counted"), 20.0, 1e-9, "rainflow cycle count (19.5 at 40 K + 0.5 at 20 K)");
+    assert_rel_close(
+        metric(&r0, "BondWires", "cycles counted"),
+        20.0,
+        1e-9,
+        "rainflow cycle count (19.5 at 40 K + 0.5 at 20 K)",
+    );
     let d_bw = metric(&r0, "BondWires", "damage");
-    assert!(d_bw * bayerer > 19.4 && d_bw * bayerer < 19.7, "Bayerer damage {d_bw:.4e} = {:.2}/N (19.5 at 40 K + 0.5 at 20 K)", d_bw * bayerer);
+    assert!(
+        d_bw * bayerer > 19.4 && d_bw * bayerer < 19.7,
+        "Bayerer damage {d_bw:.4e} = {:.2}/N (19.5 at 40 K + 0.5 at 20 K)",
+        d_bw * bayerer
+    );
 
     // roller bearing, p = 10/3
     let load = |t: f64| 8000.0 + 2000.0 * (2.0 * PI * t / 10.0).sin();

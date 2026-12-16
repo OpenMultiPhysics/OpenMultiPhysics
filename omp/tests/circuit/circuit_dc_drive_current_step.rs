@@ -23,7 +23,13 @@ fn dc_drive_locked_rotor_current_step() {
     let hb = b.add("el_hbridge", "HBridge", 200.0, 0.0, &[("fsw", n(10e3))]);
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
     let m = b.add("el_dc_motor", "Motor", 400.0, 0.0, &[("j", n(1e6)), ("b", n(0.0))]);
-    let ctl = b.add("el_dc_ctrl", "DriveCtrl", 300.0, -100.0, &[("ref", f(FnSpec::Const { v: 1000.0 })), ("alpha_c", n(400.0)), ("j_est", n(1e-3)), ("i_max", n(8.0))]);
+    let ctl = b.add(
+        "el_dc_ctrl",
+        "DriveCtrl",
+        300.0,
+        -100.0,
+        &[("ref", f(FnSpec::Const { v: 1000.0 })), ("alpha_c", n(400.0)), ("j_est", n(1e-3)), ("i_max", n(8.0))],
+    );
     b.con(vs, "p", hb, "dcp");
     b.con(vs, "n", g, "p");
     b.con(hb, "dcn", g, "p");
@@ -59,13 +65,32 @@ fn dc_drive_locked_rotor_current_step() {
         worst = worst.max((ik - model[(t / ts).round() as usize]).abs());
     }
     let at = |tt: f64| i[r.time.iter().position(|x| (*x - tt).abs() < 1e-7).unwrap()];
-    println!("i(1 ms) {} (model {}), i(3 ms) {}, i(10 ms) {}, largest deviation {worst:.2e} A", at(0.001), model[10], at(0.003), at(0.010));
+    println!(
+        "i(1 ms) {} (model {}), i(3 ms) {}, i(10 ms) {}, largest deviation {worst:.2e} A",
+        at(0.001),
+        model[10],
+        at(0.003),
+        at(0.010)
+    );
     assert!(worst < 1e-3 * imax, "deviation from the sampled-data model {worst} A");
     assert!((at(0.003) - 7.9983).abs() < 0.01, "i(3 ms) = {} A", at(0.003));
     assert!((at(0.010) - 8.0).abs() < 1e-3, "i(10 ms) = {} A (no L/R tail)", at(0.010));
-    assert!((last(&r, "DriveCtrl", "voltage command") - 4.0).abs() < 1e-3, "steady voltage {} V vs R·i = 4 V", last(&r, "DriveCtrl", "voltage command"));
+    assert!(
+        (last(&r, "DriveCtrl", "voltage command") - 4.0).abs() < 1e-3,
+        "steady voltage {} V vs R·i = 4 V",
+        last(&r, "DriveCtrl", "voltage command")
+    );
     // limitation channels: the first samples are voltage limited, the speed loop sits at the current limit throughout
     assert!(vlim[1] >= 1.0 && vlim[2] >= 1.0, "voltage limited flags {:?}", &vlim[..4]);
-    assert!(*vlim.last().unwrap() < 1.0 && clim.iter().skip(1).all(|c| *c == 1.0), "end: voltage limited {}, current limited {:?}", vlim.last().unwrap(), clim.last());
-    assert!((last(&r, "DriveCtrl", "modulation index") - 4.0 / 24.0).abs() < 1e-3, "modulation index {}", last(&r, "DriveCtrl", "modulation index"));
+    assert!(
+        *vlim.last().unwrap() < 1.0 && clim.iter().skip(1).all(|c| *c == 1.0),
+        "end: voltage limited {}, current limited {:?}",
+        vlim.last().unwrap(),
+        clim.last()
+    );
+    assert!(
+        (last(&r, "DriveCtrl", "modulation index") - 4.0 / 24.0).abs() < 1e-3,
+        "modulation index {}",
+        last(&r, "DriveCtrl", "modulation index")
+    );
 }

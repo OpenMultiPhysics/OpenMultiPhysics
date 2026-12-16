@@ -84,13 +84,23 @@ fn battery(parallel_source: bool) -> Project {
 
 #[test]
 fn topology_checks_isolated_secondary_and_voltage_loops() {
-    let ground_warning = |p: &Project| validation_texts(p).iter().any(|t| t.starts_with("warning") && t.contains("no connection to ground"));
+    let ground_warning = |p: &Project| {
+        validation_texts(p).iter().any(|t| t.starts_with("warning") && t.contains("no connection to ground"))
+    };
     assert!(ground_warning(&transformer(false)), "isolated secondary: {:?}", validation_texts(&transformer(false)));
-    assert!(validation_texts(&transformer(true)).is_empty(), "grounded secondary: {:?}", validation_texts(&transformer(true)));
+    assert!(
+        validation_texts(&transformer(true)).is_empty(),
+        "grounded secondary: {:?}",
+        validation_texts(&transformer(true))
+    );
 
     let loops = |p: &Project| validation_errors(p).iter().any(|t| t.contains("loop of voltage sources"));
     assert!(validation_errors(&ccvs(false)).is_empty(), "valid ccvs circuit: {:?}", validation_errors(&ccvs(false)));
     assert!(loops(&ccvs(true)), "source across the control branch: {:?}", validation_texts(&ccvs(true)));
-    assert!(validation_errors(&battery(false)).is_empty(), "valid battery circuit: {:?}", validation_errors(&battery(false)));
+    assert!(
+        validation_errors(&battery(false)).is_empty(),
+        "valid battery circuit: {:?}",
+        validation_errors(&battery(false))
+    );
     assert!(loops(&battery(true)), "ideal battery parallel to a source: {:?}", validation_texts(&battery(true)));
 }

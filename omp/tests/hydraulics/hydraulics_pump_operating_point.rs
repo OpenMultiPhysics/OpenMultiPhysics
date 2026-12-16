@@ -10,10 +10,28 @@ use crate::common::*;
 
 fn run_at(rpm: f64) -> (f64, f64) {
     let mut b = B::new("pump", "operating point");
-    let up = b.add("hyd_ambient", "Supply", 0.0, 0.0, &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
-    let pump = b.add("hyd_pump", "Pump", 200.0, 0.0, &[("speed", f(FnSpec::Const { v: rpm })), ("n_rated", n(3000.0)), ("h0", n(20.0)), ("q_max", n(90.0))]);
+    let up = b.add(
+        "hyd_ambient",
+        "Supply",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
+    let pump = b.add(
+        "hyd_pump",
+        "Pump",
+        200.0,
+        0.0,
+        &[("speed", f(FnSpec::Const { v: rpm })), ("n_rated", n(3000.0)), ("h0", n(20.0)), ("q_max", n(90.0))],
+    );
     let ori = b.add("hyd_orifice", "Orifice", 400.0, 0.0, &[("d", n(10.0)), ("cd", n(0.65))]);
-    let dn = b.add("hyd_ambient", "Return", 600.0, 0.0, &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let dn = b.add(
+        "hyd_ambient",
+        "Return",
+        600.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
     b.con(up, "node", pump, "in");
     b.con(pump, "out", ori, "in");
     b.con(ori, "out", dn, "node");

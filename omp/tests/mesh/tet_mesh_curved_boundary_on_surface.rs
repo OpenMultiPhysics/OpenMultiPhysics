@@ -38,7 +38,8 @@ fn tet10_jac(x: &[[f64; 3]], l: [f64; 4]) -> f64 {
             }
         }
     }
-    j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0])
+    j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
+        + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0])
 }
 
 fn stats(m: &fe::Mesh) -> Stats {
@@ -50,7 +51,13 @@ fn stats(m: &fe::Mesh) -> Stats {
         st.min_q = st.min_q.min(fe::mesh3d::tet_quality(p[0], p[1], p[2], p[3]));
         if e.len() == 10 {
             // det J (= 6 V for the straight tetrahedron) at the nodes and the centroid
-            let mut pts: Vec<[f64; 4]> = (0..4).map(|i| { let mut l = [0.0; 4]; l[i] = 1.0; l }).collect();
+            let mut pts: Vec<[f64; 4]> = (0..4)
+                .map(|i| {
+                    let mut l = [0.0; 4];
+                    l[i] = 1.0;
+                    l
+                })
+                .collect();
             for e2 in [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]] {
                 let mut l = [0.0; 4];
                 l[e2[0]] = 0.5;
@@ -79,7 +86,12 @@ fn stats(m: &fe::Mesh) -> Stats {
 /// Largest distance of a boundary node from the surface (`surf` gives the distance of a point
 /// to each surface of the solid; the node must be on one of them).
 fn max_off(m: &fe::Mesh, surf: &dyn Fn([f64; 3]) -> Vec<f64>) -> f64 {
-    m.nodes.iter().zip(&m.boundary).filter(|(_, b)| **b).map(|(x, _)| surf(*x).into_iter().map(f64::abs).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max)
+    m.nodes
+        .iter()
+        .zip(&m.boundary)
+        .filter(|(_, b)| **b)
+        .map(|(x, _)| surf(*x).into_iter().map(f64::abs).fold(f64::INFINITY, f64::min))
+        .fold(0.0, f64::max)
 }
 
 /// Boundary faces across a sharp edge: their corners do not all lie on one surface, and at some
@@ -107,7 +119,10 @@ fn spanning(m: &fe::Mesh, surf: &dyn Fn([f64; 3]) -> Vec<f64>, tol: f64) -> usiz
             if (0..d[0].len()).any(|s| d.iter().all(|di| di[s].abs() < tol)) {
                 return false;
             }
-            let (u, v) = ([x[1][0] - x[0][0], x[1][1] - x[0][1], x[1][2] - x[0][2]], [x[2][0] - x[0][0], x[2][1] - x[0][1], x[2][2] - x[0][2]]);
+            let (u, v) = (
+                [x[1][0] - x[0][0], x[1][1] - x[0][1], x[1][2] - x[0][2]],
+                [x[2][0] - x[0][0], x[2][1] - x[0][1], x[2][2] - x[0][2]],
+            );
             let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
             let cn = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
             (0..3).any(|i| {
@@ -150,19 +165,50 @@ fn tet_mesh_curved_boundary_on_surface() {
     let (r, t) = (0.03, 0.04);
     let plate = part(
         PartDim::Solid,
-        vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, t], rot: [0.0; 3] }), s(Shape::Cylinder { a: [0.0, 0.0, -0.05], b: [0.0, 0.0, 0.05], r })],
+        vec![
+            u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, t], rot: [0.0; 3] }),
+            s(Shape::Cylinder { a: [0.0, 0.0, -0.05], b: [0.0, 0.0, 0.05], r }),
+        ],
     );
-    let plate_s = |x: [f64; 3]| vec![(x[0] * x[0] + x[1] * x[1]).sqrt() - r, x[0].abs() - 0.1, x[1].abs() - 0.05, x[2].abs() - t / 2.0];
+    let plate_s = |x: [f64; 3]| {
+        vec![(x[0] * x[0] + x[1] * x[1]).sqrt() - r, x[0].abs() - 0.1, x[1].abs() - 0.05, x[2].abs() - t / 2.0]
+    };
     let plate_v = 0.2 * 0.1 * t - PI * r * r * t;
-    for (shape, size, min, tol) in [(ElemShape::Tet4, 0.01, 0.01, 0.004), (ElemShape::Tet4, 0.012, 0.004, 0.002), (ElemShape::Tet10, 0.01, 0.005, 1e-4)] {
-        check(&format!("plate with hole {shape:?} h {size} min {min}"), &plate, MeshParams { shape, size, min_size: min, growth: 1.4 }, &plate_s, plate_v, tol);
+    for (shape, size, min, tol) in [
+        (ElemShape::Tet4, 0.01, 0.01, 0.004),
+        (ElemShape::Tet4, 0.012, 0.004, 0.002),
+        (ElemShape::Tet10, 0.01, 0.005, 1e-4),
+    ] {
+        check(
+            &format!("plate with hole {shape:?} h {size} min {min}"),
+            &plate,
+            MeshParams { shape, size, min_size: min, growth: 1.4 },
+            &plate_s,
+            plate_v,
+            tol,
+        );
     }
     // sphere r = 0.1
     let sph = part(PartDim::Solid, vec![u(Shape::Sphere { center: [0.01, -0.02, 0.003], r: 0.1 })]);
-    let sph_s = |x: [f64; 3]| vec![((x[0] - 0.01).powi(2) + (x[1] + 0.02).powi(2) + (x[2] - 0.003).powi(2)).sqrt() - 0.1];
+    let sph_s =
+        |x: [f64; 3]| vec![((x[0] - 0.01).powi(2) + (x[1] + 0.02).powi(2) + (x[2] - 0.003).powi(2)).sqrt() - 0.1];
     let sph_v = 4.0 / 3.0 * PI * 1e-3;
-    check("sphere Tet10 h 0.03", &sph, MeshParams { shape: ElemShape::Tet10, size: 0.03, min_size: 0.03, growth: 1.3 }, &sph_s, sph_v, 2e-3);
-    check("sphere Tet4 h 0.02", &sph, MeshParams { shape: ElemShape::Tet4, size: 0.02, min_size: 0.02, growth: 1.3 }, &sph_s, sph_v, 0.02);
+    check(
+        "sphere Tet10 h 0.03",
+        &sph,
+        MeshParams { shape: ElemShape::Tet10, size: 0.03, min_size: 0.03, growth: 1.3 },
+        &sph_s,
+        sph_v,
+        2e-3,
+    );
+    check(
+        "sphere Tet4 h 0.02",
+        &sph,
+        MeshParams { shape: ElemShape::Tet4, size: 0.02, min_size: 0.02, growth: 1.3 },
+        &sph_s,
+        sph_v,
+        0.02,
+    );
     // block with a spherical pocket on its top face and a rounded (cylindrical) edge: the box
     // edge x = 0.1, z = 0.05 is cut away and replaced by a quarter cylinder r = 0.02
     let (rc, rs) = (0.02, 0.035);
@@ -185,5 +231,12 @@ fn tet_mesh_curved_boundary_on_surface() {
         ]
     };
     let blk_v = 0.2 * 0.12 * 0.1 - (rc * rc - PI * rc * rc / 4.0) * 0.12 - 2.0 / 3.0 * PI * rs.powi(3);
-    check("block with pocket and round Tet10", &blk, MeshParams { shape: ElemShape::Tet10, size: 0.012, min_size: 0.006, growth: 1.4 }, &blk_s, blk_v, 1e-3);
+    check(
+        "block with pocket and round Tet10",
+        &blk,
+        MeshParams { shape: ElemShape::Tet10, size: 0.012, min_size: 0.006, growth: 1.4 },
+        &blk_s,
+        blk_v,
+        1e-3,
+    );
 }

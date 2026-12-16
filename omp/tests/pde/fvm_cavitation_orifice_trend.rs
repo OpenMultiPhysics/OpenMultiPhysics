@@ -13,7 +13,7 @@
 //! σ = 0.8, 0.6, 0.4 σ_i.
 
 use omp::pde::fvm::cavitation::{CavFluid, CavModel, MixtureCavitation};
-use omp::pde::fvm::mesh::{structured_2d, V3};
+use omp::pde::fvm::mesh::{V3, structured_2d};
 use omp::pde::fvm::ops::Bc;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
@@ -30,7 +30,20 @@ fn fvm_cavitation_orifice_trend() {
         !(xc > x0 && xc < x0 + t && yc > ho)
     };
     let mesh = structured_2d(&xs, &ys, 1.0, &keep)
-        .build(&|c: V3, _n: V3| if c[0] < e { "inlet".into() } else if c[0] > l - e { "outlet".into() } else if c[1] < e { "symmetry".into() } else { "wall".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < e {
+                    "inlet".into()
+                } else if c[0] > l - e {
+                    "outlet".into()
+                } else if c[1] < e {
+                    "symmetry".into()
+                } else {
+                    "wall".into()
+                }
+            },
+            &[],
+        )
         .unwrap();
     let u0 = 0.5;
     let rho = 998.0;
@@ -45,7 +58,8 @@ fn fvm_cavitation_orifice_trend() {
         })
         .collect();
     let set = Settings { rho, mu: 1e-4 * rho, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(4000, 1e-6, &mut |_, _| true);
     assert!(conv, "flow not converged after {it} iterations");
     let p = s.pressure();
@@ -59,7 +73,11 @@ fn fvm_cavitation_orifice_trend() {
     let fl = CavFluid { rho_l: rho, rho_v: 0.0173, p_v: 2339.0 };
     let mesh = &s.mesh;
     let pin = mesh.patch("inlet").unwrap();
-    let bc: Vec<Bc> = (0..mesh.n_boundary()).map(|i| if mesh.patches[pin].faces().contains(&(mesh.n_internal + i)) { Bc::Value(0.0) } else { Bc::Gradient(0.0) }).collect();
+    let bc: Vec<Bc> = (0..mesh.n_boundary())
+        .map(|i| {
+            if mesh.patches[pin].faces().contains(&(mesh.n_internal + i)) { Bc::Value(0.0) } else { Bc::Gradient(0.0) }
+        })
+        .collect();
     let mut vols = Vec::new();
     for f in [1.2, 0.8, 0.6, 0.4] {
         let p_out = fl.p_v + f * sigma_i * q;
@@ -74,5 +92,8 @@ fn fvm_cavitation_orifice_trend() {
         vols.push(v);
     }
     assert_eq!(vols[0], 0.0, "vapour above the inception cavitation number");
-    assert!(vols[1] > 0.0 && vols[2] > vols[1] && vols[3] > vols[2], "vapour volume must grow as σ decreases: {vols:?}");
+    assert!(
+        vols[1] > 0.0 && vols[2] > vols[1] && vols[3] > vols[2],
+        "vapour volume must grow as σ decreases: {vols:?}"
+    );
 }

@@ -42,7 +42,12 @@ fn rosenbrock(x: &[f64]) -> f64 {
 }
 
 fn cont_var(name: &str, lo: f64, hi: f64, initial: Option<f64>) -> DesignVar {
-    DesignVar { param: name.into(), kind: VarKind::Continuous { lo, hi, log_scale: false }, unit: String::new(), initial }
+    DesignVar {
+        param: name.into(),
+        kind: VarKind::Continuous { lo, hi, log_scale: false },
+        unit: String::new(),
+        initial,
+    }
 }
 
 fn min_obj(name: &str) -> Objective {
@@ -97,7 +102,12 @@ fn rosenbrock_lbfgsb_bobyqa_and_nelder_mead() {
     let hi10 = vec![2.0; d10];
     let cfg = LbfgsbConfig { max_iter: 150, m: 10, gtol: 1e-8, ftol: 1e-14, max_evals: 150 };
     let lbfgs_res = minimize_box(&x0_10, &lo10, &hi10, &cfg, &mut rosenbrock_val_and_grad);
-    assert!(lbfgs_res.f < 1e-8, "Rosenbrock d=10 L-BFGS-B f = {}, expected < 1e-8 (evals = {})", lbfgs_res.f, lbfgs_res.evals);
+    assert!(
+        lbfgs_res.f < 1e-8,
+        "Rosenbrock d=10 L-BFGS-B f = {}, expected < 1e-8 (evals = {})",
+        lbfgs_res.f,
+        lbfgs_res.evals
+    );
     for (j, &xj) in lbfgs_res.x.iter().enumerate() {
         assert!((xj - 1.0).abs() < 1e-3, "Rosenbrock d=10 L-BFGS-B x[{j}] = {xj}, expected 1.0");
     }
@@ -111,7 +121,11 @@ fn rosenbrock_lbfgsb_bobyqa_and_nelder_mead() {
     };
     let fd_res = optimize_fn(&fd_setup, |x| Ok((vec![rosenbrock(x)], vec![]))).unwrap();
     let fd_best = &fd_res.candidates[fd_res.best_index.expect("FD L-BFGS-B best")];
-    assert!(fd_best.objectives[0] < 1e-6, "Rosenbrock d=2 optimize_fn L-BFGS-B f = {}, expected < 1e-6", fd_best.objectives[0]);
+    assert!(
+        fd_best.objectives[0] < 1e-6,
+        "Rosenbrock d=2 optimize_fn L-BFGS-B f = {}, expected < 1e-6",
+        fd_best.objectives[0]
+    );
 
     // 2. BOBYQA (d = 4, max_evals = 300, < 1e-3) via optimize_fn
     let bobyqa_vars: Vec<DesignVar> = (0..4).map(|j| cont_var(&format!("x{j}"), -2.0, 2.0, Some(0.0))).collect();
@@ -148,7 +162,8 @@ fn constrained_quadratic_bo_and_cmaes() {
         Ok((vec![f], vec![g]))
     };
     let vars = vec![cont_var("x1", 0.0, 3.0, None), cont_var("x2", 0.0, 3.0, None)];
-    let con_spec = omp::opt::schema::Constraint { name: "sum_ge_2".into(), expr: "2 - x1 - x2".into(), ..Default::default() };
+    let con_spec =
+        omp::opt::schema::Constraint { name: "sum_ge_2".into(), expr: "2 - x1 - x2".into(), ..Default::default() };
 
     let bo_setup = OptSetup {
         vars: vars.clone(),
@@ -167,7 +182,11 @@ fn constrained_quadratic_bo_and_cmaes() {
     let bo_best = &bo_res.candidates[bo_res.best_index.expect("Constrained BO best")];
     assert!(bo_best.feasible, "Constrained BO best must be feasible (g = {:?})", bo_best.constraints);
     assert!((bo_best.objectives[0] - 2.0).abs() < 0.02, "Constrained BO f = {}, expected 2.0", bo_best.objectives[0]);
-    assert!((bo_best.params[0] - 1.0).abs() < 0.15 && (bo_best.params[1] - 1.0).abs() < 0.15, "Constrained BO x = {:?}, expected (1, 1)", bo_best.params);
+    assert!(
+        (bo_best.params[0] - 1.0).abs() < 0.15 && (bo_best.params[1] - 1.0).abs() < 0.15,
+        "Constrained BO x = {:?}, expected (1, 1)",
+        bo_best.params
+    );
 
     let cma_setup = OptSetup {
         vars,
@@ -178,8 +197,16 @@ fn constrained_quadratic_bo_and_cmaes() {
     let cma_res = optimize_fn(&cma_setup, eval).unwrap();
     let cma_best = &cma_res.candidates[cma_res.best_index.expect("Constrained CMA-ES best")];
     assert!(cma_best.feasible, "Constrained CMA-ES best must be feasible (g = {:?})", cma_best.constraints);
-    assert!((cma_best.objectives[0] - 2.0).abs() < 1e-3, "Constrained CMA-ES f = {}, expected 2.0", cma_best.objectives[0]);
-    assert!((cma_best.params[0] - 1.0).abs() < 0.03 && (cma_best.params[1] - 1.0).abs() < 0.03, "Constrained CMA-ES x = {:?}, expected (1, 1)", cma_best.params);
+    assert!(
+        (cma_best.objectives[0] - 2.0).abs() < 1e-3,
+        "Constrained CMA-ES f = {}, expected 2.0",
+        cma_best.objectives[0]
+    );
+    assert!(
+        (cma_best.params[0] - 1.0).abs() < 0.03 && (cma_best.params[1] - 1.0).abs() < 0.03,
+        "Constrained CMA-ES x = {:?}, expected (1, 1)",
+        cma_best.params
+    );
 }
 
 #[test]
@@ -204,10 +231,14 @@ fn zdt1_nsga2_hypervolume() {
     })
     .unwrap();
 
-    let pareto_pts: Vec<Vec<f64>> = res.pareto_indices.iter().map(|&idx| res.candidates[idx].objectives.clone()).collect();
+    let pareto_pts: Vec<Vec<f64>> =
+        res.pareto_indices.iter().map(|&idx| res.candidates[idx].objectives.clone()).collect();
     assert!(pareto_pts.len() >= 10, "expected >= 10 Pareto solutions on ZDT1, got {}", pareto_pts.len());
     let hv = hypervolume(&pareto_pts, &[1.1, 1.1]);
     let exact_hv = 1.21 - 1.0 / 3.0;
     // Discrete 20-point Pareto approximation with 50 generations reaches > 0.85 (~97% of exact HV)
-    assert!(hv > 0.85 && hv <= exact_hv + 1e-6, "ZDT1 NSGA-II hypervolume = {hv:.6}, expected > 0.85 (exact = {exact_hv:.6})");
+    assert!(
+        hv > 0.85 && hv <= exact_hv + 1e-6,
+        "ZDT1 NSGA-II hypervolume = {hv:.6}, expected > 0.85 (exact = {exact_hv:.6})"
+    );
 }

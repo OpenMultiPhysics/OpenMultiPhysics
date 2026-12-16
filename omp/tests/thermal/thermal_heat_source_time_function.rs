@@ -60,7 +60,8 @@ fn heat_source_sine_frequency_response() {
     let res = run(&p, 0);
     let temp = channel(&res, "M", "temperature");
     // three whole periods after 12 τ
-    let idx: Vec<usize> = (0..res.time.len()).filter(|i| res.time[*i] > 1200.0 + 1e-6 && res.time[*i] <= 3000.0 + 1e-6).collect();
+    let idx: Vec<usize> =
+        (0..res.time.len()).filter(|i| res.time[*i] > 1200.0 + 1e-6 && res.time[*i] <= 3000.0 + 1e-6).collect();
     assert_eq!(idx.len(), 3600, "samples in the window");
     let nn = idx.len() as f64;
     let mean = idx.iter().map(|i| temp[*i]).sum::<f64>() / nn;

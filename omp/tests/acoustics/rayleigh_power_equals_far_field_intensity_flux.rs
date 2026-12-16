@@ -3,8 +3,8 @@
 //! through a hemisphere in front of the baffle. Baffled piston a = 50 mm, ka = 1, hemisphere radius 100 a (the
 //! near-field correction is O(1/(kr)²) = 1e-4), 90 polar steps (midpoint rule): the ratio is 1.00002.
 
-use omp::acoustics1d::rayleigh as ry;
 use num_complex::Complex64 as C;
+use omp::acoustics1d::rayleigh as ry;
 use std::f64::consts::PI;
 
 #[test]

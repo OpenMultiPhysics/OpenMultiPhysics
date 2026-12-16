@@ -15,7 +15,17 @@ fn combustor_wall_heat_reaches_the_thermal_node() {
         "Chamber",
         0.0,
         0.0,
-        &[("v", n(v)), ("p0", n(p0)), ("T0", n(tg0)), ("chem", ch("None (frozen)")), ("fuel_flow", f(FnSpec::Const { v: 0.0 })), ("wall", ch("Heat transfer (h·A)")), ("h_wall", n(ha / 0.05)), ("a_wall", n(0.05)), ("T_wall", n(999.0))],
+        &[
+            ("v", n(v)),
+            ("p0", n(p0)),
+            ("T0", n(tg0)),
+            ("chem", ch("None (frozen)")),
+            ("fuel_flow", f(FnSpec::Const { v: 0.0 })),
+            ("wall", ch("Heat transfer (h·A)")),
+            ("h_wall", n(ha / 0.05)),
+            ("a_wall", n(0.05)),
+            ("T_wall", n(999.0)),
+        ],
     );
     let wall = b.add("th_mass", "Liner", 200.0, 0.0, &[("c", n(c)), ("T0", n(tw0))]);
     b.con(cmb, "heat", wall, "node");
@@ -34,12 +44,21 @@ fn combustor_wall_heat_reaches_the_thermal_node() {
     let q_wall = channel(&r, "Chamber", "wall heat flow");
     assert!(rel(channel(&r, "Chamber", "mass")[0], m) < 1e-9);
     // the gas is hotter than the liner: the heat flow into the gas is negative, about h·A·(T_w − T_g) at the start
-    assert!(q_wall[1] < 0.0 && rel(q_wall[1], ha * (tw0 - tg0)) < 0.1, "wall heat flow {} W at t = {} s", q_wall[1], r.time[1]);
+    assert!(
+        q_wall[1] < 0.0 && rel(q_wall[1], ha * (tw0 - tg0)) < 0.1,
+        "wall heat flow {} W at t = {} s",
+        q_wall[1],
+        r.time[1]
+    );
     // energy bookkeeping at every output: heat lost by the gas = heat gained by the node
     for k in 1..r.time.len() {
         let q_gas = m * (mix.e(tg0) - mix.e(tg[k]));
         let q_node = c * (tw[k] - tw0);
-        assert!((q_gas - q_node).abs() < 1e-3 * q_gas.abs().max(c), "t = {}: gas lost {q_gas} J, node gained {q_node} J", r.time[k]);
+        assert!(
+            (q_gas - q_node).abs() < 1e-3 * q_gas.abs().max(c),
+            "t = {}: gas lost {q_gas} J, node gained {q_node} J",
+            r.time[k]
+        );
     }
     // common final temperature from the energy balance (time constant ≈ 19 s, 200 s run)
     let total = m * mix.e(tg0) + c * tw0;

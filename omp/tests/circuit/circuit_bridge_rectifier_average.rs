@@ -50,7 +50,8 @@ fn mean_over(r: &CaseResult, t1: f64) -> f64 {
 fn bridge_rectifier_average_voltage() {
     let (vm, vf, rd, rl) = (325.3f64, 0.9, 0.02, 100.0);
     let th0 = (2.0 * vf / vm).asin();
-    let exact = rl / (rl + 2.0 * rd) * 2.0 / std::f64::consts::PI * (vm * th0.cos() - vf * (std::f64::consts::PI - 2.0 * th0));
+    let exact =
+        rl / (rl + 2.0 * rd) * 2.0 / std::f64::consts::PI * (vm * th0.cos() - vf * (std::f64::consts::PI - 2.0 * th0));
     let r = run(&bridge(0.0), 0);
     let avg = mean_over(&r, 0.1);
     println!("resistive load: {avg} V vs {exact} V");

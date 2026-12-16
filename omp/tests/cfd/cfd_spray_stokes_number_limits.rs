@@ -18,7 +18,17 @@ use omp::cfd::spray::*;
 const G: f64 = 9.81;
 
 fn base(gravity: [f64; 3], t_end: f64, dt_max: f64) -> SprayConfig {
-    SprayConfig { liquid: Liquid::water(), gas: Gas::air_300k(), evaporation: Evaporation::Off, drag: true, gravity, dt_max, cfl: 0.5, t_end, d_min: 0.0 }
+    SprayConfig {
+        liquid: Liquid::water(),
+        gas: Gas::air_300k(),
+        evaporation: Evaporation::Off,
+        drag: true,
+        gravity,
+        dt_max,
+        cfl: 0.5,
+        t_end,
+        d_min: 0.0,
+    }
 }
 
 fn diameter_for_tau(tau: f64) -> f64 {
@@ -37,7 +47,12 @@ fn spray_stokes_number_limits_and_settling() {
     let field = FrozenField::uniform([-1.0; 3], [2.0; 3], [u, 0.0, 0.0]);
     for mult in [1.0, 3.0] {
         let t = mult * tau;
-        let res = simulate(&field, &base([0.0; 3], t, tau / 50.0), vec![Droplet::new([0.0; 3], [0.0; 3], d, 300.0, 1.0)], vec![]);
+        let res = simulate(
+            &field,
+            &base([0.0; 3], t, tau / 50.0),
+            vec![Droplet::new([0.0; 3], [0.0; 3], d, 300.0, 1.0)],
+            vec![],
+        );
         let dr = &res.droplets[0];
         let v_exact = u * (1.0 - (-t / tau).exp());
         let x_exact = u * (t - tau * (1.0 - (-t / tau).exp()));
@@ -53,7 +68,12 @@ fn spray_stokes_number_limits_and_settling() {
         let tau = ktau / k;
         let d = diameter_for_tau(tau);
         let t_end = 1.0 / k;
-        let res = simulate(&lin, &base([0.0; 3], t_end, tau / 20.0), vec![Droplet::new([x0, 0.0, 0.0], [-k * x0, 0.0, 0.0], d, 300.0, 1.0)], vec![]);
+        let res = simulate(
+            &lin,
+            &base([0.0; 3], t_end, tau / 20.0),
+            vec![Droplet::new([x0, 0.0, 0.0], [-k * x0, 0.0, 0.0], d, 300.0, 1.0)],
+            vec![],
+        );
         let dr = &res.droplets[0];
         // x'' + x'/τ + kx/τ = 0 with x(0) = x0, x'(0) = −k x0
         let disc = (1.0 / (tau * tau) - 4.0 * k / tau).sqrt();
@@ -74,11 +94,16 @@ fn spray_stokes_number_limits_and_settling() {
     // ballistic limit
     let (d, v0, t) = (1.0e-3, 5.0, 0.01);
     let still = FrozenField::uniform([-1.0; 3], [2.0; 3], [0.0; 3]);
-    let res = simulate(&still, &base([0.0; 3], t, 1e-4), vec![Droplet::new([0.0; 3], [v0, 0.0, 0.0], d, 300.0, 1.0)], vec![]);
+    let res =
+        simulate(&still, &base([0.0; 3], t, 1e-4), vec![Droplet::new([0.0; 3], [v0, 0.0, 0.0], d, 300.0, 1.0)], vec![]);
     let dr = &res.droplets[0];
     let loss = 1.0 - dr.v[0] / v0;
     assert!(loss > 0.025 && loss < 0.036, "speed loss {loss}");
-    assert!(dr.v[1].abs() < 1e-12 && dr.v[2].abs() < 1e-12 && dr.x[1].abs() < 1e-12, "the path must stay straight: {:?}", dr.v);
+    assert!(
+        dr.v[1].abs() < 1e-12 && dr.v[2].abs() < 1e-12 && dr.x[1].abs() < 1e-12,
+        "the path must stay straight: {:?}",
+        dr.v
+    );
     assert!((dr.x[0] - v0 * t).abs() < 0.02 * v0 * t, "x = {} vs {}", dr.x[0], v0 * t);
 
     // terminal settling
@@ -90,7 +115,12 @@ fn spray_stokes_number_limits_and_settling() {
         let re = gas.rho * d * vt / gas.mu;
         vt = tau * g_eff / drag_factor(re);
     }
-    let res = simulate(&still, &base([0.0, 0.0, -G], 20.0 * tau, tau / 20.0), vec![Droplet::new([0.0; 3], [0.0; 3], d, 300.0, 1.0)], vec![]);
+    let res = simulate(
+        &still,
+        &base([0.0, 0.0, -G], 20.0 * tau, tau / 20.0),
+        vec![Droplet::new([0.0; 3], [0.0; 3], d, 300.0, 1.0)],
+        vec![],
+    );
     let dr = &res.droplets[0];
     assert!((dr.v[2] + vt).abs() < 0.005 * vt, "settling velocity {} vs −{vt}", dr.v[2]);
 }

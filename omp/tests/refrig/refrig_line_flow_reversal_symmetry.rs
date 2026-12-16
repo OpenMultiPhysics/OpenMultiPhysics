@@ -29,7 +29,11 @@ fn reversible_line_element_is_antisymmetric_and_swaps_upwind_donor() {
     let sat_lo = fl.sat(p_lo);
     let pairs = [
         ("subcooled liquid", fl.state(p_hi, sat_hi.hl - 1.5e4), fl.state(p_lo, sat_lo.hl - 1.0e4)),
-        ("two-phase mixture", fl.state(p_hi, sat_hi.hl + 0.35 * (sat_hi.hv - sat_hi.hl)), fl.state(p_lo, sat_lo.hl + 0.65 * (sat_lo.hv - sat_lo.hl))),
+        (
+            "two-phase mixture",
+            fl.state(p_hi, sat_hi.hl + 0.35 * (sat_hi.hv - sat_hi.hl)),
+            fl.state(p_lo, sat_lo.hl + 0.65 * (sat_lo.hv - sat_lo.hl)),
+        ),
         ("superheated vapor", fl.state(p_hi, sat_hi.hv + 2.0e4), fl.state(p_lo, sat_lo.hv + 1.0e4)),
     ];
     let cda = 1.0e-6; // 1 mm²
@@ -39,12 +43,20 @@ fn reversible_line_element_is_antisymmetric_and_swaps_upwind_donor() {
     for (label, sa, sb) in pairs {
         let fwd = reversible_line_flow(sa.p, sb.p, sa.rho(), sa.h, sb.rho(), sb.h, r, lin);
         let rev = reversible_line_flow(sb.p, sa.p, sb.rho(), sb.h, sa.rho(), sa.h, r, lin);
-        assert!(fwd.mdot > 0.0 && rev.mdot < 0.0, "{label}: expected opposite flow signs, got {} / {}", fwd.mdot, rev.mdot);
+        assert!(
+            fwd.mdot > 0.0 && rev.mdot < 0.0,
+            "{label}: expected opposite flow signs, got {} / {}",
+            fwd.mdot,
+            rev.mdot
+        );
         assert!(rel(-rev.mdot, fwd.mdot) < 1e-12, "{label}: |mdot_rev| {} vs mdot_fwd {}", -rev.mdot, fwd.mdot);
         // Upwind enthalpy and density swap cleanly to the high-pressure donor (|dp| = 5e5 >> lin = 200)
         assert!(rel(fwd.h_upwind, sa.h) < 1e-12, "{label}: forward upwind enthalpy {} vs h_a {}", fwd.h_upwind, sa.h);
         assert!(rel(rev.h_upwind, sa.h) < 1e-12, "{label}: reversed upwind enthalpy {} vs h_a {}", rev.h_upwind, sa.h);
-        assert!(rel(fwd.rho_upwind, sa.rho()) < 1e-12 && rel(rev.rho_upwind, sa.rho()) < 1e-12, "{label}: upwind density mismatch");
+        assert!(
+            rel(fwd.rho_upwind, sa.rho()) < 1e-12 && rel(rev.rho_upwind, sa.rho()) < 1e-12,
+            "{label}: upwind density mismatch"
+        );
         // Matches quadratic orifice law sqrt(rho_up * dp / r) when |dp| >> lin
         let m_ideal = (sa.rho() * (sa.p - sb.p) / r).sqrt();
         assert!(rel(fwd.mdot, m_ideal) < 1e-6, "{label}: mdot {} vs ideal orifice {}", fwd.mdot, m_ideal);
@@ -90,10 +102,23 @@ fn run_mirror_loop(t_cond_end: f64, t_evap_end: f64) -> CaseResult {
         ]
     };
     let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &hx_params(t_cond_end));
-    let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Fixed orifice / capillary tube")), ("cda", n(cda_mm2))]);
+    let valve =
+        b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Fixed orifice / capillary tube")), ("cda", n(cda_mm2))]);
     let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &hx_params(t_evap_end));
-    let w_cond = b.add("th_temperature", "WallCond", 200.0, -140.0, &[("T", f(FnSpec::Table { pts: vec![[0.0, 300.0], [1.0, t_cond_end], [60.0, t_cond_end]] }))]);
-    let w_evap = b.add("th_temperature", "WallEvap", 200.0, 340.0, &[("T", f(FnSpec::Table { pts: vec![[0.0, 300.0], [1.0, t_evap_end], [60.0, t_evap_end]] }))]);
+    let w_cond = b.add(
+        "th_temperature",
+        "WallCond",
+        200.0,
+        -140.0,
+        &[("T", f(FnSpec::Table { pts: vec![[0.0, 300.0], [1.0, t_cond_end], [60.0, t_cond_end]] }))],
+    );
+    let w_evap = b.add(
+        "th_temperature",
+        "WallEvap",
+        200.0,
+        340.0,
+        &[("T", f(FnSpec::Table { pts: vec![[0.0, 300.0], [1.0, t_evap_end], [60.0, t_evap_end]] }))],
+    );
     b.con(comp, "out", cond, "in");
     b.con(cond, "out", valve, "in");
     b.con(valve, "out", evap, "in");
@@ -129,7 +154,10 @@ fn dynamic_loop_flow_reversal_is_mirror_symmetric_and_conserves_charge() {
     // Pressures mirror: Condenser in forward run matches Evaporator in reversed run
     let (pc_f, pe_f) = (last(&fwd, "Condenser", "inlet pressure"), last(&fwd, "Evaporator", "inlet pressure"));
     let (pc_r, pe_r) = (last(&rev, "Condenser", "inlet pressure"), last(&rev, "Evaporator", "inlet pressure"));
-    assert!(rel(pc_f, pe_r) < 0.01 && rel(pe_f, pc_r) < 0.01, "pressures not mirrored: fwd ({pc_f}, {pe_f}) vs rev ({pc_r}, {pe_r})");
+    assert!(
+        rel(pc_f, pe_r) < 0.01 && rel(pe_f, pc_r) < 0.01,
+        "pressures not mirrored: fwd ({pc_f}, {pe_f}) vs rev ({pc_r}, {pe_r})"
+    );
 
     // Refrigerant charge conserved in both directions
     for (label, r) in [("forward", &fwd), ("reversed", &rev)] {

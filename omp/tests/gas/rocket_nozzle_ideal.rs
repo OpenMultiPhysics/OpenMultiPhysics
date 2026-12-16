@@ -14,7 +14,11 @@
 use crate::common::*;
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {comp} / {name} missing"))
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .map(|m| m.2)
+        .unwrap_or_else(|| panic!("metric {comp} / {name} missing"))
 }
 
 /// Independent Sutton & Biblarz (2017, eqs. 3-25, 3-30, 3-32) constant-γ ideal-rocket `(c*, C_F, M_e)`.
@@ -28,8 +32,7 @@ fn sutton_biblarz_ideal(gamma: f64, r_gas: f64, t_c: f64, p_c: f64, eps: f64, p_
     for _ in 0..120 {
         let m = 0.5 * (lo + hi);
         let ar = (1.0 / m)
-            * ((2.0 / (gamma + 1.0)) * (1.0 + 0.5 * (gamma - 1.0) * m * m))
-                .powf((gamma + 1.0) / (2.0 * (gamma - 1.0)));
+            * ((2.0 / (gamma + 1.0)) * (1.0 + 0.5 * (gamma - 1.0) * m * m)).powf((gamma + 1.0) / (2.0 * (gamma - 1.0)));
         if ar < eps {
             lo = m;
         } else {
@@ -105,7 +108,8 @@ fn rocket_nozzle_altitude_matches_steady_and_ideal_rocket() {
     assert!(last(&r, "Nozzle", "exit Mach number") > 3.0);
     assert_eq!(last(&r, "Nozzle", "shock position (from throat)"), 0.0);
     // Thrust = ṁ·u_e + (p_e − p_b)·A_e
-    let (ue, pe, pb) = (last(&r, "Nozzle", "exit velocity"), last(&r, "Nozzle", "exit pressure"), last(&r, "Nozzle", "back pressure"));
+    let (ue, pe, pb) =
+        (last(&r, "Nozzle", "exit velocity"), last(&r, "Nozzle", "exit pressure"), last(&r, "Nozzle", "back pressure"));
     let f = last(&r, "Nozzle", "thrust");
     assert!(rel(f, me * ue + (pe - pb) * eps * at) < 2e-2, "thrust {f} N");
 }

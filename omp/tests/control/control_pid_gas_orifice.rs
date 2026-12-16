@@ -16,7 +16,13 @@ fn pid_orifice_opening_holds_the_tank_pressure_with_the_choked_flow_opening() {
     let tank = b.add("gas_volume", "Tank", 200.0, 100.0, &[("v", n(0.01)), ("p0", n(1e5)), ("T0", n(300.0))]);
     let ori = b.add("gas_orifice", "Orifice", 400.0, 100.0, &[("d", n(d)), ("cd", n(cd))]);
     let amb = b.add("gas_ambient", "Atmosphere", 600.0, 100.0, &[]);
-    let inj = b.add("gas_injector", "Supply", 200.0, 260.0, &[("species", Value::Text("O2:1, N2:3.76".into())), ("flow", f(FnSpec::Const { v: mdot })), ("T", n(300.0))]);
+    let inj = b.add(
+        "gas_injector",
+        "Supply",
+        200.0,
+        260.0,
+        &[("species", Value::Text("O2:1, N2:3.76".into())), ("flow", f(FnSpec::Const { v: mdot })), ("T", n(300.0))],
+    );
     b.con(tank, "a", ori, "a");
     b.con(ori, "b", amb, "node");
     b.con(inj, "node", tank, "a");
@@ -48,7 +54,10 @@ fn pid_orifice_opening_holds_the_tank_pressure_with_the_choked_flow_opening() {
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let mix = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let g = mix.gamma(300.0);
-    let choked = cd * std::f64::consts::PI * d * d / 4.0 * p_sp * (g / (mix.r * 300.0)).sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
+    let choked = cd * std::f64::consts::PI * d * d / 4.0
+        * p_sp
+        * (g / (mix.r * 300.0)).sqrt()
+        * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
     let pt = last(&r, "Tank", "pressure");
     assert!(rel(pt, p_sp) < 5e-3, "tank pressure {pt} Pa vs setpoint {p_sp} Pa");
     // the orifice passes the supply and its opening is the one of the choked flow

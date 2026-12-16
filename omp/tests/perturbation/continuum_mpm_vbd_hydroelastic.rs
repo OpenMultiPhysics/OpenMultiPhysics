@@ -45,14 +45,8 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
 
         let masses = channel(&r, "Sand", "total_mass");
         let m0 = masses[0];
-        let m_drift = masses
-            .iter()
-            .map(|&m| (m - m0).abs() / m0.max(1e-12))
-            .fold(0.0_f64, f64::max);
-        assert!(
-            m_drift < 1.0e-10,
-            "{label}: mass conservation drift {m_drift:.3e} >= 1e-10"
-        );
+        let m_drift = masses.iter().map(|&m| (m - m0).abs() / m0.max(1e-12)).fold(0.0_f64, f64::max);
+        assert!(m_drift < 1.0e-10, "{label}: mass conservation drift {m_drift:.3e} >= 1e-10");
         com_z_by_phi.push(last(&r, "Sand", "com_z"));
     }
     assert!(
@@ -72,22 +66,13 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
 
     let cz_gpu = last(&r_gpu, "Sand", "com_z");
     let cz_cpu = last(&r_cpu, "Sand", "com_z");
-    assert!(
-        rel(cz_gpu, cz_cpu) < 0.02,
-        "mpm_sand CPU vs GPU com_z mismatch: gpu={cz_gpu:.6} vs cpu={cz_cpu:.6}"
-    );
+    assert!(rel(cz_gpu, cz_cpu) < 0.02, "mpm_sand CPU vs GPU com_z mismatch: gpu={cz_gpu:.6} vs cpu={cz_cpu:.6}");
     let fz_gpu = last(&r_gpu, "Sand", "rigid_fz");
     let fz_cpu = last(&r_cpu, "Sand", "rigid_fz");
-    assert!(
-        rel(fz_gpu, fz_cpu) < 0.05,
-        "mpm_sand CPU vs GPU rigid_fz mismatch: gpu={fz_gpu:.4} vs cpu={fz_cpu:.4}"
-    );
+    assert!(rel(fz_gpu, fz_cpu) < 0.05, "mpm_sand CPU vs GPU rigid_fz mismatch: gpu={fz_gpu:.4} vs cpu={fz_cpu:.4}");
 
     // Implicit mode + dt/2 convergence check (bounded t_end for speed).
-    for (tag, mode, dt_scale) in [
-        ("explicit_dt_half", "Explicit", 0.5_f64),
-        ("implicit", "Implicit", 1.0_f64),
-    ] {
+    for (tag, mode, dt_scale) in [("explicit_dt_half", "Explicit", 0.5_f64), ("implicit", "Implicit", 1.0_f64)] {
         let mut p = demo_id("mpm_granular_sand_slump");
         set_attr(&mut p, "mpm_domain", "solver_mode", ch(mode));
         p.study.dt *= dt_scale;
@@ -97,10 +82,7 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
         assert_all_finite(&label, &r);
         assert_audit_not_fail(&label, &p, &r);
         let m_end = last(&r, "Sand", "total_mass");
-        assert!(
-            rel(m_end, 33.8688) < 1.0e-4,
-            "{label}: total_mass = {m_end:.6} vs 33.8688 kg"
-        );
+        assert!(rel(m_end, 33.8688) < 1.0e-4, "{label}: total_mass = {m_end:.6} vs 33.8688 kg");
     }
 
     // 3. Snow compaction impact: young & hardening sensitivity + exact t = 0 KE = 40.0 J.
@@ -115,16 +97,9 @@ fn mpm_sand_and_snow_parameter_sensitivity() {
         assert_audit_not_fail(&label, &p, &r);
 
         let ke = channel(&r, "Snowball", "kinetic_energy");
-        assert!(
-            rel(ke[0], 40.0) < 1.0e-3,
-            "{label}: initial KE[0] = {:.4} J vs exact 40.0 J",
-            ke[0]
-        );
+        assert!(rel(ke[0], 40.0) < 1.0e-3, "{label}: initial KE[0] = {:.4} J vs exact 40.0 J", ke[0]);
         let m_end = last(&r, "Snowball", "total_mass");
-        assert!(
-            rel(m_end, 3.2) < 1.0e-5,
-            "{label}: total_mass = {m_end:.6} vs 3.2000 kg"
-        );
+        assert!(rel(m_end, 3.2) < 1.0e-5, "{label}: total_mass = {m_end:.6} vs 3.2000 kg");
         if (xi_val - 10.0).abs() < 1e-9 {
             peak_fx_by_e.push(max_abs(&channel(&r, "Snowball", "rigid_fx")));
         }
@@ -164,10 +139,7 @@ fn mpm_mesh_excavation_dt_and_friction_sensitivity() {
             "{label}: action-reaction lag detected (BladeDrive={drive_f:.4} N vs -Sand_fx={:.4} N)",
             -sand_fx
         );
-        assert!(
-            rel(last(&r, "Sand", "total_mass"), 60.8256) < 1.0e-4,
-            "{label}: sand mass drift"
-        );
+        assert!(rel(last(&r, "Sand", "total_mass"), 60.8256) < 1.0e-4, "{label}: sand mass drift");
         drag_by_phi.push(mean_active_drag(&r));
     }
     assert!(
@@ -264,6 +236,7 @@ fn mpm_curved_bucket_2s_no_tunneling_and_gpu_cpu_parity() {
 
         let drive_f = last(&r, "BladeDrive", "force");
         let sand_fx = last(&r, "Sand", "rigid_fx");
+        let sand_fz = last(&r, "Sand", "rigid_fz");
         let com_x = last(&r, "Sand", "com_x");
         let com_z = last(&r, "Sand", "com_z");
         let bx_ch = channel(&r, "BucketBlade", "position x");
@@ -273,13 +246,13 @@ fn mpm_curved_bucket_2s_no_tunneling_and_gpu_cpu_parity() {
             "{label}: action-reaction mismatch at t=2s (drive={drive_f:.4} vs -fx={:.4})",
             -sand_fx
         );
+        assert!(rel(last(&r, "Sand", "total_mass"), 60.8256) < 1.0e-4, "{label}: sand mass drift at t=2s");
+        // With Potyondy (1961) / Kulhawy & Mayne (1990) auto floor interface friction tan(0.6*phi) = 0.325,
+        // the curved bucket carries >8 kg of sand past x = 1.0 m (downward scoop load rigid_fz ≈ -53 N)
+        // while bow-wedge floor sliding drag scales proportionally (rigid_fx ≈ -6.6 N).
         assert!(
-            rel(last(&r, "Sand", "total_mass"), 60.8256) < 1.0e-4,
-            "{label}: sand mass drift at t=2s"
-        );
-        assert!(
-            com_x > 0.88 && sand_fx < -10.0,
-            "{label}: bucket failed to carry sand to t=2s (com_x={com_x:.4}, rigid_fx={sand_fx:.2})"
+            com_x > 0.88 && sand_fx < -4.0 && sand_fz < -20.0,
+            "{label}: bucket failed to carry sand to t=2s (com_x={com_x:.4}, rigid_fx={sand_fx:.2}, rigid_fz={sand_fz:.2})"
         );
 
         // Check every recorded frame for deep particle penetration inside the solid blade
@@ -289,7 +262,8 @@ fn mpm_curved_bucket_2s_no_tunneling_and_gpu_cpu_parity() {
             let mut pen = 0usize;
             for cloud in &fr.particles {
                 for pt in cloud {
-                    if point_deep_inside_blade(f64::from(pt[0]) - xb, f64::from(pt[1]) - 0.30, f64::from(pt[2]) - 0.14) {
+                    if point_deep_inside_blade(f64::from(pt[0]) - xb, f64::from(pt[1]) - 0.30, f64::from(pt[2]) - 0.14)
+                    {
                         pen += 1;
                     }
                 }
@@ -335,8 +309,7 @@ fn vbd_cloth_soft_tet_and_cable_perturbations() {
         "vbd_cloth CPU vs GPU mismatch: com_z gpu={cz_gpu:.5} cpu={cz_cpu:.5}, fz gpu={fz_gpu:.4} cpu={fz_cpu:.4}"
     );
     assert!(
-        last(&r_cloth_gpu, "Cloth", "com_x").abs() < 5.0e-3
-            && last(&r_cloth_gpu, "Cloth", "com_y").abs() < 5.0e-3,
+        last(&r_cloth_gpu, "Cloth", "com_x").abs() < 5.0e-3 && last(&r_cloth_gpu, "Cloth", "com_y").abs() < 5.0e-3,
         "vbd_cloth/gpu: asymmetric drape"
     );
 
@@ -425,10 +398,7 @@ fn vbd_cloth_soft_tet_and_cable_perturbations() {
     p_cable_cpu.study.t_end = 0.8;
     let r_cable_cpu = run(&p_cable_cpu, 0);
     assert_all_finite("vbd_cable/cpu", &r_cable_cpu);
-    assert!(
-        last(&r_cable_cpu, "Cable", "com_z") >= 0.004,
-        "vbd_cable/cpu: cable tunneled below floor"
-    );
+    assert!(last(&r_cable_cpu, "Cable", "com_z") >= 0.004, "vbd_cable/cpu: cable tunneled below floor");
 
     let mut p_cable_d0 = demo_id("vbd_cable_piling_self_contact");
     set_attr(&mut p_cable_d0, "vbd_body", "damping", n(0.0));
@@ -467,16 +437,10 @@ fn hydroelastic_thread_modulus_friction_and_dt_sensitivity() {
 
         let fz = last(&r, "ThreadContact", "fz");
         let tz = -last(&r, "ThreadContact", "tz");
-        assert!(
-            rel(fz, fz_ref) < 0.02,
-            "{label}: axial force fz = {fz:.4} N vs exact {fz_ref:.1} N"
-        );
+        assert!(rel(fz, fz_ref) < 0.02, "{label}: axial force fz = {fz:.4} N vs exact {fz_ref:.1} N");
         let mu_eff = mu / cos_alpha;
         let t_theory = fz_ref * r_p * (tan_lam + mu_eff) / (1.0 - mu_eff * tan_lam);
-        assert!(
-            rel(tz, t_theory) < 0.06,
-            "{label}: torque tz = {tz:.5} N*m vs analytic power-screw {t_theory:.5} N*m"
-        );
+        assert!(rel(tz, t_theory) < 0.06, "{label}: torque tz = {tz:.5} N*m vs analytic power-screw {t_theory:.5} N*m");
         torques.push(tz);
     }
     assert!(
@@ -497,10 +461,7 @@ fn hydroelastic_thread_modulus_friction_and_dt_sensitivity() {
         assert_audit_pass(&label, &p, &r);
 
         let fz = last(&r, "ThreadContact", "fz");
-        assert!(
-            rel(fz, fz_ref) < 0.02,
-            "{label}: fz = {fz:.4} N vs {fz_ref:.1} N"
-        );
+        assert!(rel(fz, fz_ref) < 0.02, "{label}: fz = {fz:.4} N vs {fz_ref:.1} N");
         pens.push(last(&r, "ThreadContact", "max_penetration"));
         t_by_eh.push(-last(&r, "ThreadContact", "tz"));
     }
@@ -516,10 +477,7 @@ fn hydroelastic_thread_modulus_friction_and_dt_sensitivity() {
         pens[1] / pens[2]
     );
     // Steady driving torque is governed by geometry + friction, invariant to E_h (< 3%).
-    assert!(
-        rel(t_by_eh[0], t_by_eh[2]) < 0.03,
-        "hydroelastic_thread: torque should be invariant to E_h ({t_by_eh:?})"
-    );
+    assert!(rel(t_by_eh[0], t_by_eh[2]) < 0.03, "hydroelastic_thread: torque should be invariant to E_h ({t_by_eh:?})");
 
     // 3. dt/2 and AutoAdaptive stepping convergence.
     for (tag, dt_scale, adaptive) in [("dt_half", 0.5_f64, false), ("auto_adaptive", 1.0, true)] {

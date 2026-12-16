@@ -13,7 +13,8 @@ fn write_pkg(root: &Path, name: &str, version: &str, deps: &[(&str, &str)], body
     let dir = root.join(format!("src-{}-{version}", name.replace('/', "_")));
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::write(dir.join("data/values.txt"), body).unwrap();
-    let deps: serde_json::Map<String, serde_json::Value> = deps.iter().map(|(n, r)| (n.to_string(), serde_json::Value::String(r.to_string()))).collect();
+    let deps: serde_json::Map<String, serde_json::Value> =
+        deps.iter().map(|(n, r)| (n.to_string(), serde_json::Value::String(r.to_string()))).collect();
     let m = serde_json::json!({"name": name, "version": version, "kind": "model", "description": format!("test package {name}"), "license": "MIT", "deps": deps});
     std::fs::write(dir.join(pkg::manifest_file()), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
     dir
@@ -25,7 +26,11 @@ fn req(s: &str) -> VersionReq {
 
 #[test]
 fn publish_resolve_install_and_tamper() {
-    let root = std::env::temp_dir().join(format!("omp-test-pkg-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let root = std::env::temp_dir().join(format!(
+        "omp-test-pkg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     let (reg_dir, cfg) = (root.join("registry"), root.join("config"));
     std::fs::create_dir_all(&reg_dir).unwrap();
     let spec = format!("dir:{}", reg_dir.display());
@@ -47,7 +52,11 @@ fn publish_resolve_install_and_tamper() {
     pkg::publish(&app, &*reg).expect("publish app");
     let again = pkg::publish(&app, &*reg);
     assert!(again.as_ref().is_err_and(|e| e.contains("immutable")), "{again:?}");
-    assert!(pkg::check_name("Bad Name").is_err() && pkg::check_name("acme/lib-a").is_ok() && pkg::check_name("a/b/c").is_err());
+    assert!(
+        pkg::check_name("Bad Name").is_err()
+            && pkg::check_name("acme/lib-a").is_ok()
+            && pkg::check_name("a/b/c").is_err()
+    );
 
     // resolution: the highest 1.x of the library (2.0.0 does not satisfy ^1.0), dependency before dependent
     let regs: Vec<Box<dyn Registry>> = vec![registry::open(&spec).unwrap()];
@@ -69,7 +78,10 @@ fn publish_resolve_install_and_tamper() {
     assert_eq!(inst.len(), 2);
     assert!(inst.iter().find(|i| i.name == "app").unwrap().requested);
     assert!(!inst.iter().find(|i| i.name == "acme/lib-a").unwrap().requested);
-    assert_eq!(std::fs::read_to_string(pkg::installed_dir("acme/lib-a", "1.2.0").join("data/values.txt")).unwrap(), "a=2");
+    assert_eq!(
+        std::fs::read_to_string(pkg::installed_dir("acme/lib-a", "1.2.0").join("data/values.txt")).unwrap(),
+        "a=2"
+    );
     assert!(pkg::install(&["app".to_string()], &[], false).unwrap().contains("already installed"));
     let (i, dir) = pkg::find_installed("acme/lib-a", &req("^1")).expect("found");
     assert_eq!(i.version, "1.2.0");

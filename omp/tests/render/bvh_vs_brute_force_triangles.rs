@@ -48,7 +48,8 @@ fn bvh_traversal_matches_brute_force_and_f64_truth() {
     let tb = build_triangle_bvh(&positions, &indices, BuildQuality::Medium);
     assert_eq!(tb.tris.len(), tris.len(), "no triangle may be dropped");
 
-    let mut rays: Vec<(V3, V3)> = (0..10_000).map(|_| ([rng.range(-1.5, 1.5), rng.range(-1.5, 1.5), rng.range(-1.5, 1.5)], rng.unit())).collect();
+    let mut rays: Vec<(V3, V3)> =
+        (0..10_000).map(|_| ([rng.range(-1.5, 1.5), rng.range(-1.5, 1.5), rng.range(-1.5, 1.5)], rng.unit())).collect();
     for k in 0..300 {
         let mut d = [0.0; 3];
         d[k % 3] = if k % 2 == 0 { 1.0 } else { -1.0 };
@@ -71,7 +72,13 @@ fn bvh_traversal_matches_brute_force_and_f64_truth() {
                 max_rel_bvh = max_rel_bvh.max(tr);
                 assert!(tr <= 1e-5, "ray {o:?} {d:?}: BVH t = {} vs brute force t = {}", b.t, a.t);
                 if id_bvh != a.prim {
-                    assert!(b.t == a.t, "ray {o:?} {d:?}: BVH hit triangle {id_bvh}, brute force {} (distances {} and {} are not a tie)", a.prim, b.t, a.t);
+                    assert!(
+                        b.t == a.t,
+                        "ray {o:?} {d:?}: BVH hit triangle {id_bvh}, brute force {} (distances {} and {} are not a tie)",
+                        a.prim,
+                        b.t,
+                        a.t
+                    );
                     ties += 1;
                 }
             }
@@ -123,7 +130,14 @@ fn bvh_traversal_matches_brute_force_and_f64_truth() {
             (t, a) => panic!("ray {o:?} {d:?}: f32 brute force {a:?} vs f64 truth {t:?}"),
         }
     }
-    eprintln!("rays {}, hits {hits}, compared with f64 {compared}, ambiguous {skipped}, ties {ties}, max rel t BVH/brute {max_rel_bvh:e}, brute/f64 {max_rel_truth:e}", rays.len());
-    assert!(hits as f64 > 0.2 * rays.len() as f64, "only {hits} of {} rays hit: the scene is too sparse to test anything", rays.len());
+    eprintln!(
+        "rays {}, hits {hits}, compared with f64 {compared}, ambiguous {skipped}, ties {ties}, max rel t BVH/brute {max_rel_bvh:e}, brute/f64 {max_rel_truth:e}",
+        rays.len()
+    );
+    assert!(
+        hits as f64 > 0.2 * rays.len() as f64,
+        "only {hits} of {} rays hit: the scene is too sparse to test anything",
+        rays.len()
+    );
     assert!(compared as f64 > 0.5 * rays.len() as f64, "only {compared} rays compared with the f64 truth");
 }

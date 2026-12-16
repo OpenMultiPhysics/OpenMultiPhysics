@@ -13,8 +13,7 @@ use omp::fe::select::DEFAULT_CREASE_ANGLE;
 use omp::geom::eval::empty_env;
 use omp::geom::mesh::{invalidate_mesh_cache, mesh_asset, mesh_topology_hash};
 use omp::geom::{
-    BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum, RegionTag,
-    v2_num, v3_num,
+    BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum, RegionTag, v2_num, v3_num,
 };
 
 #[test]
@@ -46,10 +45,7 @@ fn geom_multiregion_determinism() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("core".into()),
-                shape: GeomOp::Circle {
-                    center: v2_num([0.0, 0.0]),
-                    radius: ParamNum::Num(0.15),
-                },
+                shape: GeomOp::Circle { center: v2_num([0.0, 0.0]), radius: ParamNum::Num(0.15) },
             },
         ],
         regions: vec![
@@ -91,11 +87,8 @@ fn geom_multiregion_determinism() {
         shape: Shape::Rect { center: [0.0, 0.0], size: [0.6, 0.6], angle: 0.0 },
     }])
     .unwrap();
-    let r_core = Region::new(&[Feature {
-        op: BoolOp::Union,
-        shape: Shape::Circle { center: [0.0, 0.0], r: 0.15 },
-    }])
-    .unwrap();
+    let r_core =
+        Region::new(&[Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.0, 0.0], r: 0.15 } }]).unwrap();
     let mp_2d = MeshParams { shape: ElemShape::Quad4, size: 0.05, min_size: 0.025, growth: 1.4 };
     let mq_a = mesh_multiregion_2d(&[(0, r_out.clone()), (1, r_core.clone())], &mp_2d, None).unwrap();
     let mq_b = mesh_multiregion_2d(&[(0, r_out), (1, r_core)], &mp_2d, None).unwrap();
@@ -128,10 +121,7 @@ fn geom_multiregion_determinism() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("core".into()),
-                shape: GeomOp::Sphere {
-                    center: v3_num([0.0; 3]),
-                    radius: ParamNum::Num(0.1),
-                },
+                shape: GeomOp::Sphere { center: v3_num([0.0; 3]), radius: ParamNum::Num(0.1) },
             },
         ],
         regions: vec![
@@ -173,11 +163,8 @@ fn geom_multiregion_determinism() {
         shape: Shape::Box { center: [0.0; 3], size: [0.4, 0.4, 0.4], rot: [0.0; 3] },
     }])
     .unwrap();
-    let s_core = Solid::new(&[Feature {
-        op: BoolOp::Union,
-        shape: Shape::Sphere { center: [0.0; 3], r: 0.1 },
-    }])
-    .unwrap();
+    let s_core =
+        Solid::new(&[Feature { op: BoolOp::Union, shape: Shape::Sphere { center: [0.0; 3], r: 0.1 } }]).unwrap();
     let mp_3d = MeshParams { shape: ElemShape::Tet4, size: 0.05, min_size: 0.03, growth: 1.4 };
     let ms_a = mesh_multiregion_3d(&[(0, s_out.clone()), (1, s_core.clone())], &mp_3d, None).unwrap();
     let ms_b = mesh_multiregion_3d(&[(0, s_out), (1, s_core)], &mp_3d, None).unwrap();

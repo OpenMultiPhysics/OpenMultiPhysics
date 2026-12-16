@@ -21,19 +21,36 @@ use crate::util::*;
 fn glass_sphere_in_a_white_furnace_returns_the_environment_radiance() {
     let Some(c) = gpu_check_cached("materials") else { return };
     let f = &c["furnace"];
-    assert!(num(&f["spp"]) >= 64.0 && num(&f["max_depth"]) >= 64.0, "the furnace needs 64 samples and 64 path vertices: {f}");
+    assert!(
+        num(&f["spp"]) >= 64.0 && num(&f["max_depth"]) >= 64.0,
+        "the furnace needs 64 samples and 64 path vertices: {f}"
+    );
     let cases = arr(&f["cases"]);
     assert_eq!(cases.len(), 7, "five compensated cases, one smooth, one uncompensated: {f}");
     let tolerances = [0.01, 0.02, 0.02, 0.02, 0.02, 0.02];
     for (row, tol) in cases.iter().zip(tolerances) {
         let (label, mean) = (row["case"].as_str().unwrap_or("?"), num(&row["mean"]));
         let err = rel(mean, 1.0);
-        assert!(err <= tol, "{label}: mean radiance {mean:.5}, expected 1 within {:.0} % ({:.3} % off)", 100.0 * tol, 100.0 * err);
+        assert!(
+            err <= tol,
+            "{label}: mean radiance {mean:.5}, expected 1 within {:.0} % ({:.3} % off)",
+            100.0 * tol,
+            100.0 * err
+        );
     }
     let labels: Vec<&str> = cases.iter().map(|r| r["case"].as_str().unwrap_or("")).collect();
-    assert!(labels[0].contains("smooth") && labels[1].contains("0.3") && labels[4].contains("dielectric base") && labels[5].contains("metallic"), "cases: {labels:?}");
+    assert!(
+        labels[0].contains("smooth")
+            && labels[1].contains("0.3")
+            && labels[4].contains("dielectric base")
+            && labels[5].contains("metallic"),
+        "cases: {labels:?}"
+    );
     let unc = &cases[6];
     let (m_unc, m_comp) = (num(&unc["mean"]), num(&unc["compensated"]));
-    assert!(m_unc < m_comp - 0.02, "without the compensation the rough interface must lose energy: {m_unc:.4} vs {m_comp:.4}");
+    assert!(
+        m_unc < m_comp - 0.02,
+        "without the compensation the rough interface must lose energy: {m_unc:.4} vs {m_comp:.4}"
+    );
     assert!(m_unc <= 1.01, "an uncompensated interface returns {m_unc:.4}: it must not create energy");
 }

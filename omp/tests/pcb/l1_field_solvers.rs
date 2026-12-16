@@ -8,20 +8,14 @@
 //! 6. Electro-thermal fixed-point coupling (`ρ_Cu(T)` increases IR drop and Joule heating self-consistently).
 
 use omp::pcb::board::BBox2;
-use omp::pcb::cavity::{
-    CavityPort, CavitySpec, cavity_z_fem, cavity_z_rectangular_modal, rectangular_cavity_mode_hz,
-};
+use omp::pcb::cavity::{CavityPort, CavitySpec, cavity_z_fem, cavity_z_rectangular_modal, rectangular_cavity_mode_hz};
 use omp::pcb::l0::{EPS0, MU0, microstrip_hammerstad_jansen, stripline_wheeler};
-use omp::pcb::pdn_dc::{
-    PdnDcProblem, PdnLoadSink, PdnPlaneLayer, PdnVrmSource, copper_resistivity, solve_pdn_dc,
-};
+use omp::pcb::pdn_dc::{PdnDcProblem, PdnLoadSink, PdnPlaneLayer, PdnVrmSource, copper_resistivity, solve_pdn_dc};
 use omp::pcb::thermal::{
-    BoardThermalProblem, ThermalHeatSource, ThermalLayer, lee_yovanovich_spreading_resistance,
-    solve_board_thermal, solve_electro_thermal,
+    BoardThermalProblem, ThermalHeatSource, ThermalLayer, lee_yovanovich_spreading_resistance, solve_board_thermal,
+    solve_electro_thermal,
 };
-use omp::pcb::xsec::{
-    XsecGeometry, compute_rlgc_spectrum, solve_coax_2d_fem, solve_xsec_quasi_tem,
-};
+use omp::pcb::xsec::{XsecGeometry, compute_rlgc_spectrum, solve_coax_2d_fem, solve_xsec_quasi_tem};
 use std::f64::consts::PI;
 
 #[test]
@@ -95,11 +89,7 @@ fn l1_rectangular_plane_ir_drop_exact_and_power_balance() {
         bbox_mm: BBox2::new([0.0, 0.0], [100.0, 20.0]),
         nx: 21,
         ny: 7,
-        layers: vec![PdnPlaneLayer {
-            name: "PWR".into(),
-            thickness_mm: 0.035,
-            cutouts_mm: vec![],
-        }],
+        layers: vec![PdnPlaneLayer { name: "PWR".into(), thickness_mm: 0.035, cutouts_mm: vec![] }],
         vrms: vec![PdnVrmSource {
             name: "VRM".into(),
             layer_idx: 0,
@@ -155,14 +145,8 @@ fn l1_cavity_resonance_f10_modal_and_fem_match_analytic() {
     let f10_exact = rectangular_cavity_mode_hz(100.0, 60.0, 4.0, 1, 0);
     assert!((f10_exact - 749.481_145e6).abs() < 1e3);
 
-    let ports = vec![CavityPort {
-        name: "P1".into(),
-        pos_mm: [10.0, 30.0],
-        port_width_mm: 2.0,
-    }];
-    let freqs: Vec<f64> = (0..41)
-        .map(|i| f10_exact * (0.85 + 0.30 * (i as f64) / 40.0))
-        .collect();
+    let ports = vec![CavityPort { name: "P1".into(), pos_mm: [10.0, 30.0], port_width_mm: 2.0 }];
+    let freqs: Vec<f64> = (0..41).map(|i| f10_exact * (0.85 + 0.30 * (i as f64) / 40.0)).collect();
 
     let (mut f_peak_modal, mut z_peak_modal) = (0.0, 0.0);
     for &f in &freqs {
@@ -210,12 +194,7 @@ fn l1_thermal_spreading_energy_balance_and_electro_thermal_coupling() {
         bbox_mm: BBox2::new([0.0, 0.0], [100.0, 100.0]),
         nx: 11,
         ny: 11,
-        layers: vec![ThermalLayer {
-            name: "Plate".into(),
-            thickness_mm: 1.6,
-            k_xy_w_mk: 40.0,
-            k_z_w_mk: 40.0,
-        }],
+        layers: vec![ThermalLayer { name: "Plate".into(), thickness_mm: 1.6, k_xy_w_mk: 40.0, k_z_w_mk: 40.0 }],
         sources: vec![ThermalHeatSource {
             name: "Uniform".into(),
             layer_idx: 0,
@@ -246,15 +225,13 @@ fn l1_thermal_spreading_energy_balance_and_electro_thermal_coupling() {
     //    (a) a = 5 mm, b = 50 mm, t = 1.6 mm, k = 40 W/(m·K), h = 25 W/(m²·K) => R_sp = 5.167661 K/W, R_tot = 10.265712 K/W.
     let (r_sp, r_tot) = lee_yovanovich_spreading_resistance(5.0e-3, 50.0e-3, 1.6e-3, 40.0, 25.0);
     assert!(
-        (r_sp - 5.167_660_72).abs() / 5.167_660_72 < 1e-6
-            && (r_tot - 10.265_711_86).abs() / 10.265_711_86 < 1e-6,
+        (r_sp - 5.167_660_72).abs() / 5.167_660_72 < 1e-6 && (r_tot - 10.265_711_86).abs() / 10.265_711_86 < 1e-6,
         "Lee-Yovanovich R_sp={r_sp:.8} (exp 5.16766072), R_tot={r_tot:.8} (exp 10.26571186)"
     );
     //    (b) 1D uniform-flux limit as a -> b: R_sp -> 0 and R_tot -> R_1D = t/(k π b²) + 1/(h π b²).
     let b_lim = 50.0e-3;
     let r_1d_exact = 1.6e-3 / (40.0 * PI * b_lim * b_lim) + 1.0 / (25.0 * PI * b_lim * b_lim);
-    let (r_sp_lim, r_tot_lim) =
-        lee_yovanovich_spreading_resistance(b_lim * (1.0 - 1e-9), b_lim, 1.6e-3, 40.0, 25.0);
+    let (r_sp_lim, r_tot_lim) = lee_yovanovich_spreading_resistance(b_lim * (1.0 - 1e-9), b_lim, 1.6e-3, 40.0, 25.0);
     assert!(
         r_sp_lim < 1e-2 && (r_tot_lim - r_1d_exact).abs() / r_1d_exact < 2e-3,
         "Lee-Yovanovich 1D limit: R_sp={r_sp_lim:.4e}, R_tot={r_tot_lim:.6} vs R_1D={r_1d_exact:.6}"

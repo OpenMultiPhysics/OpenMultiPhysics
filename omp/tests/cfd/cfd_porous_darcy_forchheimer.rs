@@ -79,18 +79,9 @@ fn porous_channel(
         "Up",
         -150.0,
         120.0,
-        &[
-            ("pos", v3(-0.22, 0.0, 0.0)),
-            ("ref_probe", Value::Text("Down".into())),
-        ],
+        &[("pos", v3(-0.22, 0.0, 0.0)), ("ref_probe", Value::Text("Down".into()))],
     );
-    let down = bld.add(
-        "cfd_probe",
-        "Down",
-        150.0,
-        120.0,
-        &[("pos", v3(0.22, 0.0, 0.0))],
-    );
+    let down = bld.add("cfd_probe", "Down", 150.0, 120.0, &[("pos", v3(0.22, 0.0, 0.0))]);
     bld.con(zone, "domain", dom, "objects");
     bld.con(up, "domain", dom, "objects");
     bld.con(down, "domain", dom, "objects");
@@ -114,30 +105,15 @@ fn porous_darcy_forchheimer_and_fan_curve() {
     let l_porous = 0.20;
     let k_perm = 4.0e-3;
     let c2 = 5.0;
-    let p_df = porous_channel(
-        "Darcy-Forchheimer channel",
-        1.0,
-        true,
-        l_porous,
-        k_perm,
-        c2,
-        0.0,
-        0.0,
-    );
+    let p_df = porous_channel("Darcy-Forchheimer channel", 1.0, true, l_porous, k_perm, c2, 0.0, 0.0);
     let r_df = run(&p_df, 0);
 
     let u_up = last(&r_df, "Up", "velocity x");
     let u_down = last(&r_df, "Down", "velocity x");
     let u_mean = 0.5 * (u_up + u_down);
-    assert!(
-        u_mean > 0.5,
-        "porous channel flow stalled: u_up = {u_up:.4}, u_down = {u_down:.4} m/s"
-    );
+    assert!(u_mean > 0.5, "porous channel flow stalled: u_up = {u_up:.4}, u_down = {u_down:.4} m/s");
     // Weakly compressible continuity across Δρ/ρ ≈ 1.3 %
-    assert!(
-        rel(u_up, u_down) < 0.03,
-        "plug channel continuity mismatch: u_up = {u_up:.4} vs u_down = {u_down:.4} m/s"
-    );
+    assert!(rel(u_up, u_down) < 0.03, "plug channel continuity mismatch: u_up = {u_up:.4} vs u_down = {u_down:.4} m/s");
 
     let dp_meas = last(&r_df, "Up", "pressure difference");
     let dp_darcy = (RHO * NU / k_perm) * u_mean * l_porous;
@@ -158,16 +134,7 @@ fn porous_darcy_forchheimer_and_fan_curve() {
     let l_fan = 0.10;
     let fan_dp0 = 4.0;
     let fan_slope = 40.0;
-    let p_fan = porous_channel(
-        "Axial fan channel",
-        0.0,
-        false,
-        l_fan,
-        0.0,
-        0.0,
-        fan_dp0,
-        fan_slope,
-    );
+    let p_fan = porous_channel("Axial fan channel", 0.0, false, l_fan, 0.0, 0.0, fan_dp0, fan_slope);
     let r_fan = run(&p_fan, 0);
 
     let u_fan_up = last(&r_fan, "Up", "velocity x");
@@ -180,10 +147,7 @@ fn porous_darcy_forchheimer_and_fan_curve() {
 
     let dp_rise_meas = last(&r_fan, "Down", "gauge pressure") - last(&r_fan, "Up", "gauge pressure");
     let dp_rise_exact = fan_dp0 - fan_slope * u_fan * u_fan;
-    assert!(
-        dp_rise_meas > 0.0,
-        "axial fan pressure rise must be positive: got {dp_rise_meas:.4} Pa"
-    );
+    assert!(dp_rise_meas > 0.0, "axial fan pressure rise must be positive: got {dp_rise_meas:.4} Pa");
     // 5 % tolerance covers ~2 % weak compressibility and 3-pass semi-implicit fan-slope solver
     assert!(
         rel(dp_rise_meas, dp_rise_exact) < 0.05,

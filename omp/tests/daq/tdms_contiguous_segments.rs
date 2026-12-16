@@ -9,8 +9,20 @@ fn tdms_two_contiguous_segments() {
     let objs = vec![
         Obj { path: "/", index: Idx::None, props: vec![("name", Pv::Str("bench run"))] },
         Obj { path: "/'Dev'", index: Idx::None, props: vec![] },
-        Obj { path: "/'Dev'/'V'", index: Idx::Num(10, 4), props: vec![("unit_string", Pv::Str("V")), ("wf_start_offset", Pv::F64(0.0)), ("wf_increment", Pv::F64(0.5))] },
-        Obj { path: "/'Dev'/'I'", index: Idx::Num(3, 4), props: vec![("unit_string", Pv::Str("A")), ("wf_increment", Pv::F64(0.5)), ("NumCh", Pv::I32(2))] },
+        Obj {
+            path: "/'Dev'/'V'",
+            index: Idx::Num(10, 4),
+            props: vec![
+                ("unit_string", Pv::Str("V")),
+                ("wf_start_offset", Pv::F64(0.0)),
+                ("wf_increment", Pv::F64(0.5)),
+            ],
+        },
+        Obj {
+            path: "/'Dev'/'I'",
+            index: Idx::Num(3, 4),
+            props: vec![("unit_string", Pv::Str("A")), ("wf_increment", Pv::F64(0.5)), ("NumCh", Pv::I32(2))],
+        },
     ];
     let mut raw1 = f64s(&[1.0, 2.0, 3.0, 4.0], false);
     raw1.extend(i32s(&[10, 20, 30, 40], false));

@@ -16,15 +16,26 @@
 //! also checks that each wall uses its own emissivity: ε = 0.45 on both walls would give +16 %, 0.3 on
 //! both −29 %, 0.6 on both +71 %), conductive flux within 10⁻⁵, zero radiative source in the medium.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, Mesh, V3};
-use omp::pde::fvm::radiation_do::{Quadrature, Spectral, SIGMA_SB};
+use omp::pde::fvm::mesh::{Mesh, V3, graded, structured_2d};
+use omp::pde::fvm::radiation_do::{Quadrature, SIGMA_SB, Spectral};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
 fn slab(n: usize, l: f64) -> Mesh {
     let xs = graded(n, l, 1.0);
     let e = 1e-9;
     structured_2d(&xs, &[0.0, 0.05], 1.0, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[0] < e { "hot".into() } else if c[0] > l - e { "cold".into() } else { "sym".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < e {
+                    "hot".into()
+                } else if c[0] > l - e {
+                    "cold".into()
+                } else {
+                    "sym".into()
+                }
+            },
+            &[],
+        )
         .unwrap()
 }
 
@@ -42,11 +53,15 @@ fn fvm_radiation_gray_plates() {
         })
         .collect();
     // emissivity per patch; the symmetry patch value is not used
-    let emissivity: Vec<f64> = mesh.patches.iter().map(|p| match p.name.as_str() {
-        "hot" => eps1,
-        "cold" => eps2,
-        _ => 1.0,
-    }).collect();
+    let emissivity: Vec<f64> = mesh
+        .patches
+        .iter()
+        .map(|p| match p.name.as_str() {
+            "hot" => eps1,
+            "cold" => eps2,
+            _ => 1.0,
+        })
+        .collect();
     let set = Settings { rho: 1.0, mu: 1e-3, cp: 1000.0, conductivity: k_th, energy: true, ..Settings::default() };
     let init = Init { u: [0.0; 3], p: 0.0, k: 0.0, omega: 1.0, t: 0.5 * (t1 + t2) };
     let mut s = FlowSolver::new(mesh, set, bcs, init).unwrap();
@@ -71,10 +86,17 @@ fn fvm_radiation_gray_plates() {
     };
     let (c_hot, r_hot) = side("hot");
     let (c_cold, r_cold) = side("cold");
-    println!("radiative {r_hot:.4} / {:.4} W/m² (exact {exact_r:.4}), conductive {c_hot:.6} / {:.6} W/m² (exact {exact_c})", -r_cold, -c_cold);
+    println!(
+        "radiative {r_hot:.4} / {:.4} W/m² (exact {exact_r:.4}), conductive {c_hot:.6} / {:.6} W/m² (exact {exact_c})",
+        -r_cold, -c_cold
+    );
     assert!((r_hot / exact_r - 1.0).abs() < 1e-6, "radiative flux from the hot plate {r_hot}, exact {exact_r}");
     assert!((-r_cold / exact_r - 1.0).abs() < 1e-6, "radiative flux into the cold plate {}, exact {exact_r}", -r_cold);
-    assert!((c_hot / exact_c - 1.0).abs() < 1e-5 && (-c_cold / exact_c - 1.0).abs() < 1e-5, "conductive flux {c_hot} / {}, exact {exact_c}", -c_cold);
+    assert!(
+        (c_hot / exact_c - 1.0).abs() < 1e-5 && (-c_cold / exact_c - 1.0).abs() < 1e-5,
+        "conductive flux {c_hot} / {}, exact {exact_c}",
+        -c_cold
+    );
     let r = s.radiation.as_ref().unwrap().last.as_ref().unwrap();
     assert!(r.converged, "radiation source iteration not converged");
     let smax = r.source.iter().fold(0.0_f64, |a, v| a.max(v.abs()));

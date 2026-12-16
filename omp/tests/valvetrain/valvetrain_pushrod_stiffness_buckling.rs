@@ -44,11 +44,65 @@ fn pushrod_compression_and_buckling_load() {
             ("angle0", n(90.0)),
         ],
     );
-    let lifter = b.add("vt_tappet", "Lifter", 200.0, 0.0, &[("mass", n(75.0)), ("k_in", n(5e5)), ("zeta", n(0.05)), ("lash", n(0.0)), ("return_force", n(0.0)), ("face", ch("Roller")), ("r_roller", n(11.0))]);
-    let rod = b.add("vt_pushrod", "Pushrod", 400.0, 0.0, &[("mass", n(50.0)), ("length", n(len)), ("diameter", n(d_o)), ("wall", n(wall)), ("e_mod", n(e_mod * 1e-3))]);
-    let rocker = b.add("vt_rocker", "Rocker", 600.0, 0.0, &[("l_in", n(25.0)), ("l_out", n(40.0)), ("inertia", n(77.0)), ("k_in", n(5e5)), ("k_arm", n(5e5)), ("zeta", n(0.02)), ("lash", n(0.0)), ("return_force", n(0.0))]);
-    let valve = b.add("vt_valve", "Valve", 800.0, 0.0, &[("mass", n(113.0)), ("k_tip", n(5e5)), ("zeta", n(0.05)), ("tip_lash", n(0.0)), ("k_seat", n(5e5)), ("seat_zeta", n(0.4))]);
-    let spring = b.add("vt_spring", "Spring", 800.0, 200.0, &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))]);
+    let lifter = b.add(
+        "vt_tappet",
+        "Lifter",
+        200.0,
+        0.0,
+        &[
+            ("mass", n(75.0)),
+            ("k_in", n(5e5)),
+            ("zeta", n(0.05)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+            ("face", ch("Roller")),
+            ("r_roller", n(11.0)),
+        ],
+    );
+    let rod = b.add(
+        "vt_pushrod",
+        "Pushrod",
+        400.0,
+        0.0,
+        &[("mass", n(50.0)), ("length", n(len)), ("diameter", n(d_o)), ("wall", n(wall)), ("e_mod", n(e_mod * 1e-3))],
+    );
+    let rocker = b.add(
+        "vt_rocker",
+        "Rocker",
+        600.0,
+        0.0,
+        &[
+            ("l_in", n(25.0)),
+            ("l_out", n(40.0)),
+            ("inertia", n(77.0)),
+            ("k_in", n(5e5)),
+            ("k_arm", n(5e5)),
+            ("zeta", n(0.02)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+        ],
+    );
+    let valve = b.add(
+        "vt_valve",
+        "Valve",
+        800.0,
+        0.0,
+        &[
+            ("mass", n(113.0)),
+            ("k_tip", n(5e5)),
+            ("zeta", n(0.05)),
+            ("tip_lash", n(0.0)),
+            ("k_seat", n(5e5)),
+            ("seat_zeta", n(0.4)),
+        ],
+    );
+    let spring = b.add(
+        "vt_spring",
+        "Spring",
+        800.0,
+        200.0,
+        &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))],
+    );
     b.con(cam, "follower", lifter, "in");
     b.con(lifter, "out", rod, "in");
     b.con(rod, "out", rocker, "in");
@@ -61,12 +115,27 @@ fn pushrod_compression_and_buckling_load() {
     s.dt = 1e-4;
     s.out_dt = 1e-3;
     let r = run(&b.p, 0);
-    let (force, comp, util) = (channel(&r, "Pushrod", "force"), channel(&r, "Pushrod", "compression"), channel(&r, "Pushrod", "load to buckling load"));
+    let (force, comp, util) = (
+        channel(&r, "Pushrod", "force"),
+        channel(&r, "Pushrod", "compression"),
+        channel(&r, "Pushrod", "load to buckling load"),
+    );
     let f_max = force.iter().cloned().fold(0.0, f64::max);
     assert!(f_max > 1000.0, "peak pushrod force {f_max} N");
     for k in 0..force.len() {
-        assert!((comp[k] * k_axial - force[k]).abs() < 0.005 * f_max, "t = {}: compression {} mm × {k_axial} N/mm = {} N vs force {} N", r.time[k], comp[k], comp[k] * k_axial, force[k]);
+        assert!(
+            (comp[k] * k_axial - force[k]).abs() < 0.005 * f_max,
+            "t = {}: compression {} mm × {k_axial} N/mm = {} N vs force {} N",
+            r.time[k],
+            comp[k],
+            comp[k] * k_axial,
+            force[k]
+        );
     }
     let u_max = util.iter().cloned().fold(0.0, f64::max);
-    assert!(rel(u_max * p_cr, f_max) < 0.005, "peak utilization {u_max} × P_cr {p_cr} N = {} N vs peak force {f_max} N", u_max * p_cr);
+    assert!(
+        rel(u_max * p_cr, f_max) < 0.005,
+        "peak utilization {u_max} × P_cr {p_cr} N = {} N vs peak force {f_max} N",
+        u_max * p_cr
+    );
 }

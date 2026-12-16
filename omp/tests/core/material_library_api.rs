@@ -11,11 +11,12 @@
 //! * ids and table names stay unique (also against the built-in presets, case-insensitively) by a `_2`, `_3`, ... suffix.
 //! * library files: a bundle, a bare array and a single material object all parse; export followed by parse is the identity.
 
-use omp::materials::{
-    builtin_materials, export_library_json, find_builtin_material, merge_library, new_user_material, parse_library_json, unique_material_id, unique_table_name,
-    MaterialCategory, MaterialDef, MaterialLibraryFile, PhysicsDomain, PropLaw, TableAsset, TableAxis, TableExtrap, TableInterp,
-};
 use omp::materials::PhysicsDomain as D;
+use omp::materials::{
+    MaterialCategory, MaterialDef, MaterialLibraryFile, PhysicsDomain, PropLaw, TableAsset, TableAxis, TableExtrap,
+    TableInterp, builtin_materials, export_library_json, find_builtin_material, merge_library, new_user_material,
+    parse_library_json, unique_material_id, unique_table_name,
+};
 
 fn preset(id: &str) -> MaterialDef {
     find_builtin_material(id).unwrap_or_else(|| panic!("preset {id}"))
@@ -45,7 +46,17 @@ fn bare() -> MaterialDef {
 }
 
 fn tbl1(name: &str) -> TableAsset {
-    TableAsset::new_1d(name, "T", "K", vec![250.0, 350.0, 500.0], vec![14.0, 16.5, 20.0], "W/(m·K)", TableInterp::Linear, TableExtrap::Clamp).unwrap()
+    TableAsset::new_1d(
+        name,
+        "T",
+        "K",
+        vec![250.0, 350.0, 500.0],
+        vec![14.0, 16.5, 20.0],
+        "W/(m·K)",
+        TableInterp::Linear,
+        TableExtrap::Clamp,
+    )
+    .unwrap()
 }
 
 /// A user material that refers to the tables `k_of_t`, `map2` and `bh_curve`.
@@ -63,8 +74,14 @@ fn user_material() -> MaterialDef {
 
 #[test]
 fn physics_domains_follow_the_defined_properties() {
-    assert_eq!(preset("steel_s355").physics(), vec![D::Mechanical, D::Thermal, D::Electrical, D::Magnetic, D::Acoustic]);
-    assert_eq!(preset("water_liquid").physics(), vec![D::Mechanical, D::Thermal, D::Electrical, D::Fluid, D::Acoustic, D::Optical]);
+    assert_eq!(
+        preset("steel_s355").physics(),
+        vec![D::Mechanical, D::Thermal, D::Electrical, D::Magnetic, D::Acoustic]
+    );
+    assert_eq!(
+        preset("water_liquid").physics(),
+        vec![D::Mechanical, D::Thermal, D::Electrical, D::Fluid, D::Acoustic, D::Optical]
+    );
     assert_eq!(preset("nbk7").physics(), vec![D::Mechanical, D::Thermal, D::Electrical, D::Acoustic, D::Optical]);
 
     let mut m = bare();
@@ -183,7 +200,11 @@ fn library_export_then_parse_is_the_identity_and_includes_only_used_tables() {
     assert_eq!(f.format, 5, "library files are written as format 5 (appearance fields)");
     assert_eq!(f.materials, vec![m.clone()]);
     let names: Vec<&str> = f.tables.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, vec!["K_OF_T", "bh_curve"], "referenced tables (case-insensitive match), not the unused one; 'map2' does not exist");
+    assert_eq!(
+        names,
+        vec!["K_OF_T", "bh_curve"],
+        "referenced tables (case-insensitive match), not the unused one; 'map2' does not exist"
+    );
 
     // backup: every table
     let all = parse_library_json(&export_library_json(&[m.clone()], &tables, true)).unwrap();
@@ -214,7 +235,8 @@ fn parse_accepts_bundle_bare_array_single_material_and_table_only_bundle() {
     let back = parse_library_json(&serde_json::to_string(&bundle).unwrap()).expect("bundle");
     assert_eq!(back, bundle);
 
-    let only_tables = parse_library_json(&serde_json::json!({ "tables": [tbl1("t1")] }).to_string()).expect("tables only");
+    let only_tables =
+        parse_library_json(&serde_json::json!({ "tables": [tbl1("t1")] }).to_string()).expect("tables only");
     assert!(only_tables.materials.is_empty());
     assert_eq!(only_tables.tables.len(), 1);
 }

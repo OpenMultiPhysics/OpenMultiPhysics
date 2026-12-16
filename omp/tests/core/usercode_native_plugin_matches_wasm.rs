@@ -11,7 +11,8 @@ fn build_plugin() -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/usercode/sdk/c");
+    let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../omp-core/src/usercode/sdk/c");
+    assert!(sdk.join("example_pi.c").exists(), "missing C SDK example at {}", sdk.display());
     let dir = std::env::temp_dir().join(format!("omp_usercode_native_{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let lib = dir.join(if cfg!(target_os = "macos") { "plugin.dylib" } else { "plugin.so" });

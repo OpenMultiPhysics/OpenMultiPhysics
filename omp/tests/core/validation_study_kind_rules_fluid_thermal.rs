@@ -97,25 +97,52 @@ fn gas_network(study: StudyKind, with_source: bool) -> Project {
 fn heat_network_coupled_to_fe_parts_needs_a_transient_study() {
     let msg = "the thermal network is coupled to FE parts in the Transient study only";
     for study in [StudyKind::Static, StudyKind::Modal] {
-        expect(&format!("heat network on an FE part, {} study", study.name()), &thermal_network_on_fe_part(study), true, msg);
+        expect(
+            &format!("heat network on an FE part, {} study", study.name()),
+            &thermal_network_on_fe_part(study),
+            true,
+            msg,
+        );
     }
-    expect_absent("heat network on an FE part, Transient study", &thermal_network_on_fe_part(StudyKind::Transient), msg);
+    expect_absent(
+        "heat network on an FE part, Transient study",
+        &thermal_network_on_fe_part(StudyKind::Transient),
+        msg,
+    );
 }
 
 #[test]
 fn heat_components_in_modal_and_frequency_studies() {
     // a heat network alone has nothing to solve in a modal or frequency-domain study: error naming the studies that work
     for study in [StudyKind::Modal, StudyKind::Frequency] {
-        expect(&format!("heat network alone, {} study", study.name()), &lumped_network(study, false), true, "a heat transfer network alone needs a Transient or Static study");
+        expect(
+            &format!("heat network alone, {} study", study.name()),
+            &lumped_network(study, false),
+            true,
+            "a heat transfer network alone needs a Transient or Static study",
+        );
     }
     for study in [StudyKind::Transient, StudyKind::Static] {
-        expect_absent(&format!("heat network alone, {} study", study.name()), &lumped_network(study, false), "a heat transfer network alone needs");
+        expect_absent(
+            &format!("heat network alone, {} study", study.name()),
+            &lumped_network(study, false),
+            "a heat transfer network alone needs",
+        );
     }
     // next to another physics the network is left out of the study and the rest runs: warning, not an error
     for study in [StudyKind::Modal, StudyKind::Frequency] {
         let p = lumped_network(study, true);
-        expect(&format!("heat network next to a body, {} study", study.name()), &p, false, "heat transfer components take no part in modal and frequency-domain studies");
-        expect_absent(&format!("heat network next to a body, {} study", study.name()), &p, "a heat transfer network alone needs");
+        expect(
+            &format!("heat network next to a body, {} study", study.name()),
+            &p,
+            false,
+            "heat transfer components take no part in modal and frequency-domain studies",
+        );
+        expect_absent(
+            &format!("heat network next to a body, {} study", study.name()),
+            &p,
+            "a heat transfer network alone needs",
+        );
     }
 }
 
@@ -149,8 +176,17 @@ fn gas_network_study_limits() {
     }
     expect_absent("gas network, Transient study", &gas_network(StudyKind::Transient, false), msg);
     // the frequency-domain gas analysis is driven by an Acoustic Source
-    expect("gas network without source, Frequency study", &gas_network(StudyKind::Frequency, false), false, "the frequency-domain gas acoustics needs an Acoustic Source");
-    expect_absent("gas network with source, Frequency study", &gas_network(StudyKind::Frequency, true), "gas acoustics needs an Acoustic Source");
+    expect(
+        "gas network without source, Frequency study",
+        &gas_network(StudyKind::Frequency, false),
+        false,
+        "the frequency-domain gas acoustics needs an Acoustic Source",
+    );
+    expect_absent(
+        "gas network with source, Frequency study",
+        &gas_network(StudyKind::Frequency, true),
+        "gas acoustics needs an Acoustic Source",
+    );
 }
 
 #[test]
@@ -166,8 +202,18 @@ fn heated_group_without_sink_in_static_and_transient_studies() {
         b.p.study.kind = study;
         b.p
     };
-    expect("heated group, Static study", &group(StudyKind::Static), true, "Static study: this heated group of thermal nodes has no heat sink");
-    expect("heated group, Transient study", &group(StudyKind::Transient), false, "has neither a heat sink nor any heat capacity");
+    expect(
+        "heated group, Static study",
+        &group(StudyKind::Static),
+        true,
+        "Static study: this heated group of thermal nodes has no heat sink",
+    );
+    expect(
+        "heated group, Transient study",
+        &group(StudyKind::Transient),
+        false,
+        "has neither a heat sink nor any heat capacity",
+    );
     // a Thermal Mass gives the group a heat capacity: the Transient warning goes away
     let mut b = B::new("heated mass", "");
     let q = b.add("th_heat_source", "Q", 0.0, 0.0, &[("P", fc(10.0))]);

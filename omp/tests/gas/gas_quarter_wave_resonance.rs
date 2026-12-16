@@ -18,9 +18,27 @@ use crate::common::*;
 fn model(branch_len: f64) -> Project {
     let mut b = B::new("quarter-wave branch", "");
     let src = b.add("gas_source", "Source", 0.0, 0.0, &[("q_amp", n(1e-4)), ("anechoic", Value::Bool(true))]);
-    let inlet = b.add("gas_pipe", "Inlet", 150.0, 0.0, &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))]);
-    let outlet = b.add("gas_pipe", "Outlet", 450.0, 0.0, &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))]);
-    let qw = b.add("gas_quarter_wave", "Branch", 300.0, 150.0, &[("length", n(branch_len)), ("d", n(0.03)), ("dx", n(0.01))]);
+    let inlet = b.add(
+        "gas_pipe",
+        "Inlet",
+        150.0,
+        0.0,
+        &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))],
+    );
+    let outlet = b.add(
+        "gas_pipe",
+        "Outlet",
+        450.0,
+        0.0,
+        &[("length", n(0.5)), ("d_a", n(0.04)), ("d_b", n(0.04)), ("ncells", i(10)), ("losses", Value::Bool(true))],
+    );
+    let qw = b.add(
+        "gas_quarter_wave",
+        "Branch",
+        300.0,
+        150.0,
+        &[("length", n(branch_len)), ("d", n(0.03)), ("dx", n(0.01))],
+    );
     let amb = b.add("gas_ambient", "Open end", 600.0, 0.0, &[("term", ch("Anechoic"))]);
     b.con(src, "node", inlet, "a");
     b.con(inlet, "b", outlet, "a");
@@ -35,8 +53,16 @@ fn model(branch_len: f64) -> Project {
 
 /// Frequency and value of the largest transmission loss in [lo, hi] Hz.
 fn notch(r: &CaseResult, lo: f64, hi: f64) -> (f64, f64) {
-    let s = r.spectra.iter().find(|s| s.comp == "Source" && s.name == "transmission loss").expect("transmission loss spectrum of the Acoustic Source");
-    s.freq.iter().zip(&s.data).filter(|(fr, _)| **fr >= lo && **fr <= hi).fold((0.0, f64::MIN), |a, (fr, v)| if *v > a.1 { (*fr, *v) } else { a })
+    let s = r
+        .spectra
+        .iter()
+        .find(|s| s.comp == "Source" && s.name == "transmission loss")
+        .expect("transmission loss spectrum of the Acoustic Source");
+    s.freq
+        .iter()
+        .zip(&s.data)
+        .filter(|(fr, _)| **fr >= lo && **fr <= hi)
+        .fold((0.0, f64::MIN), |a, (fr, v)| if *v > a.1 { (*fr, *v) } else { a })
 }
 
 #[test]

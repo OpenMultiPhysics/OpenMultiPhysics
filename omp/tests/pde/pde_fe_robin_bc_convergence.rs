@@ -22,7 +22,13 @@ fn solve(n: usize, kind: SpaceKind) -> f64 {
         pde = pde.with_bc(tag, Bc::Dirichlet(Coef::field(exact)));
     }
     // right (tag 1): n·∇u = q (u_∞ − u) with u_∞ = (1 + q)/q · e cos y
-    pde = pde.with_bc(1, Bc::Robin { q: Coef::constant(Q), u_inf: Coef::field(|a: &At| (1.0 + Q) / Q * std::f64::consts::E * a.x[1].cos()) });
+    pde = pde.with_bc(
+        1,
+        Bc::Robin {
+            q: Coef::constant(Q),
+            u_inf: Coef::field(|a: &At| (1.0 + Q) / Q * std::f64::consts::E * a.x[1].cos()),
+        },
+    );
     let sys = assemble_scalar(&m, &sp, &pde, 0.0, false).unwrap();
     let u = sys.solve().unwrap();
     errors(&m, &sp, &u, &|x| x[0].exp() * x[1].cos(), None, 8).0

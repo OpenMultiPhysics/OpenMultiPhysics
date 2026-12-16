@@ -15,9 +15,17 @@ fn solid_component_sliding_frictional_heating() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_sliding_frictional_heating").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Pad on disc" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Pad on disc" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let f = 12.5e6f64.sqrt() / (12.5e6f64.sqrt() + 1.8e8f64.sqrt());
-    println!("T/N {:.6}, Q {:.4} W, f {:.5}, balance {:.2e}", m("T / N"), m("frictional power Q"), m("heat partition into body 1"), m("energy balance (heat out − Q) / Q"));
+    println!(
+        "T/N {:.6}, Q {:.4} W, f {:.5}, balance {:.2e}",
+        m("T / N"),
+        m("frictional power Q"),
+        m("heat partition into body 1"),
+        m("energy balance (heat out − Q) / Q")
+    );
     assert!((m("T / N") - 0.4).abs() < 1e-9);
     assert!((m("normal contact force N") - 4000.0).abs() < 1e-6 * 4000.0);
     assert!((m("frictional power Q") / 160.0 - 1.0).abs() < 1e-9);

@@ -8,7 +8,14 @@ use omp::model::LinearSolver;
 #[test]
 fn joint_limits() {
     let g = 9.81;
-    let all = [LinearSolver::SparseQR, LinearSolver::SparseLU, LinearSolver::Psor, LinearSolver::BarzilaiBorwein, LinearSolver::Apgd, LinearSolver::Admm];
+    let all = [
+        LinearSolver::SparseQR,
+        LinearSolver::SparseLU,
+        LinearSolver::Psor,
+        LinearSolver::BarzilaiBorwein,
+        LinearSolver::Apgd,
+        LinearSolver::Admm,
+    ];
     for solver in all {
         // 5 kg block on a rail inclined at 45°, travel limited to ±0.5 m
         let mut p = demo_id("prismatic_limits");

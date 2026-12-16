@@ -18,7 +18,8 @@ use omp::gas::chem::Chem;
 fn one_step_ammonia_combustion_conserves_mass_and_elements() {
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let chem = Chem::new(mech.clone(), false).unwrap();
-    let (nh3, o2, n2, h2o) = (mech.index("NH3").unwrap(), mech.index("O2").unwrap(), mech.index("N2").unwrap(), mech.index("H2O").unwrap());
+    let (nh3, o2, n2, h2o) =
+        (mech.index("NH3").unwrap(), mech.index("O2").unwrap(), mech.index("N2").unwrap(), mech.index("H2O").unwrap());
     assert!(chem.fuel_species().contains(&nh3), "NH3 is a fuel of the global model");
 
     // lean ammonia–air (φ = 0.8) at 1600 K, 20 kg/m³: the one-step rate burns the fuel within the step
@@ -33,7 +34,12 @@ fn one_step_ammonia_combustion_conserves_mass_and_elements() {
     // species budget per kmol of NH3 burned
     assert!(rel((y0[o2] - y[o2]) / mech.species[o2].w, 0.75 * burned) < 1e-9, "O2 consumed");
     assert!(rel((y[h2o] - y0[h2o]) / mech.species[h2o].w, 1.5 * burned) < 1e-9, "H2O formed");
-    assert!(rel((y[n2] - y0[n2]) / mech.species[n2].w, 0.5 * burned) < 1e-9, "N2 formed: {} vs {}", (y[n2] - y0[n2]) / mech.species[n2].w, 0.5 * burned);
+    assert!(
+        rel((y[n2] - y0[n2]) / mech.species[n2].w, 0.5 * burned) < 1e-9,
+        "N2 formed: {} vs {}",
+        (y[n2] - y0[n2]) / mech.species[n2].w,
+        0.5 * burned
+    );
     // mass and elements
     let sum: f64 = y.iter().sum();
     assert!((sum - 1.0).abs() < 1e-10, "mass fractions sum to {sum}");
@@ -47,7 +53,8 @@ fn one_step_ammonia_combustion_conserves_mass_and_elements() {
 fn mass_budget_burn_of_ammonia_conserves_mass_and_nitrogen() {
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let chem = Chem::new(mech.clone(), false).unwrap();
-    let (nh3, o2, n2, h2o) = (mech.index("NH3").unwrap(), mech.index("O2").unwrap(), mech.index("N2").unwrap(), mech.index("H2O").unwrap());
+    let (nh3, o2, n2, h2o) =
+        (mech.index("NH3").unwrap(), mech.index("O2").unwrap(), mech.index("N2").unwrap(), mech.index("H2O").unwrap());
     let mut ms = vec![0.0; mech.n()];
     ms[nh3] = 1.0;
     ms[o2] = 2.0; // 0.75 kmol O2 per kmol NH3 is 1.41 kg per kg of fuel: oxygen is in excess

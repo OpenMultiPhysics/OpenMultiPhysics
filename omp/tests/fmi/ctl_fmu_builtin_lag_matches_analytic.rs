@@ -61,7 +61,17 @@ fn block_configuration_errors_name_the_problem() {
 fn run_with_a_missing_fmu_file_fails_with_the_file_name() {
     let mut b = crate::support::thermal_plant_builder(1.0, 0.1, 0.0);
     b.add("ctl_gain", "Cmd", 100.0, 300.0, &[("gain", n(0.0)), ("bias", n(1.0))]);
-    b.add("ctl_fmu", "Act", 300.0, 300.0, &[("fmu", omp::demos::txt("no_such_actuator_model.fmu")), ("in_vars", omp::demos::txt("u")), ("out_vars", omp::demos::txt("y"))]);
+    b.add(
+        "ctl_fmu",
+        "Act",
+        300.0,
+        300.0,
+        &[
+            ("fmu", omp::demos::txt("no_such_actuator_model.fmu")),
+            ("in_vars", omp::demos::txt("u")),
+            ("out_vars", omp::demos::txt("y")),
+        ],
+    );
     let r = run_case(&b.p, 0, &AtomicBool::new(false), &mut |_| {});
     let e = r.error.expect("the run reports the missing file");
     assert!(e.contains("no_such_actuator_model.fmu"), "{e}");

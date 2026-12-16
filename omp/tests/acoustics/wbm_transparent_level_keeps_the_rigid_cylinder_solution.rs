@@ -21,14 +21,25 @@ fn transparent_level_leaves_the_rigid_cylinder_field_unchanged() {
     assert!(p.components.iter().any(|c| c.kind == "ac_level"), "the example has an Acoustic Level");
     let r = run(&p, 0);
     let spectra: Vec<_> = r.spectra.iter().filter(|s| s.name.starts_with("SPL at (")).collect();
-    assert_eq!(spectra.len(), probes.len(), "spectra {:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        spectra.len(),
+        probes.len(),
+        "spectra {:?}",
+        r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+    );
     for (s, x) in spectra.iter().zip(probes) {
         assert_eq!(s.freq.len(), 6, "six sweep lines");
         for (f, got) in s.freq.iter().zip(&s.data) {
             let k = 2.0 * std::f64::consts::PI * f / model.fluid.c;
-            let pe = wbm::analytic::pressure(an, x, k, model.fluid.rho, model.fluid.c, model.incident.as_ref()).expect("probe outside the cylinder");
+            let pe = wbm::analytic::pressure(an, x, k, model.fluid.rho, model.fluid.c, model.incident.as_ref())
+                .expect("probe outside the cylinder");
             let exact = wbm::solver::spl(pe);
-            assert!((got - exact).abs() < 0.1, "probe ({}, {}), {f:.0} Hz: SPL {got:.3} dB vs exact {exact:.3} dB", x.x, x.y);
+            assert!(
+                (got - exact).abs() < 0.1,
+                "probe ({}, {}), {f:.0} Hz: SPL {got:.3} dB vs exact {exact:.3} dB",
+                x.x,
+                x.y
+            );
         }
     }
 }

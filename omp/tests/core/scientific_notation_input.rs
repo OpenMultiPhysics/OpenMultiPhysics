@@ -8,7 +8,17 @@ use omp::model::{fmt_sci, parse_sci};
 
 #[test]
 fn scientific_notation_is_parsed_and_printed() {
-    for (s, v) in [("1e-6", 1e-6), ("2.5E-8", 2.5e-8), ("1e+3", 1e3), ("0.001", 1e-3), (" 5 ", 5.0), ("1x10^-6", 1e-6), ("2.5×10^3", 2500.0), ("−1e-3", -1e-3), ("1e-8", 1e-8)] {
+    for (s, v) in [
+        ("1e-6", 1e-6),
+        ("2.5E-8", 2.5e-8),
+        ("1e+3", 1e3),
+        ("0.001", 1e-3),
+        (" 5 ", 5.0),
+        ("1x10^-6", 1e-6),
+        ("2.5×10^3", 2500.0),
+        ("−1e-3", -1e-3),
+        ("1e-8", 1e-8),
+    ] {
         let p = parse_sci(s).unwrap_or_else(|| panic!("{s}"));
         assert!(rel(p, v) < 1e-12, "{s}: {p}");
     }

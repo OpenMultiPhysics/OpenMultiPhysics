@@ -19,7 +19,8 @@ fn overdriven_dc_motor_returns_power_to_the_source() {
     let src = b.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(v))]);
     let am = b.add("el_ammeter", "Supply", 0.0, 0.0, &[]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k))]);
+    let m =
+        b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k))]);
     let sh = b.add("shaft", "Flywheel", 0.0, 0.0, &[("inertia", n(j)), ("speed0", n(w0))]);
     b.con(src, "p", am, "p");
     b.con(am, "n", m, "p");
@@ -43,16 +44,51 @@ fn overdriven_dc_motor_returns_power_to_the_source() {
         assert!((wm - exact).abs() < 0.01 * dw, "t = {t}: speed {wm} rad/s vs {exact} rad/s");
     }
     // signs of the flows: the armature current is negative from the start, the supply takes power back
-    let (i_arm, p_el, p_cu, p_mech) = (channel(&r, "Motor", "armature current"), channel(&r, "Motor", "electrical power"), channel(&r, "Motor", "copper loss"), channel(&r, "Motor", "mechanical power"));
+    let (i_arm, p_el, p_cu, p_mech) = (
+        channel(&r, "Motor", "armature current"),
+        channel(&r, "Motor", "electrical power"),
+        channel(&r, "Motor", "copper loss"),
+        channel(&r, "Motor", "mechanical power"),
+    );
     let i_sup = channel(&r, "Supply", "current");
     let i0 = (v - k * w0) / ra;
     let q1 = r.time.iter().position(|t| *t >= 5e-3).unwrap();
-    assert!((i_arm[q1] - (v - k * w[q1]) / ra).abs() < 0.02 * i0.abs(), "armature current {} A vs {} A", i_arm[q1], (v - k * w[q1]) / ra);
+    assert!(
+        (i_arm[q1] - (v - k * w[q1]) / ra).abs() < 0.02 * i0.abs(),
+        "armature current {} A vs {} A",
+        i_arm[q1],
+        (v - k * w[q1]) / ra
+    );
     for q in q1..r.time.len() - 1 {
-        assert!(i_arm[q] < 0.0 && i_sup[q] < 0.0, "t = {}: current must flow back into the source: motor {} A, supply {} A", r.time[q], i_arm[q], i_sup[q]);
-        assert!(rel(i_sup[q], i_arm[q]) < 1e-4, "t = {}: supply current {} A vs armature current {} A", r.time[q], i_sup[q], i_arm[q]);
-        assert!(p_el[q] < 0.0 && p_mech[q] < 0.0 && p_cu[q] > 0.0, "t = {}: p_el {} W, p_mech {} W, p_cu {} W", r.time[q], p_el[q], p_mech[q], p_cu[q]);
-        assert!((p_el[q] - p_cu[q] - p_mech[q]).abs() < 0.02 * p_el[q].abs(), "t = {}: p_el {} W vs p_cu + p_mech = {} W", r.time[q], p_el[q], p_cu[q] + p_mech[q]);
+        assert!(
+            i_arm[q] < 0.0 && i_sup[q] < 0.0,
+            "t = {}: current must flow back into the source: motor {} A, supply {} A",
+            r.time[q],
+            i_arm[q],
+            i_sup[q]
+        );
+        assert!(
+            rel(i_sup[q], i_arm[q]) < 1e-4,
+            "t = {}: supply current {} A vs armature current {} A",
+            r.time[q],
+            i_sup[q],
+            i_arm[q]
+        );
+        assert!(
+            p_el[q] < 0.0 && p_mech[q] < 0.0 && p_cu[q] > 0.0,
+            "t = {}: p_el {} W, p_mech {} W, p_cu {} W",
+            r.time[q],
+            p_el[q],
+            p_mech[q],
+            p_cu[q]
+        );
+        assert!(
+            (p_el[q] - p_cu[q] - p_mech[q]).abs() < 0.02 * p_el[q].abs(),
+            "t = {}: p_el {} W vs p_cu + p_mech = {} W",
+            r.time[q],
+            p_el[q],
+            p_cu[q] + p_mech[q]
+        );
     }
     // energy returned to the source
     let e_src = last(&r, "Supply", "energy");

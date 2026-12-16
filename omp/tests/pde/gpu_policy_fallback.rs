@@ -5,7 +5,8 @@
 //! must converge; without one it must fall back (`None`) instead of failing.
 
 use omp::pde::gpu::{
-    self, AUTO_MIN_NNZ, Device, GpuError, GpuKrylov, Precision, disabled_value, min_nnz_from, resolve_precision, wants_gpu,
+    self, AUTO_MIN_NNZ, Device, GpuError, GpuKrylov, Precision, disabled_value, min_nnz_from, resolve_precision,
+    wants_gpu,
 };
 use omp::pde::sparse::{C64, gallery};
 use omp::pde::{SolverOptions, sparse::norm2};
@@ -32,7 +33,9 @@ fn gpu_policy_and_fallback() {
     assert_eq!(min_nnz_from(None), AUTO_MIN_NNZ);
     assert_eq!(min_nnz_from(Some(" 123 ")), 123);
     assert_eq!(min_nnz_from(Some("many")), AUTO_MIN_NNZ);
-    assert!(disabled_value(Some("0")) && disabled_value(Some("Off")) && !disabled_value(Some("1")) && !disabled_value(None));
+    assert!(
+        disabled_value(Some("0")) && disabled_value(Some("Off")) && !disabled_value(Some("1")) && !disabled_value(None)
+    );
 
     // precision: Auto follows the adapter, explicit f64 needs SHADER_F64
     assert_eq!(resolve_precision(Precision::Auto, true), Ok(Precision::F64));
@@ -48,12 +51,18 @@ fn gpu_policy_and_fallback() {
     let opts = SolverOptions { rtol: 1e-8, max_iter: 2000, ..Default::default() };
     let mut x = vec![0.0; n];
     assert!(gpu::try_solve(&a, &b, &mut x, GpuKrylov::Cg, true, &opts, Device::Cpu).is_none());
-    assert!(gpu::try_solve(&a, &b, &mut x, GpuKrylov::Cg, true, &opts, Device::Auto).is_none(), "400 rows are below the Auto threshold");
+    assert!(
+        gpu::try_solve(&a, &b, &mut x, GpuKrylov::Cg, true, &opts, Device::Auto).is_none(),
+        "400 rows are below the Auto threshold"
+    );
     assert!(x.iter().all(|v| *v == 0.0), "a declined solve must not modify x");
     let ac = gallery::poisson_2d::<C64>(20, 20);
     let bc = vec![C64::new(1.0, 0.0); n];
     let mut xc = vec![C64::new(0.0, 0.0); n];
-    assert!(gpu::try_solve(&ac, &bc, &mut xc, GpuKrylov::Cg, true, &opts, Device::Gpu).is_none(), "complex systems stay on the CPU");
+    assert!(
+        gpu::try_solve(&ac, &bc, &mut xc, GpuKrylov::Cg, true, &opts, Device::Gpu).is_none(),
+        "complex systems stay on the CPU"
+    );
 
     // forced GPU: converges with an adapter, falls back without one; never an error
     let forced = gpu::try_solve(&a, &b, &mut x, GpuKrylov::Cg, true, &opts, Device::Gpu);

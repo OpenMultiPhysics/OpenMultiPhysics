@@ -6,9 +6,9 @@
 //! Air at 20 °C, tube a = 0.1 mm and slit h = 0.2 mm, ω = 2π·5 rad/s (s = 0.14 for both): the deviations are 4e-7 / 8e-7
 //! (resistance) and 1e-6 / 6e-6 (bulk modulus). The dimensionless layer function F must also tend to 1 at s → 0.
 
+use num_complex::Complex64 as C;
 use omp::acoustics1d::lns;
 use omp::acoustics1d::tmm::*;
-use num_complex::Complex64 as C;
 use std::f64::consts::PI;
 
 #[test]

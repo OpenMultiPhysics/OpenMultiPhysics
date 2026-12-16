@@ -29,18 +29,45 @@ fn run_phi(phi: f64) -> (f64, f64, f64) {
         let y = channel(&r, comp, name);
         y[k0..].iter().sum::<f64>() / (y.len() - k0) as f64
     };
-    assert!((last(&r, "ECU", "engine speed (rpm)") - 3000.0).abs() < 1.0, "engine speed {}", last(&r, "ECU", "engine speed (rpm)"));
-    (mean("ECU", "fuel per cycle"), mean("ECU", "lambda (exhaust)"), metric(&r, "Cylinder1", "fuel energy supplied per cycle"))
+    assert!(
+        (last(&r, "ECU", "engine speed (rpm)") - 3000.0).abs() < 1.0,
+        "engine speed {}",
+        last(&r, "ECU", "engine speed (rpm)")
+    );
+    (
+        mean("ECU", "fuel per cycle"),
+        mean("ECU", "lambda (exhaust)"),
+        metric(&r, "Cylinder1", "fuel energy supplied per cycle"),
+    )
 }
 
 #[test]
 fn commanded_equivalence_ratio_scales_the_fuel_of_the_charge_and_the_lambda_reading() {
     let (f_lean, l_lean, e_lean) = run_phi(0.9);
     let (f_rich, l_rich, e_rich) = run_phi(1.1);
-    assert!(f_lean > 5.0 && l_lean > 0.5 && e_lean > 100.0, "lean run: fuel {f_lean} mg, lambda {l_lean}, supplied energy {e_lean} J");
-    assert!(rel(f_rich / f_lean, 1.1 / 0.9) < 0.015, "ECU fuel per cycle {f_lean} → {f_rich} mg, ratio {} vs 1.1/0.9", f_rich / f_lean);
+    assert!(
+        f_lean > 5.0 && l_lean > 0.5 && e_lean > 100.0,
+        "lean run: fuel {f_lean} mg, lambda {l_lean}, supplied energy {e_lean} J"
+    );
+    assert!(
+        rel(f_rich / f_lean, 1.1 / 0.9) < 0.015,
+        "ECU fuel per cycle {f_lean} → {f_rich} mg, ratio {} vs 1.1/0.9",
+        f_rich / f_lean
+    );
     assert!(rel(l_lean / l_rich, 1.1 / 0.9) < 0.03, "lambda {l_lean} → {l_rich}, ratio {} vs 1.1/0.9", l_lean / l_rich);
-    assert!(rel(e_rich / e_lean, 1.1 / 0.9) < 0.02, "fuel energy of the charge {e_lean} → {e_rich} J, ratio {} vs 1.1/0.9", e_rich / e_lean);
-    assert!(l_lean * 0.9 > 0.85 && l_lean * 0.9 < 1.15 && l_rich * 1.1 > 0.85 && l_rich * 1.1 < 1.15, "lambda·φ: {} and {}", l_lean * 0.9, l_rich * 1.1);
-    assert!(l_lean > 1.0 && l_rich < 1.0 + 0.15, "lean run reads lean (λ = {l_lean}), rich run near or below stoichiometric (λ = {l_rich})");
+    assert!(
+        rel(e_rich / e_lean, 1.1 / 0.9) < 0.02,
+        "fuel energy of the charge {e_lean} → {e_rich} J, ratio {} vs 1.1/0.9",
+        e_rich / e_lean
+    );
+    assert!(
+        l_lean * 0.9 > 0.85 && l_lean * 0.9 < 1.15 && l_rich * 1.1 > 0.85 && l_rich * 1.1 < 1.15,
+        "lambda·φ: {} and {}",
+        l_lean * 0.9,
+        l_rich * 1.1
+    );
+    assert!(
+        l_lean > 1.0 && l_rich < 1.0 + 0.15,
+        "lean run reads lean (λ = {l_lean}), rich run near or below stoichiometric (λ = {l_rich})"
+    );
 }

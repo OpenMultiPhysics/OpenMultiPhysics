@@ -152,8 +152,34 @@ fn cases() -> Vec<Case> {
         }
     };
     vec![
-        Case { name: "co-axial stack, free", support: flat_a, semi: [0.05, 0.04, 0.02], rot: [0.0; 3], start: [0.0, 0.0, 0.054], guide: None, load: 0.0, gravity: true, friction: 0.3, t_end: 1.5, d: 0.05, axis: 2 },
-        Case { name: "co-axial stack, B yawed 30 deg, guided", support: flat_a, semi: [0.05, 0.04, 0.02], rot: [0.0, 0.0, 30.0], start: [0.0, 0.0, 0.054], guide: Some([0.0, 0.0, 1.0]), load: 0.0, gravity: true, friction: 0.3, t_end: 1.5, d: 0.05, axis: 2 },
+        Case {
+            name: "co-axial stack, free",
+            support: flat_a,
+            semi: [0.05, 0.04, 0.02],
+            rot: [0.0; 3],
+            start: [0.0, 0.0, 0.054],
+            guide: None,
+            load: 0.0,
+            gravity: true,
+            friction: 0.3,
+            t_end: 1.5,
+            d: 0.05,
+            axis: 2,
+        },
+        Case {
+            name: "co-axial stack, B yawed 30 deg, guided",
+            support: flat_a,
+            semi: [0.05, 0.04, 0.02],
+            rot: [0.0, 0.0, 30.0],
+            start: [0.0, 0.0, 0.054],
+            guide: Some([0.0, 0.0, 1.0]),
+            load: 0.0,
+            gravity: true,
+            friction: 0.3,
+            t_end: 1.5,
+            d: 0.05,
+            axis: 2,
+        },
         mirrored([20.0, 35.0, 50.0]),
         mirrored([30.0, 30.0, 30.0]),
         Case {
@@ -170,8 +196,34 @@ fn cases() -> Vec<Case> {
             d: 0.09,
             axis: 0,
         },
-        Case { name: "flat ellipsoid on a fixed sphere", support: Support::Sphere(0.1), semi: [0.06, 0.06, 0.03], rot: [0.0; 3], start: [0.0, 0.0, 0.1315], guide: None, load: 0.0, gravity: true, friction: 0.5, t_end: 1.5, d: 0.13, axis: 2 },
-        Case { name: "ellipsoid lying across a fixed cylinder", support: Support::CylinderY(0.15, 1.2), semi: [0.06, 0.04, 0.03], rot: [0.0; 3], start: [0.0, 0.0, 0.1815], guide: None, load: 0.0, gravity: true, friction: 0.5, t_end: 1.5, d: 0.18, axis: 2 },
+        Case {
+            name: "flat ellipsoid on a fixed sphere",
+            support: Support::Sphere(0.1),
+            semi: [0.06, 0.06, 0.03],
+            rot: [0.0; 3],
+            start: [0.0, 0.0, 0.1315],
+            guide: None,
+            load: 0.0,
+            gravity: true,
+            friction: 0.5,
+            t_end: 1.5,
+            d: 0.13,
+            axis: 2,
+        },
+        Case {
+            name: "ellipsoid lying across a fixed cylinder",
+            support: Support::CylinderY(0.15, 1.2),
+            semi: [0.06, 0.04, 0.03],
+            rot: [0.0; 3],
+            start: [0.0, 0.0, 0.1815],
+            guide: None,
+            load: 0.0,
+            gravity: true,
+            friction: 0.5,
+            t_end: 1.5,
+            d: 0.18,
+            axis: 2,
+        },
     ]
 }
 
@@ -185,12 +237,41 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
     let a = match case.support {
         Support::Ellipsoid(s, rot) => {
             let s = sc(s);
-            let id = bld.add("body", "A", 100.0, 0.0, &[("rot", v3(rot[0], rot[1], rot[2])), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))]);
+            let id = bld.add(
+                "body",
+                "A",
+                100.0,
+                0.0,
+                &[
+                    ("rot", v3(rot[0], rot[1], rot[2])),
+                    ("pos", v3(0.0, 0.0, 0.0)),
+                    ("fixed", b(true)),
+                    ("density", n(RHO)),
+                    ("collide", b(true)),
+                    ("friction", n(fric)),
+                    ("restitution", n(rest)),
+                    ("young", n(young)),
+                ],
+            );
             bld.set_geom(id, ellipsoid_asset("A", [0.0; 3], s));
             id
         }
         Support::Sphere(r) => {
-            let id = bld.add("body", "A", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))]);
+            let id = bld.add(
+                "body",
+                "A",
+                100.0,
+                0.0,
+                &[
+                    ("pos", v3(0.0, 0.0, 0.0)),
+                    ("fixed", b(true)),
+                    ("density", n(RHO)),
+                    ("collide", b(true)),
+                    ("friction", n(fric)),
+                    ("restitution", n(rest)),
+                    ("young", n(young)),
+                ],
+            );
             bld.set_geom(id, sphere_asset("A", [0.0; 3], r * scale));
             id
         }
@@ -200,7 +281,15 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
                 "A",
                 100.0,
                 0.0,
-                &[("pos", v3(0.0, 0.0, 0.0)), ("fixed", b(true)), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))],
+                &[
+                    ("pos", v3(0.0, 0.0, 0.0)),
+                    ("fixed", b(true)),
+                    ("density", n(RHO)),
+                    ("collide", b(true)),
+                    ("friction", n(fric)),
+                    ("restitution", n(rest)),
+                    ("young", n(young)),
+                ],
             );
             bld.set_geom(id, cyl_asset("A", [0.0, -0.5 * len * scale, 0.0], [0.0, 0.5 * len * scale, 0.0], r * scale));
             id
@@ -214,15 +303,39 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
         "B",
         300.0,
         0.0,
-        &[("rot", v3(case.rot[0], case.rot[1], case.rot[2])), ("pos", v3(pb[0], pb[1], pb[2])), ("density", n(RHO)), ("collide", b(true)), ("friction", n(fric)), ("restitution", n(rest)), ("young", n(young))],
+        &[
+            ("rot", v3(case.rot[0], case.rot[1], case.rot[2])),
+            ("pos", v3(pb[0], pb[1], pb[2])),
+            ("density", n(RHO)),
+            ("collide", b(true)),
+            ("friction", n(fric)),
+            ("restitution", n(rest)),
+            ("young", n(young)),
+        ],
     );
     bld.set_geom(body, ellipsoid_asset("B", [0.0; 3], sb));
     if let Some(g) = case.guide {
-        let rail = bld.add("prismatic", "Guide", 200.0, 100.0, &[("pos", v3(pb[0], pb[1], pb[2])), ("axis", v3(g[0], g[1], g[2])), ("axis_mode", ch("Absolute"))]);
+        let rail = bld.add(
+            "prismatic",
+            "Guide",
+            200.0,
+            100.0,
+            &[("pos", v3(pb[0], pb[1], pb[2])), ("axis", v3(g[0], g[1], g[2])), ("axis_mode", ch("Absolute"))],
+        );
         bld.con(rail, "A", body, "frame");
         if case.load > 0.0 {
             let fl = case.load * scale.powi(3);
-            let push = bld.add("force", "Load", 300.0, 100.0, &[("dir", v3(-fl * g[0], -fl * g[1], -fl * g[2])), ("fn", f(FnSpec::Const { v: 1.0 })), ("point", v3(pb[0], pb[1], pb[2]))]);
+            let push = bld.add(
+                "force",
+                "Load",
+                300.0,
+                100.0,
+                &[
+                    ("dir", v3(-fl * g[0], -fl * g[1], -fl * g[2])),
+                    ("fn", f(FnSpec::Const { v: 1.0 })),
+                    ("point", v3(pb[0], pb[1], pb[2])),
+                ],
+            );
             bld.con(push, "to", body, "frame");
         }
     }
@@ -265,13 +378,18 @@ fn check(case: &Case, scale: f64, nsc: bool) -> Vec<String> {
     };
     let f_tol = if nsc { 0.05 } else { 0.005 };
     let tag = format!("{} ({}, size x{scale})", case.name, if nsc { "NSC" } else { "SMC" });
-    eprintln!("{tag}: center distance {rest_pos:.6} m (expected {z_exp:.6}), force on B {f_b:.4} N (expected {f_exp:.4}), on A {f_a:.4} N");
+    eprintln!(
+        "{tag}: center distance {rest_pos:.6} m (expected {z_exp:.6}), force on B {f_b:.4} N (expected {f_exp:.4}), on A {f_a:.4} N"
+    );
     let mut fails = vec![];
     if (rest_pos - z_exp).abs() > z_tol {
         fails.push(format!("{tag}: center distance {rest_pos:.6} m vs analytic {d:.6} m (expected with penetration {z_exp:.6} m, tolerance {z_tol:.1e} m, off by {:+.2e} m)", rest_pos - z_exp));
     }
     if (f_b - f_exp).abs() > f_tol * f_exp {
-        fails.push(format!("{tag}: contact force on B {f_b:.4} N vs m·g + load = {f_exp:.4} N (tolerance {:.1} %)", 100.0 * f_tol));
+        fails.push(format!(
+            "{tag}: contact force on B {f_b:.4} N vs m·g + load = {f_exp:.4} N (tolerance {:.1} %)",
+            100.0 * f_tol
+        ));
     }
     if (f_a + f_b).abs() > 1e-3 * f_b.abs() {
         fails.push(format!("{tag}: contact force on A {f_a:.4} N is not the negative of the force on B {f_b:.4} N"));

@@ -98,12 +98,8 @@ fn measure_period_energy_and_pos_err(r: &CaseResult) -> (f64, f64, f64) {
             (e - e0).abs() / e0
         })
         .fold(0.0_f64, f64::max);
-    let max_pos_err = r
-        .time
-        .iter()
-        .zip(&x)
-        .map(|(&ti, &xi)| (xi - X0 * (omega0 * ti).cos()).abs())
-        .fold(0.0_f64, f64::max);
+    let max_pos_err =
+        r.time.iter().zip(&x).map(|(&ti, &xi)| (xi - X0 * (omega0 * ti).cos()).abs()).fold(0.0_f64, f64::max);
     (t_meas, max_drift, max_pos_err)
 }
 
@@ -118,11 +114,7 @@ fn leapfrog_symplectic_energy_and_period() {
         "Leapfrog period: measured {t_meas:.8} s vs exact {t_exact:.8} s (rel err {:.3e})",
         rel(t_meas, t_exact)
     );
-    assert!(
-        max_drift < 1e-4,
-        "Leapfrog max mechanical energy drift over 3.98 periods: {:.3e} (limit 1e-4)",
-        max_drift
-    );
+    assert!(max_drift < 1e-4, "Leapfrog max mechanical energy drift over 3.98 periods: {:.3e} (limit 1e-4)", max_drift);
 
     // 2-step order-of-accuracy check (dt = 1e-3 s vs dt/2 = 5e-4 s): 2nd-order Leapfrog scales as O(dt^2) -> 4x.
     let r_coarse = run(&oscillator_project(Integrator::Leapfrog, 1e-3, 2.5), 0);
@@ -164,11 +156,7 @@ fn euler_explicit_ii_and_semi_implicit_oscillator() {
 
     // Symplectic Euler bounds energy oscillation to <= omega*dt/2 = 0.25% (< 0.5%), whereas
     // explicit Euler II exhibits secular exponential energy growth (~13.3% over 5000 steps).
-    assert!(
-        drift_semi < 5e-3,
-        "EulerSemiImplicit max energy drift: {:.4}% (limit 0.5%)",
-        100.0 * drift_semi
-    );
+    assert!(drift_semi < 5e-3, "EulerSemiImplicit max energy drift: {:.4}% (limit 0.5%)", 100.0 * drift_semi);
     assert!(
         drift_semi * 10.0 < drift_exp,
         "expected EulerSemiImplicit energy drift ({:.4}%) to be >10x smaller than EulerExplicitII ({:.4}%)",

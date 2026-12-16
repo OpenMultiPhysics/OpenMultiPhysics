@@ -15,7 +15,11 @@ use omp::rom::{ReducedSystem, TimeMode};
 use omp::stream::ChannelInfo;
 
 fn outputs() -> Vec<ChannelInfo> {
-    vec![ChannelInfo::new("Plant | temperature", "K"), ChannelInfo::new("Plant | input", "-"), ChannelInfo::new("Other | x", "")]
+    vec![
+        ChannelInfo::new("Plant | temperature", "K"),
+        ChannelInfo::new("Plant | input", "-"),
+        ChannelInfo::new("Other | x", ""),
+    ]
 }
 
 #[test]
@@ -45,7 +49,12 @@ fn kalman_from_config_tracks_a_constant_measurement() {
 
 #[test]
 fn ukf_on_a_rom_with_an_input_channel() {
-    let mut sys = ReducedSystem::linear("lag", DMat::from_rows(&[vec![-1.0]]).unwrap(), DMat::from_rows(&[vec![1.0]]).unwrap(), TimeMode::Continuous { max_step: 0.01 });
+    let mut sys = ReducedSystem::linear(
+        "lag",
+        DMat::from_rows(&[vec![-1.0]]).unwrap(),
+        DMat::from_rows(&[vec![1.0]]).unwrap(),
+        TimeMode::Continuous { max_step: 0.01 },
+    );
     sys.outputs.names = vec!["x".into()];
     let data = serde_json::to_value(RomFile::System(sys)).unwrap();
     let cfg = AssimConfig::parse(
@@ -73,7 +82,12 @@ fn ukf_on_a_rom_with_an_input_channel() {
     let est = a.estimate();
     let truth = 2.0 * (1.0 - f64::exp(-t));
     assert!(max_err < 1e-6, "UKF noise-free max trajectory residual {max_err:.3e} >= 1e-6");
-    assert!((est[0] - truth).abs() < 1e-6, "UKF noise-free mean {} vs {truth} (err {:.3e})", est[0], (est[0] - truth).abs());
+    assert!(
+        (est[0] - truth).abs() < 1e-6,
+        "UKF noise-free mean {} vs {truth} (err {:.3e})",
+        est[0],
+        (est[0] - truth).abs()
+    );
     // estimates: state, its std, then the ROM output
     assert_eq!(a.estimate_info().len(), 3);
     assert!((est[2] - est[0]).abs() < 1e-12);
@@ -81,7 +95,12 @@ fn ukf_on_a_rom_with_an_input_channel() {
 
 #[test]
 fn ukf_on_a_rom_with_noisy_measurements_verifies_nis_and_variance_reduction() {
-    let mut sys = ReducedSystem::linear("lag", DMat::from_rows(&[vec![-1.0]]).unwrap(), DMat::from_rows(&[vec![1.0]]).unwrap(), TimeMode::Continuous { max_step: 0.01 });
+    let mut sys = ReducedSystem::linear(
+        "lag",
+        DMat::from_rows(&[vec![-1.0]]).unwrap(),
+        DMat::from_rows(&[vec![1.0]]).unwrap(),
+        TimeMode::Continuous { max_step: 0.01 },
+    );
     sys.outputs.names = vec!["x".into()];
     let data = serde_json::to_value(RomFile::System(sys)).unwrap();
     let r_var = 0.0025_f64; // sigma = 0.05
@@ -150,10 +169,7 @@ fn ukf_on_a_rom_with_noisy_measurements_verifies_nis_and_variance_reduction() {
     let final_var = a.estimate()[1].powi(2);
 
     // Chi-squared innovation consistency: E[nu^2 / S] = 1 for a calibrated scalar filter.
-    assert!(
-        (0.6..=1.5).contains(&mean_nis),
-        "UKF mean NIS = {mean_nis:.4} outside consistent range [0.6, 1.5]"
-    );
+    assert!((0.6..=1.5).contains(&mean_nis), "UKF mean NIS = {mean_nis:.4} outside consistent range [0.6, 1.5]");
     // Posterior estimate must substantially reduce noise relative to raw measurements.
     assert!(
         post_rmse < 0.01 && post_rmse < 0.25 * raw_rmse,

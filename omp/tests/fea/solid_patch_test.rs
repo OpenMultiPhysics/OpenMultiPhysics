@@ -11,7 +11,21 @@ fn solid_patch_test() {
     let mut fails = vec![];
     for el in ["Tetra 4 (corotational)", "Tetra 10 (corotational)", "Hexa 8 (corotational)", "Hexa 20 (corotational)"] {
         let mut bld = B::new("patch", "");
-        let blk = bld.add("fe_solid", "Block", 300.0, 100.0, &[("element", ch(el)), ("size", n(0.05)), ("min_size", n(0.05)), ("E", n(e)), ("nu", n(nu)), ("rho", n(1000.0)), ("gravity", b(false))]);
+        let blk = bld.add(
+            "fe_solid",
+            "Block",
+            300.0,
+            100.0,
+            &[
+                ("element", ch(el)),
+                ("size", n(0.05)),
+                ("min_size", n(0.05)),
+                ("E", n(e)),
+                ("nu", n(nu)),
+                ("rho", n(1000.0)),
+                ("gravity", b(false)),
+            ],
+        );
         bld.set_fe(
             blk,
             solid_box(
@@ -27,7 +41,8 @@ fn solid_patch_test() {
             ),
         );
         for (k, (area, mask)) in [("x0", "cx"), ("y0", "cy"), ("z0", "cz")].iter().enumerate() {
-            let mut prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
+            let mut prm: Vec<(&str, Value)> =
+                ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
             prm.truncate(6);
             let s = bld.add("fixed_support", &format!("Roller {area}"), 100.0, 100.0 + 80.0 * k as f32, &prm);
             bld.con(s, "to", blk, area);

@@ -27,24 +27,13 @@ fn radiation_equilibrium_model(t_eq: f64, static_mode: bool) -> Project {
 
     let mut bld = B::new("extreme_radiation", "Stefan-Boltzmann T^4 equilibrium");
     let m = bld.add("th_mass", "Mass", 200.0, 100.0, &[("c", n(c_th)), ("T0", n(t_env))]);
-    let src = bld.add(
-        "th_heat_source",
-        "Heater",
-        60.0,
-        100.0,
-        &[("P", f(FnSpec::Const { v: power }))],
-    );
+    let src = bld.add("th_heat_source", "Heater", 60.0, 100.0, &[("P", f(FnSpec::Const { v: power }))]);
     let rad = bld.add(
         "th_radiation",
         "Rad",
         340.0,
         100.0,
-        &[
-            ("emissivity", n(1.0)),
-            ("view", n(1.0)),
-            ("area", n(1.0)),
-            ("Tenv", f(FnSpec::Const { v: t_env })),
-        ],
+        &[("emissivity", n(1.0)), ("view", n(1.0)), ("area", n(1.0)), ("Tenv", f(FnSpec::Const { v: t_env }))],
     );
     bld.con(src, "node", m, "node");
     bld.con(rad, "surface", m, "node");
@@ -110,10 +99,7 @@ fn battery_runaway_arrhenius_fold_and_soc_bounds() {
 
         // Cell 1 must still ignite and complete exothermic decomposition (conversion -> 1.0).
         let x1_end = last(&r, "Cell1Decomposition", "conversion");
-        assert!(
-            x1_end > 0.95,
-            "{label}: Cell1 decomposition conversion {x1_end:.4} did not complete runaway"
-        );
+        assert!(x1_end > 0.95, "{label}: Cell1 decomposition conversion {x1_end:.4} did not complete runaway");
         for k in 1..=4 {
             let soc = channel(&r, &format!("Cell{k}"), "state of charge");
             let s_min = soc.iter().copied().fold(f64::INFINITY, f64::min);
@@ -127,11 +113,9 @@ fn battery_runaway_arrhenius_fold_and_soc_bounds() {
 
     // 2. 10x load stress (InternalShort resistance x0.1 -> 10x discharge current) & 0.1x capacity:
     // battery SOC must stay physically clamped in [0, 100] % (i.e. [0, 1]).
-    for &(cap_scale, short_r_scale, tag) in &[
-        (0.1, 1.0, "cap_x0.1"),
-        (1.0, 0.1, "load_x10"),
-        (10.0, 0.1, "cap_x10_load_x10"),
-    ] {
+    for &(cap_scale, short_r_scale, tag) in
+        &[(0.1, 1.0, "cap_x0.1"), (1.0, 0.1, "load_x10"), (10.0, 0.1, "cap_x10_load_x10")]
+    {
         let mut p = demo_id("el_battery_runaway_propagation");
         p.study.t_end = 400.0;
         scale_param_keys(&mut p, &["capacity"], cap_scale);
@@ -209,10 +193,7 @@ fn multifluid_oversized_crossflow_condenser_first_law() {
                     "Valve",
                     700.0,
                     150.0,
-                    &[
-                        ("mode", ch("Thermostatic (superheat setpoint)")),
-                        ("superheat", n(5.0)),
-                    ],
+                    &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))],
                 );
                 let evap = bld.add(
                     "ref_evaporator",

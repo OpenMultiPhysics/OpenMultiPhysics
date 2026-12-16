@@ -15,7 +15,8 @@ use crate::common::*;
 fn model(c: f64, q: f64, a: f64, ea: f64, t0: f64, t_end: f64, dt: f64) -> Project {
     let mut b = B::new("adiabatic reaction", "");
     let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(c)), ("T0", n(t0))]);
-    let rx = b.add("th_reaction", "Rx", 150.0, 0.0, &[("q_total", n(q)), ("a", n(a)), ("ea", n(ea)), ("order", n(1.0))]);
+    let rx =
+        b.add("th_reaction", "Rx", 150.0, 0.0, &[("q_total", n(q)), ("a", n(a)), ("ea", n(ea)), ("order", n(1.0))]);
     b.con(rx, "node", m, "node");
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;
@@ -33,7 +34,13 @@ fn constant_rate_follows_the_closed_form_at_a_coarse_step() {
     for i in 0..t.len() {
         let exact = 1.0 - (-k * t[i]).exp();
         assert!((x[i] - exact).abs() < 1e-9, "t = {}: X = {} vs {exact}", t[i], x[i]);
-        assert!((temp[i] - (300.0 + q / c * exact)).abs() < 1e-6, "t = {}: T = {} vs {}", t[i], temp[i], 300.0 + q / c * exact);
+        assert!(
+            (temp[i] - (300.0 + q / c * exact)).abs() < 1e-6,
+            "t = {}: T = {} vs {}",
+            t[i],
+            temp[i],
+            300.0 + q / c * exact
+        );
     }
 }
 
@@ -43,14 +50,27 @@ fn arrhenius_runaway_keeps_energy_balance_at_a_long_step() {
     let a = 1e-4 / (-ta / 500.0).exp();
     let (c, q) = (10.0, 2000.0);
     let r = run(&model(c, q, a, 100.0, 500.0, 3000.0, 10.0), 0);
-    let (x, h, temp) = (channel(&r, "Rx", "conversion"), channel(&r, "Rx", "heat released"), channel(&r, "Mass", "temperature"));
+    let (x, h, temp) =
+        (channel(&r, "Rx", "conversion"), channel(&r, "Rx", "heat released"), channel(&r, "Mass", "temperature"));
     for i in 0..x.len() {
         assert!((0.0..=1.0).contains(&x[i]), "conversion {} outside [0, 1] at t = {}", x[i], r.time[i]);
         if i > 0 {
             assert!(x[i] >= x[i - 1], "conversion decreases at t = {}", r.time[i]);
         }
-        assert!((h[i] - q * x[i]).abs() < 1e-6 * q, "t = {}: heat released {} J vs Q·X = {} J", r.time[i], h[i], q * x[i]);
-        assert!((temp[i] - (500.0 + q / c * x[i])).abs() < 1e-3, "t = {}: T = {} vs {}", r.time[i], temp[i], 500.0 + q / c * x[i]);
+        assert!(
+            (h[i] - q * x[i]).abs() < 1e-6 * q,
+            "t = {}: heat released {} J vs Q·X = {} J",
+            r.time[i],
+            h[i],
+            q * x[i]
+        );
+        assert!(
+            (temp[i] - (500.0 + q / c * x[i])).abs() < 1e-3,
+            "t = {}: T = {} vs {}",
+            r.time[i],
+            temp[i],
+            500.0 + q / c * x[i]
+        );
     }
     assert!(*x.last().unwrap() > 0.999, "reactant not burnt out: X = {}", x.last().unwrap());
 }

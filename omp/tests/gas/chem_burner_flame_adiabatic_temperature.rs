@@ -45,7 +45,10 @@ fn burner_flame_fed_at_rho_u_s_l_reaches_the_adiabatic_temperature() {
     assert!(s_l > 1.5 && s_l < 3.0, "S_L = {s_l} m/s of stoichiometric H2/air at 300 K (measured: about 2.1 - 2.5)");
     assert!(rel(t_ad, 2388.0) < 0.01, "T_ad = {t_ad} K of stoichiometric H2/air from 300 K (2388 K)");
 
-    let solve = |frac: f64| kg.burner_flame(t_u, p, &y_u, frac * rho_u * s_l, length, 512).unwrap_or_else(|e| panic!("burner flame at {frac} rho_u S_L: {e}"));
+    let solve = |frac: f64| {
+        kg.burner_flame(t_u, p, &y_u, frac * rho_u * s_l, length, 512)
+            .unwrap_or_else(|e| panic!("burner flame at {frac} rho_u S_L: {e}"))
+    };
     let bf = solve(1.0);
     let t_out = *bf.t.last().unwrap();
     let y_out = bf.y.last().unwrap();
@@ -63,7 +66,11 @@ fn burner_flame_fed_at_rho_u_s_l_reaches_the_adiabatic_temperature() {
         y_out[i_h2o],
         y_eq[i_h2o]
     );
-    assert!(bf.z_peak_hrr < 0.1 * length, "heat release peaks at {} m, far from the burner (domain {length} m)", bf.z_peak_hrr);
+    assert!(
+        bf.z_peak_hrr < 0.1 * length,
+        "heat release peaks at {} m, far from the burner (domain {length} m)",
+        bf.z_peak_hrr
+    );
 
     let half = solve(0.5);
     let t_half = *half.t.last().unwrap();

@@ -74,9 +74,13 @@ fn save_reload_rerun(tag: &str, p: &Project, r: &CaseResult, channels: &[(&str, 
     for (comp, name) in channels {
         let (a, b) = (channel(r, comp, name), channel(&r2, comp, name));
         assert_eq!(a.len(), b.len(), "{tag}: {comp}:{name} sample count");
-        let range = a.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - a.iter().cloned().fold(f64::INFINITY, f64::min);
+        let range =
+            a.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - a.iter().cloned().fold(f64::INFINITY, f64::min);
         let dev = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max) / range.max(1e-300);
-        assert!(dev <= 1e-12, "{tag}: {comp}:{name} differs between the run of the migrated file and the run of the reloaded file by {dev:.3e} of its range (limit 1e-12)");
+        assert!(
+            dev <= 1e-12,
+            "{tag}: {comp}:{name} differs between the run of the migrated file and the run of the reloaded file by {dev:.3e} of its range (limit 1e-12)"
+        );
     }
 }
 
@@ -88,14 +92,30 @@ fn format0_gas_blowdown_opens_migrates_runs_and_saves() {
     assert!(log.iter().any(|l| l.contains("renamed")), "migration log does not mention the renamed names: {log:?}");
     // old spellings are gone, new ones carry the values
     assert_eq!(num(&p, "Tank", "T_wall"), Some(350.0), "t_wall -> T_wall");
-    assert!(p.components.iter().find(|c| c.name == "Tank").unwrap().params.get("t_wall").is_none(), "t_wall left behind");
+    assert!(
+        p.components.iter().find(|c| c.name == "Tank").unwrap().params.get("t_wall").is_none(),
+        "t_wall left behind"
+    );
     let ambient = p.components.iter().find(|c| c.name == "Atmosphere").unwrap().id;
-    assert!(p.connections.iter().any(|k| (k.b.comp == ambient && k.b.interface == "node") || (k.a.comp == ambient && k.a.interface == "node")), "the ambient connection did not move to interface 'node'");
-    assert!(!p.connections.iter().any(|k| k.a.interface == "port" || k.b.interface == "port"), "an old 'port' interface name is left");
+    assert!(
+        p.connections
+            .iter()
+            .any(|k| (k.b.comp == ambient && k.b.interface == "node")
+                || (k.a.comp == ambient && k.a.interface == "node")),
+        "the ambient connection did not move to interface 'node'"
+    );
+    assert!(
+        !p.connections.iter().any(|k| k.a.interface == "port" || k.b.interface == "port"),
+        "an old 'port' interface name is left"
+    );
     // same physics as the current example
     let cur = demo_id("gas_blowdown");
     for (comp, key) in [("Tank", "v"), ("Tank", "p0"), ("Tank", "T0"), ("Orifice", "d"), ("Orifice", "cd")] {
-        assert_eq!(num(&p, comp, key), num(&cur, comp, key), "{comp}.{key} differs from the current gas_blowdown example");
+        assert_eq!(
+            num(&p, comp, key),
+            num(&cur, comp, key),
+            "{comp}.{key} differs from the current gas_blowdown example"
+        );
     }
     // closed forms
     let r = run(&p, 0);
@@ -115,7 +135,10 @@ fn format2_free_fall_sphere_opens_migrates_runs_and_saves() {
     assert_eq!(before, 2, "the fixture is a format-2 file");
     assert_eq!(p.format, FORMAT);
     let ball = p.components.iter().find(|c| c.name == "Ball").unwrap();
-    assert!(!ball.params.contains_key("size") && !ball.params.contains_key("shape"), "legacy shape / size attributes left on the body (log: {log:?})");
+    assert!(
+        !ball.params.contains_key("size") && !ball.params.contains_key("shape"),
+        "legacy shape / size attributes left on the body (log: {log:?})"
+    );
     assert!(ball.geom.is_some(), "the body has no geometry asset after migration (log: {log:?})");
     let r = run(&p, 0);
     let t = *r.time.last().unwrap();
@@ -139,7 +162,13 @@ fn format3_rc_step_opens_migrates_runs_and_saves() {
 
 #[test]
 fn migration_is_idempotent_for_every_fixture() {
-    for name in ["format0_gas_blowdown.json", "format2_free_fall_sphere.json", "format3_rc_step.json"] {
+    for name in [
+        "format0_gas_blowdown.json",
+        "format1_spring_mass.json",
+        "format2_free_fall_sphere.json",
+        "format3_rc_step.json",
+        "format4_thermal_rc_material_table.json",
+    ] {
         let (mut p, _, _) = open(name);
         let once = p.clone();
         let log = omp::migrate::migrate(&mut p);

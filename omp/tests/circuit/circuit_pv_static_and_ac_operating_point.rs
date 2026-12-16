@@ -56,10 +56,20 @@ fn pv_dc_operating_point_and_small_signal_conductance() {
 
     let slope = (reference(30.0 - 1e-3) - reference(30.0 + 1e-3)) / 2e-3;
     let res = run(&model(StudyKind::Frequency), 0);
-    let find = |name: &str| res.spectra.iter().find(|s| s.comp == "Module" && s.name == name).unwrap_or_else(|| panic!("spectrum Module:{name}"));
+    let find = |name: &str| {
+        res.spectra
+            .iter()
+            .find(|s| s.comp == "Module" && s.name == name)
+            .unwrap_or_else(|| panic!("spectrum Module:{name}"))
+    };
     let (amp, ph) = (find("current amplitude"), find("current phase"));
     for k in 0..amp.data.len() {
         assert!(rel(amp.data[k], slope) < 1e-4, "{} Hz: |I| = {} A vs |dI/dV| = {slope} S", amp.freq[k], amp.data[k]);
-        assert!((ph.data[k].abs() - 180.0).abs() < 1e-6, "{} Hz: phase {}°, the current falls as the voltage rises", amp.freq[k], ph.data[k]);
+        assert!(
+            (ph.data[k].abs() - 180.0).abs() < 1e-6,
+            "{} Hz: phase {}°, the current falls as the voltage rises",
+            amp.freq[k],
+            ph.data[k]
+        );
     }
 }

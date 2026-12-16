@@ -22,11 +22,13 @@ fn solve_step(geko: GekoCoeffs) -> (f64, bool, usize) {
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => PatchBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1];
-                    let d = (y - hs).min(ht - y);
-                    [u0 * (d / 1.5).min(1.0).powf(1.0 / 7.0), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1];
+                        let d = (y - hs).min(ht - y);
+                        [u0 * (d / 1.5).min(1.0).powf(1.0 / 7.0), 0.0, 0.0]
+                    })
+                    .collect(),
                 k,
                 omega: w,
                 t: 0.0,
@@ -43,10 +45,12 @@ fn solve_step(geko: GekoCoeffs) -> (f64, bool, usize) {
         wall: WallTreatment::Automatic,
         ..Settings::default()
     };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 1e-3, omega: 1.0, t: 0.0 }).unwrap();
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 1e-3, omega: 1.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(3000, 1e-5, &mut |_, _| true);
     let fl = s.mesh.patch("floor").unwrap();
-    let samples: Vec<(f64, f64)> = s.mesh.patches[fl].faces().map(|f| (s.mesh.face_center[f][0], s.wall_shear(f)[0])).collect();
+    let samples: Vec<(f64, f64)> =
+        s.mesh.patches[fl].faces().map(|f| (s.mesh.face_center[f][0], s.wall_shear(f)[0])).collect();
     let xr = cases::reattachment(&samples, hs);
     let behind = samples.iter().filter(|p| p.0 > 2.0 && p.0 < 5.0).all(|p| p.1 < 0.0);
     assert!(behind || geko.c_sep < 1.5, "no recirculation behind the step at C_SEP = {}", geko.c_sep);
@@ -61,11 +65,16 @@ fn fvm_backward_step_geko() {
     assert!(xr > 5.4 && xr < 7.4, "reattachment {xr}");
 
     // Monotonic C_SEP separation sensitivity: larger C_SEP separates earlier and reattaches further downstream.
-    let (xr_lo, conv_lo, it_lo) = solve_step(GekoCoeffs { c_sep: 1.0, c_mix: geko_cmix_cor(1.0), ..GekoCoeffs::default() });
-    let (xr_hi, conv_hi, it_hi) = solve_step(GekoCoeffs { c_sep: 2.5, c_mix: geko_cmix_cor(2.5), ..GekoCoeffs::default() });
+    let (xr_lo, conv_lo, it_lo) =
+        solve_step(GekoCoeffs { c_sep: 1.0, c_mix: geko_cmix_cor(1.0), ..GekoCoeffs::default() });
+    let (xr_hi, conv_hi, it_hi) =
+        solve_step(GekoCoeffs { c_sep: 2.5, c_mix: geko_cmix_cor(2.5), ..GekoCoeffs::default() });
     assert!(conv_lo && conv_hi, "C_SEP sweep not converged (lo: {it_lo}, hi: {it_hi})");
     println!("C_SEP sweep: x_r(1.0) = {xr_lo:.3}, x_r(1.75) = {xr:.3}, x_r(2.5) = {xr_hi:.3}");
-    assert!(xr_lo < xr && xr < xr_hi, "expected monotonic increase x_r(1.0)={xr_lo:.3} < x_r(1.75)={xr:.3} < x_r(2.5)={xr_hi:.3}");
+    assert!(
+        xr_lo < xr && xr < xr_hi,
+        "expected monotonic increase x_r(1.0)={xr_lo:.3} < x_r(1.75)={xr:.3} < x_r(2.5)={xr_hi:.3}"
+    );
 
     // Validate all 6 GEKO parameter warnings and clean defaults.
     let mut proj = (omp::demos::demos().into_iter().find(|d| d.id == "fvm_backstep_models").unwrap().build)();

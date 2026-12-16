@@ -35,16 +35,26 @@ fn gpu_f64_native() {
     assert_eq!(g.precision(), Precision::F64, "Auto must pick f64 on an adapter with SHADER_F64");
     let mut x = vec![0.0; n];
     let st = g.cg(&a, &b, &mut x, true, &opts).expect("gpu cg");
-    println!("{}: {} iterations (CPU {}), rel residual {:.2e}", st.method, st.iterations, cpu.iterations, st.relative_residual);
+    println!(
+        "{}: {} iterations (CPU {}), rel residual {:.2e}",
+        st.method, st.iterations, cpu.iterations, st.relative_residual
+    );
     assert!(st.converged, "{:?}", st.reason);
     assert!(st.method.contains("f64"));
-    let err = x.iter().zip(&xc).fold(0.0f64, |m, (p, q)| m.max((p - q).abs())) / xc.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let err = x.iter().zip(&xc).fold(0.0f64, |m, (p, q)| m.max((p - q).abs()))
+        / xc.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     assert!(err <= 1e-8, "GPU vs CPU CG solution differ by {err:.2e}");
-    assert!(st.iterations <= cpu.iterations + 5 && cpu.iterations <= st.iterations + 5, "{} vs {} iterations", st.iterations, cpu.iterations);
+    assert!(
+        st.iterations <= cpu.iterations + 5 && cpu.iterations <= st.iterations + 5,
+        "{} vs {} iterations",
+        st.iterations,
+        cpu.iterations
+    );
 
     // the GPU product inside the CPU Krylov loop
     let mut xo = vec![0.0; n];
-    let so = cg(&g, &b, &mut xo, &IdentityPrecond, &SolverOptions { rtol: 1e-10, max_iter: 5_000, ..Default::default() });
+    let so =
+        cg(&g, &b, &mut xo, &IdentityPrecond, &SolverOptions { rtol: 1e-10, max_iter: 5_000, ..Default::default() });
     assert!(so.converged, "CG on the GPU operator: {:?}", so.reason);
     let mut r = vec![0.0; n];
     a.residual(&b, &xo, &mut r);

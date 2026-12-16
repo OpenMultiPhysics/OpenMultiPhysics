@@ -21,7 +21,8 @@ use omp::run::{RunMsg, run_cases};
 /// Sets `cases` as four cases of the parameter `name` with the given values.
 fn four_cases(p: &mut Project, name: &str, values: [f64; 4]) {
     p.cases.cases = (0..4).map(|i| Case { name: format!("{name} {}", values[i]), active: true }).collect();
-    p.cases.params = vec![CaseParam { name: name.into(), unit: String::new(), description: String::new(), values: values.to_vec() }];
+    p.cases.params =
+        vec![CaseParam { name: name.into(), unit: String::new(), description: String::new(), values: values.to_vec() }];
 }
 
 /// Runs the four cases of `p` one after the other and together, and compares every channel.
@@ -53,7 +54,13 @@ fn parallel_equals_serial(p: &Project) -> Vec<CaseResult> {
             }
             let range = a.data[k].iter().fold(0.0_f64, |m, v| m.max(v.abs())).max(1e-12);
             for (i, (x, y)) in a.data[k].iter().zip(&b.data[k]).enumerate() {
-                assert!((x - y).abs() <= 1e-9 * range, "case {} {}:{} sample {i}: {x:e} serial, {y:e} parallel", a.case, ch.comp, ch.name);
+                assert!(
+                    (x - y).abs() <= 1e-9 * range,
+                    "case {} {}:{} sample {i}: {x:e} serial, {y:e} parallel",
+                    a.case,
+                    ch.comp,
+                    ch.name
+                );
             }
         }
     }
@@ -64,7 +71,12 @@ fn parallel_equals_serial(p: &Project) -> Vec<CaseResult> {
 fn parallel_fe_static_cases_match_serial() {
     let mut p = beam_cantilever("Euler beam", 1.0, 0.01, 2e11, 0.1, 0.1);
     let young = [70e9, 110e9, 200e9, 300e9];
-    p.components.iter_mut().find(|c| c.name == "Beam").expect("beam").params.insert("E".into(), Value::Param("E".into()));
+    p.components
+        .iter_mut()
+        .find(|c| c.name == "Beam")
+        .expect("beam")
+        .params
+        .insert("E".into(), Value::Param("E".into()));
     four_cases(&mut p, "E", young);
     let done = parallel_equals_serial(&p);
     // u E is the same in every case: P L^3 / (3 I)
@@ -82,7 +94,19 @@ fn parallel_smc_contact_cases_match_serial() {
     let (r, h) = (0.1, 0.05);
     let mut bld = B::new("restitution cases", "");
     bld.add("floor", "Floor", 0.0, 0.0, &[("restitution", n(1.0)), ("friction", n(0.0))]);
-    let ball = bld.add("body", "Ball", 100.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, r + h)), ("collide", b(true)), ("restitution", Value::Param("e".into())), ("friction", n(0.0))]);
+    let ball = bld.add(
+        "body",
+        "Ball",
+        100.0,
+        0.0,
+        &[
+            ("density", n(1000.0)),
+            ("pos", v3(0.0, 0.0, r + h)),
+            ("collide", b(true)),
+            ("restitution", Value::Param("e".into())),
+            ("friction", n(0.0)),
+        ],
+    );
     bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
     let mut p = bld.p;
     p.study.gravity = [0.0, 0.0, -9.81];
@@ -94,7 +118,11 @@ fn parallel_smc_contact_cases_match_serial() {
     let done = parallel_equals_serial(&p);
     // rebound speed (largest upward speed after the impact at 0.1 s) rises with e and stays below the impact speed
     let v_impact = (2.0 * 9.81 * h).sqrt();
-    let rebound: Vec<f64> = done.iter().map(|r| channel(r, "Ball", "velocity z").iter().cloned().fold(f64::MIN, f64::max)).collect();
+    let rebound: Vec<f64> =
+        done.iter().map(|r| channel(r, "Ball", "velocity z").iter().cloned().fold(f64::MIN, f64::max)).collect();
     assert!(rebound.windows(2).all(|w| w[1] > w[0]), "rebound speeds must rise with e: {rebound:?}");
-    assert!(rebound.iter().all(|v| *v > 0.0 && *v < v_impact), "rebound speeds {rebound:?} vs the impact speed {v_impact}");
+    assert!(
+        rebound.iter().all(|v| *v > 0.0 && *v < v_impact),
+        "rebound speeds {rebound:?} vs the impact speed {v_impact}"
+    );
 }

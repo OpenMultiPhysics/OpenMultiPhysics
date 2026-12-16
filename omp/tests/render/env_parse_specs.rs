@@ -25,11 +25,23 @@ fn env_text_specs_parse_and_map_files_use_the_renderer_convention() {
     // ---- the default and its predicate
     let d = EnvSettings::default();
     assert!(d.is_default());
-    assert_eq!((d.preset.clone(), d.intensity, d.rotation_deg, d.sun, d.ground), (EnvPreset::Default, 1.0, 0.0, true, GroundMode::None));
+    assert_eq!(
+        (d.preset.clone(), d.intensity, d.rotation_deg, d.sun, d.ground),
+        (EnvPreset::Default, 1.0, 0.0, true, GroundMode::None)
+    );
     for text in ["", "default", "  DEFAULT  ", "Default,intensity=1,rot=0,sun=on,ground=none"] {
-        assert!(parse_env(text).unwrap_or_else(|e| panic!("'{text}': {e}")).is_default(), "'{text}' is the default environment");
+        assert!(
+            parse_env(text).unwrap_or_else(|e| panic!("'{text}': {e}")).is_default(),
+            "'{text}' is the default environment"
+        );
     }
-    for changed in [EnvSettings { intensity: 1.0001, ..d.clone() }, EnvSettings { rotation_deg: 0.5, ..d.clone() }, EnvSettings { sun: false, ..d.clone() }, EnvSettings { ground: GroundMode::Plane, ..d.clone() }, EnvSettings { preset: EnvPreset::Studio, ..d.clone() }] {
+    for changed in [
+        EnvSettings { intensity: 1.0001, ..d.clone() },
+        EnvSettings { rotation_deg: 0.5, ..d.clone() },
+        EnvSettings { sun: false, ..d.clone() },
+        EnvSettings { ground: GroundMode::Plane, ..d.clone() },
+        EnvSettings { preset: EnvPreset::Studio, ..d.clone() },
+    ] {
         assert!(!changed.is_default(), "{changed:?}");
     }
 
@@ -51,23 +63,49 @@ fn env_text_specs_parse_and_map_files_use_the_renderer_convention() {
 
     // ---- options and their aliases
     let e = parse_env("hdri:sunny,intensity=2.5,rot=90,sun=off,ground=plane").unwrap();
-    assert_eq!((e.preset, e.intensity, e.rotation_deg, e.sun, e.ground), (hdri("sunny"), 2.5, 90.0, false, GroundMode::Plane));
+    assert_eq!(
+        (e.preset, e.intensity, e.rotation_deg, e.sun, e.ground),
+        (hdri("sunny"), 2.5, 90.0, false, GroundMode::Plane)
+    );
     assert_eq!(parse_env("studio,i=0.5").unwrap().intensity, 0.5);
     assert_eq!(parse_env("studio,intensity=0").unwrap().intensity, 0.0, "a dark environment is allowed");
-    for (text, deg) in [("rot=-90", 270.0), ("rotation=450", 90.0), ("rotation_deg=360", 0.0), ("rot=45deg", 45.0), ("rot=725.5", 5.5)] {
+    for (text, deg) in
+        [("rot=-90", 270.0), ("rotation=450", 90.0), ("rotation_deg=360", 0.0), ("rot=45deg", 45.0), ("rot=725.5", 5.5)]
+    {
         let r = parse_env(&format!("studio,{text}")).unwrap().rotation_deg;
         assert_eq!(r, deg, "{text}");
     }
-    for (text, on) in [("on", true), ("1", true), ("true", true), ("YES", true), ("off", false), ("0", false), ("false", false), ("no", false)] {
+    for (text, on) in [
+        ("on", true),
+        ("1", true),
+        ("true", true),
+        ("YES", true),
+        ("off", false),
+        ("0", false),
+        ("false", false),
+        ("no", false),
+    ] {
         assert_eq!(parse_env(&format!("studio,sun={text}")).unwrap().sun, on, "sun={text}");
     }
-    for (text, g) in [("none", GroundMode::None), ("off", GroundMode::None), ("plane", GroundMode::Plane), ("floor", GroundMode::Plane), ("catcher", GroundMode::ShadowCatcher), ("shadow", GroundMode::ShadowCatcher), ("shadow_catcher", GroundMode::ShadowCatcher), ("shadowcatcher", GroundMode::ShadowCatcher)] {
+    for (text, g) in [
+        ("none", GroundMode::None),
+        ("off", GroundMode::None),
+        ("plane", GroundMode::Plane),
+        ("floor", GroundMode::Plane),
+        ("catcher", GroundMode::ShadowCatcher),
+        ("shadow", GroundMode::ShadowCatcher),
+        ("shadow_catcher", GroundMode::ShadowCatcher),
+        ("shadowcatcher", GroundMode::ShadowCatcher),
+    ] {
         assert_eq!(parse_env(&format!("studio,ground={text}")).unwrap().ground, g, "ground={text}");
     }
 
     // ---- inline JSON of the settings; omitted keys keep their defaults
     let j = parse_env(r#"{"preset": {"Hdri": "sunny"}, "intensity": 1.5, "rotation_deg": 725.0, "sun": false, "ground": "ShadowCatcher"}"#).unwrap();
-    assert_eq!((j.preset, j.intensity, j.rotation_deg, j.sun, j.ground), (hdri("sunny"), 1.5, 5.0, false, GroundMode::ShadowCatcher));
+    assert_eq!(
+        (j.preset, j.intensity, j.rotation_deg, j.sun, j.ground),
+        (hdri("sunny"), 1.5, 5.0, false, GroundMode::ShadowCatcher)
+    );
     assert!(parse_env("{}").unwrap().is_default());
     assert_eq!(parse_env(r#"{"preset": "Studio"}"#).unwrap().preset, EnvPreset::Studio);
 
@@ -105,7 +143,10 @@ fn env_text_specs_parse_and_map_files_use_the_renderer_convention() {
     let (marker_row, marker_col) = (1usize, 1usize);
     px[3 * (marker_row * w + marker_col)..][..3].copy_from_slice(&[4.0, 2.0, 1.0]);
     let file = dir.join("marker.hdr");
-    image::ImageBuffer::<image::Rgb<f32>, Vec<f32>>::from_raw(w as u32, h as u32, px.clone()).unwrap().save(&file).expect("write the .hdr file");
+    image::ImageBuffer::<image::Rgb<f32>, Vec<f32>>::from_raw(w as u32, h as u32, px.clone())
+        .unwrap()
+        .save(&file)
+        .expect("write the .hdr file");
     let m = load_map(file.to_str().unwrap(), None).expect("load the .hdr file");
     assert_eq!((m.w, m.h, m.rgb.len()), (w, h, 3 * w * h));
     for i in 0..h {
@@ -114,12 +155,24 @@ fn env_text_specs_parse_and_map_files_use_the_renderer_convention() {
             let src = &px[3 * (i * w + (w - 1 - j))..][..3];
             let step = src.iter().cloned().fold(0.0f32, f32::max) / 128.0 + 1e-6;
             for c in 0..3 {
-                assert!((got[c] - src[c]).abs() <= step, "texel (row {i}, column {j}) channel {c} is {}, the file's column {} holds {} (RGBE step {step})", got[c], w - 1 - j, src[c]);
+                assert!(
+                    (got[c] - src[c]).abs() <= step,
+                    "texel (row {i}, column {j}) channel {c} is {}, the file's column {} holds {} (RGBE step {step})",
+                    got[c],
+                    w - 1 - j,
+                    src[c]
+                );
             }
         }
     }
     let at = |col: usize| m.rgb[3 * (marker_row * w + col)];
-    assert!(at(w - 1 - marker_col) > 3.5 && at(marker_col) < 0.6, "the marker of column {marker_col} must land in column {}: {} and {}", w - 1 - marker_col, at(w - 1 - marker_col), at(marker_col));
+    assert!(
+        at(w - 1 - marker_col) > 3.5 && at(marker_col) < 0.6,
+        "the marker of column {marker_col} must land in column {}: {} and {}",
+        w - 1 - marker_col,
+        at(w - 1 - marker_col),
+        at(marker_col)
+    );
     assert!(load_map("missing_map.hdr", Some(&dir)).is_err(), "a missing file");
     // a relative path is read against the given folder
     assert_eq!(load_map("marker.hdr", Some(&dir)).unwrap().rgb, m.rgb);

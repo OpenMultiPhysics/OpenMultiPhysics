@@ -31,7 +31,11 @@ fn pde_rsamg_poisson_h_independent() {
             let b = rhs(n * n);
             let amg = Amg::ruge_stuben(&a, &rs).expect("RS-AMG setup");
             let info = amg.info();
-            assert!(info.operator_complexity < 3.5, "{interp:?} n = {n}: operator complexity {}", info.operator_complexity);
+            assert!(
+                info.operator_complexity < 3.5,
+                "{interp:?} n = {n}: operator complexity {}",
+                info.operator_complexity
+            );
             let mut x = vec![0.0; n * n];
             let s = cg(&a, &b, &mut x, &amg, &opts);
             assert!(s.converged, "{interp:?} n = {n}: CG+RS-AMG did not converge: {:?}", s.reason);
@@ -44,12 +48,20 @@ fn pde_rsamg_poisson_h_independent() {
                 let mut xs = vec![0.0; n * n];
                 let st = amg.solve(&b, &mut xs, &SolverOptions { rtol: 1e-8, max_iter: 60, ..Default::default() });
                 let rho = st.convergence_factor();
-                println!("{interp:?} n = 128: levels {:?}, op cx {:.2}, V-factor {rho:.3}", info.levels, info.operator_complexity);
+                println!(
+                    "{interp:?} n = 128: levels {:?}, op cx {:.2}, V-factor {rho:.3}",
+                    info.levels, info.operator_complexity
+                );
                 assert!(rho < 0.3, "{interp:?}: V-cycle factor {rho}");
                 let w = Amg::new(&a, &AmgOptions { cycle: Cycle::W, ..AmgOptions::ruge_stuben(rs.clone()) }).unwrap();
                 let mut xw = vec![0.0; n * n];
                 let sw = cg(&a, &b, &mut xw, &w, &opts);
-                assert!(sw.converged && sw.iterations <= s.iterations, "W-cycle {} vs V-cycle {}", sw.iterations, s.iterations);
+                assert!(
+                    sw.converged && sw.iterations <= s.iterations,
+                    "W-cycle {} vs V-cycle {}",
+                    sw.iterations,
+                    s.iterations
+                );
             }
         }
         println!("{interp:?}: CG+RS-AMG iterations {its:?}");

@@ -69,18 +69,32 @@ fn fridge_cycle_matches_the_independent_cycle_calculation() {
     let r = run(&p, 0);
     let t = &r.time;
     let c = |comp: &str, name: &str| channel(&r, comp, name);
-    let (qe, qc, ps_) = (c("Evaporator", "heat absorbed"), c("Condenser", "heat rejected"), c("Compressor", "shaft power"));
+    let (qe, qc, ps_) =
+        (c("Evaporator", "heat absorbed"), c("Condenser", "heat rejected"), c("Compressor", "shaft power"));
     let integ = |y: &[f64]| (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum::<f64>();
     let (eqe, eqc, ews) = (integ(&qe), integ(&qc), integ(&ps_));
-    assert!(rel(eqc, eqe + (1.0 - f_loss) * ews) < 0.01, "∫Q_cond {eqc} J vs ∫Q_evap + (1 − f)·∫P_shaft {} J", eqe + (1.0 - f_loss) * ews);
+    assert!(
+        rel(eqc, eqe + (1.0 - f_loss) * ews) < 0.01,
+        "∫Q_cond {eqc} J vs ∫Q_evap + (1 − f)·∫P_shaft {} J",
+        eqe + (1.0 - f_loss) * ews
+    );
 
     let on = c("Compressor", "running");
     let speed = c("Compressor", "speed");
-    let (p_s, p_d, t_s) = (c("Compressor", "suction pressure"), c("Compressor", "discharge pressure"), c("Compressor", "suction temperature"));
+    let (p_s, p_d, t_s) = (
+        c("Compressor", "suction pressure"),
+        c("Compressor", "discharge pressure"),
+        c("Compressor", "suction temperature"),
+    );
     let (md, md_cap) = (c("Compressor", "mass flow"), c("CapillaryTube", "mass flow"));
-    let (sh, t_d, cop_ch) = (c("Compressor", "suction superheat"), c("Compressor", "discharge temperature"), c("Compressor", "COP cooling"));
+    let (sh, t_d, cop_ch) = (
+        c("Compressor", "suction superheat"),
+        c("Compressor", "discharge temperature"),
+        c("Compressor", "COP cooling"),
+    );
     let (te_ch, tc_ch) = (c("Compressor", "evaporating temperature"), c("Compressor", "condensing temperature"));
-    let (p_co, sub, x_co) = (c("Condenser", "outlet pressure"), c("Condenser", "outlet subcooling"), c("Condenser", "outlet quality"));
+    let (p_co, sub, x_co) =
+        (c("Condenser", "outlet pressure"), c("Condenser", "outlet subcooling"), c("Condenser", "outlet quality"));
     let cab = c("CabinetAir", "temperature");
     let k_stop = (1..t.len()).find(|&k| on[k] < 0.5 && on[k - 1] > 0.5).expect("the thermostat stops the compressor");
     let (mut t_start, mut n, mut steady) = (0.0, 0, Vec::new());
@@ -88,13 +102,24 @@ fn fridge_cycle_matches_the_independent_cycle_calculation() {
         if on[k] > 0.5 && on[k - 1] < 0.5 {
             t_start = t[k];
         }
-        if on[k] < 0.99 || speed[k] < 0.99 * 2900.0 || sh[k] < 2.0 || (md_cap[k] - md[k]).abs() > 0.01 * md[k] || t[k] - t_start < 300.0 {
+        if on[k] < 0.99
+            || speed[k] < 0.99 * 2900.0
+            || sh[k] < 2.0
+            || (md_cap[k] - md[k]).abs() > 0.01 * md[k]
+            || t[k] - t_start < 300.0
+        {
             continue;
         }
         n += 1;
         let (h1, s1) = hs_pt(&f, p_s[k], t_s[k]);
         let w = (f.h_ps(p_d[k], s1) - h1) / eta_is;
-        assert!(rel(md[k] * w, ps_[k]) < 0.005, "t = {} s: shaft power {} W vs ṁ·(h2s − h1)/η_is {} W", t[k], ps_[k], md[k] * w);
+        assert!(
+            rel(md[k] * w, ps_[k]) < 0.005,
+            "t = {} s: shaft power {} W vs ṁ·(h2s − h1)/η_is {} W",
+            t[k],
+            ps_[k],
+            md[k] * w
+        );
         let t2 = f.state(p_d[k], h1 + (1.0 - f_loss) * w).t;
         assert!((t2 - t_d[k]).abs() < 0.2, "t = {} s: discharge {} K vs {t2} K", t[k], t_d[k]);
         let cop = (h1 - h_liquid(&f, p_co[k], sub[k], x_co[k])) * eta_m / w;

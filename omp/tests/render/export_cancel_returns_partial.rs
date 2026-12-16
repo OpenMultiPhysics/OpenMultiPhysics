@@ -42,7 +42,11 @@ fn cancelled_export_returns_the_files_written_so_far() {
     assert!(!dir.join("cut_0001.png").exists(), "the second image was not rendered");
     assert!(r.video.is_none() && !dir.join("cut.gif").exists(), "a cancelled run makes no video");
     assert!(r.warnings.iter().any(|w| w == "cancelled after 1 of 4 frames"), "warnings: {:?}", r.warnings);
-    assert_eq!(calls, [(0, 5), (1, 5)], "progress is reported before the first image and after the first (4 images and the video make 5 steps)");
+    assert_eq!(
+        calls,
+        [(0, 5), (1, 5)],
+        "progress is reported before the first image and after the first (4 images and the video make 5 steps)"
+    );
     let img = image::open(&r.files[0]).expect("a readable PNG");
     assert_eq!((img.width(), img.height()), (96, 64));
 

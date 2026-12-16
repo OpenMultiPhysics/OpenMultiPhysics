@@ -16,7 +16,9 @@ fn solid_component_ring_cyclic_modes() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_ring_cyclic_modes").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Ring sector" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Ring sector" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let (d2, d3) = (m("deviation from ring theory k=2"), m("deviation from ring theory k=3"));
     println!("k=2 {:.2} Hz ({d2:+.4}), k=3 {:.2} Hz ({d3:+.4})", m("f k=2 mode 1"), m("f k=3 mode 1"));
     assert!(d2.abs() < 0.01 && d3.abs() < 0.02);

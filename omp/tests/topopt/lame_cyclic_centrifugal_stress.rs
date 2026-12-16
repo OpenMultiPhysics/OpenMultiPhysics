@@ -34,22 +34,13 @@ use omp::geom::implicit::Implicit2D;
 use omp::pde::solid::cyclic::CyclicSymmetry;
 use omp::pde::solid::mat::PlaneKind;
 use omp::topopt::{
-    ConductivityInterpolation, MagnetLoadModel, MagnetMaterialSpec, MassInterpolation, PortSpring,
-    RobinFace, RotorMaterialSpec, RotorStressConfig, ShaftBoreBc, SolidFemWorkspace,
-    SolidSolverCache, SolidSolverOptions, StiffnessInterpolation, StressAggregation,
-    eval_compliant_mechanism_unstructured, eval_ks_stress_unstructured, eval_modal_unstructured,
-    eval_thermal_conduction_unstructured, solve_rotor_centrifugal_stress,
+    ConductivityInterpolation, MagnetLoadModel, MagnetMaterialSpec, MassInterpolation, PortSpring, RobinFace,
+    RotorMaterialSpec, RotorStressConfig, ShaftBoreBc, SolidFemWorkspace, SolidSolverCache, SolidSolverOptions,
+    StiffnessInterpolation, StressAggregation, eval_compliant_mechanism_unstructured, eval_ks_stress_unstructured,
+    eval_modal_unstructured, eval_thermal_conduction_unstructured, solve_rotor_centrifugal_stress,
 };
 
-fn lame_rotating_disk_exact(
-    r: f64,
-    ri: f64,
-    ro: f64,
-    rho: f64,
-    omega: f64,
-    nu: f64,
-    e_pa: f64,
-) -> (f64, f64, f64) {
+fn lame_rotating_disk_exact(r: f64, ri: f64, ro: f64, rho: f64, omega: f64, nu: f64, e_pa: f64) -> (f64, f64, f64) {
     let c = (3.0 + nu) / 8.0 * rho * omega * omega;
     let r2 = r * r;
     let ri2 = ri * ri;
@@ -83,13 +74,7 @@ fn build_rect_tri3_mesh(nx: usize, ny: usize, lx: f64, ly: f64) -> Mesh {
         }
     }
     let elem_region = vec![1u32; elems.len()];
-    let mut mesh = Mesh {
-        nodes,
-        elems,
-        shape: ElemShape::Tri3,
-        elem_region,
-        ..Default::default()
-    };
+    let mut mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region, ..Default::default() };
     mesh.finalize();
     mesh
 }
@@ -107,11 +92,7 @@ fn lame_45deg_cyclic_sector_tri3_and_tri6() {
 
     // Slightly pad the implicit annulus outside [ri, ro] so the exact polar-pinned sector
     // boundary defines r = ri and r = ro without spurious near-boundary sliver cuts.
-    let disk_sdf = Implicit2D::Annulus {
-        center: [0.0, 0.0],
-        inner_radius: ri * 0.98,
-        outer_radius: ro * 1.02,
-    };
+    let disk_sdf = Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: ri * 0.98, outer_radius: ro * 1.02 };
     let eval_disk = |p: [f64; 2]| disk_sdf.eval(p);
     let regions: [(u32, &(dyn Fn([f64; 2]) -> f64 + Sync)); 1] = [(1u32, &eval_disk)];
 
@@ -124,11 +105,7 @@ fn lame_45deg_cyclic_sector_tri3_and_tri6() {
         n_arc: 10,
         n_rad: 18,
     };
-    let opts = ImplicitMesh2dOpts {
-        refine_passes: 0,
-        thin_feature_size: None,
-        sector_pin: Some(pin),
-    };
+    let opts = ImplicitMesh2dOpts { refine_passes: 0, thin_feature_size: None, sector_pin: Some(pin) };
     let bbox = ([0.0, 0.0], [ro, ro]);
 
     let (_, st_inner_exact, ur_inner_exact) = lame_rotating_disk_exact(ri, ri, ro, rho, omega, nu, e_pa);
@@ -140,14 +117,9 @@ fn lame_45deg_cyclic_sector_tri3_and_tri6() {
         // Quadratic isoparametric Tri6 on 18 radial rings gives O(h^2) stress accuracy (< 0.5%).
         (ElemShape::Tri6, 0.005, 0.005, "Tri6"),
     ] {
-        let params = MeshParams {
-            shape,
-            size: 0.008,
-            min_size: 0.004,
-            growth: 1.3,
-        };
-        let mesh = mesh_implicit_multiregion_2d(&regions, bbox, &params, &opts, None)
-            .expect("polar-pinned sector mesh");
+        let params = MeshParams { shape, size: 0.008, min_size: 0.004, growth: 1.3 };
+        let mesh =
+            mesh_implicit_multiregion_2d(&regions, bbox, &params, &opts, None).expect("polar-pinned sector mesh");
         let sets = extract_sector_boundary_sets(&mesh, &pin, 1e-5);
         assert!(
             sets.periodic_pairs.len() >= pin.n_rad + 1,
@@ -156,11 +128,7 @@ fn lame_45deg_cyclic_sector_tri3_and_tri6() {
         );
         let inner_lo = sets.periodic_pairs[0].0;
 
-        let cyc = CyclicSymmetry {
-            n_sectors,
-            pairs: sets.periodic_pairs.clone(),
-            dofs_per_node: 2,
-        };
+        let cyc = CyclicSymmetry { n_sectors, pairs: sets.periodic_pairs.clone(), dofs_per_node: 2 };
         let res = solve_rotor_centrifugal_stress(
             &mesh,
             &RotorStressConfig {
@@ -175,14 +143,8 @@ fn lame_45deg_cyclic_sector_tri3_and_tri6() {
                     thickness_m: thick,
                     plane: PlaneKind::Stress,
                 },
-                magnet: MagnetMaterialSpec {
-                    e_pa: 150e9,
-                    nu: 0.25,
-                    rho_kg_m3: 7500.0,
-                },
-                bore_bc: ShaftBoreBc::SuppressRigidRotation {
-                    low_boundary_node: inner_lo,
-                },
+                magnet: MagnetMaterialSpec { e_pa: 150e9, nu: 0.25, rho_kg_m3: 7500.0 },
+                bore_bc: ShaftBoreBc::SuppressRigidRotation { low_boundary_node: inner_lo },
                 cyclic: Some(&cyc),
                 load_model: MagnetLoadModel::Bonded,
                 ks_rho: 12.0,
@@ -191,8 +153,7 @@ fn lame_45deg_cyclic_sector_tri3_and_tri6() {
         )
         .expect("cyclic centrifugal stress solve");
 
-        let ws = SolidFemWorkspace::new(&mesh, nu, PlaneKind::Stress, thick, 0.0)
-            .expect("solid workspace");
+        let ws = SolidFemWorkspace::new(&mesh, nu, PlaneKind::Stress, thick, 0.0).expect("solid workspace");
         let mut l2_sr = 0.0_f64;
         let mut l2_st = 0.0_f64;
         for ei in 0..mesh.elems.len() {
@@ -249,16 +210,13 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
     let ly = 0.06_f64;
     let thick = 0.01_f64;
     let mesh = build_rect_tri3_mesh(nx, ny, lx, ly);
-    let ws = SolidFemWorkspace::new(&mesh, 0.3, PlaneKind::Stress, thick, 1.2e-5)
-        .expect("workspace init");
+    let ws = SolidFemWorkspace::new(&mesh, 0.3, PlaneKind::Stress, thick, 1.2e-5).expect("workspace init");
     let ne = ws.n_elems;
     let nn = ws.n_nodes;
     let ndof = ws.ndof();
 
     // Smooth non-uniform element densities strictly inside (0, 1).
-    let rho_phys: Vec<f64> = (0..ne)
-        .map(|e| 0.30 + 0.55 * (0.37 * e as f64 + 0.25).sin().abs())
-        .collect();
+    let rho_phys: Vec<f64> = (0..ne).map(|e| 0.30 + 0.55 * (0.37 * e as f64 + 0.25).sin().abs()).collect();
     let probe_elems = [0usize, 5, 13, 22, 31, ne - 1];
     let solver_opts = SolidSolverOptions::default();
     let mut cache = SolidSolverCache::default();
@@ -274,27 +232,16 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
     }
     // Downward tip load distributed on right edge (x = lx).
     let mut loads = vec![0.0_f64; ndof];
-    let right_nodes: Vec<usize> = mesh
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| ((p[0] - lx).abs() <= 1e-9).then_some(i))
-        .collect();
+    let right_nodes: Vec<usize> =
+        mesh.nodes.iter().enumerate().filter_map(|(i, p)| ((p[0] - lx).abs() <= 1e-9).then_some(i)).collect();
     for &ni in &right_nodes {
         loads[2 * ni + 1] = -2500.0 / right_nodes.len() as f64;
     }
 
     // 1. qp-relaxed KS von Mises stress discrete adjoint.
-    let stiff_simp = StiffnessInterpolation::Simp {
-        p: 3.0,
-        e0: 210e9,
-        e_min: 1e6,
-    };
+    let stiff_simp = StiffnessInterpolation::Simp { p: 3.0, e0: 210e9, e_min: 1e6 };
     let q_stress = 0.5;
-    let agg = StressAggregation::Ks {
-        rho_ks: 10.0,
-        sigma_ref: 40e6,
-    };
+    let agg = StressAggregation::Ks { rho_ks: 10.0, sigma_ref: 40e6 };
     let ks_base = eval_ks_stress_unstructured(
         &ws,
         &rho_phys,
@@ -313,10 +260,7 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
     // (~10^-4 of ks = 132 MPa), where sparse Cholesky f64 rounding noise in (vp - vm)/(2h) at
     // h = 1e-6 reaches ~1 Pa (~5e-5 self-relative) despite exact discrete adjoints (~2e-9 at root).
     let h_ks = 1e-5_f64;
-    let ks_grad_scale = ks_base
-        .d_stress_d_rho
-        .iter()
-        .fold(0.0_f64, |a, &b| a.max(b.abs()));
+    let ks_grad_scale = ks_base.d_stress_d_rho.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
     for &ei in &probe_elems {
         let mut rp = rho_phys.clone();
         let mut rm = rho_phys.clone();
@@ -354,10 +298,7 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
         let adj = ks_base.d_stress_d_rho[ei];
         let denom = fd.abs().max(adj.abs()).max(1e-3 * ks_grad_scale).max(1e-9);
         let rel = (adj - fd).abs() / denom;
-        assert!(
-            rel < 1e-5,
-            "KS stress adjoint mismatch at elem {ei}: adj={adj:.8e}, fd={fd:.8e}, rel={rel:.2e}"
-        );
+        assert!(rel < 1e-5, "KS stress adjoint mismatch at elem {ei}: adj={adj:.8e}, fd={fd:.8e}, rel={rel:.2e}");
     }
 
     // 2. Compliant mechanism output displacement discrete adjoint (wrt element modulus E_e).
@@ -374,16 +315,8 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
     f_in[2 * in_node] = 100.0;
     let mut l_out = vec![0.0_f64; ndof];
     l_out[2 * out_node] = -1.0;
-    let springs = [
-        PortSpring {
-            dof: 2 * in_node,
-            stiffness: 1.0e6,
-        },
-        PortSpring {
-            dof: 2 * out_node,
-            stiffness: 5.0e5,
-        },
-    ];
+    let springs =
+        [PortSpring { dof: 2 * in_node, stiffness: 1.0e6 }, PortSpring { dof: 2 * out_node, stiffness: 5.0e5 }];
     let elem_moduli: Vec<f64> = rho_phys.iter().map(|&r| stiff_simp.eval(r).0).collect();
     let mut mech_cache = SolidSolverCache::default();
     let mech_base = eval_compliant_mechanism_unstructured(
@@ -440,17 +373,8 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
     }
 
     // 3. Modal eigenfrequency (RAMP + Pedersen mass + soft-min KS) discrete adjoint.
-    let stiff_ramp = StiffnessInterpolation::Ramp {
-        q: 5.0,
-        e0: 210e9,
-        e_min: 1e6,
-    };
-    let mass_ped = MassInterpolation::Pedersen {
-        p_low: 6.0,
-        threshold: 0.1,
-        rho0: 7800.0,
-        rho_min: 1e-3,
-    };
+    let stiff_ramp = StiffnessInterpolation::Ramp { q: 5.0, e0: 210e9, e_min: 1e6 };
+    let mass_ped = MassInterpolation::Pedersen { p_low: 6.0, threshold: 0.1, rho0: 7800.0, rho_min: 1e-3 };
     let modal_base = eval_modal_unstructured(
         &ws,
         &rho_phys,
@@ -477,36 +401,12 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
         let mut rm = rho_phys.clone();
         rp[ei] += h_modal;
         rm[ei] -= h_modal;
-        let mp = eval_modal_unstructured(
-            &ws,
-            &rp,
-            stiff_ramp,
-            mass_ped,
-            false,
-            &[],
-            &fixed_dofs,
-            None,
-            2,
-            8.0,
-            1e-11,
-            500,
-        )
-        .unwrap();
-        let mm = eval_modal_unstructured(
-            &ws,
-            &rm,
-            stiff_ramp,
-            mass_ped,
-            false,
-            &[],
-            &fixed_dofs,
-            None,
-            2,
-            8.0,
-            1e-11,
-            500,
-        )
-        .unwrap();
+        let mp =
+            eval_modal_unstructured(&ws, &rp, stiff_ramp, mass_ped, false, &[], &fixed_dofs, None, 2, 8.0, 1e-11, 500)
+                .unwrap();
+        let mm =
+            eval_modal_unstructured(&ws, &rm, stiff_ramp, mass_ped, false, &[], &fixed_dofs, None, 2, 8.0, 1e-11, 500)
+                .unwrap();
         let fd_ks = (mp.ks_omega2 - mm.ks_omega2) / (2.0 * h_modal);
         let adj_ks = modal_base.d_ks_omega2_d_rho[ei];
         let rel_ks = (adj_ks - fd_ks).abs() / fd_ks.abs().max(adj_ks.abs()).max(1e-9);
@@ -517,37 +417,18 @@ fn unstructured_solid_and_thermal_adjoints_match_centered_fd() {
         let fd_0 = (mp.omega2[0] - mm.omega2[0]) / (2.0 * h_modal);
         let adj_0 = modal_base.d_omega2_d_rho[0][ei];
         let rel_0 = (adj_0 - fd_0).abs() / fd_0.abs().max(adj_0.abs()).max(1e-9);
-        assert!(
-            rel_0 < 1e-5,
-            "mode-0 adjoint mismatch at elem {ei}: adj={adj_0:.8e}, fd={fd_0:.8e}, rel={rel_0:.2e}"
-        );
+        assert!(rel_0 < 1e-5, "mode-0 adjoint mismatch at elem {ei}: adj={adj_0:.8e}, fd={fd_0:.8e}, rel={rel_0:.2e}");
     }
 
     // 4. Steady thermal conduction (compliance & KS T_max with Robin convection + nonzero Dirichlet).
-    let cond_simp = ConductivityInterpolation::Simp {
-        p: 3.0,
-        k0: 160.0,
-        k_min: 0.5,
-    };
-    let fixed_temps: Vec<(usize, f64)> = mesh
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| (p[0] <= 1e-9).then_some((i, 300.0)))
-        .collect();
+    let cond_simp = ConductivityInterpolation::Simp { p: 3.0, k0: 160.0, k_min: 0.5 };
+    let fixed_temps: Vec<(usize, f64)> =
+        mesh.nodes.iter().enumerate().filter_map(|(i, p)| (p[0] <= 1e-9).then_some((i, 300.0))).collect();
     let robin_faces: Vec<RobinFace> = mesh
         .bfaces
         .iter()
-        .filter(|bf| {
-            bf.nodes
-                .iter()
-                .all(|&nd| (mesh.nodes[nd as usize][0] - lx).abs() <= 1e-9)
-        })
-        .map(|bf| RobinFace {
-            face: bf.clone(),
-            h_w_m2_k: 45.0,
-            t_inf_k: 295.0,
-        })
+        .filter(|bf| bf.nodes.iter().all(|&nd| (mesh.nodes[nd as usize][0] - lx).abs() <= 1e-9))
+        .map(|bf| RobinFace { face: bf.clone(), h_w_m2_k: 45.0, t_inf_k: 295.0 })
         .collect();
     assert!(!robin_faces.is_empty(), "expected right-edge Robin boundary facets");
 

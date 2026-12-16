@@ -78,8 +78,15 @@ fn smc_restitution_flores() {
             let e = last(&r, name, "velocity z") / v;
             let e_ref = flores_rebound(*e0, v);
             println!("e0 = {e0}, v = {v} m/s: restitution {e:.4}, contact equation {e_ref:.4}");
-            assert!(rel(e, e_ref) < 0.01, "{name} (e0 = {e0}) at {v} m/s: rebound ratio {e:.4} vs the contact equation {e_ref:.4}");
-            assert!(e < previous[k], "{name}: the restitution must fall with the impact speed ({e:.4} at {v} m/s, {:.4} before)", previous[k]);
+            assert!(
+                rel(e, e_ref) < 0.01,
+                "{name} (e0 = {e0}) at {v} m/s: rebound ratio {e:.4} vs the contact equation {e_ref:.4}"
+            );
+            assert!(
+                e < previous[k],
+                "{name}: the restitution must fall with the impact speed ({e:.4} at {v} m/s, {:.4} before)",
+                previous[k]
+            );
             previous[k] = e;
         }
     }

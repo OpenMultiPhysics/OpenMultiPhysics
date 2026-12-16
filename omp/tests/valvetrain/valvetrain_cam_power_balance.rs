@@ -46,10 +46,7 @@ fn spring_work_is_returned_to_the_camshaft() {
         net >= 0.95 * spring_damp,
         "net cam work {net:.4} J must be at least spring viscous dissipation {spring_damp:.4} J"
     );
-    assert!(
-        net < 0.02 * abs_w,
-        "net cam work {net:.4} J exceeds 2% of absolute work {abs_w:.4} J moved"
-    );
+    assert!(net < 0.02 * abs_w, "net cam work {net:.4} J exceeds 2% of absolute work {abs_w:.4} J moved");
 
     // Conservative (zero-damping) variant: net camshaft work over complete lift cycles closes to ~0
     let mut p_cons = p.clone();
@@ -63,8 +60,5 @@ fn spring_work_is_returned_to_the_camshaft() {
     let r_cons = run(&p_cons, 0);
     let (net_c, abs_c, _) = cam_cycle_work(&r_cons);
     assert!(abs_c > 10.0, "conservative absolute cam work {abs_c:.3} J");
-    assert!(
-        net_c.abs() < 5e-3 * abs_c,
-        "conservative net cam work {net_c:.5} J vs {abs_c:.3} J moved (limit 0.5%)"
-    );
+    assert!(net_c.abs() < 5e-3 * abs_c, "conservative net cam work {net_c:.5} J vs {abs_c:.3} J moved (limit 0.5%)");
 }

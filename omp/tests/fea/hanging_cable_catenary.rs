@@ -39,9 +39,7 @@ fn hanging_cable_catenary() {
     let z_mid0 = 0.0f64;
     assert!(rel(-z_mid0, exact_sag) > 0.10, "initial sag {:.5} m too close to catenary {exact_sag:.5} m", -z_mid0);
 
-    let pts: Vec<[f64; 3]> = (0..=n_seg)
-        .map(|k| [x_start + len * k as f64 / n_seg as f64, 0.0, 0.0])
-        .collect();
+    let pts: Vec<[f64; 3]> = (0..=n_seg).map(|k| [x_start + len * k as f64 / n_seg as f64, 0.0, 0.0]).collect();
     let probes: [(&str, usize); 5] = [("p1", 10), ("q1", 15), ("mid", 30), ("q3", 45), ("p5", 50)];
     let areas: Vec<Area> = probes.iter().map(|(name, idx)| near_area(name, pts[*idx])).collect();
 

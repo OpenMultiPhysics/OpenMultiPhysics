@@ -29,9 +29,23 @@ fn check(r: &CaseResult, sign: f64) {
     assert_rel_close(by[n - 1], sign * B_SP, 1e-3, "regulated B_y");
     assert_rel_close(cur[n - 1], i_ss, 0.02, "wire current 2 pi r B_sp / mu0");
     for k in 0..n {
-        assert!((u[k] - cmd[k]).abs() < 1e-9 * (1.0 + u[k].abs()), "step {k}: controller output {} vs actuator command {}", u[k], cmd[k]);
-        assert!((cmd[k] - cur[k]).abs() < 1e-6 * (1.0 + cmd[k].abs()), "step {k}: actuator command {} vs wire current {}", cmd[k], cur[k]);
-        assert!(sign * by[k] <= B_SP * (1.0 + 0.05), "step {k}: B_y {} overshoots the set-point by more than 5%", by[k]);
+        assert!(
+            (u[k] - cmd[k]).abs() < 1e-9 * (1.0 + u[k].abs()),
+            "step {k}: controller output {} vs actuator command {}",
+            u[k],
+            cmd[k]
+        );
+        assert!(
+            (cmd[k] - cur[k]).abs() < 1e-6 * (1.0 + cmd[k].abs()),
+            "step {k}: actuator command {} vs wire current {}",
+            cmd[k],
+            cur[k]
+        );
+        assert!(
+            sign * by[k] <= B_SP * (1.0 + 0.05),
+            "step {k}: B_y {} overshoots the set-point by more than 5%",
+            by[k]
+        );
     }
 }
 

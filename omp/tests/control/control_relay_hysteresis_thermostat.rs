@@ -34,9 +34,21 @@ fn thermostat_relay_switches_at_its_thresholds_and_follows_the_first_order_limit
     for i in 1..t.len() {
         if out[i] != out[i - 1] {
             if out[i] > 0.5 {
-                assert!(err[i - 1] > on_err - margin && err[i] > on_err - margin, "switch on at t = {} with errors {} {}", t[i], err[i - 1], err[i]);
+                assert!(
+                    err[i - 1] > on_err - margin && err[i] > on_err - margin,
+                    "switch on at t = {} with errors {} {}",
+                    t[i],
+                    err[i - 1],
+                    err[i]
+                );
             } else {
-                assert!(err[i - 1] < off_err + margin && err[i] < off_err + margin, "switch off at t = {} with errors {} {}", t[i], err[i - 1], err[i]);
+                assert!(
+                    err[i - 1] < off_err + margin && err[i] < off_err + margin,
+                    "switch off at t = {} with errors {} {}",
+                    t[i],
+                    err[i - 1],
+                    err[i]
+                );
             }
             switches.push((t[i], out[i] > 0.5));
         } else if out[i] > 0.5 {
@@ -69,7 +81,8 @@ fn thermostat_relay_switches_at_its_thresholds_and_follows_the_first_order_limit
     let offs: Vec<f64> = switches.iter().filter(|s| !s.1).map(|s| s.0).collect();
     assert!(offs.len() >= 3);
     let (ta, tb) = (offs[0], offs[offs.len() - 1]);
-    let sel: Vec<f64> = t.iter().zip(&cmd).filter(|(ti, _)| **ti >= ta - 1e-9 && **ti < tb - 1e-9).map(|(_, c)| *c).collect();
+    let sel: Vec<f64> =
+        t.iter().zip(&cmd).filter(|(ti, _)| **ti >= ta - 1e-9 && **ti < tb - 1e-9).map(|(_, c)| *c).collect();
     let mean = sel.iter().sum::<f64>() / sel.len() as f64;
     assert_rel_close(mean, p_heat * t_on / (t_on + t_of), 0.015, "mean heater power over whole cycles");
 

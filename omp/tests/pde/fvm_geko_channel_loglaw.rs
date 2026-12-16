@@ -11,7 +11,7 @@
 //! of the log law at y⁺ = 50 and 100, invariance of U_b⁺ and τ_w when QCR2000 (C_CORNER) and curvature
 //! (C_CURV) are toggled in straight parallel channel flow, and log-law invariance across C_SEP.
 
-use omp::pde::fvm::mesh::{graded, graded_two_sided, growth_for_first_cell, structured_2d, V3};
+use omp::pde::fvm::mesh::{V3, graded, graded_two_sided, growth_for_first_cell, structured_2d};
 use omp::pde::fvm::turb::geko_cmix_cor;
 use omp::pde::fvm::{FlowSolver, GekoCoeffs, Init, PatchBc, Settings, Thermal, TurbOptions, Turbulence, WallTreatment};
 
@@ -22,7 +22,18 @@ fn channel(model: Turbulence, geko: GekoCoeffs) -> FlowSolver {
     let q = growth_for_first_cell(half, 1.0, y1p * nu);
     let ys = graded_two_sided(ny, 2.0, q.powi(half as i32 - 1));
     let mesh = structured_2d(&graded(4, l, 1.0), &ys, 1.0, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[0] < 1e-9 { "left".into() } else if c[0] > l - 1e-9 { "right".into() } else { "wall".into() }, &[("left".into(), "right".into(), [l, 0.0, 0.0])])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < 1e-9 {
+                    "left".into()
+                } else if c[0] > l - 1e-9 {
+                    "right".into()
+                } else {
+                    "wall".into()
+                }
+            },
+            &[("left".into(), "right".into(), [l, 0.0, 0.0])],
+        )
         .unwrap();
     let bcs = vec![PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic }];
     let set = Settings {
@@ -35,7 +46,8 @@ fn channel(model: Turbulence, geko: GekoCoeffs) -> FlowSolver {
         alpha_u: 0.9,
         ..Settings::default()
     };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [15.0, 0.0, 0.0], p: 0.0, k: 1.0, omega: 10.0, t: 0.0 }).unwrap();
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [15.0, 0.0, 0.0], p: 0.0, k: 1.0, omega: 10.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(6000, 1e-6, &mut |_, _| true);
     assert!(conv, "{model:?}: not converged after {it} iterations");
     s
@@ -76,7 +88,8 @@ fn fvm_geko_channel_loglaw() {
     assert!((tau - tau_off).abs() < 1e-3, "straight channel tau_w changed with QCR/curv: {tau} vs {tau_off}");
 
     // Equilibrium log-law invariance when C_SEP changes to 1.0 with coupled C_MIX_cor(1.0) = 0.0.
-    let s_csep1 = channel(Turbulence::Geko, GekoCoeffs { c_sep: 1.0, c_mix: geko_cmix_cor(1.0), ..GekoCoeffs::default() });
+    let s_csep1 =
+        channel(Turbulence::Geko, GekoCoeffs { c_sep: 1.0, c_mix: geko_cmix_cor(1.0), ..GekoCoeffs::default() });
     let ub_csep1 = bulk(&s_csep1);
     assert!((ub_csep1 / 17.55 - 1.0).abs() < 0.05, "C_SEP = 1.0 bulk velocity {ub_csep1}");
 }

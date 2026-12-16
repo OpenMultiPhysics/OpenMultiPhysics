@@ -28,20 +28,35 @@ fn tri(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> GpuTriangle {
 fn triangle_hits_match_barycentric_closed_form() {
     let tris = [tri([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
     let h = brute_force_triangles(&tris, [0.25, 0.25, 2.0], [0.0, 0.0, -1.0], 0.0, FAR).expect("hit");
-    assert!(rel(h.t as f64, 2.0) < TOL && (h.u - 0.25).abs() < 1e-6 && (h.v - 0.25).abs() < 1e-6 && h.prim == 0, "{h:?}");
+    assert!(
+        rel(h.t as f64, 2.0) < TOL && (h.u - 0.25).abs() < 1e-6 && (h.v - 0.25).abs() < 1e-6 && h.prim == 0,
+        "{h:?}"
+    );
 
     let d = unit3([0.25, 0.25, -1.0]);
     let h = brute_force_triangles(&tris, [0.0, 0.0, 1.0], to_f32(d), 0.0, FAR).expect("oblique hit");
     assert!(rel(h.t as f64, 1.125f64.sqrt()) < TOL && (h.u - 0.25).abs() < 1e-6 && (h.v - 0.25).abs() < 1e-6, "{h:?}");
 
-    assert!(brute_force_triangles(&tris, [0.75, 0.75, 2.0], [0.0, 0.0, -1.0], 0.0, FAR).is_none(), "x + y > 1 is outside");
-    assert!(brute_force_triangles(&tris, [0.25, 0.25, 2.0], [0.0, 0.0, -1.0], 3.0, FAR).is_none(), "t_min beyond the hit");
-    assert!(brute_force_triangles(&tris, [0.25, 0.25, 2.0], [0.0, 0.0, -1.0], 0.0, 1.5).is_none(), "t_max before the hit");
+    assert!(
+        brute_force_triangles(&tris, [0.75, 0.75, 2.0], [0.0, 0.0, -1.0], 0.0, FAR).is_none(),
+        "x + y > 1 is outside"
+    );
+    assert!(
+        brute_force_triangles(&tris, [0.25, 0.25, 2.0], [0.0, 0.0, -1.0], 3.0, FAR).is_none(),
+        "t_min beyond the hit"
+    );
+    assert!(
+        brute_force_triangles(&tris, [0.25, 0.25, 2.0], [0.0, 0.0, -1.0], 0.0, 1.5).is_none(),
+        "t_max before the hit"
+    );
     let h = brute_force_triangles(&tris, [0.25, 0.25, -2.0], [0.0, 0.0, 1.0], 0.0, FAR).expect("hit from the back");
     assert!(rel(h.t as f64, 2.0) < TOL, "{h:?}");
 
     // two parallel triangles: the nearer one wins, with its index
-    let two = [tri([0.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 1.0, -1.0]), tri([0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.0, 1.0, 0.5])];
+    let two = [
+        tri([0.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 1.0, -1.0]),
+        tri([0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.0, 1.0, 0.5]),
+    ];
     let h = brute_force_triangles(&two, [0.2, 0.2, 3.0], [0.0, 0.0, -1.0], 0.0, FAR).expect("hit");
     assert!(h.prim == 1 && rel(h.t as f64, 2.5) < TOL, "{h:?}");
 }

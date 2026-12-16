@@ -42,7 +42,10 @@ fn solid_czm_enf_arc_length_lefm() {
     mesh.append(&upper);
     let nall = mesh.nodes.len();
     let find = |range: std::ops::Range<usize>, x: f64, y: f64| -> usize {
-        range.clone().find(|&i| (mesh.nodes[i][0] - x).abs() < 1e-12 && (mesh.nodes[i][1] - y).abs() < 1e-12).expect("node")
+        range
+            .clone()
+            .find(|&i| (mesh.nodes[i][0] - x).abs() < 1e-12 && (mesh.nodes[i][1] - y).abs() < 1e-12)
+            .expect("node")
     };
     let xs = uniform(0.0, 2.0 * l, nx);
     let mut pairs = Vec::new();
@@ -64,13 +67,23 @@ fn solid_czm_enf_arc_length_lefm() {
     let fixed = vec![2 * n0, 2 * n0 + 1, 2 * n1 + 1];
     let n_load = find(nlow..nall, l, 2.0 * h);
     let solid = Solid2d::new(mesh, vec![d], b);
-    let opt = ArcLengthOptions { dlambda0: 20.0, dtau0: 2.0e-4, dtau_max: 2.0e-3, stop_crack: 0.95 * l, max_steps: 400, ..Default::default() };
+    let opt = ArcLengthOptions {
+        dlambda0: 20.0,
+        dtau0: 2.0e-4,
+        dtau_max: 2.0e-3,
+        stop_crack: 0.95 * l,
+        max_steps: 400,
+        ..Default::default()
+    };
     let res = run_arc_length(&solid, &iface, &fixed, &[(2 * n_load + 1, -1.0)], opt).unwrap();
     let steps = &res.steps;
 
     let c = |a: f64| (2.0 * l.powi(3) + 3.0 * a.powi(3)) / (8.0 * e11 * b * h.powi(3));
     let a_of_p = |p: f64| 4.0 * b / (3.0 * p) * (e11 * h.powi(3) * g2).sqrt();
-    let (ipk, pk) = steps.iter().enumerate().fold((0usize, 0.0f64), |acc, (i, s)| if s.lambda > acc.1 { (i, s.lambda) } else { acc });
+    let (ipk, pk) = steps
+        .iter()
+        .enumerate()
+        .fold((0usize, 0.0f64), |acc, (i, s)| if s.lambda > acc.1 { (i, s.lambda) } else { acc });
     let d_pk = steps[ipk].delta;
     let d_min_after = steps[ipk..].iter().map(|s| s.delta).fold(f64::MAX, f64::min);
     let mut branch = 0.0f64;

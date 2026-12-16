@@ -104,10 +104,7 @@ fn mpm_granular_column_runout_matches_lube_scaling() {
     assert!(*min_y.last().unwrap() >= -1e-4 && *max_y.last().unwrap() <= W + 1e-4, "lateral bounds violated");
 
     let com_z_end = last(&r, "Sand", "com_z");
-    assert!(
-        com_z_end < 0.08,
-        "column failed to slump: final com_z = {com_z_end:.4} m (initial 0.100 m)"
-    );
+    assert!(com_z_end < 0.08, "column failed to slump: final com_z = {com_z_end:.4} m (initial 0.100 m)");
 
     let pe0 = m_expected * G * (0.5 * H0);
     let ke_end = last(&r, "Sand", "kinetic_energy");

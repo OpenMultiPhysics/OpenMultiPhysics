@@ -12,7 +12,8 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -21,7 +22,9 @@ fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
 #[test]
 fn gps_east_offset_loop_holds_the_cart_with_critical_damping() {
     if omp::chrono::sensor_available() == 0 {
-        eprintln!("skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)");
+        eprintln!(
+            "skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)"
+        );
         return;
     }
     let p = demo_id("sens_gps_position_hold_loop");
@@ -29,7 +32,10 @@ fn gps_east_offset_loop_holds_the_cart_with_critical_damping() {
     let r_set = num_of(&p, "Error", "bias") / kk;
     let (lat0, lon0, alt0) = (num_of(&p, "GPS", "lat0"), num_of(&p, "GPS", "lon0"), num_of(&p, "GPS", "alt0"));
     let wn = (kk / m).sqrt();
-    assert!((wn - 2.0).abs() < 1e-12 && (c / (2.0 * (kk * m).sqrt()) - 1.0).abs() < 1e-12 && (r_set - 0.4).abs() < 1e-12, "example constants changed");
+    assert!(
+        (wn - 2.0).abs() < 1e-12 && (c / (2.0 * (kk * m).sqrt()) - 1.0).abs() < 1e-12 && (r_set - 0.4).abs() < 1e-12,
+        "example constants changed"
+    );
     let x_exact = |t: f64| r_set * (1.0 - (1.0 + wn * t) * (-wn * t).exp());
     let r = run(&p, 0);
     let t = r.time.clone();
@@ -51,8 +57,14 @@ fn gps_east_offset_loop_holds_the_cart_with_critical_damping() {
     assert!(fo.last().unwrap().abs() < 0.05, "final force {} N", fo.last().unwrap());
 
     // GPS readings at every sample
-    let (st, east, north, up) = (channel(&r, "GPS", "sample time"), channel(&r, "GPS", "east"), channel(&r, "GPS", "north"), channel(&r, "GPS", "up"));
-    let (lat, lon, alt) = (channel(&r, "GPS", "latitude"), channel(&r, "GPS", "longitude"), channel(&r, "GPS", "altitude"));
+    let (st, east, north, up) = (
+        channel(&r, "GPS", "sample time"),
+        channel(&r, "GPS", "east"),
+        channel(&r, "GPS", "north"),
+        channel(&r, "GPS", "up"),
+    );
+    let (lat, lon, alt) =
+        (channel(&r, "GPS", "latitude"), channel(&r, "GPS", "longitude"), channel(&r, "GPS", "altitude"));
     let mut n_samples = 0;
     for i in 0..st.len() {
         if st[i] < 0.05 {
@@ -71,7 +83,13 @@ fn gps_east_offset_loop_holds_the_cart_with_critical_damping() {
 
     // monitor gains on the other five outputs (unity gain: same values, within one hold)
     let e = t.len() - 1;
-    for (name, expected, tol) in [("LatMon", lat[lat.len() - 1], 1e-9), ("AltMon", alt0 + 1.0, 1e-6), ("NorthMon", 0.0, 1e-6), ("UpMon", 1.0, 1e-6), ("LonMon", lon[lon.len() - 1], 1e-7)] {
+    for (name, expected, tol) in [
+        ("LatMon", lat[lat.len() - 1], 1e-9),
+        ("AltMon", alt0 + 1.0, 1e-6),
+        ("NorthMon", 0.0, 1e-6),
+        ("UpMon", 1.0, 1e-6),
+        ("LonMon", lon[lon.len() - 1], 1e-7),
+    ] {
         close(channel(&r, name, "out")[e], expected, tol, name);
     }
 }

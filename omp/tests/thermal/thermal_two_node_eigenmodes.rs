@@ -38,8 +38,20 @@ fn thermal_two_node_eigenmodes() {
     let (c1, c2, g1, g12, pw, ta) = (50.0, 200.0, 1.0, 2.0, 10.0, 300.0);
     let mut b = B::new("two nodes", "");
     let q = b.add("th_heat_source", "Q", 0.0, 0.0, &[("P", f(FnSpec::Const { v: pw }))]);
-    let m1 = b.add("th_mass", "M1", 150.0, 0.0, &[("mode", ch("Mass × specific heat")), ("m", n(0.1)), ("cp", n(500.0)), ("T0", n(ta))]);
-    let k12 = b.add("th_conduction", "K12", 300.0, 0.0, &[("mode", ch("Geometry (k·A / L)")), ("k", n(100.0)), ("area", n(2e-4)), ("length", n(0.01))]);
+    let m1 = b.add(
+        "th_mass",
+        "M1",
+        150.0,
+        0.0,
+        &[("mode", ch("Mass × specific heat")), ("m", n(0.1)), ("cp", n(500.0)), ("T0", n(ta))],
+    );
+    let k12 = b.add(
+        "th_conduction",
+        "K12",
+        300.0,
+        0.0,
+        &[("mode", ch("Geometry (k·A / L)")), ("k", n(100.0)), ("area", n(2e-4)), ("length", n(0.01))],
+    );
     let m2 = b.add("th_mass", "M2", 450.0, 0.0, &[("c", n(c2)), ("T0", n(ta))]);
     let r1 = b.add("th_conduction", "R1", 150.0, 120.0, &[("mode", ch("Thermal resistance")), ("r", n(1.0 / g1))]);
     let amb = b.add("th_temperature", "Amb", 150.0, 240.0, &[("T", f(FnSpec::Const { v: ta }))]);

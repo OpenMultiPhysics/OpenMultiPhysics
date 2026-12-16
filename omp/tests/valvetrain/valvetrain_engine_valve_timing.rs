@@ -19,7 +19,13 @@
 use crate::common::*;
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).unwrap_or_else(|| panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())).2
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .unwrap_or_else(|| {
+            panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())
+        })
+        .2
 }
 
 #[test]
@@ -36,18 +42,41 @@ fn simulated_valve_lift_opens_the_cylinder_at_the_cam_angles() {
     let lash = 0.10;
     let kin_intake = rocker_ratio * 6.06 - lash;
     let kin_exhaust = rocker_ratio * 5.70 - lash;
-    assert!((max(&lift_i) - kin_intake).abs() < 0.1, "intake valve peak lift {} mm vs kinematic {kin_intake} mm", max(&lift_i));
-    assert!((max(&lift_e) - kin_exhaust).abs() < 0.1, "exhaust valve peak lift {} mm vs kinematic {kin_exhaust} mm", max(&lift_e));
+    assert!(
+        (max(&lift_i) - kin_intake).abs() < 0.1,
+        "intake valve peak lift {} mm vs kinematic {kin_intake} mm",
+        max(&lift_i)
+    );
+    assert!(
+        (max(&lift_e) - kin_exhaust).abs() < 0.1,
+        "exhaust valve peak lift {} mm vs kinematic {kin_exhaust} mm",
+        max(&lift_e)
+    );
     // the lift is only positive on the lobe: nominal 175° to 290° (intake) and 65° to 185° (exhaust) of the cam angle
     for i in 0..lift_i.len() {
         if lift_i[i] > 0.05 {
-            assert!(ang_i[i] > 175.0 && ang_i[i] < 290.0, "intake valve open ({} mm) at the cam angle {}°", lift_i[i], ang_i[i]);
+            assert!(
+                ang_i[i] > 175.0 && ang_i[i] < 290.0,
+                "intake valve open ({} mm) at the cam angle {}°",
+                lift_i[i],
+                ang_i[i]
+            );
         }
         if lift_i[i] > 8.0 {
-            assert!(ang_i[i] > 215.0 && ang_i[i] < 245.0, "intake valve at {} mm at the cam angle {}°", lift_i[i], ang_i[i]);
+            assert!(
+                ang_i[i] > 215.0 && ang_i[i] < 245.0,
+                "intake valve at {} mm at the cam angle {}°",
+                lift_i[i],
+                ang_i[i]
+            );
         }
         if lift_e[i] > 0.05 {
-            assert!(ang_e[i] > 65.0 && ang_e[i] < 185.0, "exhaust valve open ({} mm) at the cam angle {}°", lift_e[i], ang_e[i]);
+            assert!(
+                ang_e[i] > 65.0 && ang_e[i] < 185.0,
+                "exhaust valve open ({} mm) at the cam angle {}°",
+                lift_e[i],
+                ang_e[i]
+            );
         }
     }
     // the cam turns at half the crank speed: one lobe per two flywheel revolutions (3000 rpm = 50 rev/s: 40 ms per 4-stroke cycle, 0.4 s = 10 cycles)
@@ -55,8 +84,18 @@ fn simulated_valve_lift_opens_the_cylinder_at_the_cam_angles() {
     let icam_rpm = channel(&r, "IntakeCam", "speed");
     let ecam_rpm = channel(&r, "ExhaustCam", "speed");
     for i in (10..crank_rpm.len()).step_by(20) {
-        assert!((icam_rpm[i] / crank_rpm[i] - 0.5).abs() < 1e-3, "intake cam/crank speed ratio {} at t={}", icam_rpm[i] / crank_rpm[i], r.time[i]);
-        assert!((ecam_rpm[i] / crank_rpm[i] - 0.5).abs() < 1e-3, "exhaust cam/crank speed ratio {} at t={}", ecam_rpm[i] / crank_rpm[i], r.time[i]);
+        assert!(
+            (icam_rpm[i] / crank_rpm[i] - 0.5).abs() < 1e-3,
+            "intake cam/crank speed ratio {} at t={}",
+            icam_rpm[i] / crank_rpm[i],
+            r.time[i]
+        );
+        assert!(
+            (ecam_rpm[i] / crank_rpm[i] - 0.5).abs() < 1e-3,
+            "exhaust cam/crank speed ratio {} at t={}",
+            ecam_rpm[i] / crank_rpm[i],
+            r.time[i]
+        );
     }
     let nb = metric(&r, "IntakeValve", "kinematic maximum lift");
     assert!((nb - kin_intake).abs() < 0.05, "kinematic maximum lift {nb} mm vs {kin_intake} mm");
@@ -87,9 +126,15 @@ fn simulated_valve_lift_opens_the_cylinder_at_the_cam_angles() {
     assert!(rel(w_pv, w_ind) < 0.02, "channel integral ∮p dV = {w_pv} J vs metric indicated work {w_ind} J");
     // Thermodynamic efficiency and First-Law bounds (Heywood ch. 5: fuel–air Otto limit at γ_eff = 1.30)
     let eta_otto_fuel_air = 1.0 - cr.powf(1.0 - 1.30);
-    assert!(eta_i > 0.30 && eta_i < eta_otto_fuel_air, "indicated efficiency {eta_i} outside (0.30, Otto {eta_otto_fuel_air:.4})");
+    assert!(
+        eta_i > 0.30 && eta_i < eta_otto_fuel_air,
+        "indicated efficiency {eta_i} outside (0.30, Otto {eta_otto_fuel_air:.4})"
+    );
     assert!(rel(eta_i, w_ind / q_sup) < 1e-3, "efficiency {eta_i} vs W_ind/Q_sup = {}", w_ind / q_sup);
-    assert!(q_wall > 0.0 && w_ind + q_wall < q_rel, "First-Law closure violated: W_ind ({w_ind} J) + Q_wall ({q_wall} J) >= Q_rel ({q_rel} J)");
+    assert!(
+        q_wall > 0.0 && w_ind + q_wall < q_rel,
+        "First-Law closure violated: W_ind ({w_ind} J) + Q_wall ({q_wall} J) >= Q_rel ({q_rel} J)"
+    );
 
     // Regression guard (origin: baseline run of `vt_engine_cylinder` coupled 0D+1D gas exchange + valvetrain,
     // stoichiometric 0.5 L CR 10 CH4–air SI engine at 3000 rpm WOT with 50° Wiebe burn and Woschni heat transfer;

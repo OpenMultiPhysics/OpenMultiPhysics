@@ -9,8 +9,20 @@ fn frequency_response_sdof() {
     let (m, k, c, f0, eta) = (2.0f64, 8000.0f64, 6.0f64, 5.0f64, 0.02f64);
     let mut bld = B::new("sdof", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 200.0, 0.0, &[("mass", n(m)), ("inertia", v3(0.01, 0.01, 0.01)), ("pos", v3(0.0, 0.0, -0.5))]);
-    let sp = bld.add("tsda", "Spring", 100.0, 0.0, &[("pa", v3(0.0, 0.0, -0.5)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(c)), ("l0", n(0.5))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        200.0,
+        0.0,
+        &[("mass", n(m)), ("inertia", v3(0.01, 0.01, 0.01)), ("pos", v3(0.0, 0.0, -0.5))],
+    );
+    let sp = bld.add(
+        "tsda",
+        "Spring",
+        100.0,
+        0.0,
+        &[("pa", v3(0.0, 0.0, -0.5)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(c)), ("l0", n(0.5))],
+    );
     bld.con(sp, "A", mass, "frame");
     bld.con(sp, "B", gnd, "frame");
     let pr = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
@@ -26,7 +38,12 @@ fn frequency_response_sdof() {
     p.study.n_freq = 59;
     p.study.loss_factor = eta;
     let r = run(&p, 0);
-    let spec = |name: &str| r.spectra.iter().find(|s| s.comp == "Mass" && s.name == name).unwrap_or_else(|| panic!("{name}: {:?}", r.spectra.iter().map(|s| &s.name).collect::<Vec<_>>()));
+    let spec = |name: &str| {
+        r.spectra
+            .iter()
+            .find(|s| s.comp == "Mass" && s.name == name)
+            .unwrap_or_else(|| panic!("{name}: {:?}", r.spectra.iter().map(|s| &s.name).collect::<Vec<_>>()))
+    };
     let amp = spec("position z amplitude");
     let ph = spec("position z phase");
     let acc = spec("acceleration z amplitude");
@@ -41,5 +58,9 @@ fn frequency_response_sdof() {
     }
     // one operating deflection shape at the resonance f_n = √(k/m)/(2π) ≈ 10.07 Hz
     let fn_exact = (k / m).sqrt() / (2.0 * std::f64::consts::PI);
-    assert!(!r.modes.is_empty() && (r.modes[0].freq - fn_exact).abs() < 0.6, "{:?} vs f_n = {fn_exact:.3} Hz", r.modes.iter().map(|m| m.freq).collect::<Vec<_>>());
+    assert!(
+        !r.modes.is_empty() && (r.modes[0].freq - fn_exact).abs() < 0.6,
+        "{:?} vs f_n = {fn_exact:.3} Hz",
+        r.modes.iter().map(|m| m.freq).collect::<Vec<_>>()
+    );
 }

@@ -36,7 +36,13 @@ fn locked_rotor(t_ref: f64) -> Project {
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
     // 10⁶ kg·m²: the rotor stays at rest (30 N·m turn it by 5·10⁻⁶ rad/s in 12 ms)
     let m = b.add("el_pmsm", "Motor", 400.0, 0.0, &[("j", n(1e6)), ("b", n(0.0))]);
-    let foc = b.add("el_foc", "FOC", 300.0, -100.0, &[("mode", ch("Torque")), ("ref", f(FnSpec::Const { v: t_ref })), ("alpha_c", n(400.0)), ("i_max", n(12.0))]);
+    let foc = b.add(
+        "el_foc",
+        "FOC",
+        300.0,
+        -100.0,
+        &[("mode", ch("Torque")), ("ref", f(FnSpec::Const { v: t_ref })), ("alpha_c", n(400.0)), ("i_max", n(12.0))],
+    );
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
@@ -86,20 +92,32 @@ fn foc_locked_rotor_torque_steps() {
         let r = run(&locked_rotor(t_ref), 0);
         let iq = channel(&r, "Motor", "iq");
         let (idr, iqr) = (last(&r, "FOC", "id reference"), last(&r, "FOC", "iq reference"));
-        let at = |t: f64| iq[r.time.iter().position(|x| (*x - t).abs() < 1e-7).unwrap_or_else(|| panic!("no sample at {t}"))];
+        let at = |t: f64| {
+            iq[r.time.iter().position(|x| (*x - t).abs() < 1e-7).unwrap_or_else(|| panic!("no sample at {t}"))]
+        };
         let (e3, e10) = ((at(0.003) / iqr - 1.0).abs(), (at(0.010) / iqr - 1.0).abs());
         let model = reference_iq(idr, iqr, 120);
-        let worst = r.time.iter().zip(&iq).map(|(t, i)| (i - model[(t / 1e-4).round() as usize]).abs()).fold(0.0, f64::max);
+        let worst =
+            r.time.iter().zip(&iq).map(|(t, i)| (i - model[(t / 1e-4).round() as usize]).abs()).fold(0.0, f64::max);
         let cl = channel(&r, "FOC", "current limited").iter().cloned().fold(0.0, f64::max);
-        println!("{t_ref} N·m: i_ref ({idr:.5}, {iqr:.5}) A, error {:.4} % at 3 ms, {:.5} % at 10 ms, largest deviation from the sampled-data model {worst:.2e} A, current limited {cl}", 100.0 * e3, 100.0 * e10);
+        println!(
+            "{t_ref} N·m: i_ref ({idr:.5}, {iqr:.5}) A, error {:.4} % at 3 ms, {:.5} % at 10 ms, largest deviation from the sampled-data model {worst:.2e} A, current limited {cl}",
+            100.0 * e3,
+            100.0 * e10
+        );
         // first sample from which the q current stays within 0.5 % of its reference (engine and exact loop)
-        let settle = |y: &[f64]| (0..y.len()).find(|k| y[*k..].iter().all(|v| (v / iqr - 1.0).abs() < 5e-3)).unwrap_or(y.len());
+        let settle =
+            |y: &[f64]| (0..y.len()).find(|k| y[*k..].iter().all(|v| (v / iqr - 1.0).abs() < 5e-3)).unwrap_or(y.len());
         let (k_eng, k_mod) = (settle(&iq), settle(&model[..iq.len().min(model.len())]));
         let vmax = 0.95 * 540.0 / 3f64.sqrt();
         let t_min = (0.036 * idr).hypot(0.051 * iqr) / vmax;
         println!("   within 0.5 % from sample {k_eng} (exact loop {k_mod}), volt-second bound {:.3} ms", 1e3 * t_min);
         assert!(k_eng.abs_diff(k_mod) <= 1, "{t_ref} N·m: settles at sample {k_eng}, the exact loop at {k_mod}");
-        assert!(k_eng as f64 * 1e-4 >= t_min - 1e-4, "{t_ref} N·m: within 0.5 % at {} s, before the volt-second bound {t_min} s", k_eng as f64 * 1e-4);
+        assert!(
+            k_eng as f64 * 1e-4 >= t_min - 1e-4,
+            "{t_ref} N·m: within 0.5 % at {} s, before the volt-second bound {t_min} s",
+            k_eng as f64 * 1e-4
+        );
         if t_ref <= 30.0 {
             assert!(e3 < 5e-3, "{t_ref} N·m: |iq/iq_ref − 1| = {e3} at 3 ms");
         } else {
@@ -115,13 +133,28 @@ fn foc_locked_rotor_torque_steps() {
             let iq_mtpa = (imax * imax - id_mtpa * id_mtpa).sqrt();
             let t_mtpa = 1.5 * pp * (psif * iq_mtpa + dl * id_mtpa * iq_mtpa);
             assert!((idr.hypot(iqr) - imax).abs() < 1e-6, "reference amplitude {} A", idr.hypot(iqr));
-            assert!((idr - id_mtpa).abs() < 1e-3 && (iqr - iq_mtpa).abs() < 1e-3, "MTPA point at 12 A: ({idr}, {iqr}) vs ({id_mtpa:.4}, {iq_mtpa:.4})");
+            assert!(
+                (idr - id_mtpa).abs() < 1e-3 && (iqr - iq_mtpa).abs() < 1e-3,
+                "MTPA point at 12 A: ({idr}, {iqr}) vs ({id_mtpa:.4}, {iq_mtpa:.4})"
+            );
             assert!(cl == 1.0, "current limited flag {cl}");
-            assert!((last(&r, "FOC", "realizable torque") - t_mtpa).abs() < 0.01, "realizable torque {} vs MTPA {t_mtpa:.4}", last(&r, "FOC", "realizable torque"));
-            assert!((last(&r, "Motor", "electromagnetic torque") - t_mtpa).abs() < 0.01, "torque {} vs MTPA {t_mtpa:.4}", last(&r, "Motor", "electromagnetic torque"));
+            assert!(
+                (last(&r, "FOC", "realizable torque") - t_mtpa).abs() < 0.01,
+                "realizable torque {} vs MTPA {t_mtpa:.4}",
+                last(&r, "FOC", "realizable torque")
+            );
+            assert!(
+                (last(&r, "Motor", "electromagnetic torque") - t_mtpa).abs() < 0.01,
+                "torque {} vs MTPA {t_mtpa:.4}",
+                last(&r, "Motor", "electromagnetic torque")
+            );
         } else {
             assert!(cl == 0.0, "{t_ref} N·m is within the current limit, flag {cl}");
-            assert!(rel(last(&r, "Motor", "electromagnetic torque"), t_ref) < 5e-4, "torque {} vs {t_ref}", last(&r, "Motor", "electromagnetic torque"));
+            assert!(
+                rel(last(&r, "Motor", "electromagnetic torque"), t_ref) < 5e-4,
+                "torque {} vs {t_ref}",
+                last(&r, "Motor", "electromagnetic torque")
+            );
         }
     }
 }

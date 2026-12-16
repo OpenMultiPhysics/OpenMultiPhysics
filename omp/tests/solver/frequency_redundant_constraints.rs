@@ -14,14 +14,42 @@ const W: f64 = 0.2;
 
 fn bar(size: f64, twice: bool) -> Project {
     let mut bld = B::new("bar", "");
-    let blk = bld.add("fe_solid", "Bar", 300.0, 160.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(size)), ("min_size", n(size)), ("E", n(2e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("beta", n(0.0)), ("gravity", b(false))]);
-    bld.set_fe(blk, solid_box([0.0; 3], [L, W, W], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("y0", [0.0; 3], [0.0, 1.0, 0.0]), plane_area("z0", [0.0; 3], [0.0, 0.0, 1.0]), plane_area("x1", [L, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let blk = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        160.0,
+        &[
+            ("element", ch("Tetra 4 (corotational)")),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("E", n(2e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("beta", n(0.0)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        blk,
+        solid_box(
+            [0.0; 3],
+            [L, W, W],
+            vec![
+                plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("y0", [0.0; 3], [0.0, 1.0, 0.0]),
+                plane_area("z0", [0.0; 3], [0.0, 0.0, 1.0]),
+                plane_area("x1", [L, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ],
+        ),
+    );
     let mut list = vec![("x0", "cx", "Roller x0"), ("y0", "cy", "Roller y0"), ("z0", "cz", "Roller z0")];
     if twice {
         list.extend([("x0", "cx", "Roller x0 again"), ("y0", "cy", "Roller y0 again")]);
     }
     for (k, (area, mask, name)) in list.into_iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(*c == mask))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(*c == mask))).collect();
         let s = bld.add("fixed_support", name, 100.0, 80.0 + 80.0 * k as f32, &prm);
         bld.con(s, "to", blk, area);
     }
@@ -45,7 +73,11 @@ fn frequency_redundant_constraints() {
         p.study.n_freq = 60;
         p.study.loss_factor = 0.02;
         let r = run(&p, 0);
-        r.spectra.iter().find(|s| s.comp == "Bar" && s.name == "x1 mean displacement x amplitude").expect("end displacement spectrum").clone()
+        r.spectra
+            .iter()
+            .find(|s| s.comp == "Bar" && s.name == "x1 mean displacement x amplitude")
+            .expect("end displacement spectrum")
+            .clone()
     };
     let (a, b2) = (response(false), response(true));
     assert_eq!(a.data.len(), b2.data.len());

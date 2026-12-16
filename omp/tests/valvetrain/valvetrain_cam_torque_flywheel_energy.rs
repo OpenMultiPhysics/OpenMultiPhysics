@@ -18,7 +18,13 @@ fn camshaft_kinetic_energy_loss_is_the_cam_work() {
     let (j, w0) = (0.5, 600.0 * std::f64::consts::PI / 30.0);
     let k = 5e5;
     let mut b = B::new("camshaft flywheel", "");
-    let shaft = b.add("shaft", "Camshaft", 0.0, 300.0, &[("inertia", n(j)), ("speed0", n(w0)), ("angle0", n(std::f64::consts::FRAC_PI_2))]);
+    let shaft = b.add(
+        "shaft",
+        "Camshaft",
+        0.0,
+        300.0,
+        &[("inertia", n(j)), ("speed0", n(w0)), ("angle0", n(std::f64::consts::FRAC_PI_2))],
+    );
     let cam = b.add(
         "vt_cam",
         "Cam",
@@ -38,10 +44,58 @@ fn camshaft_kinetic_energy_loss_is_the_cam_work() {
             ("ratio", n(1.0)),
         ],
     );
-    let lifter = b.add("vt_tappet", "Lifter", 200.0, 0.0, &[("mass", n(75.0)), ("k_in", n(k)), ("zeta", n(0.05)), ("lash", n(0.0)), ("return_force", n(0.0)), ("face", ch("Roller")), ("r_roller", n(11.0))]);
-    let rocker = b.add("vt_rocker", "Rocker", 400.0, 0.0, &[("l_in", n(25.0)), ("l_out", n(40.0)), ("inertia", n(77.0)), ("k_in", n(k)), ("k_arm", n(k)), ("zeta", n(0.02)), ("lash", n(0.0)), ("return_force", n(0.0))]);
-    let valve = b.add("vt_valve", "Valve", 600.0, 0.0, &[("mass", n(113.0)), ("k_tip", n(k)), ("zeta", n(0.05)), ("tip_lash", n(0.0)), ("k_seat", n(5.0e5)), ("seat_zeta", n(0.4))]);
-    let spring = b.add("vt_spring", "Spring", 600.0, 200.0, &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))]);
+    let lifter = b.add(
+        "vt_tappet",
+        "Lifter",
+        200.0,
+        0.0,
+        &[
+            ("mass", n(75.0)),
+            ("k_in", n(k)),
+            ("zeta", n(0.05)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+            ("face", ch("Roller")),
+            ("r_roller", n(11.0)),
+        ],
+    );
+    let rocker = b.add(
+        "vt_rocker",
+        "Rocker",
+        400.0,
+        0.0,
+        &[
+            ("l_in", n(25.0)),
+            ("l_out", n(40.0)),
+            ("inertia", n(77.0)),
+            ("k_in", n(k)),
+            ("k_arm", n(k)),
+            ("zeta", n(0.02)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+        ],
+    );
+    let valve = b.add(
+        "vt_valve",
+        "Valve",
+        600.0,
+        0.0,
+        &[
+            ("mass", n(113.0)),
+            ("k_tip", n(k)),
+            ("zeta", n(0.05)),
+            ("tip_lash", n(0.0)),
+            ("k_seat", n(5.0e5)),
+            ("seat_zeta", n(0.4)),
+        ],
+    );
+    let spring = b.add(
+        "vt_spring",
+        "Spring",
+        600.0,
+        200.0,
+        &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))],
+    );
     b.con(cam, "shaft", shaft, "shaft");
     b.con(cam, "follower", lifter, "in");
     b.con(lifter, "out", rocker, "in");
@@ -62,6 +116,11 @@ fn camshaft_kinetic_energy_loss_is_the_cam_work() {
     let mut work = 0.0;
     for i in 1..w.len() {
         work += 0.5 * (tq[i - 1] * w[i - 1] + tq[i] * w[i]) * (r.time[i] - r.time[i - 1]);
-        assert!((lost[i] - work).abs() < 0.03 * e_max, "t = {}: kinetic energy lost {} J vs ∫T·ω dt {work} J", r.time[i], lost[i]);
+        assert!(
+            (lost[i] - work).abs() < 0.03 * e_max,
+            "t = {}: kinetic energy lost {} J vs ∫T·ω dt {work} J",
+            r.time[i],
+            lost[i]
+        );
     }
 }

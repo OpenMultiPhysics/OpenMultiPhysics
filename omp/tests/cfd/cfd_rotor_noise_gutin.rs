@@ -24,7 +24,11 @@ fn rotor_noise_matches_gutin() {
     // Gutin, 1 m, 100° from the thrust axis, loads at 0.8 R
     let g = omp::cfd::acoustic::gutin(2, w, 0.127, t, q, 1.0, 100f64.to_radians(), 343.0, 2);
     let gutin1 = last(&r, "Prop", "SPL BPF1 Gutin (far field, free)");
-    assert!((gutin1 - omp::cfd::acoustic::spl(g[0])).abs() < 0.05, "Gutin channel {gutin1} dB vs {} dB", omp::cfd::acoustic::spl(g[0]));
+    assert!(
+        (gutin1 - omp::cfd::acoustic::spl(g[0])).abs() < 0.05,
+        "Gutin channel {gutin1} dB vs {} dB",
+        omp::cfd::acoustic::spl(g[0])
+    );
     // T = 2.8 N, Q = 0.032 N·m give 57.6 dB
     assert!((55.0..60.0).contains(&gutin1), "Gutin BPF1 {gutin1} dB");
     let bpf1 = last(&r, "Prop", "SPL BPF1");

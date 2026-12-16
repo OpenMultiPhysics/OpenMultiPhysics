@@ -47,7 +47,13 @@ fn duct_fill_through_the_injector_slot_follows_the_choked_rate_and_first_law() {
             ("comp", ch("Air (Gas Setup oxidizer)")),
         ],
     );
-    let plenum = b.add("gas_ambient", "Plenum", 200.0, 200.0, &[("p", f(FnSpec::Const { v: P_FEED })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let plenum = b.add(
+        "gas_ambient",
+        "Plenum",
+        200.0,
+        200.0,
+        &[("p", f(FnSpec::Const { v: P_FEED })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text(String::new()))]);
     b.con(duct, "feed", plenum, "node");
     let s = &mut b.p.study;
@@ -61,7 +67,8 @@ fn duct_fill_through_the_injector_slot_follows_the_choked_rate_and_first_law() {
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let g = air.gamma(T0);
-    let md = CD * INJ * L * P_FEED / (air.r * T0).sqrt() * g.sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
+    let md =
+        CD * INJ * L * P_FEED / (air.r * T0).sqrt() * g.sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
     let vol = AREA * L;
     let m0 = P0 * vol / (air.r * T0);
 
@@ -74,7 +81,8 @@ fn duct_fill_through_the_injector_slot_follows_the_choked_rate_and_first_law() {
     // closed-volume first law at three times
     let (pm, ta) = (channel(&r, "Duct", "pressure mid"), channel(&r, "Duct", "temperature a"));
     for t_chk in [0.01, 0.02, 0.03] {
-        let j = r.time.iter().position(|t| (*t - t_chk).abs() < 1e-9).unwrap_or_else(|| panic!("no sample at {t_chk} s"));
+        let j =
+            r.time.iter().position(|t| (*t - t_chk).abs() < 1e-9).unwrap_or_else(|| panic!("no sample at {t_chk} s"));
         let m = m0 + md * t_chk;
         let u = m0 * air.e(T0) + md * t_chk * air.h(T0);
         let t_ref = air.t_from_e(u / m, 330.0);

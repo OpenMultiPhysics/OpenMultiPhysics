@@ -23,16 +23,9 @@ fn probe_pair_hydrostatic_decision() {
     // probe 0.11 m below its reference
     let dr = [0.0, -0.11, 0.0];
     let dp = probe_dp_hydro(rho, g, dr, false);
-    assert!(
-        (dp - rho * 9.81 * 0.11).abs() < 1e-9,
-        "lattice without weight: added part {dp} Pa"
-    );
+    assert!((dp - rho * 9.81 * 0.11).abs() < 1e-9, "lattice without weight: added part {dp} Pa");
     assert!(dp > 0.0, "the lower probe sees the higher pressure");
-    assert_eq!(
-        probe_dp_hydro(rho, g, dr, true),
-        0.0,
-        "lattice with weight: nothing added"
-    );
+    assert_eq!(probe_dp_hydro(rho, g, dr, true), 0.0, "lattice with weight: nothing added");
     // horizontal pair: no hydrostatic part either way
     assert_eq!(probe_dp_hydro(rho, g, [0.2, 0.0, 0.0], false), 0.0);
 }
@@ -71,29 +64,16 @@ fn probe_pair_free_surface_counts_hydrostatics_once() {
         "Water",
         0.0,
         120.0,
-        &[
-            ("source", ch("Box / rectangle")),
-            ("center", v3(0.0, -0.075, 0.0)),
-            ("size", v3(0.24, 0.17, 1.0)),
-        ],
+        &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.075, 0.0)), ("size", v3(0.24, 0.17, 1.0))],
     );
     let p_bot = bld.add(
         "cfd_probe",
         "Bottom",
         150.0,
         0.0,
-        &[
-            ("pos", v3(0.0, -0.135, 0.0)),
-            ("ref_probe", Value::Text("Top".into())),
-        ],
+        &[("pos", v3(0.0, -0.135, 0.0)), ("ref_probe", Value::Text("Top".into()))],
     );
-    let p_top = bld.add(
-        "cfd_probe",
-        "Top",
-        150.0,
-        -80.0,
-        &[("pos", v3(0.0, -0.025, 0.0))],
-    );
+    let p_top = bld.add("cfd_probe", "Top", 150.0, -80.0, &[("pos", v3(0.0, -0.025, 0.0))]);
     bld.con(liq, "domain", dom, "objects");
     bld.con(p_bot, "domain", dom, "objects");
     bld.con(p_top, "domain", dom, "objects");

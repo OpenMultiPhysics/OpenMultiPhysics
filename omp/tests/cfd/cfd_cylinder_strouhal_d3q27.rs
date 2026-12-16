@@ -39,10 +39,7 @@ fn cylinder_strouhal_d3q27() {
     );
     bld.set_geom(dom, box_asset("Tunnel", [0.0; 3], [0.384, 0.256, 0.008], [0.0; 3]));
     let cyl = bld.add("cfd_body", "Cylinder", 100.0, 0.0, &[("source", ch("Geometry asset"))]);
-    bld.set_geom(
-        cyl,
-        cyl_asset("Cylinder", [-0.096, 0.0016, -0.004], [-0.096, 0.0016, 0.004], 0.5 * d),
-    );
+    bld.set_geom(cyl, cyl_asset("Cylinder", [-0.096, 0.0016, -0.004], [-0.096, 0.0016, 0.004], 0.5 * d));
     bld.con(cyl, "domain", dom, "objects");
 
     let mut p = bld.p;
@@ -57,15 +54,9 @@ fn cylinder_strouhal_d3q27() {
     let n0 = r.time.iter().position(|t| *t >= 5.0).unwrap();
     let per = period(&r.time[n0..], &lift[n0..], r.time[n0]);
     let st = d / (per * u_inf);
-    assert!(
-        (0.155..0.180).contains(&st),
-        "D3Q27 cylinder Strouhal number St = {st:.4} outside [0.155, 0.180]"
-    );
+    assert!((0.155..0.180).contains(&st), "D3Q27 cylinder Strouhal number St = {st:.4} outside [0.155, 0.180]");
 
     let cd = channel(&r, "Cylinder", "drag coefficient C_d");
     let cd_mean = cd[n0..].iter().sum::<f64>() / (cd.len() - n0) as f64;
-    assert!(
-        (1.30..1.58).contains(&cd_mean),
-        "D3Q27 cylinder mean C_d = {cd_mean:.4} outside [1.30, 1.58]"
-    );
+    assert!((1.30..1.58).contains(&cd_mean), "D3Q27 cylinder mean C_d = {cd_mean:.4} outside [1.30, 1.58]");
 }

@@ -14,7 +14,9 @@ fn solid_component_plate_hole_submodel() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_plate_hole_submodel").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Plate" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Plate" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let (eg, es) = (m("K_t deviation from Heywood (global)"), m("K_t deviation from Heywood (submodel)"));
     println!("K_t global {:.4} ({eg:+.4}), submodel {:.4} ({es:+.4})", m("K_t (global)"), m("K_t (submodel)"));
     assert!(eg.abs() < 0.06 && es.abs() < 0.025 && es.abs() < eg.abs());

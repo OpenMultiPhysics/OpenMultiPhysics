@@ -20,7 +20,11 @@ fn thermal_fe_plate_resistor_heating() {
     let q_conv = last(&r, "AirCooling", "heat flow");
     let q_rad = last(&r, "Radiation", "heat flow");
     assert!(q_conv > 0.0 && q_rad > 0.0, "conv {q_conv} W, rad {q_rad} W");
-    assert!(rel(q_conv + q_rad, pw) < 0.02, "Q_conv ({q_conv}) + Q_rad ({q_rad}) = {} W vs P_resistor {pw} W", q_conv + q_rad);
+    assert!(
+        rel(q_conv + q_rad, pw) < 0.02,
+        "Q_conv ({q_conv}) + Q_rad ({q_rad}) = {} W vs P_resistor {pw} W",
+        q_conv + q_rad
+    );
     // the plate heats up and loses heat from its top face by convection and radiation
     let top = last(&r, "AirCooling", "surface temperature");
     assert!(top > 293.15 + 15.0, "top {top} K");

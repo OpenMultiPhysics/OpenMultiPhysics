@@ -14,13 +14,35 @@ const P: f64 = 100.0;
 
 fn column(pinned: bool) -> Project {
     let mut bld = B::new("Euler column", "");
-    let col = bld.add("fe_line", "Column", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(L / 10.0)), ("min_size", n(L / 10.0)), ("wy", n(WY)), ("wz", n(WZ)), ("E", n(E)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let col = bld.add(
+        "fe_line",
+        "Column",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(L / 10.0)),
+            ("min_size", n(L / 10.0)),
+            ("wy", n(WY)),
+            ("wz", n(WZ)),
+            ("E", n(E)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(col, line(vec![[0.0; 3], [L, 0.0, 0.0]], vec![]));
     if pinned {
         // pin at A (torsion held), roller along x at B
         let pin = bld.add("fixed_support", "Pin", 100.0, 100.0, &[("cry", b(false)), ("crz", b(false))]);
         bld.con(pin, "to", col, "end A");
-        let roller = bld.add("fixed_support", "Roller", 100.0, 200.0, &[("cx", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
+        let roller = bld.add(
+            "fixed_support",
+            "Roller",
+            100.0,
+            200.0,
+            &[("cx", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))],
+        );
         bld.con(roller, "to", col, "end B");
     } else {
         bld.fix(col, "end A", 100.0, 100.0);

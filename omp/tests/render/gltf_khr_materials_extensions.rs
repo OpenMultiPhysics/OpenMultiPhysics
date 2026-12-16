@@ -93,7 +93,11 @@ fn checks_of_views_and_accessors(j: &Json, bin: &[u8]) {
             other => panic!("accessor {i}: type {other}"),
         };
         assert!(matches!(a["componentType"].as_u64(), Some(5126 | 5125)), "accessor {i}: component type");
-        assert_eq!(a["count"].as_u64().unwrap() as usize * n * 4, v["byteLength"].as_u64().unwrap() as usize, "accessor {i}: count x element size vs its view");
+        assert_eq!(
+            a["count"].as_u64().unwrap() as usize * n * 4,
+            v["byteLength"].as_u64().unwrap() as usize,
+            "accessor {i}: count x element size vs its view"
+        );
     }
 }
 
@@ -105,7 +109,8 @@ fn floats(j: &Json, bin: &[u8], acc: u64) -> Vec<f32> {
 }
 
 fn ext_names(m: &Json) -> Vec<String> {
-    let mut k: Vec<String> = m.get("extensions").and_then(|e| e.as_object()).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    let mut k: Vec<String> =
+        m.get("extensions").and_then(|e| e.as_object()).map(|o| o.keys().cloned().collect()).unwrap_or_default();
     k.sort();
     k
 }
@@ -113,7 +118,11 @@ fn ext_names(m: &Json) -> Vec<String> {
 #[test]
 fn glb_declares_only_the_khr_material_extensions_it_uses() {
     // ---- a default material uses none of them
-    let plain = GlbScene { name: "plain".into(), meshes: vec![quad("plain", false, GlbMaterial::default())], ..Default::default() };
+    let plain = GlbScene {
+        name: "plain".into(),
+        meshes: vec![quad("plain", false, GlbMaterial::default())],
+        ..Default::default()
+    };
     let glb = write_glb(&plain).expect("write plain");
     let (j, bin) = container(&glb);
     checks_of_views_and_accessors(&j, &bin);
@@ -121,7 +130,10 @@ fn glb_declares_only_the_khr_material_extensions_it_uses() {
         assert!(j.get(key).is_none(), "a default material must not produce '{key}': {}", j[key]);
     }
     let m0 = &j["materials"][0];
-    assert!(m0.get("extensions").is_none() && m0.get("emissiveFactor").is_none() && m0.get("alphaMode").is_none(), "{m0}");
+    assert!(
+        m0.get("extensions").is_none() && m0.get("emissiveFactor").is_none() && m0.get("alphaMode").is_none(),
+        "{m0}"
+    );
 
     // ---- five materials: default, clear, lamp, textured with UVs, blended
     let albedo = image_of("albedo.png", 1);
@@ -136,11 +148,21 @@ fn glb_declares_only_the_khr_material_extensions_it_uses() {
         uv_scale: 0.1,
         ..mat("lamp")
     };
-    let painted = GlbMaterial { emissive_strength: 7.0, textures: GlbTextures { base_color: Some(albedo.clone()), normal: Some(normal.clone()), ..Default::default() }, ..mat("painted") };
+    let painted = GlbMaterial {
+        emissive_strength: 7.0,
+        textures: GlbTextures { base_color: Some(albedo.clone()), normal: Some(normal.clone()), ..Default::default() },
+        ..mat("painted")
+    };
     let blended = GlbMaterial { alpha_blend: true, ..mat("blended") };
     let scene = GlbScene {
         name: "materials".into(),
-        meshes: vec![quad("plain", false, mat("plain")), quad("glass", false, glass), quad("lamp", false, lamp), quad("painted", true, painted), quad("blended", false, blended)],
+        meshes: vec![
+            quad("plain", false, mat("plain")),
+            quad("glass", false, glass),
+            quad("lamp", false, lamp),
+            quad("painted", true, painted),
+            quad("blended", false, blended),
+        ],
         ..Default::default()
     };
     let glb = write_glb(&scene).expect("write");
@@ -149,19 +171,29 @@ fn glb_declares_only_the_khr_material_extensions_it_uses() {
 
     let mut used: Vec<String> = arr(&j["extensionsUsed"]).iter().map(|v| v.as_str().unwrap().to_string()).collect();
     used.sort();
-    assert_eq!(used, ["KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_transmission"], "extensionsUsed (sorted, without duplicates)");
+    assert_eq!(
+        used,
+        ["KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_transmission"],
+        "extensionsUsed (sorted, without duplicates)"
+    );
 
     let mats = arr(&j["materials"]);
     assert_eq!(mats.len(), 5);
     assert!(ext_names(&mats[0]).is_empty(), "plain: {}", mats[0]);
     // clear: transmission only (index 1.5 is the default; the blend of a transmissive material is dropped)
     assert_eq!(ext_names(&mats[1]), ["KHR_materials_transmission"], "glass: {}", mats[1]);
-    assert!((mats[1]["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+    assert!(
+        (mats[1]["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap() - 0.8).abs()
+            < 1e-6
+    );
     assert!(mats[1].get("alphaMode").is_none(), "a transmissive material must not also be alpha blended: {}", mats[1]);
     // lamp: index 1.33, strength 4 with the emitted color
     assert_eq!(ext_names(&mats[2]), ["KHR_materials_emissive_strength", "KHR_materials_ior"], "lamp: {}", mats[2]);
     assert!((mats[2]["extensions"]["KHR_materials_ior"]["ior"].as_f64().unwrap() - 1.33).abs() < 1e-6);
-    assert!((mats[2]["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap() - 4.0).abs() < 1e-6);
+    assert!(
+        (mats[2]["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap() - 4.0).abs()
+            < 1e-6
+    );
     let ef: Vec<f64> = arr(&mats[2]["emissiveFactor"]).iter().map(|v| v.as_f64().unwrap()).collect();
     assert_eq!(ef, [1.0, 0.5, 0.0], "emissiveFactor");
     // painted: a strength on a black emission is not written
@@ -182,7 +214,9 @@ fn glb_declares_only_the_khr_material_extensions_it_uses() {
         assert!(v.get("target").is_none(), "an image view has no target");
     }
     for t in textures {
-        assert!((t["source"].as_u64().unwrap() as usize) < images.len() && (t["sampler"].as_u64().unwrap() as usize) < 1);
+        assert!(
+            (t["source"].as_u64().unwrap() as usize) < images.len() && (t["sampler"].as_u64().unwrap() as usize) < 1
+        );
     }
     let tex_of = |m: &Json, path: &[&str]| -> usize {
         let mut v = m;
@@ -202,8 +236,15 @@ fn glb_declares_only_the_khr_material_extensions_it_uses() {
     // ---- positions: min and max are the extremes of the vertices
     for (m, mesh) in arr(&j["meshes"]).iter().enumerate() {
         let a = &j["accessors"][mesh["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize];
-        let (lo, hi): (Vec<f64>, Vec<f64>) = (arr(&a["min"]).iter().map(|v| v.as_f64().unwrap()).collect(), arr(&a["max"]).iter().map(|v| v.as_f64().unwrap()).collect());
-        assert_eq!((lo, hi), (vec![0.0, 0.0, 0.0], vec![0.2f32 as f64, 0.2f32 as f64, 0.0]), "mesh {m}: POSITION bounds");
+        let (lo, hi): (Vec<f64>, Vec<f64>) = (
+            arr(&a["min"]).iter().map(|v| v.as_f64().unwrap()).collect(),
+            arr(&a["max"]).iter().map(|v| v.as_f64().unwrap()).collect(),
+        );
+        assert_eq!(
+            (lo, hi),
+            (vec![0.0, 0.0, 0.0], vec![0.2f32 as f64, 0.2f32 as f64, 0.0]),
+            "mesh {m}: POSITION bounds"
+        );
     }
 
     // ---- texture coordinates: projected for the textured quad without UVs, the given ones where there are UVs
@@ -214,9 +255,17 @@ fn glb_declares_only_the_khr_material_extensions_it_uses() {
     for k in 0..4 {
         let (x, y) = (lamp_pos[3 * k], lamp_pos[3 * k + 1]);
         let (u, v) = (lamp_uv[2 * k], lamp_uv[2 * k + 1]);
-        assert!((u - x / 0.1).abs() < 1e-5 && (v - y / 0.1).abs() < 1e-5, "vertex {k} at ({x}, {y}) got the coordinates ({u}, {v}), expected ({}, {})", x / 0.1, y / 0.1);
+        assert!(
+            (u - x / 0.1).abs() < 1e-5 && (v - y / 0.1).abs() < 1e-5,
+            "vertex {k} at ({x}, {y}) got the coordinates ({u}, {v}), expected ({}, {})",
+            x / 0.1,
+            y / 0.1
+        );
     }
     let painted_uv = floats(&j, &bin, attrs(3)["TEXCOORD_0"].as_u64().unwrap());
     assert_eq!(painted_uv, [0.0, 1.0, 0.5, 1.0, 0.5, 0.0, 0.0, 0.0], "the UVs of a mesh that has them are kept");
-    assert!(attrs(0).get("TEXCOORD_0").is_none() && attrs(1).get("TEXCOORD_0").is_none(), "untextured meshes need no coordinates");
+    assert!(
+        attrs(0).get("TEXCOORD_0").is_none() && attrs(1).get("TEXCOORD_0").is_none(),
+        "untextured meshes need no coordinates"
+    );
 }

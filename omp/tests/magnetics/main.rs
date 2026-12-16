@@ -2,6 +2,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/component_support.rs"]
+mod support;
 
 mod mag_armature_spring_force_balance;
 mod mag_axi_eddy_loss_heat_balance;
@@ -21,6 +23,7 @@ mod mag_free_housing_angular_momentum;
 mod mag_free_housing_open_stator_warning;
 mod mag_free_stator_shaft_angular_momentum;
 mod mag_magnet_temperature_field_scaling;
+mod mag_magnetostriction_dowell_sscb;
 mod mag_maxwell_stress_virtual_work;
 mod mag_model_checks;
 mod mag_nodal_loads_sum_to_wrench;
@@ -32,7 +35,12 @@ mod mag_reluctance_rotary_shaft_torque;
 mod mag_review_fixes;
 mod mag_skin_depth_eddy;
 mod mag_solenoid_housing_momentum;
+mod mag_templates_ornl_prius;
 mod mag_winding_circuit_rl_transient;
 mod mag_winding_heat_copper_loss;
 mod mag_winding_heat_fe_copper_loss;
 mod mag_wire_vector_potential_probe;
+mod mhd_blanket_duct_component;
+mod mhd_hartmann_shercliff_hunt;
+mod rf_waveguide_2d_component;
+mod rf_waveguide_pml_fabry_perot;

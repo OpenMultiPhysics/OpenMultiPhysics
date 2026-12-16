@@ -8,11 +8,10 @@ use omp::model::{CaseParam, StudyKind, Value};
 use omp::opt::kpi::{eval_constraint_margin, eval_measurement, objective_to_min};
 use omp::opt::run_optimization;
 use omp::opt::schema::{
-    CmpOp, Constraint, CorrelationSpec, DesignVar, Distribution, DoeSampler, McOutputSpec,
-    McSettings, McSetup, Objective, OptGoal, OptMethod, OptSettings, OptSetup, UncertainVar,
-    VarKind,
+    CmpOp, Constraint, CorrelationSpec, DesignVar, Distribution, DoeSampler, McOutputSpec, McSettings, McSetup,
+    Objective, OptGoal, OptMethod, OptSettings, OptSetup, UncertainVar, VarKind,
 };
-use omp::run::{run_case_with_mode, CaseResult, ChannelMeta, EvalMode};
+use omp::run::{CaseResult, ChannelMeta, EvalMode, run_case_with_mode};
 use omp::wbm_link::Spectrum;
 
 fn synthetic_result() -> CaseResult {
@@ -72,6 +71,9 @@ fn synthetic_result() -> CaseResult {
         sensor_raw: vec![],
         audit: None,
         topopt: None,
+        store: None,
+        store_key: omp::run::StoreKey::fresh(),
+        sections: Default::default(),
     }
 }
 
@@ -140,14 +142,16 @@ fn kpi_eval_measurement_units_nan_spectra_and_constraints() {
     // val = 3.0 <= 2.9 + 0.2 => margin = 3.0 - 2.9 - 0.2 = -0.1 <= 0
     assert!((eval_constraint_margin(&c_le, &res, &params).unwrap() - (-0.1)).abs() < 1e-12);
 
-    let c_le_viol = Constraint { name: "le_v".into(), expr: "mean(\"Sensor.x\")".into(), op: CmpOp::Le, limit: 2.7, tol: 0.2 };
+    let c_le_viol =
+        Constraint { name: "le_v".into(), expr: "mean(\"Sensor.x\")".into(), op: CmpOp::Le, limit: 2.7, tol: 0.2 };
     assert!((eval_constraint_margin(&c_le_viol, &res, &params).unwrap() - 0.1).abs() < 1e-12);
 
     let c_ge = Constraint { name: "ge".into(), expr: "mean(\"Sensor.x\")".into(), op: CmpOp::Ge, limit: 3.1, tol: 0.2 };
     // 3.1 - 3.0 - 0.2 = -0.1 <= 0
     assert!((eval_constraint_margin(&c_ge, &res, &params).unwrap() - (-0.1)).abs() < 1e-12);
 
-    let c_eq = Constraint { name: "eq".into(), expr: "mean(\"Sensor.x\")".into(), op: CmpOp::Eq, limit: 3.05, tol: 0.1 };
+    let c_eq =
+        Constraint { name: "eq".into(), expr: "mean(\"Sensor.x\")".into(), op: CmpOp::Eq, limit: 3.05, tol: 0.1 };
     // |3.0 - 3.05| - 0.1 = -0.05 <= 0
     assert!((eval_constraint_margin(&c_eq, &res, &params).unwrap() - (-0.05)).abs() < 1e-12);
 }
@@ -171,20 +175,56 @@ fn case_setup_overrides_and_opt_mc_validation() {
     // Valid OptSetup + McSetup pass validation without errors
     p.opt = Some(OptSetup {
         vars: vec![
-            DesignVar { param: "k".into(), kind: VarKind::Continuous { lo: 1000.0, hi: 20000.0, log_scale: false }, unit: "N/m".into(), initial: Some(5000.0) },
-            DesignVar { param: "c".into(), kind: VarKind::Continuous { lo: 5.0, hi: 200.0, log_scale: false }, unit: "N·s/m".into(), initial: None },
+            DesignVar {
+                param: "k".into(),
+                kind: VarKind::Continuous { lo: 1000.0, hi: 20000.0, log_scale: false },
+                unit: "N/m".into(),
+                initial: Some(5000.0),
+            },
+            DesignVar {
+                param: "c".into(),
+                kind: VarKind::Continuous { lo: 5.0, hi: 200.0, log_scale: false },
+                unit: "N·s/m".into(),
+                initial: None,
+            },
         ],
-        objectives: vec![Objective { name: "deflection".into(), expr: "rms(\"Suspension.deflection\")".into(), goal: OptGoal::Minimize, weight: 1.0, unit: "m".into() }],
-        constraints: vec![Constraint { name: "force_lim".into(), expr: "max(\"Suspension.force\")".into(), op: CmpOp::Le, limit: 1000.0, tol: 0.0 }],
+        objectives: vec![Objective {
+            name: "deflection".into(),
+            expr: "rms(\"Suspension.deflection\")".into(),
+            goal: OptGoal::Minimize,
+            weight: 1.0,
+            unit: "m".into(),
+        }],
+        constraints: vec![Constraint {
+            name: "force_lim".into(),
+            expr: "max(\"Suspension.force\")".into(),
+            op: CmpOp::Le,
+            limit: 1000.0,
+            tol: 0.0,
+        }],
         settings: OptSettings::default(),
     });
     p.mc = Some(McSetup {
         vars: vec![
-            UncertainVar { param: "k".into(), unit: "N/m".into(), dist: Distribution::Normal { mean: 5000.0, std: 250.0 } },
-            UncertainVar { param: "c".into(), unit: "N·s/m".into(), dist: Distribution::Uniform { lo: 15.0, hi: 25.0 } },
+            UncertainVar {
+                param: "k".into(),
+                unit: "N/m".into(),
+                dist: Distribution::Normal { mean: 5000.0, std: 250.0 },
+            },
+            UncertainVar {
+                param: "c".into(),
+                unit: "N·s/m".into(),
+                dist: Distribution::Uniform { lo: 15.0, hi: 25.0 },
+            },
         ],
         correlations: CorrelationSpec { pairs: vec![("k".into(), "c".into(), 0.3)] },
-        outputs: vec![McOutputSpec { name: "defl".into(), expr: "rms(\"Suspension.deflection\")".into(), unit: "m".into(), lsl: Some(0.0), usl: Some(0.1) }],
+        outputs: vec![McOutputSpec {
+            name: "defl".into(),
+            expr: "rms(\"Suspension.deflection\")".into(),
+            unit: "m".into(),
+            lsl: Some(0.0),
+            usl: Some(0.1),
+        }],
         constraints: vec![],
         settings: McSettings::default(),
     });
@@ -194,17 +234,37 @@ fn case_setup_overrides_and_opt_mc_validation() {
     // Invalid OptSetup & McSetup including unit incompatibility between DesignVar/UncertainVar and CaseParam
     p.opt = Some(OptSetup {
         vars: vec![
-            DesignVar { param: "k".into(), kind: VarKind::Continuous { lo: -1.0, hi: 10.0, log_scale: true }, unit: "m".into(), initial: None },
-            DesignVar { param: "k".into(), kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false }, unit: String::new(), initial: None },
+            DesignVar {
+                param: "k".into(),
+                kind: VarKind::Continuous { lo: -1.0, hi: 10.0, log_scale: true },
+                unit: "m".into(),
+                initial: None,
+            },
+            DesignVar {
+                param: "k".into(),
+                kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false },
+                unit: String::new(),
+                initial: None,
+            },
         ],
         objectives: vec![Objective { name: "bad".into(), expr: "unknown_fn(\"x\")".into(), ..Default::default() }],
         constraints: vec![],
         settings: OptSettings { max_evals: 0, ..Default::default() },
     });
     p.mc = Some(McSetup {
-        vars: vec![UncertainVar { param: "c".into(), unit: "m".into(), dist: Distribution::Normal { mean: 20.0, std: -1.0 } }],
+        vars: vec![UncertainVar {
+            param: "c".into(),
+            unit: "m".into(),
+            dist: Distribution::Normal { mean: 20.0, std: -1.0 },
+        }],
         correlations: CorrelationSpec { pairs: vec![("c".into(), "missing_var".into(), 1.5)] },
-        outputs: vec![McOutputSpec { name: "bad_lim".into(), expr: "rms(\"Suspension.deflection\")".into(), unit: String::new(), lsl: Some(0.5), usl: Some(0.1) }],
+        outputs: vec![McOutputSpec {
+            name: "bad_lim".into(),
+            expr: "rms(\"Suspension.deflection\")".into(),
+            unit: String::new(),
+            lsl: Some(0.5),
+            usl: Some(0.1),
+        }],
         constraints: vec![],
         settings: McSettings { n_samples: 0, ..Default::default() },
     });
@@ -262,8 +322,18 @@ fn spring_mass_optimization_and_rdo_target() {
     p.study.out_dt = 5e-3;
     p.opt = Some(OptSetup {
         vars: vec![
-            DesignVar { param: "k".into(), kind: VarKind::Continuous { lo: 2000.0, hi: 10000.0, log_scale: false }, unit: "N/m".into(), initial: Some(2500.0) },
-            DesignVar { param: "c".into(), kind: VarKind::Continuous { lo: 10.0, hi: 150.0, log_scale: false }, unit: "N·s/m".into(), initial: Some(20.0) },
+            DesignVar {
+                param: "k".into(),
+                kind: VarKind::Continuous { lo: 2000.0, hi: 10000.0, log_scale: false },
+                unit: "N/m".into(),
+                initial: Some(2500.0),
+            },
+            DesignVar {
+                param: "c".into(),
+                kind: VarKind::Continuous { lo: 10.0, hi: 150.0, log_scale: false },
+                unit: "N·s/m".into(),
+                initial: Some(20.0),
+            },
         ],
         objectives: vec![Objective {
             name: "defl_rms".into(),
@@ -308,9 +378,18 @@ fn spring_mass_optimization_and_rdo_target() {
     if let Some(cp_c) = rdo_p.cases.params.iter_mut().find(|cp| cp.name == "c") {
         cp_c.values = vec![150.0; cp_c.values.len()];
     }
-    rdo_p.cases.params.push(CaseParam { name: "m".into(), unit: "kg".into(), description: "mass".into(), values: vec![10.0, 10.0, 10.0] });
+    rdo_p.cases.params.push(CaseParam {
+        name: "m".into(),
+        unit: "kg".into(),
+        description: "mass".into(),
+        values: vec![10.0, 10.0, 10.0],
+    });
     rdo_p.mc = Some(McSetup {
-        vars: vec![UncertainVar { param: "m".into(), unit: "kg".into(), dist: Distribution::Normal { mean: 10.0, std: 1.0 } }],
+        vars: vec![UncertainVar {
+            param: "m".into(),
+            unit: "kg".into(),
+            dist: Distribution::Normal { mean: 10.0, std: 1.0 },
+        }],
         ..Default::default()
     });
     let target_defl = 0.03;
@@ -343,7 +422,11 @@ fn spring_mass_optimization_and_rdo_target() {
     let rdo_res = run_optimization(&rdo_p, &cancel, None).unwrap();
     let rdo_best = &rdo_res.candidates[rdo_res.best_index.expect("RDO best")];
     // For OptGoal::Target(t), engine encodes RDO score as t + score_min so objective_to_min recovers score_min >= 0.
-    assert!(rdo_best.objectives[0] >= target_defl, "RDO Target raw display {} must be >= target {target_defl}", rdo_best.objectives[0]);
+    assert!(
+        rdo_best.objectives[0] >= target_defl,
+        "RDO Target raw display {} must be >= target {target_defl}",
+        rdo_best.objectives[0]
+    );
     let score_min = objective_to_min(OptGoal::Target(target_defl), rdo_best.objectives[0]);
     assert!(score_min < 0.01, "RDO Target score mu + 2*sigma = {score_min}, expected < 0.01");
     assert!(

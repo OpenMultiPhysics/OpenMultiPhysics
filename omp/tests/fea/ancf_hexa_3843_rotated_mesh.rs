@@ -52,7 +52,16 @@ fn write_mesh(path: &str, m: &M3, (nx, ny): (usize, usize), (l, h): (f64, f64)) 
         for j in 0..ny {
             for k in 0..ny {
                 e += 1;
-                let c = [id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)];
+                let c = [
+                    id(i, j, k),
+                    id(i + 1, j, k),
+                    id(i + 1, j + 1, k),
+                    id(i, j + 1, k),
+                    id(i, j, k + 1),
+                    id(i + 1, j, k + 1),
+                    id(i + 1, j + 1, k + 1),
+                    id(i, j + 1, k + 1),
+                ];
                 s += &format!("{e} 5 2 0 1 {}\n", c.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "));
             }
         }
@@ -64,14 +73,27 @@ fn write_mesh(path: &str, m: &M3, (nx, ny): (usize, usize), (l, h): (f64, f64)) 
 /// Tip mean displacement of the bar built with the rotation `m`.
 fn tip_displacement(m: &M3, tag: &str) -> [f64; 3] {
     let (l, h, e, pl) = (1.0, 0.1, 2e9, 1000.0);
-    let path = std::env::temp_dir().join(format!("omp_bar3843_{}_{tag}.msh", std::process::id())).to_string_lossy().to_string();
+    let path = std::env::temp_dir()
+        .join(format!("omp_bar3843_{}_{tag}.msh", std::process::id()))
+        .to_string_lossy()
+        .to_string();
     write_mesh(&path, m, (16, 4), (l, h));
     let ex = apply(m, [1.0, 0.0, 0.0]);
     let tip = [ex[0] * l, ex[1] * l, ex[2] * l];
     let load = apply(m, [0.0, 0.0, -pl]);
     let mut bld = B::new("rotated bar", "");
-    let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("element", ch("Hexa ANCF 3843")), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
-    let area = |name: &str, p: [f64; 3]| fe::Area { name: name.into(), sel: vec![fe::Selector::Plane { point: p, normal: ex, tol: 1e-6 }], surface_only: true };
+    let bar = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        100.0,
+        &[("element", ch("Hexa ANCF 3843")), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))],
+    );
+    let area = |name: &str, p: [f64; 3]| fe::Area {
+        name: name.into(),
+        sel: vec![fe::Selector::Plane { point: p, normal: ex, tol: 1e-6 }],
+        surface_only: true,
+    };
     bld.set_fe(
         bar,
         FePart {
@@ -88,7 +110,11 @@ fn tip_displacement(m: &M3, tag: &str) -> [f64; 3] {
     static_study(&mut p);
     let r = run(&p, 0);
     let _ = std::fs::remove_file(&path);
-    [last(&r, "Bar", "tip mean displacement x"), last(&r, "Bar", "tip mean displacement y"), last(&r, "Bar", "tip mean displacement z")]
+    [
+        last(&r, "Bar", "tip mean displacement x"),
+        last(&r, "Bar", "tip mean displacement y"),
+        last(&r, "Bar", "tip mean displacement z"),
+    ]
 }
 
 #[test]
@@ -108,6 +134,9 @@ fn ancf_hexa_3843_rotated_mesh() {
     let expect = apply(&q, aligned);
     let size = aligned.iter().map(|v| v * v).sum::<f64>().sqrt();
     for k in 0..3 {
-        assert!((rotated[k] - expect[k]).abs() < 2e-3 * size, "rotated bar: tip displacement {rotated:?} vs R·(aligned) {expect:?}, component {k}");
+        assert!(
+            (rotated[k] - expect[k]).abs() < 2e-3 * size,
+            "rotated bar: tip displacement {rotated:?} vs R·(aligned) {expect:?}, component {k}"
+        );
     }
 }

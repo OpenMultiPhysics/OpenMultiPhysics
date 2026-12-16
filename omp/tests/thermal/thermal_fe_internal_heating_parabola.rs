@@ -37,8 +37,29 @@ fn transient_to_steady(p: &mut Project) {
 fn bar(h: f64) -> (f64, f64) {
     let l = 0.1;
     let mut bld = B::new("heated bar", "");
-    let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(h)), ("min_size", n(h)), ("k", n(K)), ("rho", n(1000.0)), ("cp", n(100.0)), ("T0", n(T0))]);
-    let areas = vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0]), all_area("all"), near_area("mid", [0.5 * l, 0.0, 0.0]), near_area("quarter", [0.25 * l, 0.0, 0.0])];
+    let bar = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(h)),
+            ("min_size", n(h)),
+            ("k", n(K)),
+            ("rho", n(1000.0)),
+            ("cp", n(100.0)),
+            ("T0", n(T0)),
+        ],
+    );
+    let areas = vec![
+        plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
+        plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        all_area("all"),
+        near_area("mid", [0.5 * l, 0.0, 0.0]),
+        near_area("quarter", [0.25 * l, 0.0, 0.0]),
+    ];
     bld.set_fe(bar, solid_box([0.0; 3], [l, 0.02, 0.02], areas));
     for (name, area, y) in [("Root 0", "x0", 100.0f32), ("Root 1", "x1", 180.0)] {
         let tb = bld.add("temperature_bc", name, 100.0, y, &[("T", f(FnSpec::Const { v: T0 }))]);
@@ -74,7 +95,16 @@ fn write_ring_mesh(path: &str, nr: usize, nt: usize) {
     for a in 0..nr {
         for bb in 0..nt {
             e += 1;
-            let c = [id(a, bb, 0), id(a + 1, bb, 0), id(a + 1, bb + 1, 0), id(a, bb + 1, 0), id(a, bb, 1), id(a + 1, bb, 1), id(a + 1, bb + 1, 1), id(a, bb + 1, 1)];
+            let c = [
+                id(a, bb, 0),
+                id(a + 1, bb, 0),
+                id(a + 1, bb + 1, 0),
+                id(a, bb + 1, 0),
+                id(a, bb, 1),
+                id(a + 1, bb, 1),
+                id(a + 1, bb + 1, 1),
+                id(a, bb + 1, 1),
+            ];
             s += &format!("{e} 5 2 0 1 {}\n", c.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "));
         }
     }
@@ -84,21 +114,51 @@ fn write_ring_mesh(path: &str, nr: usize, nt: usize) {
 
 /// Temperature of the node at r = 75 mm on the plane y = 0.
 fn ring(nr: usize, nt: usize) -> f64 {
-    let path = std::env::temp_dir().join(format!("omp_heated_ring_{}_{nr}.msh", std::process::id())).to_string_lossy().to_string();
+    let path = std::env::temp_dir()
+        .join(format!("omp_heated_ring_{}_{nr}.msh", std::process::id()))
+        .to_string_lossy()
+        .to_string();
     write_ring_mesh(&path, nr, nt);
     // inner surface: nodes within a sphere around the mid-length point that reaches the bore corners but not the first
     // node layer inside the wall; outer surface: a brush along the cylinder ro (nodes within 1 mm of its points)
-    let inner = fe::Area { name: "inner".into(), sel: vec![fe::Selector::Sphere { center: [0.0, 0.0, 0.5 * LZ], r: RI.hypot(0.5 * LZ) + 1e-4 }], surface_only: true };
-    let pts: Vec<[f64; 3]> = (0..=360).flat_map(|k| [0.0, 0.5 * LZ, LZ].into_iter().map(move |z| {
-        let t = (0.25 * k as f64).to_radians();
-        [RO * t.cos(), RO * t.sin(), z]
-    })).collect();
-    let outer = fe::Area { name: "outer".into(), sel: vec![fe::Selector::Paint { pts, radius: 0.001 }], surface_only: true };
+    let inner = fe::Area {
+        name: "inner".into(),
+        sel: vec![fe::Selector::Sphere { center: [0.0, 0.0, 0.5 * LZ], r: RI.hypot(0.5 * LZ) + 1e-4 }],
+        surface_only: true,
+    };
+    let pts: Vec<[f64; 3]> = (0..=360)
+        .flat_map(|k| {
+            [0.0, 0.5 * LZ, LZ].into_iter().map(move |z| {
+                let t = (0.25 * k as f64).to_radians();
+                [RO * t.cos(), RO * t.sin(), z]
+            })
+        })
+        .collect();
+    let outer =
+        fe::Area { name: "outer".into(), sel: vec![fe::Selector::Paint { pts, radius: 0.001 }], surface_only: true };
     let mut bld = B::new("heated ring", "");
-    let ringp = bld.add("fe_solid", "Ring", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("k", n(K)), ("rho", n(1000.0)), ("cp", n(100.0)), ("T0", n(T0))]);
+    let ringp = bld.add(
+        "fe_solid",
+        "Ring",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("k", n(K)),
+            ("rho", n(1000.0)),
+            ("cp", n(100.0)),
+            ("T0", n(T0)),
+        ],
+    );
     bld.set_fe(
         ringp,
-        FePart { dim: PartDim::Solid, features: vec![u(Shape::VolumeMesh { path: path.clone(), scale: 1.0, offset: [0.0; 3] })], plane: fe::Plane::default(), areas: vec![inner, outer, all_area("all"), near_area("mid", [0.5 * (RI + RO), 0.0, 0.5 * LZ])] },
+        FePart {
+            dim: PartDim::Solid,
+            features: vec![u(Shape::VolumeMesh { path: path.clone(), scale: 1.0, offset: [0.0; 3] })],
+            plane: fe::Plane::default(),
+            areas: vec![inner, outer, all_area("all"), near_area("mid", [0.5 * (RI + RO), 0.0, 0.5 * LZ])],
+        },
     );
     for (name, area, y) in [("Wall in", "inner", 100.0f32), ("Wall out", "outer", 180.0)] {
         let tb = bld.add("temperature_bc", name, 100.0, y, &[("T", f(FnSpec::Const { v: T0 }))]);
@@ -120,7 +180,11 @@ fn thermal_fe_internal_heating_parabola() {
     let (mid, quarter) = bar(0.0125);
     let (rise_mid, rise_quarter) = (Q * l * l / (8.0 * K), 3.0 * Q * l * l / (32.0 * K));
     assert!(((mid - T0) - rise_mid).abs() < 1e-3 * rise_mid, "bar middle: {mid} K vs {} K", T0 + rise_mid);
-    assert!(((quarter - T0) - rise_quarter).abs() < 1e-3 * rise_mid, "bar quarter point: {quarter} K vs {} K", T0 + rise_quarter);
+    assert!(
+        ((quarter - T0) - rise_quarter).abs() < 1e-3 * rise_mid,
+        "bar quarter point: {quarter} K vs {} K",
+        T0 + rise_quarter
+    );
 
     // 2. hollow cylinder
     let c = -Q / (4.0 * K) * (RO * RO - RI * RI) / (RO / RI).ln();
@@ -130,7 +194,13 @@ fn thermal_fe_internal_heating_parabola() {
     let err: Vec<f64> = t.iter().map(|v| (v - T0 - rise) / rise).collect();
     let (p01, p12) = ((err[0] / err[1]).abs().log2(), (err[1] / err[2]).abs().log2());
     let limit = t[2] + (t[2] - t[1]) / 3.0;
-    println!("ring: (T − exact) / rise = {:+.5} / {:+.5} / {:+.5} at nr = 2 / 4 / 8, observed order {p01:.2} and {p12:.2}, extrapolated {:+.6}", err[0], err[1], err[2], (limit - T0 - rise) / rise);
+    println!(
+        "ring: (T − exact) / rise = {:+.5} / {:+.5} / {:+.5} at nr = 2 / 4 / 8, observed order {p01:.2} and {p12:.2}, extrapolated {:+.6}",
+        err[0],
+        err[1],
+        err[2],
+        (limit - T0 - rise) / rise
+    );
     assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "error not decreasing ({err:?})");
     assert!(p01 >= 1.8 && p12 >= 1.8, "observed order {p01:.2} / {p12:.2} below 1.8 (errors {err:?})");
     assert!(err[2].abs() < 0.01, "error {:+.5} of the rise at the finest mesh", err[2]);

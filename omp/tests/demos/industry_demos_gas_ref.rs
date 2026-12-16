@@ -19,9 +19,16 @@ fn industry_examples_balance() {
     let q_wall = mean_after(&r.time, &channel(&r, "Cylinder", "wall heat loss (step mean)"), t0);
     let q_cond = mean_after(&r.time, &channel(&r, "WallToCoolant", "heat flow"), t0);
     let q_rad = mean_after(&r.time, &channel(&r, "RadiatorAir", "heat flow"), t0);
-    let fuel = r.metrics.iter().find(|m| m.0 == "Cylinder" && m.1 == "fuel energy supplied per cycle").unwrap().2 * 3000.0 / 120.0;
+    let fuel = r.metrics.iter().find(|m| m.0 == "Cylinder" && m.1 == "fuel energy supplied per cycle").unwrap().2
+        * 3000.0
+        / 120.0;
     let t_cool = last(&r, "CoolantJacket", "temperature");
-    eprintln!("engine cooling: wall {q_wall:.0} W, metal→coolant {q_cond:.0} W, radiator {q_rad:.0} W, fuel {fuel:.0} W ({:.1} %), coolant {:.1} °C, metal {:.1} °C", 100.0 * q_wall / fuel, t_cool - 273.15, last(&r, "LinerAndHead", "temperature") - 273.15);
+    eprintln!(
+        "engine cooling: wall {q_wall:.0} W, metal→coolant {q_cond:.0} W, radiator {q_rad:.0} W, fuel {fuel:.0} W ({:.1} %), coolant {:.1} °C, metal {:.1} °C",
+        100.0 * q_wall / fuel,
+        t_cool - 273.15,
+        last(&r, "LinerAndHead", "temperature") - 273.15
+    );
     assert!(rel(q_cond, q_wall) < 0.05, "metal to coolant {q_cond} W vs wall heat {q_wall} W");
     assert!(rel(q_rad, q_wall) < 0.05, "radiator {q_rad} W vs wall heat {q_wall} W");
     assert!(q_wall / fuel > 0.15 && q_wall / fuel < 0.30, "coolant share of the fuel energy {}", q_wall / fuel);
@@ -35,8 +42,16 @@ fn industry_examples_balance() {
     let (w, a) = (last(&r, "Spool", "speed"), last(&r, "Spool", "acceleration"));
     let p_acc = 4e-4 * w * a;
     let eta_el = p_el / (0.006 * 50.0e6);
-    eprintln!("genset: turbine {pt:.0} W, compressor {pc:.0} W, generator {p_gen:.0} W, spool {p_acc:.0} W, electrical {p_el:.0} W (η_el {eta_el:.3}), PR {:.2}, TIT {:.0} K, {:.0} rpm", last(&r, "Compressor", "pressure ratio"), last(&r, "Combustor", "temperature"), w * 30.0 / std::f64::consts::PI);
-    assert!(rel(pt, pc + p_gen + p_acc) < 0.03, "turbine {pt} W vs compressor {pc} + generator {p_gen} + spool {p_acc} W");
+    eprintln!(
+        "genset: turbine {pt:.0} W, compressor {pc:.0} W, generator {p_gen:.0} W, spool {p_acc:.0} W, electrical {p_el:.0} W (η_el {eta_el:.3}), PR {:.2}, TIT {:.0} K, {:.0} rpm",
+        last(&r, "Compressor", "pressure ratio"),
+        last(&r, "Combustor", "temperature"),
+        w * 30.0 / std::f64::consts::PI
+    );
+    assert!(
+        rel(pt, pc + p_gen + p_acc) < 0.03,
+        "turbine {pt} W vs compressor {pc} + generator {p_gen} + spool {p_acc} W"
+    );
     assert!(eta_el > 0.08 && eta_el < 0.2, "electrical efficiency {eta_el}");
     let pr = last(&r, "Compressor", "pressure ratio");
     assert!(pr > 3.0 && pr < 4.5, "pressure ratio {pr}");
@@ -70,12 +85,19 @@ fn industry_examples_balance() {
     assert!((du - e).abs() < 0.05 * scale, "room energy change {du} J vs heat balance {e} J");
     let k20 = t.iter().position(|x| *x < 253.15).expect("pull-down to −20 °C");
     let t_pull = r.time[k20];
-    let after: Vec<f64> = (0..t.len()).filter(|k| r.time[*k] > t_pull + 600.0 && r.time[*k] < 4.0 * 3600.0).map(|k| on[k]).collect();
+    let after: Vec<f64> =
+        (0..t.len()).filter(|k| r.time[*k] > t_pull + 600.0 && r.time[*k] < 4.0 * 3600.0).map(|k| on[k]).collect();
     let duty = after.iter().sum::<f64>() / after.len().max(1) as f64;
     let tmin_late = (0..t.len()).filter(|k| r.time[*k] > 4.0 * 3600.0).map(|k| t[k]).fold(f64::MAX, f64::min);
     let tmax_late = (0..t.len()).filter(|k| r.time[*k] > 4.0 * 3600.0).map(|k| t[k]).fold(f64::MIN, f64::max);
     let cop = r.metrics.iter().find(|m| m.0 == "Compressor" && m.1 == "mean COP cooling").unwrap().2;
-    eprintln!("cold room: pull-down to −20 °C after {:.0} min, duty before the door openings {:.0} %, room {:.1} … {:.1} °C with doors, mean COP {cop:.2}", t_pull / 60.0, 100.0 * duty, tmin_late - 273.15, tmax_late - 273.15);
+    eprintln!(
+        "cold room: pull-down to −20 °C after {:.0} min, duty before the door openings {:.0} %, room {:.1} … {:.1} °C with doors, mean COP {cop:.2}",
+        t_pull / 60.0,
+        100.0 * duty,
+        tmin_late - 273.15,
+        tmax_late - 273.15
+    );
     assert!(t_pull > 3600.0 && t_pull < 4.0 * 3600.0, "pull-down time {t_pull} s");
     assert!(duty > 0.2 && duty < 0.95, "steady duty {duty}");
     assert!(tmax_late < 263.15 && tmin_late > 245.0, "room {tmin_late} … {tmax_late} K with door openings");

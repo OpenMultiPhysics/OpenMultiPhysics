@@ -19,10 +19,18 @@ fn bessel_struve_and_piston_impedance_match_tables() {
     let (r, x) = piston_impedance(2.0);
     assert!((r - 0.4232751922431264).abs() < 1e-9 && (x - 0.6467637282835622).abs() < 1e-8, "({r}, {x})");
     // continuity across the switch of the representation
-    assert!((struve_h1(3.999) - struve_h1(4.001)).abs() < 1e-3, "H1 jumps at 4: {} vs {}", struve_h1(3.999), struve_h1(4.001));
+    assert!(
+        (struve_h1(3.999) - struve_h1(4.001)).abs() < 1e-3,
+        "H1 jumps at 4: {} vs {}",
+        struve_h1(3.999),
+        struve_h1(4.001)
+    );
     // small argument
     let (r, x) = piston_impedance(0.05);
-    assert!((r / (0.05f64.powi(2) / 8.0) - 1.0).abs() < 2e-3 && (x / (4.0 * 0.05 / (3.0 * PI)) - 1.0).abs() < 2e-3, "({r}, {x})");
+    assert!(
+        (r / (0.05f64.powi(2) / 8.0) - 1.0).abs() < 2e-3 && (x / (4.0 * 0.05 / (3.0 * PI)) - 1.0).abs() < 2e-3,
+        "({r}, {x})"
+    );
     // large argument: |2 J1(200) / 200| ~ 5.4e-4
     let (r, x) = piston_impedance(200.0);
     assert!((r - 1.0).abs() < 2e-3, "R1(200) = {r}");

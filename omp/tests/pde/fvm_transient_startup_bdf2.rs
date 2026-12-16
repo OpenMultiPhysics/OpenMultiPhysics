@@ -8,17 +8,29 @@
 //! the time error of BDF2 must drop by more than 3× from 10 to 20 steps (prototype: −3.6e-3 → −7e-4, ratio
 //! 5; Euler: ratio 2). Plus |error| < 3e-3 with 40 steps.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, V3};
+use omp::pde::fvm::mesh::{V3, graded, structured_2d};
 use omp::pde::fvm::ops::TimeScheme;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
 fn run(nsteps: usize) -> f64 {
     let (l, h, nu, g) = (0.05, 0.1, 1e-3, 0.012);
     let mesh = structured_2d(&graded(4, l, 1.0), &graded(40, h, 1.0), 1.0, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[0] < 1e-9 { "left".into() } else if c[0] > l - 1e-9 { "right".into() } else { "wall".into() }, &[("left".into(), "right".into(), [l, 0.0, 0.0])])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < 1e-9 {
+                    "left".into()
+                } else if c[0] > l - 1e-9 {
+                    "right".into()
+                } else {
+                    "wall".into()
+                }
+            },
+            &[("left".into(), "right".into(), [l, 0.0, 0.0])],
+        )
         .unwrap();
     let bcs = vec![PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic }];
-    let set = Settings { rho: 1.0, mu: nu, body_force: [g, 0.0, 0.0], time_scheme: TimeScheme::Bdf2, ..Settings::default() };
+    let set =
+        Settings { rho: 1.0, mu: nu, body_force: [g, 0.0, 0.0], time_scheme: TimeScheme::Bdf2, ..Settings::default() };
     let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [0.0; 3], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
     let t_end = 0.05 * h * h / nu;
     for _ in 0..nsteps {
@@ -26,10 +38,13 @@ fn run(nsteps: usize) -> f64 {
     }
     let ub: f64 = (0..s.mesh.n_cells()).map(|i| s.f.u[0][i] * s.mesh.cell_volume[i]).sum::<f64>() / s.mesh.volume();
     let pi = std::f64::consts::PI;
-    let sum: f64 = (1..400).step_by(2).map(|n| {
-        let n = n as f64;
-        96.0 / (pi.powi(4) * n.powi(4)) * (-n * n * pi * pi * nu * t_end / (h * h)).exp()
-    }).sum();
+    let sum: f64 = (1..400)
+        .step_by(2)
+        .map(|n| {
+            let n = n as f64;
+            96.0 / (pi.powi(4) * n.powi(4)) * (-n * n * pi * pi * nu * t_end / (h * h)).exp()
+        })
+        .sum();
     let ex = g * h * h / (12.0 * nu) * (1.0 - sum);
     println!("{nsteps} steps: Ub {ub:.8e}, exact {ex:.8e}, rel error {:.3e}", ub / ex - 1.0);
     ub / ex - 1.0

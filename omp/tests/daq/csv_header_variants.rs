@@ -35,7 +35,8 @@ fn csv_header_variants() {
     assert_eq!(c2.unit, "Volt");
 
     // Rigol DS1000Z: Start / Increment header, X is the sample index
-    let rg = "X,CH1,Start,Increment\nSequence,Volt,-5.000000e-03,1.000000e-03\n0,0.10,,\n1,0.20,,\n2,0.30,,\n3,0.40,,\n";
+    let rg =
+        "X,CH1,Start,Increment\nSequence,Volt,-5.000000e-03,1.000000e-03\n0,0.10,,\n1,0.20,,\n2,0.30,,\n3,0.40,,\n";
     let d = read_daq_bytes("rigol.csv", rg.as_bytes()).unwrap();
     let c = d.find("CH1").expect("CH1");
     close(&c.values, &[0.1, 0.2, 0.3, 0.4]);

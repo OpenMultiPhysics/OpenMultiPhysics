@@ -9,7 +9,14 @@ use std::collections::HashSet;
 /// Exhaustive on purpose: a new variant must be added here and to `Physics::ALL`.
 fn listed(p: Physics) -> bool {
     match p {
-        Physics::Acoustics | Physics::Cfd | Physics::Chemistry | Physics::Electric | Physics::Fluids | Physics::Magnetic | Physics::Mechanics | Physics::Thermal => true,
+        Physics::Acoustics
+        | Physics::Cfd
+        | Physics::Chemistry
+        | Physics::Electric
+        | Physics::Fluids
+        | Physics::Magnetic
+        | Physics::Mechanics
+        | Physics::Thermal => true,
     }
 }
 
@@ -30,7 +37,12 @@ fn parse_accepts_full_names_and_their_prefixes() {
     for p in Physics::ALL {
         assert_eq!(Physics::parse(p.name()), Some(p), "full name '{}'", p.name());
         assert_eq!(Physics::parse(&p.name().to_uppercase()), Some(p), "upper case '{}'", p.name());
-        assert_eq!(Physics::parse(&format!("  {}  ", p.name().to_lowercase())), Some(p), "blanks around '{}'", p.name());
+        assert_eq!(
+            Physics::parse(&format!("  {}  ", p.name().to_lowercase())),
+            Some(p),
+            "blanks around '{}'",
+            p.name()
+        );
     }
     for (text, want) in [
         ("acoustic", Physics::Acoustics),

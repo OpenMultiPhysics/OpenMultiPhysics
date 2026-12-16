@@ -19,12 +19,16 @@ use crate::common::*;
 
 #[test]
 fn integral_action_centres_the_cycle_on_the_setpoint_and_stays_bounded() {
-    let res = run(&plant_a(&Cfg { ki: 0.02, cut: true, m_off: 15.0, min_off: 0.0, min_on: 0.0, t0: 302.0, t_end: 6000.0 }), 0);
+    let res = run(
+        &plant_a(&Cfg { ki: 0.02, cut: true, m_off: 15.0, min_off: 0.0, min_on: 0.0, t0: 302.0, t_end: 6000.0 }),
+        0,
+    );
     let integ = channel(&res, "FanPID", "integral term");
     let temp = channel(&res, "Mass", "temperature");
     let en = channel(&res, "FanPID", "enabled");
     // bounded: I = v − K_p·e with v in the hysteresis band [−5, 10] and |e| < 1.6 K
-    let (i_lo, i_hi) = (integ.iter().cloned().fold(f64::INFINITY, f64::min), integ.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    let (i_lo, i_hi) =
+        (integ.iter().cloned().fold(f64::INFINITY, f64::min), integ.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
     assert!(i_lo > -13.0 && i_hi < 18.0, "integral between {i_lo} and {i_hi}");
     // limit cycle: two later windows (each several cycles of about 420 s) show the same extremes of T and I
     let window = |x: &[f64], a: f64, b: f64| -> (f64, f64) {
@@ -43,5 +47,9 @@ fn integral_action_centres_the_cycle_on_the_setpoint_and_stays_bounded() {
     assert!((mean_t - TSP).abs() < 0.02, "mean temperature {mean_t} K vs the set-point {TSP} K");
     // no chatter: every complete run lasts more than 100 s (the relay of the plant alone needs 115 s on / 300 s off)
     let (on, off) = (durations(&en, true), durations(&en, false));
-    assert!(on.iter().chain(&off).all(|d| *d > 100.0), "shortest run {} s", on.iter().chain(&off).cloned().fold(f64::INFINITY, f64::min));
+    assert!(
+        on.iter().chain(&off).all(|d| *d > 100.0),
+        "shortest run {} s",
+        on.iter().chain(&off).cloned().fold(f64::INFINITY, f64::min)
+    );
 }

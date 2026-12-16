@@ -36,10 +36,58 @@ fn model(l_out: f64) -> Project {
             ("angle0", n(90.0)),
         ],
     );
-    let lifter = b.add("vt_tappet", "Lifter", 200.0, 0.0, &[("mass", n(75.0)), ("k_in", n(k)), ("zeta", n(0.05)), ("lash", n(0.0)), ("return_force", n(0.0)), ("face", ch("Roller")), ("r_roller", n(11.0))]);
-    let rocker = b.add("vt_rocker", "Rocker", 400.0, 0.0, &[("l_in", n(25.0)), ("l_out", n(l_out)), ("inertia", n(77.0)), ("k_in", n(k)), ("k_arm", n(k)), ("zeta", n(0.02)), ("lash", n(0.0)), ("return_force", n(0.0))]);
-    let valve = b.add("vt_valve", "Valve", 600.0, 0.0, &[("mass", n(113.0)), ("k_tip", n(k)), ("zeta", n(0.05)), ("tip_lash", n(0.0)), ("k_seat", n(5.0e5)), ("seat_zeta", n(0.4))]);
-    let spring = b.add("vt_spring", "Spring", 600.0, 200.0, &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))]);
+    let lifter = b.add(
+        "vt_tappet",
+        "Lifter",
+        200.0,
+        0.0,
+        &[
+            ("mass", n(75.0)),
+            ("k_in", n(k)),
+            ("zeta", n(0.05)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+            ("face", ch("Roller")),
+            ("r_roller", n(11.0)),
+        ],
+    );
+    let rocker = b.add(
+        "vt_rocker",
+        "Rocker",
+        400.0,
+        0.0,
+        &[
+            ("l_in", n(25.0)),
+            ("l_out", n(l_out)),
+            ("inertia", n(77.0)),
+            ("k_in", n(k)),
+            ("k_arm", n(k)),
+            ("zeta", n(0.02)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+        ],
+    );
+    let valve = b.add(
+        "vt_valve",
+        "Valve",
+        600.0,
+        0.0,
+        &[
+            ("mass", n(113.0)),
+            ("k_tip", n(k)),
+            ("zeta", n(0.05)),
+            ("tip_lash", n(0.0)),
+            ("k_seat", n(5.0e5)),
+            ("seat_zeta", n(0.4)),
+        ],
+    );
+    let spring = b.add(
+        "vt_spring",
+        "Spring",
+        600.0,
+        200.0,
+        &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))],
+    );
     b.con(cam, "follower", lifter, "in");
     b.con(lifter, "out", rocker, "in");
     b.con(rocker, "out", valve, "in");
@@ -62,12 +110,28 @@ fn valve_lift_and_force_follow_the_rocker_ratio() {
         let peak_cam = cam.iter().cloned().fold(0.0, f64::max);
         let peak_valve = valve.iter().cloned().fold(0.0, f64::max);
         assert!((peak_cam - 6.5).abs() < 1e-3, "cam peak lift {peak_cam} mm");
-        assert!((peak_valve - ratio * 6.5).abs() < 0.02, "ratio {ratio}: peak valve lift {peak_valve} mm vs {} mm", ratio * 6.5);
+        assert!(
+            (peak_valve - ratio * 6.5).abs() < 0.02,
+            "ratio {ratio}: peak valve lift {peak_valve} mm vs {} mm",
+            ratio * 6.5
+        );
         let mut n_force = 0;
         for k in 0..r.time.len() {
-            assert!((valve[k] - ratio * cam[k]).abs() < 0.02, "ratio {ratio}, t = {}: valve lift {} mm vs r·h_cam {} mm", r.time[k], valve[k], ratio * cam[k]);
+            assert!(
+                (valve[k] - ratio * cam[k]).abs() < 0.02,
+                "ratio {ratio}, t = {}: valve lift {} mm vs r·h_cam {} mm",
+                r.time[k],
+                valve[k],
+                ratio * cam[k]
+            );
             if f_tip[k] > 20.0 {
-                assert!(rel(f_in[k], ratio * f_tip[k]) < 0.01, "ratio {ratio}, t = {}: F_in {} N vs r·F_tip {} N", r.time[k], f_in[k], ratio * f_tip[k]);
+                assert!(
+                    rel(f_in[k], ratio * f_tip[k]) < 0.01,
+                    "ratio {ratio}, t = {}: F_in {} N vs r·F_tip {} N",
+                    r.time[k],
+                    f_in[k],
+                    ratio * f_tip[k]
+                );
                 n_force += 1;
             }
         }

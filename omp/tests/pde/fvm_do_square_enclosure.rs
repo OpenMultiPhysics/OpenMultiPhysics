@@ -13,16 +13,19 @@
 //! removes most of the ray effect: −0.74 % / −0.53 % on 40 × 40, −0.24 % / −0.15 % on 80 × 80.
 //! Asserted: S₈ 40 × 40 within 4 %, product 8 × 32 on 60 × 60 within 1.5 %, energy balance 10⁻⁹.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, V3};
-use omp::pde::fvm::radiation_do::{DoSolver, Quadrature, RadBc, Spectral, SIGMA_SB};
+use omp::pde::fvm::mesh::{V3, graded, structured_2d};
+use omp::pde::fvm::radiation_do::{DoSolver, Quadrature, RadBc, SIGMA_SB, Spectral};
 
 fn ki3(x: f64) -> f64 {
     let n = 400;
     let h = std::f64::consts::FRAC_PI_2 / n as f64;
-    (0..n).map(|i| {
-        let t = (i as f64 + 0.5) * h;
-        t.cos().powi(2) * (-x / t.cos()).exp()
-    }).sum::<f64>() * h
+    (0..n)
+        .map(|i| {
+            let t = (i as f64 + 0.5) * h;
+            t.cos().powi(2) * (-x / t.cos()).exp()
+        })
+        .sum::<f64>()
+        * h
 }
 
 fn exact(xp: f64, l: f64, kap: f64) -> f64 {
@@ -47,7 +50,9 @@ fn exact(xp: f64, l: f64, kap: f64) -> f64 {
 fn run(n: usize, q: Quadrature) -> (f64, f64, f64) {
     let xs = graded(n, 1.0, 1.0);
     let e = 1e-9;
-    let mesh = structured_2d(&xs, &xs, 1.0, &|_, _| true).build(&|c: V3, _n: V3| if c[1] < e { "bottom".into() } else { "walls".into() }, &[]).unwrap();
+    let mesh = structured_2d(&xs, &xs, 1.0, &|_, _| true)
+        .build(&|c: V3, _n: V3| if c[1] < e { "bottom".into() } else { "walls".into() }, &[])
+        .unwrap();
     let bc = vec![RadBc::Wall { t: 0.0, emissivity: 1.0 }; mesh.patches.len()];
     let mut s = DoSolver::new(&mesh, q, Spectral::Gray { kappa: 1.0 }, 0.0, bc).unwrap();
     s.tol = 1e-13;
@@ -55,7 +60,8 @@ fn run(n: usize, q: Quadrature) -> (f64, f64, f64) {
     let r = s.solve(&mesh, &vec![t; mesh.n_cells()]).unwrap();
     assert!(r.converged);
     let pb = mesh.patch("bottom").unwrap();
-    let mut prof: Vec<(f64, f64)> = mesh.patches[pb].faces().map(|f| (mesh.face_center[f][0], r.wall_flux[f - mesh.n_internal])).collect();
+    let mut prof: Vec<(f64, f64)> =
+        mesh.patches[pb].faces().map(|f| (mesh.face_center[f][0], r.wall_flux[f - mesh.n_internal])).collect();
     prof.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     let at = |x: f64| {
         let k = prof.iter().position(|p| p.0 >= x).unwrap().max(1);
@@ -71,11 +77,19 @@ fn fvm_do_square_enclosure() {
     println!("exact q/σT⁴: centre {r50:.6}, quarter {r25:.6}");
     assert!((r50 - 0.635935).abs() < 2e-5 && (r25 - 0.595808).abs() < 2e-5);
     let (c, q, bal) = run(40, Quadrature::LevelSymmetric(8));
-    println!("S8 40x40: centre {c:.5} ({:+.2e}), quarter {q:.5} ({:+.2e}), balance {bal:.1e}", c / r50 - 1.0, q / r25 - 1.0);
+    println!(
+        "S8 40x40: centre {c:.5} ({:+.2e}), quarter {q:.5} ({:+.2e}), balance {bal:.1e}",
+        c / r50 - 1.0,
+        q / r25 - 1.0
+    );
     assert!((c / r50 - 1.0).abs() < 0.04 && (q / r25 - 1.0).abs() < 0.04);
     assert!(bal < 1e-9);
     let (c, q, bal) = run(60, Quadrature::Product { n_polar: 8, n_azimuth: 32 });
-    println!("P8x32 60x60: centre {c:.5} ({:+.2e}), quarter {q:.5} ({:+.2e}), balance {bal:.1e}", c / r50 - 1.0, q / r25 - 1.0);
+    println!(
+        "P8x32 60x60: centre {c:.5} ({:+.2e}), quarter {q:.5} ({:+.2e}), balance {bal:.1e}",
+        c / r50 - 1.0,
+        q / r25 - 1.0
+    );
     assert!((c / r50 - 1.0).abs() < 0.015 && (q / r25 - 1.0).abs() < 0.015);
     assert!(bal < 1e-9);
 }

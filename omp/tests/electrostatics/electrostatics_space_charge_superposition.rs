@@ -20,9 +20,36 @@ fn slab(v0: f64, rho: f64) -> Project {
     let e0 = 8.8541878128e-12;
     let (d, w) = (0.01f64, 0.003f64);
     let mut bld = B::new("space charge slab", "");
-    let bl = bld.add("fe_solid", "Dielectric", 300.0, 100.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.001)), ("min_size", n(0.001)), ("eps", n(3.0 * e0))]);
-    let all = fe::Area { name: "slab".into(), sel: vec![fe::Selector::Box { min: [-1.0; 3], max: [1.0; 3] }], surface_only: false };
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]), all]));
+    let bl = bld.add(
+        "fe_solid",
+        "Dielectric",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.001)),
+            ("min_size", n(0.001)),
+            ("eps", n(3.0 * e0)),
+        ],
+    );
+    let all = fe::Area {
+        name: "slab".into(),
+        sel: vec![fe::Selector::Box { min: [-1.0; 3], max: [1.0; 3] }],
+        surface_only: false,
+    };
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                all,
+            ],
+        ),
+    );
     let v1 = bld.add("voltage_bc", "Plus", 100.0, 100.0, &[("V", f(FnSpec::Const { v: v0 }))]);
     bld.con(v1, "surface", bl, "plus");
     let v2 = bld.add("voltage_bc", "Ground", 500.0, 100.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
@@ -52,9 +79,17 @@ fn electrostatics_space_charge_superposition() {
     }
     // charge only: symmetric gap, both electrodes grounded, each takes half of the cloud's image charge
     let qq = q(&r_q, "Plus");
-    assert!(qq < 0.0 && (qq - q(&r_q, "Ground")).abs() < 1e-6 * rho * area * d, "grounded electrodes: {qq} C and {} C, expected both −ρ A d / 2", q(&r_q, "Ground"));
+    assert!(
+        qq < 0.0 && (qq - q(&r_q, "Ground")).abs() < 1e-6 * rho * area * d,
+        "grounded electrodes: {qq} C and {} C, expected both −ρ A d / 2",
+        q(&r_q, "Ground")
+    );
     // energies: voltage only ½ C V0², charge only ρ² A d³ / (24 ε), together the sum
-    let (w_v, w_q, w_b) = (last(&r_v, "Dielectric", "stored energy W"), last(&r_q, "Dielectric", "stored energy W"), last(&r_b, "Dielectric", "stored energy W"));
+    let (w_v, w_q, w_b) = (
+        last(&r_v, "Dielectric", "stored energy W"),
+        last(&r_q, "Dielectric", "stored energy W"),
+        last(&r_b, "Dielectric", "stored energy W"),
+    );
     let c = eps * area / d;
     assert!(rel(w_v, 0.5 * c * v0 * v0) < 1e-6, "W(V0, 0) = {w_v} J, expected ½ C V0² = {} J", 0.5 * c * v0 * v0);
     let wq_exact = rho * rho * area * d.powi(3) / (24.0 * eps);

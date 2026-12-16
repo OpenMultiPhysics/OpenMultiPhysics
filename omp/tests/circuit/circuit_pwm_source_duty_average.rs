@@ -22,7 +22,20 @@ fn pwm_mean_equals_duty_for_every_carrier() {
     ];
     for (k, (name, lo, hi, d, carrier, phase, _)) in cases.iter().enumerate() {
         let y = 150.0 * k as f32;
-        let pw = m.add("el_pwm", name, 0.0, y, &[("lo", n(*lo)), ("hi", n(*hi)), ("fsw", n(10e3)), ("duty", f(FnSpec::Const { v: *d })), ("carrier", ch(carrier)), ("phase", n(*phase))]);
+        let pw = m.add(
+            "el_pwm",
+            name,
+            0.0,
+            y,
+            &[
+                ("lo", n(*lo)),
+                ("hi", n(*hi)),
+                ("fsw", n(10e3)),
+                ("duty", f(FnSpec::Const { v: *d })),
+                ("carrier", ch(carrier)),
+                ("phase", n(*phase)),
+            ],
+        );
         let rr = m.add("el_resistor", &format!("R{name}"), 150.0, y, &[("r", n(1000.0))]);
         let cc = m.add("el_capacitor", &format!("C{name}"), 300.0, y, &[("c", n(2.2e-6))]);
         m.con(pw, "p", rr, "p");

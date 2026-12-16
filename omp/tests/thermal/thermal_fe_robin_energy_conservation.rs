@@ -22,7 +22,16 @@ fn final_temperatures(dt: f64) -> (f64, f64) {
         "Block",
         300.0,
         0.0,
-        &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.02)), ("min_size", n(0.02)), ("rho", n(2700.0)), ("k", n(200.0)), ("cp", n(900.0)), ("T0", n(293.15))],
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(0.02)),
+            ("min_size", n(0.02)),
+            ("rho", n(2700.0)),
+            ("k", n(200.0)),
+            ("cp", n(900.0)),
+            ("T0", n(293.15)),
+        ],
     );
     b.set_fe(blk, solid_box([0.0; 3], [0.1, 0.1, 0.02], vec![plane_area("top", [0.0, 0.0, 0.02], [0.0, 0.0, 1.0])]));
     b.con(link, "a", hot, "node");
@@ -45,6 +54,9 @@ fn lumped_fe_pair_conserves_energy() {
     let tf = (486.0 * 400.0 + 486.0 * 293.15) / 972.0;
     for (dt, tol) in [(100.0, 0.01), (600.0, 0.15)] {
         let (th, tb) = final_temperatures(dt);
-        assert!((th - tf).abs() < tol && (tb - tf).abs() < tol, "dt = {dt} s: lumped {th} K, FE mean {tb} K vs energy balance {tf} K (tolerance {tol} K)");
+        assert!(
+            (th - tf).abs() < tol && (tb - tf).abs() < tol,
+            "dt = {dt} s: lumped {th} K, FE mean {tb} K vs energy balance {tf} K (tolerance {tol} K)"
+        );
     }
 }

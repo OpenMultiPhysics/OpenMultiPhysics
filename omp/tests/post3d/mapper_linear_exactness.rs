@@ -5,7 +5,7 @@
 //! Reference: f = 2 + x - 3y + z/2, |grad f| = sqrt(10.25).
 
 use crate::util::*;
-use omp::post3d::mapper::{map_nodal, MapMethod};
+use omp::post3d::mapper::{MapMethod, map_nodal};
 
 #[test]
 fn linear_fields_are_reproduced_by_consistent_mappings() {

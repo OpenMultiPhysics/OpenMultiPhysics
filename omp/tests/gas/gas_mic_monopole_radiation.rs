@@ -23,10 +23,17 @@ const F: f64 = 100.0;
 const Q0: f64 = 1.0e-3;
 
 fn run_mic(r_mic: f64, half: bool) -> CaseResult {
-    let pts: Vec<[f64; 2]> = (0..=1000).map(|k| [k as f64 * 1e-4, Q0 * (2.0 * std::f64::consts::PI * F * k as f64 * 1e-4).sin()]).collect();
+    let pts: Vec<[f64; 2]> =
+        (0..=1000).map(|k| [k as f64 * 1e-4, Q0 * (2.0 * std::f64::consts::PI * F * k as f64 * 1e-4).sin()]).collect();
     let mut b = B::new("monopole microphone", "");
     let src = b.add("gas_source", "Speaker", 0.0, 0.0, &[("q", f(FnSpec::Table { pts }))]);
-    let pipe = b.add("gas_pipe", "Tail", 200.0, 0.0, &[("length", n(0.05)), ("d_a", n(0.05)), ("d_b", n(0.05)), ("ncells", i(10)), ("friction", ch("Frictionless"))]);
+    let pipe = b.add(
+        "gas_pipe",
+        "Tail",
+        200.0,
+        0.0,
+        &[("length", n(0.05)), ("d_a", n(0.05)), ("d_b", n(0.05)), ("ncells", i(10)), ("friction", ch("Frictionless"))],
+    );
     let amb = b.add("gas_ambient", "Air", 400.0, 0.0, &[]);
     let mic = b.add("gas_mic", "Mic", 400.0, 150.0, &[("r", n(r_mic)), ("half_space", Value::Bool(half))]);
     b.con(src, "node", pipe, "a");
@@ -46,7 +53,10 @@ fn peak_and_crossings(r: &CaseResult) -> (f64, Vec<f64>) {
     let t = &r.time;
     let y = channel(r, "Mic", "sound pressure");
     let pk = y.iter().zip(t).filter(|(_, tt)| **tt > 0.05).fold(0.0f64, |a, (v, _)| a.max(v.abs()));
-    let cr = (0..t.len() - 1).filter(|k| t[*k] > 0.04 && y[*k] < 0.0 && y[*k + 1] >= 0.0).map(|k| t[k] + (t[k + 1] - t[k]) * (-y[k]) / (y[k + 1] - y[k])).collect();
+    let cr = (0..t.len() - 1)
+        .filter(|k| t[*k] > 0.04 && y[*k] < 0.0 && y[*k + 1] >= 0.0)
+        .map(|k| t[k] + (t[k + 1] - t[k]) * (-y[k]) / (y[k + 1] - y[k]))
+        .collect();
     (pk, cr)
 }
 
@@ -54,7 +64,9 @@ fn peak_and_crossings(r: &CaseResult) -> (f64, Vec<f64>) {
 fn lag(cr: &[f64], r_mic: f64, c: f64) -> Vec<f64> {
     let w = 2.0 * std::f64::consts::PI * F;
     let per = 1.0 / F;
-    cr.iter().map(|tc| (tc - r_mic / c + std::f64::consts::PI / (2.0 * w) + 0.5 * per).rem_euclid(per) - 0.5 * per).collect()
+    cr.iter()
+        .map(|tc| (tc - r_mic / c + std::f64::consts::PI / (2.0 * w) + 0.5 * per).rem_euclid(per) - 0.5 * per)
+        .collect()
 }
 
 #[test]

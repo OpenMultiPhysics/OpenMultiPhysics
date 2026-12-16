@@ -15,7 +15,8 @@
 
 use omp::pde::solid::mat::{engineering_constants, iso3d};
 use omp::pde::solid::micromech::{
-    Closure, closure, eshelby_spheroid, folgar_tucker, hashin_shtrikman, kg_from_enu, mori_tanaka, orientation_average, short_fibre_stiffness,
+    Closure, closure, eshelby_spheroid, folgar_tucker, hashin_shtrikman, kg_from_enu, mori_tanaka, orientation_average,
+    short_fibre_stiffness,
 };
 
 #[test]
@@ -36,17 +37,26 @@ fn solid_short_fibre_mori_tanaka_orientation() {
     let e_ud = engineering_constants(&ud).unwrap();
     let a_al = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
     let c_al = orientation_average(&ud, &a_al, &closure(&a_al, Closure::Quadratic));
-    let err = (0..6).flat_map(|i| (0..6).map(move |j| (i, j))).map(|(i, j)| (c_al[i][j] - ud[i][j]).abs()).fold(0.0f64, f64::max);
+    let err = (0..6)
+        .flat_map(|i| (0..6).map(move |j| (i, j)))
+        .map(|(i, j)| (c_al[i][j] - ud[i][j]).abs())
+        .fold(0.0f64, f64::max);
     assert!(err < 1e-8 * ud[0][0], "aligned average {err}");
     let a_iso = [[1.0 / 3.0, 0.0, 0.0], [0.0, 1.0 / 3.0, 0.0], [0.0, 0.0, 1.0 / 3.0]];
     let c_iso = orientation_average(&ud, &a_iso, &closure(&a_iso, Closure::Linear));
     let e_iso = engineering_constants(&c_iso).unwrap();
     println!("UD E1 = {:.4e}, E2 = {:.4e}; random 3D E = {:.4e}", e_ud.e[0], e_ud.e[1], e_iso.e[0]);
-    assert!((c_iso[0][0] - c_iso[1][1]).abs() < 1e-8 * c_iso[0][0] && (c_iso[0][0] - c_iso[0][1] - 2.0 * c_iso[3][3]).abs() < 1e-8 * c_iso[0][0]);
+    assert!(
+        (c_iso[0][0] - c_iso[1][1]).abs() < 1e-8 * c_iso[0][0]
+            && (c_iso[0][0] - c_iso[0][1] - 2.0 * c_iso[3][3]).abs() < 1e-8 * c_iso[0][0]
+    );
     assert!(e_iso.e[0] > e_ud.e[1] && e_iso.e[0] < e_ud.e[0]);
     let a_pl = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.0]];
     let c_pl = short_fibre_stiffness(em, num, ef, nuf, vf, 20.0, &a_pl, Closure::Hybrid).unwrap();
-    assert!((c_pl[0][0] - c_pl[1][1]).abs() < 1e-8 * c_pl[0][0] && (c_pl[5][5] - 0.5 * (c_pl[0][0] - c_pl[0][1])).abs() < 1e-8 * c_pl[0][0]);
+    assert!(
+        (c_pl[0][0] - c_pl[1][1]).abs() < 1e-8 * c_pl[0][0]
+            && (c_pl[5][5] - 0.5 * (c_pl[0][0] - c_pl[0][1])).abs() < 1e-8 * c_pl[0][0]
+    );
     let mut prev = 0.0f64;
     for ar in [1.0, 2.0, 5.0, 10.0, 50.0, 1000.0] {
         let e1 = engineering_constants(&mori_tanaka(&cm, &cf, vf, &eshelby_spheroid(num, ar)).unwrap()).unwrap().e[0];
@@ -68,6 +78,9 @@ fn solid_short_fibre_mori_tanaka_orientation() {
     // Folgar–Tucker with rotary diffusion from the isotropic state
     let a = folgar_tucker(&a_iso, &l, 0.01, 20.0, Closure::Hybrid, 50.0, 5000);
     let tr = a[0][0] + a[1][1] + a[2][2];
-    println!("Folgar–Tucker C_I = 0.01: a11 = {:.4}, a22 = {:.4}, a33 = {:.4}, trace = {tr:.12}", a[0][0], a[1][1], a[2][2]);
+    println!(
+        "Folgar–Tucker C_I = 0.01: a11 = {:.4}, a22 = {:.4}, a33 = {:.4}, trace = {tr:.12}",
+        a[0][0], a[1][1], a[2][2]
+    );
     assert!((tr - 1.0).abs() < 1e-10 && a[0][0] > 0.6 && (a[0][1] - a[1][0]).abs() < 1e-12);
 }

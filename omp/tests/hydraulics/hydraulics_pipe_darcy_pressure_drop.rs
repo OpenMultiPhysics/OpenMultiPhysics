@@ -20,8 +20,20 @@ fn colebrook(re: f64, rr: f64) -> f64 {
 #[test]
 fn pipe_darcy_pressure_drop() {
     let mut b = B::new("pipe", "Darcy-Weisbach check");
-    let src = b.add("hyd_ambient", "Source", 0.0, 0.0, &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: 60.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
-    let pipe = b.add("hyd_pipe", "Pipe", 200.0, 0.0, &[("len", n(50.0)), ("d", n(25.0)), ("rough", n(15.0)), ("k_minor", n(1.5)), ("dz", n(2.0))]);
+    let src = b.add(
+        "hyd_ambient",
+        "Source",
+        0.0,
+        0.0,
+        &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: 60.0 })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
+    let pipe = b.add(
+        "hyd_pipe",
+        "Pipe",
+        200.0,
+        0.0,
+        &[("len", n(50.0)), ("d", n(25.0)), ("rough", n(15.0)), ("k_minor", n(1.5)), ("dz", n(2.0))],
+    );
     let tank = b.add("hyd_tank", "Tank", 400.0, 0.0, &[("T0", n(293.15))]);
     b.con(src, "node", pipe, "in");
     b.con(pipe, "out", tank, "node");

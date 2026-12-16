@@ -55,14 +55,8 @@ fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
     let dy = prob.dy();
     for j in 0..ny {
         let s = ((j as f64 + 0.5) * dy) / ly;
-        prob.west_bc[j] = FlowBoundaryBc::Inlet {
-            u_n: 4.0 * u_max * s * (1.0 - s),
-            u_t: 0.0,
-        };
-        prob.east_bc[j] = FlowBoundaryBc::Outlet {
-            p_out_pa: 0.0,
-            group: 0,
-        };
+        prob.west_bc[j] = FlowBoundaryBc::Inlet { u_n: 4.0 * u_max * s * (1.0 - s), u_t: 0.0 };
+        prob.east_bc[j] = FlowBoundaryBc::Outlet { p_out_pa: 0.0, group: 0 };
     }
 
     let open_fluid = vec![1.0_f64; prob.n_cells()];
@@ -70,11 +64,7 @@ fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
     let ev = eval_fluid_cht(&prob, &open_fluid, false, &mut cache).expect("Poiseuille solve");
 
     // 1. Machine-precision discrete continuity.
-    assert!(
-        ev.mass_imbalance_rel < 1e-12,
-        "Stokes Poiseuille mass imbalance {:.3e} >= 1e-12",
-        ev.mass_imbalance_rel
-    );
+    assert!(ev.mass_imbalance_rel < 1e-12, "Stokes Poiseuille mass imbalance {:.3e} >= 1e-12", ev.mass_imbalance_rel);
 
     // 2. Closed-form Poiseuille pressure drop and power dissipation.
     let dp_exact = 8.0 * mu * u_max * lx / (ly * ly); // 0.20 Pa
@@ -102,8 +92,7 @@ fn stokes_poiseuille_pressure_drop_and_mass_conservation() {
 
     // 3. Centerline velocity at mid-channel matches parabolic peak u_max.
     let mid_i = nx / 2;
-    let u_center_avg = 0.5
-        * (ev.u_cell[prob.cell_idx(mid_i, ny / 2 - 1)] + ev.u_cell[prob.cell_idx(mid_i, ny / 2)]);
+    let u_center_avg = 0.5 * (ev.u_cell[prob.cell_idx(mid_i, ny / 2 - 1)] + ev.u_cell[prob.cell_idx(mid_i, ny / 2)]);
     // At y = H/2 +/- dy/2, exact parabola value is u_max * (1 - 1/ny^2).
     let u_mid_exact = u_max * (1.0 - 1.0 / ((ny * ny) as f64));
     let u_rel = (u_center_avg - u_mid_exact).abs() / u_mid_exact;
@@ -132,18 +121,9 @@ fn coupled_navier_stokes_cht_adjoint_matches_centered_fd() {
         .collect();
 
     let mut cache = FluidChtSolverCache::default();
-    let base = eval_fluid_cht_all_sensitivities(&prob, &rho, &mut cache)
-        .expect("coupled NS+CHT adjoint solve");
-    assert!(
-        base.mass_imbalance_rel < 1e-12,
-        "NS+CHT mass imbalance {:.3e} >= 1e-12",
-        base.mass_imbalance_rel
-    );
-    assert!(
-        base.energy_imbalance_rel < 1e-12,
-        "NS+CHT energy imbalance {:.3e} >= 1e-12",
-        base.energy_imbalance_rel
-    );
+    let base = eval_fluid_cht_all_sensitivities(&prob, &rho, &mut cache).expect("coupled NS+CHT adjoint solve");
+    assert!(base.mass_imbalance_rel < 1e-12, "NS+CHT mass imbalance {:.3e} >= 1e-12", base.mass_imbalance_rel);
+    assert!(base.energy_imbalance_rel < 1e-12, "NS+CHT energy imbalance {:.3e} >= 1e-12", base.energy_imbalance_rel);
 
     let probes = [
         prob.cell_idx(1, 3),
@@ -201,8 +181,8 @@ fn borrvall_petersson_pipe_bend_mma_reduces_dissipation() {
     let mut prob_qfin = prob.clone();
     prob_qfin.q_brinkman = 0.1;
     let mut cache = FluidChtSolverCache::default();
-    let unif = eval_fluid_cht(&prob_qfin, &vec![vol_max; prob.n_cells()], false, &mut cache)
-        .expect("uniform baseline solve");
+    let unif =
+        eval_fluid_cht(&prob_qfin, &vec![vol_max; prob.n_cells()], false, &mut cache).expect("uniform baseline solve");
 
     assert!(
         res.final_vol_frac <= vol_max + 1e-3,

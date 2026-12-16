@@ -43,9 +43,24 @@ fn alt_monitor_matches_the_acceleration_factor_and_the_zero_failure_sizing() {
         let af_mean = eq_s / duration_s;
         let af_peak = (0..t.len()).map(af).fold(0.0, f64::max);
         assert_rel_close(metric(&r, name, "simulated duration"), duration_s / 3600.0, 1e-9, "simulated duration");
-        assert_rel_close(metric(&r, name, "equivalent field time"), eq_s / 3600.0, 1e-9, &format!("case {case} equivalent field time"));
-        assert_rel_close(metric(&r, name, "mean acceleration factor"), af_mean, 1e-9, &format!("case {case} mean acceleration factor"));
-        assert_rel_close(metric(&r, name, "peak acceleration factor"), af_peak, 1e-9, &format!("case {case} peak acceleration factor"));
+        assert_rel_close(
+            metric(&r, name, "equivalent field time"),
+            eq_s / 3600.0,
+            1e-9,
+            &format!("case {case} equivalent field time"),
+        );
+        assert_rel_close(
+            metric(&r, name, "mean acceleration factor"),
+            af_mean,
+            1e-9,
+            &format!("case {case} mean acceleration factor"),
+        );
+        assert_rel_close(
+            metric(&r, name, "peak acceleration factor"),
+            af_peak,
+            1e-9,
+            &format!("case {case} peak acceleration factor"),
+        );
         // the voltage factor alone: the ALT bus at 960 V is (1.2)^4 = 2.0736 times the 800 V acceleration
         assert!((vb.iter().cloned().fold(0.0, f64::max) - v_bus[case]).abs() < 1e-6, "bus voltage of case {case}");
 
@@ -55,9 +70,19 @@ fn alt_monitor_matches_the_acceleration_factor_and_the_zero_failure_sizing() {
         let den = n_units * -(1.0f64 - q).ln();
         let t_required = 30000.0 / af_mean * (num / den).powf(1.0 / beta);
         let b10_field = af_mean * 1000.0 * (den / num).powf(1.0 / beta);
-        assert_rel_close(metric(&r, name, "required ALT test duration"), t_required, 1e-9, &format!("case {case} required test duration"));
+        assert_rel_close(
+            metric(&r, name, "required ALT test duration"),
+            t_required,
+            1e-9,
+            &format!("case {case} required test duration"),
+        );
         assert_rel_close(metric(&r, name, "B10 field life"), b10_field, 1e-9, &format!("case {case} B10 field life"));
-        assert_rel_close(metric(&r, name, "projected field operating time"), af_mean * 1000.0, 1e-9, &format!("case {case} projected field time"));
+        assert_rel_close(
+            metric(&r, name, "projected field operating time"),
+            af_mean * 1000.0,
+            1e-9,
+            &format!("case {case} projected field time"),
+        );
         // Weibull B1 from B10: ratio (ln(1/0.99)/ln(1/0.9))^(1/beta)
         let ratio = ((1.0f64 / 0.99).ln() / (1.0f64 / 0.90).ln()).powf(1.0 / beta);
         assert_rel_close(metric(&r, name, "B1 life"), b10_field * ratio, 1e-9, &format!("case {case} B1 life"));

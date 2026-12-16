@@ -40,13 +40,22 @@ fn speed(dt: f64) -> (Vec<f64>, Vec<f64>) {
 #[test]
 fn pid_loop_converges_with_the_step() {
     let runs: Vec<(Vec<f64>, Vec<f64>)> = [4e-3, 2e-3, 1e-3].iter().map(|dt| speed(*dt)).collect();
-    let e: Vec<f64> = runs.iter().map(|(t, w)| t.iter().zip(w).map(|(t, w)| (w - exact(*t)).abs()).fold(0.0, f64::max) / SP).collect();
+    let e: Vec<f64> = runs
+        .iter()
+        .map(|(t, w)| t.iter().zip(w).map(|(t, w)| (w - exact(*t)).abs()).fold(0.0, f64::max) / SP)
+        .collect();
     let orders = [(e[0] / e[1]).log2(), (e[1] / e[2]).log2()];
     println!("relative errors {e:?}, observed orders {orders:?}");
     for (k, p) in orders.iter().enumerate() {
         assert!((p - 1.0).abs() <= 0.2, "halving {}: observed order {p:.2} (errors {e:?}), expected 1 +/- 0.2", k + 1);
     }
     assert_eq!(runs[1].0.len(), runs[2].0.len());
-    let rich = runs[1].0.iter().zip(runs[1].1.iter().zip(&runs[2].1)).map(|(t, (wc, wf))| (2.0 * wf - wc - exact(*t)).abs()).fold(0.0, f64::max) / SP;
+    let rich = runs[1]
+        .0
+        .iter()
+        .zip(runs[1].1.iter().zip(&runs[2].1))
+        .map(|(t, (wc, wf))| (2.0 * wf - wc - exact(*t)).abs())
+        .fold(0.0, f64::max)
+        / SP;
     assert!(rich < 0.25 * e[2], "Richardson-extrapolated error {rich:.3e} vs the finest run {:.3e}", e[2]);
 }

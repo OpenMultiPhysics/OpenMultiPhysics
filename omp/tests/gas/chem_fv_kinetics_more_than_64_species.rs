@@ -24,7 +24,9 @@ const BLOCK: usize = 20;
 const DT: f64 = 1e-3;
 
 fn write_mechanism(k: f64) -> std::path::PathBuf {
-    let mut y = String::from("units: {length: m, quantity: kmol, activation-energy: J/kmol}\nphases:\n- name: chain\n  thermo: ideal-gas\n  elements: [N]\n  species: [");
+    let mut y = String::from(
+        "units: {length: m, quantity: kmol, activation-energy: J/kmol}\nphases:\n- name: chain\n  thermo: ideal-gas\n  elements: [N]\n  species: [",
+    );
     y += &(0..N).map(|i| format!("S{i}")).collect::<Vec<_>>().join(", ");
     y += "]\nspecies:\n";
     for i in 0..N {
@@ -55,7 +57,8 @@ fn species_jacobian_is_kept_for_mechanisms_above_64_species() {
     let y0 = y.clone();
     let mut scratch = Scratch::new(N);
     let mut h = 0.0;
-    let steps = kin.react(&mech, 1.0, 300.0, &mut y, DT, &mut h, &mut scratch).unwrap_or_else(|e| panic!("react failed: {e}"));
+    let steps =
+        kin.react(&mech, 1.0, 300.0, &mut y, DT, &mut h, &mut scratch).unwrap_or_else(|e| panic!("react failed: {e}"));
     let _ = std::fs::remove_file(&path);
 
     // exact solution from the eigen-decomposition of the path Laplacian
@@ -70,7 +73,12 @@ fn species_jacobian_is_kept_for_mechanisms_above_64_species() {
         }
     }
     let err = y.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    assert!(err < 3e-5, "largest mass-fraction error {err:e} after {steps} steps (first species {} vs exact {})", y[0], exact[0]);
+    assert!(
+        err < 3e-5,
+        "largest mass-fraction error {err:e} after {steps} steps (first species {} vs exact {})",
+        y[0],
+        exact[0]
+    );
     let sum: f64 = y.iter().sum();
     assert!((sum - 1.0).abs() < 1e-12, "mass fractions sum to {sum}");
     assert!(y.iter().all(|v| *v >= 0.0), "negative mass fraction");

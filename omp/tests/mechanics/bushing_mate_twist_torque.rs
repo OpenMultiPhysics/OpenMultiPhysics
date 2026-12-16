@@ -22,7 +22,14 @@ fn bushing_mate_twist_torque() {
         "Mount",
         50.0,
         0.0,
-        &[("pos", v3(0.0, 0.0, 1.0)), ("type", ch("Mate (6 DOF, ChLinkMate-style)")), ("kt", v3(1e6, 1e6, kz)), ("kr", v3(1e4, 1e4, krz)), ("ct", v3(10.0, 10.0, 10.0)), ("cr", v3(1.0, 1.0, 1.0))],
+        &[
+            ("pos", v3(0.0, 0.0, 1.0)),
+            ("type", ch("Mate (6 DOF, ChLinkMate-style)")),
+            ("kt", v3(1e6, 1e6, kz)),
+            ("kr", v3(1e4, 1e4, krz)),
+            ("ct", v3(10.0, 10.0, 10.0)),
+            ("cr", v3(1.0, 1.0, 1.0)),
+        ],
     );
     let mo = bld.add("force", "Twist", 150.0, 0.0, &[("type", ch("Moment")), ("dir", v3(0.0, 0.0, t))]);
     bld.con(bu, "A", blk, "frame");

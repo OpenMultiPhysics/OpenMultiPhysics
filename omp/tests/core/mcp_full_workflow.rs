@@ -64,7 +64,11 @@ fn build_check_run_edit_save_reopen_rerun() {
 
     // ---- build, without the ground
     assert!(ok(&l, "new_model", json!({"name": "RC workflow"})).contains("RC workflow"));
-    ok(&l, "add_component", json!({"kind": "el_vsource", "name": "V1", "x": 80, "y": 120, "params": {"wave": "Pulse", "v1": 0, "v2": 5, "width": 1, "period": 0}}));
+    ok(
+        &l,
+        "add_component",
+        json!({"kind": "el_vsource", "name": "V1", "x": 80, "y": 120, "params": {"wave": "Pulse", "v1": 0, "v2": 5, "width": 1, "period": 0}}),
+    );
     ok(&l, "add_component", json!({"kind": "el_resistor", "name": "R1", "x": 260, "y": 60, "params": {"r": 1000}}));
     ok(&l, "add_component", json!({"kind": "el_capacitor", "name": "C1", "x": 440, "y": 120, "params": {"c": 1e-6}}));
     let r = ok(&l, "connect", json!({"links": [link("V1", "p", "R1", "p"), link("R1", "n", "C1", "p")]}));
@@ -109,7 +113,10 @@ fn build_check_run_edit_save_reopen_rerun() {
     assert_eq!(ok(&l, "rename_component", json!({"component": "R1", "name": "Rcharge"})), "renamed R1 -> Rcharge");
     let e = call(&l, "rename_component", json!({"component": "C1", "name": "Rcharge"})).unwrap_err();
     assert!(e.contains("exists already"), "{e}");
-    assert!(ok(&l, "move_component", json!({"component": "Rcharge", "x": 300, "y": 80})).contains("moved 'Rcharge' to (300, 80)"));
+    assert!(
+        ok(&l, "move_component", json!({"component": "Rcharge", "x": 300, "y": 80}))
+            .contains("moved 'Rcharge' to (300, 80)")
+    );
     assert!(ok(&l, "get_component", json!({"component": "Rcharge"})).contains("at (300, 80)"));
     assert!(ok(&l, "add_case", json!({"name": "Second"})).contains("added case [1] 'Second'"));
     assert!(ok(&l, "model_summary", json!({})).contains("[1] Second"));
@@ -130,10 +137,18 @@ fn build_check_run_edit_save_reopen_rerun() {
     // ---- rerun after the edits: the same channels (the resistor channels carry the new name)
     ok(&l, "run_study", json!({}));
     let second = export(&l, &dir.join("second.csv"));
-    assert!(second.0.iter().any(|h| h.starts_with("Rcharge: voltage")) && !second.0.iter().any(|h| h.starts_with("R1:")), "{:?}", second.0);
+    assert!(
+        second.0.iter().any(|h| h.starts_with("Rcharge: voltage")) && !second.0.iter().any(|h| h.starts_with("R1:")),
+        "{:?}",
+        second.0
+    );
     same(&column(&second, "time [s]"), &t, "time after the edits");
     same(&column(&second, "C1: voltage [V]"), &vc, "C1 voltage after the edits");
-    same(&column(&second, "Rcharge: current [A]"), &column(&first, "R1: current [A]"), "resistor current under its new name");
+    same(
+        &column(&second, "Rcharge: current [A]"),
+        &column(&first, "R1: current [A]"),
+        "resistor current under its new name",
+    );
 
     // ---- save as .ompr with the results, reopen in a fresh session
     let path = dir.join("workflow.ompr");
@@ -141,7 +156,10 @@ fn build_check_run_edit_save_reopen_rerun() {
     assert!(r.contains("1 result case(s)"), "{r}");
     let fresh = Local::new();
     let r = ok(&fresh, "open_model", json!({"path": path.display().to_string()}));
-    assert!(r.contains("'RC workflow'") && r.contains("4 components, 4 connections") && r.contains("1 result case(s)"), "{r}");
+    assert!(
+        r.contains("'RC workflow'") && r.contains("4 components, 4 connections") && r.contains("1 result case(s)"),
+        "{r}"
+    );
     let reopened = ok(&fresh, "model_summary", json!({}));
     assert!(reopened.lines().next().unwrap_or("").contains(&format!("; file {}", path.display())), "{reopened}");
     let strip_file = |s: &str| {

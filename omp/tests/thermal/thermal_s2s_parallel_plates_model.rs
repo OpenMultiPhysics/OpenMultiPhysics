@@ -22,6 +22,9 @@ fn s2s_parallel_plates_model_exchange() {
     assert!((q1 - 442.698).abs() < 1e-3 * 442.698, "plate 1: {q1} W/m² vs 442.698");
     assert!((q2 - 439.901).abs() < 1e-3 * 439.901, "plate 2: {q2} W/m² vs 439.901");
     let ideal = 5.670_374_419e-8 * (400f64.powi(4) - 300f64.powi(4)) / (1.0 / 0.8 + 1.0 / 0.5 - 1.0);
-    assert!((q1 - ideal).abs() < 6e-3 * ideal && (q2 - ideal).abs() < 6e-3 * ideal, "{q1}, {q2} vs infinite plates {ideal}");
+    assert!(
+        (q1 - ideal).abs() < 6e-3 * ideal && (q2 - ideal).abs() < 6e-3 * ideal,
+        "{q1}, {q2} vs infinite plates {ideal}"
+    );
     assert!(q1 > q2, "the surroundings take the difference: {q1} vs {q2}");
 }

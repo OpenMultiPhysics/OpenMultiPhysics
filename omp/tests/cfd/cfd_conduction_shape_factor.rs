@@ -51,7 +51,11 @@ fn conduction_from_a_cylinder_in_a_square() {
         "Cylinder",
         0.0,
         0.0,
-        &[("source", ch("Geometry asset")), ("heat", ch("Resolved (LBM temperature field)")), ("T_wall", f(FnSpec::Const { v: 300.0 + DT }))],
+        &[
+            ("source", ch("Geometry asset")),
+            ("heat", ch("Resolved (LBM temperature field)")),
+            ("T_wall", f(FnSpec::Const { v: 300.0 + DT })),
+        ],
     );
     b.set_geom(cyl, circle_asset("Cylinder", [0.0, 0.0], 0.5 * D));
     b.con(cyl, "domain", dom, "objects");

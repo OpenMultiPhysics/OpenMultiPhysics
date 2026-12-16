@@ -29,7 +29,14 @@ fn hertz_static_indentation() {
             "Ball",
             100.0,
             0.0,
-            &[("density", n(rho)), ("pos", v3(0.0, 0.0, radius)), ("collide", b(true)), ("restitution", n(0.0)), ("friction", n(0.5)), ("young", n(young))],
+            &[
+                ("density", n(rho)),
+                ("pos", v3(0.0, 0.0, radius)),
+                ("collide", b(true)),
+                ("restitution", n(0.0)),
+                ("friction", n(0.5)),
+                ("young", n(young)),
+            ],
         );
         bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], radius));
         let mut p = bld.p;

@@ -11,7 +11,8 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -31,7 +32,11 @@ fn sensor_gain_actuator_loop_closes_a_speed_loop_on_a_torque_source() {
     for i in 0..t.len() {
         worst = worst.max((w[i] - w_ss * (1.0 - (-t[i] / tau).exp())).abs());
     }
-    assert!(worst < 0.01 * w_ss, "worst deviation from the first-order response {worst} rad/s (1 % of w_ss = {})", 0.01 * w_ss);
+    assert!(
+        worst < 0.01 * w_ss,
+        "worst deviation from the first-order response {worst} rad/s (1 % of w_ss = {})",
+        0.01 * w_ss
+    );
     assert_rel_close(*w.last().unwrap(), w_ss, 0.003, "final speed");
     assert!(t[t.len() - 1] > 8.0 * tau, "run too short to settle");
 

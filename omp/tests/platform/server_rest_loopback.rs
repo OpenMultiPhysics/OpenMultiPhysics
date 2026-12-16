@@ -52,7 +52,15 @@ impl Api {
         if bytes.is_some() {
             h.push(("Content-Type".into(), "application/json".into()));
         }
-        http_request(&agent(Duration::from_secs(120)), method, &format!("{}{path}", self.base), &h, bytes.as_deref(), 1 << 26).unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+        http_request(
+            &agent(Duration::from_secs(120)),
+            method,
+            &format!("{}{path}", self.base),
+            &h,
+            bytes.as_deref(),
+            1 << 26,
+        )
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
     }
 
     /// A request with the right token: status and JSON body (`Null` when the body is not JSON).
@@ -92,8 +100,16 @@ fn token_not_found_bad_request_and_session_limit() {
     assert_eq!(code(&serde_json::from_slice(&denied.body).unwrap()), "unauthorized");
     assert_eq!(api.send("GET", "/examples", Some("wrong"), None).status, 401);
     assert_eq!(api.send("POST", "/sessions", None, Some(&json!({"example": "el_rc_step"}))).status, 401);
-    assert_eq!(api.send("GET", "/examples?token=s3cret", None, None).status, 200, "the token may come in the query of a GET");
-    assert_eq!(api.send("POST", "/sessions?token=s3cret", None, Some(&json!({"example": "el_rc_step"}))).status, 401, "but not of a POST");
+    assert_eq!(
+        api.send("GET", "/examples?token=s3cret", None, None).status,
+        200,
+        "the token may come in the query of a GET"
+    );
+    assert_eq!(
+        api.send("POST", "/sessions?token=s3cret", None, Some(&json!({"example": "el_rc_step"}))).status,
+        401,
+        "but not of a POST"
+    );
 
     // the example list and one example
     let (st, ex) = api.call("GET", "/examples?q=el_rc_step", None);
@@ -106,7 +122,8 @@ fn token_not_found_bad_request_and_session_limit() {
     let (st, v) = api.call("GET", "/examples/no_such_example", None);
     assert_eq!((st, code(&v)), (404, "not_found"), "{v}");
     assert!(message(&v).contains("no_such_example"), "the answer names the example: {v}");
-    for path in ["/sessions/s-nope", "/sessions/s-nope/model", "/runs/r-nope", "/runs/r-nope/results", "/nothing/here"] {
+    for path in ["/sessions/s-nope", "/sessions/s-nope/model", "/runs/r-nope", "/runs/r-nope/results", "/nothing/here"]
+    {
         let (st, v) = api.call("GET", path, None);
         assert_eq!((st, code(&v)), (404, "not_found"), "{path}: {v}");
     }
@@ -114,7 +131,15 @@ fn token_not_found_bad_request_and_session_limit() {
     assert_eq!((st, code(&v)), (404, "not_found"), "{v}");
     let (st, v) = api.call("POST", "/sessions", Some(&json!({"example": "no_such_example"})));
     assert_eq!((st, code(&v)), (404, "not_found"), "{v}");
-    let other_version = http_request(&agent(Duration::from_secs(60)), "GET", &api.base.replace("/api/v1", "/api/v2/health"), &[("Authorization".into(), "Bearer s3cret".into())], None, 1 << 20).unwrap();
+    let other_version = http_request(
+        &agent(Duration::from_secs(60)),
+        "GET",
+        &api.base.replace("/api/v1", "/api/v2/health"),
+        &[("Authorization".into(), "Bearer s3cret".into())],
+        None,
+        1 << 20,
+    )
+    .unwrap();
     assert_eq!(other_version.status, 404, "an unknown API version is not served");
     assert!(other_version.text().contains("/api/v1"), "the answer says where the API is: {}", other_version.text());
 
@@ -122,7 +147,15 @@ fn token_not_found_bad_request_and_session_limit() {
     let (st, v) = api.call("POST", "/sessions", Some(&json!({})));
     assert_eq!((st, code(&v)), (400, "bad_request"), "{v}");
     assert!(message(&v).contains("example"), "the answer says what to give: {v}");
-    let raw = http_request(&agent(Duration::from_secs(60)), "POST", &format!("{}/sessions", api.base), &[("Authorization".into(), "Bearer s3cret".into())], Some(b"{not json"), 1 << 20).unwrap();
+    let raw = http_request(
+        &agent(Duration::from_secs(60)),
+        "POST",
+        &format!("{}/sessions", api.base),
+        &[("Authorization".into(), "Bearer s3cret".into())],
+        Some(b"{not json"),
+        1 << 20,
+    )
+    .unwrap();
     assert_eq!(raw.status, 400, "{}", raw.text());
 
     // the session limit: two sessions fit, a third is refused with 429, closing one makes room
@@ -152,7 +185,8 @@ fn session_edit_run_results_export_and_delete() {
     assert_eq!((st, chk["errors"].as_u64()), (200, Some(0)), "{chk}");
 
     // edit the resistor through the REST API, then run: the run uses the edited model
-    let (st, patch) = api.call("PATCH", &format!("/sessions/{sid}/components/R1"), Some(&json!({"params": {"r": 2000.0}})));
+    let (st, patch) =
+        api.call("PATCH", &format!("/sessions/{sid}/components/R1"), Some(&json!({"params": {"r": 2000.0}})));
     assert_eq!(st, 200, "{patch}");
     assert_eq!(patch["component"]["name"], "R1");
     let (st, run) = api.call("POST", &format!("/sessions/{sid}/runs"), Some(&json!({})));
@@ -188,7 +222,11 @@ fn session_edit_run_results_export_and_delete() {
     // the listing of channels, the log and the CSV export of the finished run
     let (st, list) = api.call("GET", &format!("/runs/{rid}/cases/0/channels?q=voltage"), None);
     assert_eq!(st, 200);
-    assert!(list["channels"].as_array().unwrap().iter().all(|c| c["name"].as_str().unwrap().contains("voltage") || c["component"].as_str().unwrap().to_lowercase().contains("voltage")), "{list}");
+    assert!(
+        list["channels"].as_array().unwrap().iter().all(|c| c["name"].as_str().unwrap().contains("voltage")
+            || c["component"].as_str().unwrap().to_lowercase().contains("voltage")),
+        "{list}"
+    );
     let (st, log) = api.call("GET", &format!("/runs/{rid}/log"), None);
     assert_eq!(st, 200);
     assert!(!log["lines"].as_array().unwrap().is_empty(), "the run left a log: {log}");
@@ -214,7 +252,15 @@ fn session_edit_run_results_export_and_delete() {
     let dir = crate::cli_support::scratch("server-rest");
     let path = write_json(&dir, "no_ground.json", &rc_model_without_ground());
     let broken = std::fs::read(&path).unwrap();
-    let put = http_request(&agent(Duration::from_secs(60)), "PUT", &format!("{}/sessions/{sid}/model", api.base), &[("Content-Type".into(), "application/json".into())], Some(&broken), 1 << 24).unwrap();
+    let put = http_request(
+        &agent(Duration::from_secs(60)),
+        "PUT",
+        &format!("{}/sessions/{sid}/model", api.base),
+        &[("Content-Type".into(), "application/json".into())],
+        Some(&broken),
+        1 << 24,
+    )
+    .unwrap();
     assert_eq!(put.status, 200, "{}", put.text());
     let (st, v) = api.call("POST", &format!("/sessions/{sid}/runs"), Some(&json!({})));
     assert_eq!((st, code(&v)), (422, "invalid_model"), "{v}");

@@ -16,7 +16,18 @@ use omp::hyd::wave::GasParams;
 
 #[test]
 fn henry_gas_release() {
-    let par = GasParams { n_nuc: 1e11, r_min: 2e-6, sigma: 0.03, kappa: 1.0, theta0: 0.002, theta_tot: 0.002 + 0.09, bunsen: 0.09, tau_rel: 0.05, tau_abs: 100.0, p_ref: 101_325.0 };
+    let par = GasParams {
+        n_nuc: 1e11,
+        r_min: 2e-6,
+        sigma: 0.03,
+        kappa: 1.0,
+        theta0: 0.002,
+        theta_tot: 0.002 + 0.09,
+        bunsen: 0.09,
+        tau_rel: 0.05,
+        tau_abs: 100.0,
+        p_ref: 101_325.0,
+    };
     // equilibrium: θ_tot − α_B·p/p_ref above the floor of the nuclei
     let p_low = 0.2e5;
     let eq = par.theta_eq(p_low);
@@ -47,10 +58,17 @@ fn henry_gas_release() {
         let k = henry_bulk(k_l, p, theta0, bunsen, p_sat, p0, gamma);
         assert!((k - k_fd).abs() < 1e-6 * k, "Henry bulk modulus at {p} Pa: {k} vs finite difference {k_fd}");
         // dissolution softens the mixture against free air that stays free
-        assert!(k < henry_bulk(k_l, p, theta0, 0.0, p_sat, p0, gamma), "dissolving air must lower the bulk modulus at {p} Pa");
+        assert!(
+            k < henry_bulk(k_l, p, theta0, 0.0, p_sat, p0, gamma),
+            "dissolving air must lower the bulk modulus at {p} Pa"
+        );
     }
     let p_c = p0 * theta_tot / bunsen;
-    assert_eq!(henry_bulk(k_l, 1.01 * p_c, theta0, bunsen, p_sat, p0, gamma), k_l, "above the critical pressure all air is dissolved");
+    assert_eq!(
+        henry_bulk(k_l, 1.01 * p_c, theta0, bunsen, p_sat, p0, gamma),
+        k_l,
+        "above the critical pressure all air is dissolved"
+    );
     for p in [2e5, 10e5, 50e5] {
         let a = henry_bulk(k_l, p, 1e-4, 0.0, p_sat, p0, 1.2);
         let b = mixture_bulk(k_l, p, 1e-4, p0, 1.2);

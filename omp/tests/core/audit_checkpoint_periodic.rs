@@ -46,13 +46,7 @@ impl Drop for TempFile {
 #[test]
 fn periodic_steady_state_auto_stop() {
     let mut bld = B::new("RC sine periodic", "");
-    let v = bld.add(
-        "el_vsource",
-        "V1",
-        80.0,
-        120.0,
-        &[("wave", ch("Sine")), ("amp", n(5.0)), ("freq", n(100.0))],
-    );
+    let v = bld.add("el_vsource", "V1", 80.0, 120.0, &[("wave", ch("Sine")), ("amp", n(5.0)), ("freq", n(100.0))]);
     let r = bld.add("el_resistor", "R1", 260.0, 60.0, &[("r", n(100.0))]);
     let c = bld.add("el_capacitor", "C1", 440.0, 120.0, &[("c", n(10e-6))]);
     let g = bld.add("el_ground", "GND", 260.0, 220.0, &[]);
@@ -79,21 +73,12 @@ fn periodic_steady_state_auto_stop() {
         "expected early stop well before 0.5 s (>= 3 cycles = 0.03 s), got t_final = {t_final:.6} s"
     );
 
-    let periodic_metric = res
-        .metrics
-        .iter()
-        .find(|(_, name, _, _)| name == "periodic steady state");
+    let periodic_metric = res.metrics.iter().find(|(_, name, _, _)| name == "periodic steady state");
     let (_, _, cycles, unit) = periodic_metric.expect("missing 'periodic steady state' metric");
     assert_eq!(unit, "cycles");
-    assert!(
-        *cycles >= 3.0 && *cycles < 10.0,
-        "expected convergence in 3..10 cycles, got {cycles}"
-    );
+    assert!(*cycles >= 3.0 && *cycles < 10.0, "expected convergence in 3..10 cycles, got {cycles}");
 
-    let residual_metric = res
-        .metrics
-        .iter()
-        .find(|(_, name, _, _)| name == "periodic steady state residual");
+    let residual_metric = res.metrics.iter().find(|(_, name, _, _)| name == "periodic steady state residual");
     let (_, _, residual, _) = residual_metric.expect("missing 'periodic steady state residual' metric");
     assert!(
         *residual <= p.study.periodic_tol,
@@ -107,10 +92,7 @@ fn periodic_steady_state_auto_stop() {
     let wrc = 2.0 * PI * 100.0 * 100.0 * 10e-6;
     let vc_exact = -5.0 * wrc / (1.0 + wrc * wrc);
     let vc_final = last(&res, "C1", "voltage");
-    assert!(
-        rel(vc_final, vc_exact) < 5e-3,
-        "steady-state v_C(kT): got {vc_final:.6} V vs analytic {vc_exact:.6} V"
-    );
+    assert!(rel(vc_final, vc_exact) < 5e-3, "steady-state v_C(kT): got {vc_final:.6} V vs analytic {vc_exact:.6} V");
 
     let audit = res.audit.as_ref().expect("physics audit should be populated");
     assert_eq!(
@@ -138,17 +120,11 @@ fn checkpoint_omps_save_and_restart() {
         (v1_final - v_5tau).abs() < 1e-3,
         "run 1 final capacitor voltage: got {v1_final:.6} V vs analytic {v_5tau:.6} V"
     );
-    assert!(
-        cp_file.path().is_file(),
-        "checkpoint file '{}' was not created",
-        cp_file.path().display()
-    );
+    assert!(cp_file.path().is_file(), "checkpoint file '{}' was not created", cp_file.path().display());
 
     let cp = omp::run::load_checkpoint(cp_file.path()).expect("load saved .omps checkpoint");
     assert!(
-        cp.circuit_states
-            .iter()
-            .any(|(comp, key, val)| comp == "C1" && key == "ic" && (*val - v1_final).abs() < 1e-9),
+        cp.circuit_states.iter().any(|(comp, key, val)| comp == "C1" && key == "ic" && (*val - v1_final).abs() < 1e-9),
         "checkpoint missing C1 ic state matching {v1_final:.6} V: {:?}",
         cp.circuit_states
     );
@@ -173,12 +149,7 @@ fn checkpoint_omps_save_and_restart() {
     );
 
     let audit = r2.audit.as_ref().expect("restarted run audit populated");
-    assert_eq!(
-        audit.status,
-        AuditStatus::Pass,
-        "restarted run audit failed: {}",
-        audit.summary
-    );
+    assert_eq!(audit.status, AuditStatus::Pass, "restarted run audit failed: {}", audit.summary);
 }
 
 #[test]
@@ -224,17 +195,8 @@ fn physics_flags_migration_and_csg_bracket_audit() {
         .iter()
         .find(|c| c.category == "Mechanics" && c.name == "Static force equilibrium")
         .unwrap_or_else(|| panic!("missing static force equilibrium check in {:?}", audit.checks));
-    assert_eq!(
-        eq_check.status,
-        AuditStatus::Pass,
-        "mechanical equilibrium check did not pass: {}",
-        eq_check.detail
-    );
+    assert_eq!(eq_check.status, AuditStatus::Pass, "mechanical equilibrium check did not pass: {}", eq_check.detail);
     let residual = eq_check.residual.expect("equilibrium check should report a residual");
     // Direct sparse linear static solve closes nodal force balance near machine precision (< 1e-4).
-    assert!(
-        residual < 1e-4,
-        "expected equilibrium residual < 1e-4, got {residual:.3e} ({})",
-        eq_check.detail
-    );
+    assert!(residual < 1e-4, "expected equilibrium residual < 1e-4, got {residual:.3e} ({})", eq_check.detail);
 }

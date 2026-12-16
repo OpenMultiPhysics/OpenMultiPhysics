@@ -63,7 +63,8 @@ fn parse(b: &[u8]) -> Gif {
     let entries = 1usize << ((packed & 7) + 1);
     assert!(entries <= 256);
     let mut pos = 13;
-    let palette: Vec<[u8; 3]> = (0..entries).map(|i| [b[pos + 3 * i], b[pos + 3 * i + 1], b[pos + 3 * i + 2]]).collect();
+    let palette: Vec<[u8; 3]> =
+        (0..entries).map(|i| [b[pos + 3 * i], b[pos + 3 * i + 1], b[pos + 3 * i + 2]]).collect();
     pos += 3 * entries;
     let (mut loops, mut frames, mut delay) = (None, Vec::new(), 0u16);
     loop {
@@ -93,7 +94,8 @@ fn parse(b: &[u8]) -> Gif {
                 }
             }
             0x2C => {
-                let (left, top, fw, fh, fpacked) = (u16le(b, pos + 1), u16le(b, pos + 3), u16le(b, pos + 5), u16le(b, pos + 7), b[pos + 9]);
+                let (left, top, fw, fh, fpacked) =
+                    (u16le(b, pos + 1), u16le(b, pos + 3), u16le(b, pos + 5), u16le(b, pos + 7), b[pos + 9]);
                 pos += 10;
                 assert_eq!(fpacked & 0x80, 0, "local color tables are not expected");
                 let min_code = b[pos];
@@ -183,7 +185,9 @@ fn lzw_decode(data: &[u8], min_code: u32) -> Result<Vec<u8>, String> {
 }
 
 fn save_png(path: &Path, w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) {
-    image::RgbImage::from_fn(w, h, |x, y| image::Rgb(f(x, y))).save(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    image::RgbImage::from_fn(w, h, |x, y| image::Rgb(f(x, y)))
+        .save(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
 /// Decodes every frame of `gif` and compares it with `sources` (levels per channel).
@@ -201,7 +205,10 @@ fn check_pixels(label: &str, gif: &Gif, sources: &[PathBuf], tol: i32) {
             let q = gif.palette[idx[i] as usize];
             worst = worst.max((0..3).map(|c| (p[c] as i32 - q[c] as i32).abs()).max().unwrap());
         }
-        assert!(worst <= tol, "{label}: frame {k}: a pixel is {worst} levels from the source (quantization allows {tol})");
+        assert!(
+            worst <= tol,
+            "{label}: frame {k}: a pixel is {worst} levels from the source (quantization allows {tol})"
+        );
     }
 }
 
@@ -228,13 +235,21 @@ fn gif_is_a_valid_looping_stream_of_the_frames() {
     assert_eq!((gif.w, gif.h), (16, 12), "logical screen");
     assert!(gif.palette.len() <= 256);
     assert_eq!(gif.loops, Some(0), "the loop count must be 0 (endless)");
-    assert!(gif.frames.iter().all(|f| f.delay == 4), "delay at 25 fps is 4 hundredths: {:?}", gif.frames.iter().map(|f| f.delay).collect::<Vec<_>>());
+    assert!(
+        gif.frames.iter().all(|f| f.delay == 4),
+        "delay at 25 fps is 4 hundredths: {:?}",
+        gif.frames.iter().map(|f| f.delay).collect::<Vec<_>>()
+    );
     check_pixels("stripes", &gif, &small, 7);
 
     // the frame rate maps to the delay, with a floor of 2 hundredths
     let out_fast = dir.join("fast.gif");
     write_gif(&small[..1], 100.0, &out_fast, &mut always).unwrap();
-    assert_eq!(parse(&std::fs::read(&out_fast).unwrap()).frames[0].delay, 2, "delay is at least 2 hundredths of a second");
+    assert_eq!(
+        parse(&std::fs::read(&out_fast).unwrap()).frames[0].delay,
+        2,
+        "delay is at least 2 hundredths of a second"
+    );
     let out_slow = dir.join("slow.gif");
     write_gif(&small[..2], 2.0, &out_slow, &mut always).unwrap();
     assert!(parse(&std::fs::read(&out_slow).unwrap()).frames.iter().all(|f| f.delay == 50), "2 fps is 50 hundredths");
@@ -287,6 +302,9 @@ fn gif_is_a_valid_looping_stream_of_the_frames() {
     assert_eq!(write_gif(&small, 10.0, &out_cancel, &mut stop_on_third), Ok(false));
     assert!(!out_cancel.exists(), "a cancelled export must not leave a file");
     assert!(write_gif(&[], 10.0, &out_cancel, &mut always).is_err(), "no frames");
-    assert!(write_gif(&[small[0].clone(), wide[0].clone()], 10.0, &out_cancel, &mut always).is_err(), "frames of different sizes");
+    assert!(
+        write_gif(&[small[0].clone(), wide[0].clone()], 10.0, &out_cancel, &mut always).is_err(),
+        "frames of different sizes"
+    );
     assert!(write_gif(&[dir.join("missing.png")], 10.0, &out_cancel, &mut always).is_err(), "a missing file");
 }

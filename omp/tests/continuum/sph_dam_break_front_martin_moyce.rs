@@ -32,7 +32,8 @@ fn sph_dam_break_front_matches_martin_moyce() {
     const A: f64 = 0.05;
     const G: f64 = 9.81;
     // (probe name, x [m], T from Martin & Moyce Table 2).
-    const POINTS: [(&str, f64, f64); 3] = [("Front Z=2", 0.10, 1.73), ("Floor probe", 0.15, 2.51), ("Front Z=4", 0.20, 3.22)];
+    const POINTS: [(&str, f64, f64); 3] =
+        [("Front Z=2", 0.10, 1.73), ("Floor probe", 0.15, 2.51), ("Front Z=4", 0.20, 3.22)];
 
     let mut p = demo_id("sph_dam_break_2d");
     let dom = p.components.iter().find(|c| c.kind == "sph_domain").expect("sph_domain").id;
@@ -47,7 +48,9 @@ fn sph_dam_break_front_matches_martin_moyce() {
         assert!(p.connect((id, "domain"), (dom, "objects")));
     }
     let probe = p.components.iter().find(|c| c.name == "Floor probe").expect("Floor probe");
-    assert!(matches!(probe.params.get("pos"), Some(Value::Vec3(v)) if (v[0] - 0.15).abs() < 1e-12 && (v[1] - 0.008).abs() < 1e-12));
+    assert!(
+        matches!(probe.params.get("pos"), Some(Value::Vec3(v)) if (v[0] - 0.15).abs() < 1e-12 && (v[1] - 0.008).abs() < 1e-12)
+    );
 
     let r = run(&p, 0);
     assert!((last(&r, "Dam tank", "liquid mass") - 0.2995).abs() < 1e-3, "liquid mass not conserved");
@@ -56,7 +59,8 @@ fn sph_dam_break_front_matches_martin_moyce() {
     let mut times = Vec::new();
     for (name, x, big_t) in POINTS {
         let phi = channel(&r, name, "fill fraction φ");
-        let t_front = rising_crossing(&r.time, &phi, 0.5).unwrap_or_else(|| panic!("{name}: front never reaches x = {x} m"));
+        let t_front =
+            rising_crossing(&r.time, &phi, 0.5).unwrap_or_else(|| panic!("{name}: front never reaches x = {x} m"));
         let t_ref = big_t / scale;
         assert!(
             rel(t_front, t_ref) < 0.10,

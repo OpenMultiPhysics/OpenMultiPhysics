@@ -39,7 +39,9 @@ fn ellipsoid_floor_contact() {
     let (rho, g) = (1000.0, 9.81);
     let mut fails = vec![];
     for scale in [1.0, 10.0] {
-        for (kind, unit) in [("prolate", [0.03, 0.03, 0.06]), ("oblate", [0.06, 0.06, 0.03]), ("triaxial", [0.02, 0.03, 0.05])] {
+        for (kind, unit) in
+            [("prolate", [0.03, 0.03, 0.06]), ("oblate", [0.06, 0.06, 0.03]), ("triaxial", [0.02, 0.03, 0.05])]
+        {
             // A start rotated about one axis only is planar: the motion stays in the plane normal to that
             // axis (exactly, with the exact ellipsoid collision shape) and the ellipsoid rolls onto the
             // smallest semi-axis of its cross-section there, which for the triaxial body (0.02, 0.03, 0.05)
@@ -57,16 +59,41 @@ fn ellipsoid_floor_contact() {
                 let imax = m * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] - smin * smin) / 5.0;
                 let cr = 2.0 * imax * (g / smin).sqrt();
                 let mut bld = B::new("ellipsoid on floor", "");
-                bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))]);
+                bld.add(
+                    "floor",
+                    "Floor",
+                    0.0,
+                    0.0,
+                    &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
+                );
                 let body = bld.add(
                     "body",
                     "E",
                     200.0,
                     0.0,
-                    &[("density", n(rho)), ("pos", v3(0.4 * scale, -0.3 * scale, z0)), ("rot", v3(rot[0], rot[1], rot[2])), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
+                    &[
+                        ("density", n(rho)),
+                        ("pos", v3(0.4 * scale, -0.3 * scale, z0)),
+                        ("rot", v3(rot[0], rot[1], rot[2])),
+                        ("collide", b(true)),
+                        ("friction", n(0.5)),
+                        ("restitution", n(0.0)),
+                        ("young", n(young)),
+                    ],
                 );
                 bld.set_geom(body, ellipsoid_asset("E", [0.0; 3], s));
-                let damper = bld.add("bushing", "Damper", 200.0, 200.0, &[("kt", v3(0.0, 0.0, 0.0)), ("ct", v3(0.0, 0.0, 0.0)), ("kr", v3(0.0, 0.0, 0.0)), ("cr", v3(cr, cr, cr))]);
+                let damper = bld.add(
+                    "bushing",
+                    "Damper",
+                    200.0,
+                    200.0,
+                    &[
+                        ("kt", v3(0.0, 0.0, 0.0)),
+                        ("ct", v3(0.0, 0.0, 0.0)),
+                        ("kr", v3(0.0, 0.0, 0.0)),
+                        ("cr", v3(cr, cr, cr)),
+                    ],
+                );
                 bld.con(damper, "A", body, "frame");
                 let mut p = bld.p;
                 p.study.t_end = 2.5 * scale.sqrt();
@@ -76,11 +103,17 @@ fn ellipsoid_floor_contact() {
                 let z = channel(&r, "E", "position z");
                 let nc = channel(&r, "E", "number of contacts");
                 let qs: Vec<[f64; 4]> = {
-                    let c: Vec<Vec<f64>> = ["quaternion w", "quaternion x", "quaternion y", "quaternion z"].iter().map(|k| channel(&r, "E", k)).collect();
+                    let c: Vec<Vec<f64>> = ["quaternion w", "quaternion x", "quaternion y", "quaternion z"]
+                        .iter()
+                        .map(|k| channel(&r, "E", k))
+                        .collect();
                     (0..z.len()).map(|i| [c[0][i], c[1][i], c[2][i], c[3][i]]).collect()
                 };
                 // center height vs support function while in contact
-                let worst = (0..z.len()).filter(|&i| nc[i] > 0.0).map(|i| (support_height(s, qs[i]) - z[i]).abs()).fold(0.0, f64::max);
+                let worst = (0..z.len())
+                    .filter(|&i| nc[i] > 0.0)
+                    .map(|i| (support_height(s, qs[i]) - z[i]).abs())
+                    .fold(0.0, f64::max);
                 // rest: last 10 % of the run
                 let i0 = z.len() * 9 / 10;
                 let mean = |v: &[f64]| v[i0..].iter().sum::<f64>() / (v.len() - i0) as f64;
@@ -95,7 +128,10 @@ fn ellipsoid_floor_contact() {
                     fails.push(format!("{tag}: rest height {z_rest:.5} m vs smallest semi-axis {smin}"));
                 }
                 if rel(f_body, m * g) > 0.02 || rel(-f_floor, m * g) > 0.02 {
-                    fails.push(format!("{tag}: contact force {f_body:.4} N on the body, {f_floor:.4} N on the floor vs m·g = {:.4} N", m * g));
+                    fails.push(format!(
+                        "{tag}: contact force {f_body:.4} N on the body, {f_floor:.4} N on the floor vs m·g = {:.4} N",
+                        m * g
+                    ));
                 }
             }
         }

@@ -23,7 +23,19 @@ fn half_bridge(averaged: bool) -> CaseResult {
     let g = m.add("el_ground", "GND", 0.0, 0.0, &[]);
     let v = m.add("el_vsource", "Vdc", 0.0, 0.0, &[("dc", n(VDC))]);
     let model = if averaged { "Averaged (ideal duty)" } else { "Switching (PWM, power devices)" };
-    let hb = m.add("el_half_bridge", "Leg", 0.0, 0.0, &[("model", ch(model)), ("device", ch("Ideal switch")), ("r_on", n(1e-3)), ("fsw", n(FSW)), ("duty", f(FnSpec::Const { v: D }))]);
+    let hb = m.add(
+        "el_half_bridge",
+        "Leg",
+        0.0,
+        0.0,
+        &[
+            ("model", ch(model)),
+            ("device", ch("Ideal switch")),
+            ("r_on", n(1e-3)),
+            ("fsw", n(FSW)),
+            ("duty", f(FnSpec::Const { v: D })),
+        ],
+    );
     let l = m.add("el_inductor", "L1", 0.0, 0.0, &[("l", n(L)), ("r", n(R))]);
     m.con(v, "p", hb, "dcp");
     m.con(v, "n", g, "p");
@@ -73,7 +85,8 @@ fn switching_half_bridge_mean_current_follows_volt_second_balance() {
     // the ripple is the triangular one: ΔI = D(1 − D)V_dc/(L·f_sw). The samples (20 per period) may miss an extreme by one
     // sample of the slope (V_dc·(1 − D)/L·dt = 0.035 A), so the lower bound is 20 % below the reference.
     let tail: Vec<f64> = r.time.iter().zip(&i).filter(|(t, _)| **t >= t0).map(|(_, y)| *y).collect();
-    let pp = tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - tail.iter().cloned().fold(f64::INFINITY, f64::min);
+    let pp =
+        tail.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - tail.iter().cloned().fold(f64::INFINITY, f64::min);
     let pp_ref = D * (1.0 - D) * VDC / (L * FSW);
     assert!(pp > 0.8 * pp_ref && pp < 1.05 * pp_ref, "ripple {pp} A vs {pp_ref} A");
 }

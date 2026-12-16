@@ -16,7 +16,13 @@ use crate::common::*;
 fn npn_heat_node_energy() {
     let r = run(&demo_id("el_npn_heat_node_dissipation"), 0);
     let t = &r.time;
-    let (vce, vbe, ic, ib, ie) = (channel(&r, "Q1", "Vce"), channel(&r, "Q1", "Vbe"), channel(&r, "Q1", "Ic"), channel(&r, "Q1", "Ib"), channel(&r, "Q1", "Ie"));
+    let (vce, vbe, ic, ib, ie) = (
+        channel(&r, "Q1", "Vce"),
+        channel(&r, "Q1", "Vbe"),
+        channel(&r, "Q1", "Ic"),
+        channel(&r, "Q1", "Ib"),
+        channel(&r, "Q1", "Ie"),
+    );
     let (pw, tj, node) = (channel(&r, "Q1", "power"), channel(&r, "Q1", "Tj"), channel(&r, "Die", "temperature"));
     let n_s = t.len();
     for k in 0..n_s {
@@ -34,5 +40,12 @@ fn npn_heat_node_energy() {
     let e_int: f64 = (1..n_s).map(|k| 0.5 * (pw[k] + pw[k - 1]) * (t[k] - t[k - 1])).sum();
     assert_rel_close(e_node, e_int, 5e-3, "C dT vs integral of the power channel");
     close(tj[n_s - 1], node[n_s - 1] - 273.15, 1e-6, "junction temperature = node temperature");
-    assert!(vbe[n_s - 1] < vbe[1] && ic[n_s - 1] > ic[1], "thermal feedback: V_BE {} -> {} V, I_C {} -> {} A", vbe[1], vbe[n_s - 1], ic[1], ic[n_s - 1]);
+    assert!(
+        vbe[n_s - 1] < vbe[1] && ic[n_s - 1] > ic[1],
+        "thermal feedback: V_BE {} -> {} V, I_C {} -> {} A",
+        vbe[1],
+        vbe[n_s - 1],
+        ic[1],
+        ic[n_s - 1]
+    );
 }

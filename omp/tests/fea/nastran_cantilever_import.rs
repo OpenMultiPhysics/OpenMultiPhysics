@@ -24,8 +24,20 @@ fn deck(l: f64, h: f64, nx: usize, ny: usize) -> String {
     for k in 0..ny {
         for j in 0..ny {
             for i in 0..nx {
-                let g = [id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)];
-                s.push_str(&format!("{:<8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}+E{:<6}\n", "CHEXA", eid, 1, g[0], g[1], g[2], g[3], g[4], g[5], eid));
+                let g = [
+                    id(i, j, k),
+                    id(i + 1, j, k),
+                    id(i + 1, j + 1, k),
+                    id(i, j + 1, k),
+                    id(i, j, k + 1),
+                    id(i + 1, j, k + 1),
+                    id(i + 1, j + 1, k + 1),
+                    id(i, j + 1, k + 1),
+                ];
+                s.push_str(&format!(
+                    "{:<8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}+E{:<6}\n",
+                    "CHEXA", eid, 1, g[0], g[1], g[2], g[3], g[4], g[5], eid
+                ));
                 s.push_str(&format!("{:<8}{:>8}{:>8}\n", format!("+E{eid}"), g[6], g[7]));
                 eid += 1;
             }
@@ -63,7 +75,21 @@ fn nastran_cantilever_import() {
     let size = l / nx as f64;
     let solve = |part: FePart| -> f64 {
         let mut bld = B::new("bar", "");
-        let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("element", ch("Hexa 8 (corotational)")), ("size", n(size)), ("min_size", n(size)), ("E", n(mat.e)), ("nu", n(mat.nu)), ("rho", n(mat.rho)), ("gravity", b(false))]);
+        let bar = bld.add(
+            "fe_solid",
+            "Bar",
+            300.0,
+            100.0,
+            &[
+                ("element", ch("Hexa 8 (corotational)")),
+                ("size", n(size)),
+                ("min_size", n(size)),
+                ("E", n(mat.e)),
+                ("nu", n(mat.nu)),
+                ("rho", n(mat.rho)),
+                ("gravity", b(false)),
+            ],
+        );
         bld.set_fe(bar, part);
         bld.fix(bar, "root", 100.0, 100.0);
         let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p))]);
@@ -73,8 +99,14 @@ fn nastran_cantilever_import() {
         let r = run(&pr, 0);
         -last(&r, "Bar", "tip mean displacement z")
     };
-    let areas = || vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])];
-    let imported = solve(FePart { dim: PartDim::Solid, features: vec![union(Shape::VolumeMesh { path: path.clone(), scale: 1.0, offset: [0.0; 3] })], plane: Plane::default(), areas: areas() });
+    let areas =
+        || vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])];
+    let imported = solve(FePart {
+        dim: PartDim::Solid,
+        features: vec![union(Shape::VolumeMesh { path: path.clone(), scale: 1.0, offset: [0.0; 3] })],
+        plane: Plane::default(),
+        areas: areas(),
+    });
     let native = solve(solid_box([0.0; 3], [l, h, h], areas()));
     let _ = std::fs::remove_file(&path);
     assert!(rel(imported, native) < 0.01, "imported {imported} vs meshed {native}");

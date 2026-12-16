@@ -34,7 +34,10 @@ fn characteristic_orifice_flow_and_stepper_limits() {
     assert!((lin.advance(0.2, 1.0, 1.0) - 0.3).abs() < 1e-12, "10 % of the stroke per second");
     assert!((lin.advance(0.2, 0.0, 0.5) - 0.15).abs() < 1e-12, "and downward");
     assert!((lin.advance(0.2, 0.22, 1.0) - 0.22).abs() < 1e-12, "no overshoot of the command");
-    assert!((lin.quantize(0.2013) - 0.202).abs() < 1e-12 && (lin.quantize(0.2009) - 0.2).abs() < 1e-12, "whole steps of 1/500");
+    assert!(
+        (lin.quantize(0.2013) - 0.202).abs() < 1e-12 && (lin.quantize(0.2009) - 0.2).abs() < 1e-12,
+        "whole steps of 1/500"
+    );
     // capacity
     assert!((lin.position_for(0.15e-6).unwrap() - 0.5).abs() < 1e-12);
     assert!(lin.position_for(0.31e-6).is_none());

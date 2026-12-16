@@ -24,7 +24,11 @@ fn cruise_control_matches_slope_drag_balance_and_the_p_only_offset() {
     assert!((v[k0] - r).abs() < 0.01, "speed before the step {} m/s", v[k0]);
     assert!((last(&pi, "Drive", "speed") - r).abs() < 0.01, "speed at the end {} m/s", last(&pi, "Drive", "speed"));
     assert!(rel(f[k0], f_slope + c * r) < 5e-3, "force before the step {} N vs {}", f[k0], f_slope + c * r);
-    assert!(rel(last(&pi, "Drive", "force"), f_slope + f_step + c * r) < 5e-3, "force at the end {} N", last(&pi, "Drive", "force"));
+    assert!(
+        rel(last(&pi, "Drive", "force"), f_slope + f_step + c * r) < 5e-3,
+        "force at the end {} N",
+        last(&pi, "Drive", "force")
+    );
     // saturation from rest: the force sits at the 3 kN limit, the integrator is held at zero and the speed does not overshoot
     let out = channel(&pi, "CruisePID", "output");
     let integ = channel(&pi, "CruisePID", "integral term");
@@ -49,6 +53,10 @@ fn cruise_control_matches_slope_drag_balance_and_the_p_only_offset() {
     let v_before = (kp * r - f_slope) / (kp + c);
     let v_after = (kp * r - f_slope - f_step) / (kp + c);
     assert!(rel(vp[kp0], v_before) < 1e-3, "P-only speed before the step {} m/s vs {v_before}", vp[kp0]);
-    assert!(rel(last(&po, "Drive", "speed"), v_after) < 1e-3, "P-only speed at the end {} m/s vs {v_after}", last(&po, "Drive", "speed"));
+    assert!(
+        rel(last(&po, "Drive", "speed"), v_after) < 1e-3,
+        "P-only speed at the end {} m/s vs {v_after}",
+        last(&po, "Drive", "speed")
+    );
     assert!(rel(last(&po, "Drive", "force"), f_slope + f_step + c * v_after) < 5e-3);
 }

@@ -19,7 +19,8 @@
 
 use omp::pde::solid::mat::{engineering_constants, iso3d};
 use omp::pde::solid::micromech::{
-    eshelby_spheroid, halpin_tsai, inverse_rule_of_mixtures, layered_stiffness, mori_tanaka, rayleigh_square_array, rule_of_mixtures,
+    eshelby_spheroid, halpin_tsai, inverse_rule_of_mixtures, layered_stiffness, mori_tanaka, rayleigh_square_array,
+    rule_of_mixtures,
 };
 use omp::pde::solid::rve::VoxelRve;
 
@@ -57,7 +58,13 @@ fn solid_rve_fibre_composite_bounds() {
         eng.nu12,
         mt.nu12
     );
-    println!("k_axial = {:.5} (ROM {:.5}), k_T = {:.5} (Rayleigh {kt_ray:.5}, {:+.2} %)", res.k[0][0], rule_of_mixtures(kf, km, vf), res.k[1][1], 100.0 * (res.k[1][1] / kt_ray - 1.0));
+    println!(
+        "k_axial = {:.5} (ROM {:.5}), k_T = {:.5} (Rayleigh {kt_ray:.5}, {:+.2} %)",
+        res.k[0][0],
+        rule_of_mixtures(kf, km, vf),
+        res.k[1][1],
+        100.0 * (res.k[1][1] / kt_ray - 1.0)
+    );
     assert!((vf - 0.5).abs() < 0.01);
     assert!((eng.e[0] / e1_rom - 1.0).abs() < 0.01, "E1 vs rule of mixtures");
     assert!(eng.e[1] > e2_reuss && eng.e[1] < e2_voigt, "E2 bounds");

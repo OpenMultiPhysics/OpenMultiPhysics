@@ -21,14 +21,24 @@ fn id_of(p: &Project, name: &str) -> u32 {
 fn rotation_link_without_stator_warns_about_free_housing() {
     // Housing wired to 'stator_body': no warning.
     let p = demo_id("mag_free_housing_reaction");
-    assert!(!has_warning(&p), "a wired stator must not warn: {:#?}", validate(&p).iter().map(|i| &i.msg).collect::<Vec<_>>());
+    assert!(
+        !has_warning(&p),
+        "a wired stator must not warn: {:#?}",
+        validate(&p).iter().map(|i| &i.msg).collect::<Vec<_>>()
+    );
     assert!(validate(&p).iter().all(|i| !i.error), "the example must have no model-check error");
 
     // Stator interface open: warning (not an error).
     let mut open = p.clone();
     let link = id_of(&open, "TorqueLink");
-    open.connections.retain(|c| !(c.a.comp == link && c.a.interface == "stator_body") && !(c.b.comp == link && c.b.interface == "stator_body"));
-    assert!(has_warning(&open), "an open 'stator_body' must warn: {:#?}", validate(&open).iter().map(|i| &i.msg).collect::<Vec<_>>());
+    open.connections.retain(|c| {
+        !(c.a.comp == link && c.a.interface == "stator_body") && !(c.b.comp == link && c.b.interface == "stator_body")
+    });
+    assert!(
+        has_warning(&open),
+        "an open 'stator_body' must warn: {:#?}",
+        validate(&open).iter().map(|i| &i.msg).collect::<Vec<_>>()
+    );
     assert!(validate(&open).iter().all(|i| !i.error), "the open stator is a warning, not an error");
 
     // 'stator_body' wired to a ground confirms a fixed stator: no warning.

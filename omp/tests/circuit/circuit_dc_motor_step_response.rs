@@ -11,7 +11,13 @@ fn dc_motor_step_response() {
     let mut b = B::new("dc step", "");
     let src = b.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(v))]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k)), ("j", n(j)), ("b", n(0.0))]);
+    let m = b.add(
+        "el_dc_motor",
+        "Motor",
+        0.0,
+        0.0,
+        &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k)), ("j", n(j)), ("b", n(0.0))],
+    );
     b.con(src, "p", m, "p");
     b.con(src, "n", g, "p");
     b.con(m, "n", g, "p");

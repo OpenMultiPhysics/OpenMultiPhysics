@@ -36,7 +36,8 @@ fn direct_solver_equilibration_rigid_face() {
         let rbe3 = cantilever(false, solver);
         let rbe2 = cantilever(true, solver);
         // the 'settings:' line names the solver, and the name of SparseLU says that singular systems go to the QR path
-        let log = rbe2.log.iter().filter(|l| !l.contains("settings:")).cloned().collect::<Vec<_>>().join("\n").to_lowercase();
+        let log =
+            rbe2.log.iter().filter(|l| !l.contains("settings:")).cloned().collect::<Vec<_>>().join("\n").to_lowercase();
         assert!(!log.contains("singular"), "{solver:?}: the solver reported a singular system:\n{log}");
         let (z2, z3) = (last(&rbe2, "Bar", "tip mean displacement z"), last(&rbe3, "Bar", "tip mean displacement z"));
         assert!(rel(z2, z3) < 1e-4, "{solver:?}: RBE2 tip {z2} m vs RBE3 {z3} m");

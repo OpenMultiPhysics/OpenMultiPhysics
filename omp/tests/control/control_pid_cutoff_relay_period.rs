@@ -49,8 +49,16 @@ fn switch_off_cycles_with_the_relay_period_of_a_first_order_plant() {
     let switchings = runs(&en).len() - 1;
     assert!(switchings.abs_diff(n_off + n_on) <= 1, "{switchings} switchings vs {} analytic", n_off + n_on);
     // temperature stays between the two thresholds (overshoot at most the rate times one step)
-    assert!(temp.iter().cloned().fold(f64::INFINITY, f64::min) > 299.0 - 0.02, "minimum {}", temp.iter().cloned().fold(f64::INFINITY, f64::min));
-    assert!(temp.iter().cloned().fold(f64::NEG_INFINITY, f64::max) < 302.0 + 0.02, "maximum {}", temp.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    assert!(
+        temp.iter().cloned().fold(f64::INFINITY, f64::min) > 299.0 - 0.02,
+        "minimum {}",
+        temp.iter().cloned().fold(f64::INFINITY, f64::min)
+    );
+    assert!(
+        temp.iter().cloned().fold(f64::NEG_INFINITY, f64::max) < 302.0 + 0.02,
+        "maximum {}",
+        temp.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    );
     // output: exactly 0 when off, the minimum when on (v = K_p·e ≤ 10 + 0.013 at the restart sample), enabled agrees
     let u = channel(&res, "FanPID", "output");
     for (k, (uk, ek)) in u.iter().zip(&en).enumerate() {

@@ -31,7 +31,12 @@ fn ok(l: &Local, tool: &str, args: Value) -> String {
 /// The number that follows `key` in `text` (up to the next space).
 fn after(text: &str, key: &str) -> f64 {
     let rest = text.split_once(key).unwrap_or_else(|| panic!("no '{key}' in:\n{text}")).1;
-    rest.trim_start().split(|c: char| c.is_whitespace() || c == ',').next().unwrap().parse().unwrap_or_else(|_| panic!("number after '{key}' in:\n{text}"))
+    rest.trim_start()
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|_| panic!("number after '{key}' in:\n{text}"))
 }
 
 fn loaded() -> Local {
@@ -70,7 +75,10 @@ fn efficiency_map_peak_torque_and_base_speed_match_closed_forms() {
 fn efficiency_map_can_install_lookup_tables() {
     let l = loaded();
     let t = ok(&l, "efficiency_map", json!({"n_speed": 9, "n_torque": 9, "install_prefix": "effx"}));
-    assert!(t.contains("stored lookup tables: effx_eta, effx_loss_w, effx_id, effx_iq, effx_v_amp, effx_t_max, effx_t_min"), "{t}");
+    assert!(
+        t.contains("stored lookup tables: effx_eta, effx_loss_w, effx_id, effx_iq, effx_v_amp, effx_t_max, effx_t_min"),
+        "{t}"
+    );
     let tables = ok(&l, "manage_tables", json!({"action": "list"}));
     assert!(tables.contains("\"effx_eta\"") && tables.contains("\"effx_t_max\""), "{tables}");
 }
@@ -132,7 +140,9 @@ fn drive_cycle_rejects_bad_arguments() {
 fn other_cycles_report_their_public_distances() {
     let l = loaded();
     // public cycle definitions: FTP-75 17.77 km (1874 s), US06 12.89 km (600 s), NEDC 10.80 km (1180 s)
-    for (cycle, label, secs, km) in [("ftp75", "FTP-75", 1874.0, 17.77), ("us06", "US06", 600.0, 12.89), ("nedc", "NEDC", 1180.0, 10.8)] {
+    for (cycle, label, secs, km) in
+        [("ftp75", "FTP-75", 1874.0, 17.77), ("us06", "US06", 600.0, 12.89), ("nedc", "NEDC", 1180.0, 10.8)]
+    {
         let t = ok(&l, "drive_cycle", json!({"cycle": cycle, "n_speed": 17, "n_torque": 15}));
         assert!(t.starts_with(&format!("{label}: {secs} s")), "{t}");
         let got = after(&t, "s, ");

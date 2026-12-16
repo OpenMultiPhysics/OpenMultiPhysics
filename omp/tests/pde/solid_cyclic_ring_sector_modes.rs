@@ -22,14 +22,22 @@ fn solid_cyclic_ring_sector_modes() {
     let alpha = 2.0 * PI / nsec as f64;
     let inner = move |t: f64| [ri * (alpha * t).cos(), ri * (alpha * t).sin()];
     let outer = move |t: f64| [ro * (alpha * t).cos(), ro * (alpha * t).sin()];
-    let sector = Mesh2d::blended(&inner, &outer, &uniform(0.0, 1.0, 4), &uniform(0.0, 1.0, 2), ElemKind::Q8, BlendOptions::default());
+    let sector = Mesh2d::blended(
+        &inner,
+        &outer,
+        &uniform(0.0, 1.0, 4),
+        &uniform(0.0, 1.0, 2),
+        ElemKind::Q8,
+        BlendOptions::default(),
+    );
     let mk = |mesh: Mesh2d| {
         let mut s = Solid2d::new(mesh, vec![iso_plane(e, nu, PlaneKind::Stress)], 0.01);
         s.rho = vec![rho];
         s
     };
     let sec = mk(sector.clone());
-    let cyc = CyclicSymmetry { n_sectors: nsec, pairs: pair_sector_nodes(&sec.mesh.nodes, nsec, 1e-9), dofs_per_node: 2 };
+    let cyc =
+        CyclicSymmetry { n_sectors: nsec, pairs: pair_sector_nodes(&sec.mesh.nodes, nsec, 1e-9), dofs_per_node: 2 };
     assert_eq!(cyc.pairs.len(), 5, "Q8 sector boundary has 5 nodes");
     let (ks, ms) = (sec.stiffness(), sec.mass());
     let mut union: Vec<f64> = Vec::new();
@@ -72,7 +80,10 @@ fn solid_cyclic_ring_sector_modes() {
     let rm = 0.5 * (ri + ro);
     let w2 = (e * hring * hring / (12.0 * rho * rm.powi(4))).sqrt() * 2.0 * 3.0 / 5.0f64.sqrt();
     let f2 = w2 / (2.0 * PI);
-    println!("full ring vs sector union: max rel. deviation {worst:.2e}; k = 2: {f_k2:.2} Hz vs ring theory {f2:.2} Hz ({:+.2} %)", 100.0 * (f_k2 / f2 - 1.0));
+    println!(
+        "full ring vs sector union: max rel. deviation {worst:.2e}; k = 2: {f_k2:.2} Hz vs ring theory {f2:.2} Hz ({:+.2} %)",
+        100.0 * (f_k2 / f2 - 1.0)
+    );
     assert!(ff[..3].iter().all(|f| *f < 1.0), "three rigid-body modes");
     assert!(worst < 1e-6, "sector harmonics must reproduce the full ring");
     assert!((f_k2 / f2 - 1.0).abs() < 0.03, "n = 2 ring mode");

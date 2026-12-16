@@ -21,8 +21,31 @@ const G: f64 = 9.81;
 
 fn sleeved_beam(gravity: bool, vel: f64, beta: f64, t_end: f64) -> CaseResult {
     let mut bld = B::new("beam sleeve", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("IGA beam (Cosserat rod)")), ("wy", n(W)), ("wz", n(W)), ("E", n(2e11)), ("nu", n(0.0)), ("rho", n(RHO)), ("beta", n(beta)), ("gravity", b(gravity)), ("vel", v3(vel, 0.0, 0.0))]);
-    bld.set_geom(bm, line_asset(vec![[-0.5 * L, 0.0, 0.0], [0.5 * L, 0.0, 0.0]], vec![geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All)], 0.1));
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("IGA beam (Cosserat rod)")),
+            ("wy", n(W)),
+            ("wz", n(W)),
+            ("E", n(2e11)),
+            ("nu", n(0.0)),
+            ("rho", n(RHO)),
+            ("beta", n(beta)),
+            ("gravity", b(gravity)),
+            ("vel", v3(vel, 0.0, 0.0)),
+        ],
+    );
+    bld.set_geom(
+        bm,
+        line_asset(
+            vec![[-0.5 * L, 0.0, 0.0], [0.5 * L, 0.0, 0.0]],
+            vec![geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All)],
+            0.1,
+        ),
+    );
     let sl = bld.add("beam_sleeve", "Sleeve", 100.0, 100.0, &[("pos", v3(0.0, 0.0, 0.0))]);
     bld.con(sl, "beam", bm, "all nodes");
     let mut p = bld.p;
@@ -62,14 +85,32 @@ fn beam_sleeve_nonlinear_static_reaction_is_mesh_independent() {
     let weight = RHO * W * W * L * G;
     for h in [0.2, 0.1, 0.05] {
         let mut bld = B::new("beam sleeve static", "");
-        let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("IGA beam (Cosserat rod)")), ("wy", n(W)), ("wz", n(W)), ("E", n(2e11)), ("nu", n(0.0)), ("rho", n(RHO)), ("gravity", b(true))]);
+        let bm = bld.add(
+            "fe_line",
+            "Beam",
+            300.0,
+            100.0,
+            &[
+                ("element", ch("IGA beam (Cosserat rod)")),
+                ("wy", n(W)),
+                ("wz", n(W)),
+                ("E", n(2e11)),
+                ("nu", n(0.0)),
+                ("rho", n(RHO)),
+                ("gravity", b(true)),
+            ],
+        );
         bld.set_geom_mesh(
             bm,
             line_asset(
                 vec![[-0.5 * L, 0.0, 0.0], [0.5 * L, 0.0, 0.0]],
                 vec![
                     geom_iface("all nodes", GeomEntityKind::Point, GeomSelector::All),
-                    geom_iface("left end", GeomEntityKind::Point, GeomSelector::Nearest { point: [-0.5 * L, 0.0, 0.0] }),
+                    geom_iface(
+                        "left end",
+                        GeomEntityKind::Point,
+                        GeomSelector::Nearest { point: [-0.5 * L, 0.0, 0.0] },
+                    ),
                 ],
                 h,
             ),
@@ -83,7 +124,14 @@ fn beam_sleeve_nonlinear_static_reaction_is_mesh_independent() {
             "Pin",
             100.0,
             220.0,
-            &[("cx", b(true)), ("cy", b(true)), ("cz", b(true)), ("crx", b(true)), ("cry", b(false)), ("crz", b(false))],
+            &[
+                ("cx", b(true)),
+                ("cy", b(true)),
+                ("cz", b(true)),
+                ("crx", b(true)),
+                ("cry", b(false)),
+                ("crz", b(false)),
+            ],
         );
         bld.con(pin, "to", bm, "left end");
         let sl = bld.add("beam_sleeve", "Sleeve", 100.0, 100.0, &[("pos", v3(0.0, 0.0, 0.0))]);
@@ -92,7 +140,8 @@ fn beam_sleeve_nonlinear_static_reaction_is_mesh_independent() {
         static_study(&mut p);
         p.study.gravity = [0.0, 0.0, -G];
         let r = run(&p, 0);
-        let (fx, fy, f_mag) = (last(&r, "Sleeve", "reaction Fx"), last(&r, "Sleeve", "reaction Fy"), last(&r, "Sleeve", "reaction |F|"));
+        let (fx, fy, f_mag) =
+            (last(&r, "Sleeve", "reaction Fx"), last(&r, "Sleeve", "reaction Fy"), last(&r, "Sleeve", "reaction |F|"));
         let ty = last(&r, "Sleeve", "reaction Ty");
         assert!(rel(f_mag, weight) < 1e-3, "h = {h}: sleeve |F| = {f_mag} N vs m·g = {weight} N");
         assert!(fx.abs() < 1e-3 * weight && fy.abs() < 1e-3 * weight, "h = {h}: horizontal force ({fx}, {fy}) N");

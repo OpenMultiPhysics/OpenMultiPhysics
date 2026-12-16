@@ -18,11 +18,33 @@ const TAU: f64 = 0.5;
 fn model(angled: bool) -> (Project, f64, f64) {
     let mut bld = B::new("free gearbox housing", "");
     let (w_in, w_out) = if angled { (OMEGA + REL, TAU * REL) } else { (OMEGA + REL, OMEGA + TAU * REL) };
-    let housing = bld.add("body", "Housing", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(20.0)), ("inertia", v3(0.5, 0.5, 0.5)), ("angvel", v3(OMEGA, 0.0, 0.0))]);
+    let housing = bld.add(
+        "body",
+        "Housing",
+        0.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(20.0)),
+            ("inertia", v3(0.5, 0.5, 0.5)),
+            ("angvel", v3(OMEGA, 0.0, 0.0)),
+        ],
+    );
     let si = bld.add("shaft", "In", 100.0, 0.0, &[("inertia", n(0.01)), ("speed0", n(w_in))]);
     let so = bld.add("shaft", "Out", 200.0, 0.0, &[("inertia", n(0.5)), ("speed0", n(w_out))]);
     let gb = if angled {
-        bld.add("gearbox", "Gb", 150.0, 0.0, &[("type", ch("Angled (bevel)")), ("ratio", n(TAU)), ("dir1", v3(1.0, 0.0, 0.0)), ("dir2", v3(0.0, 1.0, 0.0))])
+        bld.add(
+            "gearbox",
+            "Gb",
+            150.0,
+            0.0,
+            &[
+                ("type", ch("Angled (bevel)")),
+                ("ratio", n(TAU)),
+                ("dir1", v3(1.0, 0.0, 0.0)),
+                ("dir2", v3(0.0, 1.0, 0.0)),
+            ],
+        )
     } else {
         bld.add("gearbox", "Gb", 150.0, 0.0, &[("ratio", n(TAU)), ("dir", v3(1.0, 0.0, 0.0))])
     };
@@ -44,12 +66,25 @@ fn coasts(angled: bool) {
     let tol = 1e-6;
     for k in 0..r.time.len() {
         let t = r.time[k];
-        let wh = [channel(&r, "Housing", "angular velocity x")[k], channel(&r, "Housing", "angular velocity y")[k], channel(&r, "Housing", "angular velocity z")[k]];
-        assert!((wh[0] - OMEGA).abs() < tol && wh[1].abs() < tol && wh[2].abs() < tol, "{kind}, t = {t}: housing angular velocity {wh:?} vs ({OMEGA}, 0, 0)");
+        let wh = [
+            channel(&r, "Housing", "angular velocity x")[k],
+            channel(&r, "Housing", "angular velocity y")[k],
+            channel(&r, "Housing", "angular velocity z")[k],
+        ];
+        assert!(
+            (wh[0] - OMEGA).abs() < tol && wh[1].abs() < tol && wh[2].abs() < tol,
+            "{kind}, t = {t}: housing angular velocity {wh:?} vs ({OMEGA}, 0, 0)"
+        );
         let (a, b) = (channel(&r, "In", "speed")[k], channel(&r, "Out", "speed")[k]);
         assert!((a - w_in).abs() < tol, "{kind}, t = {t}: input shaft speed {a} vs {w_in}");
         assert!((b - w_out).abs() < tol, "{kind}, t = {t}: output shaft speed {b} vs {w_out}");
-        for name in ["torque on input", "torque on output", "reaction torque on housing x", "reaction torque on housing y", "reaction torque on housing z"] {
+        for name in [
+            "torque on input",
+            "torque on output",
+            "reaction torque on housing x",
+            "reaction torque on housing y",
+            "reaction torque on housing z",
+        ] {
             let v = channel(&r, "Gb", name)[k];
             assert!(v.abs() < tol, "{kind}, t = {t}: {name} = {v} N·m, expected 0");
         }

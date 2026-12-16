@@ -19,7 +19,20 @@ fn pump_model(frac: f64) -> Project {
     let mut b = B::new("pump heating", "");
     let sh = b.add("shaft", "Spindle", 300.0, 240.0, &[("inertia", n(1000.0)), ("speed0", n(w_r))]);
     let inlet = b.add("th_temperature", "Inlet", 0.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
-    let pump = b.add("th_pump", "Pump", 150.0, 0.0, &[("q", n(6.0)), ("n_rated", n(3000.0)), ("p_rated", n(60.0)), ("heat_frac", n(frac)), ("rho", n(1000.0)), ("cp", n(4000.0))]);
+    let pump = b.add(
+        "th_pump",
+        "Pump",
+        150.0,
+        0.0,
+        &[
+            ("q", n(6.0)),
+            ("n_rated", n(3000.0)),
+            ("p_rated", n(60.0)),
+            ("heat_frac", n(frac)),
+            ("rho", n(1000.0)),
+            ("cp", n(4000.0)),
+        ],
+    );
     let m = b.add("th_mass", "M", 300.0, 0.0, &[("c", n(500.0)), ("T0", n(300.0))]);
     let ret = b.add("th_flow", "Return", 450.0, 0.0, &[("same_as", Value::Text("Pump".into()))]);
     let drain = b.add("th_temperature", "Drain", 600.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
@@ -57,8 +70,16 @@ fn thermal_pump_shaft_power_heats_fluid() {
     // torque · speed = power
     let tq = last(&r, "Pump", "load torque");
     let om = last(&r, "Pump", "speed") * std::f64::consts::PI / 30.0;
-    assert!(rel(tq.abs() * om, last(&r, "Pump", "shaft power")) < 1e-9, "torque {tq} N·m · {om} rad/s vs power {} W", last(&r, "Pump", "shaft power"));
+    assert!(
+        rel(tq.abs() * om, last(&r, "Pump", "shaft power")) < 1e-9,
+        "torque {tq} N·m · {om} rad/s vs power {} W",
+        last(&r, "Pump", "shaft power")
+    );
     // no fluid heating without heat_frac
     let r0 = run(&pump_model(0.0), 0);
-    assert!((last(&r0, "M", "temperature") - 300.0).abs() < 1e-6, "heat_frac = 0: M = {} K", last(&r0, "M", "temperature"));
+    assert!(
+        (last(&r0, "M", "temperature") - 300.0).abs() < 1e-6,
+        "heat_frac = 0: M = {} K",
+        last(&r0, "M", "temperature")
+    );
 }

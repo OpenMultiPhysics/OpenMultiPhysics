@@ -15,7 +15,9 @@ fn solid_component_hertz_contact() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_hertz_contact").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Roller on plate" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Roller on plate" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let dev = m("peak pressure deviation from Hertz");
     let da = m("contact half-width (last active node)") / m("Hertz half-width a") - 1.0;
     println!("p0 deviation {dev:+.4}, half-width deviation {da:+.4}");

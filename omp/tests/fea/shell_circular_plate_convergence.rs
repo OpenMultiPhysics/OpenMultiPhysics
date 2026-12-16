@@ -23,15 +23,37 @@ const Q: f64 = 0.02;
 
 /// Centre deflection of the circular plate.
 fn deflection(element: &str, size: f64, clamped: bool) -> f64 {
-    let ring: Vec<[f64; 3]> = (0..1440).map(|k| {
-        let t = (k as f64 * 0.25).to_radians();
-        [R * t.cos(), R * t.sin(), 0.0]
-    }).collect();
-    let edge = fe::Area { name: "edge".into(), sel: vec![fe::Selector::Paint { pts: ring, radius: 0.5 * size }], surface_only: true };
+    let ring: Vec<[f64; 3]> = (0..1440)
+        .map(|k| {
+            let t = (k as f64 * 0.25).to_radians();
+            [R * t.cos(), R * t.sin(), 0.0]
+        })
+        .collect();
+    let edge = fe::Area {
+        name: "edge".into(),
+        sel: vec![fe::Selector::Paint { pts: ring, radius: 0.5 * size }],
+        surface_only: true,
+    };
     let mut bld = B::new("circular plate", "");
-    let sh = bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch(element)), ("size", n(size)), ("min_size", n(size)), ("t", n(H)), ("E", n(E)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let sh = bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("t", n(H)),
+            ("E", n(E)),
+            ("nu", n(NU)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(sh, shell(vec![union(Shape::Circle { center: [0.0, 0.0], r: R })], vec![edge, all_area("all")]));
-    let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(clamped || !c.starts_with("cr")))).collect();
+    let prm: Vec<(&str, Value)> =
+        ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(clamped || !c.starts_with("cr")))).collect();
     let s = bld.add("fixed_support", "Edge", 100.0, 200.0, &prm);
     bld.con(s, "to", sh, "edge");
     let pr = bld.add("pressure", "Load", 500.0, 200.0, &[("p", n(Q)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
@@ -55,8 +77,15 @@ fn shell_circular_plate_convergence() {
     ];
     for (element, clamped, factor, tol) in cases {
         let exact = factor * w0;
-        let err: Vec<f64> = [R / 10.0, R / 20.0, R / 40.0].iter().map(|h| deflection(element, *h, clamped) / exact - 1.0).collect();
-        println!("{element}, {}: w / ({factor:.4}·w0) − 1 = {:+.5} / {:+.5} / {:+.5} at R/10, R/20, R/40", if clamped { "clamped" } else { "simply supported" }, err[0], err[1], err[2]);
+        let err: Vec<f64> =
+            [R / 10.0, R / 20.0, R / 40.0].iter().map(|h| deflection(element, *h, clamped) / exact - 1.0).collect();
+        println!(
+            "{element}, {}: w / ({factor:.4}·w0) − 1 = {:+.5} / {:+.5} / {:+.5} at R/10, R/20, R/40",
+            if clamped { "clamped" } else { "simply supported" },
+            err[0],
+            err[1],
+            err[2]
+        );
         assert!(err[2].abs() < tol, "{element} clamped {clamped}: error {:+.4} at R/40", err[2]);
         if clamped && err[0].abs() > 0.003 {
             assert!(err[2].abs() < err[0].abs() / 6.0, "{element}: not second order ({:+.5} → {:+.5})", err[0], err[2]);

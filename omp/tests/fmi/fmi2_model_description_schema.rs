@@ -27,14 +27,21 @@ fn fmi2_model_description_has_unique_references_and_the_causalities_of_the_inter
     assert_eq!(exp.attribute("stopTime").and_then(|v| v.parse::<f64>().ok()), Some(5.0));
     assert_eq!(exp.attribute("stepSize").and_then(|v| v.parse::<f64>().ok()), Some(0.01));
 
-    let vars: Vec<_> = root.children().find(|n| n.has_tag_name("ModelVariables")).unwrap().children().filter(|n| n.has_tag_name("ScalarVariable")).collect();
+    let vars: Vec<_> = root
+        .children()
+        .find(|n| n.has_tag_name("ModelVariables"))
+        .unwrap()
+        .children()
+        .filter(|n| n.has_tag_name("ScalarVariable"))
+        .collect();
     assert_eq!(vars.len(), spec.inputs.len() + spec.outputs.len() + spec.params.len());
     let vrs: BTreeSet<u32> = vars.iter().map(|v| v.attribute("valueReference").unwrap().parse().unwrap()).collect();
     assert_eq!(vrs.len(), vars.len(), "value references are unique");
     let names: BTreeSet<&str> = vars.iter().map(|v| v.attribute("name").unwrap()).collect();
     assert_eq!(names.len(), vars.len(), "names are unique: the input and the output 'Heater | P' were told apart");
 
-    let by_name = |n: &str| vars.iter().find(|v| v.attribute("name") == Some(n)).unwrap_or_else(|| panic!("no variable {n}"));
+    let by_name =
+        |n: &str| vars.iter().find(|v| v.attribute("name") == Some(n)).unwrap_or_else(|| panic!("no variable {n}"));
     let p_in = by_name("Heater | P");
     assert_eq!(p_in.attribute("causality"), Some("input"));
     assert_eq!(p_in.attribute("variability"), Some("continuous"));
@@ -50,15 +57,28 @@ fn fmi2_model_description_has_unique_references_and_the_causalities_of_the_inter
     let t_out = by_name("Plant | temperature");
     assert_eq!(t_out.attribute("causality"), Some("output"));
     assert_eq!(t_out.attribute("initial"), Some("calculated"));
-    assert!(t_out.children().find(|n| n.has_tag_name("Real")).unwrap().attribute("start").is_none(), "calculated outputs have no start value");
+    assert!(
+        t_out.children().find(|n| n.has_tag_name("Real")).unwrap().attribute("start").is_none(),
+        "calculated outputs have no start value"
+    );
 
     let g = by_name("g");
     assert_eq!((g.attribute("causality"), g.attribute("variability")), (Some("parameter"), Some("fixed")));
     let fid = by_name("fidelity");
     assert_eq!(fid.attribute("causality"), Some("parameter"));
-    assert_eq!(fid.children().find(|n| n.has_tag_name("String")).expect("String child").attribute("start"), Some("default"));
+    assert_eq!(
+        fid.children().find(|n| n.has_tag_name("String")).expect("String child").attribute("start"),
+        Some("default")
+    );
 
-    let units: Vec<&str> = root.children().find(|n| n.has_tag_name("UnitDefinitions")).expect("UnitDefinitions").children().filter(|n| n.has_tag_name("Unit")).filter_map(|n| n.attribute("name")).collect();
+    let units: Vec<&str> = root
+        .children()
+        .find(|n| n.has_tag_name("UnitDefinitions"))
+        .expect("UnitDefinitions")
+        .children()
+        .filter(|n| n.has_tag_name("Unit"))
+        .filter_map(|n| n.attribute("name"))
+        .collect();
     assert_eq!(units, vec!["K", "W", "W/K"], "units used by the variables, sorted, without '-'");
 }
 
@@ -69,7 +89,14 @@ fn fmi2_model_structure_lists_the_outputs_by_one_based_index() {
     let doc = roxmltree::Document::parse(&xml).unwrap();
     let structure = doc.root_element().children().find(|n| n.has_tag_name("ModelStructure")).unwrap();
     let idx = |section: &str| -> Vec<usize> {
-        structure.children().find(|n| n.has_tag_name(section)).unwrap_or_else(|| panic!("no {section}")).children().filter(|n| n.has_tag_name("Unknown")).map(|n| n.attribute("index").unwrap().parse().unwrap()).collect()
+        structure
+            .children()
+            .find(|n| n.has_tag_name(section))
+            .unwrap_or_else(|| panic!("no {section}"))
+            .children()
+            .filter(|n| n.has_tag_name("Unknown"))
+            .map(|n| n.attribute("index").unwrap().parse().unwrap())
+            .collect()
     };
     // ScalarVariables: 2 inputs, then the 2 outputs at positions 3 and 4
     assert_eq!(idx("Outputs"), vec![3, 4]);

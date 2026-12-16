@@ -22,10 +22,33 @@ fn fe_static_matches_damped_transient() {
     for el in ["Euler beam", "IGA beam (Cosserat rod)"] {
         for integrator in [Integrator::EulerImplicitLinearized, Integrator::Hht] {
             let mut bld = B::new("damped cantilever", "");
-            let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(el)), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(w)), ("wz", n(w)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(7800.0)), ("beta", n(5.8e-3)), ("gravity", b(false))]);
+            let bm = bld.add(
+                "fe_line",
+                "Beam",
+                300.0,
+                100.0,
+                &[
+                    ("element", ch(el)),
+                    ("size", n(0.1)),
+                    ("min_size", n(0.1)),
+                    ("wy", n(w)),
+                    ("wz", n(w)),
+                    ("E", n(e)),
+                    ("nu", n(0.0)),
+                    ("rho", n(7800.0)),
+                    ("beta", n(5.8e-3)),
+                    ("gravity", b(false)),
+                ],
+            );
             bld.set_fe(bm, line(vec![[0.0; 3], [l, 0.0, 0.0]], vec![]));
             bld.fix(bm, "end A", 100.0, 100.0);
-            let ld = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p_load)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+            let ld = bld.add(
+                "force",
+                "TipLoad",
+                500.0,
+                100.0,
+                &[("dir", v3(0.0, 0.0, -p_load)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+            );
             bld.con(ld, "to", bm, "end B");
             let mut p = bld.p;
             p.study.kind = StudyKind::Transient;
@@ -39,10 +62,16 @@ fn fe_static_matches_damped_transient() {
             let z = channel(&r, "Beam", "end B displacement z");
             let (fin, peak) = (-z[z.len() - 1], -z.iter().cloned().fold(0.0, f64::min));
             if rel(fin, delta) >= 0.005 {
-                fails.push(format!("{el}, {}: final tip deflection {fin:.5e} m vs static {delta:.5e} m", integrator.name()));
+                fails.push(format!(
+                    "{el}, {}: final tip deflection {fin:.5e} m vs static {delta:.5e} m",
+                    integrator.name()
+                ));
             }
             if peak < 1.05 * delta {
-                fails.push(format!("{el}, {}: peak deflection {peak:.5e} m does not overshoot the static value {delta:.5e} m", integrator.name()));
+                fails.push(format!(
+                    "{el}, {}: peak deflection {peak:.5e} m does not overshoot the static value {delta:.5e} m",
+                    integrator.name()
+                ));
             }
         }
     }

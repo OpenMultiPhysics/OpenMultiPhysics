@@ -20,7 +20,9 @@ fn solve(nc: usize) -> (f64, usize) {
     let node = |i: usize, j: usize| i + np * j;
     let xy = |p: usize| ((p % np) as f64 * h, (p / np) as f64 * h);
     let kfun = |x: f64| 1.0 + x;
-    let qfun = |x: f64, y: f64| (1.0 + x) * 2.0 * PI * PI * (PI * x).sin() * (PI * y).sin() - PI * (PI * x).cos() * (PI * y).sin();
+    let qfun = |x: f64, y: f64| {
+        (1.0 + x) * 2.0 * PI * PI * (PI * x).sin() * (PI * y).sin() - PI * (PI * x).cos() * (PI * y).sin()
+    };
     let n = np * np;
     let mut trips: Vec<(usize, usize, f64)> = Vec::with_capacity(18 * nc * nc);
     let mut rhs = vec![0.0; n];

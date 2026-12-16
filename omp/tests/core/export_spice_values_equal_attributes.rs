@@ -22,7 +22,12 @@ fn attr(p: &Project, comp: &str, key: &str) -> f64 {
 }
 
 fn card(net: &str, name: &str) -> Vec<String> {
-    net.lines().find(|l| l.starts_with(&format!("{name} "))).unwrap_or_else(|| panic!("no card {name} in:\n{net}")).split_whitespace().map(String::from).collect()
+    net.lines()
+        .find(|l| l.starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("no card {name} in:\n{net}"))
+        .split_whitespace()
+        .map(String::from)
+        .collect()
 }
 
 fn check(tok: &str, want: f64, what: &str) {
@@ -45,16 +50,37 @@ fn rc_step_netlist_values_and_wiring_follow_the_attributes() {
     assert_eq!(c[2], "0", "C1 minus must be on ground: {c:?}");
     assert_eq!(v[1], r[1], "V1+ and R1 first node: {v:?} / {r:?}");
     assert_eq!(r[2], c[1], "R1 second node and C1 first node: {r:?} / {c:?}");
-    assert!(v[1] != "0" && r[2] != "0" && v[1] != r[2], "supply and output nodes must be distinct and not ground: {v:?} {r:?}");
+    assert!(
+        v[1] != "0" && r[2] != "0" && v[1] != r[2],
+        "supply and output nodes must be distinct and not ground: {v:?} {r:?}"
+    );
     // pulse source parameters, in the order of the SPICE PULSE card
-    let open = v.iter().position(|t| t.starts_with("PULSE(")).unwrap_or_else(|| panic!("V1 is not a PULSE source: {v:?}"));
-    let args: Vec<String> = v[open..].join(" ").trim_start_matches("PULSE(").split(')').next().unwrap().split_whitespace().map(String::from).collect();
+    let open =
+        v.iter().position(|t| t.starts_with("PULSE(")).unwrap_or_else(|| panic!("V1 is not a PULSE source: {v:?}"));
+    let args: Vec<String> = v[open..]
+        .join(" ")
+        .trim_start_matches("PULSE(")
+        .split(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     assert_eq!(args.len(), 7, "PULSE needs 7 arguments: {args:?}");
     let a = |k: &str| attr(&p, "V1", k);
     let floor = 1e-12;
-    let (delay, rise, fall, width, period) = (a("delay"), a("rise").max(floor), a("fall").max(floor), a("width"), a("period"));
+    let (delay, rise, fall, width, period) =
+        (a("delay"), a("rise").max(floor), a("fall").max(floor), a("width"), a("period"));
     let per = if period > 0.0 { period } else { (delay + rise + width + fall + p.study.t_end.max(1.0)) * 10.0 };
-    for (tok, want, what) in [(&args[0], a("v1"), "v1"), (&args[1], a("v2"), "v2"), (&args[2], delay, "delay"), (&args[3], rise, "rise"), (&args[4], fall, "fall"), (&args[5], width, "width"), (&args[6], per, "period")] {
+    for (tok, want, what) in [
+        (&args[0], a("v1"), "v1"),
+        (&args[1], a("v2"), "v2"),
+        (&args[2], delay, "delay"),
+        (&args[3], rise, "rise"),
+        (&args[4], fall, "fall"),
+        (&args[5], width, "width"),
+        (&args[6], per, "period"),
+    ] {
         check(tok, want, &format!("V1 pulse {what}"));
     }
 }
@@ -90,7 +116,11 @@ fn spice_preserves_full_precision_and_no_duplicate_pwl_t0() {
     check(&card(&net, "R1")[3], r_val, "high-resistance full precision");
     check(&card(&net, "C1")[3], c_val, "picofarad full precision");
     let v_line = net.lines().find(|l| l.starts_with("V1 ")).unwrap();
-    let pwl = v_line.split("PWL(").nth(1).and_then(|s| s.split(')').next()).unwrap_or_else(|| panic!("expected PWL on V1: {v_line}"));
+    let pwl = v_line
+        .split("PWL(")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .unwrap_or_else(|| panic!("expected PWL on V1: {v_line}"));
     let toks: Vec<f64> = pwl.split_whitespace().map(|t| t.parse::<f64>().unwrap()).collect();
     assert_eq!(toks.len() % 2, 0, "PWL must be time-value pairs: {pwl}");
     assert_eq!(toks.len(), 4, "Step with t0=0 must have 2 PWL points, not duplicate t=0: {pwl}");

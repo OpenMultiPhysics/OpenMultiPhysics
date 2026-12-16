@@ -44,7 +44,10 @@ fn saturable_inductor_flux_current_heat() {
     let core_loss = metric(&r, "Choke", "average core loss");
     let total = metric(&r, "Choke", "average heat dissipation");
     let cold = 0.1 * (100.0 * 100.0 * 0.1 * 0.1 * 0.1 / 3.0 + 100.0 * 0.1) / 0.2;
-    assert!(copper >= cold * (1.0 - 1e-3) && copper <= cold * (1.0 + 0.0039 * 1.3), "average copper loss {copper} W vs cold {cold} W");
+    assert!(
+        copper >= cold * (1.0 - 1e-3) && copper <= cold * (1.0 + 0.0039 * 1.3),
+        "average copper loss {copper} W vs cold {cold} W"
+    );
     close(core_loss, 0.0, 1e-9, "no core loss in the smooth model");
     assert_rel_close(total, copper + core_loss, 1e-9, "heat dissipation = copper + core");
 

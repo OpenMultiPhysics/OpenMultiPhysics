@@ -4,7 +4,7 @@
 //! iteration. Moody chart values: smooth pipe at Re = 1e5 gives f = 0.0180, rr = 0.001 at Re = 1e5 gives f = 0.0222.
 //! Laminar flow: f = 64/Re. Haaland and Churchill agree with Colebrook within their stated accuracy (2 % and 3 %).
 
-use omp::hyd::friction::{darcy, Corr};
+use omp::hyd::friction::{Corr, darcy};
 
 fn colebrook_reference(re: f64, rr: f64) -> f64 {
     let mut inv = 7.0;
@@ -33,16 +33,10 @@ fn friction_colebrook() {
         let exact = 64.0 / re;
         for corr in [Corr::Colebrook, Corr::Haaland] {
             let f = darcy(corr, re, 1e-3);
-            assert!(
-                (f - exact).abs() / exact < 1e-12,
-                "laminar {corr:?} Re {re}: {f} vs {exact}"
-            );
+            assert!((f - exact).abs() / exact < 1e-12, "laminar {corr:?} Re {re}: {f} vs {exact}");
         }
         let f_ch = darcy(Corr::Churchill, re, 1e-3);
         let tol = if re <= 500.0 { 1e-12 } else { 2e-3 };
-        assert!(
-            (f_ch - exact).abs() / exact < tol,
-            "laminar Churchill Re {re}: {f_ch} vs {exact}"
-        );
+        assert!((f_ch - exact).abs() / exact < tol, "laminar Churchill Re {re}: {f_ch} vs {exact}");
     }
 }

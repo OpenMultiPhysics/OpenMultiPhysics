@@ -14,7 +14,13 @@ use crate::common::*;
 fn roll(shape: &str) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let (r, v) = (0.05, 1.0);
     let mut bld = B::new("seams", "");
-    let rail = bld.add("body", "Rail", 300.0, 0.0, &[("pos", v3(0.0, 0.0, -0.1)), ("fixed", b(true)), ("collide", b(true)), ("restitution", n(0.0))]);
+    let rail = bld.add(
+        "body",
+        "Rail",
+        300.0,
+        0.0,
+        &[("pos", v3(0.0, 0.0, -0.1)), ("fixed", b(true)), ("collide", b(true)), ("restitution", n(0.0))],
+    );
     if shape == "Cylinder" {
         bld.set_geom(rail, cyl_asset("Rail", [-5.0, 0.0, 0.0], [5.0, 0.0, 0.0], 0.1));
     } else {
@@ -25,7 +31,15 @@ fn roll(shape: &str) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         "Ball",
         100.0,
         0.0,
-        &[("density", n(1000.0)), ("pos", v3(-4.0, 0.0, r)), ("vel", v3(v, 0.0, 0.0)), ("angvel", v3(0.0, v / r, 0.0)), ("collide", b(true)), ("restitution", n(0.0)), ("friction", n(0.5))],
+        &[
+            ("density", n(1000.0)),
+            ("pos", v3(-4.0, 0.0, r)),
+            ("vel", v3(v, 0.0, 0.0)),
+            ("angvel", v3(0.0, v / r, 0.0)),
+            ("collide", b(true)),
+            ("restitution", n(0.0)),
+            ("friction", n(0.5)),
+        ],
     );
     bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], r));
     // roller: holds y only
@@ -47,7 +61,8 @@ fn collision_segment_seams() {
         let (t, z, vx) = roll(shape);
         let from = t.iter().position(|x| *x > 2.0).expect("time");
         let (zmin, zmax) = z[from..].iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
-        let (vmin, vmax) = vx[from..].iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
+        let (vmin, vmax) =
+            vx[from..].iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
         if zmax - zmin > 1e-6 {
             fails.push(format!("{shape}: the height of the ball varies by {:.2e} m (bumps at the seams)", zmax - zmin));
         }

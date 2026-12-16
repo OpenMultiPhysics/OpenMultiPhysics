@@ -27,7 +27,8 @@ fn pde_fe_nedelec_square_cavity() {
     let lmax = vals.last().copied().unwrap();
     let nzero = vals.iter().filter(|&&v| v.abs() < 1e-8 * lmax).count();
     assert_eq!(nzero, (n - 1) * (n - 1), "zero modes");
-    let nonzero: Vec<f64> = vals.iter().copied().filter(|&v| v.abs() >= 1e-8 * lmax && v < 8.5 * PI * PI).map(|v| v / (PI * PI)).collect();
+    let nonzero: Vec<f64> =
+        vals.iter().copied().filter(|&v| v.abs() >= 1e-8 * lmax && v < 8.5 * PI * PI).map(|v| v / (PI * PI)).collect();
     println!("nonzero/π²: {nonzero:?}");
     let exact = [1.0, 1.0, 2.0, 4.0, 4.0, 5.0, 5.0, 8.0];
     assert_eq!(nonzero.len(), exact.len(), "spurious or missing modes below 8.5π²");

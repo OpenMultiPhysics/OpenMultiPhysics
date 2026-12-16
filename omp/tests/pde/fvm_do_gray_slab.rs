@@ -16,20 +16,35 @@
 //! transparent remainder) must equal the weighted superposition of the gray solutions exactly (the
 //! RTE is linear), and the blackbody fraction must give the known F(2898 μm·K) = 0.2501.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, Mesh, V3};
-use omp::pde::fvm::radiation_do::{blackbody_fraction, directions, DoSolver, Quadrature, RadBc, Spectral, SIGMA_SB};
+use omp::pde::fvm::mesh::{Mesh, V3, graded, structured_2d};
+use omp::pde::fvm::radiation_do::{DoSolver, Quadrature, RadBc, SIGMA_SB, Spectral, blackbody_fraction, directions};
 
 fn slab(nx: usize) -> Mesh {
     let xs = graded(nx, 1.0, 1.0);
     let e = 1e-9;
     structured_2d(&xs, &[0.0, 0.05], 1.0, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[0] < e { "left".into() } else if c[0] > 1.0 - e { "right".into() } else { "sym".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < e {
+                    "left".into()
+                } else if c[0] > 1.0 - e {
+                    "right".into()
+                } else {
+                    "sym".into()
+                }
+            },
+            &[],
+        )
         .unwrap()
 }
 
 fn right_flux(nx: usize, spectral: Spectral) -> (f64, f64) {
     let mesh = slab(nx);
-    let bc: Vec<RadBc> = mesh.patches.iter().map(|p| if p.name == "sym" { RadBc::Symmetry } else { RadBc::Wall { t: 0.0, emissivity: 1.0 } }).collect();
+    let bc: Vec<RadBc> = mesh
+        .patches
+        .iter()
+        .map(|p| if p.name == "sym" { RadBc::Symmetry } else { RadBc::Wall { t: 0.0, emissivity: 1.0 } })
+        .collect();
     let mut s = DoSolver::new(&mesh, Quadrature::LevelSymmetric(8), spectral, 0.0, bc).unwrap();
     s.tol = 1e-13;
     let t = (1.0 / SIGMA_SB).powf(0.25); // σT⁴ = 1 W/m²
@@ -44,21 +59,32 @@ fn right_flux(nx: usize, spectral: Spectral) -> (f64, f64) {
 fn e3(x: f64) -> f64 {
     // E₃(x) = ∫₀¹ μ e^{−x/μ} dμ, midpoint rule
     let n = 200_000;
-    (0..n).map(|i| {
-        let mu = (i as f64 + 0.5) / n as f64;
-        mu * (-x / mu).exp()
-    }).sum::<f64>() / n as f64
+    (0..n)
+        .map(|i| {
+            let mu = (i as f64 + 0.5) / n as f64;
+            mu * (-x / mu).exp()
+        })
+        .sum::<f64>()
+        / n as f64
 }
 
 #[test]
 fn fvm_do_gray_slab() {
     let exact = 1.0 - 2.0 * e3(1.0);
     let d = directions(Quadrature::LevelSymmetric(8), 2).unwrap();
-    let qn: f64 = d.s.iter().zip(&d.w).filter(|(s, _)| s[0] > 0.0).map(|(s, w)| w * s[0] * (1.0 - (-1.0 / s[0]).exp())).sum::<f64>() / std::f64::consts::PI;
+    let qn: f64 =
+        d.s.iter()
+            .zip(&d.w)
+            .filter(|(s, _)| s[0] > 0.0)
+            .map(|(s, w)| w * s[0] * (1.0 - (-1.0 / s[0]).exp()))
+            .sum::<f64>()
+            / std::f64::consts::PI;
     let (q100, b100) = right_flux(100, Spectral::Gray { kappa: 1.0 });
     let (q200, b200) = right_flux(200, Spectral::Gray { kappa: 1.0 });
     let order = ((q100 - qn) / (q200 - qn)).abs().log2();
-    println!("exact {exact:.6}, S8 limit {qn:.6}; q(100) = {q100:.6}, q(200) = {q200:.6}, order {order:.3}, balance {b100:.1e} {b200:.1e}");
+    println!(
+        "exact {exact:.6}, S8 limit {qn:.6}; q(100) = {q100:.6}, q(200) = {q200:.6}, order {order:.3}, balance {b100:.1e} {b200:.1e}"
+    );
     assert!((qn - 0.778540).abs() < 2e-6, "semi-discrete S8 value {qn}");
     assert!(order > 0.9 && order < 1.1, "spatial order {order}");
     assert!((q200 - qn).abs() < 1.3e-3);
@@ -66,7 +92,11 @@ fn fvm_do_gray_slab() {
     assert!(b100 < 1e-9 && b200 < 1e-9, "energy balance");
 
     // WSGG superposition
-    let wsgg = Spectral::Wsgg { kappa: vec![0.5, 2.0], b: vec![[0.3, 0.0, 0.0, 0.0], [0.4, 0.0, 0.0, 0.0]], t_range: (0.0, 1e9) };
+    let wsgg = Spectral::Wsgg {
+        kappa: vec![0.5, 2.0],
+        b: vec![[0.3, 0.0, 0.0, 0.0], [0.4, 0.0, 0.0, 0.0]],
+        t_range: (0.0, 1e9),
+    };
     let (qw, bw) = right_flux(60, wsgg);
     let (qa, _) = right_flux(60, Spectral::Gray { kappa: 0.5 });
     let (qb, _) = right_flux(60, Spectral::Gray { kappa: 2.0 });

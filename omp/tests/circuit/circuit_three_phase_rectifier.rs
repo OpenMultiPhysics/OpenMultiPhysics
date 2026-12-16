@@ -13,7 +13,13 @@ fn three_phase_rectifier_average_voltage() {
     let vo = b.add("el_voltmeter", "Vout", 0.0, 0.0, &[]);
     let spec = [("preset", ch("Custom")), ("vf", n(vf)), ("rd", n(rd)), ("thermal", Value::Bool(false))];
     for (k, deg) in [0.0, -120.0, 120.0].into_iter().enumerate() {
-        let v = b.add("el_vsource", &format!("V{k}"), 0.0, 0.0, &[("wave", ch("Sine")), ("amp", n(vm)), ("freq", n(50.0)), ("phase", n(deg))]);
+        let v = b.add(
+            "el_vsource",
+            &format!("V{k}"),
+            0.0,
+            0.0,
+            &[("wave", ch("Sine")), ("amp", n(vm)), ("freq", n(50.0)), ("phase", n(deg))],
+        );
         let hi = b.add("el_diode", &format!("Dh{k}"), 0.0, 0.0, &spec);
         let lo = b.add("el_diode", &format!("Dl{k}"), 0.0, 0.0, &spec);
         b.con(v, "n", g, "p");

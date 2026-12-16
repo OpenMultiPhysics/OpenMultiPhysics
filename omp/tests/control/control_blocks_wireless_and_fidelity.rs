@@ -74,13 +74,7 @@ fn wired_filter_delay_statespace_and_lut_end_to_end() {
 
     // Thermal plant: C = 100 J/K, G = 10 W/K to 300 K ambient, heater driven by ctl_actuator.
     let tank = bld.add("th_mass", "Tank", 0.0, 0.0, &[("c", n(100.0)), ("T0", n(300.0))]);
-    let loss = bld.add(
-        "th_conduction",
-        "Loss",
-        160.0,
-        0.0,
-        &[("mode", ch("Thermal conductance")), ("g", n(10.0))],
-    );
+    let loss = bld.add("th_conduction", "Loss", 160.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(10.0))]);
     let amb = bld.add("th_temperature", "Amb", 320.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let heater = bld.add("th_heat_source", "Heater", -160.0, 0.0, &[("P", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(tank, "node", loss, "a");
@@ -108,27 +102,10 @@ fn wired_filter_delay_statespace_and_lut_end_to_end() {
         "LP1",
         140.0,
         160.0,
-        &[
-            ("filter_type", ch("1st-order LP")),
-            ("tau", n(0.5)),
-            ("gain", n(1.0)),
-            ("y0", n(0.0)),
-        ],
+        &[("filter_type", ch("1st-order LP")), ("tau", n(0.5)), ("gain", n(1.0)), ("y0", n(0.0))],
     );
-    let delay = bld.add(
-        "ctl_delay",
-        "Delay",
-        280.0,
-        160.0,
-        &[("tau", n(0.2)), ("y0", n(0.0))],
-    );
-    let tx = bld.add(
-        "ctl_wireless_tx",
-        "Tx",
-        420.0,
-        160.0,
-        &[("tag", Value::Text("dt_meas".into()))],
-    );
+    let delay = bld.add("ctl_delay", "Delay", 280.0, 160.0, &[("tau", n(0.2)), ("y0", n(0.0))]);
+    let tx = bld.add("ctl_wireless_tx", "Tx", 420.0, 160.0, &[("tag", Value::Text("dt_meas".into()))]);
     let rx = bld.add(
         "ctl_wireless_rx",
         "Rx",
@@ -162,20 +139,9 @@ fn wired_filter_delay_statespace_and_lut_end_to_end() {
         "Slew",
         420.0,
         300.0,
-        &[
-            ("du_pos", n(100.0)),
-            ("du_neg", n(-100.0)),
-            ("y0", n(0.0)),
-            ("init_from_input", b(false)),
-        ],
+        &[("du_pos", n(100.0)), ("du_neg", n(-100.0)), ("y0", n(0.0)), ("init_from_input", b(false))],
     );
-    let sat = bld.add(
-        "ctl_saturate",
-        "Sat",
-        560.0,
-        300.0,
-        &[("u_min", n(0.0)), ("u_max", n(300.0)), ("knee", n(0.0))],
-    );
+    let sat = bld.add("ctl_saturate", "Sat", 560.0, 300.0, &[("u_min", n(0.0)), ("u_max", n(300.0)), ("knee", n(0.0))]);
     let act = bld.add(
         "ctl_actuator",
         "Act",
@@ -227,10 +193,7 @@ fn wired_filter_delay_statespace_and_lut_end_to_end() {
     let rx_ch = channel(&r, "Rx", "out");
     assert_eq!(tx_ch.len(), rx_ch.len());
     for (k, (vt, vr)) in tx_ch.iter().zip(&rx_ch).enumerate() {
-        assert!(
-            (vt - vr).abs() < 1e-12,
-            "wireless bus mismatch at sample {k}: Tx={vt} vs Rx={vr}"
-        );
+        assert!((vt - vr).abs() < 1e-12, "wireless bus mismatch at sample {k}: Tx={vt} vs Rx={vr}");
     }
 
     // 1b. Transport delay (tau = 0.2 s, y0 = 0): strictly zero for t < 0.2 s, and equals LP1(t - 0.2 s) thereafter.
@@ -306,14 +269,8 @@ fn wired_filter_delay_statespace_and_lut_end_to_end() {
     let p_cmd_end = last(&r, "Act", "command");
     let lut_end = last(&r, "PowerMap", "out");
     let ss_end = last(&r, "SS", "out1");
-    assert!(
-        (t_end_val - 320.0).abs() < 0.05,
-        "steady-state Tank temperature {t_end_val} K vs exact 320.0 K"
-    );
-    assert!(
-        (p_cmd_end - 200.0).abs() < 0.5,
-        "steady-state Actuator command {p_cmd_end} W vs exact 200.0 W"
-    );
+    assert!((t_end_val - 320.0).abs() < 0.05, "steady-state Tank temperature {t_end_val} K vs exact 320.0 K");
+    assert!((p_cmd_end - 200.0).abs() < 0.5, "steady-state Actuator command {p_cmd_end} W vs exact 200.0 W");
     assert!(
         (lut_end - 200.0).abs() < 0.5 && (ss_end - 200.0).abs() < 0.5,
         "steady-state LUT ({lut_end} W) / StateSpace ({ss_end} W) vs exact 200.0 W"
@@ -360,16 +317,8 @@ fn grid_fault_pll_and_dq0_lvrt() {
             ("theta0", n(0.0)),
         ],
     );
-    let dq0 = bld.add(
-        "ctl_dq0",
-        "DQ0",
-        440.0,
-        0.0,
-        &[
-            ("mode", ch("abc -> dq0")),
-            ("scaling", ch("Amplitude-invariant")),
-        ],
-    );
+    let dq0 =
+        bld.add("ctl_dq0", "DQ0", 440.0, 0.0, &[("mode", ch("abc -> dq0")), ("scaling", ch("Amplitude-invariant"))]);
 
     bld.con(grid, "va", pll, "va");
     bld.con(grid, "vb", pll, "vb");
@@ -398,11 +347,7 @@ fn grid_fault_pll_and_dq0_lvrt() {
     // Pre-fault steady lock (t in [0.10, 0.14] s): 60 Hz (< 0.1 Hz), vd = 325 V, vq -> 0.
     let i_pre = index_at_time(&r.time, 0.12);
     assert!(fault[i_pre] < 0.5, "fault should be inactive pre-fault");
-    assert!(
-        (freq[i_pre] - 60.0).abs() < 0.1,
-        "pre-fault PLL frequency {} Hz vs 60.0 Hz",
-        freq[i_pre]
-    );
+    assert!((freq[i_pre] - 60.0).abs() < 0.1, "pre-fault PLL frequency {} Hz vs 60.0 Hz", freq[i_pre]);
     assert!(
         (pll_vd[i_pre] - v_peak).abs() < 1.0 && (dq_d[i_pre] - v_peak).abs() < 1.0,
         "pre-fault vd: PLL={}, DQ0={} vs {v_peak} V",
@@ -421,11 +366,7 @@ fn grid_fault_pll_and_dq0_lvrt() {
     let i_sag = index_at_time(&r.time, 0.24);
     let v_sag = 0.5 * v_peak;
     assert!(fault[i_sag] > 0.5, "fault_active should be 1 during fault window");
-    assert!(
-        (freq[i_sag] - 60.0).abs() < 0.1,
-        "during-fault PLL frequency {} Hz vs 60.0 Hz",
-        freq[i_sag]
-    );
+    assert!((freq[i_sag] - 60.0).abs() < 0.1, "during-fault PLL frequency {} Hz vs 60.0 Hz", freq[i_sag]);
     assert!(
         (pll_vd[i_sag] - v_sag).abs() < 1.0 && (dq_d[i_sag] - v_sag).abs() < 1.0,
         "50% sag vd: PLL={}, DQ0={} vs {v_sag} V",
@@ -442,11 +383,7 @@ fn grid_fault_pll_and_dq0_lvrt() {
     // Post-fault recovery (t = 0.42 s after t_clear = 0.30 s): vd returns to 325 V, freq = 60 Hz, vq -> 0.
     let i_rec = index_at_time(&r.time, 0.42);
     assert!(fault[i_rec] < 0.5, "fault_active should clear after 0.30 s");
-    assert!(
-        (freq[i_rec] - 60.0).abs() < 0.1,
-        "post-fault PLL frequency {} Hz vs 60.0 Hz",
-        freq[i_rec]
-    );
+    assert!((freq[i_rec] - 60.0).abs() < 0.1, "post-fault PLL frequency {} Hz vs 60.0 Hz", freq[i_rec]);
     assert!(
         (dq_d[i_rec] - v_peak).abs() < 1.0 && dq_q[i_rec].abs() < 1.0,
         "post-fault dq recovery: vd={}, vq={} vs ({v_peak}, 0)",
@@ -486,7 +423,13 @@ fn swappable_fidelity_subassembly_per_case() {
         description: "Fast 1-node lumped thermal RC".into(),
         components: vec![
             make_inner_comp(1, "th_mass", "Bulk", [-100.0, 0.0], &[("c", n(40.0)), ("T0", n(300.0))]),
-            make_inner_comp(2, "th_conduction", "R_eq", [0.0, 0.0], &[("mode", ch("Thermal resistance")), ("r", n(1.0))]),
+            make_inner_comp(
+                2,
+                "th_conduction",
+                "R_eq",
+                [0.0, 0.0],
+                &[("mode", ch("Thermal resistance")), ("r", n(1.0))],
+            ),
             make_inner_comp(3, "th_mass", "Exit", [100.0, 0.0], &[("c", n(10.0)), ("T0", n(300.0))]),
         ],
         connections: vec![wire_inner(1, "node", 2, "a"), wire_inner(2, "b", 3, "node")],
@@ -502,10 +445,7 @@ fn swappable_fidelity_subassembly_per_case() {
     let mut variants = BTreeMap::new();
     variants.insert("lumped".into(), lumped_variant);
 
-    let fid_spec = SwappableFidelitySpec {
-        default_fidelity: String::new(),
-        variants: variants.clone(),
-    };
+    let fid_spec = SwappableFidelitySpec { default_fidelity: String::new(), variants: variants.clone() };
     assert!(
         fid_spec.check_port_compatibility(&detailed_ports).is_empty(),
         "swappable variants must expose matching boundary ports"

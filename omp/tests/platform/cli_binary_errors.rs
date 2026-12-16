@@ -34,7 +34,8 @@ fn bad_input_gives_an_exit_code_and_a_message_that_names_it() {
 
     // missing file: names the file, the operating system's reason and what a valid argument is
     let missing = path_str(d, "nofile.json");
-    cli(d, &["check", &missing]).fails(1, &["cannot load", "nofile.json", "example number or id from `omp-cli list`, or a model file"]);
+    cli(d, &["check", &missing])
+        .fails(1, &["cannot load", "nofile.json", "example number or id from `omp-cli list`, or a model file"]);
     cli(d, &["export", &missing, &path_str(d, "o.csv"), "--format", "csv"]).fails(1, &["cannot load", "nofile.json"]);
 
     // corrupt JSON: names the file and where the parser stopped
@@ -53,9 +54,12 @@ fn bad_input_gives_an_exit_code_and_a_message_that_names_it() {
 
     // export: format that does not exist, format that cannot be inferred, results that are not there
     let out = path_str(d, "o.csv");
-    cli(d, &["export", "el_rc_step", &out, "--format", "bogus"]).fails(1, &["unknown export format 'bogus'", "csv", "json"]);
-    cli(d, &["export", "el_rc_step", &path_str(d, "out.unknownext")]).fails(1, &["cannot infer export format", "out.unknownext", "--format"]);
-    cli(d, &["export", "el_rc_step", &out, "--format", "csv", "--no-run"]).fails(1, &["el_rc_step", "no stored results", "--no-run", "run the study first"]);
+    cli(d, &["export", "el_rc_step", &out, "--format", "bogus"])
+        .fails(1, &["unknown export format 'bogus'", "csv", "json"]);
+    cli(d, &["export", "el_rc_step", &path_str(d, "out.unknownext")])
+        .fails(1, &["cannot infer export format", "out.unknownext", "--format"]);
+    cli(d, &["export", "el_rc_step", &out, "--format", "csv", "--no-run"])
+        .fails(1, &["el_rc_step", "no stored results", "--no-run", "run the study first"]);
     cli(d, &["export", &good, &out, "--format", "csv", "--case", "5"]).fails(1, &["case 5", "available cases"]);
 
     // run: a case number that does not exist, and options without their value
@@ -65,14 +69,17 @@ fn bad_input_gives_an_exit_code_and_a_message_that_names_it() {
 
     // diff: unreadable operand, unknown option, a missing operand shows the usage
     cli(d, &["diff", &good, &missing]).fails(1, &["cannot load", "nofile.json"]);
-    cli(d, &["diff", "--bogus", &good, &good]).fails(1, &["unknown option '--bogus' for `diff`", "usage: omp-cli diff"]);
+    cli(d, &["diff", "--bogus", &good, &good])
+        .fails(1, &["unknown option '--bogus' for `diff`", "usage: omp-cli diff"]);
     cli(d, &["diff", &good]).fails(1, &["usage: omp-cli diff"]);
-    cli(d, &["diff", &good, &good, "--kpi-tol", "many"]).fails(1, &["--kpi-tol expects a non-negative finite number", "many"]);
+    cli(d, &["diff", &good, &good, "--kpi-tol", "many"])
+        .fails(1, &["--kpi-tol expects a non-negative finite number", "many"]);
 
     // list: a filter value that does not exist names the choices
     cli(d, &["list", "--dim", "9X"]).fails(2, &["unknown dimension '9X'", "0D, 1D, 2D or 3D"]);
     cli(d, &["list", "nonsense"]).fails(2, &["unknown physics 'nonsense'", "electrical", "mechanics"]);
-    cli(d, &["list", "--complexity", "foo"]).fails(2, &["unknown complexity 'foo'", "simple, intermediate, advanced or flagship"]);
+    cli(d, &["list", "--complexity", "foo"])
+        .fails(2, &["unknown complexity 'foo'", "simple, intermediate, advanced or flagship"]);
 
     // unknown subcommand: named, followed by the usage text
     cli(d, &["frobnicate"]).fails(2, &["unknown command 'frobnicate'", "usage: omp-cli <command>"]);

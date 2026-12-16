@@ -28,7 +28,13 @@ fn reference(v: f64) -> f64 {
 fn pv_module_iv_curve() {
     let mut b = B::new("PV I-V", "");
     let pv = b.add("el_pv", "Module", 150.0, 0.0, &[]);
-    let sweep = b.add("el_vsource", "Sweep", 0.0, 0.0, &[("wave", ch("Function")), ("fn", f(FnSpec::Table { pts: vec![[0.0, 0.0], [40.0, 40.0]] }))]);
+    let sweep = b.add(
+        "el_vsource",
+        "Sweep",
+        0.0,
+        0.0,
+        &[("wave", ch("Function")), ("fn", f(FnSpec::Table { pts: vec![[0.0, 0.0], [40.0, 40.0]] }))],
+    );
     let g = b.add("el_ground", "GND", 75.0, 120.0, &[]);
     b.con(sweep, "p", pv, "p");
     b.con(sweep, "n", g, "p");

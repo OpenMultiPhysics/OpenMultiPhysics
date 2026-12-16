@@ -5,7 +5,9 @@
 //! Midpoint Nystrom discretization error is `O(h^2)`: python gives `2.6e-4` (relative, 8 largest eigenvalues, `L = 1`, `l = 0.5`)
 //! at 400 cells, `1.0e-3` at 200 and `4.2e-3` at 100. The analytic values are 0.574655, 0.195471, 0.078525, 0.039778, ...
 
-use omp::opt::random_field::{exponential_kl_eigenvalues_1d, CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec};
+use omp::opt::random_field::{
+    CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec, exponential_kl_eigenvalues_1d,
+};
 
 fn field(n: usize, length: f64, ell: f64, modes: usize) -> RandomField {
     let dom = FieldDomain::line(length, n).unwrap();
@@ -17,7 +19,16 @@ fn field(n: usize, length: f64, ell: f64, modes: usize) -> RandomField {
 #[test]
 fn analytic_exponential_eigenvalues_are_the_known_values() {
     let lam = exponential_kl_eigenvalues_1d(1.0, 0.5, 1.0, 8);
-    let known = [0.5746552163, 0.1954706187, 0.0785246054, 0.0397782885, 0.0235633386, 0.0154657256, 0.0108922716, 0.0080717311];
+    let known = [
+        0.5746552163,
+        0.1954706187,
+        0.0785246054,
+        0.0397782885,
+        0.0235633386,
+        0.0154657256,
+        0.0108922716,
+        0.0080717311,
+    ];
     for (a, b) in lam.iter().zip(known.iter()) {
         assert!((a - b).abs() < 1e-8, "analytic {a} vs {b}");
     }
@@ -62,7 +73,8 @@ fn nystrom_kl_matches_analytic_spectrum_and_converges_quadratically() {
 #[test]
 fn kl_truncation_reports_the_captured_variance() {
     let dom = FieldDomain::line(1.0, 200).unwrap();
-    let mut spec = RandomFieldSpec::new(CovKernel::SquaredExponential, 0.2, FieldMarginal::Gaussian { mean: 0.0, std: 1.0 });
+    let mut spec =
+        RandomFieldSpec::new(CovKernel::SquaredExponential, 0.2, FieldMarginal::Gaussian { mean: 0.0, std: 1.0 });
     spec.kl = KlSettings { max_modes: 60, variance_fraction: 0.99, max_cells: 4000 };
     let rf = RandomField::build(&dom, &spec).unwrap();
     // a smooth kernel needs few modes
@@ -73,5 +85,11 @@ fn kl_truncation_reports_the_captured_variance() {
     let rf32 = RandomField::build(&dom, &spec).unwrap();
     spec.kernel = CovKernel::Exponential;
     let rfe = RandomField::build(&dom, &spec).unwrap();
-    assert!(rf.n_modes() < rf32.n_modes() && rf32.n_modes() <= rfe.n_modes(), "{} < {} <= {}", rf.n_modes(), rf32.n_modes(), rfe.n_modes());
+    assert!(
+        rf.n_modes() < rf32.n_modes() && rf32.n_modes() <= rfe.n_modes(),
+        "{} < {} <= {}",
+        rf.n_modes(),
+        rf32.n_modes(),
+        rfe.n_modes()
+    );
 }

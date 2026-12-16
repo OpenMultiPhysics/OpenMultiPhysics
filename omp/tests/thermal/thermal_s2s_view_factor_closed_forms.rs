@@ -13,10 +13,12 @@ use std::f64::consts::PI;
 
 fn disk(name: &str, r: f64, z: f64, up: bool) -> Surface {
     let n = 96;
-    let mut pts: Vec<[f64; 3]> = (0..n).map(|k| {
-        let a = 2.0 * PI * k as f64 / n as f64;
-        [r * a.cos(), r * a.sin(), z]
-    }).collect();
+    let mut pts: Vec<[f64; 3]> = (0..n)
+        .map(|k| {
+            let a = 2.0 * PI * k as f64 / n as f64;
+            [r * a.cos(), r * a.sin(), z]
+        })
+        .collect();
     if !up {
         pts.reverse();
     }
@@ -43,7 +45,12 @@ fn s2s_view_factors_match_closed_forms() {
     // reciprocity A1 F12 = A2 F21 of the closed form
     let (a1, a2) = (vf.area[0], vf.area[1]);
     let f21 = vf.get(1, 0);
-    assert!((f21 * a2 - vf.get(0, 1) * a1).abs() < 5e-3 * a1, "disk reciprocity: {} vs {}", f21 * a2, vf.get(0, 1) * a1);
+    assert!(
+        (f21 * a2 - vf.get(0, 1) * a1).abs() < 5e-3 * a1,
+        "disk reciprocity: {} vs {}",
+        f21 * a2,
+        vf.get(0, 1) * a1
+    );
 
     // perpendicular rectangles 1 × 2 and 1 × 0.5 with a common edge along x
     let (x, y, z) = (1.0, 2.0, 0.5);

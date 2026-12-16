@@ -23,8 +23,10 @@ use omp::render::accel::{BuildQuality, GpuTriangle, TriBvh, build_triangle_bvh};
 use std::collections::HashMap;
 
 fn octasphere(level: u32) -> (Vec<V3>, Vec<[u32; 3]>) {
-    let mut v: Vec<V3> = vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
-    let mut f: Vec<[u32; 3]> = vec![[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
+    let mut v: Vec<V3> =
+        vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+    let mut f: Vec<[u32; 3]> =
+        vec![[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
     for _ in 0..level {
         let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
         let mut midpoint = |a: u32, b: u32, v: &mut Vec<V3>| -> u32 {
@@ -75,7 +77,10 @@ fn octasphere_is_closed_and_ray_tight() {
     }
     assert_eq!(edges.len(), 3072, "edge count");
     assert_eq!(nv as i64 - edges.len() as i64 + nf as i64, 2, "Euler characteristic");
-    assert!(edges.values().all(|&c| c == (1, 1)), "an edge is not shared by exactly two triangles with opposite orientation");
+    assert!(
+        edges.values().all(|&c| c == (1, 1)),
+        "an edge is not shared by exactly two triangles with opposite orientation"
+    );
     let (mut net, mut vol, mut r_in) = ([0.0; 3], 0.0, f64::INFINITY);
     for t in &faces {
         let (a, b, c) = (verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
@@ -92,10 +97,21 @@ fn octasphere_is_closed_and_ray_tight() {
     // f32 render-space mesh and its BVH (High quality: the tree most prone to a missed box)
     let pos: Vec<[f32; 3]> = verts.iter().map(|&p| to_f32(p)).collect();
     let tb = build_triangle_bvh(&pos, &faces, BuildQuality::High);
-    let flat: Vec<GpuTriangle> = faces.iter().map(|t| GpuTriangle { v0: pos[t[0] as usize], i0: t[0], v1: pos[t[1] as usize], i1: t[1], v2: pos[t[2] as usize], i2: t[2] }).collect();
+    let flat: Vec<GpuTriangle> = faces
+        .iter()
+        .map(|t| GpuTriangle {
+            v0: pos[t[0] as usize],
+            i0: t[0],
+            v1: pos[t[1] as usize],
+            i1: t[1],
+            v2: pos[t[2] as usize],
+            i2: t[2],
+        })
+        .collect();
     let both = |o: [f32; 3], d: [f32; 3], what: &str| -> f32 {
         let a = closest(&tb, o, d).unwrap_or_else(|| panic!("{what}: the BVH ray from {o:?} along {d:?} leaks"));
-        let b = brute_force_triangles(&flat, o, d, 0.0, 1e30).unwrap_or_else(|| panic!("{what}: the brute-force ray from {o:?} along {d:?} leaks"));
+        let b = brute_force_triangles(&flat, o, d, 0.0, 1e30)
+            .unwrap_or_else(|| panic!("{what}: the brute-force ray from {o:?} along {d:?} leaks"));
         assert!(rel(a as f64, b.t as f64) < 1e-5, "{what}: BVH t {a} vs brute force t {}", b.t);
         a
     };
@@ -105,16 +121,24 @@ fn octasphere_is_closed_and_ray_tight() {
     for i in 0..20_000 {
         let o = to_f32(mul3(rng.unit(), 0.3 * rng.f().cbrt()));
         let d = to_f32(rng.unit());
-        let t = if i % 10 == 0 { both(o, d, "interior ray") } else { closest(&tb, o, d).unwrap_or_else(|| panic!("interior ray from {o:?} along {d:?} leaks")) };
+        let t = if i % 10 == 0 {
+            both(o, d, "interior ray")
+        } else {
+            closest(&tb, o, d).unwrap_or_else(|| panic!("interior ray from {o:?} along {d:?} leaks"))
+        };
         let p = add3(to_f64(o), mul3(to_f64(d), t as f64));
         let r = len3(p);
-        assert!(r >= r_in - 1e-5 && r <= 1.0 + 1e-5, "exit point of ray {i} at radius {r}, expected within [{r_in}, 1]");
+        assert!(
+            r >= r_in - 1e-5 && r <= 1.0 + 1e-5,
+            "exit point of ray {i} at radius {r}, expected within [{r_in}, 1]"
+        );
     }
 
     // rays that end on vertices and edges
     let mut keys: Vec<(u32, u32)> = edges.keys().copied().collect();
     keys.sort();
-    let edge_pts: Vec<V3> = keys.iter().map(|&(a, b)| mul3(add3(to_f64(pos[a as usize]), to_f64(pos[b as usize])), 0.5)).collect();
+    let edge_pts: Vec<V3> =
+        keys.iter().map(|&(a, b)| mul3(add3(to_f64(pos[a as usize]), to_f64(pos[b as usize])), 0.5)).collect();
     let check = |p: V3, o: V3, what: &str| {
         let (o32, p32) = (to_f32(o), p);
         let dir = unit3(sub3(p32, to_f64(o32)));

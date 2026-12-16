@@ -24,7 +24,9 @@ fn model(user: Option<(&str, &str)>) -> Project {
         ("c", Value::Text("1".into())),
         ("probe", omp::demos::v3(0.5, 0.5, 0.0)),
     ];
-    for (bc, val) in [("bc_left", "left_val"), ("bc_right", "right_val"), ("bc_bottom", "bottom_val"), ("bc_top", "top_val")] {
+    for (bc, val) in
+        [("bc_left", "left_val"), ("bc_right", "right_val"), ("bc_bottom", "bottom_val"), ("bc_top", "top_val")]
+    {
         params.push((bc, omp::demos::ch("Dirichlet")));
         params.push((val, Value::Text("0".into())));
     }

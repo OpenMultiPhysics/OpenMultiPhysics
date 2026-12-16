@@ -12,13 +12,27 @@ use crate::common::*;
 
 fn ellipsoid(s: [f64; 3], rho: f64, rot: [f64; 3], vel: [f64; 3], angvel: [f64; 3]) -> Project {
     let mut bld = B::new("ellipsoid", "");
-    let e = bld.add("body", "E", 0.0, 0.0, &[("density", n(rho)), ("rot", v3(rot[0], rot[1], rot[2])), ("vel", v3(vel[0], vel[1], vel[2])), ("angvel", v3(angvel[0], angvel[1], angvel[2]))]);
+    let e = bld.add(
+        "body",
+        "E",
+        0.0,
+        0.0,
+        &[
+            ("density", n(rho)),
+            ("rot", v3(rot[0], rot[1], rot[2])),
+            ("vel", v3(vel[0], vel[1], vel[2])),
+            ("angvel", v3(angvel[0], angvel[1], angvel[2])),
+        ],
+    );
     bld.set_geom(
         e,
         GeometryAsset {
             name: "E".into(),
             dim: GeomDim::D3,
-            features: vec![geom_union(GeomOp::Ellipsoid { center: omp::geom::v3_num([0.0; 3]), semi: omp::geom::v3_num(s) })],
+            features: vec![geom_union(GeomOp::Ellipsoid {
+                center: omp::geom::v3_num([0.0; 3]),
+                semi: omp::geom::v3_num(s),
+            })],
             ..Default::default()
         },
     );
@@ -44,7 +58,11 @@ fn ellipsoid_mass_inertia() {
     let pi = std::f64::consts::PI;
     let (s, rho) = ([0.05, 0.08, 0.12], 2700.0);
     let m = rho * 4.0 / 3.0 * pi * s[0] * s[1] * s[2];
-    let j = [m * (s[1] * s[1] + s[2] * s[2]) / 5.0, m * (s[0] * s[0] + s[2] * s[2]) / 5.0, m * (s[0] * s[0] + s[1] * s[1]) / 5.0];
+    let j = [
+        m * (s[1] * s[1] + s[2] * s[2]) / 5.0,
+        m * (s[0] * s[0] + s[2] * s[2]) / 5.0,
+        m * (s[0] * s[0] + s[1] * s[1]) / 5.0,
+    ];
     let ke0 = |p: &Project| channel(&run(p, 0), "E", "kinetic energy")[0];
 
     // mass: ½·m·v²
@@ -85,7 +103,11 @@ fn ellipsoid_mass_inertia() {
     let wx = channel(&r, "E", "angular velocity x");
     let wn = channel(&r, "E", "angular speed |ω|");
     let t_p = period(&r.time, &wx, 0.0);
-    assert!(rel(2.0 * pi / t_p, omega_p) < 0.01, "precession rate {} rad/s vs |L|/I₁ = {omega_p} rad/s", 2.0 * pi / t_p);
+    assert!(
+        rel(2.0 * pi / t_p, omega_p) < 0.01,
+        "precession rate {} rad/s vs |L|/I₁ = {omega_p} rad/s",
+        2.0 * pi / t_p
+    );
     let drift = wn.iter().map(|x| (x - w0).abs()).fold(0.0, f64::max);
     assert!(drift < 1e-3 * w0, "|ω| drifts by {drift} rad/s (torque-free spin)");
 
@@ -99,7 +121,11 @@ fn ellipsoid_mass_inertia() {
     let wx = channel(&r, "E", "angular velocity x");
     let wn = channel(&r, "E", "angular speed |ω|");
     let t_p = period(&r.time, &wx, 0.0);
-    assert!(rel(2.0 * pi / t_p, omega_p) < 0.01, "linearized Euler: precession rate {} rad/s vs |L|/I₁ = {omega_p} rad/s", 2.0 * pi / t_p);
+    assert!(
+        rel(2.0 * pi / t_p, omega_p) < 0.01,
+        "linearized Euler: precession rate {} rad/s vs |L|/I₁ = {omega_p} rad/s",
+        2.0 * pi / t_p
+    );
     let drift = wn.iter().map(|x| (x - w0).abs()).fold(0.0, f64::max);
     assert!(drift < 1e-3 * w0, "linearized Euler: |ω| drifts by {drift} rad/s over 2 s (torque-free spin)");
 }

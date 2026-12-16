@@ -4,7 +4,8 @@
 
 use omp::fe::{ElemShape, Mesh};
 use omp::opt::random_field::{
-    field_statistics, lognormal_from_mean_cov, CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec,
+    CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec, field_statistics,
+    lognormal_from_mean_cov,
 };
 
 fn pearson(a: &[f64], b: &[f64]) -> f64 {
@@ -28,11 +29,17 @@ fn sample_covariance_converges_to_the_kl_covariance() {
     let m = rf.n_modes();
     // target: covariance of the truncated expansion
     let kl = rf.kl();
-    let target = |i: usize, j: usize| -> f64 { (0..m).map(|k| kl.eigenvalues[k] * kl.modes[k][i] * kl.modes[k][j]).sum() };
+    let target =
+        |i: usize, j: usize| -> f64 { (0..m).map(|k| kl.eigenvalues[k] * kl.modes[k][i] * kl.modes[k][j]).sum() };
     // it reproduces the kernel up to the truncated variance
     let kernel = |i: usize, j: usize| (-(dom.points[i][0] - dom.points[j][0]).abs() / 0.3).exp();
     for (i, j) in [(0, 0), (5, 5), (3, 8), (10, 25)] {
-        assert!((target(i, j) - kernel(i, j)).abs() < 0.02, "KL covariance({i},{j}) = {} vs kernel {}", target(i, j), kernel(i, j));
+        assert!(
+            (target(i, j) - kernel(i, j)).abs() < 0.02,
+            "KL covariance({i},{j}) = {} vs kernel {}",
+            target(i, j),
+            kernel(i, j)
+        );
     }
     let max_err = |n: usize| -> f64 {
         let (_, fields) = rf.sample_fields(n, 17);
@@ -130,14 +137,28 @@ fn field_domain_from_mesh_has_the_element_measures() {
     for k in 0..2 {
         for j in 0..2 {
             for i in 0..2 {
-                he.push(vec![id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)]);
+                he.push(vec![
+                    id(i, j, k),
+                    id(i + 1, j, k),
+                    id(i + 1, j + 1, k),
+                    id(i, j + 1, k),
+                    id(i, j, k + 1),
+                    id(i + 1, j, k + 1),
+                    id(i + 1, j + 1, k + 1),
+                    id(i, j + 1, k + 1),
+                ]);
             }
         }
     }
     let hex = Mesh { nodes: hn, elems: he, shape: ElemShape::Hex8, ..Default::default() };
     let hd = FieldDomain::from_mesh(&hex).unwrap();
     assert!((hd.measure() - 1.0).abs() < 1e-12 && hd.n() == 8, "cube volume {}", hd.measure());
-    let line = Mesh { nodes: (0..=3).map(|i| [0.3 * i as f64, 0.0, 0.0]).collect(), elems: (0..3).map(|i| vec![i as u32, i as u32 + 1]).collect(), shape: ElemShape::Seg2, ..Default::default() };
+    let line = Mesh {
+        nodes: (0..=3).map(|i| [0.3 * i as f64, 0.0, 0.0]).collect(),
+        elems: (0..3).map(|i| vec![i as u32, i as u32 + 1]).collect(),
+        shape: ElemShape::Seg2,
+        ..Default::default()
+    };
     let ld = FieldDomain::from_mesh(&line).unwrap();
     assert!((ld.measure() - 0.9).abs() < 1e-12);
 }

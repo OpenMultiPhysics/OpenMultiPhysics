@@ -8,13 +8,31 @@ use crate::common::*;
 #[test]
 fn fea_contact_settles() {
     let mut bld = B::new("FE contact", "");
-    let fl = bld.add("floor", "Floor", 100.0, 300.0, &[("friction", n(0.3)), ("restitution", n(0.2)), ("young", n(6e4))]);
+    let fl =
+        bld.add("floor", "Floor", 100.0, 300.0, &[("friction", n(0.3)), ("restitution", n(0.2)), ("young", n(6e4))]);
     bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [4.0, 4.0, 0.2], [0.0; 3]));
     let h0 = 0.05;
     for (k, x) in [-0.2f64, 0.2].iter().enumerate() {
         let lo = [x - 0.05, -0.05, h0];
         let hi = [x + 0.05, 0.05, h0 + 0.1];
-        let blk = bld.add("fe_solid", &format!("Block{k}"), 200.0 + 200.0 * k as f32, 100.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.025)), ("min_size", n(0.025)), ("E", n(1e7)), ("nu", n(0.3)), ("rho", n(1000.0)), ("beta", n(2e-3)), ("contact", ch("Surface mesh (faces)")), ("contact_young", n(6e4)), ("contact_friction", n(0.3))]);
+        let blk = bld.add(
+            "fe_solid",
+            &format!("Block{k}"),
+            200.0 + 200.0 * k as f32,
+            100.0,
+            &[
+                ("element", ch("Tetra 4 (corotational)")),
+                ("size", n(0.025)),
+                ("min_size", n(0.025)),
+                ("E", n(1e7)),
+                ("nu", n(0.3)),
+                ("rho", n(1000.0)),
+                ("beta", n(2e-3)),
+                ("contact", ch("Surface mesh (faces)")),
+                ("contact_young", n(6e4)),
+                ("contact_friction", n(0.3)),
+            ],
+        );
         bld.set_fe(blk, solid_box(lo, hi, vec![plane_area("bottom", lo, [0.0, 0.0, 1.0])]));
     }
     let mut p = bld.p;
@@ -30,7 +48,8 @@ fn fea_contact_settles() {
         assert!(z_end.abs() < 5e-3, "{comp}: bottom at {z_end} m, floor at 0");
         // at rest: the last 0.2 s move less than 0.5 mm
         let i0 = dz.len() - 21;
-        let spread = dz[i0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max) - dz[i0..].iter().cloned().fold(f64::INFINITY, f64::min);
+        let spread = dz[i0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            - dz[i0..].iter().cloned().fold(f64::INFINITY, f64::min);
         assert!(spread < 5e-4, "{comp} still moving: {spread}");
     }
 }

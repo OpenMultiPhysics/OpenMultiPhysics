@@ -54,16 +54,33 @@ fn coast(cd: f64, pull: f64) -> Project {
         "HMMWV",
         300.0,
         100.0,
-        &[("model", ch("HMMWV (full)")), ("tire", ch("TMeasy")), ("drive", ch("AWD")), ("init_pos", v3(0.0, 0.0, 0.7)), ("cd", n(cd)), ("frontal_area", n(AREA)), ("air_density", n(RHO))],
+        &[
+            ("model", ch("HMMWV (full)")),
+            ("tire", ch("TMeasy")),
+            ("drive", ch("AWD")),
+            ("init_pos", v3(0.0, 0.0, 0.7)),
+            ("cd", n(cd)),
+            ("frontal_area", n(AREA)),
+            ("air_density", n(RHO)),
+        ],
     );
-    let t = bld.add("vehicle_terrain", "Road", 100.0, 250.0, &[("type", ch("Rigid box patch")), ("length", n(1000.0)), ("width", n(40.0))]);
+    let t = bld.add(
+        "vehicle_terrain",
+        "Road",
+        100.0,
+        250.0,
+        &[("type", ch("Rigid box patch")), ("length", n(1000.0)), ("width", n(40.0))],
+    );
     // full throttle to the top speed, then neither throttle nor brake
     let d = bld.add(
         "vehicle_driver",
         "Driver",
         500.0,
         250.0,
-        &[("throttle", f(FnSpec::Table { pts: vec![[0.0, 0.0], [1.0, 1.0], [T_CUT, 1.0], [T_CUT + 0.1, 0.0]] })), ("braking", f(FnSpec::Const { v: 0.0 }))],
+        &[
+            ("throttle", f(FnSpec::Table { pts: vec![[0.0, 0.0], [1.0, 1.0], [T_CUT, 1.0], [T_CUT + 0.1, 0.0]] })),
+            ("braking", f(FnSpec::Const { v: 0.0 })),
+        ],
     );
     bld.con(t, "vehicle", v, "systems");
     bld.con(d, "vehicle", v, "systems");
@@ -74,7 +91,12 @@ fn coast(cd: f64, pull: f64) -> Project {
             "Pull",
             500.0,
             100.0,
-            &[("dir", v3(-pull, 0.0, 0.0)), ("fn", f(FnSpec::Table { pts: vec![[0.0, 0.0], [T_CUT, 0.0], [T_CUT + 0.1, 1.0], [100.0, 1.0]] })), ("point", v3(COM[0], COM[1], COM[2])), ("local", b(true))],
+            &[
+                ("dir", v3(-pull, 0.0, 0.0)),
+                ("fn", f(FnSpec::Table { pts: vec![[0.0, 0.0], [T_CUT, 0.0], [T_CUT + 0.1, 1.0], [100.0, 1.0]] })),
+                ("point", v3(COM[0], COM[1], COM[2])),
+                ("local", b(true)),
+            ],
         );
         bld.con(fo, "to", v, "chassis");
     }
@@ -96,7 +118,8 @@ fn window(t: &[f64], speed: &[f64], centre: f64) -> (f64, f64) {
     assert!(pts.len() > 30, "only {} samples within 1 m/s of {centre} m/s", pts.len());
     let cnt = pts.len() as f64;
     let (mt, ms) = (pts.iter().map(|p| p.0).sum::<f64>() / cnt, pts.iter().map(|p| p.1).sum::<f64>() / cnt);
-    let slope = pts.iter().map(|p| (p.0 - mt) * (p.1 - ms)).sum::<f64>() / pts.iter().map(|p| (p.0 - mt).powi(2)).sum::<f64>();
+    let slope =
+        pts.iter().map(|p| (p.0 - mt) * (p.1 - ms)).sum::<f64>() / pts.iter().map(|p| (p.0 - mt).powi(2)).sum::<f64>();
     (slope, ms)
 }
 
@@ -110,25 +133,32 @@ fn vehicle_aero_drag() {
     let pull = run(&coast(0.0, PULL), 0);
     let drag = run(&coast(CD, 0.0), 0);
     for r in [&free, &pull] {
-        assert!(!r.channels.iter().any(|c| c.comp == "HMMWV" && c.name == "aerodynamic drag force"), "no drag channel without Cd");
+        assert!(
+            !r.channels.iter().any(|c| c.comp == "HMMWV" && c.name == "aerodynamic drag force"),
+            "no drag channel without Cd"
+        );
     }
 
     // ---- the drag channel follows the velocity of the center of mass along the chassis x axis
     let t = &drag.time;
     let force = channel(&drag, "HMMWV", "aerodynamic drag force");
     let g = |name: &str| channel(&drag, "HMMWV", name);
-    let (vx, vy, vz, yaw, pitch, speed) = (g("velocity x"), g("velocity y"), g("velocity z"), g("yaw"), g("pitch"), g("speed"));
+    let (vx, vy, vz, yaw, pitch, speed) =
+        (g("velocity x"), g("velocity y"), g("velocity z"), g("yaw"), g("pitch"), g("speed"));
     let (mut worst, mut worst_ref, mut samples) = (0.0f64, 0.0f64, 0);
     for i in 0..t.len() {
         // chassis x axis in the world frame (Cardan angles Z-Y-X): (cos ψ cos θ, sin ψ cos θ, −sin θ)
-        let v_loc = vx[i] * yaw[i].cos() * pitch[i].cos() + vy[i] * yaw[i].sin() * pitch[i].cos() - vz[i] * pitch[i].sin();
+        let v_loc =
+            vx[i] * yaw[i].cos() * pitch[i].cos() + vy[i] * yaw[i].sin() * pitch[i].cos() - vz[i] * pitch[i].sin();
         if v_loc > 2.0 {
             samples += 1;
             worst = worst.max((force[i] / (k * v_loc * v_loc) - 1.0).abs());
             worst_ref = worst_ref.max((force[i] / (k * speed[i] * speed[i]) - 1.0).abs());
         }
     }
-    eprintln!("drag channel vs ½ρCdA·v²: {worst:.2e} with the center-of-mass velocity along the chassis x axis, {worst_ref:.2e} with the speed channel ({samples} samples)");
+    eprintln!(
+        "drag channel vs ½ρCdA·v²: {worst:.2e} with the center-of-mass velocity along the chassis x axis, {worst_ref:.2e} with the speed channel ({samples} samples)"
+    );
     assert!(samples > 100, "the vehicle must drive: {samples} samples above 2 m/s");
     assert!(worst < 1e-3, "drag channel off ½ρCdA·v_x² (v_x: center of mass, chassis x axis) by {worst:.2e}");
 
@@ -162,9 +192,17 @@ fn vehicle_aero_drag() {
         let v_mid = 0.5 * (v_free + v_drag);
         let expected = k * v_mid * v_mid;
         let measured = (a_free - a_drag) * m_eff;
-        eprintln!("v = {v_mid:.2} m/s: a_free {a_free:.4}, a_pull {a_pull:.4}, a_drag {a_drag:.4} m/s²; m_eff {m_eff:.1} kg; (a_free − a_drag)·m_eff = {measured:.1} N vs ½ρCdA·v² = {expected:.1} N");
-        assert!(a_free - a_pull > 0.0 && a_free - a_drag > 0.0, "the extra forces must decelerate: {a_free} {a_pull} {a_drag}");
-        assert!(rel(measured, expected) < 0.01, "v = {v_mid:.2} m/s: drag from the coast-down {measured:.1} N vs ½ρCdA·v² = {expected:.1} N (m_eff {m_eff:.1} kg)");
+        eprintln!(
+            "v = {v_mid:.2} m/s: a_free {a_free:.4}, a_pull {a_pull:.4}, a_drag {a_drag:.4} m/s²; m_eff {m_eff:.1} kg; (a_free − a_drag)·m_eff = {measured:.1} N vs ½ρCdA·v² = {expected:.1} N"
+        );
+        assert!(
+            a_free - a_pull > 0.0 && a_free - a_drag > 0.0,
+            "the extra forces must decelerate: {a_free} {a_pull} {a_drag}"
+        );
+        assert!(
+            rel(measured, expected) < 0.01,
+            "v = {v_mid:.2} m/s: drag from the coast-down {measured:.1} N vs ½ρCdA·v² = {expected:.1} N (m_eff {m_eff:.1} kg)"
+        );
         meffs.push(m_eff);
         dec.push((a_free - a_drag, v_mid));
     }
@@ -172,10 +210,16 @@ fn vehicle_aero_drag() {
     for m_eff in &meffs {
         assert!(rel(*m_eff, m_mean) < 0.01, "m_eff from the force calibration varies with speed: {meffs:?}");
     }
-    assert!(m_mean > m_static + m_wheels && m_mean < 1.25 * m_static, "effective mass {m_mean:.1} kg vs static {m_static:.1} kg + wheels {m_wheels:.1} kg");
+    assert!(
+        m_mean > m_static + m_wheels && m_mean < 1.25 * m_static,
+        "effective mass {m_mean:.1} kg vs static {m_static:.1} kg + wheels {m_wheels:.1} kg"
+    );
 
     // ---- drag ∝ v²
     let ratio = dec[2].0 / dec[0].0;
     let expected = (dec[2].1 / dec[0].1).powi(2);
-    assert!(rel(ratio, expected) < 0.02, "drag deceleration at 17 m/s over 13 m/s: {ratio:.4} vs (v/v)² = {expected:.4}");
+    assert!(
+        rel(ratio, expected) < 0.02,
+        "drag deceleration at 17 m/s over 13 m/s: {ratio:.4} vs (v/v)² = {expected:.4}"
+    );
 }

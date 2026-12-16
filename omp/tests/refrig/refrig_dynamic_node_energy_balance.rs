@@ -33,7 +33,13 @@ fn evaporator_energy_is_the_room_energy_loss() {
     assert!(total > 1.5e7, "evaporator energy only {total} J: the pull-down did not run");
     for i in 0..t.len() {
         let mismatch = c * (temp[i] - temp[0]) - (e_w[i] - e_q[i]);
-        assert!(mismatch.abs() < 2e-3 * total, "t = {}: node energy change {} J vs wall gain − evaporator {} J", t[i], c * (temp[i] - temp[0]), e_w[i] - e_q[i]);
+        assert!(
+            mismatch.abs() < 2e-3 * total,
+            "t = {}: node energy change {} J vs wall gain − evaporator {} J",
+            t[i],
+            c * (temp[i] - temp[0]),
+            e_w[i] - e_q[i]
+        );
     }
     let last = t.len() - 1;
     let mismatch = c * (temp[last] - temp[0]) - (e_w[last] - e_q[last]);

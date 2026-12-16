@@ -25,10 +25,7 @@ use crate::{assert_all_finite, assert_audit_pass, max_abs, validation_warning_te
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn speed_motor_startup_smoothness_bearings() {
-    for &(id, expected_omega) in &[
-        ("bearing_ball_rotor", 157.07963_f64),
-        ("bearing_journal_rotor", 314.15927_f64),
-    ] {
+    for &(id, expected_omega) in &[("bearing_ball_rotor", 157.07963_f64), ("bearing_journal_rotor", 314.15927_f64)] {
         for integrator in [Integrator::Hht, Integrator::EulerImplicitLinearized] {
             let mut p = demo_id(id);
             p.study.integrator = integrator;
@@ -60,14 +57,7 @@ fn speed_motor_startup_smoothness_bearings() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn dae_safe_newmark_and_hht_mechanisms() {
-    let ids = [
-        "double_pendulum",
-        "rev_sph",
-        "ujoint",
-        "robot_scara",
-        "lock_links",
-        "joints_pendulum_screw_spline",
-    ];
+    let ids = ["double_pendulum", "rev_sph", "ujoint", "robot_scara", "lock_links", "joints_pendulum_screw_spline"];
 
     for id in ids {
         for integrator in [Integrator::Newmark, Integrator::Hht] {
@@ -139,17 +129,9 @@ fn explicit_fea_lumping_stability_sweep() {
             rel(u_max, u_peak_exact) < 0.06,
             "{label}: peak tip displacement {u_max:.4e} m vs 2PL/(EA) = {u_peak_exact:.4e} m"
         );
-        assert!(
-            u_min > -0.15 * u_peak_exact,
-            "{label}: unexpected negative overshoot u_min = {u_min:.4e} m"
-        );
+        assert!(u_min > -0.15 * u_peak_exact, "{label}: unexpected negative overshoot u_min = {u_min:.4e} m");
         let per = period(&r.time, &ux, 0.2e-3);
-        assert!(
-            rel(per, t_exact) < 0.02,
-            "{label}: measured wave period {:.4e} s vs 4L/c = {:.4e} s",
-            per,
-            t_exact
-        );
+        assert!(rel(per, t_exact) < 0.02, "{label}: measured wave period {:.4e} s vs 4L/c = {:.4e} s", per, t_exact);
     }
 
     // 2. Borderline step (3.8 us = 0.79 * h/c) with Leapfrog and beta = 0: must stay stable.

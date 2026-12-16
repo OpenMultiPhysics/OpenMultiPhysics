@@ -25,7 +25,21 @@ fn oscillating_sphere_radiation() {
     bld.con(f, "to", s, "frame");
     // patches = 8 (18 x 10 lat-lon grid) keeps the inscribed polyhedron volume within 4.4 % of the smooth sphere
     // (dipole radiation scales with a^3, so patches = 6 had an inherent -0.63 dB geometric bias)
-    let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())), ("h", n(0.015)), ("patches", i(8)), ("c", n(c0)), ("rho", n(rho0)), ("store_fields", Value::Bool(false))]);
+    let ac = bld.add(
+        "wbm_acoustics",
+        "Acoustics",
+        400.0,
+        100.0,
+        &[
+            ("mode", ch("Radiation of the connected body (rigid or FE solid)")),
+            ("mics", Value::Text("0 0 1; 0.6 0 0.8".into())),
+            ("h", n(0.015)),
+            ("patches", i(8)),
+            ("c", n(c0)),
+            ("rho", n(rho0)),
+            ("store_fields", Value::Bool(false)),
+        ],
+    );
     bld.con(ac, "body", s, "frame");
     let mut p = bld.p;
     p.study.kind = StudyKind::Frequency;

@@ -19,8 +19,20 @@ fn model(g: f64) -> Project {
     let a = 1e-4 / (-ta / T0).exp(); // k(T0) = 1e-4 1/s
     let mut b = B::new("Semenov", "");
     let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(C_MASS)), ("T0", n(T0))]);
-    let rx = b.add("th_reaction", "Reaction", 100.0, 0.0, &[("q_total", n(Q)), ("a", n(a)), ("ea", n(EA)), ("order", n(1.0))]);
-    let cv = b.add("th_convection", "Cooling", 200.0, 0.0, &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: T0 }))]);
+    let rx = b.add(
+        "th_reaction",
+        "Reaction",
+        100.0,
+        0.0,
+        &[("q_total", n(Q)), ("a", n(a)), ("ea", n(EA)), ("order", n(1.0))],
+    );
+    let cv = b.add(
+        "th_convection",
+        "Cooling",
+        200.0,
+        0.0,
+        &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: T0 }))],
+    );
     b.con(rx, "node", m, "node");
     b.con(cv, "surface", m, "node");
     let mut p = b.p;
@@ -49,12 +61,8 @@ fn check_energy_balance(r: &CaseResult, trap_tol: f64, label: &str) {
 
     // Independent cross-check via trapezoidal quadrature of instantaneous Cooling | heat flow on out_dt = 1 s grid
     let q_cool = channel(r, "Cooling", "heat flow");
-    let q_conv_trap: f64 = r
-        .time
-        .windows(2)
-        .zip(q_cool.windows(2))
-        .map(|(tw, qw)| 0.5 * (qw[0] + qw[1]) * (tw[1] - tw[0]))
-        .sum();
+    let q_conv_trap: f64 =
+        r.time.windows(2).zip(q_cool.windows(2)).map(|(tw, qw)| 0.5 * (qw[0] + qw[1]) * (tw[1] - tw[0])).sum();
     let stored_end = C_MASS * (*temp.last().unwrap() - T0);
     let q_rel_end = *q_rel.last().unwrap();
     assert!(

@@ -18,7 +18,8 @@ fn old_json_without_diameter_and_density_loads_as_zero() {
 
 #[test]
 fn diameter_and_density_round_trip() {
-    let s = PartSetViz { comp: "Sand".into(), id: 7, coupled: false, diameter: 4.0e-4, density: 2.0e4, is_liquid: false };
+    let s =
+        PartSetViz { comp: "Sand".into(), id: 7, coupled: false, diameter: 4.0e-4, density: 2.0e4, is_liquid: false };
     let back: PartSetViz = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
     assert_eq!(back.diameter, 4.0e-4);
     assert_eq!(back.density, 2.0e4);

@@ -36,13 +36,23 @@ fn offset_run(a: f64, d: f64) -> CaseResult {
 fn rbe3_offset_reference_transfers_force_and_couple() {
     let (a, d) = (0.1, 0.08);
     let r = offset_run(a, d);
-    let (fz, tx, ty, tz) = (last(&r, "RBE3", "reaction Fz"), last(&r, "RBE3", "reaction Tx"), last(&r, "RBE3", "reaction Ty"), last(&r, "RBE3", "reaction Tz"));
+    let (fz, tx, ty, tz) = (
+        last(&r, "RBE3", "reaction Fz"),
+        last(&r, "RBE3", "reaction Tx"),
+        last(&r, "RBE3", "reaction Ty"),
+        last(&r, "RBE3", "reaction Tz"),
+    );
     assert!(rel(fz, P) < 1e-3, "force through the coupling {fz} N vs {P} N");
     assert!(rel(tx, P * d) < 1e-3, "torque about x {tx} N m vs F d = {}", P * d);
     assert!(rel(ty, -P * a) < 1e-3, "torque about y {ty} N m vs -F a = {}", -P * a);
     assert!(tz.abs() < 1e-2 * P * a.hypot(d), "torque about z {tz} N m");
     // the support carries the whole force
-    let support = r.channels.iter().find(|c| c.name == "reaction Fz" && c.comp.starts_with("Support")).map(|c| c.comp.clone()).expect("support channel");
+    let support = r
+        .channels
+        .iter()
+        .find(|c| c.name == "reaction Fz" && c.comp.starts_with("Support"))
+        .map(|c| c.comp.clone())
+        .expect("support channel");
     assert!(rel(last(&r, &support, "reaction Fz"), P) < 1e-3, "support reaction vs the load");
 
     // mirrored offset: both torques change sign
@@ -69,6 +79,9 @@ fn rbe3_offset_reference_bends_the_beam_by_the_couple() {
     let with_moment = P * (L.powi(3) / 3.0 + a * L * L + a * a * L) / (e * i);
     let without_moment = P * L.powi(3) / (3.0 * e * i);
     assert!(rel(sag, with_moment) < 0.06, "sag of the reference {sag} m vs beam with the couple {with_moment} m");
-    assert!(sag > 1.5 * without_moment, "sag {sag} m is no larger than the tip-force deflection {without_moment} m: the couple is missing");
+    assert!(
+        sag > 1.5 * without_moment,
+        "sag {sag} m is no larger than the tip-force deflection {without_moment} m: the couple is missing"
+    );
     assert!(rel(last(&r, "RBE3", "reaction Ty"), -P * a) < 1e-3, "torque about y");
 }

@@ -34,14 +34,38 @@ struct Out {
 fn run_case(kind: &str, tg0: f64, tw0: f64, dt: f64) -> Out {
     let mut b = B::new("wall heat in both directions", "");
     let vessel = if kind == "gas_volume" {
-        b.add("gas_volume", "Vessel", 0.0, 0.0, &[("v", n(V)), ("p0", n(P0)), ("T0", n(tg0)), ("wall", ch("Heat transfer (h·A)")), ("h_wall", n(HA / 0.05)), ("a_wall", n(0.05)), ("T_wall", n(999.0))])
+        b.add(
+            "gas_volume",
+            "Vessel",
+            0.0,
+            0.0,
+            &[
+                ("v", n(V)),
+                ("p0", n(P0)),
+                ("T0", n(tg0)),
+                ("wall", ch("Heat transfer (h·A)")),
+                ("h_wall", n(HA / 0.05)),
+                ("a_wall", n(0.05)),
+                ("T_wall", n(999.0)),
+            ],
+        )
     } else {
         b.add(
             "gas_combustor",
             "Vessel",
             0.0,
             0.0,
-            &[("v", n(V)), ("p0", n(P0)), ("T0", n(tg0)), ("chem", ch("None (frozen)")), ("fuel_flow", f(FnSpec::Const { v: 0.0 })), ("wall", ch("Heat transfer (h·A)")), ("h_wall", n(HA / 0.05)), ("a_wall", n(0.05)), ("T_wall", n(999.0))],
+            &[
+                ("v", n(V)),
+                ("p0", n(P0)),
+                ("T0", n(tg0)),
+                ("chem", ch("None (frozen)")),
+                ("fuel_flow", f(FnSpec::Const { v: 0.0 })),
+                ("wall", ch("Heat transfer (h·A)")),
+                ("h_wall", n(HA / 0.05)),
+                ("a_wall", n(0.05)),
+                ("T_wall", n(999.0)),
+            ],
         )
     };
     let wall = b.add("th_mass", "Wall", 200.0, 0.0, &[("c", n(C)), ("T0", n(tw0))]);
@@ -54,7 +78,12 @@ fn run_case(kind: &str, tg0: f64, tw0: f64, dt: f64) -> Out {
     s.dt = dt;
     s.out_dt = 1.0;
     let r = run(&b.p, 0);
-    Out { time: r.time.clone(), tg: channel(&r, "Vessel", "temperature"), tw: channel(&r, "Wall", "temperature"), q_wall: if kind == "gas_combustor" { Some(channel(&r, "Vessel", "wall heat flow")) } else { None } }
+    Out {
+        time: r.time.clone(),
+        tg: channel(&r, "Vessel", "temperature"),
+        tw: channel(&r, "Wall", "temperature"),
+        q_wall: if kind == "gas_combustor" { Some(channel(&r, "Vessel", "wall heat flow")) } else { None },
+    }
 }
 
 fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str) -> Out {
@@ -68,12 +97,20 @@ fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech,
     for k in 1..o.time.len() {
         let q_gas = m * (mix.e(o.tg[k]) - mix.e(tg0));
         let q_node = C * (tw0 - o.tw[k]);
-        assert!((q_gas - q_node).abs() < tol, "{label}, t = {}: gas gained {q_gas} J, node lost {q_node} J (bound {tol} J)", o.time[k]);
+        assert!(
+            (q_gas - q_node).abs() < tol,
+            "{label}, t = {}: gas gained {q_gas} J, node lost {q_node} J (bound {tol} J)",
+            o.time[k]
+        );
     }
     // direction and size of the wall heat flow of the combustor at the start
     if let Some(q) = &o.q_wall {
         let q_ref = HA * (tw0 - tg0);
-        assert!(q[1] * q_ref > 0.0 && rel(q[1], q_ref) < 0.1, "{label}: wall heat flow {} W vs h A (T_w − T_g) = {q_ref} W", q[1]);
+        assert!(
+            q[1] * q_ref > 0.0 && rel(q[1], q_ref) < 0.1,
+            "{label}: wall heat flow {} W vs h A (T_w − T_g) = {q_ref} W",
+            q[1]
+        );
     }
     // common final temperature of the energy balance
     let total = m * mix.e(tg0) + C * tw0;
@@ -84,7 +121,10 @@ fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech,
     }
     let tf = 0.5 * (lo + hi);
     let (tgf, twf) = (*o.tg.last().unwrap(), *o.tw.last().unwrap());
-    assert!(rel(tgf, tf) < 3e-3 && rel(twf, tf) < 3e-3, "{label}: final T gas {tgf} K, node {twf} K vs energy balance {tf} K");
+    assert!(
+        rel(tgf, tf) < 3e-3 && rel(twf, tf) < 3e-3,
+        "{label}: final T gas {tgf} K, node {twf} K vs energy balance {tf} K"
+    );
     assert!((tgf - twf).abs() < 0.5, "{label}: not settled: {tgf} / {twf} K");
     o
 }
@@ -100,8 +140,20 @@ fn wall_heat_balances_in_both_directions_and_at_a_coarse_step() {
             assert_eq!(fine.time.len(), coarse.time.len(), "{kind}: output counts");
             let d0 = (tw0 - tg0).abs();
             for k in 0..fine.time.len() {
-                assert!((fine.tg[k] - coarse.tg[k]).abs() < 0.02 * d0, "{kind}, {dir}, t = {}: gas {} K (dt) vs {} K (8 dt)", fine.time[k], fine.tg[k], coarse.tg[k]);
-                assert!((fine.tw[k] - coarse.tw[k]).abs() < 0.02 * d0, "{kind}, {dir}, t = {}: node {} K (dt) vs {} K (8 dt)", fine.time[k], fine.tw[k], coarse.tw[k]);
+                assert!(
+                    (fine.tg[k] - coarse.tg[k]).abs() < 0.02 * d0,
+                    "{kind}, {dir}, t = {}: gas {} K (dt) vs {} K (8 dt)",
+                    fine.time[k],
+                    fine.tg[k],
+                    coarse.tg[k]
+                );
+                assert!(
+                    (fine.tw[k] - coarse.tw[k]).abs() < 0.02 * d0,
+                    "{kind}, {dir}, t = {}: node {} K (dt) vs {} K (8 dt)",
+                    fine.time[k],
+                    fine.tw[k],
+                    coarse.tw[k]
+                );
             }
         }
     }

@@ -44,5 +44,14 @@ pub(crate) fn run_life(p: &common::Project) -> common::CaseResult {
 
 /// Value of the monitor metric `comp`:`name`.
 pub(crate) fn metric(r: &common::CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).unwrap_or_else(|| panic!("metric {comp}:{name} (have {:?})", r.metrics.iter().filter(|m| m.0 == comp).map(|m| m.1.clone()).collect::<Vec<_>>())).2
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "metric {comp}:{name} (have {:?})",
+                r.metrics.iter().filter(|m| m.0 == comp).map(|m| m.1.clone()).collect::<Vec<_>>()
+            )
+        })
+        .2
 }

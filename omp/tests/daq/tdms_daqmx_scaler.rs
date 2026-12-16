@@ -11,12 +11,21 @@ fn tdms_daqmx_linear_scaling() {
         Obj {
             path: "/'Task'/'ch0'",
             index: Idx::Daqmx(3, 3, 0, 4),
-            props: vec![("NI_Scale[0]_Linear_Slope", Pv::F64(0.01)), ("NI_Scale[0]_Linear_Y_Intercept", Pv::F64(-1.0)), ("unit_string", Pv::Str("V")), ("wf_increment", Pv::F64(1e-3))],
+            props: vec![
+                ("NI_Scale[0]_Linear_Slope", Pv::F64(0.01)),
+                ("NI_Scale[0]_Linear_Y_Intercept", Pv::F64(-1.0)),
+                ("unit_string", Pv::Str("V")),
+                ("wf_increment", Pv::F64(1e-3)),
+            ],
         },
         Obj {
             path: "/'Task'/'ch1'",
             index: Idx::Daqmx(3, 3, 2, 4),
-            props: vec![("NI_Scale[0]_Linear_Slope", Pv::F64(0.02)), ("NI_Scale[0]_Linear_Y_Intercept", Pv::F64(0.0)), ("wf_increment", Pv::F64(1e-3))],
+            props: vec![
+                ("NI_Scale[0]_Linear_Slope", Pv::F64(0.02)),
+                ("NI_Scale[0]_Linear_Y_Intercept", Pv::F64(0.0)),
+                ("wf_increment", Pv::F64(1e-3)),
+            ],
         },
     ];
     let raw = i16s(&[100, 10, 200, 20, 300, -30], false);

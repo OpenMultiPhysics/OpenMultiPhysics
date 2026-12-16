@@ -16,10 +16,10 @@
 //! * Model run (needs the `rom_shaft` component in the library): the Chrono shaft with the embedded ROM reaches ω_∞
 //!   to 1e-4 and follows the monolithic solution to 1e-3, with the coupling residual at round-off.
 
-use omp::rom::interface::{admittance, fit_interface_rom, scheme, InterfaceData, InterfaceRomOptions};
+use omp::rom::interface::{InterfaceData, InterfaceRomOptions, admittance, fit_interface_rom, scheme};
 use omp::rom::io::RomFile;
 use omp::rom::linalg::{DMat, Lu};
-use omp::rom::{passivity, OpInfOptions, PodOptions, ReducedSystem, TimeMode};
+use omp::rom::{OpInfOptions, PodOptions, ReducedSystem, TimeMode, passivity};
 
 const J1: f64 = 0.02;
 const J2: f64 = 0.05;
@@ -90,7 +90,13 @@ pub fn shaft_rom() -> ReducedSystem {
     }
     let opts = InterfaceRomOptions {
         pod: PodOptions { energy: 1.0, max_rank: 4, center: false, weights: None },
-        opinf: OpInfOptions { mode: TimeMode::Continuous { max_step: 0.0 }, constant: false, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 },
+        opinf: OpInfOptions {
+            mode: TimeMode::Continuous { max_step: 0.0 },
+            constant: false,
+            quadratic: false,
+            reg_linear: 0.0,
+            reg_quadratic: 0.0,
+        },
         input_names: vec!["shaft speed".into()],
         input_units: vec!["rad/s".into()],
         output_names: vec!["load torque".into()],
@@ -178,7 +184,7 @@ fn shaft_rom_is_passive_and_couples_without_energy_error() {
 
 #[test]
 fn shaft_rom_component_drives_a_chrono_shaft() {
-    use omp::demos::{f, n, txt, ch, B};
+    use omp::demos::{B, ch, f, n, txt};
     use omp::model::{FnSpec, StudyKind};
     use omp::run::run_case;
     use std::sync::atomic::AtomicBool;
@@ -187,7 +193,13 @@ fn shaft_rom_component_drives_a_chrono_shaft() {
     let mut b = B::new("shaft ROM load", "");
     let sh = b.add("shaft", "Shaft", 0.0, 0.0, &[("inertia", n(JS))]);
     let src = b.add("applied_torque", "Drive", -150.0, 0.0, &[("torque", f(FnSpec::Const { v: TD }))]);
-    let rom = b.add("rom_shaft", "Load ROM", 150.0, 0.0, &[("source", ch("Embedded in the model")), ("rom_data", txt(&json))]);
+    let rom = b.add(
+        "rom_shaft",
+        "Load ROM",
+        150.0,
+        0.0,
+        &[("source", ch("Embedded in the model")), ("rom_data", txt(&json))],
+    );
     b.con(src, "shaft", sh, "shaft");
     b.con(rom, "shaft", sh, "shaft");
     let mut p = b.p;
@@ -199,7 +211,11 @@ fn shaft_rom_component_drives_a_chrono_shaft() {
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}", r.error);
     let chan = |comp: &str, name: &str| -> Vec<f64> {
-        let k = r.channels.iter().position(|c| c.comp == comp && c.name == name).unwrap_or_else(|| panic!("channel {comp}:{name}"));
+        let k = r
+            .channels
+            .iter()
+            .position(|c| c.comp == comp && c.name == name)
+            .unwrap_or_else(|| panic!("channel {comp}:{name}"));
         r.data[k].clone()
     };
     let w = chan("Shaft", "speed");
@@ -207,7 +223,8 @@ fn shaft_rom_component_drives_a_chrono_shaft() {
     assert!((w.last().unwrap() - w_inf).abs() < 1e-4 * w_inf, "final speed {} vs {w_inf}", w.last().unwrap());
     let (full, e_full) = monolithic(1e-3, 6000);
     // output samples every 10 steps
-    let dmax = w.iter().enumerate().skip(1).map(|(k, v)| (v - full[(10 * k).min(full.len()) - 1]).abs()).fold(0.0, f64::max);
+    let dmax =
+        w.iter().enumerate().skip(1).map(|(k, v)| (v - full[(10 * k).min(full.len()) - 1]).abs()).fold(0.0, f64::max);
     assert!(dmax < 1e-3 * w_inf, "Chrono shaft vs monolithic: {dmax} rad/s");
     let e = *chan("Load ROM", "energy absorbed").last().unwrap();
     assert!((e - e_full).abs() < 1e-3 * e_full, "ROM work {e} J vs full {e_full} J");

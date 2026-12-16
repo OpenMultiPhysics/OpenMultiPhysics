@@ -13,6 +13,11 @@ fn beam_large_deflection_elastica() {
     let (d_ref, s_ref) = elastica_tip(alpha);
     for el in ["ANCF beam 3333", "ANCF beam 3243", "Euler beam", "IGA beam (Cosserat rod)"] {
         let (x, z) = beam_tip(&beam_cantilever(el, l, w, e, p, 0.05));
-        assert!((-z / l - d_ref).abs() < 0.01 && (-x / l - s_ref).abs() < 0.01, "{el}: δ/L {} (exact {d_ref}), Δ/L {} (exact {s_ref})", -z / l, -x / l);
+        assert!(
+            (-z / l - d_ref).abs() < 0.01 && (-x / l - s_ref).abs() < 0.01,
+            "{el}: δ/L {} (exact {d_ref}), Δ/L {} (exact {s_ref})",
+            -z / l,
+            -x / l
+        );
     }
 }

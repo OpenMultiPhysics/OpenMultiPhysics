@@ -33,7 +33,19 @@ fn tower(max_iters: i32) -> Project {
     bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
     for i in 0..BOXES {
         let name = format!("Box{}", i + 1);
-        let bx = bld.add("body", &name, 200.0 + 100.0 * i as f32, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.5 * SIDE + SIDE * i as f64)), ("collide", b(true)), ("friction", n(0.3)), ("restitution", n(0.0))]);
+        let bx = bld.add(
+            "body",
+            &name,
+            200.0 + 100.0 * i as f32,
+            0.0,
+            &[
+                ("density", n(1000.0)),
+                ("pos", v3(0.0, 0.0, 0.5 * SIDE + SIDE * i as f64)),
+                ("collide", b(true)),
+                ("friction", n(0.3)),
+                ("restitution", n(0.0)),
+            ],
+        );
         bld.set_geom(bx, box_asset(&name, [0.0; 3], [SIDE, SIDE, SIDE], [0.0; 3]));
     }
     let mut p = bld.p;
@@ -67,9 +79,21 @@ fn nsc_stack_floor_force_iteration_cap() {
         dev.push(worst);
     }
     for k in 1..dev.len() {
-        assert!(dev[k] <= dev[k - 1] * 1.25, "the deviation rises from {:.3e} (cap {}) to {:.3e} (cap {})", dev[k - 1], caps[k - 1], dev[k], caps[k]);
+        assert!(
+            dev[k] <= dev[k - 1] * 1.25,
+            "the deviation rises from {:.3e} (cap {}) to {:.3e} (cap {})",
+            dev[k - 1],
+            caps[k - 1],
+            dev[k],
+            caps[k]
+        );
     }
     let last = dev[dev.len() - 1];
     assert!(last < 1e-3, "cap {}: deviation {last:.3e} of the weight", caps[caps.len() - 1]);
-    assert!(dev[0] > 100.0 * last, "cap {}: deviation {:.3e} is not clearly above the converged {last:.3e}", caps[0], dev[0]);
+    assert!(
+        dev[0] > 100.0 * last,
+        "cap {}: deviation {:.3e} is not clearly above the converged {last:.3e}",
+        caps[0],
+        dev[0]
+    );
 }

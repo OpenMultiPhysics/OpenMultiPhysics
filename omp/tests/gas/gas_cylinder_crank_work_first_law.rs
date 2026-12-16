@@ -73,8 +73,14 @@ fn motored_cylinder_shaft_energy_is_the_pv_work_and_balances_heat_loss_and_inter
     );
     let i0 = t.iter().position(|x| *x >= 0.1 - 1e-9).expect("window start");
     let i1 = t.len() - 1;
-    assert!((v[i0] - v[i1]).abs() < 1e-3 * v[i0], "the window is not a whole number of cycles: V = {} -> {} m³", v[i0], v[i1]);
-    let trap = |y: &dyn Fn(usize) -> f64| -> f64 { (i0..i1).map(|k| 0.5 * (y(k) + y(k + 1)) * (t[k + 1] - t[k])).sum() };
+    assert!(
+        (v[i0] - v[i1]).abs() < 1e-3 * v[i0],
+        "the window is not a whole number of cycles: V = {} -> {} m³",
+        v[i0],
+        v[i1]
+    );
+    let trap =
+        |y: &dyn Fn(usize) -> f64| -> f64 { (i0..i1).map(|k| 0.5 * (y(k) + y(k + 1)) * (t[k + 1] - t[k])).sum() };
     // dV/dt by central differences of the output history
     let dvdt = |k: usize| -> f64 {
         let (a, b) = (k.max(1) - 1, (k + 1).min(t.len() - 1));

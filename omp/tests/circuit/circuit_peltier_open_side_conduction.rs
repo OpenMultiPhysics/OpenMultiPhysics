@@ -13,7 +13,13 @@ fn peltier_with_open_cold_side_conducts_to_ambient() {
     let (k, c, ta) = (0.5, 20.0, 298.15);
     let mut m = B::new("TEC open side", "");
     let src = m.add("el_isource", "Drive", 0.0, 0.0, &[("dc", n(0.0))]);
-    let tec = m.add("el_peltier", "TEC", 150.0, 0.0, &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(0.05)), ("r", n(2.0)), ("k", n(k))]);
+    let tec = m.add(
+        "el_peltier",
+        "TEC",
+        150.0,
+        0.0,
+        &[("spec", ch("Module parameters (α, R, K)")), ("alpha", n(0.05)), ("r", n(2.0)), ("k", n(k))],
+    );
     let gnd = m.add("el_ground", "GND", 75.0, 120.0, &[]);
     let plate = m.add("th_mass", "HotPlate", 300.0, 120.0, &[("c", n(c)), ("T0", n(ta + 100.0))]);
     m.con(src, "p", tec, "p");
@@ -26,7 +32,11 @@ fn peltier_with_open_cold_side_conducts_to_ambient() {
     p.study.dt = 0.1;
     p.study.out_dt = 1.0;
     let r = run(&p, 0);
-    let (th, tc, qh) = (channel(&r, "HotPlate", "temperature"), channel(&r, "TEC", "cold side temperature"), channel(&r, "TEC", "heat rejected Q_h"));
+    let (th, tc, qh) = (
+        channel(&r, "HotPlate", "temperature"),
+        channel(&r, "TEC", "cold side temperature"),
+        channel(&r, "TEC", "heat rejected Q_h"),
+    );
     for q in 0..r.time.len() {
         let ex = ta + 100.0 * (-k * r.time[q] / c).exp();
         assert!((th[q] - ex).abs() < 0.2, "t = {}: plate {} K vs {ex} K", r.time[q], th[q]);

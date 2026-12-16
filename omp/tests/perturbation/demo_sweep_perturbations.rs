@@ -23,8 +23,7 @@
 
 use crate::common::*;
 use crate::{
-    check_energy_efficiencies_le_100, extend_transient_5x, scale_param_keys,
-    validation_error_texts, zero_param_keys,
+    check_energy_efficiencies_le_100, extend_transient_5x, scale_param_keys, validation_error_texts, zero_param_keys,
 };
 use omp::audit::{AuditStatus, audit_case};
 use omp::model::{ContactMethod, Integrator, LinearSolver, SteppingMode};
@@ -32,10 +31,8 @@ use omp::model::{ContactMethod, Integrator, LinearSolver, SteppingMode};
 /// Returns true when `p` uses an explicit CFL-limited mechanical/peridynamic time step whose
 /// critical step scales inversely with elastic wave speed `sqrt(E / rho)`.
 fn uses_explicit_cfl_step(p: &Project) -> bool {
-    matches!(
-        p.study.integrator,
-        Integrator::Leapfrog | Integrator::EulerExplicitII | Integrator::EulerSemiImplicit
-    ) || p.components.iter().any(|c| c.kind == "peri_solid")
+    matches!(p.study.integrator, Integrator::Leapfrog | Integrator::EulerExplicitII | Integrator::EulerSemiImplicit)
+        || p.components.iter().any(|c| c.kind == "peri_solid")
 }
 
 /// Scales the time step down by `1 / sqrt(wave_speed_sq_factor)` for explicit CFL-limited models
@@ -96,12 +93,9 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
             // Skip models that explicitly require a VI solver (NSC contact or clutch/brake/clearance).
             let needs_vi = p.study.contact_method == ContactMethod::Nsc
                 || p.study.solver.is_some_and(|s| !s.is_direct())
-                || p.components.iter().any(|c| {
-                    matches!(
-                        c.kind.as_str(),
-                        "clutch" | "brake" | "freewheel" | "clearance_joint"
-                    )
-                });
+                || p.components
+                    .iter()
+                    .any(|c| matches!(c.kind.as_str(), "clutch" | "brake" | "freewheel" | "clearance_joint"));
             if needs_vi {
                 return false;
             }
@@ -128,10 +122,7 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
                 "e1",
                 "e2",
             ];
-            let has_any = p
-                .components
-                .iter()
-                .any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
+            let has_any = p.components.iter().any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
             if !has_any {
                 return false;
             }
@@ -141,10 +132,7 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
         }
         Perturbation::InertiaX01 => {
             const KEYS: &[&str] = &["mass", "m", "rho", "density", "inertia"];
-            let has_any = p
-                .components
-                .iter()
-                .any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
+            let has_any = p.components.iter().any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
             if !has_any {
                 return false;
             }
@@ -153,22 +141,9 @@ fn apply_perturbation(p: &mut Project, pert: Perturbation) -> bool {
             true
         }
         Perturbation::DampZero => {
-            const KEYS: &[&str] = &[
-                "c",
-                "beta",
-                "alpha",
-                "ray_alpha",
-                "damping",
-                "dissipation",
-                "ct",
-                "cr",
-                "c_contact",
-                "zeta",
-            ];
-            let has_any = p
-                .components
-                .iter()
-                .any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
+            const KEYS: &[&str] =
+                &["c", "beta", "alpha", "ray_alpha", "damping", "dissipation", "ct", "cr", "c_contact", "zeta"];
+            let has_any = p.components.iter().any(|c| KEYS.iter().any(|k| c.params.contains_key(*k)));
             if !has_any {
                 return false;
             }
@@ -242,9 +217,7 @@ fn check_finite(r: &CaseResult) -> Option<String> {
 /// Runs perturbation `pert` across all matching registry demos and asserts zero crashes,
 /// runtime errors, non-finite outputs, or `AuditStatus::Fail` outcomes.
 fn run_registry_sweep(pert: Perturbation) {
-    let filter = std::env::var("OMP_PERTURB_FILTER")
-        .ok()
-        .map(|s| s.to_lowercase());
+    let filter = std::env::var("OMP_PERTURB_FILTER").ok().map(|s| s.to_lowercase());
     let run_cfd = std::env::var("OMP_RUN_CFD").is_ok_and(|v| v == "1");
     let skip_slow = std::env::var("OMP_SKIP_SLOW").is_ok();
 
@@ -265,8 +238,7 @@ fn run_registry_sweep(pert: Perturbation) {
         }
 
         let mut p = (d.build)();
-        let is_cfd = d.id.starts_with("cfd_")
-            || p.components.iter().any(|c| c.kind == "cfd_domain");
+        let is_cfd = d.id.starts_with("cfd_") || p.components.iter().any(|c| c.kind == "cfd_domain");
         if is_cfd && !run_cfd {
             skipped += 1;
             continue;
@@ -286,12 +258,7 @@ fn run_registry_sweep(pert: Perturbation) {
             continue;
         }
 
-        let first_active = p
-            .cases
-            .cases
-            .iter()
-            .position(|c| c.active)
-            .unwrap_or(0);
+        let first_active = p.cases.cases.iter().position(|c| c.active).unwrap_or(0);
         let r = run_case(&p, first_active, &AtomicBool::new(false), &mut |_| {});
         if let Some(err) = r.error {
             failures.push(format!("{} [{}]: run error: {err}", d.id, pert.label()));
@@ -307,12 +274,7 @@ fn run_registry_sweep(pert: Perturbation) {
         }
         let audit = audit_case(&p, &r);
         if audit.status == AuditStatus::Fail {
-            failures.push(format!(
-                "{} [{}]: audit FAIL ({})",
-                d.id,
-                pert.label(),
-                audit.summary
-            ));
+            failures.push(format!("{} [{}]: audit FAIL ({})", d.id, pert.label(), audit.summary));
             continue;
         }
         passed += 1;

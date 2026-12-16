@@ -12,7 +12,7 @@
 //! * the fan curve flow ratio (a·θ^(−m) + 1 − a)^(−1/2): 1 for an open coil, (0.7·4 + 0.3)^(−1/2) = 0.5679 at θ = 0.5, m = 2.
 
 use omp::psychro;
-use omp::refrig::frost::{flow_ratio, frost_conductivity, frost_density, Moist};
+use omp::refrig::frost::{Moist, flow_ratio, frost_conductivity, frost_density};
 
 #[test]
 fn wet_coil_potential_and_frost_correlations() {
@@ -25,7 +25,10 @@ fn wet_coil_potential_and_frost_correlations() {
     let w = psychro::w_from_rh(274.15, 0.9, p);
     let wet = |ua_fr: f64| Moist { w_in: w, p, cp: 1006.0, ua_fr }.wet(274.15, 265.15, 60.0, 1.0);
     let (dl, ts) = wet(500.0);
-    assert!(dl > 0.3 && ts < psychro::T_TRIPLE && ts > 265.15 && ts < 274.15, "surface {ts} K, latent potential {dl} K");
+    assert!(
+        dl > 0.3 && ts < psychro::T_TRIPLE && ts > 265.15 && ts < 274.15,
+        "surface {ts} K, latent potential {dl} K"
+    );
     let lam = Moist::h_lat(ts) / 1006.0;
     let fixed = 265.15 + 60.0 * ((274.15 - 265.15) + lam * (w - psychro::w_sat(ts, p))) / 500.0;
     assert!((fixed - ts).abs() < 1e-5, "fixed point of the surface temperature: {ts} vs {fixed}");
@@ -33,7 +36,10 @@ fn wet_coil_potential_and_frost_correlations() {
     let (_, ts_frost) = wet(250.0);
     assert!(ts_frost > ts, "a frost resistance (lower UA_fr) warms the surface: {ts_frost} vs {ts}");
     // correlations
-    assert!((frost_density(263.15, 30.0, 400.0) - 650.0 * (-2.77_f64).exp()).abs() < 1e-9 && (frost_density(263.15, 30.0, 400.0) - 40.7).abs() < 0.1);
+    assert!(
+        (frost_density(263.15, 30.0, 400.0) - 650.0 * (-2.77_f64).exp()).abs() < 1e-9
+            && (frost_density(263.15, 30.0, 400.0) - 40.7).abs() < 0.1
+    );
     assert_eq!(frost_density(200.0, 30.0, 400.0), 30.0);
     assert_eq!(frost_density(273.15, 30.0, 400.0), 400.0);
     assert!((frost_conductivity(100.0) - 0.1649).abs() < 1e-12);

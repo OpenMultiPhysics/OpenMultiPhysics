@@ -30,7 +30,13 @@ fn body_force_impulse_equals_body_momentum() {
         "Tunnel",
         0.0,
         0.0,
-        &[("dim", ch("2D (D2Q9, x–y plane)")), ("cells", i(480)), ("u_inf", f(FnSpec::Const { v: U })), ("u_ref", n(U)), ("frame_px", i(16))],
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("cells", i(480)),
+            ("u_inf", f(FnSpec::Const { v: U })),
+            ("u_ref", n(U)),
+            ("frame_px", i(16)),
+        ],
     );
     b.set_geom(dom, rect_asset("Tunnel", [0.0, 0.0], [0.4, 0.16], 0.0));
     let body = b.add("body", "Cylinder", 200.0, 200.0, &[("mass", n(M)), ("pos", v3(-0.1, 0.0, 0.0))]);
@@ -50,7 +56,10 @@ fn body_force_impulse_equals_body_momentum() {
     let dt = p.study.dt;
     let mean_f = fx[fx.len() / 2..].iter().sum::<f64>() / (fx.len() - fx.len() / 2) as f64;
     let f_drag = 0.5 * 1.204 * U * U * D * 1.5;
-    assert!(mean_f > 0.5 * f_drag && mean_f < 2.0 * f_drag, "mean drag {mean_f} N/m vs ½ρU²D·C_d (C_d 1.5) = {f_drag} N/m");
+    assert!(
+        mean_f > 0.5 * f_drag && mean_f < 2.0 * f_drag,
+        "mean drag {mean_f} N/m vs ½ρU²D·C_d (C_d 1.5) = {f_drag} N/m"
+    );
     assert!(vx > 0.0, "the cylinder must be pushed downstream: v_x = {vx} m/s");
     // the load of every step acts on the body during the next one
     let impulse: f64 = fx[1..].iter().sum::<f64>() * dt;

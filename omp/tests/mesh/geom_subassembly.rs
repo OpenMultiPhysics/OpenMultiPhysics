@@ -17,8 +17,8 @@ use omp::fe::Plane;
 use omp::geom::eval::{case_env, eval_preview};
 use omp::geom::sync::sync_geometries;
 use omp::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp,
-    GeomRef, GeomSelector, GeometryAsset, MeshSpec, ParamNum, v2_num, v3_num,
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomRef, GeomSelector,
+    GeometryAsset, MeshSpec, ParamNum, v2_num, v3_num,
 };
 use omp::library::Domain;
 use omp::model::Component;
@@ -91,10 +91,7 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
                 op: BoolOpOrMod::Union,
                 region: None,
                 shape: GeomOp::Extrude2D {
-                    profile: Box::new(ExtrudeTarget::Profile {
-                        asset_id: 1,
-                        profile: None,
-                    }),
+                    profile: Box::new(ExtrudeTarget::Profile { asset_id: 1, profile: None }),
                     origin: v3_num([0.0, 0.0, 0.0]),
                     rot_deg: v3_num([0.0; 3]),
                     dir: v3_num([0.0, 0.0, 0.2]),
@@ -113,11 +110,7 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         interfaces: vec![GeomInterfaceDef {
             name: "left".into(),
             entity_kind: GeomEntityKind::Face,
-            selectors: vec![GeomSelector::Plane {
-                point: [-0.2, 0.0, 0.1],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-4,
-            }],
+            selectors: vec![GeomSelector::Plane { point: [-0.2, 0.0, 0.1], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
             surface_only: true,
             frame_axis: None,
             default_domain: Some(Domain::Mech),
@@ -165,12 +158,7 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
     fe_comp.params.insert("E".into(), Value::Num(2.1e11));
     fe_comp.params.insert("nu".into(), Value::Num(0.3));
     fe_comp.params.insert("rho".into(), Value::Num(7800.0));
-    fe_comp.geom = Some(GeomRef {
-        asset_id: 2,
-        region: None,
-        profile: None,
-        interfaces: Vec::new(),
-    });
+    fe_comp.geom = Some(GeomRef { asset_id: 2, region: None, profile: None, interfaces: Vec::new() });
 
     p.subs.push(sub::SubDef {
         name: "GeomSub".into(),
@@ -179,12 +167,7 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         connections: Vec::new(),
         notes: Vec::new(),
         next_id: 2,
-        ports: vec![sub::SubPort {
-            name: "fix".into(),
-            comp: 1,
-            interface: "left".into(),
-            side: None,
-        }],
+        ports: vec![sub::SubPort { name: "fix".into(), comp: 1, interface: "left".into(), side: None }],
         params: vec![sub::SubParam {
             name: "W_sub".into(),
             label: "Width".into(),
@@ -209,7 +192,12 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
     // 1. Export: must bundle Profile (id 1) and PartitionedSolid (id 2) only — NOT UnrelatedAsset10,
     //    and CompoundPartition.targets must remain [10, 20].
     let exported = sub::export_def(&p, "GeomSub").unwrap();
-    assert_eq!(exported.geometries.len(), 2, "exported geometries: {:?}", exported.geometries.iter().map(|g| g.id).collect::<Vec<_>>());
+    assert_eq!(
+        exported.geometries.len(),
+        2,
+        "exported geometries: {:?}",
+        exported.geometries.iter().map(|g| g.id).collect::<Vec<_>>()
+    );
     assert!(exported.geometries.iter().all(|g| g.id != 10), "unrelated asset #10 must not be exported");
     let exp_part = exported.geometries.iter().find(|g| g.name == "PartitionedSolid").unwrap();
     assert_eq!(find_partition_targets(exp_part), &[10, 20]);
@@ -239,12 +227,7 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
 
     // 3. Flatten: specializes geometries per instance, preserves CompoundPartition.targets, passes validate
     let flat = sub::flatten(&p).unwrap();
-    let flat_blocks: Vec<&Component> = flat
-        .project
-        .components
-        .iter()
-        .filter(|c| c.kind == "fe_solid")
-        .collect();
+    let flat_blocks: Vec<&Component> = flat.project.components.iter().filter(|c| c.kind == "fe_solid").collect();
     assert_eq!(flat_blocks.len(), 2);
     for blk in &flat_blocks {
         let aid = blk.geom.as_ref().unwrap().asset_id;
@@ -253,11 +236,8 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
         let prev = eval_preview(asset, &case_env(&flat.project.cases, 0), Some(&flat.project.geometries)).unwrap();
         assert!(prev.props.volume > 0.0);
     }
-    let flat_errs: Vec<String> = validate(&flat.project)
-        .into_iter()
-        .filter(|i| i.error)
-        .map(|i| i.text(&flat.project))
-        .collect();
+    let flat_errs: Vec<String> =
+        validate(&flat.project).into_iter().filter(|i| i.error).map(|i| i.text(&flat.project)).collect();
     assert!(flat_errs.is_empty(), "flattened project validation errors: {flat_errs:?}");
 
     // 4. Explode: replaces Sub1 with its Block component, specializes asset, keeps targets == [10, 20]
@@ -270,10 +250,6 @@ fn geom_subassembly_flatten_explode_export_import_with_compound_partition() {
     assert_eq!(find_partition_targets(ex_asset), &[10, 20], "CompoundPartition.targets corrupted on explode");
     let prev_ex = eval_preview(ex_asset, &case_env(&exploded.cases, 0), Some(&exploded.geometries)).unwrap();
     assert!(prev_ex.props.volume > 0.0);
-    let ex_errs: Vec<String> = validate(&exploded)
-        .into_iter()
-        .filter(|i| i.error)
-        .map(|i| i.text(&exploded))
-        .collect();
+    let ex_errs: Vec<String> = validate(&exploded).into_iter().filter(|i| i.error).map(|i| i.text(&exploded)).collect();
     assert!(ex_errs.is_empty(), "exploded project validation errors: {ex_errs:?}");
 }

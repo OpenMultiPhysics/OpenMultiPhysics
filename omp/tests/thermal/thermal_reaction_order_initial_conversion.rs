@@ -13,7 +13,13 @@ use crate::common::*;
 fn model(order: f64, k: f64, x0: f64) -> Project {
     let mut b = B::new("reaction order", "");
     let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(1000.0)), ("T0", n(300.0))]);
-    let rx = b.add("th_reaction", "Rx", 150.0, 0.0, &[("q_total", n(5000.0)), ("a", n(k)), ("ea", n(0.0)), ("order", n(order)), ("x0", n(x0))]);
+    let rx = b.add(
+        "th_reaction",
+        "Rx",
+        150.0,
+        0.0,
+        &[("q_total", n(5000.0)), ("a", n(k)), ("ea", n(0.0)), ("order", n(order)), ("x0", n(x0))],
+    );
     b.con(rx, "node", m, "node");
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;
@@ -33,7 +39,13 @@ fn reaction_order_two_closed_form() {
     for i in 0..r.time.len() {
         let exact = 1.0 - (1.0 - x0) / (1.0 + (1.0 - x0) * k * r.time[i]);
         assert!((x[i] - exact).abs() < 1e-9, "t = {}: X = {} vs {exact}", r.time[i], x[i]);
-        assert!((temp[i] - (300.0 + 5.0 * (exact - x0))).abs() < 1e-6, "t = {}: T = {} K vs {} K", r.time[i], temp[i], 300.0 + 5.0 * (exact - x0));
+        assert!(
+            (temp[i] - (300.0 + 5.0 * (exact - x0))).abs() < 1e-6,
+            "t = {}: T = {} K vs {} K",
+            r.time[i],
+            temp[i],
+            300.0 + 5.0 * (exact - x0)
+        );
     }
     assert!(*x.last().unwrap() < 1.0, "second order never burns out: X = {}", x.last().unwrap());
 }
@@ -48,7 +60,12 @@ fn reaction_order_half_burns_out_in_finite_time() {
         let t = r.time[i];
         let exact = if t >= t_star { 1.0 } else { 1.0 - ((1.0f64 - x0).sqrt() - 0.5 * k * t).powi(2) };
         assert!((x[i] - exact).abs() < 1e-9, "t = {t}: X = {} vs {exact} (burn-out at {t_star} s)", x[i]);
-        assert!((temp[i] - (300.0 + 5.0 * (exact - x0))).abs() < 1e-6, "t = {t}: T = {} K vs {} K", temp[i], 300.0 + 5.0 * (exact - x0));
+        assert!(
+            (temp[i] - (300.0 + 5.0 * (exact - x0))).abs() < 1e-6,
+            "t = {t}: T = {} K vs {} K",
+            temp[i],
+            300.0 + 5.0 * (exact - x0)
+        );
     }
     assert!((last(&r, "Mass", "temperature") - 303.5).abs() < 1e-6);
 }

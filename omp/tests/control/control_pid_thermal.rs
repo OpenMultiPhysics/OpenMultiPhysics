@@ -10,7 +10,13 @@ fn pi_temperature_control_matches_second_order_response() {
     let (c, g, ta, r, kp, ki) = (1000.0, 10.0, 293.15, 20.0, 40.0, 4.0);
     let mut b = B::new("PI temperature control", "");
     let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(c)), ("T0", n(ta))]);
-    let cv = b.add("th_convection", "Loss", 150.0, 0.0, &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))]);
+    let cv = b.add(
+        "th_convection",
+        "Loss",
+        150.0,
+        0.0,
+        &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))],
+    );
     let q = b.add("th_heat_source", "Heater", -150.0, 0.0, &[("P", f(FnSpec::Const { v: 0.0 }))]);
     b.add(
         "ctl_pid",
@@ -53,10 +59,7 @@ fn pi_temperature_control_matches_second_order_response() {
     let t_pk = ang / wd;
     let peak_exact = r + (-sigma * t_pk).exp() * (a * (wd * t_pk).cos() + bb * (wd * t_pk).sin());
     let peak = t.iter().cloned().fold(0.0, f64::max) - ta;
-    assert!(
-        rel(peak, peak_exact) < 0.01,
-        "overshoot peak {peak:.4} K vs exact {peak_exact:.4} K"
-    );
+    assert!(rel(peak, peak_exact) < 0.01, "overshoot peak {peak:.4} K vs exact {peak_exact:.4} K");
     // zero steady-state error, output inside the limits at the steady heat loss G·r
     assert!((last(&res, "Mass", "temperature") - ta - r).abs() < 1e-3);
     let u = last(&res, "PI", "output");

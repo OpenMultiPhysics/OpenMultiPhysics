@@ -22,8 +22,7 @@ use omp::fe::{Feature as FeFeature, Mesh, Plane, Shape as FeShape};
 use omp::geom::eval::empty_env;
 use omp::geom::mesh::{compute_mesh_quality, mesh_asset};
 use omp::geom::{
-    BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum, RegionTag,
-    v2_num, v3_num,
+    BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum, RegionTag, v2_num, v3_num,
 };
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -59,12 +58,8 @@ fn check_2d_conformity_n(
             let (p0, p1, p2) = (m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize]);
             0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]))
         } else {
-            let (p0, p1, p2, p3) = (
-                m.nodes[e[0] as usize],
-                m.nodes[e[1] as usize],
-                m.nodes[e[2] as usize],
-                m.nodes[e[3] as usize],
-            );
+            let (p0, p1, p2, p3) =
+                (m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize], m.nodes[e[3] as usize]);
             0.5 * ((p2[0] - p0[0]) * (p3[1] - p1[1]) - (p2[1] - p0[1]) * (p3[0] - p1[0]))
         };
         assert!(a > 0.0, "{label}: non-positive 2D element area {a}");
@@ -77,17 +72,10 @@ fn check_2d_conformity_n(
         "{label}: Σ|A|={sum_abs} != ΣA={sum_signed} (inverted elements)"
     );
     for (r, &exp_a) in exp_areas.iter().enumerate() {
-        assert!(
-            rel(areas[r], exp_a) <= area_rel,
-            "{label}: region {r} area {} vs {exp_a}",
-            areas[r]
-        );
+        assert!(rel(areas[r], exp_a) <= area_rel, "{label}: region {r} area {} vs {exp_a}", areas[r]);
     }
     let exp_total: f64 = exp_areas.iter().sum();
-    assert!(
-        rel(sum_signed, exp_total) <= 1e-3,
-        "{label}: total area {sum_signed} vs {exp_total}"
-    );
+    assert!(rel(sum_signed, exp_total) <= 1e-3, "{label}: total area {sum_signed} vs {exp_total}");
 
     // Check every element edge for manifoldness, outer boundary cracks, and zero hanging nodes
     let lin = m.shape.linear();
@@ -104,11 +92,7 @@ fn check_2d_conformity_n(
 
     let mut shared_by_pair: HashMap<(u32, u32), usize> = HashMap::new();
     for (key, regs) in &edge_owners {
-        assert!(
-            regs.len() == 1 || regs.len() == 2,
-            "{label}: non-manifold edge {key:?} with incidence {}",
-            regs.len()
-        );
+        assert!(regs.len() == 1 || regs.len() == 2, "{label}: non-manifold edge {key:?} with incidence {}", regs.len());
         if regs.len() == 1 {
             for &nid in key {
                 let p = m.nodes[nid as usize];
@@ -130,11 +114,7 @@ fn check_2d_conformity_n(
     let total_shared: usize = shared_by_pair.values().sum();
     assert!(total_shared > 4, "{label}: expected shared interface edges, got {total_shared}");
     for (&(a, b), &cnt) in &shared_by_pair {
-        assert_eq!(
-            m.region_interface_facets(a, b).len(),
-            cnt,
-            "{label}: region_interface_facets({a}, {b}) count"
-        );
+        assert_eq!(m.region_interface_facets(a, b).len(), cnt, "{label}: region_interface_facets({a}, {b}) count");
     }
 }
 
@@ -194,7 +174,11 @@ fn check_3d_conformity_n(
                     m.nodes[e[f[2]] as usize],
                     m.nodes[e[f[3]] as usize],
                 );
-                let fc = [(a[0] + b[0] + d[0] + g[0]) * 0.25, (a[1] + b[1] + d[1] + g[1]) * 0.25, (a[2] + b[2] + d[2] + g[2]) * 0.25];
+                let fc = [
+                    (a[0] + b[0] + d[0] + g[0]) * 0.25,
+                    (a[1] + b[1] + d[1] + g[1]) * 0.25,
+                    (a[2] + b[2] + d[2] + g[2]) * 0.25,
+                ];
                 sum += dot(sub(fc, c), cross(sub(b, a), sub(d, b))) / 3.0;
             }
             sum
@@ -209,11 +193,7 @@ fn check_3d_conformity_n(
         "{label}: Σ|v|={sum_abs} != Σv={sum_signed} (inverted elements)"
     );
     for (r, &exp_v) in exp_vols.iter().enumerate() {
-        assert!(
-            rel(vols[r], exp_v) <= vol_rel,
-            "{label}: region {r} vol {} vs {exp_v}",
-            vols[r]
-        );
+        assert!(rel(vols[r], exp_v) <= vol_rel, "{label}: region {r} vol {} vs {exp_v}", vols[r]);
     }
     let exp_total: f64 = exp_vols.iter().sum();
     assert!(rel(sum_signed, exp_total) <= 1e-2, "{label}: total vol {sum_signed} vs {exp_total}");
@@ -233,11 +213,7 @@ fn check_3d_conformity_n(
 
     let mut shared_by_pair: HashMap<(u32, u32), usize> = HashMap::new();
     for (key, regs) in &face_owners {
-        assert!(
-            regs.len() == 1 || regs.len() == 2,
-            "{label}: non-manifold face {key:?} with incidence {}",
-            regs.len()
-        );
+        assert!(regs.len() == 1 || regs.len() == 2, "{label}: non-manifold face {key:?} with incidence {}", regs.len());
         if regs.len() == 1 {
             for &nid in key {
                 let p = m.nodes[nid as usize];
@@ -281,9 +257,7 @@ fn check_3d_conformity(
     exp_vols: [f64; 2],
     vol_rel: f64,
 ) {
-    check_3d_conformity_n(label, m, outer_half, &exp_vols, vol_rel, &|p, _, _| {
-        iface_pred(p).abs() <= iface_tol
-    });
+    check_3d_conformity_n(label, m, outer_half, &exp_vols, vol_rel, &|p, _, _| iface_pred(p).abs() <= iface_tol);
 }
 
 #[test]
@@ -318,10 +292,7 @@ fn geom_multiregion_mesh() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("core".into()),
-                shape: GeomOp::Circle {
-                    center: v2_num([0.0, 0.0]),
-                    radius: ParamNum::Num(r2),
-                },
+                shape: GeomOp::Circle { center: v2_num([0.0, 0.0]), radius: ParamNum::Num(r2) },
             },
         ],
         regions: vec![
@@ -368,11 +339,9 @@ fn geom_multiregion_mesh() {
         shape: FeShape::Rect { center: [0.0, 0.0], size: [0.6, 0.6], angle: 0.0 },
     }])
     .unwrap();
-    let reg_core = Region::new(&[FeFeature {
-        op: omp::fe::BoolOp::Union,
-        shape: FeShape::Circle { center: [0.0, 0.0], r: r2 },
-    }])
-    .unwrap();
+    let reg_core =
+        Region::new(&[FeFeature { op: omp::fe::BoolOp::Union, shape: FeShape::Circle { center: [0.0, 0.0], r: r2 } }])
+            .unwrap();
     let m2_quad = mesh_multiregion_2d(
         &[(0, reg_outer), (1, reg_core)],
         &MeshParams { shape: ElemShape::Quad4, size: 0.05, min_size: 0.025, growth: 1.4 },
@@ -409,10 +378,7 @@ fn geom_multiregion_mesh() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("core".into()),
-                shape: GeomOp::Sphere {
-                    center: v3_num([0.0; 3]),
-                    radius: ParamNum::Num(r3),
-                },
+                shape: GeomOp::Sphere { center: v3_num([0.0; 3]), radius: ParamNum::Num(r3) },
             },
         ],
         regions: vec![
@@ -564,10 +530,7 @@ fn geom_multiregion_mesh() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("core".into()),
-                shape: GeomOp::Circle {
-                    center: v2_num([0.0, 0.0]),
-                    radius: ParamNum::Num(r2),
-                },
+                shape: GeomOp::Circle { center: v2_num([0.0, 0.0]), radius: ParamNum::Num(r2) },
             },
         ],
         regions: vec![
@@ -593,13 +556,18 @@ fn geom_multiregion_mesh() {
         external_script: None,
     };
     let m2_3reg = mesh_asset(&asset_2d_3reg, &env).unwrap();
-    check_2d_conformity_n("2D 3-region triple junction", &m2_3reg, 0.3, &[a_half, a_half, a_disk], 0.05, &|p, ra, rb| {
-        match (ra, rb) {
+    check_2d_conformity_n(
+        "2D 3-region triple junction",
+        &m2_3reg,
+        0.3,
+        &[a_half, a_half, a_disk],
+        0.05,
+        &|p, ra, rb| match (ra, rb) {
             (0, 1) => p[0].abs() <= 0.005,
             (_, 2) => ((p[0] * p[0] + p[1] * p[1]).sqrt() - r2).abs() <= 0.005,
             _ => false,
-        }
-    });
+        },
+    );
 
     // 5. 3D 3-region triple junction (left half reg 0, right half reg 1, central sphere reg 2)
     let v_sph = (4.0 / 3.0) * PI * r3.powi(3);
@@ -624,7 +592,11 @@ fn geom_multiregion_mesh() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("right".into()),
-                shape: GeomOp::Box { center: v3_num([0.1, 0.0, 0.0]), size: v3_num([0.2, 0.4, 0.4]), rot_deg: v3_num([0.0; 3]) },
+                shape: GeomOp::Box {
+                    center: v3_num([0.1, 0.0, 0.0]),
+                    size: v3_num([0.2, 0.4, 0.4]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
             },
             GeomFeature {
                 id: 3,
@@ -658,13 +630,18 @@ fn geom_multiregion_mesh() {
         external_script: None,
     };
     let m3_3reg = mesh_asset(&asset_3d_3reg, &env).unwrap();
-    check_3d_conformity_n("3D 3-region triple junction", &m3_3reg, 0.2, &[v_half, v_half, v_sph], 0.05, &|p, ra, rb| {
-        match (ra, rb) {
+    check_3d_conformity_n(
+        "3D 3-region triple junction",
+        &m3_3reg,
+        0.2,
+        &[v_half, v_half, v_sph],
+        0.05,
+        &|p, ra, rb| match (ra, rb) {
             (0, 1) => p[0].abs() <= 0.006,
             (_, 2) => ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - r3).abs() <= 0.006,
             _ => false,
-        }
-    });
+        },
+    );
 
     // 6. 3D 4-region quadruple junction (x<0,y<0 reg 0; x>=0,y<0 reg 1; y>=0 reg 2; sphere r=0.1 reg 3)
     let v_quad = 0.25 * 0.4f64.powi(3) - 0.25 * v_sph;
@@ -688,7 +665,11 @@ fn geom_multiregion_mesh() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("r1".into()),
-                shape: GeomOp::Box { center: v3_num([0.1, 0.0, 0.0]), size: v3_num([0.2, 0.4, 0.4]), rot_deg: v3_num([0.0; 3]) },
+                shape: GeomOp::Box {
+                    center: v3_num([0.1, 0.0, 0.0]),
+                    size: v3_num([0.2, 0.4, 0.4]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
             },
             GeomFeature {
                 id: 3,
@@ -696,7 +677,11 @@ fn geom_multiregion_mesh() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: Some("r2".into()),
-                shape: GeomOp::Box { center: v3_num([0.0, 0.1, 0.0]), size: v3_num([0.4, 0.2, 0.4]), rot_deg: v3_num([0.0; 3]) },
+                shape: GeomOp::Box {
+                    center: v3_num([0.0, 0.1, 0.0]),
+                    size: v3_num([0.4, 0.2, 0.4]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
             },
             GeomFeature {
                 id: 4,

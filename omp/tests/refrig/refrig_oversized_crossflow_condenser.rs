@@ -38,17 +38,50 @@ fn oversized_crossflow_condenser_reaches_the_subcooling_setpoint() {
                     "Compressor",
                     0.0,
                     0.0,
-                    &[("fluid", ch(fluid)), ("disp", n(8.0)), ("eta_is", n(0.7)), ("f_loss", n(0.0)), ("eta_motor", n(1.0)), ("subcool", n(sc)), ("rpm", f(FnSpec::Const { v: 3000.0 }))],
+                    &[
+                        ("fluid", ch(fluid)),
+                        ("disp", n(8.0)),
+                        ("eta_is", n(0.7)),
+                        ("f_loss", n(0.0)),
+                        ("eta_motor", n(1.0)),
+                        ("subcool", n(sc)),
+                        ("rpm", f(FnSpec::Const { v: 3000.0 })),
+                    ],
                 );
                 let cond = b.add(
                     "ref_condenser",
                     "Condenser",
                     200.0,
                     0.0,
-                    &[("ua", n(4000.0)), ("ua1", n(0.4)), ("flow", n(0.25)), ("cp", n(1006.0)), ("arrangement", ch("Cross flow (coil)")), ("T_in", f(FnSpec::Const { v: t_air }))],
+                    &[
+                        ("ua", n(4000.0)),
+                        ("ua1", n(0.4)),
+                        ("flow", n(0.25)),
+                        ("cp", n(1006.0)),
+                        ("arrangement", ch("Cross flow (coil)")),
+                        ("T_in", f(FnSpec::Const { v: t_air })),
+                    ],
                 );
-                let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
-                let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(300.0)), ("ua1", n(0.4)), ("flow", n(0.3)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 300.0 }))]);
+                let valve = b.add(
+                    "ref_valve",
+                    "Valve",
+                    400.0,
+                    0.0,
+                    &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))],
+                );
+                let evap = b.add(
+                    "ref_evaporator",
+                    "Evaporator",
+                    200.0,
+                    200.0,
+                    &[
+                        ("ua", n(300.0)),
+                        ("ua1", n(0.4)),
+                        ("flow", n(0.3)),
+                        ("cp", n(1006.0)),
+                        ("T_in", f(FnSpec::Const { v: 300.0 })),
+                    ],
+                );
                 b.con(comp, "out", cond, "in");
                 b.con(cond, "out", valve, "in");
                 b.con(valve, "out", evap, "in");
@@ -72,7 +105,10 @@ fn oversized_crossflow_condenser_reaches_the_subcooling_setpoint() {
                 let sat = fl.sat(pd);
                 let q_latent = qcond - md * (fl.h_pt(pd, t_dis) - sat.hv);
                 if q_latent > (1.0 + 1e-3) * c_air * (sat.t - t_air) {
-                    failures.push(format!("{tag}: condensing and subcooling duty {q_latent} W above C_air·(T_c − T_air) = {} W", c_air * (sat.t - t_air)));
+                    failures.push(format!(
+                        "{tag}: condensing and subcooling duty {q_latent} W above C_air·(T_c − T_air) = {} W",
+                        c_air * (sat.t - t_air)
+                    ));
                 }
                 if (sub - sc).abs() > 0.01 {
                     failures.push(format!("{tag}: subcooling {sub} K"));
@@ -84,7 +120,9 @@ fn oversized_crossflow_condenser_reaches_the_subcooling_setpoint() {
                     failures.push(format!("{tag}: condenser {qcond} W vs air {} W", c_air * (t_out - t_air)));
                 }
                 if !(t_out < t_dis && t_liq >= t_air - 1e-6) {
-                    failures.push(format!("{tag}: air out {t_out} K, discharge {t_dis} K, liquid {t_liq} K, air in {t_air} K"));
+                    failures.push(format!(
+                        "{tag}: air out {t_out} K, discharge {t_dis} K, liquid {t_liq} K, air in {t_air} K"
+                    ));
                 }
             }
         }

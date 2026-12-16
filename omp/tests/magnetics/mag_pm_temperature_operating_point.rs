@@ -40,7 +40,13 @@ fn magnet_operating_point_follows_temperature_on_heat_interface() {
     let dem = channel(&r, "Magnet", "demagnetized");
 
     // Step completes at 0.0051 s -> t = 0.0051 s must already reflect 100 C (no 2-step lag).
-    for (t, b, h) in [(0.002, b_cold, h_cold), (0.0050, b_cold, h_cold), (0.0051, b_hot, h_hot), (0.0060, b_hot, h_hot), (0.0099, b_hot, h_hot)] {
+    for (t, b, h) in [
+        (0.002, b_cold, h_cold),
+        (0.0050, b_cold, h_cold),
+        (0.0051, b_hot, h_hot),
+        (0.0060, b_hot, h_hot),
+        (0.0099, b_hot, h_hot),
+    ] {
         let k = at(&r, t);
         assert_rel_close(bm[k], b, 1e-6, &format!("B_m at t = {t}"));
         assert_rel_close(hm[k], h, 1e-6, &format!("H_m at t = {t}"));

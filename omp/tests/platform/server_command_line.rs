@@ -21,18 +21,30 @@ fn bad_options_are_refused_with_the_usage() {
     server(&["--max-sessions", "-3"]).fails(2, &["--max-sessions needs a number"]);
     server(&["--bind"]).fails(2, &["--bind needs a value", "usage: omp-server"]);
     // an empty --token clears OMP_SERVER_TOKEN, so the refusal does not depend on the environment
-    server(&["--bind", "0.0.0.0:0", "--token", ""]).fails(2, &["refusing to listen on 0.0.0.0:0 without a token", "--token"]);
+    server(&["--bind", "0.0.0.0:0", "--token", ""])
+        .fails(2, &["refusing to listen on 0.0.0.0:0 without a token", "--token"]);
     server(&["--version"]).succeeds(&["omp-server "]);
     server(&["--help"]).succeeds(&["usage: omp-server", "--max-sessions", "A non-loopback --bind needs --token"]);
 }
 
 #[test]
 fn token_and_session_limit_options_take_effect() {
-    let d = Daemon::start(SERVER, &["--bind", "127.0.0.1:0", "--token", "cmd-token", "--max-sessions", "1", "--max-runs", "1"]);
+    let d = Daemon::start(
+        SERVER,
+        &["--bind", "127.0.0.1:0", "--token", "cmd-token", "--max-sessions", "1", "--max-runs", "1"],
+    );
     let a = agent(Duration::from_secs(120));
-    let auth = vec![("Authorization".to_string(), "Bearer cmd-token".to_string()), ("Content-Type".to_string(), "application/json".to_string())];
-    let get = |path: &str, h: &[(String, String)]| http_request(&a, "GET", &format!("{}{path}", d.url), h, None, 1 << 24).unwrap();
-    let post = |path: &str, h: &[(String, String)], b: &Json| http_request(&a, "POST", &format!("{}{path}", d.url), h, Some(&serde_json::to_vec(b).unwrap()), 1 << 24).unwrap();
+    let auth = vec![
+        ("Authorization".to_string(), "Bearer cmd-token".to_string()),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    let get = |path: &str, h: &[(String, String)]| {
+        http_request(&a, "GET", &format!("{}{path}", d.url), h, None, 1 << 24).unwrap()
+    };
+    let post = |path: &str, h: &[(String, String)], b: &Json| {
+        http_request(&a, "POST", &format!("{}{path}", d.url), h, Some(&serde_json::to_vec(b).unwrap()), 1 << 24)
+            .unwrap()
+    };
 
     assert_eq!(get("/api/v1/health", &[]).status, 200, "health needs no token");
     assert_eq!(get("/api/v1/examples", &[]).status, 401, "--token is required for the rest");

@@ -38,21 +38,20 @@ use omp::geom::asset_kit::{KIT_CATALOG, build_kit_asset, connect_assembly_ports}
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case};
 use omp::geom::eval::{empty_env, eval_asset, resolve_external_script_source};
 use omp::geom::solidcraft_bridge::{
-    host_to_assembly_asset, measure_solidcraft_assembly, query_solidcraft_topology,
-    run_solidcraft_batch_on_assembly, topology_solidcraft_assembly,
+    host_to_assembly_asset, measure_solidcraft_assembly, query_solidcraft_topology, run_solidcraft_batch_on_assembly,
+    topology_solidcraft_assembly,
 };
 use omp::geom::{
-    ExternalCadFormat, ExternalScriptSource, GeomDim, GeometryAsset, cad_scripts_allowed,
-    set_allow_cad_scripts,
+    ExternalCadFormat, ExternalScriptSource, GeomDim, GeometryAsset, cad_scripts_allowed, set_allow_cad_scripts,
 };
 use omp::materials::find_builtin_material;
 use omp::model::{Case, FnSpec, Integrator, StudyKind, Value, base64_encode};
 use omp::run::run_case;
 use omp_cad::mates::{RelationKind, detect_assembly_relations};
 use omp_cad::{
-    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadPart, DimValue, FeatureOp, JointKind,
-    PartInstance, PhysicsRole, SizePreset, Transform3D, compute_mass_props, evaluate_part,
-    heal_mesh, material_density_kg_m3, verify_asset_physics_report,
+    AssemblyAsset, AssemblyJoint, CadFeatureKind, CadPart, DimValue, FeatureOp, JointKind, PartInstance, PhysicsRole,
+    SizePreset, Transform3D, compute_mass_props, evaluate_part, heal_mesh, material_density_kg_m3,
+    verify_asset_physics_report,
 };
 use serde_json::json;
 use solidcraft_embed::SolidCraftHost;
@@ -75,8 +74,7 @@ fn vec_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 fn is_inertia_spd(i: [[f64; 3]; 3]) -> bool {
     let m1 = i[0][0];
     let m2 = i[0][0] * i[1][1] - i[0][1] * i[1][0];
-    let det = i[0][0] * (i[1][1] * i[2][2] - i[1][2] * i[2][1])
-        - i[0][1] * (i[1][0] * i[2][2] - i[1][2] * i[2][0])
+    let det = i[0][0] * (i[1][1] * i[2][2] - i[1][2] * i[2][1]) - i[0][1] * (i[1][0] * i[2][2] - i[1][2] * i[2][0])
         + i[0][2] * (i[1][0] * i[2][1] - i[1][1] * i[2][0]);
     m1.is_finite() && m2.is_finite() && det.is_finite() && m1 > 0.0 && m2 > 0.0 && det > 0.0
 }
@@ -115,11 +113,7 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
         "SensorCube",
         CadFeatureKind::PrimitiveBox {
             center: [0.0, 0.0, 0.0],
-            size: [
-                DimValue::Value(0.01),
-                DimValue::Value(0.01),
-                DimValue::Value(0.01),
-            ],
+            size: [DimValue::Value(0.01), DimValue::Value(0.01), DimValue::Value(0.01)],
             op: FeatureOp::NewBody,
         },
     );
@@ -207,17 +201,9 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
     assert_rel_close(report.measure.total_volume_m3, v_total_exact, 2e-3, "batch total volume");
 
     // Verify non-destructive merge preserved custom instance settings, custom joint, and native part.
-    let plate_inst = asm
-        .instances
-        .iter()
-        .find(|i| i.id == plate_inst_id)
-        .expect("Plate instance preserved");
+    let plate_inst = asm.instances.iter().find(|i| i.id == plate_inst_id).expect("Plate instance preserved");
     assert!(plate_inst.fixed, "non-destructive merge must preserve fixed flag");
-    assert_eq!(
-        plate_inst.physics_role,
-        PhysicsRole::FeSolid,
-        "non-destructive merge must preserve PhysicsRole"
-    );
+    assert_eq!(plate_inst.physics_role, PhysicsRole::FeSolid, "non-destructive merge must preserve PhysicsRole");
     assert_eq!(
         plate_inst.material_override.as_deref(),
         Some("al_6061_t6"),
@@ -228,8 +214,7 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
         "non-destructive merge must preserve custom user joints"
     );
     assert!(
-        asm.parts.iter().any(|p| p.id == "native_sensor_part")
-            && asm.instances.iter().any(|i| i.id == "native_sensor"),
+        asm.parts.iter().any(|p| p.id == "native_sensor_part") && asm.instances.iter().any(|i| i.id == "native_sensor"),
         "non-destructive merge must preserve native non-ImportedMesh parts and instances"
     );
 
@@ -241,42 +226,21 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
 
     let topo = topology_solidcraft_assembly(&asm).expect("topology_solidcraft_assembly");
     assert_eq!(topo.len(), 2, "expected topology summary for Plate and Boss");
-    let plate_topo = topo
-        .iter()
-        .find(|b| b.body == "Plate")
-        .expect("Plate topology");
-    let cyl_count = plate_topo
-        .faces
-        .iter()
-        .filter(|f| f.surface_kind == "cylindrical")
-        .count();
-    assert!(
-        cyl_count >= 2,
-        "Plate with 2 holes must report >= 2 cylindrical faces, got {cyl_count}"
-    );
-    assert!(
-        plate_topo.edges.len() >= 12,
-        "Plate must report >= 12 feature edges, got {}",
-        plate_topo.edges.len()
-    );
+    let plate_topo = topo.iter().find(|b| b.body == "Plate").expect("Plate topology");
+    let cyl_count = plate_topo.faces.iter().filter(|f| f.surface_kind == "cylindrical").count();
+    assert!(cyl_count >= 2, "Plate with 2 holes must report >= 2 cylindrical faces, got {cyl_count}");
+    assert!(plate_topo.edges.len() >= 12, "Plate must report >= 12 feature edges, got {}", plate_topo.edges.len());
 
     let q_holes = query_solidcraft_topology(
         &asm,
         &json!({ "kind": "cylindrical_faces", "body": "Plate", "r_min_m": 0.0045, "r_max_m": 0.0055 }),
     )
     .expect("query cylindrical_faces");
-    assert_eq!(
-        q_holes["count"].as_u64(),
-        Some(2),
-        "expected 2 cylindrical bore faces of R=5 mm, got {q_holes}"
-    );
+    assert_eq!(q_holes["count"].as_u64(), Some(2), "expected 2 cylindrical bore faces of R=5 mm, got {q_holes}");
 
     let q_boss_top =
-        query_solidcraft_topology(&asm, &json!({ "kind": "top_face", "body": "Boss" }))
-            .expect("query Boss top_face");
-    let boss_top_z = q_boss_top["centroid_m"][2]
-        .as_f64()
-        .expect("Boss top centroid z");
+        query_solidcraft_topology(&asm, &json!({ "kind": "top_face", "body": "Boss" })).expect("query Boss top_face");
+    let boss_top_z = q_boss_top["centroid_m"][2].as_f64().expect("Boss top centroid z");
     assert!(
         (boss_top_z - 0.025).abs() < 1e-4,
         "Boss top face z = {boss_top_z:.6} m, expected 0.025 m (plate top 0.010 + boss height 0.015)"
@@ -306,26 +270,14 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
     });
     let err = run_solidcraft_batch_on_assembly(&mut asm, &failing_batch)
         .expect_err("mid-batch invalid command must fail and roll back");
-    assert!(
-        err.contains("rolled back"),
-        "expected rollback message, got: {err}"
-    );
+    assert!(err.contains("rolled back"), "expected rollback message, got: {err}");
     let meas_after = measure_solidcraft_assembly(&asm).expect("measure after rollback");
-    assert_eq!(
-        meas_after.body_count, 2,
-        "rollback must leave body count unchanged at 2"
-    );
-    assert_rel_close(
-        meas_after.total_volume_m3,
-        vol_before,
-        1e-9,
-        "volume unchanged after assembly rollback",
-    );
+    assert_eq!(meas_after.body_count, 2, "rollback must leave body count unchanged at 2");
+    assert_rel_close(meas_after.total_volume_m3, vol_before, 1e-9, "volume unchanged after assembly rollback");
 
     // Also verify direct SolidCraftHost::execute_batch rollback on a failed SI assertion.
     let mut direct_host =
-        SolidCraftHost::from_design_json(asm.solidcraft_json.as_deref().unwrap())
-            .expect("reload host");
+        SolidCraftHost::from_design_json(asm.solidcraft_json.as_deref().unwrap()).expect("reload host");
     let rev_before = direct_host.revision;
     let bad_assert_batch = json!({
         "rollback_on_error": true,
@@ -346,22 +298,12 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
             { "kind": "volume_m3", "expected": 999.0, "abs_tol": 1e-6 }
         ]
     });
-    let assert_err = direct_host
-        .execute_batch(&bad_assert_batch)
-        .expect_err("failed SI assertion must roll back host");
-    assert!(
-        assert_err.contains("rolled back"),
-        "expected rollback notice on failed assertion, got: {assert_err}"
-    );
+    let assert_err = direct_host.execute_batch(&bad_assert_batch).expect_err("failed SI assertion must roll back host");
+    assert!(assert_err.contains("rolled back"), "expected rollback notice on failed assertion, got: {assert_err}");
     assert_eq!(direct_host.revision, rev_before, "host revision must restore on rollback");
     let m_host = direct_host.measure_si();
     assert_eq!(m_host.body_count, 2, "direct host body count must remain 2 after rollback");
-    assert_rel_close(
-        m_host.total_volume_m3,
-        vol_before,
-        1e-9,
-        "direct host volume unchanged after rollback",
-    );
+    assert_rel_close(m_host.total_volume_m3, vol_before, 1e-9, "direct host volume unchanged after rollback");
 }
 
 #[test]
@@ -375,11 +317,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         "BoxA",
         CadFeatureKind::PrimitiveBox {
             center: [0.0, 0.0, 0.0],
-            size: [
-                DimValue::Value(0.10),
-                DimValue::Value(0.10),
-                DimValue::Value(0.04),
-            ],
+            size: [DimValue::Value(0.10), DimValue::Value(0.10), DimValue::Value(0.04)],
             op: FeatureOp::NewBody,
         },
     );
@@ -389,11 +327,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         "BoxB",
         CadFeatureKind::PrimitiveBox {
             center: [0.0, 0.0, 0.04],
-            size: [
-                DimValue::Value(0.10),
-                DimValue::Value(0.10),
-                DimValue::Value(0.04),
-            ],
+            size: [DimValue::Value(0.10), DimValue::Value(0.10), DimValue::Value(0.04)],
             op: FeatureOp::NewBody,
         },
     );
@@ -403,11 +337,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         "GussetWeb",
         CadFeatureKind::PrimitiveBox {
             center: [0.0, 0.0, 0.085],
-            size: [
-                DimValue::Value(0.08),
-                DimValue::Value(0.008),
-                DimValue::Value(0.05),
-            ],
+            size: [DimValue::Value(0.08), DimValue::Value(0.008), DimValue::Value(0.05)],
             op: FeatureOp::NewBody,
         },
     );
@@ -421,11 +351,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         "HousingBlock",
         CadFeatureKind::PrimitiveBox {
             center: [0.30, 0.0, 0.0],
-            size: [
-                DimValue::Value(0.08),
-                DimValue::Value(0.08),
-                DimValue::Value(0.04),
-            ],
+            size: [DimValue::Value(0.08), DimValue::Value(0.08), DimValue::Value(0.04)],
             op: FeatureOp::NewBody,
         },
     );
@@ -475,9 +401,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
     let rels = detect_assembly_relations(&asm, 1e-3);
     let find_rel = |a: &str, b: &str, kind: RelationKind| {
         rels.iter().find(|r| {
-            r.kind == kind
-                && ((r.instance_a == a && r.instance_b == b)
-                    || (r.instance_a == b && r.instance_b == a))
+            r.kind == kind && ((r.instance_a == a && r.instance_b == b) || (r.instance_a == b && r.instance_b == a))
         })
     };
 
@@ -490,22 +414,14 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         "bonded contact origin z = {:.6}, expected 0.02",
         bonded.origin_m[2]
     );
-    assert!(
-        bonded.axis[2].abs() > 0.99,
-        "bonded contact normal should align with Z, got {:?}",
-        bonded.axis
-    );
+    assert!(bonded.axis[2].abs() > 0.99, "bonded contact normal should align with Z, got {:?}", bonded.axis);
     assert!(bonded.gap_m < 1e-4, "bonded gap = {:.2e} m", bonded.gap_m);
 
     // Narrow web-to-plate contact classified as WeldSeam at z = 0.06 m, seam length = 0.08 m.
     let weld = find_rel("plate_b", "gusset", RelationKind::WeldSeam)
         .unwrap_or_else(|| panic!("expected WeldSeam between plate_b and gusset; got {rels:?}"));
     assert_rel_close(weld.seam_length_m, 0.08, 1e-3, "weld seam length");
-    assert!(
-        (weld.origin_m[2] - 0.06).abs() < 1e-4,
-        "weld seam origin z = {:.6}, expected 0.06",
-        weld.origin_m[2]
-    );
+    assert!((weld.origin_m[2] - 0.06).abs() < 1e-4, "weld seam origin z = {:.6}, expected 0.06", weld.origin_m[2]);
     assert!(weld.gap_m < 1e-4, "weld seam gap = {:.2e} m", weld.gap_m);
 
     // Coaxial pin-in-bore with matched axial span classified as RevoluteJoint at [0.30, 0, 0].
@@ -516,17 +432,9 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         "revolute origin {:?} vs expected [0.30, 0, 0]",
         rev.origin_m
     );
-    assert!(
-        rev.axis[2].abs() > 0.99,
-        "revolute axis should align with Z, got {:?}",
-        rev.axis
-    );
+    assert!(rev.axis[2].abs() > 0.99, "revolute axis should align with Z, got {:?}", rev.axis);
     // 24-segment polygon approximation of bore/pin gives radial gap close to 1e-4 m (within 3e-4 m).
-    assert!(
-        (rev.gap_m - 1e-4).abs() < 3e-4,
-        "revolute radial gap = {:.6} m, expected ~1e-4 m",
-        rev.gap_m
-    );
+    assert!((rev.gap_m - 1e-4).abs() < 3e-4, "revolute radial gap = {:.6} m, expected ~1e-4 m", rev.gap_m);
 
     // Lengthen pin to 0.09 m (no axial thrust shoulder, unmatched length) -> CylindricalJoint.
     if let Some(p) = asm.parts.iter_mut().find(|p| p.id == "pin_part") {
@@ -547,14 +455,8 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
                 && ((r.instance_a == "housing" && r.instance_b == "pin")
                     || (r.instance_a == "pin" && r.instance_b == "housing"))
         })
-        .unwrap_or_else(|| {
-            panic!("expected CylindricalJoint for long sliding pin; got {rels_cyl:?}")
-        });
-    assert!(
-        cyl.axis[2].abs() > 0.99,
-        "cylindrical joint axis should align with Z, got {:?}",
-        cyl.axis
-    );
+        .unwrap_or_else(|| panic!("expected CylindricalJoint for long sliding pin; got {rels_cyl:?}"));
+    assert!(cyl.axis[2].abs() > 0.99, "cylindrical joint axis should align with Z, got {:?}", cyl.axis);
 }
 
 #[test]
@@ -564,8 +466,7 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
 
     // 1. Author parametric SolidCraft bar and convert to Project (populates CadLink on body & GeometryAsset).
     let mut host = SolidCraftHost::new("SweepBar");
-    host.add_parameter("bar_len", "200 mm", "mm", "Bar length")
-        .expect("add bar_len");
+    host.add_parameter("bar_len", "200 mm", "mm", "Bar length").expect("add bar_len");
     host.execute(
         "solid.box",
         json!({
@@ -597,25 +498,15 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
         source_mate: "solidcraft:fixed".into(),
     });
 
-    let mats = find_builtin_material("steel_s355")
-        .into_iter()
-        .collect::<Vec<_>>();
-    let crep = convert_assembly_to_project(&asm, &mats, &ConvertOptions::default())
-        .expect("convert_assembly_to_project");
+    let mats = find_builtin_material("steel_s355").into_iter().collect::<Vec<_>>();
+    let crep =
+        convert_assembly_to_project(&asm, &mats, &ConvertOptions::default()).expect("convert_assembly_to_project");
     let mut project = crep.project;
 
     // 2. Attach an external vertical load BC ("TipLoad") to the converted body to verify BCs survive sweeps.
-    let beam_id = project
-        .components
-        .iter()
-        .find(|c| c.kind == "body")
-        .expect("converted body")
-        .id;
+    let beam_id = project.components.iter().find(|c| c.kind == "body").expect("converted body").id;
     let beam_name = project.comp(beam_id).unwrap().name.clone();
-    assert!(
-        project.comp(beam_id).unwrap().cad_link.is_some(),
-        "converted body must carry a CadLink"
-    );
+    assert!(project.comp(beam_id).unwrap().cad_link.is_some(), "converted body must carry a CadLink");
 
     let load_id = project.add("force", [320.0, 140.0]);
     project.rename(load_id, "TipLoad");
@@ -623,22 +514,15 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
         c.params.insert("type".into(), Value::Choice("Force".into()));
         c.params.insert("dir".into(), Value::Vec3([0.0, 0.0, -f_ext]));
         c.params.insert("point".into(), Value::Vec3([0.0, 0.0, 0.0]));
-        c.params
-            .insert("fn".into(), Value::Func(FnSpec::Const { v: 1.0 }));
+        c.params.insert("fn".into(), Value::Func(FnSpec::Const { v: 1.0 }));
     }
     project.connect_auto((load_id, "to"), (beam_id, "frame"));
 
     // Configure two parametric cases: Case 0 (L = 0.20 m) and Case 1 (L = 0.40 m, doubled).
-    project.cases.cases = vec![
-        Case { name: "L=0.20m".into(), active: true },
-        Case { name: "L=0.40m".into(), active: true },
-    ];
-    let p_len = project
-        .cases
-        .params
-        .iter_mut()
-        .find(|cp| cp.name == "bar_len")
-        .expect("exposed bar_len case parameter");
+    project.cases.cases =
+        vec![Case { name: "L=0.20m".into(), active: true }, Case { name: "L=0.40m".into(), active: true }];
+    let p_len =
+        project.cases.params.iter_mut().find(|cp| cp.name == "bar_len").expect("exposed bar_len case parameter");
     p_len.values = vec![l0, l1];
 
     project.study.kind = StudyKind::Transient;
@@ -668,18 +552,11 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
     for (label, ps) in [("case 0", &p0), ("case 1", &p1)] {
         assert_eq!(ps.components.len(), n_comps_orig, "{label}: component count changed");
         assert_eq!(ps.connections.len(), n_conns_orig, "{label}: connection count changed");
-        assert!(
-            ps.components.iter().any(|c| c.name == "TipLoad"),
-            "{label}: TipLoad BC was lost"
-        );
+        assert!(ps.components.iter().any(|c| c.name == "TipLoad"), "{label}: TipLoad BC was lost");
     }
 
     let read_mass_inertia = |p: &omp::model::Project| -> (f64, [f64; 3]) {
-        let c = p
-            .components
-            .iter()
-            .find(|c| c.name == beam_name)
-            .expect("beam component");
+        let c = p.components.iter().find(|c| c.name == beam_name).expect("beam component");
         let m = match c.params.get("mass") {
             Some(Value::Num(v)) => *v,
             other => panic!("unexpected mass: {other:?}"),
@@ -721,12 +598,7 @@ fn cad_link_surgical_case_sweep_preserves_bcs_and_updates_mass() {
     let f1_exact = m1_exact * g + f_ext;
     assert_rel_close(f0, f0_exact, 5e-3, "Case 0 Anchor static reaction |F|");
     assert_rel_close(f1, f1_exact, 5e-3, "Case 1 Anchor static reaction |F|");
-    assert_rel_close(
-        f1 - f0,
-        (m1_exact - m0_exact) * g,
-        5e-3,
-        "Anchor reaction delta across doubled length",
-    );
+    assert_rel_close(f1 - f0, (m1_exact - m0_exact) * g, 5e-3, "Anchor reaction delta across doubled length");
 }
 
 #[test]
@@ -740,12 +612,10 @@ fn external_script_source_defaults_to_cached_without_opt_in() {
 
     // Export a real 60 x 40 x 20 mm STEP box via SolidCraft to use as cached_bytes_b64.
     let mut host = SolidCraftHost::new("CachedStepBox");
-    host.add_box_si(0.06, 0.04, 0.02, [0.0, 0.0, 0.0], "new")
-        .expect("add_box_si");
+    host.add_box_si(0.06, 0.04, 0.02, [0.0, 0.0, 0.0], "new").expect("add_box_si");
     let pid = std::process::id();
     let step_tmp = std::env::temp_dir().join(format!("omp_ext_script_cache_{pid}.step"));
-    host.export_step(&step_tmp.to_string_lossy())
-        .expect("export_step");
+    host.export_step(&step_tmp.to_string_lossy()).expect("export_step");
     let step_bytes = std::fs::read(&step_tmp).expect("read exported STEP");
     let _ = std::fs::remove_file(&step_tmp);
     assert!(!step_bytes.is_empty(), "STEP payload must be non-empty");
@@ -756,10 +626,7 @@ fn external_script_source_defaults_to_cached_without_opt_in() {
     let _ = std::fs::remove_file(&marker_path);
     std::fs::write(
         &script_path,
-        format!(
-            "open(r'{}', 'w').write('EXECUTED')\nraise SystemExit(99)\n",
-            marker_path.display()
-        ),
+        format!("open(r'{}', 'w').write('EXECUTED')\nraise SystemExit(99)\n", marker_path.display()),
     )
     .expect("write sentinel script");
 
@@ -771,19 +638,15 @@ fn external_script_source_defaults_to_cached_without_opt_in() {
     };
 
     // 1. Direct resolver returns cached bytes without spawning the script.
-    let (resolved_bytes, ext, warnings) =
-        resolve_external_script_source(&cached_src, &empty_env())
-            .expect("cached ExternalScriptSource should resolve without opt-in");
+    let (resolved_bytes, ext, warnings) = resolve_external_script_source(&cached_src, &empty_env())
+        .expect("cached ExternalScriptSource should resolve without opt-in");
     assert_eq!(ext, "step");
     assert_eq!(resolved_bytes, step_bytes);
     assert!(
         warnings.iter().any(|w| w.contains("cached_bytes_b64")),
         "expected cached fallback warning, got {warnings:?}"
     );
-    assert!(
-        !marker_path.exists(),
-        "external script must NOT be executed when opt-in is disabled"
-    );
+    assert!(!marker_path.exists(), "external script must NOT be executed when opt-in is disabled");
 
     // 2. Full GeometryAsset evaluation uses the cached STEP and recovers exact box volume.
     let mut asset = GeometryAsset {
@@ -796,25 +659,14 @@ fn external_script_source_defaults_to_cached_without_opt_in() {
     let outcome = eval_asset(&asset, &empty_env(), None).expect("eval_asset with cached STEP");
     assert!(!outcome.preview.verts.is_empty() && !outcome.preview.tris.is_empty());
     let v_exact = 0.06 * 0.04 * 0.02;
-    assert_rel_close(
-        outcome.preview.props.volume,
-        v_exact,
-        2e-3,
-        "cached STEP volume",
-    );
-    assert!(
-        !marker_path.exists(),
-        "eval_asset must NOT execute external script when opt-in is disabled"
-    );
+    assert_rel_close(outcome.preview.props.volume, v_exact, 2e-3, "cached STEP volume");
+    assert!(!marker_path.exists(), "eval_asset must NOT execute external script when opt-in is disabled");
 
     // 3. Without cached_bytes_b64 and without opt-in, resolution must refuse with a clear error.
     asset.external_script.as_mut().unwrap().cached_bytes_b64 = None;
     let err = resolve_external_script_source(asset.external_script.as_ref().unwrap(), &empty_env())
         .expect_err("ExternalScriptSource without cache or opt-in must error");
-    assert!(
-        err.contains("disabled") && err.contains("cached_bytes_b64"),
-        "unexpected error message: {err}"
-    );
+    assert!(err.contains("disabled") && err.contains("cached_bytes_b64"), "unexpected error message: {err}");
     assert!(!marker_path.exists(), "marker file must still not exist");
 
     let _ = std::fs::remove_file(&script_path);
@@ -823,17 +675,12 @@ fn external_script_source_defaults_to_cached_without_opt_in() {
 
 #[test]
 fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
-    assert_eq!(
-        KIT_CATALOG.len(),
-        27,
-        "expected 27 parametric industrial kit assets in KIT_CATALOG"
-    );
+    assert_eq!(KIT_CATALOG.len(), 27, "expected 27 parametric industrial kit assets in KIT_CATALOG");
 
     let empty_ov = BTreeMap::new();
     for entry in KIT_CATALOG {
-        let (asm, meta) =
-            build_kit_asset(entry.id, SizePreset::Default, &empty_ov, Transform3D::identity())
-                .unwrap_or_else(|e| panic!("build_kit_asset('{}') failed: {e}", entry.id));
+        let (asm, meta) = build_kit_asset(entry.id, SizePreset::Default, &empty_ov, Transform3D::identity())
+            .unwrap_or_else(|e| panic!("build_kit_asset('{}') failed: {e}", entry.id));
 
         let report = verify_asset_physics_report(&asm, &meta);
         assert!(
@@ -866,9 +713,8 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
 
         // Verify every part mesh is watertight and yields positive mass and SPD inertia.
         for part in &asm.parts {
-            let solid = evaluate_part(part, &empty_ov).unwrap_or_else(|e| {
-                panic!("evaluate_part('{}.{}') failed: {e}", entry.id, part.id)
-            });
+            let solid = evaluate_part(part, &empty_ov)
+                .unwrap_or_else(|e| panic!("evaluate_part('{}.{}') failed: {e}", entry.id, part.id));
             let (_healed, hrep) = heal_mesh(&solid, 1e-6);
             assert!(
                 hrep.is_watertight,
@@ -896,25 +742,15 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
 
     // Spot-check Small and Large presets on 3 representative assets across categories.
     for id in ["cobot_6axis", "mdr_accumulation_conveyor", "cnc_vmc_3axis"] {
-        let (asm_s, meta_s) =
-            build_kit_asset(id, SizePreset::Small, &empty_ov, Transform3D::identity())
-                .unwrap_or_else(|e| panic!("Small preset '{id}': {e}"));
+        let (asm_s, meta_s) = build_kit_asset(id, SizePreset::Small, &empty_ov, Transform3D::identity())
+            .unwrap_or_else(|e| panic!("Small preset '{id}': {e}"));
         let rep_s = verify_asset_physics_report(&asm_s, &meta_s);
-        assert!(
-            rep_s.meets_criteria,
-            "Small preset '{id}' did not meet criteria: {:?}",
-            rep_s.notes
-        );
+        assert!(rep_s.meets_criteria, "Small preset '{id}' did not meet criteria: {:?}", rep_s.notes);
 
-        let (asm_l, meta_l) =
-            build_kit_asset(id, SizePreset::Large, &empty_ov, Transform3D::identity())
-                .unwrap_or_else(|e| panic!("Large preset '{id}': {e}"));
+        let (asm_l, meta_l) = build_kit_asset(id, SizePreset::Large, &empty_ov, Transform3D::identity())
+            .unwrap_or_else(|e| panic!("Large preset '{id}': {e}"));
         let rep_l = verify_asset_physics_report(&asm_l, &meta_l);
-        assert!(
-            rep_l.meets_criteria,
-            "Large preset '{id}' did not meet criteria: {:?}",
-            rep_l.notes
-        );
+        assert!(rep_l.meets_criteria, "Large preset '{id}' did not meet criteria: {:?}", rep_l.notes);
         assert!(
             rep_l.total_mass_kg > rep_s.total_mass_kg,
             "'{id}': Large preset mass ({:.2} kg) must exceed Small preset mass ({:.2} kg)",
@@ -927,40 +763,20 @@ fn simready_kit_all_assets_pass_physics_report_and_port_mating() {
     let pose_a = Transform3D::from_pos_rpy([1.2, -0.5, 0.0], [0.0, 0.0, 0.45]);
     let pose_b = Transform3D::from_pos_rpy([-2.0, 1.5, 0.3], [0.15, -0.25, 1.1]);
     let (asm_a, meta_a) =
-        build_kit_asset("mdr_accumulation_conveyor", SizePreset::Default, &empty_ov, pose_a)
-            .expect("build conveyor A");
+        build_kit_asset("mdr_accumulation_conveyor", SizePreset::Default, &empty_ov, pose_a).expect("build conveyor A");
     let (mut asm_b, meta_b) =
-        build_kit_asset("powered_belt_conveyor", SizePreset::Default, &empty_ov, pose_b)
-            .expect("build conveyor B");
+        build_kit_asset("powered_belt_conveyor", SizePreset::Default, &empty_ov, pose_b).expect("build conveyor B");
 
-    let delta = connect_assembly_ports(
-        &asm_a,
-        &meta_a,
-        "conveyor_out",
-        &mut asm_b,
-        &meta_b,
-        "conveyor_in",
-    )
-    .expect("connect_assembly_ports");
+    let delta = connect_assembly_ports(&asm_a, &meta_a, "conveyor_out", &mut asm_b, &meta_b, "conveyor_in")
+        .expect("connect_assembly_ports");
     let meta_b_mated = meta_b.transformed(&delta);
 
     let pa = meta_a.port("conveyor_out").expect("port A");
     let pb = meta_b_mated.port("conveyor_in").expect("mated port B");
     let origin_err = vec_dist(pa.pos_m, pb.pos_m);
-    assert!(
-        origin_err < 1e-9,
-        "mated port origin mismatch {origin_err:.3e} m (A={:?}, B={:?})",
-        pa.pos_m,
-        pb.pos_m
-    );
+    assert!(origin_err < 1e-9, "mated port origin mismatch {origin_err:.3e} m (A={:?}, B={:?})", pa.pos_m, pb.pos_m);
     let normal_dot = vec_dot(pa.normal, pb.normal);
-    assert!(
-        normal_dot <= -1.0 + 1e-9,
-        "mated port normals must be anti-parallel: n_A . n_B' = {normal_dot:.12}"
-    );
+    assert!(normal_dot <= -1.0 + 1e-9, "mated port normals must be anti-parallel: n_A . n_B' = {normal_dot:.12}");
     let up_dot = vec_dot(pa.up, pb.up);
-    assert!(
-        up_dot >= 1.0 - 1e-9,
-        "mated port up vectors must align: u_A . u_B' = {up_dot:.12}"
-    );
+    assert!(up_dot >= 1.0 - 1e-9, "mated port up vectors must align: u_A . u_B' = {up_dot:.12}");
 }

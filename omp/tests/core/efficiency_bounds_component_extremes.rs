@@ -21,7 +21,9 @@ use omp::audit::{AuditStatus, audit_case};
 use omp::electrochem::fuel_cell::{FuelCellConfig, FuelCellSolver};
 use omp::studies::drive_cycle::{DriveCycle, VehicleSpec, simulate_drive_cycle};
 use omp::studies::effmap::{EffMapSettings, MotorDrive, compute_map, drive_from_project};
-use omp::turbo::pd_compressor::{CompressorKind, PdCompressorConfig, RootsLobeGeometry, ScrollGeometry, simulate_pd_compressor_cycle};
+use omp::turbo::pd_compressor::{
+    CompressorKind, PdCompressorConfig, RootsLobeGeometry, ScrollGeometry, simulate_pd_compressor_cycle,
+};
 
 /// Panics when a run holds an energy efficiency outside the first-law band.
 fn assert_efficiencies(label: &str, r: &CaseResult) {
@@ -54,28 +56,10 @@ fn minimal_gas_compressor(eta_max: f64) -> Project {
         "Compressor",
         200.0,
         0.0,
-        &[
-            ("r_tip", n(0.05)),
-            ("area", n(4.0e-3)),
-            ("eta_max", n(eta_max)),
-            ("phi_opt", n(0.55)),
-            ("phi_w", n(0.4)),
-        ],
+        &[("r_tip", n(0.05)), ("area", n(4.0e-3)), ("eta_max", n(eta_max)), ("phi_opt", n(0.55)), ("phi_w", n(0.4))],
     );
-    let pl = bld.add(
-        "gas_volume",
-        "Plenum",
-        400.0,
-        0.0,
-        &[("v", n(2.0e-3)), ("p0", n(p_amb)), ("T0", n(t_amb))],
-    );
-    let ori = bld.add(
-        "gas_orifice",
-        "Throttle",
-        600.0,
-        0.0,
-        &[("d", n(0.07)), ("cd", n(0.7))],
-    );
+    let pl = bld.add("gas_volume", "Plenum", 400.0, 0.0, &[("v", n(2.0e-3)), ("p0", n(p_amb)), ("T0", n(t_amb))]);
+    let ori = bld.add("gas_orifice", "Throttle", 600.0, 0.0, &[("d", n(0.07)), ("cd", n(0.7))]);
     let out = bld.add(
         "gas_ambient",
         "Exhaust",
@@ -83,20 +67,8 @@ fn minimal_gas_compressor(eta_max: f64) -> Project {
         0.0,
         &[("p", f(FnSpec::Const { v: p_amb })), ("T", f(FnSpec::Const { v: t_amb }))],
     );
-    let rotor = bld.add(
-        "shaft",
-        "Rotor",
-        200.0,
-        150.0,
-        &[("inertia", n(1.0e-3)), ("speed0", n(w))],
-    );
-    let drive = bld.add(
-        "motor_speed",
-        "Drive",
-        200.0,
-        300.0,
-        &[("speed", f(FnSpec::Const { v: w }))],
-    );
+    let rotor = bld.add("shaft", "Rotor", 200.0, 150.0, &[("inertia", n(1.0e-3)), ("speed0", n(w))]);
+    let drive = bld.add("motor_speed", "Drive", 200.0, 300.0, &[("speed", f(FnSpec::Const { v: w }))]);
     bld.con(atm, "node", comp, "in");
     bld.con(comp, "out", pl, "a");
     bld.con(pl, "b", ori, "a");
@@ -127,13 +99,7 @@ fn minimal_gas_turbine(eta_max: f64) -> Project {
         "Turbine",
         200.0,
         0.0,
-        &[
-            ("area", n(2.0e-4)),
-            ("cd", n(1.0)),
-            ("r_tip", n(0.045)),
-            ("eta_max", n(eta_max)),
-            ("bsr_opt", n(0.7)),
-        ],
+        &[("area", n(2.0e-4)), ("cd", n(1.0)), ("r_tip", n(0.045)), ("eta_max", n(eta_max)), ("bsr_opt", n(0.7))],
     );
     let exh = bld.add(
         "gas_ambient",
@@ -142,13 +108,7 @@ fn minimal_gas_turbine(eta_max: f64) -> Project {
         0.0,
         &[("p", f(FnSpec::Const { v: 1.0e5 })), ("T", f(FnSpec::Const { v: 300.0 }))],
     );
-    let spool = bld.add(
-        "shaft",
-        "Spool",
-        200.0,
-        150.0,
-        &[("inertia", n(0.01)), ("speed0", n(6900.0))],
-    );
+    let spool = bld.add("shaft", "Spool", 200.0, 150.0, &[("inertia", n(0.01)), ("speed0", n(6900.0))]);
     bld.con(sup, "node", tur, "in");
     bld.con(tur, "out", exh, "node");
     bld.con(tur, "shaft", spool, "shaft");
@@ -246,11 +206,9 @@ fn efficiency_component_extremes_le_100() {
                 let mut cfg = PdCompressorConfig::default();
                 cfg.kind = CompressorKind::Scroll(geom);
                 cfg.p_discharge_pa = cfg.p_suction_pa * pr;
-                let res = simulate_pd_compressor_cycle(&cfg, 240)
-                    .unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
+                let res = simulate_pd_compressor_cycle(&cfg, 240).unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
                 assert!(
-                    res.adiabatic_efficiency.is_finite()
-                        && (0.0..=1.0).contains(&res.adiabatic_efficiency),
+                    res.adiabatic_efficiency.is_finite() && (0.0..=1.0).contains(&res.adiabatic_efficiency),
                     "{tag} (pr={pr}): adiabatic_efficiency = {} outside [0, 1]",
                     res.adiabatic_efficiency
                 );
@@ -259,19 +217,14 @@ fn efficiency_component_extremes_le_100() {
 
         let mut roots_zero_leak = RootsLobeGeometry::default();
         roots_zero_leak.leakage_cd = 0.0;
-        for (tag, geom) in [
-            ("roots_default", RootsLobeGeometry::default()),
-            ("roots_zero_leak", roots_zero_leak),
-        ] {
+        for (tag, geom) in [("roots_default", RootsLobeGeometry::default()), ("roots_zero_leak", roots_zero_leak)] {
             for &pr in &[1.05_f64, 1.5, 2.5, 4.0] {
                 let mut cfg = PdCompressorConfig::default();
                 cfg.kind = CompressorKind::Roots(geom);
                 cfg.p_discharge_pa = cfg.p_suction_pa * pr;
-                let res = simulate_pd_compressor_cycle(&cfg, 128)
-                    .unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
+                let res = simulate_pd_compressor_cycle(&cfg, 128).unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
                 assert!(
-                    res.adiabatic_efficiency.is_finite()
-                        && (0.0..=1.0).contains(&res.adiabatic_efficiency),
+                    res.adiabatic_efficiency.is_finite() && (0.0..=1.0).contains(&res.adiabatic_efficiency),
                     "{tag} (pr={pr}): adiabatic_efficiency = {} outside [0, 1]",
                     res.adiabatic_efficiency
                 );
@@ -307,10 +260,7 @@ fn efficiency_component_extremes_le_100() {
             assert_audit_not_fail(&label_c, &p_c, &r_c);
             assert_efficiencies(&label_c, &r_c);
             for &v in &channel(&r_c, "Compressor", "efficiency") {
-                assert!(
-                    (0.0..=1.0).contains(&v),
-                    "{label_c}: efficiency sample {v:.6} outside [0, 1]"
-                );
+                assert!((0.0..=1.0).contains(&v), "{label_c}: efficiency sample {v:.6} outside [0, 1]");
             }
 
             let p_t = minimal_gas_turbine(eta_max);
@@ -320,10 +270,7 @@ fn efficiency_component_extremes_le_100() {
             assert_audit_not_fail(&label_t, &p_t, &r_t);
             assert_efficiencies(&label_t, &r_t);
             for &v in &channel(&r_t, "Turbine", "efficiency") {
-                assert!(
-                    (0.0..=1.0).contains(&v),
-                    "{label_t}: efficiency sample {v:.6} outside [0, 1]"
-                );
+                assert!((0.0..=1.0).contains(&v), "{label_t}: efficiency sample {v:.6} outside [0, 1]");
             }
         }
     }
@@ -333,37 +280,23 @@ fn efficiency_component_extremes_le_100() {
         let p = demo_id("eff_pmsm_wltp");
         let (_, spec, lim) = drive_from_project(&p).expect("eff_pmsm_wltp drive_from_project");
         let drive = MotorDrive::new(spec, lim);
-        let map = compute_map(
-            &drive,
-            &EffMapSettings {
-                speed_max_rpm: 12_000.0,
-                n_speed: 25,
-                n_torque: 21,
-            },
-        )
-        .expect("eff_pmsm_wltp compute_map");
+        let map = compute_map(&drive, &EffMapSettings { speed_max_rpm: 12_000.0, n_speed: 25, n_torque: 21 })
+            .expect("eff_pmsm_wltp compute_map");
         assert!(
-            map.peak_efficiency.is_finite()
-                && map.peak_efficiency > 0.0
-                && map.peak_efficiency <= 1.0,
+            map.peak_efficiency.is_finite() && map.peak_efficiency > 0.0 && map.peak_efficiency <= 1.0,
             "eff_pmsm_wltp: peak_efficiency = {:.6} outside (0, 1]",
             map.peak_efficiency
         );
         for &eta in &map.eta {
             if eta.is_finite() {
-                assert!(
-                    (0.0..=1.0).contains(&eta),
-                    "eff_pmsm_wltp: map eta entry = {eta:.6} outside [0, 1]"
-                );
+                assert!((0.0..=1.0).contains(&eta), "eff_pmsm_wltp: map eta entry = {eta:.6} outside [0, 1]");
             }
         }
 
         let dc = simulate_drive_cycle(&DriveCycle::wltp_class3(), &VehicleSpec::default(), &map)
             .expect("eff_pmsm_wltp simulate_drive_cycle");
         assert!(
-            dc.mean_motor_efficiency.is_finite()
-                && dc.mean_motor_efficiency > 0.0
-                && dc.mean_motor_efficiency <= 1.0,
+            dc.mean_motor_efficiency.is_finite() && dc.mean_motor_efficiency > 0.0 && dc.mean_motor_efficiency <= 1.0,
             "eff_pmsm_wltp: WLTP mean_motor_efficiency = {:.6} outside (0, 1]",
             dc.mean_motor_efficiency
         );

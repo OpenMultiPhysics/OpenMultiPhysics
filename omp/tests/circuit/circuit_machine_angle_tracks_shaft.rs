@@ -16,7 +16,13 @@ fn pmsm_angle_follows_the_chrono_shaft() {
     let g = m.add("el_ground", "GND", 0.0, 0.0, &[]);
     let mot = m.add("el_pmsm", "Motor", 100.0, 0.0, &[]);
     let sh = m.add("shaft", "Flywheel", 300.0, 0.0, &[("inertia", n(j)), ("angle0", n(a0)), ("speed0", n(100.0))]);
-    let tq = m.add("torque_source", "Drive", 300.0, 150.0, &[("torque", f(FnSpec::Sine { amp: 2.0, freq: 7.0, phase: 0.0, offset: 0.5 }))]);
+    let tq = m.add(
+        "torque_source",
+        "Drive",
+        300.0,
+        150.0,
+        &[("torque", f(FnSpec::Sine { amp: 2.0, freq: 7.0, phase: 0.0, offset: 0.5 }))],
+    );
     for ph in ["a", "b", "c"] {
         let r = m.add("el_resistor", &format!("R{ph}"), 0.0, 100.0, &[("r", n(1e6))]);
         m.con(mot, ph, r, "p");
@@ -31,14 +37,25 @@ fn pmsm_angle_follows_the_chrono_shaft() {
     p.study.dt = dt;
     p.study.out_dt = 1e-2;
     let r = run(&p, 0);
-    let (am, as_, wm, ws) = (channel(&r, "Motor", "angle"), channel(&r, "Flywheel", "angle"), channel(&r, "Motor", "speed"), channel(&r, "Flywheel", "speed"));
+    let (am, as_, wm, ws) = (
+        channel(&r, "Motor", "angle"),
+        channel(&r, "Flywheel", "angle"),
+        channel(&r, "Motor", "speed"),
+        channel(&r, "Flywheel", "speed"),
+    );
     assert!(am[0].abs() < 1e-9 && (wm[0] - 100.0).abs() < 1e-9, "initial angle {} rad, speed {} rad/s", am[0], wm[0]);
     assert!(as_.last().unwrap() - a0 > 300.0, "the shaft travelled only {} rad", as_.last().unwrap() - a0);
     let a_max = 2.5 / j;
     let bound = a_max * dt * dt; // twice the prediction error ½·α·dt²
     let w_tol = a_max * dt; // speed: one step of the maximum acceleration
     for q in 0..am.len() {
-        assert!((am[q] - (as_[q] - a0)).abs() < bound, "t = {}: machine angle {} vs shaft angle − 2 = {}", r.time[q], am[q], as_[q] - a0);
+        assert!(
+            (am[q] - (as_[q] - a0)).abs() < bound,
+            "t = {}: machine angle {} vs shaft angle − 2 = {}",
+            r.time[q],
+            am[q],
+            as_[q] - a0
+        );
         assert!((wm[q] - ws[q]).abs() < w_tol, "t = {}: machine speed {} vs shaft speed {}", r.time[q], wm[q], ws[q]);
     }
 }

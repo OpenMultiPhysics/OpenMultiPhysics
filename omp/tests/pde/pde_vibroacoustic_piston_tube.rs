@@ -29,7 +29,8 @@ fn pde_vibroacoustic_piston_tube() {
     let (mp, kp): (f64, f64) = (0.05, 2.0e4);
     let mesh = SimplexMesh::brick([0.0; 3], [l, w_side, w_side], [40, 1, 1]).unwrap();
     let space = Space::new(&mesh, SpaceKind::P2);
-    let modes = StructuralModes { omega: vec![(kp / mp).sqrt()], mass: vec![mp], shape: Arc::new(|_: usize, _: [f64; 3]| 1.0) };
+    let modes =
+        StructuralModes { omega: vec![(kp / mp).sqrt()], mass: vec![mp], shape: Arc::new(|_: usize, _: [f64; 3]| 1.0) };
     let mut cav = Cavity::new(&mesh, &space, rho, c, &[0], &modes, 4).unwrap(); // tag 0: x = 0
     let csum: f64 = cav.coupling[0].iter().sum();
     assert!((csum - area).abs() < 1e-12, "∫ N_j over the piston = {csum}, area {area}");
@@ -45,7 +46,11 @@ fn pde_vibroacoustic_piston_tube() {
     assert!(r.structural_fraction[0] > 0.5, "the first mode is piston dominated");
     let r0 = cav.coupled_modes(&modes, 10, false).unwrap();
     let f0 = r0.frequencies_hz()[0];
-    assert!((f0 / exact[0] - 1.0).abs() > 5.0 * (f[0] / exact[0] - 1.0).abs(), "residual correction does not help: {f0} vs {}", f[0]);
+    assert!(
+        (f0 / exact[0] - 1.0).abs() > 5.0 * (f[0] / exact[0] - 1.0).abs(),
+        "residual correction does not help: {f0} vs {}",
+        f[0]
+    );
 
     // 2. anechoic termination at x = L (tag 1)
     cav.add_wall(&mesh, &space, &[1], C::new(rho * c, 0.0)).unwrap();
@@ -53,13 +58,19 @@ fn pde_vibroacoustic_piston_tube() {
     for fhz in [40.0, 100.7, 250.0, 600.0] {
         let w = 2.0 * PI * fhz;
         let resp = cav.harmonic_response(&modes, &[C::new(1.0, 0.0)], w, eta).unwrap();
-        let x_exact = C::new(1.0, 0.0) / (C::new(kp, kp * eta) - C::new(w * w * mp, 0.0) + C::new(0.0, w * rho * c * area));
+        let x_exact =
+            C::new(1.0, 0.0) / (C::new(kp, kp * eta) - C::new(w * w * mp, 0.0) + C::new(0.0, w * rho * c * area));
         let err = (resp.q[0] - x_exact).norm() / x_exact.norm();
-        println!("f = {fhz} Hz: X = {} vs {x_exact} (rel. error {err:.2e}); P_in {:.6e} = P_s {:.6e} + P_f {:.6e}, P_wall {:.6e}",
-            resp.q[0], resp.power_in, resp.power_structure, resp.power_to_fluid, resp.power_walls);
+        println!(
+            "f = {fhz} Hz: X = {} vs {x_exact} (rel. error {err:.2e}); P_in {:.6e} = P_s {:.6e} + P_f {:.6e}, P_wall {:.6e}",
+            resp.q[0], resp.power_in, resp.power_structure, resp.power_to_fluid, resp.power_walls
+        );
         assert!(err < 1e-3, "f = {fhz} Hz: response error {err}");
         let scale = resp.power_in.abs();
-        assert!((resp.power_in - resp.power_structure - resp.power_to_fluid).abs() < 1e-9 * scale, "structure power balance");
+        assert!(
+            (resp.power_in - resp.power_structure - resp.power_to_fluid).abs() < 1e-9 * scale,
+            "structure power balance"
+        );
         assert!((resp.power_to_fluid - resp.power_walls).abs() < 1e-9 * scale, "interface / wall power balance");
         assert!(resp.power_walls > 0.0);
     }

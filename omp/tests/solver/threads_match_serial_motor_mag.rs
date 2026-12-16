@@ -58,7 +58,14 @@ fn threads_match_serial(id: &str) {
                 continue;
             }
             for (i, (a, b)) in alone.data[k].iter().zip(&r.data[k]).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "{id} copy {} {}:{} sample {i}: {a:e} alone, {b:e} with one thread", r.case, ch.comp, ch.name);
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{id} copy {} {}:{} sample {i}: {a:e} alone, {b:e} with one thread",
+                    r.case,
+                    ch.comp,
+                    ch.name
+                );
             }
         }
     }

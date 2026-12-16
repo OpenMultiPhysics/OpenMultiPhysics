@@ -35,7 +35,11 @@ fn case(t_wall: f64) {
     assert!(ma > 5e-3 && rel(ma, mb) < 0.01, "T_w = {t_wall} K: mass flows {ma} / {mb} kg/s");
     let tb = channel(&r, "Pipe", "temperature b");
     let k = tb.len() - 1;
-    assert!(tb[k - k / 4..].iter().all(|x| (x - tb[k]).abs() < 0.5), "T_w = {t_wall} K: exit temperature not settled, {:?}", &tb[k - k / 4..]);
+    assert!(
+        tb[k - k / 4..].iter().all(|x| (x - tb[k]).abs() < 0.5),
+        "T_w = {t_wall} K: exit temperature not settled, {:?}",
+        &tb[k - k / 4..]
+    );
     let (ta_out, tb_out) = (last(&r, "Pipe", "temperature a"), tb[k]);
 
     // exponential approach of the stagnation temperature to the wall temperature
@@ -51,17 +55,29 @@ fn case(t_wall: f64) {
     let ntu = h * std::f64::consts::PI * D * L / (mb * cp);
     let t_ref = t_wall - (t_wall - T_IN) * (-ntu).exp();
     assert!(re > 4000.0, "T_w = {t_wall} K: Re = {re} (turbulent correlation)");
-    assert!((t0_out - t_ref).abs() < 1.0, "T_w = {t_wall} K: stagnation exit {t0_out} K vs T_w − (T_w − T_in) e^−NTU = {t_ref} K (NTU = {ntu}, Re = {re}, h = {h} W/(m² K))");
+    assert!(
+        (t0_out - t_ref).abs() < 1.0,
+        "T_w = {t_wall} K: stagnation exit {t0_out} K vs T_w − (T_w − T_in) e^−NTU = {t_ref} K (NTU = {ntu}, Re = {re}, h = {h} W/(m² K))"
+    );
     let t0_from_static = tb_out + 0.5 * ub * ub / air.cp(tb_out);
-    assert!((t0_from_static - t0_out).abs() < 0.2, "T_w = {t_wall} K: T_b + u_b²/(2 cp) = {t0_from_static} K vs T0_out = {t0_out} K");
+    assert!(
+        (t0_from_static - t0_out).abs() < 0.2,
+        "T_w = {t_wall} K: T_b + u_b²/(2 cp) = {t0_from_static} K vs T0_out = {t0_out} K"
+    );
     // between the inlet and the wall temperature
     let (lo, hi) = (T_IN.min(t_wall), T_IN.max(t_wall));
-    assert!(tb_out > lo && tb_out < hi && ta_out > lo - 5.0 && ta_out < hi, "T_w = {t_wall} K: inlet {ta_out} K, exit {tb_out} K");
+    assert!(
+        tb_out > lo && tb_out < hi && ta_out > lo - 5.0 && ta_out < hi,
+        "T_w = {t_wall} K: inlet {ta_out} K, exit {tb_out} K"
+    );
 
     // energy balance across the interface
     let q_node = last(&r, "Wall", "heat flow in");
     let q_gas = mb * (air.h(t0_out) - air.h(T_IN));
-    assert!(rel(q_node, q_gas) < 5e-3, "T_w = {t_wall} K: wall node gives {q_node} W, gas gains {q_gas} W (T0_out = {t0_out} K)");
+    assert!(
+        rel(q_node, q_gas) < 5e-3,
+        "T_w = {t_wall} K: wall node gives {q_node} W, gas gains {q_gas} W (T0_out = {t0_out} K)"
+    );
     assert_eq!(q_node > 0.0, t_wall > T_IN, "T_w = {t_wall} K: direction of the heat flow {q_node} W");
     assert!(rel(last(&r, "Wall", "heat flow out"), -q_node) < 1e-9, "heat flow out and in of the wall node");
 }

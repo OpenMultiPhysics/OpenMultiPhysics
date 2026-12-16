@@ -4,7 +4,7 @@
 //! Also the adiabatic flame temperature of stoichiometric methane–air at constant pressure from 300 K: ≈ 2330 K for
 //! complete combustion without dissociation (thermodynamics only), 2225 K at chemical equilibrium (Cantera).
 
-use omp::gas::chem::{cj_speed, Chem};
+use omp::gas::chem::{Chem, cj_speed};
 
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()

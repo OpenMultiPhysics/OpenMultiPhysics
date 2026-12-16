@@ -10,15 +10,13 @@
 
 use faer::Side;
 use omp::model::StudyKind;
-use omp::opt::copula::{beta_inc, norm_inv_cdf, GaussianCopula};
+use omp::opt::copula::{GaussianCopula, beta_inc, norm_inv_cdf};
 use omp::opt::engine::sample_copula;
 use omp::opt::mc::{
-    compute_kpi_stats, pearson_r, reliability_stats, sample_correlated, spearman_rho, McSurrogate,
-    PercentileBandAccumulator,
+    McSurrogate, PercentileBandAccumulator, compute_kpi_stats, pearson_r, reliability_stats, sample_correlated,
+    spearman_rho,
 };
-use omp::opt::schema::{
-    CorrelationSpec, Distribution, McOutputSpec, McSampler, SurrogateKind, UncertainVar,
-};
+use omp::opt::schema::{CorrelationSpec, Distribution, McOutputSpec, McSampler, SurrogateKind, UncertainVar};
 use omp::run::{CaseResult, ChannelMeta};
 use std::f64::consts::PI;
 
@@ -30,11 +28,7 @@ fn gaussian_copula_correlation_and_psd_repair() {
         UncertainVar { param: "b".into(), unit: String::new(), dist: Distribution::Normal { mean: 0.0, std: 1.0 } },
         UncertainVar { param: "c".into(), unit: String::new(), dist: Distribution::Uniform { lo: 1.0, hi: 5.0 } },
     ];
-    let pairs = vec![
-        ("a".into(), "b".into(), 0.7),
-        ("a".into(), "c".into(), -0.4),
-        ("b".into(), "c".into(), 0.25),
-    ];
+    let pairs = vec![("a".into(), "b".into(), 0.7), ("a".into(), "c".into(), -0.4), ("b".into(), "c".into(), 0.25)];
     let corr_spec = CorrelationSpec { pairs };
     let (samples, warn) = sample_copula(&vars, &corr_spec, 2000, McSampler::Sobol, 42).unwrap();
     assert!(warn.is_none(), "unexpected PSD repair warning on valid matrix: {warn:?}");
@@ -51,9 +45,21 @@ fn gaussian_copula_correlation_and_psd_repair() {
     let rho_ab = spearman_rho(&xa, &xb);
     let rho_ac = spearman_rho(&xa, &xc);
     let rho_bc = spearman_rho(&xb, &xc);
-    assert!((rho_ab - spearman_from_gauss(0.7)).abs() < 0.03, "Spearman rho_ab = {rho_ab:.4} vs {:.4}", spearman_from_gauss(0.7));
-    assert!((rho_ac - spearman_from_gauss(-0.4)).abs() < 0.03, "Spearman rho_ac = {rho_ac:.4} vs {:.4}", spearman_from_gauss(-0.4));
-    assert!((rho_bc - spearman_from_gauss(0.25)).abs() < 0.03, "Spearman rho_bc = {rho_bc:.4} vs {:.4}", spearman_from_gauss(0.25));
+    assert!(
+        (rho_ab - spearman_from_gauss(0.7)).abs() < 0.03,
+        "Spearman rho_ab = {rho_ab:.4} vs {:.4}",
+        spearman_from_gauss(0.7)
+    );
+    assert!(
+        (rho_ac - spearman_from_gauss(-0.4)).abs() < 0.03,
+        "Spearman rho_ac = {rho_ac:.4} vs {:.4}",
+        spearman_from_gauss(-0.4)
+    );
+    assert!(
+        (rho_bc - spearman_from_gauss(0.25)).abs() < 0.03,
+        "Spearman rho_bc = {rho_bc:.4} vs {:.4}",
+        spearman_from_gauss(0.25)
+    );
 
     // Also verify Nataf round-trip to_std_normal_from_physical(to_physical_from_unit(u)) == Phi^{-1}(u)
     let (cop, _) = GaussianCopula::new(&vars, &corr_spec).unwrap();
@@ -66,15 +72,14 @@ fn gaussian_copula_correlation_and_psd_repair() {
 
     // 2. Non-PSD input matrix: R01 = 0.9, R02 = 0.9, R12 = -0.8 has min eigenvalue < 0
     let bad_spec = CorrelationSpec {
-        pairs: vec![
-            ("a".into(), "b".into(), 0.9),
-            ("a".into(), "c".into(), 0.9),
-            ("b".into(), "c".into(), -0.8),
-        ],
+        pairs: vec![("a".into(), "b".into(), 0.9), ("a".into(), "c".into(), 0.9), ("b".into(), "c".into(), -0.8)],
     };
     let (repaired_cop, rep_warn) = GaussianCopula::new(&vars, &bad_spec).unwrap();
     assert!(rep_warn.is_some(), "expected PSD repair warning on non-PSD correlation matrix");
-    assert!(repaired_cop.corr_matrix.llt(Side::Lower).is_ok(), "repaired correlation matrix must be Cholesky-factorizable");
+    assert!(
+        repaired_cop.corr_matrix.llt(Side::Lower).is_ok(),
+        "repaired correlation matrix must be Cholesky-factorizable"
+    );
     for i in 0..3 {
         assert!((repaired_cop.corr_matrix[(i, i)] - 1.0).abs() < 1e-12, "diagonal must remain 1.0");
     }
@@ -130,6 +135,9 @@ fn empty_case_result(time: Vec<f64>, channels: Vec<ChannelMeta>, data: Vec<Vec<f
         sensor_raw: vec![],
         audit: None,
         topopt: None,
+        store: None,
+        store_key: omp::run::StoreKey::fresh(),
+        sections: Default::default(),
     }
 }
 
@@ -155,12 +163,20 @@ fn reliability_kpi_stats_and_percentile_bands() {
     let n = 1000;
     let xs: Vec<Vec<f64>> = (0..n).map(|i| vec![(i as f64 + 0.5) / n as f64]).collect();
     let ys: Vec<f64> = xs.iter().map(|r| 100.0 + 2.0 * norm_inv_cdf(r[0])).collect();
-    let spec = McOutputSpec { name: "Vout".into(), expr: "Vout".into(), unit: "V".into(), lsl: Some(94.0), usl: Some(103.0) };
+    let spec =
+        McOutputSpec { name: "Vout".into(), expr: "Vout".into(), unit: "V".into(), lsl: Some(94.0), usl: Some(103.0) };
     let stats = compute_kpi_stats(&spec, &xs, &ys, &["u".into()], None);
     assert_eq!(stats.n, n);
     assert!((stats.mean - 100.0).abs() < 1e-3, "mean = {}", stats.mean);
     assert!((stats.std - 2.0).abs() < 0.02, "std = {}", stats.std);
-    assert!(stats.p1 <= stats.p5 && stats.p5 <= stats.p25 && stats.p25 <= stats.p50 && stats.p50 <= stats.p75 && stats.p75 <= stats.p95 && stats.p95 <= stats.p99);
+    assert!(
+        stats.p1 <= stats.p5
+            && stats.p5 <= stats.p25
+            && stats.p25 <= stats.p50
+            && stats.p50 <= stats.p75
+            && stats.p75 <= stats.p95
+            && stats.p95 <= stats.p99
+    );
     // Cp = (103 - 94) / (6 * 2) = 0.75; Cpk = min((103 - 100)/(3*2), (100 - 94)/(3*2)) = 0.5
     assert!((stats.cp.unwrap() - 0.75).abs() < 0.01, "Cp = {:?}, expected 0.75", stats.cp);
     assert!((stats.cpk.unwrap() - 0.50).abs() < 0.01, "Cpk = {:?}, expected 0.50", stats.cpk);
@@ -171,13 +187,22 @@ fn reliability_kpi_stats_and_percentile_bands() {
     let grid = vec![0.0, 0.5, 1.0, 2.0];
     for k in 0..=20 {
         let vals: Vec<f64> = grid.iter().map(|&t| k as f64 * t).collect();
-        let res = empty_case_result(grid.clone(), vec![ChannelMeta { comp: "Probe".into(), name: "value".into(), unit: "m".into() }], vec![vals]);
+        let res = empty_case_result(
+            grid.clone(),
+            vec![ChannelMeta { comp: "Probe".into(), name: "value".into(), unit: "m".into() }],
+            vec![vals],
+        );
         acc.push(&res);
     }
     let band = acc.finish().expect("percentile band");
     assert_eq!(band.grid, grid);
     for i in 0..grid.len() {
-        assert!(band.p5[i] <= band.p25[i] && band.p25[i] <= band.p50[i] && band.p50[i] <= band.p75[i] && band.p75[i] <= band.p95[i]);
+        assert!(
+            band.p5[i] <= band.p25[i]
+                && band.p25[i] <= band.p50[i]
+                && band.p50[i] <= band.p75[i]
+                && band.p75[i] <= band.p95[i]
+        );
     }
     // At t = 1.0 (index 2), values are 0..=20 so Type-7 quantiles are 1, 5, 10, 15, 19
     assert!((band.p5[2] - 1.0).abs() < 1e-12);
@@ -216,7 +241,8 @@ fn surrogate_uq_matches_direct_mc_on_thermal_electrical_model() {
     // PCE degree-4 surrogate (exact polynomial degree of T_amb + I^2 * R * R_th) trained on 120 samples
     let x_train_pce = sample_correlated(&copula, McSampler::Sobol, 120, 7);
     let y_train_pce: Vec<f64> = x_train_pce.iter().map(|x| eval_tj(x)).collect();
-    let (pce_surr, pce_diag) = McSurrogate::fit(SurrogateKind::Pce, &x_train_pce, &y_train_pce, &vars, &copula, 4, 7, "Tj").unwrap();
+    let (pce_surr, pce_diag) =
+        McSurrogate::fit(SurrogateKind::Pce, &x_train_pce, &y_train_pce, &vars, &copula, 4, 7, "Tj").unwrap();
     assert!(pce_diag.q2_loo > 0.999, "PCE q2_loo = {}, expected > 0.999", pce_diag.q2_loo);
 
     let y_pce: Vec<f64> = x_mc.iter().map(|x| pce_surr.predict(x)).collect();
@@ -226,12 +252,16 @@ fn surrogate_uq_matches_direct_mc_on_thermal_electrical_model() {
     assert!((pce_stats.p5 - mc_stats.p5).abs() < 0.05, "PCE p5 {} vs MC {}", pce_stats.p5, mc_stats.p5);
     assert!((pce_stats.p50 - mc_stats.p50).abs() < 0.05, "PCE p50 {} vs MC {}", pce_stats.p50, mc_stats.p50);
     assert!((pce_stats.p95 - mc_stats.p95).abs() < 0.05, "PCE p95 {} vs MC {}", pce_stats.p95, mc_stats.p95);
-    assert!(pf_pce >= pf_ci[0] && pf_pce <= pf_ci[1], "PCE P_f = {pf_pce} outside direct MC 95% CI {pf_ci:?} (MC P_f = {pf_mc})");
+    assert!(
+        pf_pce >= pf_ci[0] && pf_pce <= pf_ci[1],
+        "PCE P_f = {pf_pce} outside direct MC 95% CI {pf_ci:?} (MC P_f = {pf_mc})"
+    );
 
     // Matérn-5/2 GP surrogate trained on 80 Sobol samples
     let x_train_gp = sample_correlated(&copula, McSampler::Sobol, 80, 19);
     let y_train_gp: Vec<f64> = x_train_gp.iter().map(|x| eval_tj(x)).collect();
-    let (gp_surr, gp_diag) = McSurrogate::fit(SurrogateKind::GpMatern52, &x_train_gp, &y_train_gp, &vars, &copula, 3, 19, "Tj").unwrap();
+    let (gp_surr, gp_diag) =
+        McSurrogate::fit(SurrogateKind::GpMatern52, &x_train_gp, &y_train_gp, &vars, &copula, 3, 19, "Tj").unwrap();
     assert!(gp_diag.q2_loo > 0.98, "GP q2_loo = {}, expected > 0.98", gp_diag.q2_loo);
 
     let y_gp: Vec<f64> = x_mc.iter().map(|x| gp_surr.predict(x)).collect();
@@ -241,5 +271,8 @@ fn surrogate_uq_matches_direct_mc_on_thermal_electrical_model() {
     assert!((gp_stats.p5 - mc_stats.p5).abs() < 0.5, "GP p5 {} vs MC {}", gp_stats.p5, mc_stats.p5);
     assert!((gp_stats.p50 - mc_stats.p50).abs() < 0.5, "GP p50 {} vs MC {}", gp_stats.p50, mc_stats.p50);
     assert!((gp_stats.p95 - mc_stats.p95).abs() < 0.5, "GP p95 {} vs MC {}", gp_stats.p95, mc_stats.p95);
-    assert!(pf_gp >= pf_ci[0] && pf_gp <= pf_ci[1], "GP P_f = {pf_gp} outside direct MC 95% CI {pf_ci:?} (MC P_f = {pf_mc})");
+    assert!(
+        pf_gp >= pf_ci[0] && pf_gp <= pf_ci[1],
+        "GP P_f = {pf_gp} outside direct MC 95% CI {pf_ci:?} (MC P_f = {pf_mc})"
+    );
 }

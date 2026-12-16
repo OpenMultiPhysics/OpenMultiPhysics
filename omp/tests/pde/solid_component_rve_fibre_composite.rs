@@ -17,8 +17,14 @@ fn solid_component_rve_fibre_composite() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_rve_fibre_composite").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Glass-epoxy RVE" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
-    let (d1, d2, dk) = (m("E1 deviation from the rule of mixtures"), m("E2 deviation from Halpin-Tsai"), m("k22 deviation from Rayleigh"));
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Glass-epoxy RVE" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
+    let (d1, d2, dk) = (
+        m("E1 deviation from the rule of mixtures"),
+        m("E2 deviation from Halpin-Tsai"),
+        m("k22 deviation from Rayleigh"),
+    );
     println!("v_f {:.3}: E1 {d1:+.2e}, E2 {d2:+.3}, k22 {dk:+.3}", m("volume fraction (voxels)"));
     assert!(d1.abs() < 5e-3 && d2.abs() < 0.08 && dk.abs() < 0.03);
     assert!((m("k11") / m("k11 rule of mixtures") - 1.0).abs() < 1e-9);

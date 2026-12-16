@@ -39,12 +39,17 @@ fn neutrally_buoyant_cylinder_is_stable_with_measured_enclosed_fluid() {
     let r = run(&p, 0);
     let y = channel(&r, "Cylinder", "position y");
     let y0 = y[0];
-    let amp = |a: f64, b: f64| r.time.iter().zip(&y).filter(|(t, _)| **t >= a && **t < b).map(|(_, v)| (v - y0).abs()).fold(0.0, f64::max);
+    let amp = |a: f64, b: f64| {
+        r.time.iter().zip(&y).filter(|(t, _)| **t >= a && **t < b).map(|(_, v)| (v - y0).abs()).fold(0.0, f64::max)
+    };
     let (a0, a1) = (amp(0.0, 1.0), amp(2.0, 3.0));
     assert!(a0 < 0.0015, "amplitude {a0} m in the first second (initial ≈ 0.5 mm): unstable");
     assert!(a1 < a0, "no decay: amplitude {a0} → {a1} m");
     let fr = 1.0 / period(&r.time, &y, 0.2);
-    assert!(fr > 1.28 && fr < 1.55, "frequency {fr} Hz, expected 1.48 Hz (Stokes, continuum) … 1.41 Hz (lattice at 16 cells across)");
+    assert!(
+        fr > 1.28 && fr < 1.55,
+        "frequency {fr} Hz, expected 1.48 Hz (Stokes, continuum) … 1.41 Hz (lattice at 16 cells across)"
+    );
     // the measured enclosed-fluid term is in the load (the helper reports IBMP)
     let fe = channel(&r, "Cylinder flow", "enclosed fluid force y");
     assert!(fe.iter().any(|x| x.abs() > 0.0), "no enclosed-fluid force: the helper did not measure the enclosed fluid");

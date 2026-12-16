@@ -70,10 +70,22 @@ fn mission_combiner_weights_case_damage_and_adds_the_regime_transitions() {
     // transition damage: Bayerer with the SiC Al-wire factor
     let bayerer = |range: f64, t_mean: f64| {
         let t_lo = t_mean - 0.5 * range;
-        0.35 * 9.34e14 * range.powf(-4.416) * (1285.0 / t_lo).exp() * 60f64.powf(-0.463) * 18f64.powf(-0.716) * 12f64.powf(-0.761) * 300f64.powf(-0.5)
+        0.35 * 9.34e14
+            * range.powf(-4.416)
+            * (1285.0 / t_lo).exp()
+            * 60f64.powf(-0.463)
+            * 18f64.powf(-0.716)
+            * 12f64.powf(-0.761)
+            * 300f64.powf(-0.5)
     };
-    let transitions: f64 = cycles.iter().filter(|c| c.range > 1.0).map(|c| 730.0 * c.count / bayerer(c.range, c.mean)).sum();
-    assert_rel_close(metric(m, name, "inter-case transition damage"), transitions, 1e-6, "inter-case transition damage");
+    let transitions: f64 =
+        cycles.iter().filter(|c| c.range > 1.0).map(|c| 730.0 * c.count / bayerer(c.range, c.mean)).sum();
+    assert_rel_close(
+        metric(m, name, "inter-case transition damage"),
+        transitions,
+        1e-6,
+        "inter-case transition damage",
+    );
     let counted: f64 = cycles.iter().filter(|c| c.range > 1.0).map(|c| c.count).sum();
     assert_rel_close(metric(m, name, "macro cycles per trip"), counted, 1e-9, "macro cycles per trip");
 
@@ -81,7 +93,12 @@ fn mission_combiner_weights_case_damage_and_adds_the_regime_transitions() {
     let total = steady + transitions;
     assert_rel_close(metric(m, name, "annual damage"), total, 1e-6, "total annual damage");
     for k in 0..3 {
-        assert_rel_close(metric(m, name, &format!("case {} damage share", k + 1)), w[k] * ann[k] / total, 1e-6, &format!("share of case {}", k + 1));
+        assert_rel_close(
+            metric(m, name, &format!("case {} damage share", k + 1)),
+            w[k] * ann[k] / total,
+            1e-6,
+            &format!("share of case {}", k + 1),
+        );
     }
     let shares: f64 = (0..3).map(|k| metric(m, name, &format!("case {} damage share", k + 1))).sum();
     let trans_share = transitions / total;

@@ -4,7 +4,7 @@
 //! pairs are equally valid, e.g. a force onto an FE part with several connection areas.
 
 use crate::common::*;
-use omp::validate::{obvious_pair, interface_pairs};
+use omp::validate::{interface_pairs, obvious_pair};
 
 #[test]
 fn connection_interface_choice() {
@@ -23,7 +23,14 @@ fn connection_interface_choice() {
     // a force onto an FE solid with several areas: the user chooses
     let mut bld = B::new("fe", "");
     let s = bld.add("fe_solid", "S", 0.0, 0.0, &[]);
-    bld.set_fe(s, solid_box([0.0; 3], [1.0, 0.1, 0.1], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    bld.set_fe(
+        s,
+        solid_box(
+            [0.0; 3],
+            [1.0, 0.1, 0.1],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     let f = bld.add("force", "F", 100.0, 0.0, &[]);
     let q = bld.p;
     assert!(interface_pairs(&q, f, None, s, None).len() >= 2);

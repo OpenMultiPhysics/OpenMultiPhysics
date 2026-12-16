@@ -18,7 +18,9 @@ fn solid_component_enf_arc_length_snapback() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_enf_arc_length_snapback").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "ENF specimen" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "ENF specimen" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let snap = m("snap-back depth (δ_peak − min δ after the peak) / δ_peak");
     let branch = m("propagation branch: max |δ / δ_LEFM(P) − 1|");
     let ratio = m("dissipated energy") / m("G_c b Δa");

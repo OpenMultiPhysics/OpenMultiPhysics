@@ -21,7 +21,10 @@ fn device_heat_equals_reported_loss() {
     let p = b.p;
     let r = run(&p, 0);
     for (dev, path) in [("Q1", "RthQ"), ("D1", "RthD")] {
-        let e_dev: f64 = ["conduction energy", "turn-on energy", "turn-off energy", "recovery energy"].iter().map(|c| last(&r, dev, c)).sum();
+        let e_dev: f64 = ["conduction energy", "turn-on energy", "turn-off energy", "recovery energy"]
+            .iter()
+            .map(|c| last(&r, dev, c))
+            .sum();
         let e_heat = last(&r, path, "heat transferred");
         assert!(e_dev > 1e-5, "{dev}: loss energy {e_dev}");
         assert!(rel(e_heat, e_dev) < 1e-4, "{dev}: heat into the network {e_heat} J vs reported loss {e_dev} J");

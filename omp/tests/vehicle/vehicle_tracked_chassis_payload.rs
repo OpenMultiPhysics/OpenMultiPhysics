@@ -18,12 +18,19 @@ fn tracked_chassis_payload_reaction_is_weight_and_inertia() {
     let (m, g) = (1000.0, 9.81);
     let r = run(&demo_id("veh_tracked_payload"), 0);
     let f: Vec<Vec<f64>> = ["x", "y", "z"].iter().map(|a| channel(&r, "Mount", &format!("reaction F{a}"))).collect();
-    let a: Vec<Vec<f64>> = ["x", "y", "z"].iter().map(|a| channel(&r, "Payload", &format!("acceleration {a}"))).collect();
+    let a: Vec<Vec<f64>> =
+        ["x", "y", "z"].iter().map(|a| channel(&r, "Payload", &format!("acceleration {a}"))).collect();
     // the force on the chassis is minus the force on the payload (the first sample has no force yet)
     for i in 1..r.time.len() {
         for k in 0..3 {
             let on_payload = m * (a[k][i] + if k == 2 { g } else { 0.0 });
-            assert!((f[k][i] + on_payload).abs() < 1e-3 * m * g, "t = {} s axis {k}: force on the chassis {} N vs -m (a - g) = {} N", r.time[i], f[k][i], -on_payload);
+            assert!(
+                (f[k][i] + on_payload).abs() < 1e-3 * m * g,
+                "t = {} s axis {k}: force on the chassis {} N vs -m (a - g) = {} N",
+                r.time[i],
+                f[k][i],
+                -on_payload
+            );
         }
     }
     let vz = channel(&r, "Payload", "velocity z");

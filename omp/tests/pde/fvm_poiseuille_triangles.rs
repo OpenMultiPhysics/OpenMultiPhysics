@@ -8,7 +8,7 @@
 //! ny = 5, 10 (second order). Asserted: |error| < 1.6e-2 at ny = 10 and ratio > 3 (order > 1.6);
 //! per-cell mass imbalance below 1e-9.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, CellShape, MeshBuilder, V3};
+use omp::pde::fvm::mesh::{CellShape, MeshBuilder, V3, graded, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
 fn run(ny: usize) -> (f64, f64) {
@@ -30,17 +30,30 @@ fn run(ny: usize) -> (f64, f64) {
     }
     let e = 1e-9;
     let mesh = t
-        .build(&|c: V3, _n: V3| if c[0] < e { "inlet".into() } else if c[0] > l - e { "outlet".into() } else { "wall".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < e {
+                    "inlet".into()
+                } else if c[0] > l - e {
+                    "outlet".into()
+                } else {
+                    "wall".into()
+                }
+            },
+            &[],
+        )
         .unwrap();
     let bcs: Vec<PatchBc> = mesh
         .patches
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => PatchBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1] / h;
-                    [6.0 * ub * y * (1.0 - y), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1] / h;
+                        [6.0 * ub * y * (1.0 - y), 0.0, 0.0]
+                    })
+                    .collect(),
                 k: 0.0,
                 omega: 1.0,
                 t: 300.0,
@@ -50,12 +63,18 @@ fn run(ny: usize) -> (f64, f64) {
         })
         .collect();
     let set = Settings { rho: 1.0, mu, n_nonorth: 1, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [ub, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 300.0 }).unwrap();
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [ub, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 300.0 }).unwrap();
     let (it, conv) = s.solve_steady(5000, 1e-7, &mut |_, _| true);
     assert!(conv, "not converged after {it} iterations");
     let dpe = 12.0 * mu * ub / (h * h);
     let dp = s.sample(3, [0.5, 0.5 * h, 0.0]) - s.sample(3, [1.5, 0.5 * h, 0.0]);
-    println!("ny {ny}: {} cells, {it} iterations, dp/dx rel error {:.3e}, mass imbalance {:.1e}", s.mesh.n_cells(), dp / dpe - 1.0, s.max_mass_imbalance());
+    println!(
+        "ny {ny}: {} cells, {it} iterations, dp/dx rel error {:.3e}, mass imbalance {:.1e}",
+        s.mesh.n_cells(),
+        dp / dpe - 1.0,
+        s.max_mass_imbalance()
+    );
     (dp / dpe - 1.0, s.max_mass_imbalance())
 }
 

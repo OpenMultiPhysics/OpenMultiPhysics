@@ -10,10 +10,22 @@ fn spring_static_modal() {
     let (m, k) = (5.0, 100.0);
     let mut bld = B::new("hanging mass", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let blk = bld.add("body", "Block", 200.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 1.0))]);
+    let blk = bld.add(
+        "body",
+        "Block",
+        200.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, 1.0))],
+    );
     bld.set_geom(blk, box_asset("Block", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let rail = bld.add("prismatic", "Rail", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 1.0)), ("axis", v3(0.0, 0.0, 1.0))]);
-    let spring = bld.add("tsda", "Spring", 100.0, 100.0, &[("pa", v3(0.0, 0.0, 1.0)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(0.5)), ("l0", n(1.0))]);
+    let spring = bld.add(
+        "tsda",
+        "Spring",
+        100.0,
+        100.0,
+        &[("pa", v3(0.0, 0.0, 1.0)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(0.5)), ("l0", n(1.0))],
+    );
     for c in [rail, spring] {
         bld.con(c, "A", blk, "frame");
         bld.con(c, "B", gnd, "frame");

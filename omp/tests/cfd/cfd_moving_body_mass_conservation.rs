@@ -70,10 +70,20 @@ fn moving_body_keeps_mass_and_momentum_in_a_closed_box() {
         return;
     }
     // (label, nx, ny, start x, revox, STEP calls of 8 LBM steps)
-    let cases = [("interior, revox 1", 480, 256, 432.0, 1, 375), ("interior, revox 4", 480, 256, 432.0, 4, 375), ("crossing a periodic face, revox 4", 160, 128, 30.0, 4, 300)];
+    let cases = [
+        ("interior, revox 1", 480, 256, 432.0, 1, 375),
+        ("interior, revox 4", 480, 256, 432.0, 4, 375),
+        ("crossing a periodic face, revox 4", 160, 128, 30.0, 4, 300),
+    ];
     for (label, nx, ny, x0, revox, calls) in cases {
         let b = balance(nx, ny, x0, revox, calls);
-        eprintln!("{label}: fluid mass {:+.5} per cell travelled, fluid momentum residual {:+.3} %, pool mass {:+.5}, pool momentum residual {:+.4} %", b.dm_fluid, 100.0 * b.dp_fluid, b.dm_pool, 100.0 * b.dp_pool);
+        eprintln!(
+            "{label}: fluid mass {:+.5} per cell travelled, fluid momentum residual {:+.3} %, pool mass {:+.5}, pool momentum residual {:+.4} %",
+            b.dm_fluid,
+            100.0 * b.dp_fluid,
+            b.dm_pool,
+            100.0 * b.dp_pool
+        );
         assert!(b.dm_pool.abs() < 0.02, "{label}: pool mass changed by {}", b.dm_pool);
         assert!(b.dp_pool.abs() < 1e-3, "{label}: pool momentum vs force impulse residual {}", b.dp_pool);
         assert!(b.dm_fluid.abs() < 0.01, "{label}: fluid mass changed by {} per cell travelled", b.dm_fluid);

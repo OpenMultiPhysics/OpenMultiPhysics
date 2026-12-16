@@ -3,9 +3,16 @@
 
 pub use omp::demos::demos;
 pub use omp::demos::{B, b, ch, f, i, n, v3};
-pub use omp::demos::{all_iface, box_asset, box_iface, circle_asset, cone_asset, cyl_asset, geom_iface, geom_sub, geom_union, line_asset, near_iface, plane_iface, point_iface, poly_asset, rect_asset, shell_asset, solid_box_asset, sphere_asset};
-pub use omp::fe::{self, Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape, tet_volume};
-pub use omp::geom::{BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec};
+pub use omp::demos::{
+    all_iface, box_asset, box_iface, circle_asset, cone_asset, cyl_asset, geom_iface, geom_sub, geom_union, line_asset,
+    near_iface, plane_iface, point_iface, poly_asset, rect_asset, shell_asset, solid_box_asset, sphere_asset,
+};
+pub use omp::fe::{
+    self, Area, BoolOp, ElemShape, FePart, Feature, MeshParams, PartDim, Plane, Selector, Shape, tet_volume,
+};
+pub use omp::geom::{
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec,
+};
 pub use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
 pub use omp::run::{CaseResult, run_case};
 pub use std::sync::atomic::AtomicBool;
@@ -113,7 +120,12 @@ pub fn all_area(name: &str) -> Area {
 pub fn solid_box(lo: [f64; 3], hi: [f64; 3], areas: Vec<Area>) -> FePart {
     let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    FePart { dim: PartDim::Solid, features: vec![union(Shape::Box { center, size, rot: [0.0; 3] })], plane: Plane::default(), areas }
+    FePart {
+        dim: PartDim::Solid,
+        features: vec![union(Shape::Box { center, size, rot: [0.0; 3] })],
+        plane: Plane::default(),
+        areas,
+    }
 }
 pub fn line(pts: Vec<[f64; 3]>, mut areas: Vec<Area>) -> FePart {
     let (a, z) = (pts[0], pts[pts.len() - 1]);
@@ -208,10 +220,25 @@ pub fn static_study(p: &mut Project) {
 /// "end B": an FE line part of `element` with a square w × w section.
 pub fn beam_cantilever(element: &str, l: f64, w: f64, e: f64, p: f64, h: f64) -> Project {
     let mut bld = B::new("cantilever", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(element)), ("wy", n(w)), ("wz", n(w)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("wy", n(w)),
+            ("wz", n(w)),
+            ("E", n(e)),
+            ("nu", n(0.0)),
+            ("rho", n(1000.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_geom_mesh(bm, line_asset(vec![[0.0; 3], [l, 0.0, 0.0]], vec![], h), ElemShape::Seg2, h, h, 1.3);
     bld.fix(bm, "end A", 100.0, 100.0);
-    let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let fz =
+        bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(fz, "to", bm, "end B");
     let mut p = bld.p;
     static_study(&mut p);
@@ -238,7 +265,22 @@ pub fn bst_plate_stiffness(nu: f64) -> f64 {
 
 /// Adds a BST thin shell part "Plate" (h = `BST_H`, E = `BST_E`, no gravity) of element size `size`.
 pub fn bst_shell(bld: &mut B, nu: f64, size: f64) -> u32 {
-    bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch("BST thin shell (triangle)")), ("size", n(size)), ("min_size", n(size)), ("t", n(BST_H)), ("E", n(BST_E)), ("nu", n(nu)), ("rho", n(7800.0)), ("gravity", b(false))])
+    bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("BST thin shell (triangle)")),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("t", n(BST_H)),
+            ("E", n(BST_E)),
+            ("nu", n(nu)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    )
 }
 
 /// Square BST plate a × a (element size 0.02 m, ν = 0.3) under the pressure q, one fixed support on all four edges
@@ -256,8 +298,15 @@ pub fn bst_square_plate(a: f64, q: f64, clamped: bool) -> CaseResult {
         ],
         surface_only: true,
     };
-    bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * a, 0.5 * a], size: [a, a], angle: 0.0 })], vec![edges, all_area("surface")]));
-    let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(clamped || !c.starts_with("cr")))).collect();
+    bld.set_fe(
+        sh,
+        shell(
+            vec![union(Shape::Rect { center: [0.5 * a, 0.5 * a], size: [a, a], angle: 0.0 })],
+            vec![edges, all_area("surface")],
+        ),
+    );
+    let prm: Vec<(&str, Value)> =
+        ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(clamped || !c.starts_with("cr")))).collect();
     let s = bld.add("fixed_support", "Support", 100.0, 100.0, &prm);
     bld.con(s, "to", sh, "edges");
     let pr = bld.add("pressure", "Load", 500.0, 100.0, &[("p", n(q)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
@@ -294,7 +343,13 @@ pub fn set_drive_enable(p: &mut Project, comp: &str, t_on: f64) {
 pub fn self_heating_heater(alpha: f64, r_th: f64) -> Project {
     let mut b = B::new("heater", "");
     let v = b.add("el_vsource", "V1", 0.0, 0.0, &[("dc", n(24.0))]);
-    let h = b.add("el_resistor", "H1", 200.0, 0.0, &[("r", n(4.8)), ("thermal", Value::Bool(true)), ("c_th", n(60.0)), ("r_th", n(r_th)), ("alpha_r", n(alpha))]);
+    let h = b.add(
+        "el_resistor",
+        "H1",
+        200.0,
+        0.0,
+        &[("r", n(4.8)), ("thermal", Value::Bool(true)), ("c_th", n(60.0)), ("r_th", n(r_th)), ("alpha_r", n(alpha))],
+    );
     let g = b.add("el_ground", "GND", 100.0, 100.0, &[]);
     b.con(v, "p", h, "p");
     b.con(h, "n", g, "p");
@@ -325,7 +380,15 @@ pub fn pid_shaft_plant(j: f64, b_drag: f64, sp: f64, kp: f64, ki: f64, lim: f64)
         "Cruise",
         100.0,
         -150.0,
-        &[("meas", pid_text("Wheel | speed")), ("sp", f(FnSpec::Const { v: sp })), ("target", pid_text("Drive | torque")), ("kp", n(kp)), ("ki", n(ki)), ("u_min", n(-lim)), ("u_max", n(lim))],
+        &[
+            ("meas", pid_text("Wheel | speed")),
+            ("sp", f(FnSpec::Const { v: sp })),
+            ("target", pid_text("Drive | torque")),
+            ("kp", n(kp)),
+            ("ki", n(ki)),
+            ("u_min", n(-lim)),
+            ("u_max", n(lim)),
+        ],
     );
     b.con(tq, "out", sh, "shaft");
     b.con(drag, "A", sh, "shaft");
@@ -346,7 +409,13 @@ pub fn pid_fan_plant(q: f64, h_max: f64) -> Project {
     let (ta, sp) = (293.15, 313.15);
     let mut b = B::new("PID fan cooling", "");
     let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(500.0)), ("T0", n(ta))]);
-    let cv = b.add("th_convection", "Fan", 150.0, 0.0, &[("h", n(10.0)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))]);
+    let cv = b.add(
+        "th_convection",
+        "Fan",
+        150.0,
+        0.0,
+        &[("h", n(10.0)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))],
+    );
     let src = b.add("th_heat_source", "Load", -150.0, 0.0, &[("P", f(FnSpec::Const { v: q }))]);
     b.add(
         "ctl_pid",
@@ -405,7 +474,13 @@ pub mod pid_cutoff {
     pub fn plant_a(c: &Cfg) -> Project {
         let mut b = B::new("PID cut-off: fan cooling", "");
         let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(C)), ("T0", n(c.t0))]);
-        let cv = b.add("th_convection", "Fan", 150.0, 0.0, &[("h", n(U_MIN)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: TF }))]);
+        let cv = b.add(
+            "th_convection",
+            "Fan",
+            150.0,
+            0.0,
+            &[("h", n(U_MIN)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: TF }))],
+        );
         let src = b.add("th_heat_source", "Load", -150.0, 0.0, &[("P", f(FnSpec::Const { v: Q }))]);
         let mut pa: Vec<(&str, Value)> = vec![
             ("meas", Value::Text("Mass | temperature".into())),
@@ -418,7 +493,13 @@ pub mod pid_cutoff {
             ("u_max", n(100.0)),
         ];
         if c.cut {
-            pa.extend([("below_min", ch("Switch off")), ("off_margin", n(c.m_off)), ("on_margin", n(0.0)), ("min_off", n(c.min_off)), ("min_on", n(c.min_on))]);
+            pa.extend([
+                ("below_min", ch("Switch off")),
+                ("off_margin", n(c.m_off)),
+                ("on_margin", n(0.0)),
+                ("min_off", n(c.min_off)),
+                ("min_on", n(c.min_on)),
+            ]);
         }
         b.add("ctl_pid", "FanPID", -150.0, -120.0, &pa);
         b.con(cv, "surface", m, "node");
@@ -474,9 +555,21 @@ pub mod gas_nozzle {
     /// Air supply (P0, T0) → nozzle (throat AT, exit `ae`) → ambient PB.
     pub fn model(ae: f64) -> Project {
         let mut b = B::new("nozzle", "");
-        let src = b.add("gas_ambient", "Supply", 80.0, 100.0, &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))]);
+        let src = b.add(
+            "gas_ambient",
+            "Supply",
+            80.0,
+            100.0,
+            &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))],
+        );
         let noz = b.add("gas_nozzle", "Nozzle", 260.0, 100.0, &[("a_t", n(AT)), ("a_e", n(ae)), ("cd", n(CD))]);
-        let amb = b.add("gas_ambient", "Ambient", 440.0, 100.0, &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))]);
+        let amb = b.add(
+            "gas_ambient",
+            "Ambient",
+            440.0,
+            100.0,
+            &[("p", f(FnSpec::Const { v: PB })), ("T", f(FnSpec::Const { v: T0 }))],
+        );
         b.con(src, "node", noz, "in");
         b.con(noz, "out", amb, "node");
         let s = &mut b.p.study;
@@ -518,7 +611,13 @@ pub mod rolling_sphere {
 
     pub fn model(method: ContactMethod) -> Project {
         let mut bld = B::new("rolling_resistance", "");
-        let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(MU_R))]);
+        let fl = bld.add(
+            "floor",
+            "Floor",
+            0.0,
+            0.0,
+            &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(MU_R))],
+        );
         bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
         let ball = bld.add(
             "body",
@@ -564,7 +663,12 @@ pub mod rolling_sphere {
         let s = *x.last().unwrap() - x[0];
         assert!(rel(s, s_exact) < 0.03, "{method:?}: stopping distance {s} m vs 7·R·v0²/(10·μ_r·g) = {s_exact}");
         let v_end = vx.last().unwrap().abs();
-        assert!(v_end < 0.01, "{method:?}: the sphere still moves at {v_end} m/s after {} s (stops at {:.2} s)", r.time.last().unwrap(), V0 / a_exact);
+        assert!(
+            v_end < 0.01,
+            "{method:?}: the sphere still moves at {v_end} m/s after {} s (stops at {:.2} s)",
+            r.time.last().unwrap(),
+            V0 / a_exact
+        );
     }
 }
 
@@ -603,7 +707,14 @@ pub mod block_drop {
                 ],
             );
             let el_shape = fe::elem_info(element).map(|e| e.shape).unwrap_or(ElemShape::Tet4);
-            bld.set_geom_mesh(blk, solid_box_asset([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_iface("all")], 0.03), el_shape, 0.03, 0.03, 1.3);
+            bld.set_geom_mesh(
+                blk,
+                solid_box_asset([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_iface("all")], 0.03),
+                el_shape,
+                0.03,
+                0.03,
+                1.3,
+            );
             let mut p = bld.p;
             p.study.kind = StudyKind::Transient;
             // Sample at 500 Hz (out_dt = 2e-3) and average rest force over 0.8..1.0 s (10 full cycles of
@@ -613,7 +724,11 @@ pub mod block_drop {
             p.study.out_dt = 4e-4;
             let r = run(&p, 0);
             let what = format!("{physics}, {element}");
-            let (uz, umax, fz) = (channel(&r, "Block", "part mean displacement z"), channel(&r, "Block", "part max displacement |u|"), channel(&r, "Floor", "contact force z"));
+            let (uz, umax, fz) = (
+                channel(&r, "Block", "part mean displacement z"),
+                channel(&r, "Block", "part max displacement |u|"),
+                channel(&r, "Floor", "contact force z"),
+            );
             if uz.iter().chain(&umax).chain(&fz).any(|v| !v.is_finite()) {
                 fails.push(format!("{what}: results are not finite"));
                 continue;
@@ -622,7 +737,9 @@ pub mod block_drop {
             let from = r.time.iter().position(|t| *t >= 0.6 - 1e-9).expect("time");
             let rest = -fz[from..].iter().sum::<f64>() / (fz.len() - from) as f64;
             let down = -uz[uz.len() - 1];
-            println!("{what}: highest mean displacement {rise:.2e} m, largest nodal displacement {reach:.4} m, rest force {rest:.3} N (weight {weight:.3} N), came down {down:.4} m");
+            println!(
+                "{what}: highest mean displacement {rise:.2e} m, largest nodal displacement {reach:.4} m, rest force {rest:.3} N (weight {weight:.3} N), came down {down:.4} m"
+            );
             if rise > 1e-4 {
                 fails.push(format!("{what}: the block rises {rise:.4} m above its start height (energy gain)"));
             }
@@ -644,7 +761,10 @@ pub mod block_drop {
 
 /// All model check issues of `p` as text, prefixed with "ERROR " or "warning ".
 pub fn validation_texts(p: &Project) -> Vec<String> {
-    omp::validate::validate(p).iter().map(|i| format!("{}{}", if i.error { "ERROR " } else { "warning " }, i.text(p))).collect()
+    omp::validate::validate(p)
+        .iter()
+        .map(|i| format!("{}{}", if i.error { "ERROR " } else { "warning " }, i.text(p)))
+        .collect()
 }
 
 // ---- 2D axisymmetric / 3D finite-volume rocket nozzle helpers ----
@@ -659,7 +779,15 @@ pub const NOZZLE_CHAMBER_X: &str = "H2O:0.5375, OH:0.0557, H:0.0489, O:0.0071, H
 /// from the quasi-1D frozen solution; otherwise chamber and nozzle start from 1 atm N2 at 300 K and the propellant is
 /// ramped up over 0.5 ms. The back pressure is case 1 ("Altitude 30 km"); run it with `run(&p, 1)`. The finite-rate
 /// steady profile of the quasi-1D analysis is switched off (it is not what these tests check).
-pub fn nozzle_fv(model: &str, chem: &str, steady_start: bool, pb: f64, t_end: f64, out_dt: f64, grid: (i64, i64, i64)) -> Project {
+pub fn nozzle_fv(
+    model: &str,
+    chem: &str,
+    steady_start: bool,
+    pb: f64,
+    t_end: f64,
+    out_dt: f64,
+    grid: (i64, i64, i64),
+) -> Project {
     use omp::gas::nozzle::{INIT_REST, INIT_STEADY};
     let mut p = demo_id("rocket_nozzle");
     for c in p.components.iter_mut() {
@@ -670,7 +798,8 @@ pub fn nozzle_fv(model: &str, chem: &str, steady_start: bool, pb: f64, t_end: f6
                 c.params.insert("x".into(), Value::Text(NOZZLE_CHAMBER_X.into()));
                 c.params.insert("fuel_flow".into(), Value::Func(FnSpec::Const { v: 5.824 }));
             } else {
-                c.params.insert("fuel_flow".into(), Value::Func(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 5e-4, y1: 5.824 }));
+                c.params
+                    .insert("fuel_flow".into(), Value::Func(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 5e-4, y1: 5.824 }));
             }
         }
         if c.kind == "gas_rocket_nozzle" {
@@ -698,7 +827,11 @@ pub fn set_attr(p: &mut Project, kind: &str, key: &str, v: Value) {
 
 /// Scalar metric `comp` / `name` of a run.
 pub fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {comp} / {name} missing"))
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .map(|m| m.2)
+        .unwrap_or_else(|| panic!("metric {comp} / {name} missing"))
 }
 
 // ---- optional dependencies: skip visibly, or fail when a switch demands them ----
@@ -789,7 +922,9 @@ pub fn evaluate_lbm_gate(
     let want_device = want_gpu || parse_env_flag(require_device_env);
     if !have_helper {
         if want_lbm || want_device {
-            return LbmGateDecision::Fail("the omp-lbm CFD helper was not found, but OMP_REQUIRE_LBM / OMP_REQUIRE_DEVICE is set".into());
+            return LbmGateDecision::Fail(
+                "the omp-lbm CFD helper was not found, but OMP_REQUIRE_LBM / OMP_REQUIRE_DEVICE is set".into(),
+            );
         }
         return LbmGateDecision::Skip("no omp-lbm helper (set OMP_REQUIRE_LBM=1 to fail instead of skip)".into());
     }
@@ -800,18 +935,24 @@ pub fn evaluate_lbm_gate(
             if want_lbm || want_device {
                 return LbmGateDecision::Fail(format!("the omp-lbm helper failed to list compute devices: {e}"));
             }
-            return LbmGateDecision::Skip(format!("omp-lbm failed to list compute devices: {e} (set OMP_REQUIRE_LBM=1 to fail instead of skip)"));
+            return LbmGateDecision::Skip(format!(
+                "omp-lbm failed to list compute devices: {e} (set OMP_REQUIRE_LBM=1 to fail instead of skip)"
+            ));
         }
     };
     if devs.is_empty() {
         if want_device {
             return LbmGateDecision::Fail("omp-lbm reports no compute device, but OMP_REQUIRE_DEVICE is set".into());
         }
-        return LbmGateDecision::Skip("no compute device for omp-lbm (set OMP_REQUIRE_DEVICE=1 to fail instead of skip)".into());
+        return LbmGateDecision::Skip(
+            "no compute device for omp-lbm (set OMP_REQUIRE_DEVICE=1 to fail instead of skip)".into(),
+        );
     }
     let have_gpu = devs.iter().any(|d| d.2);
     if want_gpu && !have_gpu {
-        return LbmGateDecision::Fail(format!("omp-lbm reports only software compute devices ({devs:?}), but OMP_REQUIRE_DEVICE=gpu is set"));
+        return LbmGateDecision::Fail(format!(
+            "omp-lbm reports only software compute devices ({devs:?}), but OMP_REQUIRE_DEVICE=gpu is set"
+        ));
     }
     LbmGateDecision::Run
 }
@@ -826,11 +967,7 @@ pub fn evaluate_lbm_gate(
 /// - `OMP_REQUIRE_DEVICE=gpu`: as above, and a software-only device (no real GPU) fails as well.
 pub fn require_lbm() -> bool {
     let have_helper = omp::cfd::helper::locate_lbm().is_some();
-    let dev_res = if have_helper {
-        omp::cfd::helper::devices()
-    } else {
-        Ok(Vec::new())
-    };
+    let dev_res = if have_helper { omp::cfd::helper::devices() } else { Ok(Vec::new()) };
     let req_lbm = std::env::var("OMP_REQUIRE_LBM").ok();
     let req_dev = std::env::var("OMP_REQUIRE_DEVICE").ok();
     let decision = match &dev_res {
@@ -861,7 +998,11 @@ pub fn energy_efficiency_violation(r: &CaseResult) -> Option<String> {
             return false;
         }
         let n = name.to_lowercase();
-        if n.contains("inefficiency") || n.contains("radiation efficiency") || n.contains("volumetric efficiency") || n.contains("stroke efficiency") {
+        if n.contains("inefficiency")
+            || n.contains("radiation efficiency")
+            || n.contains("volumetric efficiency")
+            || n.contains("stroke efficiency")
+        {
             return false;
         }
         n.contains("efficiency") || n.contains("eff_pct")
@@ -874,7 +1015,10 @@ pub fn energy_efficiency_violation(r: &CaseResult) -> Option<String> {
         let scale = if ch.unit.trim() == "%" { 0.01 } else { 1.0 };
         for &v in series {
             if v.is_finite() && !range.contains(&(v * scale)) {
-                return Some(format!("channel '{} | {}' [{}] = {v:.6} outside [-1e-3, 1.001] after scaling", ch.comp, ch.name, ch.unit));
+                return Some(format!(
+                    "channel '{} | {}' [{}] = {v:.6} outside [-1e-3, 1.001] after scaling",
+                    ch.comp, ch.name, ch.unit
+                ));
             }
         }
     }
@@ -894,18 +1038,39 @@ pub fn energy_efficiency_violation(r: &CaseResult) -> Option<String> {
 pub fn assert_run_finite(label: &str, r: &CaseResult) {
     assert!(r.time.iter().all(|t| t.is_finite()), "{label}: non-finite time sample");
     for (ch, series) in r.channels.iter().zip(&r.data) {
-        assert!(series.iter().all(|v| v.is_finite()), "{label}: non-finite value in channel '{} | {}'", ch.comp, ch.name);
+        assert!(
+            series.iter().all(|v| v.is_finite()),
+            "{label}: non-finite value in channel '{} | {}'",
+            ch.comp,
+            ch.name
+        );
     }
     for (comp, name, val, _) in &r.metrics {
         assert!(val.is_finite(), "{label}: non-finite metric '{comp} | {name}' = {val}");
     }
     for cv in &r.curves {
-        assert!(cv.x.iter().chain(&cv.y).all(|v| v.is_finite()), "{label}: non-finite curve '{} | {}'", cv.comp, cv.name);
+        assert!(
+            cv.x.iter().chain(&cv.y).all(|v| v.is_finite()),
+            "{label}: non-finite curve '{} | {}'",
+            cv.comp,
+            cv.name
+        );
     }
     for sp in &r.spectra {
-        assert!(sp.freq.iter().chain(&sp.data).all(|v| v.is_finite()), "{label}: non-finite spectrum '{} | {}'", sp.comp, sp.name);
+        assert!(
+            sp.freq.iter().chain(&sp.data).all(|v| v.is_finite()),
+            "{label}: non-finite spectrum '{} | {}'",
+            sp.comp,
+            sp.name
+        );
     }
     for (k, m) in r.modes.iter().enumerate() {
-        assert!(m.freq.is_finite() && m.damping.is_finite(), "{label}: non-finite mode {}: freq = {}, damping = {}", k + 1, m.freq, m.damping);
+        assert!(
+            m.freq.is_finite() && m.damping.is_finite(),
+            "{label}: non-finite mode {}: freq = {}, damping = {}",
+            k + 1,
+            m.freq,
+            m.damping
+        );
     }
 }

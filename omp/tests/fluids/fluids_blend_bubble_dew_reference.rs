@@ -43,8 +43,16 @@ fn blend_bubble_and_dew_points_match_coolprop() {
         }
     }
     // (blend, T_c [K], p_c [Pa]) of CoolProp
-    for (id, tc, pc) in [("R454B", 351.4302134113888, 5304109.387130548), ("R454C", 360.79335993192433, 4370459.634067418), ("R513A", 368.5606762141028, 3655094.0091395746), ("R515B", 381.77928205812566, 3589421.5235046484)] {
+    for (id, tc, pc) in [
+        ("R454B", 351.4302134113888, 5304109.387130548),
+        ("R454C", 360.79335993192433, 4370459.634067418),
+        ("R513A", 368.5606762141028, 3655094.0091395746),
+        ("R515B", 381.77928205812566, 3589421.5235046484),
+    ] {
         let (t, p, _) = blend(id).unwrap().crit.unwrap();
-        assert!((t - tc).abs() < 0.2 && (p / pc - 1.0).abs() < 2e-3, "{id}: critical point estimate {t} K {p} Pa vs {tc} K {pc} Pa");
+        assert!(
+            (t - tc).abs() < 0.2 && (p / pc - 1.0).abs() < 2e-3,
+            "{id}: critical point estimate {t} K {p} Pa vs {tc} K {pc} Pa"
+        );
     }
 }

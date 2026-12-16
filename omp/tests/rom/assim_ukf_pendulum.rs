@@ -72,9 +72,12 @@ fn rms_theta(f: &mut dyn Filter, xs: &[[f64; 2]], ys: &[[f64; 2]]) -> f64 {
 #[test]
 fn ukf_tracks_nonlinear_pendulum() {
     let (xs, ys) = truth();
-    let mut ukf = Ukf::new(Box::new(pendulum()), vec![1.2, 0.5], DMat::diag(&[0.2, 0.5]), UkfOptions::default()).unwrap();
+    let mut ukf =
+        Ukf::new(Box::new(pendulum()), vec![1.2, 0.5], DMat::diag(&[0.2, 0.5]), UkfOptions::default()).unwrap();
     let e = rms_theta(&mut ukf, &xs, &ys);
-    println!("UKF pendulum: RMS theta error over the second half {e:.4} rad (initial error 0.3 rad, measurement noise 0.05)");
+    println!(
+        "UKF pendulum: RMS theta error over the second half {e:.4} rad (initial error 0.3 rad, measurement noise 0.05)"
+    );
     assert!(e < 0.03);
     assert!(ukf.std()[0] < 0.05, "posterior std of theta {}", ukf.std()[0]);
 }

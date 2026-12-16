@@ -13,12 +13,7 @@ fn ffi_cancel_arc_outlives_caller_and_clears_cleanly() {
     let mut sim = Sim::new(false).expect("create SMC Sim");
     sim.set_gravity([0.0, 0.0, -9.81]);
     let body = sim
-        .body_add(&BodySpec {
-            shape: 1,
-            dims: [0.1, 0.1, 0.1],
-            pos: [0.0, 0.0, 1.0],
-            ..BodySpec::default()
-        })
+        .body_add(&BodySpec { shape: 1, dims: [0.1, 0.1, 0.1], pos: [0.0, 0.0, 1.0], ..BodySpec::default() })
         .expect("add rigid sphere");
 
     // Attach an Arc<AtomicBool> and drop the caller's clone while Sim keeps ownership.
@@ -50,9 +45,11 @@ fn batched_body_getter_and_num_contacts_parity() {
     // 1. Separated bodies: zero contacts both via num_contacts() and contacts().
     {
         let mut bld = B::new("separated bodies", "");
-        let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.4)), ("restitution", n(0.1)), ("young", n(1e7))]);
+        let fl =
+            bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.4)), ("restitution", n(0.1)), ("young", n(1e7))]);
         bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [10.0, 10.0, 0.2], [0.0; 3]));
-        let ball = bld.add("body", "Ball", 200.0, 0.0, &[("pos", v3(0.0, 0.0, 1.0)), ("collide", b(true)), ("young", n(1e7))]);
+        let ball =
+            bld.add("body", "Ball", 200.0, 0.0, &[("pos", v3(0.0, 0.0, 1.0)), ("collide", b(true)), ("young", n(1e7))]);
         bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.1));
         let mut p = bld.p;
         p.study.gravity = [0.0, 0.0, -9.81];
@@ -67,12 +64,14 @@ fn batched_body_getter_and_num_contacts_parity() {
     let mut bld = B::new("batched getter and contacts", "");
     let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.4)), ("restitution", n(0.1)), ("young", n(1e7))]);
     bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [10.0, 10.0, 0.2], [0.0; 3]));
-    for (name, pos) in [
-        ("BallA", [-1.0, 0.0, 0.098]),
-        ("BallB", [1.0, 0.0, 0.098]),
-        ("BallAir", [0.0, 0.0, 1.0]),
-    ] {
-        let id = bld.add("body", name, 200.0, 0.0, &[("pos", v3(pos[0], pos[1], pos[2])), ("collide", b(true)), ("young", n(1e7))]);
+    for (name, pos) in [("BallA", [-1.0, 0.0, 0.098]), ("BallB", [1.0, 0.0, 0.098]), ("BallAir", [0.0, 0.0, 1.0])] {
+        let id = bld.add(
+            "body",
+            name,
+            200.0,
+            0.0,
+            &[("pos", v3(pos[0], pos[1], pos[2])), ("collide", b(true)), ("young", n(1e7))],
+        );
         bld.set_geom(id, sphere_asset(name, [0.0; 3], 0.1));
     }
     let mut p = bld.p;
@@ -181,12 +180,7 @@ fn coupled_control_gas_and_switching_circuit_stepping_parity() {
         assert!(r.time.iter().all(|t| t.is_finite()), "{id} has non-finite time samples");
         for (ch, vals) in r.channels.iter().zip(&r.data) {
             assert_eq!(vals.len(), r.time.len(), "{id}: {}:{} length mismatch", ch.comp, ch.name);
-            assert!(
-                vals.iter().all(|v| v.is_finite()),
-                "{id}: {}:{} contains non-finite values",
-                ch.comp,
-                ch.name
-            );
+            assert!(vals.iter().all(|v| v.is_finite()), "{id}: {}:{} contains non-finite values", ch.comp, ch.name);
         }
         let audit = r.audit.as_ref().unwrap_or_else(|| panic!("{id}: missing PhysicsAudit"));
         assert_eq!(
@@ -230,10 +224,7 @@ fn empty_frequency_sweep_and_unknown_param_fail_gracefully() {
     let p_bad = bld.p;
 
     let err = assemble(&p_bad, 0).err().expect("unknown case param must fail assembly");
-    assert!(
-        err.contains("nonexistent_case_param"),
-        "expected error naming unknown param, got: {err}"
-    );
+    assert!(err.contains("nonexistent_case_param"), "expected error naming unknown param, got: {err}");
     let res = run_case(&p_bad, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(res.error.is_some(), "run_case with unknown case param must return an error");
 

@@ -28,25 +28,52 @@ fn saturation_and_flash_limits_of_the_pure_fluids() {
         assert!(e.contains("below the triple point"), "{id}: {e}");
         assert!(f.sat_t(f64::NAN).is_err(), "{id}: NaN temperature");
         let tp = f.sat_t(f.t_triple).unwrap();
-        assert!(tp.p > 0.0 && tp.p < 0.1 * f.pc && tp.rho_l > f.rhoc && tp.rho_v < f.rhoc, "{id}: triple point p {} ρ_l {} ρ_v {}", tp.p, tp.rho_l, tp.rho_v);
+        assert!(
+            tp.p > 0.0 && tp.p < 0.1 * f.pc && tp.rho_l > f.rhoc && tp.rho_v < f.rhoc,
+            "{id}: triple point p {} ρ_l {} ρ_v {}",
+            tp.p,
+            tp.rho_l,
+            tp.rho_v
+        );
         let cp = f.sat_t(f.tc).unwrap();
-        assert!((cp.p / f.pc - 1.0).abs() < 1e-12 && (cp.rho_l / f.rhoc - 1.0).abs() < 1e-12 && (cp.rho_v / f.rhoc - 1.0).abs() < 1e-12, "{id}: critical point {:?}", cp);
+        assert!(
+            (cp.p / f.pc - 1.0).abs() < 1e-12
+                && (cp.rho_l / f.rhoc - 1.0).abs() < 1e-12
+                && (cp.rho_v / f.rhoc - 1.0).abs() < 1e-12,
+            "{id}: critical point {:?}",
+            cp
+        );
         let e = f.sat_t(1.001 * f.tc).unwrap_err();
         assert!(e.contains("critical temperature"), "{id}: {e}");
         // saturation pressure range
         assert!(f.sat_p(0.0).is_err() && f.sat_p(-1e5).is_err(), "{id}: non-positive pressure");
         for p in [f.pc, 2.0 * f.pc, 50.0 * f.pc] {
             let s = f.sat_p(p).unwrap();
-            assert!((s.t / f.tc - 1.0).abs() < 1e-12 && (s.p / f.pc - 1.0).abs() < 1e-12, "{id}: p = {p} Pa clamps to the critical point, got {} K {} Pa", s.t, s.p);
+            assert!(
+                (s.t / f.tc - 1.0).abs() < 1e-12 && (s.p / f.pc - 1.0).abs() < 1e-12,
+                "{id}: p = {p} Pa clamps to the critical point, got {} K {} Pa",
+                s.t,
+                s.p
+            );
         }
 
         // density: invalid states, stable root, forced branches
-        assert!(f.rho_pt(-1.0, 300.0, None).is_err() && f.rho_pt(1e5, 0.0, None).is_err() && f.rho_pt(0.0, 300.0, None).is_err(), "{id}: invalid state accepted");
+        assert!(
+            f.rho_pt(-1.0, 300.0, None).is_err()
+                && f.rho_pt(1e5, 0.0, None).is_err()
+                && f.rho_pt(0.0, 300.0, None).is_err(),
+            "{id}: invalid state accepted"
+        );
         let t = 0.8 * f.tc;
         let s = f.sat_t(t).unwrap();
         let liquid = f.rho_pt(1.5 * s.p, t, None).unwrap();
         let vapor = f.rho_pt(0.5 * s.p, t, None).unwrap();
-        assert!(liquid > s.rho_l && vapor < s.rho_v, "{id}: stable roots {liquid} / {vapor} vs saturated {} / {}", s.rho_l, s.rho_v);
+        assert!(
+            liquid > s.rho_l && vapor < s.rho_v,
+            "{id}: stable roots {liquid} / {vapor} vs saturated {} / {}",
+            s.rho_l,
+            s.rho_v
+        );
         let rv = f.rho_pt(1.5 * s.p, t, Some(false)).unwrap();
         let rl = f.rho_pt(0.5 * s.p, t, Some(true)).unwrap();
         assert!((rv / s.rho_v - 1.0).abs() < 1e-9, "{id}: forced vapor above p_sat {rv} vs ρ_v,sat {}", s.rho_v);
@@ -81,6 +108,9 @@ fn incompressible_liquids_refuse_states_outside_their_correlations() {
         assert!(l.t_ph(2e5, 1.0e9).is_err(), "{name}: an enthalpy far above the range gives a temperature error");
     }
     // concentration range of the solutions
-    assert!(Liquid::new("MEG", 0.8).is_err() && Liquid::new("MPG", -0.1).is_err(), "mass fraction outside the correlation range");
+    assert!(
+        Liquid::new("MEG", 0.8).is_err() && Liquid::new("MPG", -0.1).is_err(),
+        "mass fraction outside the correlation range"
+    );
     assert!(Liquid::new("unobtainium", 0.3).is_err(), "unknown liquid");
 }

@@ -17,7 +17,10 @@ fn expect(what: &str, p: &Project, error: bool, needle: &str) {
         issues.iter().any(|i| i.error == error && i.msg.contains(needle)),
         "{what}: expected {} containing '{needle}', got {:#?}",
         if error { "an error" } else { "a warning" },
-        issues.iter().map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg)).collect::<Vec<_>>()
+        issues
+            .iter()
+            .map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -29,7 +32,12 @@ fn with(kind: &str, study: StudyKind, params: &[(&str, Value)]) -> B {
 }
 
 fn one_state_rom() -> String {
-    let mut sys = ReducedSystem::linear("lag", DMat::from_rows(&[vec![-1.0]]).unwrap(), DMat::from_rows(&[vec![1.0]]).unwrap(), TimeMode::Continuous { max_step: 0.0 });
+    let mut sys = ReducedSystem::linear(
+        "lag",
+        DMat::from_rows(&[vec![-1.0]]).unwrap(),
+        DMat::from_rows(&[vec![1.0]]).unwrap(),
+        TimeMode::Continuous { max_step: 0.0 },
+    );
     sys.outputs.names = vec!["heat flow".into()];
     sys.outputs.units = vec!["W".into()];
     sys.input_units = vec!["K".into()];
@@ -51,12 +59,27 @@ fn pipe_line(params: &[(&str, Value)]) -> Project {
 #[test]
 fn solid_toolkit_misuse() {
     // wrong study kind
-    expect("solid_elastic_2d in a Transient study", &with("solid_elastic_2d", StudyKind::Transient, &[]).p, true, "needs a Static or Modal study");
-    expect("solid_crack_2d in a Modal study", &with("solid_crack_2d", StudyKind::Modal, &[]).p, true, "needs a Static study");
+    expect(
+        "solid_elastic_2d in a Transient study",
+        &with("solid_elastic_2d", StudyKind::Transient, &[]).p,
+        true,
+        "needs a Static or Modal study",
+    );
+    expect(
+        "solid_crack_2d in a Modal study",
+        &with("solid_crack_2d", StudyKind::Modal, &[]).p,
+        true,
+        "needs a Static study",
+    );
     // mixed with a component of another kind
     let mut b = with("solid_elastic_2d", StudyKind::Static, &[]);
     b.add("body", "Body", 200.0, 0.0, &[]);
-    expect("solid_elastic_2d next to a body", &b.p, true, "must either run standalone or have all other model components wired");
+    expect(
+        "solid_elastic_2d next to a body",
+        &b.p,
+        true,
+        "must either run standalone or have all other model components wired",
+    );
 }
 
 #[test]
@@ -69,10 +92,20 @@ fn vibroacoustic_cavity_misuse() {
 
 #[test]
 fn twofluid_flow_misuse() {
-    expect("two-phase flow in a Static study", &with("fvm_twofluid_2d", StudyKind::Static, &[]).p, true, "needs a Transient study");
+    expect(
+        "two-phase flow in a Static study",
+        &with("fvm_twofluid_2d", StudyKind::Static, &[]).p,
+        true,
+        "needs a Transient study",
+    );
     let mut b = with("fvm_twofluid_2d", StudyKind::Transient, &[]);
     b.add("body", "Body", 200.0, 0.0, &[]);
-    expect("two-phase flow next to a body", &b.p, true, "must either run standalone or have all other model components wired");
+    expect(
+        "two-phase flow next to a body",
+        &b.p,
+        true,
+        "must either run standalone or have all other model components wired",
+    );
 }
 
 #[test]
@@ -86,7 +119,13 @@ fn rom_thermal_interface_count() {
     // the ROM has one temperature input: 'heat1' unwired is an error, a wired 'heat2' is reported as unused
     let rom = |wired: &[&str]| {
         let mut b = B::new("rom", "");
-        let r = b.add("rom_thermal", "ROM", 200.0, 0.0, &[("source", ch("Embedded in the model")), ("rom_data", txt(&one_state_rom()))]);
+        let r = b.add(
+            "rom_thermal",
+            "ROM",
+            200.0,
+            0.0,
+            &[("source", ch("Embedded in the model")), ("rom_data", txt(&one_state_rom()))],
+        );
         for (k, name) in wired.iter().enumerate() {
             let t = b.add("th_temperature", &format!("T{k}"), 0.0, 100.0 * k as f32, &[("T", fc(300.0))]);
             b.con(r, name, t, "node");
@@ -95,7 +134,12 @@ fn rom_thermal_interface_count() {
         b.p
     };
     expect("ROM with heat1 unwired", &rom(&[]), true, "interface heat1 is not wired");
-    expect("ROM with too many heat interfaces", &rom(&["heat1", "heat2"]), false, "interface heat2 is wired but the ROM has only 1 inputs");
+    expect(
+        "ROM with too many heat interfaces",
+        &rom(&["heat1", "heat2"]),
+        false,
+        "interface heat2 is wired but the ROM has only 1 inputs",
+    );
 }
 
 #[test]
@@ -113,7 +157,11 @@ fn rigid_couplings_report_bad_attributes_and_wiring() {
 fn pipe_user_code_hooks_report_errors() {
     // builtin:pi has omp_init (four parameters: kp, ki, u_min, u_max) but no omp_htc: without the parameters its omp_init
     // already fails (status 2), and the check reports that before it looks for the entry point
-    let wrong_entry = pipe_line(&[("htc_model", ch("User code (omp_htc)")), ("htc_module", txt("builtin:pi")), ("htc_params", txt("1, 0, -1, 1"))]);
+    let wrong_entry = pipe_line(&[
+        ("htc_model", ch("User code (omp_htc)")),
+        ("htc_module", txt("builtin:pi")),
+        ("htc_params", txt("1, 0, -1, 1")),
+    ]);
     expect("htc module without omp_htc", &wrong_entry, true, "does not export 'omp_htc'");
     let no_module = pipe_line(&[("corr", ch("User code (omp_friction)")), ("friction_module", txt(""))]);
     expect("empty friction module", &no_module, true, "no user-code module for the friction factor");

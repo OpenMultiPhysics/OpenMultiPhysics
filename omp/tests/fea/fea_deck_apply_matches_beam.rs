@@ -17,7 +17,13 @@ fn deck(l: f64, h: f64, nx: usize, ny: usize, e: &str, p: f64) -> String {
     for k in 0..=ny {
         for j in 0..=ny {
             for i in 0..=nx {
-                s.push_str(&format!("GRID,{},,{:.9},{:.9},{:.9}\n", id(i, j, k), l * i as f64 / nx as f64, h * j as f64 / ny as f64, h * k as f64 / ny as f64));
+                s.push_str(&format!(
+                    "GRID,{},,{:.9},{:.9},{:.9}\n",
+                    id(i, j, k),
+                    l * i as f64 / nx as f64,
+                    h * j as f64 / ny as f64,
+                    h * k as f64 / ny as f64
+                ));
             }
         }
     }
@@ -25,8 +31,20 @@ fn deck(l: f64, h: f64, nx: usize, ny: usize, e: &str, p: f64) -> String {
     for k in 0..ny {
         for j in 0..ny {
             for i in 0..nx {
-                let g = [id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)];
-                s.push_str(&format!("{:<8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}+E{:<6}\n", "CHEXA", eid, 1, g[0], g[1], g[2], g[3], g[4], g[5], eid));
+                let g = [
+                    id(i, j, k),
+                    id(i + 1, j, k),
+                    id(i + 1, j + 1, k),
+                    id(i, j + 1, k),
+                    id(i, j, k + 1),
+                    id(i + 1, j, k + 1),
+                    id(i + 1, j + 1, k + 1),
+                    id(i, j + 1, k + 1),
+                ];
+                s.push_str(&format!(
+                    "{:<8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}+E{:<6}\n",
+                    "CHEXA", eid, 1, g[0], g[1], g[2], g[3], g[4], g[5], eid
+                ));
                 s.push_str(&format!("{:<8}{:>8}{:>8}\n", format!("+E{eid}"), g[6], g[7]));
                 eid += 1;
             }

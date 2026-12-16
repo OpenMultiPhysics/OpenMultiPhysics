@@ -11,11 +11,20 @@ use std::sync::atomic::AtomicBool;
 
 #[test]
 fn pde_fe_component_coax_static() {
-    let d = omp::demos::demos().into_iter().find(|d| d.id == "pde_coax_electrostatics").expect("example pde_coax_electrostatics");
+    let d = omp::demos::demos()
+        .into_iter()
+        .find(|d| d.id == "pde_coax_electrostatics")
+        .expect("example pde_coax_electrostatics");
     let p = (d.build)();
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let metric = |pre: &str| r.metrics.iter().find(|m| m.0 == "Coax" && m.1.starts_with(pre)).map(|m| m.2).unwrap_or_else(|| panic!("metric {pre}"));
+    let metric = |pre: &str| {
+        r.metrics
+            .iter()
+            .find(|m| m.0 == "Coax" && m.1.starts_with(pre))
+            .map(|m| m.2)
+            .unwrap_or_else(|| panic!("metric {pre}"))
+    };
     let (ri, ro, er, e0): (f64, f64, f64, f64) = (0.45e-3, 1.47e-3, 2.25, 8.8541878128e-12);
     let c_exact = 2.0 * std::f64::consts::PI * e0 * er / (ro / ri).ln();
     let v_exact = (ro / 0.9e-3).ln() / (ro / ri).ln();

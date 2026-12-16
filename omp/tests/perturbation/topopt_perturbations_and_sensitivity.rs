@@ -59,30 +59,20 @@ use crate::{assert_all_finite, assert_audit_pass, scale_param_keys, set_comp_att
 use omp::geom::implicit::{Implicit2D, Implicit3D};
 use omp::pde::solid::PlaneKind;
 use omp::topopt::{
-    CachedStatorMotorHarness, FlowBoundaryBc, FluidChtProblem, FluidChtSolverCache,
-    GearboxHousingTopOpt, LoadCase, MmaConfig, MmaSolver, MotorHarnessOptions, MotorTopOptSpec,
-    SolidFemWorkspace, SolidSolverCache, SolidSolverOptions, TopOptPhysics, TopologySnapshot,
-    eval_compliance_unstructured, eval_fluid_cht,
+    CachedStatorMotorHarness, FlowBoundaryBc, FluidChtProblem, FluidChtSolverCache, GearboxHousingTopOpt, LoadCase,
+    MmaConfig, MmaSolver, MotorHarnessOptions, MotorTopOptSpec, SolidFemWorkspace, SolidSolverCache,
+    SolidSolverOptions, TopOptPhysics, TopologySnapshot, eval_compliance_unstructured, eval_fluid_cht,
 };
 
 /// Looks up an optional scalar metric `comp` / `name` from `r`.
 fn opt_metric(r: &CaseResult, comp: &str, name: &str) -> Option<f64> {
-    r.metrics
-        .iter()
-        .find(|m| m.0 == comp && m.1 == name)
-        .map(|m| m.2)
+    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2)
 }
 
 /// Returns the final (winning or last) [`TopologySnapshot`] stored in `r.topopt`.
 fn winning_snapshot<'a>(label: &str, r: &'a CaseResult) -> &'a TopologySnapshot {
-    let study = r
-        .topopt
-        .as_ref()
-        .unwrap_or_else(|| panic!("{label}: expected non-empty r.topopt study archive"));
-    assert!(
-        !study.candidates.is_empty(),
-        "{label}: r.topopt has no candidates"
-    );
+    let study = r.topopt.as_ref().unwrap_or_else(|| panic!("{label}: expected non-empty r.topopt study archive"));
+    assert!(!study.candidates.is_empty(), "{label}: r.topopt has no candidates");
     let cand = study
         .best_feasible_index
         .and_then(|idx| study.candidates.get(idx))
@@ -91,19 +81,8 @@ fn winning_snapshot<'a>(label: &str, r: &'a CaseResult) -> &'a TopologySnapshot 
         .unwrap_or_else(|| panic!("{label}: no candidate available in r.topopt"));
     cand.snapshot
         .as_ref()
-        .or_else(|| {
-            study
-                .candidates
-                .iter()
-                .rev()
-                .find_map(|c| c.snapshot.as_ref())
-        })
-        .or_else(|| {
-            study
-                .baseline_candidate
-                .as_ref()
-                .and_then(|c| c.snapshot.as_ref())
-        })
+        .or_else(|| study.candidates.iter().rev().find_map(|c| c.snapshot.as_ref()))
+        .or_else(|| study.baseline_candidate.as_ref().and_then(|c| c.snapshot.as_ref()))
         .unwrap_or_else(|| panic!("{label}: no TopologySnapshot found in r.topopt"))
 }
 
@@ -121,14 +100,8 @@ fn assert_viewable_topopt_2d(label: &str, r: &CaseResult) {
         snap.primary_field.iter().all(|v| v.is_finite()),
         "{label}: non-finite entry in TopologySnapshot primary_field"
     );
-    assert!(
-        !snap.contours.is_empty(),
-        "{label}: expected non-empty 2D iso-contours in TopologySnapshot"
-    );
-    assert!(
-        !r.fields.is_empty(),
-        "{label}: expected at least one 2D FieldResult"
-    );
+    assert!(!snap.contours.is_empty(), "{label}: expected non-empty 2D iso-contours in TopologySnapshot");
+    assert!(!r.fields.is_empty(), "{label}: expected at least one 2D FieldResult");
 }
 
 /// Builds a small structured 2D `Tri3` mesh on `[0, lx] x [0, ly]` (2 triangles per cell).
@@ -153,13 +126,8 @@ fn build_small_rect_tri3_mesh(nx: usize, ny: usize, lx: f64, ly: f64) -> fe::Mes
             elems.push(vec![n00, n11, n01]);
         }
     }
-    let mut mesh = fe::Mesh {
-        nodes,
-        elems,
-        shape: ElemShape::Tri3,
-        elem_region: vec![0; 2 * nx * ny],
-        ..Default::default()
-    };
+    let mut mesh =
+        fe::Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region: vec![0; 2 * nx * ny], ..Default::default() };
     mesh.finalize();
     mesh
 }
@@ -406,12 +374,7 @@ fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
     }
 
     // Case 2: Modal eigenfrequency maximization — vol_frac & r_min sensitivity.
-    for &(key, val) in &[
-        ("vol_frac", 0.35_f64),
-        ("vol_frac", 0.55),
-        ("r_min", 1.2),
-        ("r_min", 2.2),
-    ] {
+    for &(key, val) in &[("vol_frac", 0.35_f64), ("vol_frac", 0.55), ("r_min", 1.2), ("r_min", 2.2)] {
         let mut p = demo_id("topopt_bracket_stress_am");
         set_comp_attr(&mut p, comp, key, Value::Num(val));
         let r = run(&p, 2);
@@ -443,10 +406,7 @@ fn bracket_stress_am_modal_thermal_parameter_sensitivity() {
             c_fin > 0.0 && c_fin < c_init,
             "{label}: thermal compliance did not improve ({c_fin:.4e} vs init {c_init:.4e})"
         );
-        assert!(
-            tmax > 300.0,
-            "{label}: peak temperature {tmax:.2} K must exceed heat-sink boundary 300 K"
-        );
+        assert!(tmax > 300.0, "{label}: peak temperature {tmax:.2} K must exceed heat-sink boundary 300 K");
         th_comp.push(c_fin);
         th_tmax.push(tmax);
     }
@@ -486,10 +446,7 @@ fn compliant_gripper_volume_filter_and_mesh_sensitivity() {
         let u_init = metric(&r, comp, "initial_objective");
         let u_out = metric(&r, comp, "output_displacement_m");
         let vf_dil = metric(&r, comp, "dilated_volume_fraction");
-        assert!(
-            u_init > 0.0,
-            "{label}: uniform initial output displacement should be positive, got {u_init:.4e} m"
-        );
+        assert!(u_init > 0.0, "{label}: uniform initial output displacement should be positive, got {u_init:.4e} m");
         assert!(
             u_out < 0.0,
             "{label}: expected strict force inversion (u_out < 0), got {u_out:.4e} m (init {u_init:.4e} m)"
@@ -574,14 +531,8 @@ fn coldplate_cht_reynolds_weight_volfrac_and_implicit_sensitivity() {
         assert_audit_pass(&label, &p, &r);
         let mass_imb = metric(&r, comp, "mass_imbalance_rel");
         let energy_imb = metric(&r, comp, "energy_imbalance_rel");
-        assert!(
-            mass_imb < 1e-6,
-            "{label}: relative mass imbalance {mass_imb:.3e} >= 1e-6"
-        );
-        assert!(
-            energy_imb < 1e-6,
-            "{label}: relative energy imbalance {energy_imb:.3e} >= 1e-6"
-        );
+        assert!(mass_imb < 1e-6, "{label}: relative mass imbalance {mass_imb:.3e} >= 1e-6");
+        assert!(energy_imb < 1e-6, "{label}: relative energy imbalance {energy_imb:.3e} >= 1e-6");
     }
 
     // Case 1: 90-deg Pipe Bend — larger fluid fraction strictly lowers viscous power dissipation.
@@ -593,10 +544,7 @@ fn coldplate_cht_reynolds_weight_volfrac_and_implicit_sensitivity() {
         let label = format!("pipe_bend/vf_{vf:.2}");
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
-        assert!(
-            metric(&r, comp, "mass_imbalance_rel") < 1e-6,
-            "{label}: mass imbalance exceeded 1e-6"
-        );
+        assert!(metric(&r, comp, "mass_imbalance_rel") < 1e-6, "{label}: mass imbalance exceeded 1e-6");
         bend_phi.push(metric(&r, comp, "power_dissipation_w"));
     }
     assert!(
@@ -608,12 +556,7 @@ fn coldplate_cht_reynolds_weight_volfrac_and_implicit_sensitivity() {
 
     // Non-default problem variant: Mode A Implicit Channel CHT (MMV).
     let mut p_imp = demo_id("topopt_coldplate_cht");
-    set_comp_attr(
-        &mut p_imp,
-        comp,
-        "problem",
-        Value::Choice("Implicit Channel CHT (MMV)".into()),
-    );
+    set_comp_attr(&mut p_imp, comp, "problem", Value::Choice("Implicit Channel CHT (MMV)".into()));
     set_comp_attr(&mut p_imp, comp, "nx", Value::Int(16));
     set_comp_attr(&mut p_imp, comp, "ny", Value::Int(10));
     set_comp_attr(&mut p_imp, comp, "max_iter", Value::Int(10));
@@ -658,10 +601,7 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
             "{label}: lossless passivity violated (|S11|^2 + |S21|^2 = {:.6} > 1.001)",
             s11 + s21
         );
-        assert!(
-            s21 > s21_init,
-            "{label}: passband transmission did not improve ({s21:.4} vs init {s21_init:.4})"
-        );
+        assert!(s21 > s21_init, "{label}: passband transmission did not improve ({s21:.4} vs init {s21_init:.4})");
     }
 
     {
@@ -681,10 +621,7 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
             "{label}: lossless passivity violated (|S11|^2 + |S21|^2 = {:.6} > 1.001)",
             s11 + s21
         );
-        assert!(
-            s21 > s21_init,
-            "{label}: passband transmission did not improve ({s21:.4} vs init {s21_init:.4})"
-        );
+        assert!(s21 > s21_init, "{label}: passband transmission did not improve ({s21:.4} vs init {s21_init:.4})");
     }
 
     // Case 2: Acoustic Reactive Muffler — vol_frac sweep must maintain positive TL gain > 2.0 dB.
@@ -696,10 +633,7 @@ fn wave_inverse_design_volfrac_resolution_and_variant_sensitivity() {
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
         let tl_gain = metric(&r, comp, "tl_gain_db");
-        assert!(
-            tl_gain > 2.0,
-            "{label}: expected acoustic muffler tl_gain_db > 2.0 dB, got {tl_gain:.3} dB"
-        );
+        assert!(tl_gain > 2.0, "{label}: expected acoustic muffler tl_gain_db > 2.0 dB, got {tl_gain:.3} dB");
     }
 
     // Non-default problem variants: RF 90-deg Dielectric Bend and Acoustic Sound Barrier 2D.
@@ -743,22 +677,13 @@ fn implicit_3d_gearbox_and_tpms_perturbation_and_sensitivity() {
         set_comp_attr(&mut p, comp, "sigma_allow_mpa", Value::Num(120.0));
         set_comp_attr(&mut p, comp, "enable_modal", Value::Int(1));
         set_comp_attr(&mut p, comp, "f1_min_hz", Value::Num(150.0));
-        set_comp_attr(
-            &mut p,
-            comp,
-            "search_method",
-            Value::Choice("Surrogate NSGA-II".into()),
-        );
+        set_comp_attr(&mut p, comp, "search_method", Value::Choice("Surrogate NSGA-II".into()));
         let r = run(&p, 0);
         let label = "implicit_3d/gearbox_modal_nsga2";
         assert_all_finite(label, &r);
         assert_audit_pass(label, &p, &r);
 
-        assert_eq!(
-            metric(&r, comp, "exact_builds") as usize,
-            4,
-            "{label}: expected 4/4 exact SDF rebuilds"
-        );
+        assert_eq!(metric(&r, comp, "exact_builds") as usize, 4, "{label}: expected 4/4 exact SDF rebuilds");
         assert_eq!(
             metric(&r, comp, "watertight_surfaces") as usize,
             4,
@@ -770,31 +695,17 @@ fn implicit_3d_gearbox_and_tpms_perturbation_and_sensitivity() {
             "{label}: expected 4/4 zero-inverted Tet4 meshes"
         );
         let f1_hz = metric(&r, comp, "f1_hz");
-        assert!(
-            f1_hz > 150.0,
-            "{label}: Stage-2 modal frequency f1_hz = {f1_hz:.2} Hz must exceed f1_min = 150 Hz"
-        );
+        assert!(f1_hz > 150.0, "{label}: Stage-2 modal frequency f1_hz = {f1_hz:.2} Hz must exceed f1_min = 150 Hz");
         let snap = winning_snapshot(label, &r);
-        let mesh_3d = snap
-            .mesh_3d
-            .as_ref()
-            .unwrap_or_else(|| panic!("{label}: expected 3D preview mesh_3d in TopologySnapshot"));
-        assert!(
-            !mesh_3d.verts.is_empty() && !mesh_3d.tris.is_empty(),
-            "{label}: mesh_3d preview is empty"
-        );
-        assert!(
-            !r.visuals.is_empty(),
-            "{label}: expected non-empty r.visuals for 3D viewer"
-        );
+        let mesh_3d =
+            snap.mesh_3d.as_ref().unwrap_or_else(|| panic!("{label}: expected 3D preview mesh_3d in TopologySnapshot"));
+        assert!(!mesh_3d.verts.is_empty() && !mesh_3d.tris.is_empty(), "{label}: mesh_3d preview is empty");
+        assert!(!r.visuals.is_empty(), "{label}: expected non-empty r.visuals for 3D viewer");
     }
 
     // Case 1: Graded TPMS variants (Schwarz-P and Diamond) with finer mesh perturbation.
     // Schwarz-P uses 14 mm (scaled 0.28x -> 3.92 mm) to stay fast (< 5 s); Diamond exercises 12 mm (3.36 mm).
-    let tpms_variants = [
-        ("Graded TPMS Panel 3D (Schwarz-P)", 14.0_f64),
-        ("Graded TPMS Panel 3D (Diamond)", 12.0_f64),
-    ];
+    let tpms_variants = [("Graded TPMS Panel 3D (Schwarz-P)", 14.0_f64), ("Graded TPMS Panel 3D (Diamond)", 12.0_f64)];
     for (variant, mesh_mm) in tpms_variants {
         let mut p = demo_id("topopt_implicit_gearbox_3d");
         set_comp_attr(&mut p, comp, "assembly_kind", Value::Choice(variant.into()));
@@ -807,26 +718,15 @@ fn implicit_3d_gearbox_and_tpms_perturbation_and_sensitivity() {
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
 
-        assert_eq!(
-            metric(&r, comp, "exact_builds") as usize,
-            4,
-            "{label}: expected 4/4 exact SDF rebuilds"
-        );
-        assert_eq!(
-            metric(&r, comp, "watertight_surfaces") as usize,
-            4,
-            "{label}: expected 4/4 watertight surfaces"
-        );
+        assert_eq!(metric(&r, comp, "exact_builds") as usize, 4, "{label}: expected 4/4 exact SDF rebuilds");
+        assert_eq!(metric(&r, comp, "watertight_surfaces") as usize, 4, "{label}: expected 4/4 watertight surfaces");
         assert_eq!(
             metric(&r, comp, "zero_inverted_tet_meshes") as usize,
             4,
             "{label}: expected 4/4 zero-inverted Tet4 meshes"
         );
         let c_j = metric(&r, comp, "best_compliance_j");
-        assert!(
-            c_j > 0.0,
-            "{label}: expected positive strain energy compliance_j, got {c_j:.4e} J"
-        );
+        assert!(c_j > 0.0, "{label}: expected positive strain energy compliance_j, got {c_j:.4e} J");
     }
 }
 
@@ -875,23 +775,15 @@ fn ipm_motor_wltc_overspeed_temp_bridge_mode_and_uq_sensitivity() {
     let theta_0 = h_lo.baseline().expect("baseline theta_0");
 
     let mut st_lo: Box<dyn Any + Send> = Box::new(());
-    let _s0_lo = h_lo
-        .eval_stage(0, &theta_0, false, &mut st_lo, &cancel)
-        .expect("stage 0 lo");
-    let s1_lo = h_lo
-        .eval_stage(1, &theta_0, false, &mut st_lo, &cancel)
-        .expect("stage 1 lo");
+    let _s0_lo = h_lo.eval_stage(0, &theta_0, false, &mut st_lo, &cancel).expect("stage 0 lo");
+    let s1_lo = h_lo.eval_stage(1, &theta_0, false, &mut st_lo, &cancel).expect("stage 1 lo");
 
     let mut spec_hi = MotorTopOptSpec::ev_150kw_hairpin_ipm();
     spec_hi.overspeed_rpm = 13_800.0;
     let h_hi = CachedStatorMotorHarness::new(spec_hi, opts.clone()).expect("harness 13800 rpm");
     let mut st_hi: Box<dyn Any + Send> = Box::new(());
-    let _s0_hi = h_hi
-        .eval_stage(0, &theta_0, false, &mut st_hi, &cancel)
-        .expect("stage 0 hi");
-    let s1_hi = h_hi
-        .eval_stage(1, &theta_0, false, &mut st_hi, &cancel)
-        .expect("stage 1 hi");
+    let _s0_hi = h_hi.eval_stage(0, &theta_0, false, &mut st_hi, &cancel).expect("stage 0 hi");
+    let s1_hi = h_hi.eval_stage(1, &theta_0, false, &mut st_hi, &cancel).expect("stage 1 hi");
 
     let expected_ratio = 1.15_f64.powi(2); // 1.3225
     let max_vm_lo = s1_lo.metrics["max_von_mises_mpa"];
@@ -918,23 +810,15 @@ fn ipm_motor_wltc_overspeed_temp_bridge_mode_and_uq_sensitivity() {
     spec_t80.pm_temp_c = 80.0;
     let h_t80 = CachedStatorMotorHarness::new(spec_t80, opts.clone()).expect("harness 80C");
     let mut st_t80: Box<dyn Any + Send> = Box::new(());
-    let _ = h_t80
-        .eval_stage(0, &theta_0, false, &mut st_t80, &cancel)
-        .expect("stage 0 80C");
-    let s2_t80 = h_t80
-        .eval_stage(2, &theta_0, false, &mut st_t80, &cancel)
-        .expect("stage 2 80C");
+    let _ = h_t80.eval_stage(0, &theta_0, false, &mut st_t80, &cancel).expect("stage 0 80C");
+    let s2_t80 = h_t80.eval_stage(2, &theta_0, false, &mut st_t80, &cancel).expect("stage 2 80C");
 
     let mut spec_t150 = MotorTopOptSpec::ev_150kw_hairpin_ipm();
     spec_t150.pm_temp_c = 150.0;
     let h_t150 = CachedStatorMotorHarness::new(spec_t150, opts.clone()).expect("harness 150C");
     let mut st_t150: Box<dyn Any + Send> = Box::new(());
-    let _ = h_t150
-        .eval_stage(0, &theta_0, false, &mut st_t150, &cancel)
-        .expect("stage 0 150C");
-    let s2_t150 = h_t150
-        .eval_stage(2, &theta_0, false, &mut st_t150, &cancel)
-        .expect("stage 2 150C");
+    let _ = h_t150.eval_stage(0, &theta_0, false, &mut st_t150, &cancel).expect("stage 0 150C");
+    let s2_t150 = h_t150.eval_stage(2, &theta_0, false, &mut st_t150, &cancel).expect("stage 2 150C");
 
     let demag_80 = s2_t80.metrics["min_demag_margin_pct"];
     let demag_150 = s2_t150.metrics["min_demag_margin_pct"];
@@ -955,14 +839,8 @@ fn ipm_motor_wltc_overspeed_temp_bridge_mode_and_uq_sensitivity() {
         spec_b.dfm.min_outer_bridge_m = min_bridge_m;
         let h_b = CachedStatorMotorHarness::new(spec_b, opts.clone()).expect("harness bridge");
         let mut st_b: Box<dyn Any + Send> = Box::new(());
-        let s0 = h_b
-            .eval_stage(0, &theta_0, false, &mut st_b, &cancel)
-            .expect("stage 0 bridge");
-        s0.constraints
-            .iter()
-            .find(|c| c.name == "radial_bridge_m")
-            .expect("radial_bridge_m constraint")
-            .violation
+        let s0 = h_b.eval_stage(0, &theta_0, false, &mut st_b, &cancel).expect("stage 0 bridge");
+        s0.constraints.iter().find(|c| c.name == "radial_bridge_m").expect("radial_bridge_m constraint").violation
     };
     let viol_08 = eval_bridge_viol(0.8e-3);
     let viol_25 = eval_bridge_viol(2.5e-3);
@@ -974,18 +852,8 @@ fn ipm_motor_wltc_overspeed_temp_bridge_mode_and_uq_sensitivity() {
     // 4. Demo component perturbation: B-Spline Level-Set + Surrogate NSGA-II + overspeed 1.15 + 120 C + UQ.
     let comp = "IPM_Motor_TopOpt";
     let mut p = demo_id("topopt_ipm_motor_wltc");
-    set_comp_attr(
-        &mut p,
-        comp,
-        "param_mode",
-        Value::Choice("Implicit B-Spline Level-Set".into()),
-    );
-    set_comp_attr(
-        &mut p,
-        comp,
-        "search_method",
-        Value::Choice("Surrogate NSGA-II".into()),
-    );
+    set_comp_attr(&mut p, comp, "param_mode", Value::Choice("Implicit B-Spline Level-Set".into()));
+    set_comp_attr(&mut p, comp, "search_method", Value::Choice("Surrogate NSGA-II".into()));
     set_comp_attr(&mut p, comp, "overspeed_factor", Value::Num(1.15));
     set_comp_attr(&mut p, comp, "pm_temp_c", Value::Num(120.0));
     set_comp_attr(&mut p, comp, "run_uq", Value::Int(1));
@@ -999,19 +867,13 @@ fn ipm_motor_wltc_overspeed_temp_bridge_mode_and_uq_sensitivity() {
     assert_viewable_topopt_2d(label, &r);
 
     let rebuild_pct = metric(&r, comp, "rebuild_success_pct");
-    assert!(
-        (rebuild_pct - 100.0).abs() < 1e-9,
-        "{label}: expected rebuild_success_pct == 100.0, got {rebuild_pct:.3}"
-    );
+    assert!((rebuild_pct - 100.0).abs() < 1e-9, "{label}: expected rebuild_success_pct == 100.0, got {rebuild_pct:.3}");
     let study = r.topopt.as_ref().expect("r.topopt study");
     let any_stage1 = study.candidates.iter().any(|c| c.highest_stage_reached >= 1);
     if any_stage1 {
         let p99 = opt_metric(&r, comp, "p99_von_mises_mpa")
             .unwrap_or_else(|| panic!("{label}: Stage 1 reached but p99_von_mises_mpa metric missing"));
-        assert!(
-            p99.is_finite() && p99 > 0.0,
-            "{label}: invalid p99_von_mises_mpa = {p99}"
-        );
+        assert!(p99.is_finite() && p99 > 0.0, "{label}: invalid p99_von_mises_mpa = {p99}");
     }
     assert!(
         study.uq_report.is_some()
@@ -1046,9 +908,7 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
         let prob = GearboxHousingTopOpt::default();
         let theta_nom = prob.baseline().expect("gearbox baseline");
         let mut st_nom: Box<dyn Any + Send> = Box::new(());
-        let s0_nom = prob
-            .eval_stage(0, &theta_nom, false, &mut st_nom, &cancel)
-            .expect("gearbox nominal stage 0");
+        let s0_nom = prob.eval_stage(0, &theta_nom, false, &mut st_nom, &cancel).expect("gearbox nominal stage 0");
         let wall_nom = s0_nom
             .constraints
             .iter()
@@ -1064,9 +924,7 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
         let mut theta_thin = theta_nom.clone();
         theta_thin[0] = 0.003; // 3.0 mm < dfm_spec.min_wall_m (4.5 mm)
         let mut st_thin: Box<dyn Any + Send> = Box::new(());
-        let s0_thin = prob
-            .eval_stage(0, &theta_thin, false, &mut st_thin, &cancel)
-            .expect("gearbox thin-wall stage 0");
+        let s0_thin = prob.eval_stage(0, &theta_thin, false, &mut st_thin, &cancel).expect("gearbox thin-wall stage 0");
         let wall_thin = s0_thin
             .constraints
             .iter()
@@ -1083,38 +941,20 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
     // 2. SmoothUnionAll permutation invariance across 4 shuffled rib orderings (< 1e-13).
     {
         let ribs = [
-            Implicit3D::Box {
-                center: [-0.04, 0.01, 0.0],
-                half_extents: [0.006, 0.045, 0.025],
-            },
-            Implicit3D::Box {
-                center: [0.00, -0.005, 0.01],
-                half_extents: [0.005, 0.040, 0.028],
-            },
+            Implicit3D::Box { center: [-0.04, 0.01, 0.0], half_extents: [0.006, 0.045, 0.025] },
+            Implicit3D::Box { center: [0.00, -0.005, 0.01], half_extents: [0.005, 0.040, 0.028] },
             Implicit3D::RoundedBox {
                 center: [0.035, 0.008, -0.005],
                 half_extents: [0.007, 0.038, 0.022],
                 radius: 0.002,
             },
-            Implicit3D::Capsule3D {
-                a: [-0.03, -0.02, -0.015],
-                b: [0.04, 0.02, 0.015],
-                radius: 0.007,
-            },
+            Implicit3D::Capsule3D { a: [-0.03, -0.02, -0.015], b: [0.04, 0.02, 0.015], radius: 0.007 },
         ];
-        let perms: [[usize; 4]; 4] = [
-            [0, 1, 2, 3],
-            [3, 1, 0, 2],
-            [2, 3, 1, 0],
-            [1, 0, 3, 2],
-        ];
+        let perms: [[usize; 4]; 4] = [[0, 1, 2, 3], [3, 1, 0, 2], [2, 3, 1, 0], [1, 0, 3, 2]];
         let k = 0.008;
         let unions: Vec<Implicit3D> = perms
             .iter()
-            .map(|p| Implicit3D::SmoothUnionAll {
-                items: p.iter().map(|&idx| ribs[idx].clone()).collect(),
-                k,
-            })
+            .map(|p| Implicit3D::SmoothUnionAll { items: p.iter().map(|&idx| ribs[idx].clone()).collect(), k })
             .collect();
 
         let probes = [
@@ -1144,22 +984,13 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
             Implicit2D::Circle { center: [0.02, -0.005], radius: 0.011 },
             Implicit2D::Circle { center: [0.005, -0.018], radius: 0.009 },
         ];
-        let u2_ref = Implicit2D::SmoothUnionAll {
-            items: perms[0].iter().map(|&idx| disks[idx].clone()).collect(),
-            k: 0.006,
-        };
-        for &pt in &[
-            [0.0, 0.0],
-            [-0.01, 0.008],
-            [0.012, -0.010],
-            [0.05, 0.04],
-        ] {
+        let u2_ref =
+            Implicit2D::SmoothUnionAll { items: perms[0].iter().map(|&idx| disks[idx].clone()).collect(), k: 0.006 };
+        for &pt in &[[0.0, 0.0], [-0.01, 0.008], [0.012, -0.010], [0.05, 0.04]] {
             let v_ref = u2_ref.eval(pt);
             for &p in &perms[1..] {
-                let u2 = Implicit2D::SmoothUnionAll {
-                    items: p.iter().map(|&idx| disks[idx].clone()).collect(),
-                    k: 0.006,
-                };
+                let u2 =
+                    Implicit2D::SmoothUnionAll { items: p.iter().map(|&idx| disks[idx].clone()).collect(), k: 0.006 };
                 let v = u2.eval(pt);
                 assert!(
                     (v - v_ref).abs() < 1e-13,
@@ -1174,8 +1005,7 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
     {
         let (nx, ny) = (4usize, 2usize);
         let mesh = build_small_rect_tri3_mesh(nx, ny, 0.20, 0.10);
-        let ws = SolidFemWorkspace::new_elastic_only(&mesh, 0.30, PlaneKind::Stress, 0.01)
-            .expect("elastic workspace");
+        let ws = SolidFemWorkspace::new_elastic_only(&mesh, 0.30, PlaneKind::Stress, 0.01).expect("elastic workspace");
         let nid = |ix: usize, iy: usize| -> usize { ix * (ny + 1) + iy };
 
         let mut fixed_dofs = Vec::new();
@@ -1193,37 +1023,16 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
         forces[2 * nid(nx, 0) + 1] = -4000.0;
         forces[2 * nid(nx, 1) + 1] = -3000.0;
 
-        let elem_moduli: Vec<f64> = (0..ws.n_elems)
-            .map(|e| (0.5 + 0.08 * e as f64) * 1.0e11)
-            .collect();
+        let elem_moduli: Vec<f64> = (0..ws.n_elems).map(|e| (0.5 + 0.08 * e as f64) * 1.0e11).collect();
         let opts = SolidSolverOptions::default();
         let mut cache = SolidSolverCache::default();
-        let lc = [LoadCase {
-            forces: &forces,
-            weight: 1.0,
-        }];
+        let lc = [LoadCase { forces: &forces, weight: 1.0 }];
 
-        let base = eval_compliance_unstructured(
-            &ws,
-            &elem_moduli,
-            &fixed_dofs,
-            None,
-            &lc,
-            &opts,
-            &mut cache,
-        )
-        .expect("compliance with nonzero u_fixed");
+        let base = eval_compliance_unstructured(&ws, &elem_moduli, &fixed_dofs, None, &lc, &opts, &mut cache)
+            .expect("compliance with nonzero u_fixed");
 
-        let max_grad = base
-            .d_compliance_de
-            .iter()
-            .copied()
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_grad > 0.0,
-            "nonzero u_fixed compliance sensitivity should be nontrivial"
-        );
+        let max_grad = base.d_compliance_de.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+        assert!(max_grad > 0.0, "nonzero u_fixed compliance sensitivity should be nontrivial");
 
         for e in 0..ws.n_elems {
             let h = 1e-5 * elem_moduli[e];
@@ -1231,28 +1040,12 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
             let mut em = elem_moduli.clone();
             ep[e] += h;
             em[e] -= h;
-            let cp = eval_compliance_unstructured(
-                &ws,
-                &ep,
-                &fixed_dofs,
-                None,
-                &lc,
-                &opts,
-                &mut cache,
-            )
-            .expect("fd +")
-            .compliance;
-            let cm = eval_compliance_unstructured(
-                &ws,
-                &em,
-                &fixed_dofs,
-                None,
-                &lc,
-                &opts,
-                &mut cache,
-            )
-            .expect("fd -")
-            .compliance;
+            let cp = eval_compliance_unstructured(&ws, &ep, &fixed_dofs, None, &lc, &opts, &mut cache)
+                .expect("fd +")
+                .compliance;
+            let cm = eval_compliance_unstructured(&ws, &em, &fixed_dofs, None, &lc, &opts, &mut cache)
+                .expect("fd -")
+                .compliance;
             let fd = (cp - cm) / (2.0 * h);
             let adj = base.d_compliance_de[e];
             let denom = fd.abs().max(1e-3 * max_grad);
@@ -1267,9 +1060,8 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
     // 4. eval_fluid_cht at Re = 0.01 (creeping), Re = 40.0 (inertial), and tiny velocity (1e-8 m/s).
     {
         let (nx, ny) = (12usize, 8usize);
-        let rho_field: Vec<f64> = (0..nx * ny)
-            .map(|k| if (k % ny) >= 2 && (k % ny) <= 5 { 0.85 } else { 0.25 })
-            .collect();
+        let rho_field: Vec<f64> =
+            (0..nx * ny).map(|k| if (k % ny) >= 2 && (k % ny) <= 5 { 0.85 } else { 0.25 }).collect();
 
         let check_cht_regime = |label: &str, prob: &FluidChtProblem| {
             let mut cache = FluidChtSolverCache::default();
@@ -1343,9 +1135,7 @@ fn topopt_core_solvers_and_implicit_sdf_edge_perturbations() {
             for _ in 0..40 {
                 let (f0, df0) = eval_f(&x);
                 let g0 = x.iter().sum::<f64>() / n as f64 - vol_frac;
-                x = mma
-                    .step(&x, f0, &df0, &[g0], std::slice::from_ref(&dg0))
-                    .expect("MmaSolver::step");
+                x = mma.step(&x, f0, &df0, &[g0], std::slice::from_ref(&dg0)).expect("MmaSolver::step");
                 assert!(
                     x.iter().all(|v| v.is_finite() && *v >= -1e-12 && *v <= 1.0 + 1e-12),
                     "MmaSolver tiny-scale iterate out of bounds for vol_frac={vol_frac}: {x:?}"

@@ -90,21 +90,38 @@ fn usd_export_of_an_animated_scene_is_structurally_valid() {
     assert!(arr(&r["errors"]).is_empty());
     for tool in ["usd_reader", "usd_checker"] {
         if !r[tool].is_null() {
-            assert_eq!(r[tool]["ok"].as_bool(), Some(true), "{tool} ({}) rejected the file: {}", r[tool]["tool"], r[tool]["message"]);
+            assert_eq!(
+                r[tool]["ok"].as_bool(),
+                Some(true),
+                "{tool} ({}) rejected the file: {}",
+                r[tool]["tool"],
+                r[tool]["message"]
+            );
         } else {
             eprintln!("note: {tool} is not on the PATH, only the structural check ran");
         }
     }
-    assert!(arr(&r["warnings"]).iter().all(|w| !w.as_str().unwrap_or("").contains("texture")), "texture warnings: {}", r["warnings"]);
+    assert!(
+        arr(&r["warnings"]).iter().all(|w| !w.as_str().unwrap_or("").contains("texture")),
+        "texture warnings: {}",
+        r["warnings"]
+    );
 
     let file = r["file"].as_str().expect("file name");
     let text = std::fs::read_to_string(file).expect("the .usda exists");
     assert!(text.starts_with("#usda 1.0"), "header");
     balanced(&text).unwrap_or_else(|e| panic!("{file}: {e}"));
-    for needle in ["metersPerUnit = 1", "upAxis = \"Z\"", "defaultPrim = \"World\"", "startTimeCode = 0", "endTimeCode = 2"] {
+    for needle in
+        ["metersPerUnit = 1", "upAxis = \"Z\"", "defaultPrim = \"World\"", "startTimeCode = 0", "endTimeCode = 2"]
+    {
         assert!(text.contains(needle), "the header has no '{needle}'");
     }
-    let fps = text.lines().find(|l| l.contains("timeCodesPerSecond = ")).and_then(|l| l.rsplit('=').next()).and_then(|v| v.trim().parse::<f64>().ok()).expect("timeCodesPerSecond");
+    let fps = text
+        .lines()
+        .find(|l| l.contains("timeCodesPerSecond = "))
+        .and_then(|l| l.rsplit('=').next())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .expect("timeCodesPerSecond");
     assert!((fps - 10.0).abs() < 1e-9, "frame rate {fps} time codes per second, expected 1 / 0.1 s = 10");
     let times = tuple_like(&text, "double[] frameTimes");
     assert_eq!(times.len(), 3, "frame times {times:?}");
@@ -116,16 +133,36 @@ fn usd_export_of_an_animated_scene_is_structurally_valid() {
         assert!(text.lines().any(|l| l.trim_start().starts_with(&format!("{k}: "))), "no time sample at time code {k}");
     }
     assert!(text.matches("def Mesh ").count() >= 3, "meshes: {}", text.matches("def Mesh ").count());
-    assert_eq!((text.matches("def Camera ").count(), text.matches("def DomeLight ").count(), text.matches("def DistantLight ").count()), (1, 1, 1));
-    assert_eq!(text.matches("def Material ").count() as u64, r["materials"].as_u64().unwrap(), "materials in the file and in the report");
+    assert_eq!(
+        (
+            text.matches("def Camera ").count(),
+            text.matches("def DomeLight ").count(),
+            text.matches("def DistantLight ").count()
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        text.matches("def Material ").count() as u64,
+        r["materials"].as_u64().unwrap(),
+        "materials in the file and in the report"
+    );
 
     // the clear emitting material: opacity 1 - 0.85, customData, emissive in linear light times the strength
     let mats: Vec<&str> = text.split("def Material ").skip(1).collect();
     let clear: Vec<&&str> = mats.iter().filter(|m| m.contains("double transmission")).collect();
     assert_eq!(clear.len(), 1, "exactly one material has a transmission in customData");
     let m = clear[0];
-    let num_after = |key: &str| -> f64 { m.lines().find(|l| l.contains(key)).and_then(|l| l.rsplit('=').next()).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or_else(|| panic!("no number after '{key}' in {m}")) };
-    assert!((num_after("double transmission") - 1.0).abs() < 1e-6 && (num_after("double ior") - 1.5).abs() < 1e-6, "customData");
+    let num_after = |key: &str| -> f64 {
+        m.lines()
+            .find(|l| l.contains(key))
+            .and_then(|l| l.rsplit('=').next())
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("no number after '{key}' in {m}"))
+    };
+    assert!(
+        (num_after("double transmission") - 1.0).abs() < 1e-6 && (num_after("double ior") - 1.5).abs() < 1e-6,
+        "customData"
+    );
     assert!((num_after("float inputs:opacity =") - 0.15).abs() < 1e-5, "opacity of a clear material: 1 - 0.85 x 1");
     let want: Vec<f64> = [10.0, 20.0, 30.0].iter().map(|c| 2.0 * srgb_to_linear(c / 255.0)).collect();
     let got = tuple_after(m, "inputs:emissiveColor");

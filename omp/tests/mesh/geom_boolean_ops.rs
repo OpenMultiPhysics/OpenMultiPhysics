@@ -20,9 +20,9 @@
 use crate::common::*;
 use omp::chrono::cad::{CadBoolOp, CadMassProps, CadShape};
 use omp::chrono::cad_available;
+use omp::fe::Plane;
 use omp::fe::geom::{rot_matrix, sub};
 use omp::fe::select::DEFAULT_CREASE_ANGLE;
-use omp::fe::Plane;
 use omp::geom::eval::{empty_env, eval_asset, eval_preview, mass_props_from_tris};
 use omp::geom::mesh::mesh_asset;
 use omp::geom::{BoolOpOrMod, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum, v3_num};
@@ -99,7 +99,10 @@ fn geom_boolean_ops() {
         "CatsEye",
         vec![
             (BoolOpOrMod::Union, GeomOp::Sphere { center: v3_num([0.0; 3]), radius: ParamNum::Num(r) }),
-            (BoolOpOrMod::Subtract, GeomOp::Box { center: v3_num([0.3; 3]), size: v3_num([0.6; 3]), rot_deg: v3_num([0.0; 3]) }),
+            (
+                BoolOpOrMod::Subtract,
+                GeomOp::Box { center: v3_num([0.3; 3]), size: v3_num([0.6; 3]), rot_deg: v3_num([0.0; 3]) },
+            ),
         ],
     );
     let prev = eval_preview(&cats_eye, &env, None).unwrap();
@@ -121,7 +124,8 @@ fn geom_boolean_ops() {
             s(Shape::Box { center: [0.3; 3], size: [0.6; 3], rot: [0.0; 3] }),
         ],
     );
-    let m_cats = fe::mesh(&rust_cats, &MeshParams { shape: ElemShape::Tet4, size: 0.04, min_size: 0.02, growth: 1.4 }).unwrap();
+    let m_cats =
+        fe::mesh(&rust_cats, &MeshParams { shape: ElemShape::Tet4, size: 0.04, min_size: 0.02, growth: 1.4 }).unwrap();
     let p_cats_rust = mass_props_from_tris(&m_cats.nodes, &m_cats.tris);
     // Chord error of curved surface tessellation at h = 0.04 m (O(h^2/r^2)) allows 2% volume, 4% inertia
     check_props(
@@ -141,8 +145,22 @@ fn geom_boolean_ops() {
     let tube_asset = make_asset(
         "Tube",
         vec![
-            (BoolOpOrMod::Union, GeomOp::Cylinder { a: v3_num([0.0, 0.0, -0.5 * h]), b: v3_num([0.0, 0.0, 0.5 * h]), radius: ParamNum::Num(ro) }),
-            (BoolOpOrMod::Subtract, GeomOp::Cylinder { a: v3_num([0.0, 0.0, -0.6 * h]), b: v3_num([0.0, 0.0, 0.6 * h]), radius: ParamNum::Num(ri) }),
+            (
+                BoolOpOrMod::Union,
+                GeomOp::Cylinder {
+                    a: v3_num([0.0, 0.0, -0.5 * h]),
+                    b: v3_num([0.0, 0.0, 0.5 * h]),
+                    radius: ParamNum::Num(ro),
+                },
+            ),
+            (
+                BoolOpOrMod::Subtract,
+                GeomOp::Cylinder {
+                    a: v3_num([0.0, 0.0, -0.6 * h]),
+                    b: v3_num([0.0, 0.0, 0.6 * h]),
+                    radius: ParamNum::Num(ri),
+                },
+            ),
         ],
     );
     let prev_tube = eval_preview(&tube_asset, &env, None).unwrap();
@@ -163,7 +181,8 @@ fn geom_boolean_ops() {
             s(Shape::Cylinder { a: [0.0, 0.0, -0.6 * h], b: [0.0, 0.0, 0.6 * h], r: ri }),
         ],
     );
-    let m_tube = fe::mesh(&rust_tube, &MeshParams { shape: ElemShape::Tet4, size: 0.03, min_size: 0.015, growth: 1.4 }).unwrap();
+    let m_tube =
+        fe::mesh(&rust_tube, &MeshParams { shape: ElemShape::Tet4, size: 0.03, min_size: 0.015, growth: 1.4 }).unwrap();
     let p_tube_rust = mass_props_from_tris(&m_tube.nodes, &m_tube.tris);
     check_props(
         "tube pure-Rust mass_props_from_tris",
@@ -178,8 +197,22 @@ fn geom_boolean_ops() {
     let union_asset = make_asset(
         "UnionBoxes",
         vec![
-            (BoolOpOrMod::Union, GeomOp::Box { center: v3_num([-0.1, 0.0, 0.0]), size: v3_num([0.4, 0.2, 0.2]), rot_deg: v3_num([0.0; 3]) }),
-            (BoolOpOrMod::Union, GeomOp::Box { center: v3_num([0.1, 0.0, 0.0]), size: v3_num([0.4, 0.2, 0.2]), rot_deg: v3_num([0.0; 3]) }),
+            (
+                BoolOpOrMod::Union,
+                GeomOp::Box {
+                    center: v3_num([-0.1, 0.0, 0.0]),
+                    size: v3_num([0.4, 0.2, 0.2]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
+            ),
+            (
+                BoolOpOrMod::Union,
+                GeomOp::Box {
+                    center: v3_num([0.1, 0.0, 0.0]),
+                    size: v3_num([0.4, 0.2, 0.2]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
+            ),
         ],
     );
     let prev_union = eval_preview(&union_asset, &env, None).unwrap();
@@ -191,8 +224,22 @@ fn geom_boolean_ops() {
     let inter_asset = make_asset(
         "IntersectBoxes",
         vec![
-            (BoolOpOrMod::Union, GeomOp::Box { center: v3_num([-0.1, 0.0, 0.0]), size: v3_num([0.4, 0.2, 0.2]), rot_deg: v3_num([0.0; 3]) }),
-            (BoolOpOrMod::Intersect, GeomOp::Box { center: v3_num([0.1, 0.0, 0.0]), size: v3_num([0.4, 0.2, 0.2]), rot_deg: v3_num([0.0; 3]) }),
+            (
+                BoolOpOrMod::Union,
+                GeomOp::Box {
+                    center: v3_num([-0.1, 0.0, 0.0]),
+                    size: v3_num([0.4, 0.2, 0.2]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
+            ),
+            (
+                BoolOpOrMod::Intersect,
+                GeomOp::Box {
+                    center: v3_num([0.1, 0.0, 0.0]),
+                    size: v3_num([0.4, 0.2, 0.2]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
+            ),
         ],
     );
     let prev_inter = eval_preview(&inter_asset, &env, None).unwrap();
@@ -212,10 +259,14 @@ fn geom_boolean_ops() {
         PartDim::Solid,
         vec![
             u(Shape::Box { center: [-0.1, 0.0, 0.0], size: [0.4, 0.2, 0.2], rot: [0.0; 3] }),
-            Feature { op: BoolOp::Intersect, shape: Shape::Box { center: [0.1, 0.0, 0.0], size: [0.4, 0.2, 0.2], rot: [0.0; 3] } },
+            Feature {
+                op: BoolOp::Intersect,
+                shape: Shape::Box { center: [0.1, 0.0, 0.0], size: [0.4, 0.2, 0.2], rot: [0.0; 3] },
+            },
         ],
     );
-    let m_inter = fe::mesh(&rust_inter, &MeshParams { shape: ElemShape::Tet4, size: 0.04, min_size: 0.04, growth: 1.4 }).unwrap();
+    let m_inter =
+        fe::mesh(&rust_inter, &MeshParams { shape: ElemShape::Tet4, size: 0.04, min_size: 0.04, growth: 1.4 }).unwrap();
     let p_inter_rust = mass_props_from_tris(&m_inter.nodes, &m_inter.tris);
     check_props(
         "intersect boxes pure-Rust mass_props_from_tris",
@@ -239,7 +290,14 @@ fn geom_boolean_ops() {
     let ixy_rot = -0.5 * (i2 - i1) * (2.0 * theta).sin();
     let rot_asset = make_asset(
         "RotatedBox",
-        vec![(BoolOpOrMod::Union, GeomOp::Box { center: v3_num([0.0; 3]), size: v3_num([a, b_dim, c_dim]), rot_deg: v3_num([0.0, 0.0, 30.0]) })],
+        vec![(
+            BoolOpOrMod::Union,
+            GeomOp::Box {
+                center: v3_num([0.0; 3]),
+                size: v3_num([a, b_dim, c_dim]),
+                rot_deg: v3_num([0.0, 0.0, 30.0]),
+            },
+        )],
     );
     let prev_rot = eval_preview(&rot_asset, &env, None).unwrap();
     let (vr, ca, ir) = if prev_rot.used_occt { (1e-9, 1e-9, 1e-9) } else { (0.06, 0.01, 0.08) };
@@ -252,11 +310,10 @@ fn geom_boolean_ops() {
         [vr, ca, ir],
     );
 
-    let rust_rot = part(
-        PartDim::Solid,
-        vec![u(Shape::Box { center: [0.0; 3], size: [a, b_dim, c_dim], rot: [0.0, 0.0, 30.0] })],
-    );
-    let m_rot = fe::mesh(&rust_rot, &MeshParams { shape: ElemShape::Tet4, size: 0.03, min_size: 0.03, growth: 1.4 }).unwrap();
+    let rust_rot =
+        part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [a, b_dim, c_dim], rot: [0.0, 0.0, 30.0] })]);
+    let m_rot =
+        fe::mesh(&rust_rot, &MeshParams { shape: ElemShape::Tet4, size: 0.03, min_size: 0.03, growth: 1.4 }).unwrap();
     let p_rot_rust = mass_props_from_tris(&m_rot.nodes, &m_rot.tris);
     check_props(
         "rotated box pure-Rust mass_props_from_tris",
@@ -324,11 +381,7 @@ fn geom_eval_asset_rotated_box_regions_3d() {
         } else {
             vec![(
                 BoolOpOrMod::Union,
-                GeomOp::Box {
-                    center: v3_num([0.0; 3]),
-                    size: v3_num([a, b_dim, c_dim]),
-                    rot_deg: v3_num(rot_deg),
-                },
+                GeomOp::Box { center: v3_num([0.0; 3]), size: v3_num([a, b_dim, c_dim]), rot_deg: v3_num(rot_deg) },
             )]
         };
         let mut asset = make_asset(label, feats);

@@ -28,13 +28,27 @@ fn magnet_field_scales_with_remanence_at_temperature_step() {
     let (cold, hot_first, hot) = (at(&r, 0.4), at(&r, 0.6), at(&r, 0.9));
     assert!(by[cold] > 0.1, "the magnet must produce a field at its centre: B_y = {} T", by[cold]);
     for k in 0..=at(&r, 0.5) {
-        assert!((by[k] - by[0]).abs() < 1e-9 * by[0].abs(), "t = {}: B_y changed before the temperature step", r.time[k]);
+        assert!(
+            (by[k] - by[0]).abs() < 1e-9 * by[0].abs(),
+            "t = {}: B_y changed before the temperature step",
+            r.time[k]
+        );
     }
     // Step completes at 0.51 s -> the very first sample at t = 0.6 s must already reflect 100 C (no 2-step lag).
     assert_rel_close(by[hot_first] / by[cold], ratio, 1e-6, "hot / cold centre field at first step after 0.51 s");
-    assert_rel_close(mean_b[hot_first] / mean_b[cold], ratio, 1e-6, "hot / cold mean magnet flux density at first step after 0.51 s");
+    assert_rel_close(
+        mean_b[hot_first] / mean_b[cold],
+        ratio,
+        1e-6,
+        "hot / cold mean magnet flux density at first step after 0.51 s",
+    );
     assert_rel_close(by[hot] / by[cold], ratio, 1e-6, "hot / cold centre field");
     assert_rel_close(mean_b[hot] / mean_b[cold], ratio, 1e-6, "hot / cold mean magnet flux density");
     assert!(margin[cold] > 0.0, "the cold magnet must be safe against demagnetization: margin {} %", margin[cold]);
-    assert!(margin[hot] < margin[cold], "a hot magnet has less demagnetization margin: {} % vs {} %", margin[hot], margin[cold]);
+    assert!(
+        margin[hot] < margin[cold],
+        "a hot magnet has less demagnetization margin: {} % vs {} %",
+        margin[hot],
+        margin[cold]
+    );
 }

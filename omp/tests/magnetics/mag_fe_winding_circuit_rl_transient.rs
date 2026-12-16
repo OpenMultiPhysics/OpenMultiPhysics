@@ -84,8 +84,20 @@ fn fe_winding_on_voltage_source_follows_rl_step_response() {
     }
     for k in 1..n {
         assert_rel_close(psi[k], l * i1[k], 0.003, "flux linkage Psi = L i");
-        assert!((w[k] - 0.5 * psi[k] * i1[k]).abs() < 1e-6 * w[k].abs() + 1e-12, "t = {}: stored energy {} vs Psi i / 2 = {}", t[k], w[k], 0.5 * psi[k] * i1[k]);
-        assert!((vt[k] - (R * i1[k] + emf[k])).abs() < 1e-6 * V, "t = {}: V = {} vs R i + emf = {}", t[k], vt[k], R * i1[k] + emf[k]);
+        assert!(
+            (w[k] - 0.5 * psi[k] * i1[k]).abs() < 1e-6 * w[k].abs() + 1e-12,
+            "t = {}: stored energy {} vs Psi i / 2 = {}",
+            t[k],
+            w[k],
+            0.5 * psi[k] * i1[k]
+        );
+        assert!(
+            (vt[k] - (R * i1[k] + emf[k])).abs() < 1e-6 * V,
+            "t = {}: V = {} vs R i + emf = {}",
+            t[k],
+            vt[k],
+            R * i1[k] + emf[k]
+        );
     }
 
     // First-order convergence toward the continuous response, and the energy residual.
@@ -98,7 +110,10 @@ fn fe_winding_on_voltage_source_follows_rl_step_response() {
     let (e1, e2) = (err(&r1), err(&r2));
     assert!(e1 / e2 > 1.6 && e1 / e2 < 2.4, "current error must fall about 2x with dt/2: {e1} A -> {e2} A");
     let (res1, res2) = (energy_residual(&r1), energy_residual(&r2));
-    assert!(res1 > 0.0 && res2 > 0.0 && res1 < 0.12, "energy residual (implicit Euler) must be small and positive: {res1}, {res2}");
+    assert!(
+        res1 > 0.0 && res2 > 0.0 && res1 < 0.12,
+        "energy residual (implicit Euler) must be small and positive: {res1}, {res2}"
+    );
     assert!(res1 / res2 > 1.6 && res1 / res2 < 2.4, "energy residual must fall about 2x with dt/2: {res1} -> {res2}");
 
     // Reversed polarity.

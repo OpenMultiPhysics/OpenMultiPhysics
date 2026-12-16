@@ -17,10 +17,38 @@ use crate::common::*;
 fn build_strip(m: f64, fn_spec: FnSpec) -> Project {
     let (l, bw, t, e) = (1.0f64, 0.1f64, 0.01f64, 2e9f64);
     let mut bld = B::new("rolled strip", "");
-    let sh = bld.add("fe_shell", "Strip", 300.0, 100.0, &[("element", ch("Reissner shell (4-node)")), ("size", n(0.1)), ("min_size", n(0.1)), ("t", n(t)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("beta", n(2e-3)), ("gravity", b(false))]);
-    bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let sh = bld.add(
+        "fe_shell",
+        "Strip",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Reissner shell (4-node)")),
+            ("size", n(0.1)),
+            ("min_size", n(0.1)),
+            ("t", n(t)),
+            ("E", n(e)),
+            ("nu", n(0.0)),
+            ("rho", n(1000.0)),
+            ("beta", n(2e-3)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        sh,
+        shell(
+            vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(sh, "root", 100.0, 100.0);
-    let mo = bld.add("force", "EndMoment", 500.0, 100.0, &[("type", ch("Moment")), ("dir", v3(0.0, m, 0.0)), ("fn", f(fn_spec))]);
+    let mo = bld.add(
+        "force",
+        "EndMoment",
+        500.0,
+        100.0,
+        &[("type", ch("Moment")), ("dir", v3(0.0, m, 0.0)), ("fn", f(fn_spec))],
+    );
     bld.con(mo, "to", sh, "tip");
     bld.p
 }

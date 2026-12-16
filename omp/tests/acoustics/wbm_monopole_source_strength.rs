@@ -24,12 +24,39 @@ fn monopole(volume_velocity: bool, strength: f64) -> Project {
         "Fluid",
         380.0,
         320.0,
-        &[("adim", ch("3D")), ("region", ch("Unbounded with FE near field (3D, hybrid FE–WB)")), ("radius", n(0.6)), ("fe_core", v3(0.3, 0.3, 0.3)), ("fe_h", n(0.03)), ("fe_layers", i(5)), ("c", n(C0)), ("rho", n(RHO0))],
+        &[
+            ("adim", ch("3D")),
+            ("region", ch("Unbounded with FE near field (3D, hybrid FE–WB)")),
+            ("radius", n(0.6)),
+            ("fe_core", v3(0.3, 0.3, 0.3)),
+            ("fe_h", n(0.03)),
+            ("fe_layers", i(5)),
+            ("c", n(C0)),
+            ("rho", n(RHO0)),
+        ],
     );
     let kind = if volume_velocity { "Volume velocity (m³/s)" } else { "Amplitude (Pa at 1 m)" };
-    let s = b.add("ac_source", "Monopole", 230.0, 130.0, &[("pos", v3(SRC[0], SRC[1], SRC[2])), ("skind", ch(kind)), ("strength", n(strength))]);
-    let m = b.add("ac_mic", "Microphones", 380.0, 130.0, &[("layout", ch("Point list")), ("points", Value::Text("1 0 0; 2 0 0; 4 0 0".into()))]);
-    let ac = b.add("wbm_acoustics", "Acoustics", 640.0, 320.0, &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.5)), ("store_fields", Value::Bool(false))]);
+    let s = b.add(
+        "ac_source",
+        "Monopole",
+        230.0,
+        130.0,
+        &[("pos", v3(SRC[0], SRC[1], SRC[2])), ("skind", ch(kind)), ("strength", n(strength))],
+    );
+    let m = b.add(
+        "ac_mic",
+        "Microphones",
+        380.0,
+        130.0,
+        &[("layout", ch("Point list")), ("points", Value::Text("1 0 0; 2 0 0; 4 0 0".into()))],
+    );
+    let ac = b.add(
+        "wbm_acoustics",
+        "Acoustics",
+        640.0,
+        320.0,
+        &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.5)), ("store_fields", Value::Bool(false))],
+    );
     b.con(s, "domain", dom, "boundaries");
     b.con(m, "domain", dom, "boundaries");
     b.con(ac, "model", dom, "boundaries");
@@ -47,13 +74,26 @@ fn check(volume_velocity: bool, strength: f64) {
     let res = run(&monopole(volume_velocity, strength), 0);
     let spectra: Vec<_> = res.spectra.iter().filter(|s| s.name.starts_with("SPL at (")).collect();
     let mics = [1.0f64, 2.0, 4.0];
-    assert_eq!(spectra.len(), mics.len(), "spectra {:?}", res.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        spectra.len(),
+        mics.len(),
+        "spectra {:?}",
+        res.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+    );
     for (s, x) in spectra.iter().zip(mics) {
         let dist = ((x - SRC[0]).powi(2) + SRC[1].powi(2) + SRC[2].powi(2)).sqrt();
         for (fr, got) in s.freq.iter().zip(&s.data) {
-            let p_amp = if volume_velocity { RHO0 * 2.0 * std::f64::consts::PI * fr * strength / (4.0 * std::f64::consts::PI * dist) } else { strength / dist };
+            let p_amp = if volume_velocity {
+                RHO0 * 2.0 * std::f64::consts::PI * fr * strength / (4.0 * std::f64::consts::PI * dist)
+            } else {
+                strength / dist
+            };
             let exact = 20.0 * (p_amp / 2f64.sqrt() / 2e-5).log10();
-            assert!((got - exact).abs() < 0.1, "{} source, mic at x = {x} m, {fr} Hz: SPL {got:.3} dB vs exact {exact:.3} dB", if volume_velocity { "volume velocity" } else { "amplitude" });
+            assert!(
+                (got - exact).abs() < 0.1,
+                "{} source, mic at x = {x} m, {fr} Hz: SPL {got:.3} dB vs exact {exact:.3} dB",
+                if volume_velocity { "volume velocity" } else { "amplitude" }
+            );
         }
     }
 }

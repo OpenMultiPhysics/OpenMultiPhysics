@@ -16,9 +16,26 @@ use crate::common::*;
 fn rsda_damped_oscillation() {
     let (j, k, c, w0) = (0.5f64, 50.0f64, 1.0f64, 2.0f64);
     let mut bld = B::new("rsda oscillator", "");
-    let body = bld.add("body", "Rotor", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, j)), ("angvel", v3(0.0, 0.0, w0))]);
+    let body = bld.add(
+        "body",
+        "Rotor",
+        0.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(2.0)),
+            ("inertia", v3(0.1, 0.1, j)),
+            ("angvel", v3(0.0, 0.0, w0)),
+        ],
+    );
     let hinge = bld.add("revolute", "Hinge", 100.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
-    let spring = bld.add("rsda", "Spring", 100.0, 100.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("k", n(k)), ("c", n(c))]);
+    let spring = bld.add(
+        "rsda",
+        "Spring",
+        100.0,
+        100.0,
+        &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("k", n(k)), ("c", n(c))],
+    );
     bld.con(hinge, "A", body, "frame");
     bld.con(spring, "A", body, "frame");
     let mut p = bld.p;
@@ -51,7 +68,8 @@ fn rsda_damped_oscillation() {
     let mut peaks = vec![];
     let mut lo = 0.0;
     for &c_k in cross.iter().take(5) {
-        let pk = r.time.iter().zip(&th).filter(|(t, _)| **t >= lo && **t <= c_k).map(|(_, a)| a.abs()).fold(0.0, f64::max);
+        let pk =
+            r.time.iter().zip(&th).filter(|(t, _)| **t >= lo && **t <= c_k).map(|(_, a)| a.abs()).fold(0.0, f64::max);
         peaks.push(pk);
         lo = c_k;
     }
@@ -73,7 +91,13 @@ fn rsda_damped_oscillation() {
     let energy = |i: usize| 0.5 * j * om[i] * om[i] + 0.5 * k * th[i] * th[i];
     let e0 = energy(0);
     for end in [th.len() / 2, th.len() - 1] {
-        let diss: f64 = (0..end).map(|i| 0.5 * c * (om[i] * om[i] + om[i + 1] * om[i + 1]) * (r.time[i + 1] - r.time[i])).sum();
-        assert!(((e0 - energy(end)) - diss).abs() < 5e-3 * e0, "t = {}: energy lost {} J vs dissipated work {diss} J", r.time[end], e0 - energy(end));
+        let diss: f64 =
+            (0..end).map(|i| 0.5 * c * (om[i] * om[i] + om[i + 1] * om[i + 1]) * (r.time[i + 1] - r.time[i])).sum();
+        assert!(
+            ((e0 - energy(end)) - diss).abs() < 5e-3 * e0,
+            "t = {}: energy lost {} J vs dissipated work {diss} J",
+            r.time[end],
+            e0 - energy(end)
+        );
     }
 }

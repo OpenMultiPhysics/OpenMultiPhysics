@@ -99,12 +99,7 @@ fn plc_st_ladder_sfc_closed_loop_motor_estop_and_fault_injection() {
         "ViscousDrag",
         420.0,
         240.0,
-        &[
-            ("pos", v3(0.0, 0.0, 0.0)),
-            ("axis", v3(0.0, 0.0, 1.0)),
-            ("k", n(0.0)),
-            ("c", n(c_drag)),
-        ],
+        &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("k", n(0.0)), ("c", n(c_drag))],
     );
     bld.con(motor, "rotor", wheel, "frame");
     bld.con(motor, "stator", gnd, "frame");
@@ -117,10 +112,7 @@ fn plc_st_ladder_sfc_closed_loop_motor_estop_and_fault_injection() {
         "EstopSignal",
         80.0,
         80.0,
-        &[
-            ("op", ch("CustomExpr")),
-            ("expr", Value::Text("if(lt(t, 0.5), 1.0, 0.0)".into())),
-        ],
+        &[("op", ch("CustomExpr")), ("expr", Value::Text("if(lt(t, 0.5), 1.0, 0.0)".into()))],
     );
 
     let st_prog = r#"
@@ -202,23 +194,14 @@ fn plc_st_ladder_sfc_closed_loop_motor_estop_and_fault_injection() {
         w_ch[i_pre]
     );
     let w_final = *w_ch.last().unwrap();
-    assert!(
-        w_final.abs() < 0.08,
-        "motor should decelerate cleanly to near rest by t=1.2 s, got {w_final:.4} rad/s"
-    );
+    assert!(w_final.abs() < 0.08, "motor should decelerate cleanly to near rest by t=1.2 s, got {w_final:.4} rad/s");
 
     // ------------------------------------------------------------------
     // 2. Ladder Logic (LD) + timed FaultSpec injection inside ctl_plc
     // ------------------------------------------------------------------
     let mut b_ld = B::new("PLC Ladder and fault injection", "");
     b_ld.add("shaft", "Clock", 80.0, 220.0, &[("inertia", n(1.0))]);
-    b_ld.add(
-        "ctl_math",
-        "SensorSrc",
-        80.0,
-        80.0,
-        &[("op", ch("CustomExpr")), ("expr", Value::Text("0.0".into()))],
-    );
+    b_ld.add("ctl_math", "SensorSrc", 80.0, 80.0, &[("op", ch("CustomExpr")), ("expr", Value::Text("0.0".into()))]);
     let ld_prog = "RUNG EnableRun: [sensor_in] [/estop_trip] -> (run_out)";
     let ld_io = vec![
         make_io("sensor_in", IoDir::Di, PlcType::Bool, "-", 0.0, "SensorSrc", "out"),
@@ -367,13 +350,7 @@ fn lidar_localize_post_step_tracks_factory_aisle() {
     }
 
     // Moving AMR rigid body guided smoothly along the factory aisle (+X at 1.2 m/s over 3.0 s).
-    let amr = bld.add(
-        "body",
-        "AmrBody",
-        280.0,
-        200.0,
-        &[("mass", n(35.0)), ("pos", v3(1.5, 1.5, 0.25))],
-    );
+    let amr = bld.add("body", "AmrBody", 280.0, 200.0, &[("mass", n(35.0)), ("pos", v3(1.5, 1.5, 0.25))]);
     bld.set_geom(amr, box_asset("AmrBody", [0.0; 3], [0.70, 0.44, 0.24], [0.0; 3]));
 
     let drive = bld.add(
@@ -479,18 +456,9 @@ fn lidar_localize_post_step_tracks_factory_aisle() {
     let rms_err = metric(&r, "LidarLocalizer", "rms_pos_err_m");
     let max_err = metric(&r, "LidarLocalizer", "max_pos_err_m");
     let max_hdg = metric(&r, "LidarLocalizer", "max_heading_err_deg");
-    assert!(
-        rms_err.is_finite() && rms_err < 0.03,
-        "PL-ICP RMS position error {rms_err:.4} m exceeded 30 mm bound"
-    );
-    assert!(
-        max_err.is_finite() && max_err < 0.05,
-        "PL-ICP max position error {max_err:.4} m exceeded 50 mm bound"
-    );
-    assert!(
-        max_hdg.is_finite() && max_hdg < 2.0,
-        "PL-ICP max heading error {max_hdg:.3} deg exceeded 2 deg bound"
-    );
+    assert!(rms_err.is_finite() && rms_err < 0.03, "PL-ICP RMS position error {rms_err:.4} m exceeded 30 mm bound");
+    assert!(max_err.is_finite() && max_err < 0.05, "PL-ICP max position error {max_err:.4} m exceeded 50 mm bound");
+    assert!(max_hdg.is_finite() && max_hdg < 2.0, "PL-ICP max heading error {max_hdg:.3} deg exceeded 2 deg bound");
 
     if has_rt_lidar {
         let cap = r
@@ -507,11 +475,7 @@ fn lidar_localize_post_step_tracks_factory_aisle() {
     // Verify FloorplanMap2D extracted from the Project also bounds multi-turn localization drift
     // far below uncorrected odometry drift.
     let map = FloorplanMap2D::from_project(&p, 0.60, &["AmrBody"]);
-    assert!(
-        map.walls.len() >= 6,
-        "expected >= 6 walls extracted from Project, got {}",
-        map.walls.len()
-    );
+    assert!(map.walls.len() >= 6, "expected >= 6 walls extracted from Project, got {}", map.walls.len());
     let waypoints = [[1.5, 1.5], [10.0, 1.5], [10.0, 2.8], [1.5, 2.8]];
     let cfg = AmrDriveConfig {
         speed_mps: 1.5,

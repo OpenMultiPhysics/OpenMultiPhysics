@@ -8,7 +8,12 @@ fn rlc_ac_sweep() {
     let (r_, l, c) = (10.0, 1e-3, 1e-5);
     let p = demo_id("el_rlc_ac");
     let res = run(&p, 0);
-    let find = |comp: &str, name: &str| res.spectra.iter().find(|s| s.comp == comp && s.name == name).unwrap_or_else(|| panic!("spectrum {comp}:{name}"));
+    let find = |comp: &str, name: &str| {
+        res.spectra
+            .iter()
+            .find(|s| s.comp == comp && s.name == name)
+            .unwrap_or_else(|| panic!("spectrum {comp}:{name}"))
+    };
     let amp = find("Vout", "voltage amplitude");
     let ph = find("Vout", "voltage phase");
     let z = find("Zin", "|Z|");

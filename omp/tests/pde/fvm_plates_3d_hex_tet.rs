@@ -7,7 +7,7 @@
 //! n = 5, 10: 3.9e-2, 9.3e-3. Asserted: hex error at n = 10 < 2.5e-2 with ratio > 3.5 and max |w| < 1e-10;
 //! tet error at n = 10 < 1.2e-2 with ratio > 3.5.
 
-use omp::pde::fvm::mesh::{graded, structured_3d, V3};
+use omp::pde::fvm::mesh::{V3, graded, structured_3d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
 fn run(n: usize, tets: bool) -> (f64, f64) {
@@ -28,15 +28,30 @@ fn run(n: usize, tets: bool) -> (f64, f64) {
             &[("left".into(), "right".into(), [l, 0.0, 0.0])],
         )
         .unwrap();
-    let bcs: Vec<PatchBc> = mesh.patches.iter().map(|p| if p.name == "sym" { PatchBc::Symmetry } else { PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic } }).collect();
-    let set = Settings { rho: 1.0, mu: nu, body_force: [g, 0.0, 0.0], n_nonorth: if tets { 1 } else { 0 }, ..Settings::default() };
+    let bcs: Vec<PatchBc> = mesh
+        .patches
+        .iter()
+        .map(|p| {
+            if p.name == "sym" { PatchBc::Symmetry } else { PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic } }
+        })
+        .collect();
+    let set = Settings {
+        rho: 1.0,
+        mu: nu,
+        body_force: [g, 0.0, 0.0],
+        n_nonorth: if tets { 1 } else { 0 },
+        ..Settings::default()
+    };
     let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [0.0; 3], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(5000, 1e-8, &mut |_, _| true);
     assert!(conv, "not converged after {it} iterations");
     let ub: f64 = (0..s.mesh.n_cells()).map(|i| s.f.u[0][i] * s.mesh.cell_volume[i]).sum::<f64>() / s.mesh.volume();
     let wmax = s.f.u[2].iter().fold(0.0f64, |a, v| a.max(v.abs()));
     let e = ub / (g * h * h / (12.0 * nu)) - 1.0;
-    println!("n {n} tets {tets}: {} cells, {it} iterations, Ub rel error {e:.3e}, max |w| {wmax:.1e}", s.mesh.n_cells());
+    println!(
+        "n {n} tets {tets}: {} cells, {it} iterations, Ub rel error {e:.3e}, max |w| {wmax:.1e}",
+        s.mesh.n_cells()
+    );
     (e, wmax)
 }
 

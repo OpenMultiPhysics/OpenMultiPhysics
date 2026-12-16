@@ -10,7 +10,7 @@
 //! 4 %, u⁺ within 6 % of the log law, anisotropy within the bands below (the eddy-viscosity models give
 //! isotropic normal stresses 2k/3 instead).
 
-use omp::pde::fvm::mesh::{graded, graded_two_sided, growth_for_first_cell, structured_2d, V3};
+use omp::pde::fvm::mesh::{V3, graded, graded_two_sided, growth_for_first_cell, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
 
 #[test]
@@ -21,11 +21,31 @@ fn fvm_rsm_channel_loglaw() {
     let q = growth_for_first_cell(half, 1.0, y1p * nu);
     let ys = graded_two_sided(ny, 2.0, q.powi(half as i32 - 1));
     let mesh = structured_2d(&graded(4, l, 1.0), &ys, 1.0, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[0] < 1e-9 { "left".into() } else if c[0] > l - 1e-9 { "right".into() } else { "wall".into() }, &[("left".into(), "right".into(), [l, 0.0, 0.0])])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < 1e-9 {
+                    "left".into()
+                } else if c[0] > l - 1e-9 {
+                    "right".into()
+                } else {
+                    "wall".into()
+                }
+            },
+            &[("left".into(), "right".into(), [l, 0.0, 0.0])],
+        )
         .unwrap();
     let bcs = vec![PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic }];
-    let set = Settings { rho: 1.0, mu: nu, body_force: [1.0, 0.0, 0.0], turbulence: Turbulence::ReynoldsStress, wall: WallTreatment::LowRe, alpha_u: 0.9, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [15.0, 0.0, 0.0], p: 0.0, k: 1.0, omega: 10.0, t: 0.0 }).unwrap();
+    let set = Settings {
+        rho: 1.0,
+        mu: nu,
+        body_force: [1.0, 0.0, 0.0],
+        turbulence: Turbulence::ReynoldsStress,
+        wall: WallTreatment::LowRe,
+        alpha_u: 0.9,
+        ..Settings::default()
+    };
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [15.0, 0.0, 0.0], p: 0.0, k: 1.0, omega: 10.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(10000, 1e-5, &mut |_, _| true);
     assert!(conv, "not converged after {it} iterations");
     let ub: f64 = (0..s.mesh.n_cells()).map(|i| s.f.u[0][i] * s.mesh.cell_volume[i]).sum::<f64>() / s.mesh.volume();

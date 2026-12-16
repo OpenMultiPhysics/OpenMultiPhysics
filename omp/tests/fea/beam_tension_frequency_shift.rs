@@ -19,13 +19,36 @@ const RHO: f64 = 7800.0;
 /// First two bending frequencies [Hz] under the end force `axial` (N, positive = tension).
 fn bending_frequencies(axial: f64) -> (f64, f64) {
     let mut bld = B::new("pre-loaded beam", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(L / 20.0)), ("min_size", n(L / 20.0)), ("wy", n(W)), ("wz", n(W)), ("E", n(E)), ("nu", n(0.3)), ("rho", n(RHO)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(L / 20.0)),
+            ("min_size", n(L / 20.0)),
+            ("wy", n(W)),
+            ("wz", n(W)),
+            ("E", n(E)),
+            ("nu", n(0.3)),
+            ("rho", n(RHO)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [L, 0.0, 0.0]], vec![]));
     let pin = bld.add("fixed_support", "Pin", 100.0, 100.0, &[("cry", b(false)), ("crz", b(false))]);
     bld.con(pin, "to", bm, "end A");
-    let roller = bld.add("fixed_support", "Roller", 100.0, 200.0, &[("cx", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
+    let roller = bld.add(
+        "fixed_support",
+        "Roller",
+        100.0,
+        200.0,
+        &[("cx", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))],
+    );
     bld.con(roller, "to", bm, "end B");
-    let ld = bld.add("force", "Axial", 500.0, 100.0, &[("dir", v3(axial, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let ld =
+        bld.add("force", "Axial", 500.0, 100.0, &[("dir", v3(axial, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(ld, "to", bm, "end B");
     let mut p = bld.p;
     p.study.kind = StudyKind::Modal;

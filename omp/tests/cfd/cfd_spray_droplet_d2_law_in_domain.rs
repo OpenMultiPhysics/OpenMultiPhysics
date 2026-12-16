@@ -15,7 +15,8 @@ fn droplet_d2_law_in_domain() {
     if !crate::common::require_lbm() {
         return;
     }
-    let (rho_l, d0, t_d, rho_g, d_v, l_v, m_v, t_b, m_g, p): (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) = (997.0, 30e-6, 350.0, 1.204, 2.5e-5, 2.26e6, 0.018015, 373.15, 0.02896, 101_325.0);
+    let (rho_l, d0, t_d, rho_g, d_v, l_v, m_v, t_b, m_g, p): (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) =
+        (997.0, 30e-6, 350.0, 1.204, 2.5e-5, 2.26e6, 0.018015, 373.15, 0.02896, 101_325.0);
     let p_sat = 101_325.0 * (-(l_v * m_v / 8.314_462_618) * (1.0 / t_d - 1.0 / t_b)).exp();
     let xs = p_sat / p;
     let ys = xs * m_v / (xs * m_v + (1.0 - xs) * m_g);
@@ -91,8 +92,12 @@ fn droplet_d2_law_in_domain() {
             assert!((dk - exact).abs() < 1e-3 * d0 * d0, "t = {tk}: d² = {dk:e} vs {exact:e} (K = {k:e} m²/s)");
         }
     }
-    let first_dead = t.iter().zip(&air).find(|(_, a)| **a < 0.5).map(|(t, _)| *t).expect("the droplet never evaporated");
-    assert!(first_dead >= (1.0 - 1e-4) * t_life - 1e-9 && first_dead <= t_life + 1.0e-3 + 1e-9, "droplet gone at {first_dead} s, lifetime d0²/K = {t_life} s");
+    let first_dead =
+        t.iter().zip(&air).find(|(_, a)| **a < 0.5).map(|(t, _)| *t).expect("the droplet never evaporated");
+    assert!(
+        first_dead >= (1.0 - 1e-4) * t_life - 1e-9 && first_dead <= t_life + 1.0e-3 + 1e-9,
+        "droplet gone at {first_dead} s, lifetime d0²/K = {t_life} s"
+    );
     let frac = last(&r, "Droplet", "evaporated mass fraction");
     assert!((frac - 1.0).abs() < 1e-3, "evaporated mass fraction {frac}");
 }

@@ -121,9 +121,16 @@ fn oscillator_errors(integrator: Integrator, start: Start) -> [f64; 3] {
 /// Asserts that both halvings of the error sequence `e` (steps h, h/2, h/4) have the observed order `order` +/- 0.25.
 fn assert_order(label: &str, e: [f64; 3], order: f64) {
     let p = [(e[0] / e[1]).log2(), (e[1] / e[2]).log2()];
-    println!("{label}: errors {:.3e}, {:.3e}, {:.3e}, observed orders {:.2}, {:.2} (expected {order})", e[0], e[1], e[2], p[0], p[1]);
+    println!(
+        "{label}: errors {:.3e}, {:.3e}, {:.3e}, observed orders {:.2}, {:.2} (expected {order})",
+        e[0], e[1], e[2], p[0], p[1]
+    );
     for (k, pk) in p.iter().enumerate() {
-        assert!((pk - order).abs() <= 0.25, "{label}: halving {} gives order {pk:.2}, expected {order} +/- 0.25 (errors {e:?})", k + 1);
+        assert!(
+            (pk - order).abs() <= 0.25,
+            "{label}: halving {} gives order {pk:.2}, expected {order} +/- 0.25 (errors {e:?})",
+            k + 1
+        );
     }
 }
 
@@ -153,7 +160,11 @@ fn newmark_average_acceleration_second_order_oscillator() {
 fn euler_variants_first_order_oscillator() {
     // Generic start (displaced, at rest): the symplectic-Euler phase offset omega h / 2 shows as a first-order error.
     assert_order("Euler implicit (Newton)", oscillator_errors(Integrator::EulerImplicit, Start::Rest), 1.0);
-    assert_order("Euler implicit, linearized", oscillator_errors(Integrator::EulerImplicitLinearized, Start::Rest), 1.0);
+    assert_order(
+        "Euler implicit, linearized",
+        oscillator_errors(Integrator::EulerImplicitLinearized, Start::Rest),
+        1.0,
+    );
 }
 
 #[test]
@@ -186,7 +197,12 @@ fn pendulum(integrator: Integrator, dt: f64, th0: f64, w0: f64) -> Project {
         "Ball",
         100.0,
         0.0,
-        &[("density", n(RHO)), ("pos", v3(L * th0.sin(), 0.0, -L * th0.cos())), ("vel", v3(L * w0 * th0.cos(), 0.0, L * w0 * th0.sin())), ("angvel", v3(0.0, -w0, 0.0))],
+        &[
+            ("density", n(RHO)),
+            ("pos", v3(L * th0.sin(), 0.0, -L * th0.cos())),
+            ("vel", v3(L * w0 * th0.cos(), 0.0, L * w0 * th0.sin())),
+            ("angvel", v3(0.0, -w0, 0.0)),
+        ],
     );
     bld.set_geom(ball, sphere_asset("Ball", [0.0; 3], R));
     let j = bld.add("revolute", "Hinge", 50.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
@@ -254,12 +270,20 @@ fn constrained_pendulum_observed_order() {
     let th0 = 30f64.to_radians();
     assert_order("pendulum, Newmark (gamma = 0.6, beta = 0.32)", pendulum_errors(Integrator::Newmark, th0, 0.0), 1.0);
     assert_order("pendulum, Euler implicit (Newton)", pendulum_errors(Integrator::EulerImplicit, th0, 0.0), 1.0);
-    assert_order("pendulum, Euler implicit, linearized", pendulum_errors(Integrator::EulerImplicitLinearized, th0, 0.0), 1.0);
+    assert_order(
+        "pendulum, Euler implicit, linearized",
+        pendulum_errors(Integrator::EulerImplicitLinearized, th0, 0.0),
+        1.0,
+    );
     // From the lowest point with an angular speed of 1.5 rad/s: HHT-alpha keeps order 2 across the constraint.
     assert_order("pendulum, HHT-alpha from the lowest point", pendulum_errors(Integrator::Hht, 0.0, 1.5), 2.0);
 }
 
 #[test]
 fn hht_second_order_when_released_from_rest_pendulum() {
-    assert_order("pendulum, HHT-alpha released from rest", pendulum_errors(Integrator::Hht, 30f64.to_radians(), 0.0), 2.0);
+    assert_order(
+        "pendulum, HHT-alpha released from rest",
+        pendulum_errors(Integrator::Hht, 30f64.to_radians(), 0.0),
+        2.0,
+    );
 }

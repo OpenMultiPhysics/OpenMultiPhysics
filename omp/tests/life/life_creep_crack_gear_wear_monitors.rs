@@ -22,7 +22,7 @@
 
 use crate::common::*;
 use crate::{metric, run_life};
-use omp::gears::iso6336::{fzg_type_c_preset, gear_fatigue_life_from_duty, rate_gear_pair, RatingOptions};
+use omp::gears::iso6336::{RatingOptions, fzg_type_c_preset, gear_fatigue_life_from_duty, rate_gear_pair};
 use std::f64::consts::PI;
 
 const T_RUN: f64 = 600.0;
@@ -47,7 +47,10 @@ fn creep_crack_gear_wear_monitors_match_their_life_laws() {
     let d_mon = metric(&res, "CreepLM", "creep damage (Robinson)");
     assert!(rel(d_mon, d_lm) < 1e-3, "Larson-Miller damage {d_mon:.6e} vs closed form {d_lm:.6e}");
     assert!(rel(metric(&res, "CreepLM", "damage"), d_lm) < 1e-3);
-    assert!(rel(metric(&res, "CreepLM", "creep strain"), 0.08 * d_lm * 100.0) < 1e-3, "LM creep strain must follow C_MG * D_LM");
+    assert!(
+        rel(metric(&res, "CreepLM", "creep strain"), 0.08 * d_lm * 100.0) < 1e-3,
+        "LM creep strain must follow C_MG * D_LM"
+    );
     assert!(rel(t_r_h(100.0), 1949.05) < 1e-4, "rupture time at 100 MPa and 650 C: {} h", t_r_h(100.0));
     // a stress of 120 MPa at the peak; temperature in K
     assert_rel_close(metric(&res, "CreepLM", "peak stress"), 120e6, 1e-3, "peak stress");
@@ -63,7 +66,8 @@ fn creep_crack_gear_wear_monitors_match_their_life_laws() {
     // ---- crack growth, Paris law, infinite plate
     let (c, m, a0, k_ic, d_sigma, s_max) = (6.9e-12_f64, 3.0_f64, 1.0e-3_f64, 60.0_f64, 200.0_f64, 250.0_f64);
     let a_c = (k_ic / s_max).powi(2) / PI;
-    let cycles = (a0.powf(1.0 - m / 2.0) - a_c.powf(1.0 - m / 2.0)) / ((m / 2.0 - 1.0) * c * (d_sigma * PI.sqrt()).powf(m));
+    let cycles =
+        (a0.powf(1.0 - m / 2.0) - a_c.powf(1.0 - m / 2.0)) / ((m / 2.0 - 1.0) * c * (d_sigma * PI.sqrt()).powf(m));
     let got = metric(&res, "Crack", "cycles to fracture");
     assert!(rel(got, cycles) < 0.01, "cycles to fracture {got:.4e} vs closed form {cycles:.4e}");
     assert_rel_close(metric(&res, "Crack", "critical crack length"), a_c, 0.01, "critical crack length");
@@ -87,7 +91,12 @@ fn creep_crack_gear_wear_monitors_match_their_life_laws() {
     assert_rel_close(metric(&res, "Gear", "contact damage"), gf.damage_contact, 1e-9, "contact damage");
     assert_rel_close(metric(&res, "Gear", "peak bending stress"), gf.peak_sigma_f_pa, 1e-9, "peak root stress");
     assert_rel_close(metric(&res, "Gear", "peak contact stress"), gf.peak_sigma_h_pa, 1e-9, "peak contact stress");
-    assert_rel_close(metric(&res, "Gear", "root bending safety S_F"), rating.bending_pinion.safety_factor_sf, 1e-9, "S_F");
+    assert_rel_close(
+        metric(&res, "Gear", "root bending safety S_F"),
+        rating.bending_pinion.safety_factor_sf,
+        1e-9,
+        "S_F",
+    );
     assert_rel_close(metric(&res, "Gear", "contact safety S_H"), rating.safety_factor_sh1, 1e-9, "S_H");
     assert!(gf.damage_bending > 0.0 && gf.damage_contact > 0.0, "the duty loads the pair");
     // 25 pinion revolutions per second over the 600 s run: exact composite trapezoidal integration over 1200 intervals
@@ -105,7 +114,10 @@ fn creep_crack_gear_wear_monitors_match_their_life_laws() {
     let depth = quad(|t| rate * (8000.0 * (OMEGA * t).sin()).max(0.0));
     assert!(rel(metric(&res, "WearCavitation", "erosion depth"), depth) < 2e-3, "erosion depth {depth:.4e} m");
     assert_rel_close(metric(&res, "WearCavitation", "peak underpressure"), 8000.0, 1e-3, "peak underpressure");
-    assert!((metric(&res, "WearCavitation", "cavitation exposure fraction") - 0.5).abs() < 0.02, "half of each period is below the vapour pressure");
+    assert!(
+        (metric(&res, "WearCavitation", "cavitation exposure fraction") - 0.5).abs() < 0.02,
+        "half of each period is below the vapour pressure"
+    );
 }
 
 #[test]

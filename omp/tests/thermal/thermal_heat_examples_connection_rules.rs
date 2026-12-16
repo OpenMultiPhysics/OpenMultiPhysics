@@ -57,5 +57,12 @@ fn thermal_heat_examples_connection_rules() {
     let body = b.add("body", "Box", 0.0, 0.0, &[]);
     let m = b.add("th_mass", "M", 100.0, 0.0, &[]);
     let p = b.p;
-    assert!(check_connection(&p, &omp::model::InterfaceRef { comp: m, interface: "node".into() }, &omp::model::InterfaceRef { comp: body, interface: "frame".into() }).is_err());
+    assert!(
+        check_connection(
+            &p,
+            &omp::model::InterfaceRef { comp: m, interface: "node".into() },
+            &omp::model::InterfaceRef { comp: body, interface: "frame".into() }
+        )
+        .is_err()
+    );
 }

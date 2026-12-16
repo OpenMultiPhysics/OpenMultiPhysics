@@ -57,23 +57,50 @@ fn thermal_network_heats_thermoelastic_bar() {
             let fb = channel(&r, "ClampB", "reaction Fx");
             // the two bars are thermally identical
             for i in 0..n {
-                assert!((tm[i] - tm_c[i]).abs() < 1e-6, "{label}: bar mean temperatures {} vs {} K at t = {} s", tm[i], tm_c[i], r.time[i]);
+                assert!(
+                    (tm[i] - tm_c[i]).abs() < 1e-6,
+                    "{label}: bar mean temperatures {} vs {} K at t = {} s",
+                    tm[i],
+                    tm_c[i],
+                    r.time[i]
+                );
             }
             // every sample: displacement and reaction follow the mean temperature rise of the part
             for i in 0..n {
                 let d = tm[i] - T0;
                 let u_exact = ALPHA * L * d;
-                assert!((ux[i] - u_exact).abs() < 0.01 * u_full, "{label}, t = {} s: free end {} m vs alpha L dT = {u_exact} m", r.time[i], ux[i]);
+                assert!(
+                    (ux[i] - u_exact).abs() < 0.01 * u_full,
+                    "{label}, t = {} s: free end {} m vs alpha L dT = {u_exact} m",
+                    r.time[i],
+                    ux[i]
+                );
                 let f_exact = E * AREA * ALPHA * d; // compression when heated: the support at x = 0 pushes the bar in +x
-                assert!((fa[i] - f_exact).abs() < 0.01 * f_full, "{label}, t = {} s: support at x = 0 {} N vs E A alpha dT = {f_exact} N", r.time[i], fa[i]);
-                assert!((fa[i] + fb[i]).abs() < 1e-5 * f_full, "{label}, t = {} s: reactions {} N and {} N do not balance", r.time[i], fa[i], fb[i]);
+                assert!(
+                    (fa[i] - f_exact).abs() < 0.01 * f_full,
+                    "{label}, t = {} s: support at x = 0 {} N vs E A alpha dT = {f_exact} N",
+                    r.time[i],
+                    fa[i]
+                );
+                assert!(
+                    (fa[i] + fb[i]).abs() < 1e-5 * f_full,
+                    "{label}, t = {} s: reactions {} N and {} N do not balance",
+                    r.time[i],
+                    fa[i],
+                    fb[i]
+                );
             }
             // end state: settled temperature, expansion, thermal stress, sign
             let (tn, tb) = (last(&r, "FreeNode", "temperature"), *tm.last().unwrap());
             assert!((tb - (T0 + d_exact)).abs() < 0.1, "{label}: part settles at {tb} K vs {} K", T0 + d_exact);
             assert!((tn - (T0 + d_exact)).abs() < 0.1, "{label}: node settles at {tn} K vs {} K", T0 + d_exact);
             // energy: what the node lost is what the part gained (equal capacities), and matches the link heat transferred
-            assert!(((tn - t_node0) + (tb - T0)).abs() < 0.1, "{label}: node changed {} K, part {} K", tn - t_node0, tb - T0);
+            assert!(
+                ((tn - t_node0) + (tb - T0)).abs() < 0.1,
+                "{label}: node changed {} K, part {} K",
+                tn - t_node0,
+                tb - T0
+            );
             let c_bar = 2700.0 * 900.0 * L * AREA;
             let e_bar = c_bar * (tb - T0);
             let e_link = last(&r, "FreeLink", "heat transferred");
@@ -82,13 +109,32 @@ fn thermal_network_heats_thermoelastic_bar() {
                 "{label}: FreeLink heat transferred {e_link} J vs bar energy change {e_bar} J"
             );
             let u_end = *ux.last().unwrap();
-            assert!(u_end * s > 0.0, "{label}: the bar must {} (free end {u_end} m)", if s > 0.0 { "expand" } else { "shorten" });
-            assert!(rel(u_end, ALPHA * L * d_exact) < 5e-3, "{label}: end displacement {u_end} m vs alpha L dT = {} m", ALPHA * L * d_exact);
+            assert!(
+                u_end * s > 0.0,
+                "{label}: the bar must {} (free end {u_end} m)",
+                if s > 0.0 { "expand" } else { "shorten" }
+            );
+            assert!(
+                rel(u_end, ALPHA * L * d_exact) < 5e-3,
+                "{label}: end displacement {u_end} m vs alpha L dT = {} m",
+                ALPHA * L * d_exact
+            );
             let f_end = *fa.last().unwrap();
-            assert!(rel(f_end, E * AREA * ALPHA * d_exact) < 5e-3, "{label}: reaction {f_end} N vs E A alpha dT = {} N", E * AREA * ALPHA * d_exact);
-            assert!(f_end * s > 0.0 && fb.last().unwrap() * s < 0.0, "{label}: heated bar is in compression (A pushes +x, B pushes -x), cooled bar in tension");
+            assert!(
+                rel(f_end, E * AREA * ALPHA * d_exact) < 5e-3,
+                "{label}: reaction {f_end} N vs E A alpha dT = {} N",
+                E * AREA * ALPHA * d_exact
+            );
+            assert!(
+                f_end * s > 0.0 && fb.last().unwrap() * s < 0.0,
+                "{label}: heated bar is in compression (A pushes +x, B pushes -x), cooled bar in tension"
+            );
             // the free bar carries no axial force
-            assert!(last(&r, "FreeClamp", "reaction Fx").abs() < 1e-5 * f_full, "{label}: free bar reaction {} N", last(&r, "FreeClamp", "reaction Fx"));
+            assert!(
+                last(&r, "FreeClamp", "reaction Fx").abs() < 1e-5 * f_full,
+                "{label}: free bar reaction {} N",
+                last(&r, "FreeClamp", "reaction Fx")
+            );
             finals.push((case, dt, u_end, f_end));
         }
     }
@@ -97,10 +143,16 @@ fn thermal_network_heats_thermoelastic_bar() {
         let pick = |dt: f64| finals.iter().find(|x| x.0 == case && x.1 == dt).map(|x| (x.2, x.3)).unwrap();
         let (u_c, f_c) = pick(40.0);
         let (u_f, f_f) = pick(10.0);
-        assert!(rel(u_c, u_f) < 2e-3 && rel(f_c, f_f) < 2e-3, "case {case}: dt 40 s -> {u_c} m, {f_c} N; dt 10 s -> {u_f} m, {f_f} N");
+        assert!(
+            rel(u_c, u_f) < 2e-3 && rel(f_c, f_f) < 2e-3,
+            "case {case}: dt 40 s -> {u_c} m, {f_c} N; dt 10 s -> {u_f} m, {f_f} N"
+        );
     }
     // mirrored direction: same magnitude, opposite sign (linear thermo-elasticity)
     let (u_hot, f_hot) = finals.iter().find(|x| x.0 == 0 && x.1 == 10.0).map(|x| (x.2, x.3)).unwrap();
     let (u_cold, f_cold) = finals.iter().find(|x| x.0 == 1 && x.1 == 10.0).map(|x| (x.2, x.3)).unwrap();
-    assert!((u_hot + u_cold).abs() < 2e-3 * u_hot.abs() && (f_hot + f_cold).abs() < 2e-3 * f_hot.abs(), "heating {u_hot} m, {f_hot} N vs cooling {u_cold} m, {f_cold} N");
+    assert!(
+        (u_hot + u_cold).abs() < 2e-3 * u_hot.abs() && (f_hot + f_cold).abs() < 2e-3 * f_hot.abs(),
+        "heating {u_hot} m, {f_hot} N vs cooling {u_cold} m, {f_cold} N"
+    );
 }

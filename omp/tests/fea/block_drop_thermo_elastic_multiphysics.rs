@@ -55,7 +55,14 @@ fn block_drop_thermo_elastic_multiphysics() {
             ],
         );
         let el_shape = omp::fe::elem_info(element).map(|e| e.shape).unwrap_or(ElemShape::Tet4);
-        bld.set_geom_mesh(blk, solid_box_asset([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_iface("all")], 0.03), el_shape, 0.03, 0.03, 1.3);
+        bld.set_geom_mesh(
+            blk,
+            solid_box_asset([-0.15, -0.04, 0.05], [0.15, 0.04, 0.13], vec![all_iface("all")], 0.03),
+            el_shape,
+            0.03,
+            0.03,
+            1.3,
+        );
         let mut p = bld.p;
         p.study.kind = StudyKind::Transient;
         p.study.t_end = 1.0;
@@ -63,7 +70,11 @@ fn block_drop_thermo_elastic_multiphysics() {
         p.study.out_dt = 2e-3;
         let r = run(&p, 0);
         let what = format!("{physics}, {element}");
-        let (uz, umax, fz) = (channel(&r, "Block", "part mean displacement z"), channel(&r, "Block", "part max displacement |u|"), channel(&r, "Floor", "contact force z"));
+        let (uz, umax, fz) = (
+            channel(&r, "Block", "part mean displacement z"),
+            channel(&r, "Block", "part max displacement |u|"),
+            channel(&r, "Floor", "contact force z"),
+        );
         if uz.iter().chain(&umax).chain(&fz).any(|v| !v.is_finite()) {
             fails.push(format!("{what}: results are not finite"));
             continue;
@@ -72,7 +83,9 @@ fn block_drop_thermo_elastic_multiphysics() {
         let from = r.time.iter().position(|t| *t >= 0.6).expect("time");
         let rest = -fz[from..].iter().sum::<f64>() / (fz.len() - from) as f64;
         let down = -uz[uz.len() - 1];
-        println!("{what}: highest mean displacement {rise:.2e} m, largest nodal displacement {reach:.4} m, rest force {rest:.3} N (weight {weight:.3} N), came down {down:.4} m");
+        println!(
+            "{what}: highest mean displacement {rise:.2e} m, largest nodal displacement {reach:.4} m, rest force {rest:.3} N (weight {weight:.3} N), came down {down:.4} m"
+        );
         if rise > 1e-4 {
             fails.push(format!("{what}: the block rises {rise:.4} m above its start height (energy gain)"));
         }

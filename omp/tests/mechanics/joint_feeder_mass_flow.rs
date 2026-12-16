@@ -29,7 +29,10 @@ fn feeder_run(vx: f64, vz: f64, t_end: f64) -> CaseResult {
 /// First time the position x of `part` reaches `plane` (linear interpolation between samples).
 fn crossing(r: &CaseResult, part: &str, plane: f64) -> f64 {
     let x = channel(r, part, "position x");
-    let k = x.iter().position(|v| *v >= plane).unwrap_or_else(|| panic!("{part} never reaches x = {plane} m (last {})", x.last().unwrap()));
+    let k = x
+        .iter()
+        .position(|v| *v >= plane)
+        .unwrap_or_else(|| panic!("{part} never reaches x = {plane} m (last {})", x.last().unwrap()));
     assert!(k > 0, "{part} starts beyond the plane");
     r.time[k - 1] + (r.time[k] - r.time[k - 1]) * (plane - x[k - 1]) / (x[k] - x[k - 1])
 }
@@ -39,7 +42,11 @@ fn feeder_conveys_parts_at_the_commanded_speed_and_mass_flow() {
     // the example commands v = (0.2, 0, 0.1) m/s
     let p = demo_id("feeder_virtual");
     let fd = p.components.iter().find(|c| c.name == "Feeder").expect("feeder");
-    assert!(matches!(fd.params.get("v"), Some(Value::Vec3(v)) if (v[0] - 0.2).abs() < 1e-12 && v[1] == 0.0), "{:?}", fd.params.get("v"));
+    assert!(
+        matches!(fd.params.get("v"), Some(Value::Vec3(v)) if (v[0] - 0.2).abs() < 1e-12 && v[1] == 0.0),
+        "{:?}",
+        fd.params.get("v")
+    );
 
     // (commanded vx, vz, t_end, plane x_p)
     let cases = [(0.1, 0.1, 5.0, -0.1), (0.2, 0.1, 3.0, -0.05), (0.3, 0.1, 3.0, 0.0)];
@@ -48,7 +55,11 @@ fn feeder_conveys_parts_at_the_commanded_speed_and_mass_flow() {
         let r = feeder_run(vx, vz, t_end);
         // the feeder body stays at rest
         let plate = channel(&r, "Plate", "position x");
-        assert!(plate.iter().all(|x| x.abs() < 1e-6), "vx = {vx}: the plate moved by up to {} m", plate.iter().fold(0.0f64, |a, x| a.max(x.abs())));
+        assert!(
+            plate.iter().all(|x| x.abs() < 1e-6),
+            "vx = {vx}: the plate moved by up to {} m",
+            plate.iter().fold(0.0f64, |a, x| a.max(x.abs()))
+        );
         // Part 1 stays on the plate for the whole run: its speed over the last second is the commanded one
         let v1 = channel(&r, "Part 1", "velocity x");
         for (t, v) in r.time.iter().zip(&v1) {
@@ -62,10 +73,16 @@ fn feeder_conveys_parts_at_the_commanded_speed_and_mass_flow() {
         let t1 = crossing(&r, "Part 1", plane);
         let (dt21, dt32) = (t2 - t3, t1 - t2);
         let expected = PITCH / vx;
-        assert!(rel(dt21, expected) < 1.5e-2 && rel(dt32, expected) < 1.5e-2, "vx = {vx}: passing intervals {dt21} s and {dt32} s vs pitch / v = {expected} s");
+        assert!(
+            rel(dt21, expected) < 1.5e-2 && rel(dt32, expected) < 1.5e-2,
+            "vx = {vx}: passing intervals {dt21} s and {dt32} s vs pitch / v = {expected} s"
+        );
         let m_dot = M_PART / (0.5 * (dt21 + dt32));
         let m_dot_exact = M_PART * vx / PITCH;
-        assert!(rel(m_dot, m_dot_exact) < 1.5e-2, "vx = {vx}: mass flow {m_dot} kg/s vs m v / pitch = {m_dot_exact} kg/s");
+        assert!(
+            rel(m_dot, m_dot_exact) < 1.5e-2,
+            "vx = {vx}: mass flow {m_dot} kg/s vs m v / pitch = {m_dot_exact} kg/s"
+        );
         flows.push(m_dot);
     }
     // proportional to the commanded speed

@@ -59,17 +59,31 @@ fn back_pressure_above_exit_shock_pressure_puts_shock_into_the_bell() {
     let low = nozzle(2.5e5, 3e-3);
     assert_eq!(low.shock_x, 0.0, "shock position {} m at 2.5 bar", low.shock_x);
     assert_eq!(low.shock_ar, 0.0, "shock area ratio {} at 2.5 bar", low.shock_ar);
-    assert!(rel(low.m_exit, low.m_exit_free) < 2e-2, "exit Mach number {} at 2.5 bar vs shock-free {}", low.m_exit, low.m_exit_free);
+    assert!(
+        rel(low.m_exit, low.m_exit_free) < 2e-2,
+        "exit Mach number {} at 2.5 bar vs shock-free {}",
+        low.m_exit,
+        low.m_exit_free
+    );
 
     // above it (and, before the fix, below 2 M_e² p_e = 5.2 bar for 4 bar): a shock stands in the divergent section
     let mid = nozzle(4e5, 6e-3);
     let high = nozzle(7e5, 6e-3);
     for (pb, o) in [(4e5, &mid), (7e5, &high)] {
         assert!(o.m_exit < 0.8, "exit Mach number {} at {pb} Pa (subsonic behind the shock)", o.m_exit);
-        assert!(o.shock_ar > 1.0 && o.shock_ar < 40.0, "shock area ratio {} at {pb} Pa lies outside the divergent section (1 .. 40)", o.shock_ar);
+        assert!(
+            o.shock_ar > 1.0 && o.shock_ar < 40.0,
+            "shock area ratio {} at {pb} Pa lies outside the divergent section (1 .. 40)",
+            o.shock_ar
+        );
         assert!(o.p_exit > 0.85 * pb && o.p_exit < 1.05 * pb, "exit pressure {} Pa vs back pressure {pb} Pa", o.p_exit);
     }
     // the shock moves upstream as the back pressure rises
-    assert!(mid.shock_ar > 1.2 * high.shock_ar, "shock area ratio {} at 4 bar vs {} at 7 bar", mid.shock_ar, high.shock_ar);
+    assert!(
+        mid.shock_ar > 1.2 * high.shock_ar,
+        "shock area ratio {} at 4 bar vs {} at 7 bar",
+        mid.shock_ar,
+        high.shock_ar
+    );
     assert!(mid.shock_x > high.shock_x, "shock position {} m at 4 bar vs {} m at 7 bar", mid.shock_x, high.shock_x);
 }

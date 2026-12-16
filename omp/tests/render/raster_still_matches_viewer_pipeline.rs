@@ -24,7 +24,12 @@ fn still_equals_viewer_pipeline_at_baseline_cameras() {
             let sc = project(&b.scene, &b.cam);
             let direct = rasterize(&sc, emath::Pos2::ZERO, W, H, 1.0, b.bg, false).rgba_bytes();
             let differing = still.rgba.chunks_exact(4).zip(direct.chunks_exact(4)).filter(|(p, q)| p != q).count();
-            assert_eq!(differing, 0, "{id} baseline camera {variant}: {differing} of {} pixels differ from the viewer pipeline", W * H);
+            assert_eq!(
+                differing,
+                0,
+                "{id} baseline camera {variant}: {differing} of {} pixels differ from the viewer pipeline",
+                W * H
+            );
         }
     }
 }

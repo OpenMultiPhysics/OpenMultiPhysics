@@ -13,11 +13,7 @@ fn solve_vd(v: f64) -> f64 {
     let (mut lo, mut hi) = (0.0, v);
     for _ in 0..200 {
         let m = 0.5 * (lo + hi);
-        if (v - m) / r - is * ((m / nvt).exp() - 1.0) > 0.0 {
-            lo = m
-        } else {
-            hi = m
-        }
+        if (v - m) / r - is * ((m / nvt).exp() - 1.0) > 0.0 { lo = m } else { hi = m }
     }
     0.5 * (lo + hi)
 }

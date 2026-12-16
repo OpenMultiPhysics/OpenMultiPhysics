@@ -46,11 +46,7 @@ fn mag_field_summary_helmholtz_3d() {
     let res = run(&p, 0);
 
     let summary = summarize_case_result(&res, None, None).expect("Helmholtz 3D summary");
-    assert!(
-        summary.peak_b_t > 0.0,
-        "expected peak_b_t > 0, got {}",
-        summary.peak_b_t
-    );
+    assert!(summary.peak_b_t > 0.0, "expected peak_b_t > 0, got {}", summary.peak_b_t);
     assert!(
         summary.total_stored_energy_j > 0.0,
         "expected positive stored energy, got {}",
@@ -58,18 +54,10 @@ fn mag_field_summary_helmholtz_3d() {
     );
 
     // 3D domain with non-empty per-region statistics
-    let dom = summary
-        .domains
-        .iter()
-        .find(|d| d.kind == "3D")
-        .expect("3D domain in Helmholtz summary");
+    let dom = summary.domains.iter().find(|d| d.kind == "3D").expect("3D domain in Helmholtz summary");
     assert_eq!(dom.comp, "HelmholtzAir");
     assert!(!dom.regions.is_empty(), "expected non-empty 3D regions[]");
-    let air = dom
-        .regions
-        .iter()
-        .find(|r| r.region == "air")
-        .expect("air region stats");
+    let air = dom.regions.iter().find(|r| r.region == "air").expect("air region stats");
     assert!(air.elem_count > 0 && air.volume_m3 > 0.0);
     assert!(air.peak_b_t > 0.0 && air.mean_b_t > 0.0);
 
@@ -77,11 +65,7 @@ fn mag_field_summary_helmholtz_3d() {
     let (n_turns, current, radius) = (100.0_f64, 2.0_f64, 0.08_f64);
     let b0_exact = 0.8_f64.powf(1.5) * MU0 * n_turns * current / radius;
 
-    let center = summary
-        .probes
-        .iter()
-        .find(|pr| pr.comp == "CenterProbe")
-        .expect("CenterProbe in summary.probes");
+    let center = summary.probes.iter().find(|pr| pr.comp == "CenterProbe").expect("CenterProbe in summary.probes");
     let bz_center = center.b_t[2];
     assert!(
         rel(bz_center, b0_exact) < 0.01,
@@ -90,11 +74,7 @@ fn mag_field_summary_helmholtz_3d() {
     );
 
     // Helmholtz uniformity at z = 20 mm (d^2 Bz / dz^2 = 0 at origin)
-    let off = summary
-        .probes
-        .iter()
-        .find(|pr| pr.comp == "AxialProbe20mm")
-        .expect("AxialProbe20mm in summary.probes");
+    let off = summary.probes.iter().find(|pr| pr.comp == "AxialProbe20mm").expect("AxialProbe20mm in summary.probes");
     assert!(
         rel(off.b_t[2], b0_exact) < 0.005,
         "Helmholtz AxialProbe20mm Bz={:.6e} T vs B0={b0_exact:.6e} T",
@@ -102,8 +82,7 @@ fn mag_field_summary_helmholtz_3d() {
     );
 
     // Domain filter selects the 3D domain cleanly
-    let filtered = summarize_case_result(&res, Some("HelmholtzAir"), None)
-        .expect("filtered HelmholtzAir summary");
+    let filtered = summarize_case_result(&res, Some("HelmholtzAir"), None).expect("filtered HelmholtzAir summary");
     assert_eq!(filtered.domains.len(), 1);
     assert_eq!(filtered.domains[0].comp, "HelmholtzAir");
 
@@ -114,11 +93,7 @@ fn mag_field_summary_helmholtz_3d() {
             .iter()
             .find(|w| w.comp == cname)
             .unwrap_or_else(|| panic!("{cname} winding summary missing"));
-        assert!(
-            rel(w.current_a, current) < 1e-6,
-            "{cname} summary current={} A vs {current} A",
-            w.current_a
-        );
+        assert!(rel(w.current_a, current) < 1e-6, "{cname} summary current={} A vs {current} A", w.current_a);
     }
 }
 
@@ -175,11 +150,7 @@ fn mag_field_summary_c_core_reluctance() {
         .iter()
         .find(|br| br.comp == "Core" && br.kind == "mag_core")
         .expect("Core branch in 0D reluctance summary");
-    assert!(
-        rel(core_br.b_t, b_c_ref) < 0.005,
-        "Core branch b_t={:.5} T vs {b_c_ref:.5} T",
-        core_br.b_t
-    );
+    assert!(rel(core_br.b_t, b_c_ref) < 0.005, "Core branch b_t={:.5} T vs {b_c_ref:.5} T", core_br.b_t);
 
     // AirGap branch B and stored energy match reluctance theory
     let gap_br = dom
@@ -187,11 +158,7 @@ fn mag_field_summary_c_core_reluctance() {
         .iter()
         .find(|br| br.comp == "AirGap" && br.kind == "mag_reluctance")
         .expect("AirGap branch in 0D reluctance summary");
-    assert!(
-        rel(gap_br.b_t, b_g_ref) < 0.005,
-        "AirGap branch b_t={:.5} T vs {b_g_ref:.5} T",
-        gap_br.b_t
-    );
+    assert!(rel(gap_br.b_t, b_g_ref) < 0.005, "AirGap branch b_t={:.5} T vs {b_g_ref:.5} T", gap_br.b_t);
     assert!(
         rel(gap_br.energy_j, w_g_ref) < 0.01,
         "AirGap branch energy={:.5} J vs 0.5*R_g*Phi^2={w_g_ref:.5} J",

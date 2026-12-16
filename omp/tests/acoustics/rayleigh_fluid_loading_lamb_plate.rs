@@ -19,8 +19,16 @@ use std::sync::atomic::AtomicBool;
 fn rayleigh_fluid_loading_lamb_plate() {
     let (a, h, rs, rf, c) = (0.1, 0.002, 7850.0, 1000.0, 1480.0);
     let (verts, tris) = disc_mesh(a, 12);
-    let shape: Vec<[f64; 3]> = verts.iter().map(|v| [0.0, 0.0, (1.0 - (v[0] * v[0] + v[1] * v[1]) / (a * a)).max(0.0).powi(2)]).collect();
-    let ms = ModalSurface { name: "plate".into(), verts, tris, freqs: vec![500.0], mass: vec![rs * h * std::f64::consts::PI * a * a / 5.0], shapes: vec![shape] };
+    let shape: Vec<[f64; 3]> =
+        verts.iter().map(|v| [0.0, 0.0, (1.0 - (v[0] * v[0] + v[1] * v[1]) / (a * a)).max(0.0).powi(2)]).collect();
+    let ms = ModalSurface {
+        name: "plate".into(),
+        verts,
+        tris,
+        freqs: vec![500.0],
+        mass: vec![rs * h * std::f64::consts::PI * a * a / 5.0],
+        shapes: vec![shape],
+    };
     let cfg = FluidLoadCfg {
         name: "radiator".into(),
         dir: [0.0, 0.0, 1.0],
@@ -40,7 +48,10 @@ fn rayleigh_fluid_loading_lamb_plate() {
     let out = fluid_loaded_analysis(&cfg, &ms, &AtomicBool::new(false), &mut |s| println!("{s}")).unwrap();
     let beta_lamb = 0.6689 * rf * a / (rs * h);
     let f_lamb = 500.0 / (1.0 + beta_lamb).sqrt();
-    println!("wet {} Hz (Lamb {f_lamb}), beta {} (Lamb {beta_lamb}), balance {}", out.f_wet[0], out.added_mass_ratio[0], out.balance_error);
+    println!(
+        "wet {} Hz (Lamb {f_lamb}), beta {} (Lamb {beta_lamb}), balance {}",
+        out.f_wet[0], out.added_mass_ratio[0], out.balance_error
+    );
     assert!((out.f_wet[0] / f_lamb - 1.0).abs() < 0.01);
     assert!((out.added_mass_ratio[0] / beta_lamb - 1.0).abs() < 0.02);
     assert!(out.balance_error < 1e-8);

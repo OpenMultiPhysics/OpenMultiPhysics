@@ -10,28 +10,55 @@ use crate::common::*;
 #[test]
 fn thick_cylinder_lame() {
     let (ri, ro, l, e, nu, pr) = (0.05f64, 0.1f64, 0.03f64, 2e11f64, 0.3f64, 1e8f64);
-    let ring = |r: f64, z: f64, n: usize| (0..n).map(move |k| {
-        let t = std::f64::consts::TAU * k as f64 / n as f64;
-        [r * t.cos(), r * t.sin(), z]
-    });
+    let ring = |r: f64, z: f64, n: usize| {
+        (0..n).map(move |k| {
+            let t = std::f64::consts::TAU * k as f64 / n as f64;
+            [r * t.cos(), r * t.sin(), z]
+        })
+    };
     let bore: Vec<[f64; 3]> = (0..=60).flat_map(|j| ring(ri, l * j as f64 / 60.0, 360)).collect();
     // the bore node nearest to 45° at mid-length (away from the symmetry planes and the end faces;
     // a node at θ = 45° ± Δθ reads (ux + uy)·cos 45° = u·cos Δθ, Δθ ≤ h/(2·ri) = 0.05: 0.13 %)
     let c45 = std::f64::consts::FRAC_1_SQRT_2;
     let mut bld = B::new("cylinder", "");
-    let cy = bld.add("fe_solid", "Cylinder", 300.0, 100.0, &[("element", ch("Tetra 10 (corotational)")), ("size", n(0.005)), ("min_size", n(0.005)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let cy = bld.add(
+        "fe_solid",
+        "Cylinder",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Tetra 10 (corotational)")),
+            ("size", n(0.005)),
+            ("min_size", n(0.005)),
+            ("E", n(e)),
+            ("nu", n(nu)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(
         cy,
         fe::FePart {
             dim: PartDim::Solid,
-            features: vec![u(Shape::Cylinder { a: [0.0; 3], b: [0.0, 0.0, l], r: ro }), s(Shape::Cylinder { a: [0.0, 0.0, -0.01], b: [0.0, 0.0, l + 0.01], r: ri }),
+            features: vec![
+                u(Shape::Cylinder { a: [0.0; 3], b: [0.0, 0.0, l], r: ro }),
+                s(Shape::Cylinder { a: [0.0, 0.0, -0.01], b: [0.0, 0.0, l + 0.01], r: ri }),
                 // quarter model: cut away x < 0 and y < 0 so the symmetry planes are flat faces of the mesh
                 s(Shape::Box { center: [-0.5, 0.0, l / 2.0], size: [1.0, 2.0, 1.0], rot: [0.0; 3] }),
-                s(Shape::Box { center: [0.0, -0.5, l / 2.0], size: [2.0, 1.0, 1.0], rot: [0.0; 3] })],
+                s(Shape::Box { center: [0.0, -0.5, l / 2.0], size: [2.0, 1.0, 1.0], rot: [0.0; 3] }),
+            ],
             plane: Plane::default(),
             areas: vec![
-                fe::Area { name: "bore".into(), sel: vec![fe::Selector::Paint { pts: bore, radius: 0.001 }], surface_only: true },
-                fe::Area { name: "probe".into(), sel: vec![fe::Selector::Nearest { point: [ri * c45, ri * c45, l / 2.0] }], surface_only: true },
+                fe::Area {
+                    name: "bore".into(),
+                    sel: vec![fe::Selector::Paint { pts: bore, radius: 0.001 }],
+                    surface_only: true,
+                },
+                fe::Area {
+                    name: "probe".into(),
+                    sel: vec![fe::Selector::Nearest { point: [ri * c45, ri * c45, l / 2.0] }],
+                    surface_only: true,
+                },
                 // a short ring (the Lamé solution with open ends does not depend on the length) keeps the direct solve small
                 plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
                 plane_area("y0", [0.0; 3], [0.0, 1.0, 0.0]),
@@ -40,7 +67,8 @@ fn thick_cylinder_lame() {
         },
     );
     for (k, (area, mask)) in [("x0", "cx"), ("y0", "cy"), ("z0", "cz")].iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
         let sp = bld.add("fixed_support", &format!("Roller {area}"), 100.0, 100.0 + 80.0 * k as f32, &prm);
         bld.con(sp, "to", cy, area);
     }
@@ -55,7 +83,12 @@ fn thick_cylinder_lame() {
     // radial displacement at 45°
     let got = (ux + uy) * c45;
     let fx = last(&r, "Inner pressure", "resultant force x");
-    println!("pressure resultant {fx:.5e} N vs p·ri·l {:.5e} N ({:+.3} %); u(ri) at 45° {got:.5e} m vs Lamé {exact:.5e} m ({:+.3} %)", pr * ri * l, 100.0 * (fx / (pr * ri * l) - 1.0), 100.0 * (got / exact - 1.0));
+    println!(
+        "pressure resultant {fx:.5e} N vs p·ri·l {:.5e} N ({:+.3} %); u(ri) at 45° {got:.5e} m vs Lamé {exact:.5e} m ({:+.3} %)",
+        pr * ri * l,
+        100.0 * (fx / (pr * ri * l) - 1.0),
+        100.0 * (got / exact - 1.0)
+    );
     assert!(rel(fx, pr * ri * l) < 1e-4, "pressure resultant {fx:.4e} N vs p·ri·l = {:.4e} N", pr * ri * l);
     // the pressure acts on the bore: resultant ≈ 0 by symmetry
     assert!(rel(got, exact) < 0.01, "u(ri) = {got:.5e} vs Lamé {exact:.5e} m");

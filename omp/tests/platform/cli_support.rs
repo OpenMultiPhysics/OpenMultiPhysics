@@ -26,7 +26,12 @@ impl Out {
     pub fn fails(&self, code: i32, needles: &[&str]) {
         assert_eq!(self.code, code, "exit code\nstdout: {}\nstderr: {}", self.stdout, self.stderr);
         for n in needles {
-            assert!(self.stderr.contains(n), "stderr should contain {n:?}\nstderr: {}\nstdout: {}", self.stderr, self.stdout);
+            assert!(
+                self.stderr.contains(n),
+                "stderr should contain {n:?}\nstderr: {}\nstdout: {}",
+                self.stderr,
+                self.stdout
+            );
         }
     }
 
@@ -34,14 +39,23 @@ impl Out {
     pub fn succeeds(&self, needles: &[&str]) {
         assert_eq!(self.code, 0, "exit code\nstdout: {}\nstderr: {}", self.stdout, self.stderr);
         for n in needles {
-            assert!(self.stdout.contains(n), "stdout should contain {n:?}\nstdout: {}\nstderr: {}", self.stdout, self.stderr);
+            assert!(
+                self.stdout.contains(n),
+                "stdout should contain {n:?}\nstdout: {}\nstderr: {}",
+                self.stdout,
+                self.stderr
+            );
         }
     }
 }
 
 /// A new empty folder under the temporary directory.
 pub fn scratch(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("omp-test-{tag}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let d = std::env::temp_dir().join(format!(
+        "omp-test-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -49,7 +63,12 @@ pub fn scratch(tag: &str) -> PathBuf {
 fn command(exe: &str, dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(exe);
     // the multi-call switch and the daemon tokens of the calling environment must not change what is tested
-    c.current_dir(dir).args(args).env_remove("OMP_MULTICALL").env_remove("OMP_WORKER_TOKEN").env_remove("OMP_SERVER_TOKEN").env("RUST_BACKTRACE", "0");
+    c.current_dir(dir)
+        .args(args)
+        .env_remove("OMP_MULTICALL")
+        .env_remove("OMP_WORKER_TOKEN")
+        .env_remove("OMP_SERVER_TOKEN")
+        .env("RUST_BACKTRACE", "0");
     c
 }
 
@@ -60,8 +79,15 @@ pub fn run_exe(exe: &str, dir: &Path, args: &[&str]) -> Out {
     std::thread::spawn(move || {
         let _ = tx.send(c.output());
     });
-    let o = rx.recv_timeout(LIMIT).unwrap_or_else(|_| panic!("{exe} {args:?} ran longer than {LIMIT:?}")).unwrap_or_else(|e| panic!("cannot start {exe}: {e}"));
-    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+    let o = rx
+        .recv_timeout(LIMIT)
+        .unwrap_or_else(|_| panic!("{exe} {args:?} ran longer than {LIMIT:?}"))
+        .unwrap_or_else(|e| panic!("cannot start {exe}: {e}"));
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
 }
 
 /// Runs `omp-cli args...` in `dir`.
@@ -85,10 +111,18 @@ pub fn rc_model(r: f64) -> Json {
 /// The RC model without its ground: the circuit has no reference node, which the model check reports as an error.
 pub fn rc_model_without_ground() -> Json {
     let mut v = rc_model(1000.0);
-    let ground: Vec<u64> = v["components"].as_array().unwrap().iter().filter(|c| c["kind"] == "el_ground").map(|c| c["id"].as_u64().unwrap()).collect();
+    let ground: Vec<u64> = v["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "el_ground")
+        .map(|c| c["id"].as_u64().unwrap())
+        .collect();
     assert_eq!(ground.len(), 1, "the example has one ground");
     v["components"].as_array_mut().unwrap().retain(|c| c["kind"] != "el_ground");
-    v["connections"].as_array_mut().unwrap().retain(|c| !ground.contains(&c["a"]["comp"].as_u64().unwrap()) && !ground.contains(&c["b"]["comp"].as_u64().unwrap()));
+    v["connections"].as_array_mut().unwrap().retain(|c| {
+        !ground.contains(&c["a"]["comp"].as_u64().unwrap()) && !ground.contains(&c["b"]["comp"].as_u64().unwrap())
+    });
     v
 }
 
@@ -100,7 +134,10 @@ pub fn write_json(dir: &Path, name: &str, v: &Json) -> String {
 
 /// The number after `final` on the line of `omp-cli run` output that shows channel `chan` (for example `C1 | voltage`).
 pub fn final_value(stdout: &str, chan: &str) -> f64 {
-    let line = stdout.lines().find(|l| l.contains(chan) && l.contains(" final ")).unwrap_or_else(|| panic!("no line with '{chan}' and 'final' in:\n{stdout}"));
+    let line = stdout
+        .lines()
+        .find(|l| l.contains(chan) && l.contains(" final "))
+        .unwrap_or_else(|| panic!("no line with '{chan}' and 'final' in:\n{stdout}"));
     let tail = line.split(" final ").nth(1).unwrap();
     tail.split_whitespace().next().unwrap().parse().unwrap_or_else(|_| panic!("not a number after 'final': {line}"))
 }
@@ -116,7 +153,11 @@ impl Daemon {
     /// prints its `http://host:port` address on stderr.
     pub fn start(exe: &str, args: &[&str]) -> Daemon {
         let mut c = command(exe, &std::env::temp_dir(), args);
-        let mut child = c.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("cannot start {exe}: {e}"));
+        let mut child = c
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot start {exe}: {e}"));
         let mut rd = std::io::BufReader::new(child.stderr.take().unwrap());
         let mut seen = String::new();
         loop {

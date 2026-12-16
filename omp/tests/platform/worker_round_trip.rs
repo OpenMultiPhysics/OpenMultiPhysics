@@ -15,7 +15,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn start(token: Option<&str>) -> (String, Arc<std::sync::atomic::AtomicBool>) {
-    let cfg = WorkerConfig { bind: "127.0.0.1:0".into(), token: token.map(str::to_string), jobs: 2, max_queue: 8, max_body_mb: 64, max_job_secs: None };
+    let cfg = WorkerConfig {
+        bind: "127.0.0.1:0".into(),
+        token: token.map(str::to_string),
+        jobs: 2,
+        max_queue: 8,
+        max_body_mb: 64,
+        max_job_secs: None,
+    };
     let w = Worker::new(cfg);
     let h: Arc<http::Handler> = Arc::new(move |r: &Request| w.handle(r));
     let (addr, stop) = http::spawn(ServerOptions::default(), h).expect("bind a loopback port");
@@ -28,7 +35,12 @@ fn rc_model() -> Project {
     if p.cases.cases.is_empty() {
         p.cases.cases.push(Case { name: "Case 1".into(), active: true });
     }
-    p.cases.params.push(CaseParam { name: "Rval".into(), unit: "Ohm".into(), description: "resistance".into(), values: vec![1000.0; p.cases.cases.len()] });
+    p.cases.params.push(CaseParam {
+        name: "Rval".into(),
+        unit: "Ohm".into(),
+        description: "resistance".into(),
+        values: vec![1000.0; p.cases.cases.len()],
+    });
     let r = p.components.iter_mut().find(|c| c.kind == "el_resistor").expect("a resistor");
     r.params.insert("r".into(), Value::Param("Rval".into()));
     p
@@ -75,7 +87,8 @@ fn token_and_upload_by_hash() {
     let (url, stop) = start(Some("s3cret"));
     let a = agent(Duration::from_secs(60));
     let get = |path: &str, tok: Option<&str>| {
-        let h: Vec<(String, String)> = tok.map(|t| vec![("Authorization".to_string(), format!("Bearer {t}"))]).unwrap_or_default();
+        let h: Vec<(String, String)> =
+            tok.map(|t| vec![("Authorization".to_string(), format!("Bearer {t}"))]).unwrap_or_default();
         http_request(&a, "GET", &format!("{url}{path}"), &h, None, 1 << 24).expect("reply")
     };
     assert_eq!(get("/v1/health", None).status, 200, "health is open");
@@ -87,7 +100,8 @@ fn token_and_upload_by_hash() {
     let body = serde_json::to_vec(&rc_model()).unwrap();
     let sha = omp::hash::sha256_hex(&body);
     // a body that does not match the hash is refused
-    let bad = http_request(&a, "PUT", &format!("{url}/v1/models/{}", "0".repeat(64)), &auth, Some(&body), 1 << 20).unwrap();
+    let bad =
+        http_request(&a, "PUT", &format!("{url}/v1/models/{}", "0".repeat(64)), &auth, Some(&body), 1 << 20).unwrap();
     assert_eq!(bad.status, 400);
     let ok = http_request(&a, "PUT", &format!("{url}/v1/models/{sha}"), &auth, Some(&body), 1 << 20).unwrap();
     assert_eq!(ok.status, 204, "{}", ok.text());

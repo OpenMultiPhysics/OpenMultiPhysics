@@ -17,7 +17,10 @@ fn fvm_cavity_ghia_re100() {
     let bcs: Vec<PatchBc> = mesh
         .patches
         .iter()
-        .map(|p| PatchBc::Wall { u: if p.name == "lid" { [1.0, 0.0, 0.0] } else { [0.0; 3] }, thermal: Thermal::Adiabatic })
+        .map(|p| PatchBc::Wall {
+            u: if p.name == "lid" { [1.0, 0.0, 0.0] } else { [0.0; 3] },
+            thermal: Thermal::Adiabatic,
+        })
         .collect();
     let set = Settings { rho: 1.0, mu: 0.01, alpha_u: 0.9, ..Settings::default() };
     let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [0.0; 3], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
@@ -29,7 +32,10 @@ fn fvm_cavity_ghia_re100() {
     let vs = s.sample_many(1, &pv);
     let eu = us.iter().zip(&GHIA_RE100_U[1..16]).map(|(a, b)| (a - b.1).abs()).fold(0.0, f64::max);
     let ev = vs.iter().zip(&GHIA_RE100_V[1..16]).map(|(a, b)| (a - b.1).abs()).fold(0.0, f64::max);
-    println!("{it} iterations: max |u − Ghia| {eu:.4}, max |v − Ghia| {ev:.4}, u(0.5, 0.4531) = {:.5} (Ghia −0.21090)", us[8]);
+    println!(
+        "{it} iterations: max |u − Ghia| {eu:.4}, max |v − Ghia| {ev:.4}, u(0.5, 0.4531) = {:.5} (Ghia −0.21090)",
+        us[8]
+    );
     assert!(eu < 0.01, "u deviation {eu}");
     assert!(ev < 0.015, "v deviation {ev}");
     assert!((us[8] + 0.2109).abs() < 0.01);

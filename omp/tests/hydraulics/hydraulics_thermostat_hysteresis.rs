@@ -16,9 +16,27 @@ use crate::common::*;
 fn thermostat_model(temp: Value, t_end: f64, dt: f64, out_dt: f64) -> Project {
     let mut b = B::new("thermostat", "hysteresis");
     let src = b.add("hyd_ambient", "Inlet", 0.0, 0.0, &[("p", f(FnSpec::Const { v: 2.0 })), ("T", temp)]);
-    let th = b.add("hyd_thermostat", "Thermostat", 200.0, 0.0, &[("T_open", n(310.0)), ("dT_full", n(6.0)), ("hyst", n(2.0)), ("tau_wax", n(1.0)), ("kvs", n(8.0))]);
-    let o1 = b.add("hyd_ambient", "Radiator", 400.0, -80.0, &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
-    let o2 = b.add("hyd_ambient", "Bypass", 400.0, 80.0, &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let th = b.add(
+        "hyd_thermostat",
+        "Thermostat",
+        200.0,
+        0.0,
+        &[("T_open", n(310.0)), ("dT_full", n(6.0)), ("hyst", n(2.0)), ("tau_wax", n(1.0)), ("kvs", n(8.0))],
+    );
+    let o1 = b.add(
+        "hyd_ambient",
+        "Radiator",
+        400.0,
+        -80.0,
+        &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
+    let o2 = b.add(
+        "hyd_ambient",
+        "Bypass",
+        400.0,
+        80.0,
+        &[("p", f(FnSpec::Const { v: 1.0 })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
     b.con(src, "node", th, "common");
     b.con(th, "rad", o1, "node");
     b.con(th, "byp", o2, "node");
@@ -86,7 +104,10 @@ fn thermostat_hysteresis() {
     assert!(heating > 100 && cooling > 100, "samples {heating} / {cooling}");
     assert!(lag_up_n > 500 && lag_dn_n > 500, "lag samples {lag_up_n} / {lag_dn_n}");
     let (up, down) = (x_at_313.0.unwrap(), x_at_313.1.unwrap());
-    assert!((up - 0.5).abs() < 0.03 && (down - 5.0 / 6.0).abs() < 0.03, "opening at 313 K: heating {up}, cooling {down}");
+    assert!(
+        (up - 0.5).abs() < 0.03 && (down - 5.0 / 6.0).abs() < 0.03,
+        "opening at 313 K: heating {up}, cooling {down}"
+    );
 
     // Explicit step-response check of the τ_wax = 1 s first-order lag: Ts(t) = 320 − 20·exp(−t / τ_wax).
     // Hydraulic thermal advection updates the sensed node after `update_valves`, introducing a 1-step

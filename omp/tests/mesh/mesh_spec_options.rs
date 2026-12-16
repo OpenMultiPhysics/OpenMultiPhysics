@@ -43,18 +43,40 @@ fn e7a_mesh_spec_ext_is_backward_compatible_and_applies() {
 
     // 2. no options: the mesh is returned as it is
     let p = part(PartDim::Solid, vec![u(Shape::Sphere { center: [0.0; 3], r: 0.05 })]);
-    let base = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Tet4, size: 0.02, min_size: 0.02, growth: 1.3 }).unwrap()).clone();
+    let base = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Tet4, size: 0.02, min_size: 0.02, growth: 1.3 })
+        .unwrap())
+    .clone();
     let same = apply_ext(base.clone(), &MeshExt::default(), 0.02).unwrap();
     assert_eq!(same.nodes, base.nodes);
     assert_eq!(same.elems, base.elems);
 
     // 3. curvature sizing: one element per 10 degrees of the sphere (h_c = 0.05 * 0.1745 = 0.0087)
-    let ext = MeshExt { sizing: Some(SizingSpec { h_max: 0.02, curvature_angle_deg: 10.0, ..Default::default() }), ..Default::default() };
+    let ext = MeshExt {
+        sizing: Some(SizingSpec { h_max: 0.02, curvature_angle_deg: 10.0, ..Default::default() }),
+        ..Default::default()
+    };
     let fine = apply_ext(base.clone(), &ext, 0.02).unwrap();
     assert!(fine.elems.len() > 2 * base.elems.len(), "{} -> {} elements", base.elems.len(), fine.elems.len());
     assert_eq!(hanging_nodes(&fine), 0, "the refined mesh must be conforming");
-    let vol = |m: &fe::Mesh| m.elems.iter().map(|e| tet_volume(m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize], m.nodes[e[3] as usize])).sum::<f64>();
-    assert!((vol(&fine) - vol(&base)).abs() < 1e-12 * vol(&base).max(1e-30) + 1e-15, "volume {} vs {}", vol(&fine), vol(&base));
+    let vol = |m: &fe::Mesh| {
+        m.elems
+            .iter()
+            .map(|e| {
+                tet_volume(
+                    m.nodes[e[0] as usize],
+                    m.nodes[e[1] as usize],
+                    m.nodes[e[2] as usize],
+                    m.nodes[e[3] as usize],
+                )
+            })
+            .sum::<f64>()
+    };
+    assert!(
+        (vol(&fine) - vol(&base)).abs() < 1e-12 * vol(&base).max(1e-30) + 1e-15,
+        "volume {} vs {}",
+        vol(&fine),
+        vol(&base)
+    );
     assert!(fine.warnings.iter().any(|w| w.contains("sizing: refined")), "{:?}", fine.warnings);
     assert_eq!(mesh_report(&fine).n_inverted, 0);
     assert!(fine.stats().contains("quality (tetrahedron)"), "{}", fine.stats());
@@ -64,21 +86,33 @@ fn e7a_mesh_spec_ext_is_backward_compatible_and_applies() {
     assert_eq!(again.elems, fine.elems);
 
     // 4. an unsatisfiable inflation reports an error instead of an invalid mesh
-    let bad = MeshExt { inflation: Some(InflationSpec { layers: 0, first_height: 0.001, ..Default::default() }), ..Default::default() };
+    let bad = MeshExt {
+        inflation: Some(InflationSpec { layers: 0, first_height: 0.001, ..Default::default() }),
+        ..Default::default()
+    };
     assert!(apply_ext(base, &bad, 0.02).is_err());
 }
 
 #[test]
 fn e7a_inflation_option_on_a_hex_mesh_keeps_the_mesh_valid() {
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
-    let base = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 }).unwrap()).clone();
+    let base = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 })
+        .unwrap())
+    .clone();
     let wall = vec![Selector::Plane { point: [0.0, 0.0, -0.05], normal: [0.0, 0.0, 1.0], tol: 1e-9 }];
-    let ext = MeshExt { inflation: Some(InflationSpec { first_height: 0.004, growth: 1.2, layers: 4, wall, ..Default::default() }), ..Default::default() };
+    let ext = MeshExt {
+        inflation: Some(InflationSpec { first_height: 0.004, growth: 1.2, layers: 4, wall, ..Default::default() }),
+        ..Default::default()
+    };
     let m = apply_ext(base.clone(), &ext, 0.025).unwrap();
     assert!(m.elems.len() > base.elems.len());
     assert!(m.warnings.iter().any(|w| w.starts_with("inflation:")), "{:?}", m.warnings);
     let rep = mesh_report(&m);
     assert_eq!(rep.n_inverted, 0, "{:?}", rep.warnings);
-    assert!(rep.stat("aspect_ratio").unwrap().max > 5.0, "thin first layer cells: {}", rep.stat("aspect_ratio").unwrap().max);
+    assert!(
+        rep.stat("aspect_ratio").unwrap().max > 5.0,
+        "thin first layer cells: {}",
+        rep.stat("aspect_ratio").unwrap().max
+    );
     assert!(rep.log_lines().iter().any(|l| l.contains("aspect")));
 }

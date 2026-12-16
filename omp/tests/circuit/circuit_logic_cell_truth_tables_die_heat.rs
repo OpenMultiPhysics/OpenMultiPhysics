@@ -37,8 +37,20 @@ fn logic_cell_truth_tables_die_heat() {
     for k in 0..16usize {
         let (a, bb, c, d) = (k & 1 == 1, k >> 1 & 1 == 1, k >> 2 & 1 == 1, k >> 3 & 1 == 1);
         // latch state at the end of the word (it settles within 10 ns of the word start)
-        latch = if d { false } else if bb { a } else { latch };
-        let ff = if d { false } else if c { true } else { a };
+        latch = if d {
+            false
+        } else if bb {
+            a
+        } else {
+            latch
+        };
+        let ff = if d {
+            false
+        } else if c {
+            true
+        } else {
+            a
+        };
         let idx = at(k as f64 * 1e-6 + 0.9e-6);
         assert_eq!(hi(nand[idx]), !(a && bb && c && d), "NAND4 in word {k}: {} V", nand[idx]);
         assert_eq!(hi(lq[idx]), latch, "latch q in word {k}: {} V", lq[idx]);
@@ -51,7 +63,8 @@ fn logic_cell_truth_tables_die_heat() {
     let t_end = *t.last().unwrap();
     let c_die = 1e-6;
     let d_t = last(&r, "Die", "temperature") - 298.15;
-    let q: f64 = ["Nand4", "Latch", "FF"].iter().map(|c| metric(&r, c, "average heat dissipation")).sum::<f64>() * t_end;
+    let q: f64 =
+        ["Nand4", "Latch", "FF"].iter().map(|c| metric(&r, c, "average heat dissipation")).sum::<f64>() * t_end;
     assert!(q > 0.0 && d_t > 0.0, "cells must dissipate heat: q = {q} J, dT = {d_t} K");
     assert_rel_close(c_die * d_t, q, 0.01, "die heat C*dT vs summed cell dissipation");
 }

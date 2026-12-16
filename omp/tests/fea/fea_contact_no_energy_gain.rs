@@ -16,7 +16,8 @@ use crate::common::*;
 #[test]
 fn fea_contact_no_energy_gain() {
     let mut bld = B::new("FE contact energy", "");
-    let fl = bld.add("floor", "Floor", 100.0, 300.0, &[("friction", n(0.3)), ("restitution", n(0.5)), ("young", n(1e7))]);
+    let fl =
+        bld.add("floor", "Floor", 100.0, 300.0, &[("friction", n(0.3)), ("restitution", n(0.5)), ("young", n(1e7))]);
     bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [4.0, 4.0, 0.2], [0.0; 3]));
     let h0 = 0.25;
     let contact_radius = 0.002;
@@ -69,6 +70,7 @@ fn fea_contact_no_energy_gain() {
     let z_end = *z.last().unwrap();
     assert!(z_end.abs() < 5e-3, "bottom at {z_end} m, floor at 0");
     let j0 = z.len() - 41;
-    let spread = z[j0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max) - z[j0..].iter().cloned().fold(f64::INFINITY, f64::min);
+    let spread = z[j0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+        - z[j0..].iter().cloned().fold(f64::INFINITY, f64::min);
     assert!(spread < 5e-4, "block still moving: {spread}");
 }

@@ -58,7 +58,10 @@ fn group_expose_save_explode_load_keep_the_circuit() {
     let r = ok(&l, "create_subassembly", json!({"components": ["R1", "C1"], "name": "RCStage"}));
     assert!(r.contains("created subassembly 'RCStage' from 2 components") && r.contains("ports: R1.p, C1.n"), "{r}");
     let list = ok(&l, "list_subassemblies", json!({}));
-    assert!(list.contains("RCStage: 2 components, 1 connections, 2 ports, 0 parameters, 1 instance(s) at the top level"), "{list}");
+    assert!(
+        list.contains("RCStage: 2 components, 1 connections, 2 ports, 0 parameters, 1 instance(s) at the top level"),
+        "{list}"
+    );
     let grouped = run_column(&l, &dir, "grouped", "RCStage/C1: voltage [V]");
     same(&grouped, &flat, "grouped against flat");
 
@@ -66,9 +69,15 @@ fn group_expose_save_explode_load_keep_the_circuit() {
     let e = call(&l, "delete_subassembly", json!({"subassembly": "RCStage"})).unwrap_err();
     assert!(e.contains("still used by instances"), "{e}");
     assert!(ok(&l, "enter_subassembly", json!({"component": "RCStage"})).contains("inside 'RCStage'"));
-    assert!(ok(&l, "expose_param", json!({"component": "R1", "key": "r", "name": "R"})).contains("R1.r is now the parameter 'R' of 'RCStage' [Ω]"));
+    assert!(
+        ok(&l, "expose_param", json!({"component": "R1", "key": "r", "name": "R"}))
+            .contains("R1.r is now the parameter 'R' of 'RCStage' [Ω]")
+    );
     assert!(ok(&l, "expose_param", json!({"component": "C1", "key": "c", "name": "C"})).contains("parameter 'C'"));
-    assert!(ok(&l, "expose_port", json!({"component": "R1", "interface": "n", "name": "mid"})).contains("R1.n is now the port 'mid'"));
+    assert!(
+        ok(&l, "expose_port", json!({"component": "R1", "interface": "n", "name": "mid"}))
+            .contains("R1.n is now the port 'mid'")
+    );
     let e = call(&l, "expose_param", json!({"component": "C1", "key": "nokey"})).unwrap_err();
     assert!(e.contains("C1 (el_capacitor) has no attribute 'nokey'"), "{e}");
     let e = call(&l, "expose_port", json!({"component": "R1", "interface": "zz"})).unwrap_err();
@@ -92,7 +101,11 @@ fn group_expose_save_explode_load_keep_the_circuit() {
     assert!(*slow.last().unwrap() < end_flat - 0.1, "the larger resistance charges slower");
 
     // a second instance with its own value, then the file round trip
-    let r = ok(&l, "add_subassembly_instance", json!({"subassembly": "RCStage", "name": "Second", "params": {"R": 500}, "x": 300, "y": 300}));
+    let r = ok(
+        &l,
+        "add_subassembly_instance",
+        json!({"subassembly": "RCStage", "name": "Second", "params": {"R": 500}, "x": 300, "y": 300}),
+    );
     assert!(r.contains("added instance") && r.contains("'Second' of 'RCStage'"), "{r}");
     assert!(ok(&l, "list_subassemblies", json!({})).contains("2 instance(s) at the top level"));
     ok(&l, "remove_component", json!({"component": "Second"}));
@@ -103,7 +116,10 @@ fn group_expose_save_explode_load_keep_the_circuit() {
 
     // ungroup the instance with R = 2 kOhm: the value is written into the inner resistor and the run is the same
     let r = ok(&l, "explode_subassembly", json!({"component": "RCStage"}));
-    assert!(r.contains("exploded 'RCStage' into 2 components") && r.contains("RCStage/R1") && r.contains("RCStage/C1"), "{r}");
+    assert!(
+        r.contains("exploded 'RCStage' into 2 components") && r.contains("RCStage/R1") && r.contains("RCStage/C1"),
+        "{r}"
+    );
     assert!(ok(&l, "get_component", json!({"component": "RCStage/R1"})).contains("r = 2000"));
     let exploded = run_column(&l, &dir, "exploded", "RCStage/C1: voltage [V]");
     same(&exploded, &slow, "exploded against grouped");
@@ -115,7 +131,10 @@ fn group_expose_save_explode_load_keep_the_circuit() {
     assert!(r.contains("added subassembly 'RCStage' from"), "{r}");
     let list = ok(&l, "list_subassemblies", json!({}));
     assert!(list.contains("RCStage: 2 components, 1 connections, 2 ports, 2 parameters"), "{list}");
-    assert!(list.contains("parameter R = 1000 (sets R1.r)") && list.contains("port R1.p") && list.contains("port C1.n"), "{list}");
+    assert!(
+        list.contains("parameter R = 1000 (sets R1.r)") && list.contains("port R1.p") && list.contains("port C1.n"),
+        "{list}"
+    );
     // placed on the open level, the second load reuses the definition and adds an instance with a unique name
     let r = ok(&l, "load_subassembly", json!({"path": file.display().to_string(), "x": 100, "y": 300}));
     assert!(r.contains("added subassembly 'RCStage'") && r.contains("instance #"), "{r}");
@@ -123,7 +142,8 @@ fn group_expose_save_explode_load_keep_the_circuit() {
     // bad arguments
     let e = call(&l, "delete_subassembly", json!({"subassembly": "nope"})).unwrap_err();
     assert!(e.contains("no subassembly 'nope'"), "{e}");
-    let e = call(&l, "save_subassembly", json!({"subassembly": "Nope", "path": file.display().to_string()})).unwrap_err();
+    let e =
+        call(&l, "save_subassembly", json!({"subassembly": "Nope", "path": file.display().to_string()})).unwrap_err();
     assert!(e.contains("no subassembly 'Nope'"), "{e}");
     let e = call(&l, "add_subassembly_instance", json!({"subassembly": "Nope"})).unwrap_err();
     assert!(e.contains("no subassembly 'Nope'") && e.contains("subassemblies: RCStage"), "{e}");

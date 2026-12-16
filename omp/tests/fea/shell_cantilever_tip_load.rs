@@ -8,10 +8,33 @@ use crate::common::*;
 fn shell_cantilever_tip_load() {
     let (l, bw, t, e, p) = (1.0f64, 0.1f64, 0.01f64, 2e9f64, 0.5f64);
     let exact = p * l.powi(3) / (3.0 * e * bw * t.powi(3) / 12.0);
-    for el in ["ANCF shell 3423 (4-node)", "ANCF shell 3443 (4-node)", "ANCF shell 3833 (8-node)", "Reissner shell (4-node)"] {
+    for el in
+        ["ANCF shell 3423 (4-node)", "ANCF shell 3443 (4-node)", "ANCF shell 3833 (8-node)", "Reissner shell (4-node)"]
+    {
         let mut bld = B::new("plate", "");
-        let sh = bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch(el)), ("size", n(0.05)), ("min_size", n(0.05)), ("t", n(t)), ("E", n(e)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
-        bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+        let sh = bld.add(
+            "fe_shell",
+            "Plate",
+            300.0,
+            100.0,
+            &[
+                ("element", ch(el)),
+                ("size", n(0.05)),
+                ("min_size", n(0.05)),
+                ("t", n(t)),
+                ("E", n(e)),
+                ("nu", n(0.0)),
+                ("rho", n(1000.0)),
+                ("gravity", b(false)),
+            ],
+        );
+        bld.set_fe(
+            sh,
+            shell(
+                vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })],
+                vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            ),
+        );
         bld.fix(sh, "root", 100.0, 100.0);
         let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p))]);
         bld.con(fz, "to", sh, "tip");

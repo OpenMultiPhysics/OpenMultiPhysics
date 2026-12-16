@@ -47,7 +47,8 @@ fn s2s_enclosure_matches_classical_exchange_formulas() {
     let (e1, e2, e3) = (0.7, 0.4, 0.9);
     let enc = Enclosure::new(&vf(area.clone(), f), &[e1, e2, e3]).unwrap();
     let (t1, t2) = (800.0, 350.0);
-    let (t, q, _) = enc.solve_nodal(&[t1, t2, 500.0], &[0.0; 3], 0.0, &[0.0; 3], &[Some(t1), Some(t2), None], 293.15).unwrap();
+    let (t, q, _) =
+        enc.solve_nodal(&[t1, t2, 500.0], &[0.0; 3], 0.0, &[0.0; 3], &[Some(t1), Some(t2), None], 293.15).unwrap();
     let (eb1, eb2) = (SIGMA * t1.powi(4), SIGMA * t2.powi(4));
     let r13 = 1.0 / (area[0] * 0.8);
     let r23 = 1.0 / (area[1] * 0.8);

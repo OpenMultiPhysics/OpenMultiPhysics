@@ -21,9 +21,12 @@
 //! criterion for the controller.
 
 use crate::common::*;
-use omp::model::CaseParam;
-use omp::opt::schema::{CmpOp, Constraint, DesignVar, Distribution, McOutputSpec, McSettings, McSetup, Objective, OptGoal, OptSetup, UncertainVar, VarKind};
 use omp::mcp::tools::{Local, call_tool};
+use omp::model::CaseParam;
+use omp::opt::schema::{
+    CmpOp, Constraint, DesignVar, Distribution, McOutputSpec, McSettings, McSetup, Objective, OptGoal, OptSetup,
+    UncertainVar, VarKind,
+};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -39,7 +42,15 @@ enum Store {
     DesignVarParam,
 }
 
-const ALL: [Store; 7] = [Store::PidMeasured, Store::PidTarget, Store::OptObjective, Store::OptConstraint, Store::McOutput, Store::McTrackedChannel, Store::DesignVarParam];
+const ALL: [Store; 7] = [
+    Store::PidMeasured,
+    Store::PidTarget,
+    Store::OptObjective,
+    Store::OptConstraint,
+    Store::McOutput,
+    Store::McTrackedChannel,
+    Store::DesignVarParam,
+];
 
 impl Store {
     /// Component the store refers to.
@@ -53,14 +64,30 @@ impl Store {
 
 /// Binds the convection coefficient of the fan to the case parameter `h_fan`.
 fn bind_h_fan(p: &mut Project) -> DesignVar {
-    p.cases.params.push(CaseParam { name: "h_fan".into(), unit: "W/m^2/K".into(), description: String::new(), values: vec![10.0; p.cases.cases.len().max(1)] });
+    p.cases.params.push(CaseParam {
+        name: "h_fan".into(),
+        unit: "W/m^2/K".into(),
+        description: String::new(),
+        values: vec![10.0; p.cases.cases.len().max(1)],
+    });
     let id = p.components.iter().find(|c| c.name == "Fan").unwrap().id;
     p.comp_mut(id).unwrap().params.insert("h".into(), Value::Param("h_fan".into()));
-    DesignVar { param: "h_fan".into(), kind: VarKind::Continuous { lo: 5.0, hi: 50.0, log_scale: false }, unit: "W/m^2/K".into(), initial: Some(10.0) }
+    DesignVar {
+        param: "h_fan".into(),
+        kind: VarKind::Continuous { lo: 5.0, hi: 50.0, log_scale: false },
+        unit: "W/m^2/K".into(),
+        initial: Some(10.0),
+    }
 }
 
 fn objective() -> Objective {
-    Objective { name: "Tfinal".into(), expr: "final(\"Mass.temperature\")".into(), goal: OptGoal::Minimize, weight: 1.0, unit: "K".into() }
+    Objective {
+        name: "Tfinal".into(),
+        expr: "final(\"Mass.temperature\")".into(),
+        goal: OptGoal::Minimize,
+        weight: 1.0,
+        unit: "K".into(),
+    }
 }
 
 /// The PID fan plant with only the store under test installed.
@@ -75,23 +102,54 @@ fn model(store: Store) -> Project {
     match store {
         Store::OptObjective | Store::DesignVarParam => {
             let v = bind_h_fan(&mut p);
-            p.opt = Some(OptSetup { vars: vec![v], objectives: vec![objective()], constraints: vec![], settings: Default::default() });
+            p.opt = Some(OptSetup {
+                vars: vec![v],
+                objectives: vec![objective()],
+                constraints: vec![],
+                settings: Default::default(),
+            });
         }
         Store::OptConstraint => {
             let v = bind_h_fan(&mut p);
             // the required objective also names Mass; a report counts for the constraint only if it names "Tmax"
             let o = objective();
-            let c = Constraint { name: "Tmax".into(), expr: "max(\"Mass.temperature\")".into(), op: CmpOp::Le, limit: 400.0, tol: 0.0 };
-            p.opt = Some(OptSetup { vars: vec![v], objectives: vec![o], constraints: vec![c], settings: Default::default() });
+            let c = Constraint {
+                name: "Tmax".into(),
+                expr: "max(\"Mass.temperature\")".into(),
+                op: CmpOp::Le,
+                limit: 400.0,
+                tol: 0.0,
+            };
+            p.opt = Some(OptSetup {
+                vars: vec![v],
+                objectives: vec![o],
+                constraints: vec![c],
+                settings: Default::default(),
+            });
         }
         Store::McOutput | Store::McTrackedChannel => {
-            p.cases.params.push(CaseParam { name: "c_mass".into(), unit: "J/K".into(), description: String::new(), values: vec![500.0; p.cases.cases.len().max(1)] });
+            p.cases.params.push(CaseParam {
+                name: "c_mass".into(),
+                unit: "J/K".into(),
+                description: String::new(),
+                values: vec![500.0; p.cases.cases.len().max(1)],
+            });
             let id = p.components.iter().find(|c| c.name == "Mass").unwrap().id;
             p.comp_mut(id).unwrap().params.insert("c".into(), Value::Param("c_mass".into()));
-            let out = McOutputSpec { name: "Tfinal".into(), expr: "final(\"Mass.temperature\")".into(), unit: "K".into(), lsl: None, usl: None };
+            let out = McOutputSpec {
+                name: "Tfinal".into(),
+                expr: "final(\"Mass.temperature\")".into(),
+                unit: "K".into(),
+                lsl: None,
+                usl: None,
+            };
             let tracked = if store == Store::McTrackedChannel { vec!["Mass.temperature".to_string()] } else { vec![] };
             p.mc = Some(McSetup {
-                vars: vec![UncertainVar { param: "c_mass".into(), unit: "J/K".into(), dist: Distribution::Uniform { lo: 450.0, hi: 550.0 } }],
+                vars: vec![UncertainVar {
+                    param: "c_mass".into(),
+                    unit: "J/K".into(),
+                    dist: Distribution::Uniform { lo: 450.0, hi: 550.0 },
+                }],
                 outputs: vec![out],
                 settings: McSettings { tracked_channels: tracked, ..Default::default() },
                 ..Default::default()
@@ -104,16 +162,24 @@ fn model(store: Store) -> Project {
 
 /// Stored text of the store, None when the entry does not exist (any more).
 fn stored_text(p: &Project, store: Store) -> Option<String> {
-    let attr = |name: &str, key: &str| p.components.iter().find(|c| c.name == name).and_then(|c| c.params.get(key)).map(|v| v.display());
+    let attr = |name: &str, key: &str| {
+        p.components.iter().find(|c| c.name == name).and_then(|c| c.params.get(key)).map(|v| v.display())
+    };
     match store {
-        Store::PidMeasured => p.components.iter().find(|c| c.kind == "ctl_pid").and_then(|c| c.params.get("meas")).map(|v| v.display()),
-        Store::PidTarget => p.components.iter().find(|c| c.kind == "ctl_pid").and_then(|c| c.params.get("target")).map(|v| v.display()),
+        Store::PidMeasured => {
+            p.components.iter().find(|c| c.kind == "ctl_pid").and_then(|c| c.params.get("meas")).map(|v| v.display())
+        }
+        Store::PidTarget => {
+            p.components.iter().find(|c| c.kind == "ctl_pid").and_then(|c| c.params.get("target")).map(|v| v.display())
+        }
         Store::OptObjective => p.opt.as_ref().and_then(|o| o.objectives.first()).map(|o| o.expr.clone()),
         Store::OptConstraint => p.opt.as_ref().and_then(|o| o.constraints.first()).map(|o| o.expr.clone()),
         Store::McOutput => p.mc.as_ref().and_then(|m| m.outputs.first()).map(|o| o.expr.clone()),
         Store::McTrackedChannel => p.mc.as_ref().and_then(|m| m.settings.tracked_channels.first()).cloned(),
         // the variable keeps naming the case parameter; what it needs is a component attribute that uses it
-        Store::DesignVarParam => attr("Fan", "h").or_else(|| p.opt.as_ref().and_then(|o| o.vars.first()).map(|v| format!("{} (no component uses it)", v.param))),
+        Store::DesignVarParam => attr("Fan", "h").or_else(|| {
+            p.opt.as_ref().and_then(|o| o.vars.first()).map(|v| format!("{} (no component uses it)", v.param))
+        }),
     }
 }
 
@@ -142,7 +208,9 @@ fn classify(p: &Project, store: Store, old: &str, new: Option<&str>) -> Outcome 
     let named = |t: &str, n: &str| t.contains(n);
     match (&text, new) {
         (None, None) => return Outcome::Followed,
-        (Some(t), Some(n)) if store != Store::DesignVarParam && named(t, n) && !named(t, old) => return Outcome::Followed,
+        (Some(t), Some(n)) if store != Store::DesignVarParam && named(t, n) && !named(t, old) => {
+            return Outcome::Followed;
+        }
         // a rename leaves the case parameter binding of an attribute untouched: nothing to follow
         (Some(_), Some(_)) if store == Store::DesignVarParam => return Outcome::Followed,
         _ => {}
@@ -150,7 +218,10 @@ fn classify(p: &Project, store: Store, old: &str, new: Option<&str>) -> Outcome 
     let msgs = validation_texts(p);
     let hit: Vec<&String> = msgs
         .iter()
-        .filter(|m| (m.contains(old) && m.contains(store.entry())) || (store == Store::DesignVarParam && m.contains("not referenced")))
+        .filter(|m| {
+            (m.contains(old) && m.contains(store.entry()))
+                || (store == Store::DesignVarParam && m.contains("not referenced"))
+        })
         .collect();
     if let Some(m) = hit.first() {
         return Outcome::Reported((*m).clone());
@@ -177,7 +248,10 @@ fn renaming_a_component_updates_or_reports_every_reference() {
         let mut p = model(store);
         assert!(stored_text(&p, store).is_some(), "{store:?}: store not installed");
         let before = validation_texts(&p);
-        assert!(!before.iter().any(|m| m.starts_with("ERROR")), "{store:?}: the model is not clean before the edit: {before:?}");
+        assert!(
+            !before.iter().any(|m| m.starts_with("ERROR")),
+            "{store:?}: the model is not clean before the edit: {before:?}"
+        );
         let id = p.components.iter().find(|c| c.name == store.subject()).unwrap().id;
         // the new name must not contain the old one ("Fan" is part of "FanPID")
         let new = if store.subject() == "Mass" { "Block" } else { "Blower" }.to_string();
@@ -185,7 +259,11 @@ fn renaming_a_component_updates_or_reports_every_reference() {
         rows.push((store, classify(&p, store, store.subject(), Some(&new))));
     }
     let dangling: Vec<_> = rows.iter().filter(|(_, o)| matches!(o, Outcome::Dangling(_))).map(|(s, _)| *s).collect();
-    assert!(dangling.is_empty(), "stores that neither follow the rename nor are reported: {dangling:?}\n{}", dangling_report(&rows, "renaming"));
+    assert!(
+        dangling.is_empty(),
+        "stores that neither follow the rename nor are reported: {dangling:?}\n{}",
+        dangling_report(&rows, "renaming")
+    );
 }
 
 #[test]
@@ -198,7 +276,11 @@ fn removing_a_component_drops_or_reports_every_reference() {
         rows.push((store, classify(&p, store, store.subject(), None)));
     }
     let dangling: Vec<_> = rows.iter().filter(|(_, o)| matches!(o, Outcome::Dangling(_))).map(|(s, _)| *s).collect();
-    assert!(dangling.is_empty(), "stores that keep a removed component silently: {dangling:?}\n{}", dangling_report(&rows, "removing"));
+    assert!(
+        dangling.is_empty(),
+        "stores that keep a removed component silently: {dangling:?}\n{}",
+        dangling_report(&rows, "removing")
+    );
 }
 
 /// A dangling reference must also be visible to a run: the controller that lost its measurement
@@ -239,16 +321,28 @@ fn mcp_rename_and_remove_keep_the_controller_consistent() {
     let check = ok(&l, "validate_model", json!({}));
     ok(&l, "save_model", json!({"path": out.display().to_string()}));
     let (q, _) = omp::run::load_file(&out).unwrap();
-    let meas = q.components.iter().find(|c| c.kind == "ctl_pid").and_then(|c| c.params.get("meas")).map(|v| v.display()).unwrap_or_default();
+    let meas = q
+        .components
+        .iter()
+        .find(|c| c.kind == "ctl_pid")
+        .and_then(|c| c.params.get("meas"))
+        .map(|v| v.display())
+        .unwrap_or_default();
     // clean up before asserting
     let _ = std::fs::remove_dir_all(&dir);
     let follows = meas.contains("Block") && !meas.contains("Mass");
     let reported = check.contains("Mass") || check.contains("measured");
-    assert!(follows || reported, "rename_component Mass -> Block left the controller measuring {meas:?} and validate_model says: {check}");
+    assert!(
+        follows || reported,
+        "rename_component Mass -> Block left the controller measuring {meas:?} and validate_model says: {check}"
+    );
 
     let l2 = Local::new();
     ok(&l2, "new_model", json!({"name": "x"}));
-    assert!(call(&l2, "rename_component", json!({"component": "Nope", "name": "B"})).is_err(), "renaming an unknown component must fail");
+    assert!(
+        call(&l2, "rename_component", json!({"component": "Nope", "name": "B"})).is_err(),
+        "renaming an unknown component must fail"
+    );
 }
 
 #[test]
@@ -270,8 +364,17 @@ fn unique_component_names_are_enforced_on_rename() {
     assert_ne!(renamed, "Mass", "rename() must never create a duplicate component name");
     let names: std::collections::HashSet<&str> = p.components.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names.len(), p.components.len(), "all component names must stay unique");
-    let target = p.components.iter().find(|c| c.kind == "ctl_pid").and_then(|c| c.params.get("target")).map(|v| v.display()).unwrap_or_default();
-    assert!(target.starts_with(&renamed) && !target.starts_with("Fan "), "controller target should follow disambiguated rename '{renamed}': {target:?}");
+    let target = p
+        .components
+        .iter()
+        .find(|c| c.kind == "ctl_pid")
+        .and_then(|c| c.params.get("target"))
+        .map(|v| v.display())
+        .unwrap_or_default();
+    assert!(
+        target.starts_with(&renamed) && !target.starts_with("Fan "),
+        "controller target should follow disambiguated rename '{renamed}': {target:?}"
+    );
     let errs = validation_errors(&p);
     assert!(errs.is_empty(), "model must remain valid after disambiguated rename: {errs:?}");
 

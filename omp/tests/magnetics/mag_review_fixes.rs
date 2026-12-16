@@ -47,7 +47,18 @@ fn sliding_dipole_static(angle0_rad: f64, axis_z: f64) -> CaseResult {
     let r_st_out = 0.036;
     let r_box = 0.055;
     let regions = vec![
-        reg(0, "stator_air", "Air", vec![union(circle(0.0, 0.0, r_box)), subtract(circle(0.0, 0.0, r_gap)), subtract(rect(0.0, 0.030, 0.012, 0.010)), subtract(rect(0.0, -0.030, 0.012, 0.010))], Some(0.0)),
+        reg(
+            0,
+            "stator_air",
+            "Air",
+            vec![
+                union(circle(0.0, 0.0, r_box)),
+                subtract(circle(0.0, 0.0, r_gap)),
+                subtract(rect(0.0, 0.030, 0.012, 0.010)),
+                subtract(rect(0.0, -0.030, 0.012, 0.010)),
+            ],
+            Some(0.0),
+        ),
         reg(1, "rotor_air", "Air", vec![union(circle(0.0, 0.0, r_gap)), subtract(circle(0.0, 0.0, r_pm))], Some(0.0)),
         reg(2, "rotor_pm", "N42 NdFeB", vec![union(circle(0.0, 0.0, r_pm))], Some(0.0)),
         reg(3, "coil_go", "Copper", vec![union(rect(0.0, 0.030, 0.012, 0.010))], Some(0.0)),
@@ -157,7 +168,10 @@ fn static_sliding_band_reads_pose_and_respects_negative_axis_sign() {
 
     assert!(tz_pos.abs() > 0.1, "static study at non-zero angle must produce significant torque: T_z = {tz_pos} N m");
     assert!(tz0.abs() < 0.05 * tz_pos.abs(), "aligned torque T_z(0) = {tz0} N m should be near zero vs {tz_pos} N m");
-    assert!(tz_pos * tz_neg_axis < 0.0, "axis (0,0,-1) must flip rotation direction: T_z(+z) = {tz_pos}, T_z(-z) = {tz_neg_axis}");
+    assert!(
+        tz_pos * tz_neg_axis < 0.0,
+        "axis (0,0,-1) must flip rotation direction: T_z(+z) = {tz_pos}, T_z(-z) = {tz_neg_axis}"
+    );
     assert_rel_close(tz_neg_axis, tz_neg_ang, 1e-2, "+pi/2 about (0,0,-1) must match -pi/2 about (0,0,+1)");
 }
 
@@ -209,10 +223,56 @@ fn multi_sliding_band_2d_couples_two_independent_rotors() {
             ("regions", Value::Text(serde_json::to_string(&regions).unwrap())),
         ],
     );
-    let w1 = bld.add("mag_winding", "Coil1", 60.0, 60.0, &[("region", Value::Text("c1_go".into())), ("return_region", Value::Text("c1_ret".into())), ("type", ch("Stranded")), ("turns", i(50)), ("i_src", f(FnSpec::Const { v: 10.0 }))]);
-    let w2 = bld.add("mag_winding", "Coil2", 60.0, 140.0, &[("region", Value::Text("c2_go".into())), ("return_region", Value::Text("c2_ret".into())), ("type", ch("Stranded")), ("turns", i(50)), ("i_src", f(FnSpec::Const { v: 10.0 }))]);
-    let pm1 = bld.add("mag_magnet", "PM1", 200.0, 20.0, &[("region", Value::Text("r1_pm".into())), ("grade", ch("N42 NdFeB")), ("dir_mode", ch("Uniform")), ("dir", v3(1.0, 0.0, 0.0))]);
-    let pm2 = bld.add("mag_magnet", "PM2", 200.0, 180.0, &[("region", Value::Text("r2_pm".into())), ("grade", ch("N42 NdFeB")), ("dir_mode", ch("Uniform")), ("dir", v3(1.0, 0.0, 0.0))]);
+    let w1 = bld.add(
+        "mag_winding",
+        "Coil1",
+        60.0,
+        60.0,
+        &[
+            ("region", Value::Text("c1_go".into())),
+            ("return_region", Value::Text("c1_ret".into())),
+            ("type", ch("Stranded")),
+            ("turns", i(50)),
+            ("i_src", f(FnSpec::Const { v: 10.0 })),
+        ],
+    );
+    let w2 = bld.add(
+        "mag_winding",
+        "Coil2",
+        60.0,
+        140.0,
+        &[
+            ("region", Value::Text("c2_go".into())),
+            ("return_region", Value::Text("c2_ret".into())),
+            ("type", ch("Stranded")),
+            ("turns", i(50)),
+            ("i_src", f(FnSpec::Const { v: 10.0 })),
+        ],
+    );
+    let pm1 = bld.add(
+        "mag_magnet",
+        "PM1",
+        200.0,
+        20.0,
+        &[
+            ("region", Value::Text("r1_pm".into())),
+            ("grade", ch("N42 NdFeB")),
+            ("dir_mode", ch("Uniform")),
+            ("dir", v3(1.0, 0.0, 0.0)),
+        ],
+    );
+    let pm2 = bld.add(
+        "mag_magnet",
+        "PM2",
+        200.0,
+        180.0,
+        &[
+            ("region", Value::Text("r2_pm".into())),
+            ("grade", ch("N42 NdFeB")),
+            ("dir_mode", ch("Uniform")),
+            ("dir", v3(1.0, 0.0, 0.0)),
+        ],
+    );
     let l1 = bld.add(
         "mag_motion_link",
         "Link1",
@@ -246,12 +306,26 @@ fn multi_sliding_band_2d_couples_two_independent_rotors() {
         ],
     );
     // Band 1 rotated +pi/2 (negative restoring T_z), Band 2 rotated -pi/2 (positive restoring T_z).
-    let s1 = bld.add("shaft", "Shaft1", 520.0, 60.0, &[("inertia", n(0.01)), ("angle0", n(std::f64::consts::FRAC_PI_2))]);
-    let s2 = bld.add("shaft", "Shaft2", 520.0, 140.0, &[("inertia", n(0.01)), ("angle0", n(-std::f64::consts::FRAC_PI_2))]);
+    let s1 =
+        bld.add("shaft", "Shaft1", 520.0, 60.0, &[("inertia", n(0.01)), ("angle0", n(std::f64::consts::FRAC_PI_2))]);
+    let s2 =
+        bld.add("shaft", "Shaft2", 520.0, 140.0, &[("inertia", n(0.01)), ("angle0", n(-std::f64::consts::FRAC_PI_2))]);
     let sg1 = bld.add("shaft_ground", "Gnd1", 680.0, 20.0, &[]);
     let sg2 = bld.add("shaft_ground", "Gnd2", 680.0, 180.0, &[]);
-    let sp1 = bld.add("torsion_spring", "Hold1", 680.0, 60.0, &[("k", n(1.0e4)), ("c", n(0.0)), ("phase", n(std::f64::consts::FRAC_PI_2))]);
-    let sp2 = bld.add("torsion_spring", "Hold2", 680.0, 140.0, &[("k", n(1.0e4)), ("c", n(0.0)), ("phase", n(-std::f64::consts::FRAC_PI_2))]);
+    let sp1 = bld.add(
+        "torsion_spring",
+        "Hold1",
+        680.0,
+        60.0,
+        &[("k", n(1.0e4)), ("c", n(0.0)), ("phase", n(std::f64::consts::FRAC_PI_2))],
+    );
+    let sp2 = bld.add(
+        "torsion_spring",
+        "Hold2",
+        680.0,
+        140.0,
+        &[("k", n(1.0e4)), ("c", n(0.0)), ("phase", n(-std::f64::consts::FRAC_PI_2))],
+    );
     for c in [w1, w2, pm1, pm2, l1, l2] {
         bld.con(c, "domain", dom, "domain");
     }
@@ -285,9 +359,8 @@ fn stator_reaction_on_fe_part_deforms_solid_without_warning() {
     let rotor_id = p.components.iter().find(|c| c.name == "Rotor").unwrap().id;
     let housing_id = p.components.iter().find(|c| c.name == "Housing").unwrap().id;
     let pivot_id = p.components.iter().find(|c| c.name == "Pivot").unwrap().id;
-    p.connections.retain(|c| {
-        c.a.comp != housing_id && c.b.comp != housing_id && c.a.comp != pivot_id && c.b.comp != pivot_id
-    });
+    p.connections
+        .retain(|c| c.a.comp != housing_id && c.b.comp != housing_id && c.a.comp != pivot_id && c.b.comp != pivot_id);
     p.components.retain(|c| c.id != housing_id && c.id != pivot_id);
     p.set(rotor_id, "fixed", b(true));
 
@@ -301,11 +374,15 @@ fn stator_reaction_on_fe_part_deforms_solid_without_warning() {
     p.set(fe_id, "rho", n(2000.0));
     p.set(fe_id, "gravity", b(false));
     let mut asset = box_asset("StatorFE", [-0.15, 0.0, 0.0], [0.08, 0.08, 0.04], [0.0; 3]);
-    asset.interfaces = vec![
-        box_iface("base", [-0.20, -0.045, -0.03], [-0.10, -0.035, 0.03]),
-        all_iface("body"),
-    ];
-    asset.mesh_spec = Some(MeshSpec { enabled: true, shape: ElemShape::Tet4, size: 0.035, min_size: 0.025, growth: 1.3, ..Default::default() });
+    asset.interfaces = vec![box_iface("base", [-0.20, -0.045, -0.03], [-0.10, -0.035, 0.03]), all_iface("body")];
+    asset.mesh_spec = Some(MeshSpec {
+        enabled: true,
+        shape: ElemShape::Tet4,
+        size: 0.035,
+        min_size: 0.025,
+        growth: 1.3,
+        ..Default::default()
+    });
     let aid = p.add_geometry(asset);
     p.bind_geometry(fe_id, aid, None, None);
     let fix_id = p.add("fixed_support", [800.0, 380.0]);
@@ -348,7 +425,8 @@ fn reluctance_0d_stator_reaction_conserves_momentum_and_offset_com_gets_exact_mo
     let (m_mover, m_stator) = (0.2, 0.5);
     let (ni, area, g0) = (120.0, 4e-4, 2e-3);
     let mut bld = B::new("reluctance_recoil", "");
-    let mmf = bld.add("mag_mmf", "Coil", 80.0, 100.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: ni }))]);
+    let mmf =
+        bld.add("mag_mmf", "Coil", 80.0, 100.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: ni }))]);
     let gap = bld.add(
         "mag_reluctance",
         "Gap",
@@ -399,7 +477,8 @@ fn reluctance_0d_stator_reaction_conserves_momentum_and_offset_com_gets_exact_mo
     // omega_y / v_ref_z = (m * dx) / (I_yy + m * dx^2) for small angles.
     let (m_off, iyy, dx_com) = (1.0, 0.02, 0.05);
     let mut b2 = B::new("reluctance_offset_com", "");
-    let mmf2 = b2.add("mag_mmf", "Coil", 80.0, 100.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: ni }))]);
+    let mmf2 =
+        b2.add("mag_mmf", "Coil", 80.0, 100.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: ni }))]);
     let gap2 = b2.add(
         "mag_reluctance",
         "Gap",
@@ -440,7 +519,10 @@ fn reluctance_0d_stator_reaction_conserves_momentum_and_offset_com_gets_exact_mo
     assert_rel_close(channel(&r2, "Gap", "force")[0], f0_exact, 1e-3, "initial gap force");
     let vz_ref_end = last(&r2, "OffsetBody", "velocity z");
     let wy_end = last(&r2, "OffsetBody", "angular velocity y");
-    assert!(vz_ref_end > 1e-4 && wy_end > 1e-4, "offset COM body must translate (+z) and pitch (+y): vz={vz_ref_end}, wy={wy_end}");
+    assert!(
+        vz_ref_end > 1e-4 && wy_end > 1e-4,
+        "offset COM body must translate (+z) and pitch (+y): vz={vz_ref_end}, wy={wy_end}"
+    );
     let expected_ratio = (m_off * dx_com) / (iyy + m_off * dx_com * dx_com);
     assert_rel_close(wy_end / vz_ref_end, expected_ratio, 0.03, "offset-COM pitch/heave ratio m*dx/(I_yy + m*dx^2)");
 }

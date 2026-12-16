@@ -36,20 +36,43 @@ fn thermal_two_identical_units_one_node() {
     for i in 0..n {
         let (d2, d1) = (t2[i] - 300.0, t1[i] - 300.0);
         assert!((d2 - 2.0 * d1).abs() < 1e-6 * rise_end, "t = {} s: rise {d2} K vs 2 x {d1} K", r2.time[i]);
-        assert!((q2[i] - 2.0 * q1[i]).abs() < 1e-6 * 20.0, "t = {} s: heat flow {} W vs 2 x {} W", r2.time[i], q2[i], q1[i]);
+        assert!(
+            (q2[i] - 2.0 * q1[i]).abs() < 1e-6 * 20.0,
+            "t = {} s: heat flow {} W vs 2 x {} W",
+            r2.time[i],
+            q2[i],
+            q1[i]
+        );
         let exact = rise_end * (1.0 - (-r2.time[i] / tau).exp());
         assert!((d2 - exact).abs() < 0.02 * rise_end, "t = {} s: rise {d2} K vs {exact} K", r2.time[i]);
     }
-    assert!((t2[n - 1] - 300.0 - rise_end).abs() < 0.02 * rise_end, "two resistors settle {} K above ambient", t2[n - 1] - 300.0);
-    assert!(rel(last(&r2, "Rth", "heat flow"), 20.0) < 1e-3 && rel(last(&r1, "Rth", "heat flow"), 10.0) < 1e-3, "end heat flow {} W (two), {} W (one)", last(&r2, "Rth", "heat flow"), last(&r1, "Rth", "heat flow"));
+    assert!(
+        (t2[n - 1] - 300.0 - rise_end).abs() < 0.02 * rise_end,
+        "two resistors settle {} K above ambient",
+        t2[n - 1] - 300.0
+    );
+    assert!(
+        rel(last(&r2, "Rth", "heat flow"), 20.0) < 1e-3 && rel(last(&r1, "Rth", "heat flow"), 10.0) < 1e-3,
+        "end heat flow {} W (two), {} W (one)",
+        last(&r2, "Rth", "heat flow"),
+        last(&r1, "Rth", "heat flow")
+    );
     for c in ["R1", "R2"] {
         assert!(rel(last(&r2, c, "power"), 10.0) < 1e-9, "{c} power {} W", last(&r2, c, "power"));
     }
 
     // (b) two convections on one held plate
-    let (ca, cb, c1) = (last(&r2, "ConvA", "heat flow"), last(&r2, "ConvB", "heat flow"), last(&r1, "ConvA", "heat flow"));
+    let (ca, cb, c1) =
+        (last(&r2, "ConvA", "heat flow"), last(&r2, "ConvB", "heat flow"), last(&r1, "ConvA", "heat flow"));
     assert!(rel(c1, 250.0) < 1e-9, "single convection {c1} W vs h A dT = 250 W");
-    assert!(rel(ca, c1) < 1e-9 && rel(cb, c1) < 1e-9, "each of the two convections carries {ca} W and {cb} W vs {c1} W alone");
+    assert!(
+        rel(ca, c1) < 1e-9 && rel(cb, c1) < 1e-9,
+        "each of the two convections carries {ca} W and {cb} W vs {c1} W alone"
+    );
     let (p2, p1) = (last(&r2, "Plate", "heat flow in"), last(&r1, "Plate", "heat flow in"));
-    assert!(rel(p2, 2.0 * p1) < 1e-9 && rel(p2, ca + cb) < 1e-9, "plate gives out {p2} W vs 2 x {p1} W and {} W", ca + cb);
+    assert!(
+        rel(p2, 2.0 * p1) < 1e-9 && rel(p2, ca + cb) < 1e-9,
+        "plate gives out {p2} W vs 2 x {p1} W and {} W",
+        ca + cb
+    );
 }

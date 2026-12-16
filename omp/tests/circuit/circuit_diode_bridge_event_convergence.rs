@@ -83,7 +83,10 @@ fn scenario(ls: f64, c: f64, t_end: f64, steps: [f64; 3], tol_coarse: f64, tol_f
             check_log(&r, &format!("L = {ls:e}, C = {c:e}, h = {h:e}"));
             let (res, vc) = balance(&r);
             println!("L = {ls:e}, C = {c:e}, h = {h:e}: energy residual {res:e}, v_C(end) = {vc}");
-            assert!(res.abs() < if *h == steps[2] { tol_fine } else { tol_coarse }, "h = {h:e}: energy residual {res:e}");
+            assert!(
+                res.abs() < if *h == steps[2] { tol_fine } else { tol_coarse },
+                "h = {h:e}: energy residual {res:e}"
+            );
             (res, vc)
         })
         .collect();

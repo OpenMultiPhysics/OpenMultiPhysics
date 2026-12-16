@@ -28,7 +28,14 @@ fn common(extra: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
 }
 
 fn ign(react: &str) -> Vec<(&'static str, Value)> {
-    common(vec![("t_a", n(1100.0)), ("t_b", n(1100.0)), ("n", i(1)), ("reactor", ch(react)), ("t_max", n(0.01)), ("xaxis", ch("Temperature T [K]"))])
+    common(vec![
+        ("t_a", n(1100.0)),
+        ("t_b", n(1100.0)),
+        ("n", i(1)),
+        ("reactor", ch(react)),
+        ("t_max", n(0.01)),
+        ("xaxis", ch("Temperature T [K]")),
+    ])
 }
 
 #[test]
@@ -39,13 +46,31 @@ fn ignition_study_reactor_and_equilibrium_agree() {
     let mut b = B::new("H2–air ignition: study components", "");
     b.add("chem_ignition", "Ign CP", 0.0, 0.0, &ign("Constant pressure (adiabatic)"));
     b.add("chem_ignition", "Ign CV", 0.0, 100.0, &ign("Constant volume (adiabatic)"));
-    b.add("chem_reactor", "Reactor", 0.0, 200.0, &common(vec![("reactor", ch("Constant pressure (adiabatic)")), ("t_end", n(0.02)), ("n_out", i(20000)), ("species", Value::Text("H2, O2, H2O".into()))]));
+    b.add(
+        "chem_reactor",
+        "Reactor",
+        0.0,
+        200.0,
+        &common(vec![
+            ("reactor", ch("Constant pressure (adiabatic)")),
+            ("t_end", n(0.02)),
+            ("n_out", i(20000)),
+            ("species", Value::Text("H2, O2, H2O".into())),
+        ]),
+    );
     b.add(
         "chem_equilibrium",
         "Equilibrium",
         0.0,
         300.0,
-        &common(vec![("sweep", ch("Equivalence ratio φ")), ("phi_a", n(1.0)), ("phi_b", n(1.0)), ("n", i(1)), ("mode", ch("HP: adiabatic, constant pressure (flame temperature)")), ("species", Value::Text("H2O".into()))]),
+        &common(vec![
+            ("sweep", ch("Equivalence ratio φ")),
+            ("phi_a", n(1.0)),
+            ("phi_b", n(1.0)),
+            ("n", i(1)),
+            ("mode", ch("HP: adiabatic, constant pressure (flame temperature)")),
+            ("species", Value::Text("H2O".into())),
+        ]),
     );
     b.p.study.kind = StudyKind::Static;
     let r = run(&b.p, 0);
@@ -55,11 +80,18 @@ fn ignition_study_reactor_and_equilibrium_agree() {
     let t_ign = metric(&r, "Reactor", "t_ign (steepest T rise)");
     assert!(tau_cp > 1e-5 && tau_cp < 1e-3, "constant-pressure delay {tau_cp} s");
     assert!(rel(tau_cp, t_ign) < 0.02, "ignition-study delay {tau_cp} s vs reactor t_ign {t_ign} s");
-    assert!(tau_cv > 1e-5 && tau_cv < tau_cp, "constant-volume delay {tau_cv} s should be shorter than the constant-pressure {tau_cp} s");
+    assert!(
+        tau_cv > 1e-5 && tau_cv < tau_cp,
+        "constant-volume delay {tau_cv} s should be shorter than the constant-pressure {tau_cp} s"
+    );
 
     let t_final = metric(&r, "Reactor", "T_final");
     let t_eq = metric(&r, "Equilibrium", "T_eq");
     assert!(t_eq > 2600.0 && t_eq < 2800.0, "HP equilibrium temperature {t_eq} K");
     assert!((t_final - t_eq).abs() < 0.5, "reactor temperature after 20 ms {t_final} K vs HP equilibrium {t_eq} K");
-    assert!(rel(metric(&r, "Reactor", "p_final"), 101325.0) < 1e-6, "reactor pressure {} Pa", metric(&r, "Reactor", "p_final"));
+    assert!(
+        rel(metric(&r, "Reactor", "p_final"), 101325.0) < 1e-6,
+        "reactor pressure {} Pa",
+        metric(&r, "Reactor", "p_final")
+    );
 }

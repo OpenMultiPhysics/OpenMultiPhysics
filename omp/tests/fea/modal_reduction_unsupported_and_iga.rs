@@ -24,11 +24,35 @@ fn modal_reduction_unsupported_and_iga() {
     let errs = validation_errors(&anc);
     assert!(errs.iter().any(|e| e.to_lowercase().contains("modal reduction")), "ANCF beam: {errs:?}");
     let r = run_case(&anc, 0, &AtomicBool::new(false), &mut |_| {});
-    assert!(r.error.as_deref().map(|e| e.to_lowercase().contains("reduction") || e.contains("not valid")).unwrap_or(false), "ANCF beam run: {:?}", r.error);
+    assert!(
+        r.error.as_deref().map(|e| e.to_lowercase().contains("reduction") || e.contains("not valid")).unwrap_or(false),
+        "ANCF beam run: {:?}",
+        r.error
+    );
 
     let mut bld = B::new("reduced solid", "");
-    let blk = bld.add("fe_solid", "Block", 300.0, 100.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.1)), ("min_size", n(0.1)), ("reduce", b(true)), ("n_modes", i(4)), ("gravity", b(false))]);
-    bld.set_fe(blk, solid_box([0.0; 3], [0.4, 0.2, 0.2], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [0.4, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let blk = bld.add(
+        "fe_solid",
+        "Block",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Tetra 4 (corotational)")),
+            ("size", n(0.1)),
+            ("min_size", n(0.1)),
+            ("reduce", b(true)),
+            ("n_modes", i(4)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        blk,
+        solid_box(
+            [0.0; 3],
+            [0.4, 0.2, 0.2],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [0.4, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(blk, "root", 100.0, 100.0);
     let mut tet = bld.p;
     tet.study.kind = StudyKind::Modal;
@@ -47,7 +71,13 @@ fn modal_reduction_unsupported_and_iga() {
     let (rr, rf) = (run(&reduced, 0), run(&full, 0));
     assert!(rr.modes.len() >= 4 && rf.modes.len() >= 4, "{} reduced / {} full modes", rr.modes.len(), rf.modes.len());
     for k in 0..4 {
-        assert!(rel(rr.modes[k].freq, rf.modes[k].freq) < 0.01, "mode {}: {} (reduced) vs {} Hz (full)", k + 1, rr.modes[k].freq, rf.modes[k].freq);
+        assert!(
+            rel(rr.modes[k].freq, rf.modes[k].freq) < 0.01,
+            "mode {}: {} (reduced) vs {} Hz (full)",
+            k + 1,
+            rr.modes[k].freq,
+            rf.modes[k].freq
+        );
     }
     let (e, rho, l) = (1e9f64, 1000.0f64, 10.0f64);
     let (i_, a) = (0.2 * 0.1f64.powi(3) / 12.0, 0.1 * 0.2);

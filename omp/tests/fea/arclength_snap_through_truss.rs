@@ -20,11 +20,32 @@ fn arclength_snap_through_truss() {
     let p_lim = load(h - (l_lim * l_lim - a * a).sqrt()); // 6285 N
 
     let mut bld = B::new("von Mises truss", "");
-    let tr = bld.add("fe_line", "Truss", 300.0, 100.0, &[("element", ch("Truss bar")), ("size", n(1.5)), ("min_size", n(1.5)), ("d", n(d)), ("E", n(e)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let tr = bld.add(
+        "fe_line",
+        "Truss",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Truss bar")),
+            ("size", n(1.5)),
+            ("min_size", n(1.5)),
+            ("d", n(d)),
+            ("E", n(e)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(tr, line(vec![[-a, 0.0, 0.0], [0.0, 0.0, h], [a, 0.0, 0.0]], vec![near_area("apex", [0.0, 0.0, h])]));
     bld.fix(tr, "end A", 100.0, 100.0);
     bld.fix(tr, "end B", 100.0, 200.0);
-    let guide = bld.add("fixed_support", "Guide", 100.0, 300.0, &[("cx", b(false)), ("cz", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
+    let guide = bld.add(
+        "fixed_support",
+        "Guide",
+        100.0,
+        300.0,
+        &[("cx", b(false)), ("cz", b(false)), ("crx", b(false)), ("cry", b(false)), ("crz", b(false))],
+    );
     bld.con(guide, "to", tr, "apex");
     let ld = bld.add("force", "Load", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     bld.con(ld, "to", tr, "apex");
@@ -40,7 +61,11 @@ fn arclength_snap_through_truss() {
 
     let lambda = channel(&r, "study", "load factor");
     let has = |name: &str| r.channels.iter().any(|c| c.comp == "Truss" && c.name == name);
-    let uz = if has("apex displacement z") { channel(&r, "Truss", "apex displacement z") } else { channel(&r, "Truss", "apex mean displacement z") };
+    let uz = if has("apex displacement z") {
+        channel(&r, "Truss", "apex displacement z")
+    } else {
+        channel(&r, "Truss", "apex mean displacement z")
+    };
     assert_eq!(lambda.len(), uz.len());
     assert!(lambda.len() >= 10, "only {} points on the path", lambda.len());
 

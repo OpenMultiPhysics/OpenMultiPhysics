@@ -31,11 +31,13 @@ fn fvm_ddes_shielding() {
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => PatchBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1];
-                    let d = (y - hs).min(ht - y);
-                    [u0 * (d / 1.5).min(1.0).powf(1.0 / 7.0), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1];
+                        let d = (y - hs).min(ht - y);
+                        [u0 * (d / 1.5).min(1.0).powf(1.0 / 7.0), 0.0, 0.0]
+                    })
+                    .collect(),
                 k,
                 omega: w,
                 t: 0.0,
@@ -44,8 +46,15 @@ fn fvm_ddes_shielding() {
             _ => PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic },
         })
         .collect();
-    let set = Settings { rho: 1.0, mu: 1.0 / 37400.0, turbulence: Turbulence::KOmegaSst, wall: WallTreatment::Automatic, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 1e-3, omega: 1.0, t: 0.0 }).unwrap();
+    let set = Settings {
+        rho: 1.0,
+        mu: 1.0 / 37400.0,
+        turbulence: Turbulence::KOmegaSst,
+        wall: WallTreatment::Automatic,
+        ..Settings::default()
+    };
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 1e-3, omega: 1.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(3000, 1e-5, &mut |_, _| true);
     assert!(conv, "steady SST not converged after {it} iterations");
     let nut_rans = s.f.nut.clone();
@@ -61,7 +70,10 @@ fn fvm_ddes_shielding() {
     let n = s.mesh.n_cells();
     let up: Vec<usize> = (0..n).filter(|&i| c[i][0] < -0.5 * hs && y[i] < 0.05 * hs).collect();
     let up_min = up.iter().map(|&i| fs[i]).fold(1.0, f64::min);
-    let sl_min = (0..n).filter(|&i| c[i][0] > hs && c[i][0] < 4.0 * hs && c[i][1] > 0.8 * hs && c[i][1] < 1.2 * hs).map(|i| fs[i]).fold(1.0, f64::min);
+    let sl_min = (0..n)
+        .filter(|&i| c[i][0] > hs && c[i][0] < 4.0 * hs && c[i][1] > 0.8 * hs && c[i][1] < 1.2 * hs)
+        .map(|i| fs[i])
+        .fold(1.0, f64::min);
     println!("{} upstream wall cells: min f_s {up_min:.4}; shear layer min f_s {sl_min:.4}", up.len());
     assert!(!up.is_empty());
     assert!(up_min > 0.9, "boundary layer not shielded: {up_min}");

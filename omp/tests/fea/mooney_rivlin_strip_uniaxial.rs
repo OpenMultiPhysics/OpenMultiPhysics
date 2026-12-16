@@ -48,7 +48,14 @@ fn mooney_rivlin_strip_uniaxial() {
                 ("gravity", b(false)),
             ],
         );
-        bld.set_fe(bar, solid_box([0.0; 3], [l, 0.01, 0.01], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+        bld.set_fe(
+            bar,
+            solid_box(
+                [0.0; 3],
+                [l, 0.01, 0.01],
+                vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            ),
+        );
         bld.fix(bar, "root", 100.0, 100.0);
         let pl = bld.add("pressure", "Pull", 500.0, 100.0, &[("p", n(p)), ("flip", b(true))]);
         bld.con(pl, "surface", bar, "tip");

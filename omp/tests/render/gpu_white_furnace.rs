@@ -26,7 +26,13 @@ fn white_furnace_returns_the_environment_radiance() {
         for (seed, e) in arr(&case["rel_error"]).iter().enumerate() {
             let e = num(e);
             let tol = case.get("tolerance").map(num).unwrap_or(0.01);
-            assert!(e.abs() <= tol, "{name}, seed {}: mean differs from the expected {} by {:.3} %", seed + 1, case["expected"], 100.0 * e);
+            assert!(
+                e.abs() <= tol,
+                "{name}, seed {}: mean differs from the expected {} by {:.3} %",
+                seed + 1,
+                case["expected"],
+                100.0 * e
+            );
         }
         if let Some(d) = case.get("cpu_vs_table") {
             // the uncompensated lobe: the expected value is the quadrature E-bar, which must agree with the tabulated values

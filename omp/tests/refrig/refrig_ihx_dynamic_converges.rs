@@ -29,9 +29,17 @@ fn co2_loop_with_ihx_settles_on_the_steady_point() {
     let r = run(&p, case);
     let p_high = last(&r, "Compressor", "discharge pressure");
     assert!((p_high - 9.0e6).abs() < 0.02 * 9.0e6, "gas cooler pressure {p_high} Pa vs set point 9 MPa");
-    let (qc, qh, pw) = (last(&r, "Compressor", "cooling capacity"), last(&r, "Compressor", "heating capacity"), last(&r, "Compressor", "shaft power"));
+    let (qc, qh, pw) = (
+        last(&r, "Compressor", "cooling capacity"),
+        last(&r, "Compressor", "heating capacity"),
+        last(&r, "Compressor", "shaft power"),
+    );
     let balance = qh - qc;
-    assert!((balance - 0.9 * pw).abs() < 0.03 * 0.9 * pw, "heating − cooling = {balance} W vs (1 − f_loss)·P_shaft = {} W", 0.9 * pw);
+    assert!(
+        (balance - 0.9 * pw).abs() < 0.03 * 0.9 * pw,
+        "heating − cooling = {balance} W vs (1 − f_loss)·P_shaft = {} W",
+        0.9 * pw
+    );
     let qs = last(&steady, "Compressor", "cooling capacity");
     assert!(rel(qc, qs) < 0.03, "cooling capacity {qc} W vs steady solve {qs} W");
     let ihx = channel(&r, "InternalHX", "heat flow");

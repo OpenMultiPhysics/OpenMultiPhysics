@@ -15,39 +15,20 @@ use omp::model::{Case, ChoiceCaseParam};
 #[test]
 fn csg_bracket_choice_param_tet4_and_hex8_equilibrium() {
     let mut p = demo_id("csg_bracket");
-    p.cases.cases = vec![
-        Case { name: "Tet4".into(), active: true },
-        Case { name: "Hex8".into(), active: true },
-    ];
+    p.cases.cases = vec![Case { name: "Tet4".into(), active: true }, Case { name: "Hex8".into(), active: true }];
     p.cases.choice_params.push(ChoiceCaseParam {
         name: "elem_type".into(),
         description: "Bracket FE solid element formulation".into(),
-        options: vec![
-            "Tetra 4 (corotational)".into(),
-            "Hexa 8 (corotational)".into(),
-        ],
-        values: vec![
-            "Tetra 4 (corotational)".into(),
-            "Hexa 8 (corotational)".into(),
-        ],
+        options: vec!["Tetra 4 (corotational)".into(), "Hexa 8 (corotational)".into()],
+        values: vec!["Tetra 4 (corotational)".into(), "Hexa 8 (corotational)".into()],
     });
-    let bracket = p
-        .components
-        .iter_mut()
-        .find(|c| c.name == "Bracket")
-        .expect("Bracket component in csg_bracket");
-    bracket
-        .params
-        .insert("element".into(), Value::Param("elem_type".into()));
+    let bracket = p.components.iter_mut().find(|c| c.name == "Bracket").expect("Bracket component in csg_bracket");
+    bracket.params.insert("element".into(), Value::Param("elem_type".into()));
 
     let exact_reaction = 500.0_f64.hypot(2000.0); // 2061.5528128 N
 
     let r_tet = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
-    assert!(
-        r_tet.error.is_none(),
-        "Case 0 (Tetra 4) failed: {:?}",
-        r_tet.error
-    );
+    assert!(r_tet.error.is_none(), "Case 0 (Tetra 4) failed: {:?}", r_tet.error);
     let f_tet = last(&r_tet, "Support1", "reaction |F|");
     assert!(
         rel(f_tet, exact_reaction) < 1e-3,
@@ -56,11 +37,7 @@ fn csg_bracket_choice_param_tet4_and_hex8_equilibrium() {
     );
 
     let r_hex = run_case(&p, 1, &AtomicBool::new(false), &mut |_| {});
-    assert!(
-        r_hex.error.is_none(),
-        "Case 1 (Hexa 8) failed: {:?}",
-        r_hex.error
-    );
+    assert!(r_hex.error.is_none(), "Case 1 (Hexa 8) failed: {:?}", r_hex.error);
     let f_hex = last(&r_hex, "Support1", "reaction |F|");
     assert!(
         rel(f_hex, exact_reaction) < 1e-3,
@@ -90,8 +67,5 @@ fn csg_bracket_cancel_stops_promptly() {
         "expected STOPPED error on pre-cancelled run, got {:?}",
         res.error
     );
-    assert!(
-        elapsed < 1.0,
-        "pre-cancelled csg_bracket should return promptly, took {elapsed:.3} s"
-    );
+    assert!(elapsed < 1.0, "pre-cancelled csg_bracket should return promptly, took {elapsed:.3} s");
 }

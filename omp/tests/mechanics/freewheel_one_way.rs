@@ -11,7 +11,11 @@ fn freewheel_one_way() {
     let t = channel(&r, "Freewheel", "transmitted torque");
     let peak = w.iter().cloned().fold(0.0, f64::max);
     assert!(peak > 1.0, "the output is not driven: peak speed {peak}");
-    assert!(w.iter().all(|v| *v > -1e-3 * peak), "the output turns backward: min {}", w.iter().cloned().fold(f64::INFINITY, f64::min));
+    assert!(
+        w.iter().all(|v| *v > -1e-3 * peak),
+        "the output turns backward: min {}",
+        w.iter().cloned().fold(f64::INFINITY, f64::min)
+    );
     // overrunning (output faster than the input): no torque
     for k in 0..w.len() {
         if w[k] - wd[k] > 0.05 * peak {

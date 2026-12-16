@@ -26,7 +26,10 @@ fn radar_reports_the_missing_render_backend() {
     let has_backend_error = errs.iter().any(|m| m.contains("need a Chrono::Sensor ray tracing backend"));
     let has_unavailable = errs.iter().any(|m| m.contains("built without Chrono::Sensor"));
     match omp::chrono::sensor_available() {
-        2 => assert!(!has_backend_error && !has_unavailable, "a build with a render backend must accept a radar: {errs:#?}"),
+        2 => assert!(
+            !has_backend_error && !has_unavailable,
+            "a build with a render backend must accept a radar: {errs:#?}"
+        ),
         1 => assert!(has_backend_error, "no render backend: expected the backend error, got {errs:#?}"),
         _ => assert!(has_unavailable, "no Chrono::Sensor: expected the unavailable error, got {errs:#?}"),
     }
@@ -44,8 +47,14 @@ fn radar_rejects_invalid_geometry() {
         (vec![("rate", n(0.0))], "sample rate must be > 0"),
     ] {
         let errs = errors(&radar(&params));
-        assert!(errs.iter().any(|m| m.contains(needle)), "{params:?}: expected an error containing '{needle}', got {errs:#?}");
+        assert!(
+            errs.iter().any(|m| m.contains(needle)),
+            "{params:?}: expected an error containing '{needle}', got {errs:#?}"
+        );
     }
     // the default radar has no geometry error
-    assert!(!errors(&radar(&[])).iter().any(|m| m.contains("field of view") || m.contains("maximum distance")), "default radar");
+    assert!(
+        !errors(&radar(&[])).iter().any(|m| m.contains("field of view") || m.contains("maximum distance")),
+        "default radar"
+    );
 }

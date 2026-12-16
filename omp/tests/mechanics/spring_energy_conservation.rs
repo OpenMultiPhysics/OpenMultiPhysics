@@ -9,10 +9,22 @@ fn spring_energy_conservation() {
     let (m, k) = (1.0, 100.0);
     let mut bld = B::new("spring energy", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 100.0, 0.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, -1.0))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        100.0,
+        0.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m)), ("pos", v3(0.0, 0.0, -1.0))],
+    );
     bld.set_geom(mass, sphere_asset("Mass", [0.0; 3], 0.05));
     let guide = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
-    let sp = bld.add("tsda", "Spring", 0.0, 100.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, -1.0)), ("k", n(k)), ("c", n(0.0)), ("l0", n(1.0))]);
+    let sp = bld.add(
+        "tsda",
+        "Spring",
+        0.0,
+        100.0,
+        &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(0.0, 0.0, -1.0)), ("k", n(k)), ("c", n(0.0)), ("l0", n(1.0))],
+    );
     bld.add("energy_probe", "Energy", 200.0, 100.0, &[]);
     bld.con(guide, "A", mass, "frame");
     bld.con(guide, "B", gnd, "frame");
@@ -34,6 +46,10 @@ fn spring_energy_conservation() {
     let emax = elastic.iter().cloned().fold(0.0, f64::max);
     assert!(rel(emax, scale) < 1e-2, "max elastic energy {emax} vs {scale}");
     for i in 0..r.time.len() {
-        assert!((elastic[i] - 0.5 * k * defl[i] * defl[i]).abs() < 1e-9 * scale.max(1.0), "elastic energy at {}", r.time[i]);
+        assert!(
+            (elastic[i] - 0.5 * k * defl[i] * defl[i]).abs() < 1e-9 * scale.max(1.0),
+            "elastic energy at {}",
+            r.time[i]
+        );
     }
 }

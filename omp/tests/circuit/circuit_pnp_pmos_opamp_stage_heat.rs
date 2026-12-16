@@ -32,7 +32,8 @@ fn pnp_pmos_opamp_stage_heat() {
 
     // PNP
     let (ic, ib, ie) = (channel(&r, "Q1", "Ic"), channel(&r, "Q1", "Ib"), channel(&r, "Q1", "Ie"));
-    let (veb, vec_, pw, tj) = (channel(&r, "Q1", "Veb"), channel(&r, "Q1", "Vec"), channel(&r, "Q1", "power"), channel(&r, "Q1", "Tj"));
+    let (veb, vec_, pw, tj) =
+        (channel(&r, "Q1", "Veb"), channel(&r, "Q1", "Vec"), channel(&r, "Q1", "power"), channel(&r, "Q1", "Tj"));
     let (t_nom, is0, bf0, eg) = (298.15, 1e-14, 100.0, 1.11);
     for k in 1..n_s {
         let tk = tj[k] + 273.15;
@@ -43,17 +44,30 @@ fn pnp_pmos_opamp_stage_heat() {
         close(veb[k], vt * (ic[k].abs() / is_t).ln(), 1e-3, &format!("PNP Veb at sample {k}"));
         close(ic[k] + ib[k] + ie[k], 0.0, 1e-9, "PNP terminal currents");
         close(ie[k], 0.02, 1e-9, "PNP emitter current");
-        assert_rel_close(pw[k], vec_[k] * ic[k].abs() + veb[k] * ib[k].abs(), 1e-6, &format!("PNP power at sample {k}"));
+        assert_rel_close(
+            pw[k],
+            vec_[k] * ic[k].abs() + veb[k] * ib[k].abs(),
+            1e-6,
+            &format!("PNP power at sample {k}"),
+        );
     }
     assert!(tj[n_s - 1] > tj[1] + 20.0, "PNP die must heat: {} -> {} C", tj[1], tj[n_s - 1]);
 
     // PMOS
-    let (vsd, isd, pm, tp) = (channel(&r, "Mp", "Vsd"), channel(&r, "Mp", "Isd"), channel(&r, "Mp", "power"), channel(&r, "Mp", "Tj"));
+    let (vsd, isd, pm, tp) =
+        (channel(&r, "Mp", "Vsd"), channel(&r, "Mp", "Isd"), channel(&r, "Mp", "power"), channel(&r, "Mp", "Tj"));
     for k in 1..n_s {
         close(vsd[k] + 2.0 * isd[k], 1.8, 1e-6, &format!("PMOS loop at sample {k}"));
         assert_rel_close(pm[k], vsd[k] * isd[k], 1e-6, &format!("PMOS power at sample {k}"));
     }
-    assert!(isd[n_s - 1] < 0.98 * isd[1] && tp[n_s - 1] > tp[1] + 10.0, "PMOS current {} -> {} A, Tj {} -> {} C", isd[1], isd[n_s - 1], tp[1], tp[n_s - 1]);
+    assert!(
+        isd[n_s - 1] < 0.98 * isd[1] && tp[n_s - 1] > tp[1] + 10.0,
+        "PMOS current {} -> {} A, Tj {} -> {} C",
+        isd[1],
+        isd[n_s - 1],
+        tp[1],
+        tp[n_s - 1]
+    );
 
     // inverting amplifier, closed form of the Thevenin macromodel
     let (a0, ro, rin, rf, rl, vin, iq) = (1e5, 50.0, 1e3, 4.7e3, 1e3, 0.5, 1e-3);
@@ -74,7 +88,8 @@ fn pnp_pmos_opamp_stage_heat() {
         close(i_pos.abs(), iq, 1e-8, "positive supply current = I_Q");
         close(i_neg.abs(), iq + i_out_ex.abs(), 1e-7, "negative supply current = I_Q + |I_out|");
         let delivered: f64 = ["Vin", "Vpos", "Vss"].iter().map(|c| channel(&r, c, "power delivered")[k]).sum();
-        let absorbed: f64 = ["Rin", "Rf", "Rload"].iter().map(|c| channel(&r, c, "power")[k]).sum::<f64>() + channel(&r, "U1", "power")[k];
+        let absorbed: f64 = ["Rin", "Rf", "Rload"].iter().map(|c| channel(&r, c, "power")[k]).sum::<f64>()
+            + channel(&r, "U1", "power")[k];
         assert_rel_close(delivered, absorbed, 1e-6, &format!("Tellegen at sample {k}"));
     }
 

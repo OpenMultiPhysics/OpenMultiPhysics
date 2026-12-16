@@ -43,11 +43,7 @@ fn fs_laplace_droplet() {
         "Droplet",
         0.0,
         120.0,
-        &[
-            ("source", ch("Sphere / circle")),
-            ("center", v3(0.0, 0.0, 0.0)),
-            ("radius", n(rad)),
-        ],
+        &[("source", ch("Sphere / circle")), ("center", v3(0.0, 0.0, 0.0)), ("radius", n(rad))],
     );
     let probe = bld.add("cfd_probe", "Center", 150.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0))]);
     bld.con(drop_liq, "domain", dom, "objects");
@@ -65,23 +61,14 @@ fn fs_laplace_droplet() {
     let m0 = mass[1];
     let m1 = *mass.last().unwrap();
     let mass_err = (m1 - m0).abs() / m0;
-    assert!(
-        mass_err < 1.0e-5,
-        "2D Laplace droplet mass error = {mass_err:.3e} >= 1e-5"
-    );
+    assert!(mass_err < 1.0e-5, "2D Laplace droplet mass error = {mass_err:.3e} >= 1e-5");
 
     let viz = r.cfd.as_ref().expect("CFD viz missing");
     let d_viz = &viz.domains[0];
     let u_max_lat = last(&r, "Box", "max. flow speed") * d_viz.dt / d_viz.dx;
-    assert!(
-        u_max_lat < 5.0e-4,
-        "spurious velocity max_u_lat = {u_max_lat:.3e} >= 5e-4"
-    );
+    assert!(u_max_lat < 5.0e-4, "spurious velocity max_u_lat = {u_max_lat:.3e} >= 5e-4");
 
     let dp_meas = last(&r, "Center", "gauge pressure");
     let dp_exact = sigma / rad;
-    assert!(
-        rel(dp_meas, dp_exact) < 0.05,
-        "Laplace Δp = {dp_meas:.4} Pa vs σ/R = {dp_exact:.4} Pa"
-    );
+    assert!(rel(dp_meas, dp_exact) < 0.05, "Laplace Δp = {dp_meas:.4} Pa vs σ/R = {dp_exact:.4} Pa");
 }

@@ -42,14 +42,35 @@ fn frozen_air_properties_match_the_tables_and_thermodynamic_identities() {
     );
     b.p.study.kind = StudyKind::Static;
     let r = run(&b.p, 0);
-    let get = |name: &str| r.curves.iter().find(|c| c.comp == "Air" && c.name == name).unwrap_or_else(|| panic!("curve {name}: {:?}", r.curves.iter().map(|c| &c.name).collect::<Vec<_>>()));
+    let get = |name: &str| {
+        r.curves
+            .iter()
+            .find(|c| c.comp == "Air" && c.name == name)
+            .unwrap_or_else(|| panic!("curve {name}: {:?}", r.curves.iter().map(|c| &c.name).collect::<Vec<_>>()))
+    };
     let t = get("cp").x.clone();
-    let (cp, cv, h, s, w, g, a, rho) = (get("cp").y.clone(), get("cv (frozen composition)").y.clone(), get("h").y.clone(), get("s").y.clone(), get("W (mean molar mass)").y.clone(), get("γ (frozen)").y.clone(), get("a (frozen sound speed)").y.clone(), get("ρ").y.clone());
+    let (cp, cv, h, s, w, g, a, rho) = (
+        get("cp").y.clone(),
+        get("cv (frozen composition)").y.clone(),
+        get("h").y.clone(),
+        get("s").y.clone(),
+        get("W (mean molar mass)").y.clone(),
+        get("γ (frozen)").y.clone(),
+        get("a (frozen sound speed)").y.clone(),
+        get("ρ").y.clone(),
+    );
     assert_eq!(t.len(), 29);
     let at = |tk: f64| t.iter().position(|x| (x - tk).abs() < 1e-6).unwrap_or_else(|| panic!("no point at {tk} K"));
 
     // textbook values
-    let table = [(300.0, 1.005, 1.400), (400.0, 1.013, 1.395), (500.0, 1.029, 1.387), (600.0, 1.051, 1.377), (800.0, 1.099, 1.354), (1000.0, 1.142, 1.336)];
+    let table = [
+        (300.0, 1.005, 1.400),
+        (400.0, 1.013, 1.395),
+        (500.0, 1.029, 1.387),
+        (600.0, 1.051, 1.377),
+        (800.0, 1.099, 1.354),
+        (1000.0, 1.142, 1.336),
+    ];
     for (tk, cp_t, k_t) in table {
         let j = at(tk);
         assert!(rel(cp[j], 1e3 * cp_t) < 5e-3, "cp({tk} K) = {} J/kg·K vs table {} J/kg·K", cp[j], 1e3 * cp_t);
@@ -61,8 +82,20 @@ fn frozen_air_properties_match_the_tables_and_thermodynamic_identities() {
     }
     // identities
     for j in 0..t.len() {
-        assert!(rel(rho[j], P * w[j] / (RU * t[j])) < 1e-6, "ρ({} K) = {} vs p·W/(R_u·T) = {}", t[j], rho[j], P * w[j] / (RU * t[j]));
-        assert!(rel(cp[j] - cv[j], RU / w[j]) < 1e-6, "cp − cv at {} K = {} vs R_u/W = {}", t[j], cp[j] - cv[j], RU / w[j]);
+        assert!(
+            rel(rho[j], P * w[j] / (RU * t[j])) < 1e-6,
+            "ρ({} K) = {} vs p·W/(R_u·T) = {}",
+            t[j],
+            rho[j],
+            P * w[j] / (RU * t[j])
+        );
+        assert!(
+            rel(cp[j] - cv[j], RU / w[j]) < 1e-6,
+            "cp − cv at {} K = {} vs R_u/W = {}",
+            t[j],
+            cp[j] - cv[j],
+            RU / w[j]
+        );
         assert!(rel(g[j], cp[j] / cv[j]) < 1e-6, "γ at {} K = {} vs cp/cv = {}", t[j], g[j], cp[j] / cv[j]);
         let a_ref = (g[j] * RU / w[j] * t[j]).sqrt();
         assert!(rel(a[j], a_ref) < 1e-6, "a({} K) = {} vs √(γRT) = {a_ref}", t[j], a[j]);

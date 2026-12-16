@@ -12,12 +12,39 @@ fn timoshenko_deep_beam() {
     let bend = p * l.powi(3) / (3.0 * e * i);
     let cowper = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu);
     let mut fails = vec![];
-    for (el, kappa) in [("Euler beam", f64::INFINITY), ("Tapered Timoshenko beam", 5.0 / 6.0), ("Tapered Timoshenko beam (FPM)", 5.0 / 6.0), ("IGA beam (Cosserat rod)", cowper)] {
+    for (el, kappa) in [
+        ("Euler beam", f64::INFINITY),
+        ("Tapered Timoshenko beam", 5.0 / 6.0),
+        ("Tapered Timoshenko beam (FPM)", 5.0 / 6.0),
+        ("IGA beam (Cosserat rod)", cowper),
+    ] {
         let mut bld = B::new("deep cantilever", "");
-        let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(el)), ("size", n(0.05)), ("min_size", n(0.05)), ("wy", n(h)), ("wz", n(h)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0)), ("gravity", b(false))]);
+        let bm = bld.add(
+            "fe_line",
+            "Beam",
+            300.0,
+            100.0,
+            &[
+                ("element", ch(el)),
+                ("size", n(0.05)),
+                ("min_size", n(0.05)),
+                ("wy", n(h)),
+                ("wz", n(h)),
+                ("E", n(e)),
+                ("nu", n(nu)),
+                ("rho", n(7800.0)),
+                ("gravity", b(false)),
+            ],
+        );
         bld.set_fe(bm, line(vec![[0.0; 3], [l, 0.0, 0.0]], vec![]));
         bld.fix(bm, "end A", 100.0, 100.0);
-        let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+        let fz = bld.add(
+            "force",
+            "TipLoad",
+            500.0,
+            100.0,
+            &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+        );
         bld.con(fz, "to", bm, "end B");
         let mut prj = bld.p;
         static_study(&mut prj);

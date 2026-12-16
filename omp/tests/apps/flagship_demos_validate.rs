@@ -24,20 +24,9 @@ fn all_six_thermal_management_flagship_demos_validate_cleanly() {
             .map(|i| i.text(&p))
             .filter(|t| !t.contains("multithreaded direct solver") && !t.contains("no compute device found"))
             .collect();
-        assert!(
-            errors.is_empty(),
-            "{id}: validation errors:\n{}",
-            errors.join("\n")
-        );
-        assert!(
-            warnings.is_empty(),
-            "{id}: validation warnings:\n{}",
-            warnings.join("\n")
-        );
+        assert!(errors.is_empty(), "{id}: validation errors:\n{}", errors.join("\n"));
+        assert!(warnings.is_empty(), "{id}: validation warnings:\n{}", warnings.join("\n"));
         let n_cases = p.cases.cases.len().max(1);
-        assert_eq!(
-            n_cases, expected_cases,
-            "{id}: expected {expected_cases} case(s), got {n_cases}"
-        );
+        assert_eq!(n_cases, expected_cases, "{id}: expected {expected_cases} case(s), got {n_cases}");
     }
 }

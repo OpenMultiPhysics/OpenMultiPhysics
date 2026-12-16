@@ -35,6 +35,9 @@ fn natural_convection_matches_churchill_chu() {
     let (h_corr, h_res) = (mean("Cylinder correlation"), mean("Cylinder resolved"));
     assert!(rel(h_corr, h_cc) < 0.01, "correlation h {h_corr} vs Churchill–Chu {h_cc}");
     let ratio = h_res / h_morgan;
-    assert!((0.95..1.2).contains(&ratio), "resolved h {h_res} vs Morgan {h_morgan} (ratio {ratio}, Churchill–Chu {h_cc})");
+    assert!(
+        (0.95..1.2).contains(&ratio),
+        "resolved h {h_res} vs Morgan {h_morgan} (ratio {ratio}, Churchill–Chu {h_cc})"
+    );
     assert!(last(&r, "Plume probe", "velocity y") > 0.02, "no plume");
 }

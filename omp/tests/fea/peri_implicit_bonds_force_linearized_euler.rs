@@ -26,11 +26,18 @@ fn peri_implicit_bonds_force_linearized_euler() {
                 needs_linearized_euler(&q)
             );
         } else {
-            assert!(needs_linearized_euler(&q).is_none(), "peri_elastic with {integrator:?}: {:?}", needs_linearized_euler(&q));
+            assert!(
+                needs_linearized_euler(&q).is_none(),
+                "peri_elastic with {integrator:?}: {:?}",
+                needs_linearized_euler(&q)
+            );
         }
     }
     let mut p = demo_id("peri_implicit");
     p.study.t_end = p.study.t_end.min(0.02);
     let r = run(&p, 0);
-    assert!(r.data.iter().flatten().all(|v| v.is_finite()), "the implicit peridynamic example gives non-finite results");
+    assert!(
+        r.data.iter().flatten().all(|v| v.is_finite()),
+        "the implicit peridynamic example gives non-finite results"
+    );
 }

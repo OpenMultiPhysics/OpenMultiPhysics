@@ -56,7 +56,9 @@ struct Arr<'a> {
 
 /// Writes an ASCII VTU of tetrahedra.
 fn write_vtu(path: &Path, pts: &[Pt], tets: &[[usize; 4]], arrays: &[Arr]) {
-    let mut s = String::from("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n<UnstructuredGrid>\n");
+    let mut s = String::from(
+        "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n<UnstructuredGrid>\n",
+    );
     s += &format!("<Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">\n<PointData>\n", pts.len(), tets.len());
     for Arr { name, nc, f } in arrays {
         s += &format!("<DataArray type=\"Float64\" Name=\"{name}\" NumberOfComponents=\"{nc}\" format=\"ascii\">\n");
@@ -103,7 +105,12 @@ fn files(tag: &str) -> Files {
     let u = |p: Pt| vec![-W * p[1], W * p[0], 0.0];
     let zero = |_p: Pt| vec![0.0];
     let tet = [[0usize, 1, 2, 3]];
-    write_vtu(&dir.join("src.vtu"), &SIMPLEX, &tet, &[Arr { name: "T", nc: 1, f: &t }, Arr { name: "u", nc: 3, f: &u }]);
+    write_vtu(
+        &dir.join("src.vtu"),
+        &SIMPLEX,
+        &tet,
+        &[Arr { name: "T", nc: 1, f: &t }, Arr { name: "u", nc: 3, f: &u }],
+    );
     write_vtu(&dir.join("shifted.vtu"), &SIMPLEX, &tet, &[Arr { name: "T", nc: 1, f: &t_shift }]);
     let inner: Vec<Pt> = SIMPLEX.iter().map(|p| [0.1 + 0.3 * p[0], 0.1 + 0.3 * p[1], 0.1 + 0.3 * p[2]]).collect();
     write_vtu(&dir.join("inner.vtu"), &inner, &tet, &[Arr { name: "T", nc: 1, f: &zero }]);
@@ -118,7 +125,8 @@ fn probe_line_gives_samples_and_the_exact_integral() {
     // a line inside the tetrahedron from the origin to (a, a, a): T goes from 1 to 1 + 10 a
     let a = 0.25;
     let len = a * 3f64.sqrt();
-    let r = json_of(&l, "probe_line", json!({"path": f.src, "field": "T", "start": [0, 0, 0], "end": [a, a, a], "n": 5}));
+    let r =
+        json_of(&l, "probe_line", json!({"path": f.src, "field": "T", "start": [0, 0, 0], "end": [a, a, a], "n": 5}));
     assert!(close(r["length_inside"].as_f64().unwrap(), len, 1e-9), "{r}");
     let end = 1.0 + 10.0 * a;
     assert!(close(r["exact_integral"].as_f64().unwrap(), len * (1.0 + end) / 2.0, 1e-9), "{r}");
@@ -138,13 +146,19 @@ fn probe_line_gives_samples_and_the_exact_integral() {
     assert!(close(r["length_inside"].as_f64().unwrap(), 3f64.sqrt() / 3.0, 1e-9), "{r}");
     assert!(close(r["exact_integral"].as_f64().unwrap(), 3f64.sqrt() * (1.0 / 3.0 + 5.0 / 9.0), 1e-9), "{r}");
     // a component of a vector field: u.y = w x
-    let r = json_of(&l, "probe_line", json!({"path": f.src, "field": "u.y", "start": [0, 0, 0], "end": [0.5, 0, 0], "n": 3}));
+    let r = json_of(
+        &l,
+        "probe_line",
+        json!({"path": f.src, "field": "u.y", "start": [0, 0, 0], "end": [0.5, 0, 0], "n": 3}),
+    );
     assert!(close(r["max"].as_f64().unwrap(), W * 0.5, 1e-9), "{r}");
 
     // bad arguments name the problem
-    let e = call(&l, "probe_line", json!({"path": f.src, "field": "nope", "start": [0, 0, 0], "end": [1, 0, 0]})).unwrap_err();
+    let e = call(&l, "probe_line", json!({"path": f.src, "field": "nope", "start": [0, 0, 0], "end": [1, 0, 0]}))
+        .unwrap_err();
     assert!(e.contains("no field 'nope'") && e.contains("point data: T, u"), "{e}");
-    let e = call(&l, "probe_line", json!({"path": f.src, "field": "T", "start": [0, 0], "end": [1, 0, 0]})).unwrap_err();
+    let e =
+        call(&l, "probe_line", json!({"path": f.src, "field": "T", "start": [0, 0], "end": [1, 0, 0]})).unwrap_err();
     assert!(e.contains("'start' must have 3 numbers"), "{e}");
     let e = call(&l, "probe_line", json!({"path": f.dir.join("missing.vtu").display().to_string(), "field": "T", "start": [0, 0, 0], "end": [1, 0, 0]})).unwrap_err();
     assert!(e.contains("missing.vtu") && e.contains("No such file"), "{e}");
@@ -162,13 +176,20 @@ fn field_calculator_and_vortex_cores_match_closed_forms() {
     let (mean, count) = (r["stats"]["mean"].as_f64().unwrap(), r["stats"]["count"].as_u64().unwrap());
     assert_eq!(count, 4);
     assert!(close(mean, 38f64.sqrt(), 1e-9), "|grad T| = {mean}");
-    assert!(close(r["stats"]["min"].as_f64().unwrap(), r["stats"]["max"].as_f64().unwrap(), 1e-9), "uniform gradient: {r}");
+    assert!(
+        close(r["stats"]["min"].as_f64().unwrap(), r["stats"]["max"].as_f64().unwrap(), 1e-9),
+        "uniform gradient: {r}"
+    );
     assert!(close(r["stats"]["integral"].as_f64().unwrap(), 38f64.sqrt() * v, 1e-9), "{r}");
     let r = json_of(&l, "field_calculator", json!({"path": f.src, "expression": "mag(curl(u))"}));
     assert!(close(r["stats"]["mean"].as_f64().unwrap(), 2.0 * W, 1e-9), "|curl u| = 2 w: {r}");
     // the result can be written next to the input fields
     let out = f.dir.join("calc_out.vtu");
-    let r = json_of(&l, "field_calculator", json!({"path": f.src, "expression": "T * 2 + 1", "name": "t2", "output": out.display().to_string()}));
+    let r = json_of(
+        &l,
+        "field_calculator",
+        json!({"path": f.src, "expression": "T * 2 + 1", "name": "t2", "output": out.display().to_string()}),
+    );
     assert!(close(r["stats"]["max"].as_f64().unwrap(), 2.0 * 6.0 + 1.0, 1e-9), "{r}");
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("Name=\"t2\"") && text.contains("Name=\"T\""), "output lacks the result or the input field");
@@ -177,10 +198,17 @@ fn field_calculator_and_vortex_cores_match_closed_forms() {
 
     // rigid rotation: Q = w^2, lambda2 = -w^2, vorticity 2 w, everything is a core
     let r = json_of(&l, "vortex_cores", json!({"path": f.src}));
-    assert!(close(r["q_max"].as_f64().unwrap(), W * W, 1e-9) && close(r["q_min"].as_f64().unwrap(), W * W, 1e-9), "{r}");
+    assert!(
+        close(r["q_max"].as_f64().unwrap(), W * W, 1e-9) && close(r["q_min"].as_f64().unwrap(), W * W, 1e-9),
+        "{r}"
+    );
     assert!(close(r["lambda2_max"].as_f64().unwrap(), -W * W, 1e-9), "{r}");
     assert!(close(r["vorticity_max"].as_f64().unwrap(), 2.0 * W, 1e-9), "{r}");
-    assert!(close(r["total_volume"].as_f64().unwrap(), v, 1e-9) && close(r["core_volume_fraction"].as_f64().unwrap(), 1.0, 1e-9), "{r}");
+    assert!(
+        close(r["total_volume"].as_f64().unwrap(), v, 1e-9)
+            && close(r["core_volume_fraction"].as_f64().unwrap(), 1.0, 1e-9),
+        "{r}"
+    );
     // a threshold above Q removes the core
     let r = json_of(&l, "vortex_cores", json!({"path": f.src, "q_threshold": 10.0}));
     assert_eq!(r["core_points"].as_u64(), Some(0), "{r}");
@@ -198,9 +226,14 @@ fn map_field_and_diff_cases_conserve_and_difference() {
     let l = Local::new();
     // consistent mapping of a linear field onto a smaller tetrahedron is exact at its nodes
     let out = f.dir.join("mapped.vtu");
-    let r = json_of(&l, "map_field", json!({"source": f.src, "target": f.inner, "field": "T", "method": "consistent", "output": out.display().to_string()}));
+    let r = json_of(
+        &l,
+        "map_field",
+        json!({"source": f.src, "target": f.inner, "field": "T", "method": "consistent", "output": out.display().to_string()}),
+    );
     let m = &r["fields"][0];
-    let nodal: Vec<f64> = SIMPLEX.iter().map(|p| t_field([0.1 + 0.3 * p[0], 0.1 + 0.3 * p[1], 0.1 + 0.3 * p[2]])).collect();
+    let nodal: Vec<f64> =
+        SIMPLEX.iter().map(|p| t_field([0.1 + 0.3 * p[0], 0.1 + 0.3 * p[1], 0.1 + 0.3 * p[2]])).collect();
     assert!(close(m["min"].as_f64().unwrap(), nodal.iter().cloned().fold(f64::INFINITY, f64::min), 1e-9), "{m}");
     assert!(close(m["max"].as_f64().unwrap(), nodal.iter().cloned().fold(f64::NEG_INFINITY, f64::max), 1e-9), "{m}");
     assert!(close(m["integral_src"].as_f64().unwrap(), (1.0 + 3.0 + 4.0 + 6.0) / 4.0 / 6.0, 1e-9), "{m}");
@@ -208,16 +241,31 @@ fn map_field_and_diff_cases_conserve_and_difference() {
     assert!(close(m["integral_dst"].as_f64().unwrap(), v_t * nodal.iter().sum::<f64>() / 4.0, 1e-9), "{m}");
     assert_eq!(m["target_nodes_outside_source"], 0);
     // the written file holds the mapped values: probe it along an edge of the inner tetrahedron
-    let p = json_of(&l, "probe_line", json!({"path": out.display().to_string(), "field": "T", "start": [0.1, 0.1, 0.1], "end": [0.4, 0.1, 0.1], "n": 2}));
-    assert!(close(p["samples"][0][1].as_f64().unwrap(), t_field([0.1, 0.1, 0.1]), 1e-9) && close(p["samples"][1][1].as_f64().unwrap(), t_field([0.4, 0.1, 0.1]), 1e-9), "{p}");
+    let p = json_of(
+        &l,
+        "probe_line",
+        json!({"path": out.display().to_string(), "field": "T", "start": [0.1, 0.1, 0.1], "end": [0.4, 0.1, 0.1], "n": 2}),
+    );
+    assert!(
+        close(p["samples"][0][1].as_f64().unwrap(), t_field([0.1, 0.1, 0.1]), 1e-9)
+            && close(p["samples"][1][1].as_f64().unwrap(), t_field([0.4, 0.1, 0.1]), 1e-9),
+        "{p}"
+    );
 
     // a conservative mapping between identical meshes keeps the integral to round-off
-    let r = json_of(&l, "map_field", json!({"source": f.src, "target": f.shifted, "field": "T", "method": "conservative_l2"}));
+    let r = json_of(
+        &l,
+        "map_field",
+        json!({"source": f.src, "target": f.shifted, "field": "T", "method": "conservative_l2"}),
+    );
     let m = &r["fields"][0];
     assert!(close(m["integral_src"].as_f64().unwrap(), m["integral_dst"].as_f64().unwrap(), 1e-9), "{m}");
     assert!(m["rel_conservation_error"].as_f64().unwrap() < 1e-9, "{m}");
     let e = call(&l, "map_field", json!({"source": f.src, "target": f.inner, "method": "teleport"})).unwrap_err();
-    assert!(e.contains("unknown method 'teleport'") && e.contains("conservative_l2") && e.contains("consistent"), "{e}");
+    assert!(
+        e.contains("unknown method 'teleport'") && e.contains("conservative_l2") && e.contains("consistent"),
+        "{e}"
+    );
 
     // difference of two fields: A - B = -0.5 at every node
     let d = json_of(&l, "diff_cases", json!({"a": f.src, "b": f.shifted, "field": "T"}));
@@ -239,12 +287,21 @@ fn map_field_and_diff_cases_conserve_and_difference() {
 fn structural_post_processing_matches_the_closed_forms() {
     let l = Local::new();
     // MAC: parallel 1, orthogonal 0, 45 degrees 1/2, and invariant to the scale of a mode
-    let r = json_of(&l, "post_structural", json!({"action": "mac", "modes_a": [[1, 0, 0], [0, 1, 0]], "modes_b": [[1, 0, 0], [0, 0, 1], [1, 1, 0]]}));
+    let r = json_of(
+        &l,
+        "post_structural",
+        json!({"action": "mac", "modes_a": [[1, 0, 0], [0, 1, 0]], "modes_b": [[1, 0, 0], [0, 0, 1], [1, 1, 0]]}),
+    );
     let mac = &r["mac"];
     let want = [[1.0, 0.0, 0.5], [0.0, 0.0, 0.5]];
     for i in 0..2 {
         for j in 0..3 {
-            assert!((mac[i][j].as_f64().unwrap() - want[i][j]).abs() < 1e-12, "MAC[{i}][{j}] = {} (want {})", mac[i][j], want[i][j]);
+            assert!(
+                (mac[i][j].as_f64().unwrap() - want[i][j]).abs() < 1e-12,
+                "MAC[{i}][{j}] = {} (want {})",
+                mac[i][j],
+                want[i][j]
+            );
         }
     }
     let r = json_of(&l, "post_structural", json!({"action": "mac", "modes_a": [[1, 2, 3]], "modes_b": [[2, 4, 6]]}));
@@ -258,35 +315,63 @@ fn structural_post_processing_matches_the_closed_forms() {
     );
     assert!(close(r["membrane"]["von_mises"].as_f64().unwrap(), 100e6, 1e-6), "{}", r["membrane"]);
     assert!(close(r["bending"]["von_mises"].as_f64().unwrap(), 50e6, 1e-6), "{}", r["bending"]);
-    assert!(close(r["total_start"]["von_mises"].as_f64().unwrap(), 50e6, 1e-6) && close(r["total_end"]["von_mises"].as_f64().unwrap(), 150e6, 1e-6));
+    assert!(
+        close(r["total_start"]["von_mises"].as_f64().unwrap(), 50e6, 1e-6)
+            && close(r["total_end"]["von_mises"].as_f64().unwrap(), 150e6, 1e-6)
+    );
     assert!(close(r["thickness_m"].as_f64().unwrap(), 0.01, 1e-12));
-    assert!(r["peak_start"]["von_mises"].as_f64().unwrap().abs() < 1e-3 * 100e6, "a linear distribution has no peak part");
+    assert!(
+        r["peak_start"]["von_mises"].as_f64().unwrap().abs() < 1e-3 * 100e6,
+        "a linear distribution has no peak part"
+    );
 
     // laminate [0/90]s of a carbon / epoxy preset, 4 plies of 0.125 mm, loaded by Nx = 1 kN/m
-    let r = json_of(&l, "post_structural", json!({"action": "clt_laminate", "stackup": "[0/90]s", "material": "carbon_epoxy", "ply_thickness": 0.000125, "n_force": [1000, 0, 0]}));
+    let r = json_of(
+        &l,
+        "post_structural",
+        json!({"action": "clt_laminate", "stackup": "[0/90]s", "material": "carbon_epoxy", "ply_thickness": 0.000125, "n_force": [1000, 0, 0]}),
+    );
     assert_eq!(r["ply_count"], 4);
     let h = r["total_thickness_m"].as_f64().unwrap();
     assert!(close(h, 4.0 * 0.000125, 1e-12));
     let a = |i: usize, j: usize| r["A"][i][j].as_f64().unwrap();
     for i in 0..3 {
         for j in 0..3 {
-            assert!(r["B"][i][j].as_f64().unwrap().abs() < 1e-9 * a(0, 0), "a symmetric layup has no coupling: B[{i}][{j}] = {}", r["B"][i][j]);
+            assert!(
+                r["B"][i][j].as_f64().unwrap().abs() < 1e-9 * a(0, 0),
+                "a symmetric layup has no coupling: B[{i}][{j}] = {}",
+                r["B"][i][j]
+            );
         }
     }
     assert!(close(a(0, 0), a(1, 1), 1e-9), "cross-ply: A11 = A22");
     assert!(close(a(2, 2), r["effective_moduli"]["Gxy_pa"].as_f64().unwrap() * h, 1e-9), "A66 = G12 h");
     let det = a(0, 0) * a(1, 1) - a(0, 1) * a(0, 1);
     let eps = &r["midplane_strain"];
-    assert!(close(eps[0].as_f64().unwrap(), 1000.0 * a(1, 1) / det, 1e-6), "eps_x {} vs {}", eps[0], 1000.0 * a(1, 1) / det);
-    assert!(close(eps[1].as_f64().unwrap(), -1000.0 * a(0, 1) / det, 1e-6), "eps_y {} vs {}", eps[1], -1000.0 * a(0, 1) / det);
+    assert!(
+        close(eps[0].as_f64().unwrap(), 1000.0 * a(1, 1) / det, 1e-6),
+        "eps_x {} vs {}",
+        eps[0],
+        1000.0 * a(1, 1) / det
+    );
+    assert!(
+        close(eps[1].as_f64().unwrap(), -1000.0 * a(0, 1) / det, 1e-6),
+        "eps_y {} vs {}",
+        eps[1],
+        -1000.0 * a(0, 1) / det
+    );
     assert!(r["first_ply_failure"]["load_factor"].as_f64().unwrap() > 1.0, "{}", r["first_ply_failure"]);
 
     // bad arguments
     let e = call(&l, "post_structural", json!({"action": "nope"})).unwrap_err();
-    assert!(e.contains("unknown post_structural action 'nope'") && e.contains("clt_laminate") && e.contains("mesh_expr"), "{e}");
+    assert!(
+        e.contains("unknown post_structural action 'nope'") && e.contains("clt_laminate") && e.contains("mesh_expr"),
+        "{e}"
+    );
     let e = call(&l, "post_structural", json!({"action": "mac"})).unwrap_err();
     assert!(e.contains("mac requires 'modes_a'"), "{e}");
-    let e = call(&l, "post_structural", json!({"action": "combine_cases", "cases": [{"case": 0, "factor": 1}]})).unwrap_err();
+    let e = call(&l, "post_structural", json!({"action": "combine_cases", "cases": [{"case": 0, "factor": 1}]}))
+        .unwrap_err();
     assert!(e.contains("no simulation results") && e.contains("run_study"), "{e}");
     let e = call(&l, "post_structural", json!({})).unwrap_err();
     assert!(e.contains("missing required argument 'action'"), "{e}");

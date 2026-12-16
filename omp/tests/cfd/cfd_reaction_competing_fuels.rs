@@ -52,7 +52,8 @@ fn competing_fuels_share_the_oxygen_independent_of_their_order() {
         ];
         let dom = b.add("cfd_domain", name, 0.0, 200.0 * k as f32, &attrs);
         b.set_geom(dom, rect_asset(name, [0.0, 0.0], [0.2, 0.02], 0.0));
-        let probe = b.add("cfd_probe", &format!("{name} exit"), 200.0, 200.0 * k as f32, &[("pos", v3(0.09, 0.0, 0.0))]);
+        let probe =
+            b.add("cfd_probe", &format!("{name} exit"), 200.0, 200.0 * k as f32, &[("pos", v3(0.09, 0.0, 0.0))]);
         b.con(probe, "domain", dom, "objects");
     }
     let mut p = b.p;
@@ -74,11 +75,19 @@ fn competing_fuels_share_the_oxygen_independent_of_their_order() {
         assert!(b_ch4 > 0.0 && b_h2 > 0.0, "{dom}: both fuels burn (CH4 {b_ch4}, H2 {b_h2} kg/s)");
         let o2_used = 3.989 * b_ch4 + 7.936 * b_h2;
         // Danckwerts inflow: the face supplies the convected O2 only, also with the front next to it
-        assert!(rel(o2_used, mdot * y_o2) < 0.02, "{dom}: O2 burned {o2_used} kg/s vs convected ṁ·Y_O2 = {} kg/s", mdot * y_o2);
+        assert!(
+            rel(o2_used, mdot * y_o2) < 0.02,
+            "{dom}: O2 burned {o2_used} kg/s vs convected ṁ·Y_O2 = {} kg/s",
+            mdot * y_o2
+        );
         let o2_out = mean(dom, "O2 mass flow out of the box");
         assert!(rel(-o2_out, o2_used) < 0.02, "{dom}: net O2 out of the box {o2_out} kg/s vs burned {o2_used} kg/s");
         let h2o_out = mean(dom, "H2O mass flow out of the box");
-        assert!(rel(h2o_out, 2.246 * b_ch4 + 8.936 * b_h2) < 0.02, "{dom}: H2O out {h2o_out} kg/s vs {} kg/s", 2.246 * b_ch4 + 8.936 * b_h2);
+        assert!(
+            rel(h2o_out, 2.246 * b_ch4 + 8.936 * b_h2) < 0.02,
+            "{dom}: H2O out {h2o_out} kg/s vs {} kg/s",
+            2.246 * b_ch4 + 8.936 * b_h2
+        );
         let co2_out = mean(dom, "CO2 mass flow out of the box");
         assert!(rel(co2_out, 2.743 * b_ch4) < 0.03, "{dom}: CO2 out {co2_out} kg/s vs 2.743 × CH4 burned {b_ch4} kg/s");
         let y_exit = last(&r, &format!("{dom} exit"), "Y_O2");

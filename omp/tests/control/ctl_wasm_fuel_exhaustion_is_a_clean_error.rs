@@ -61,7 +61,11 @@ fn total_fuel_budget_stops_a_healthy_module_deterministically() {
         }
         assert!(calls < 10_000, "the budget must run out");
     };
-    assert!(matches!(err, UserCodeError::BudgetExhausted { total: 5_000, .. }) || matches!(err, UserCodeError::OutOfFuel { .. }), "{err:?}");
+    assert!(
+        matches!(err, UserCodeError::BudgetExhausted { total: 5_000, .. })
+            || matches!(err, UserCodeError::OutOfFuel { .. }),
+        "{err:?}"
+    );
     assert!(calls > 10, "a few dozen cheap calls fit in 5000 instructions: {calls}");
     assert!(m.fuel_used() <= 5_000, "used {}", m.fuel_used());
     // the same budget stops at the same call again

@@ -28,30 +28,25 @@
 
 use crate::common::*;
 use crate::{assert_all_finite, assert_audit_not_fail, set_comp_attr};
-use omp::am::weld_birth::{
-    WeldBirthSolver, WeldHeatSource, WeldMaterial, WeldMesh3d, WeldProcessConfig,
-};
+use omp::am::weld_birth::{WeldBirthSolver, WeldHeatSource, WeldMaterial, WeldMesh3d, WeldProcessConfig};
 use omp::colormap::Colormap;
 use omp::fmu_export::zipio::ZipWriter;
-use omp::geom::cad_bridge::{
-    ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case,
-};
+use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case};
 use omp::geom::solidcraft_bridge::{measure_solidcraft_assembly, run_solidcraft_batch_on_assembly};
 use omp::plc::{
-    FaultMode, FaultSpec, IoBinding, IoDir, LoopbackModbusTcpBus, LoopbackModbusTcpServer,
-    ModbusRegisterMap, PlcIoBus, PlcRuntime, PlcType, compile_st, validate_loopback_host,
+    FaultMode, FaultSpec, IoBinding, IoDir, LoopbackModbusTcpBus, LoopbackModbusTcpServer, ModbusRegisterMap, PlcIoBus,
+    PlcRuntime, PlcType, compile_st, validate_loopback_host,
 };
 use omp::robotics::localize::{FloorplanMap2D, LidarLocalizer, LidarLocalizerConfig, Pose2D};
 use omp::sensors::link::{CameraPose, FeSurfaceOverlay, composite_fe_surface_onto_camera};
 use omp::sensors::{CameraDepthFrame, CameraRgbaFrame};
 use omp::usd_crate::{is_usdc_bytes, lz4_decompress_block, parse_usdc};
 use omp::usd_import::{
-    import_usd_physics_bytes, import_usd_physics_str, import_usdz_bytes, parse_usd_bytes,
-    parse_usda,
+    import_usd_physics_bytes, import_usd_physics_str, import_usdz_bytes, parse_usd_bytes, parse_usda,
 };
 use omp_cad::{
-    AssemblyAsset, CableRouteSpec, CadFeatureKind, CadParam, CadPart, DimValue, ExposedCadParam,
-    FeatureOp, PartInstance, PhysicsRole, Transform3D, route_cable_around_assembly,
+    AssemblyAsset, CableRouteSpec, CadFeatureKind, CadParam, CadPart, DimValue, ExposedCadParam, FeatureOp,
+    PartInstance, PhysicsRole, Transform3D, route_cable_around_assembly,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -63,9 +58,7 @@ use std::time::Duration;
 // =========================================================================
 
 fn make_cantilever_weld_plate() -> (WeldMesh3d, Vec<(usize, f64)>) {
-    let mesh = WeldMesh3d::structured_hex8_plate_with_bead(
-        0.060, 0.030, 0.008, 6, 1, 1, 0.008, 0.003,
-    );
+    let mesh = WeldMesh3d::structured_hex8_plate_with_bead(0.060, 0.030, 0.008, 6, 1, 1, 0.008, 0.003);
     let mut fixed_dofs = Vec::new();
     for (nid, p) in mesh.nodes.iter().enumerate() {
         if p[0] <= 1.0e-6 {
@@ -78,30 +71,12 @@ fn make_cantilever_weld_plate() -> (WeldMesh3d, Vec<(usize, f64)>) {
 }
 
 fn assert_weld_result_finite(label: &str, r: &omp::am::weld_birth::WeldProcessResult) {
-    assert!(
-        r.temp_final_k.iter().all(|v| v.is_finite()),
-        "{label}: non-finite temp_final_k"
-    );
-    assert!(
-        r.temp_peak_k.iter().all(|v| v.is_finite()),
-        "{label}: non-finite temp_peak_k"
-    );
-    assert!(
-        r.u_final_m.iter().all(|v| v.is_finite()),
-        "{label}: non-finite u_final_m"
-    );
-    assert!(
-        r.vm_stress_elem_pa.iter().all(|v| v.is_finite()),
-        "{label}: non-finite vm_stress_elem_pa"
-    );
-    assert!(
-        r.vm_stress_node_pa.iter().all(|v| v.is_finite()),
-        "{label}: non-finite vm_stress_node_pa"
-    );
-    assert!(
-        r.pbar_elem.iter().all(|v| v.is_finite()),
-        "{label}: non-finite pbar_elem"
-    );
+    assert!(r.temp_final_k.iter().all(|v| v.is_finite()), "{label}: non-finite temp_final_k");
+    assert!(r.temp_peak_k.iter().all(|v| v.is_finite()), "{label}: non-finite temp_peak_k");
+    assert!(r.u_final_m.iter().all(|v| v.is_finite()), "{label}: non-finite u_final_m");
+    assert!(r.vm_stress_elem_pa.iter().all(|v| v.is_finite()), "{label}: non-finite vm_stress_elem_pa");
+    assert!(r.vm_stress_node_pa.iter().all(|v| v.is_finite()), "{label}: non-finite vm_stress_node_pa");
+    assert!(r.pbar_elem.iter().all(|v| v.is_finite()), "{label}: non-finite pbar_elem");
     assert!(
         r.max_distortion_m.is_finite()
             && r.max_vm_stress_pa.is_finite()
@@ -141,29 +116,16 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
             fixed_dofs,
             ..WeldProcessConfig::default()
         };
-        let res = WeldBirthSolver::new(mesh, mat.clone(), source, cfg)
-            .solve()
-            .expect("zero-power weld solve failed");
+        let res = WeldBirthSolver::new(mesh, mat.clone(), source, cfg).solve().expect("zero-power weld solve failed");
         assert_weld_result_finite("weld/zero_power", &res);
         assert!(
             res.energy_balance_rel_err < 1.0e-10,
             "weld/zero_power: energy_balance_rel_err = {:.3e} >= 1e-10",
             res.energy_balance_rel_err
         );
-        let max_dt = res
-            .temp_final_k
-            .iter()
-            .map(|&t| (t - 293.15).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_dt < 1.0e-9,
-            "weld/zero_power: departed isothermal equilibrium by {max_dt:.3e} K"
-        );
-        assert!(
-            res.max_distortion_m < 1.0e-12,
-            "weld/zero_power: non-zero distortion {:.3e} m",
-            res.max_distortion_m
-        );
+        let max_dt = res.temp_final_k.iter().map(|&t| (t - 293.15).abs()).fold(0.0_f64, f64::max);
+        assert!(max_dt < 1.0e-9, "weld/zero_power: departed isothermal equilibrium by {max_dt:.3e} K");
+        assert!(res.max_distortion_m < 1.0e-12, "weld/zero_power: non-zero distortion {:.3e} m", res.max_distortion_m);
         assert!(
             res.max_vm_stress_pa < 1.0e-6,
             "weld/zero_power: non-zero residual stress {:.3e} Pa",
@@ -211,15 +173,8 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
         "weld/dt_1.0x: energy_balance_rel_err = {:.3e} >= 1e-10",
         res_base.energy_balance_rel_err
     );
-    let t_peak_base = res_base
-        .temp_peak_k
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!(
-        t_peak_base > 400.0,
-        "weld/dt_1.0x: expected substantial heating (> 400 K), got {t_peak_base:.2} K"
-    );
+    let t_peak_base = res_base.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(t_peak_base > 400.0, "weld/dt_1.0x: expected substantial heating (> 400 K), got {t_peak_base:.2} K");
 
     for (tag, dt_scale) in [("dt_0.5x", 0.5_f64), ("dt_2.0x", 2.0_f64)] {
         let res = run_heated(base_dt * dt_scale, base_power, 20.0, None)
@@ -231,11 +186,7 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
             "{label}: energy_balance_rel_err = {:.3e} >= 1e-10",
             res.energy_balance_rel_err
         );
-        let t_peak = res
-            .temp_peak_k
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
+        let t_peak = res.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         assert!(
             rel(t_peak, t_peak_base) < 0.15,
             "{label}: peak temperature {t_peak:.2} K differs by {:.1}% from baseline {t_peak_base:.2} K (>= 15%)",
@@ -253,25 +204,10 @@ fn perturb_weld_birth_dt_power_and_cooling_extremes() {
         "weld/high_power_high_chill: energy_balance_rel_err = {:.3e} >= 1e-10",
         res_extreme.energy_balance_rel_err
     );
-    let min_t_ext = res_extreme
-        .temp_final_k
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let peak_t_ext = res_extreme
-        .temp_peak_k
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let final_max_ext = res_extreme
-        .temp_final_k
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!(
-        min_t_ext >= 250.0,
-        "weld/high_power_high_chill: unphysical undercooling {min_t_ext:.2} K"
-    );
+    let min_t_ext = res_extreme.temp_final_k.iter().copied().fold(f64::INFINITY, f64::min);
+    let peak_t_ext = res_extreme.temp_peak_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let final_max_ext = res_extreme.temp_final_k.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(min_t_ext >= 250.0, "weld/high_power_high_chill: unphysical undercooling {min_t_ext:.2} K");
     assert!(
         final_max_ext < peak_t_ext,
         "weld/high_power_high_chill: expected post-arc cooling ({final_max_ext:.2} K vs peak {peak_t_ext:.2} K)"
@@ -308,13 +244,7 @@ fn make_plc_io(
 fn build_closed_loop_plc_motor(scan_ms: f64) -> Project {
     let mut bld = B::new("PLC closed-loop motor", "");
     let gnd = bld.add("ground", "Base", 80.0, 200.0, &[]);
-    let rotor = bld.add(
-        "body",
-        "Rotor",
-        380.0,
-        200.0,
-        &[("mass", n(2.0)), ("pos", v3(0.0, 0.0, 0.2))],
-    );
+    let rotor = bld.add("body", "Rotor", 380.0, 200.0, &[("mass", n(2.0)), ("pos", v3(0.0, 0.0, 0.2))]);
     bld.set_geom(rotor, box_asset("Rotor", [0.0; 3], [0.20, 0.08, 0.08], [0.0; 3]));
     let drv = bld.add(
         "motor_rot",
@@ -380,10 +310,7 @@ fn perturb_plc_scan_rates_faults_chatter_and_modbus_sil() {
         assert_audit_not_fail(&label, &p, &r);
 
         let omega_end = last(&r, "Drive", "speed");
-        assert!(
-            omega_end > 2.0 && omega_end <= 10.5,
-            "{label}: unexpected motor speed {omega_end:.3} rad/s"
-        );
+        assert!(omega_end > 2.0 && omega_end <= 10.5, "{label}: unexpected motor speed {omega_end:.3} rad/s");
         scan_counts.push(last(&r, "MotorPLC", "scan_count"));
     }
     assert!(
@@ -444,8 +371,7 @@ fn perturb_plc_scan_rates_faults_chatter_and_modbus_sil() {
                 delay_scans: 0,
             },
         ];
-        let mut rt = PlcRuntime::new(ir, bindings, faults, 0.01, 0.05, true)
-            .expect("PlcRuntime::new");
+        let mut rt = PlcRuntime::new(ir, bindings, faults, 0.01, 0.05, true).expect("PlcRuntime::new");
 
         let dt = 0.01;
         let mut tripped_seen = false;
@@ -472,10 +398,7 @@ fn perturb_plc_scan_rates_faults_chatter_and_modbus_sil() {
                 armed_seen = true;
             } else {
                 tripped_seen = true;
-                assert_eq!(
-                    u, 0.0,
-                    "plc_chatter step={step} t={t:.2}: safety_gate failed to clamp speed_cmd to 0"
-                );
+                assert_eq!(u, 0.0, "plc_chatter step={step} t={t:.2}: safety_gate failed to clamp speed_cmd to 0");
             }
             // Once fault window opens estop_ch1 at t = 0.30 s, relay must drop and stay dropped
             // through chatter (no clean reset edge is issued after step 2).
@@ -508,10 +431,9 @@ fn perturb_plc_scan_rates_faults_chatter_and_modbus_sil() {
             make_plc_io("speed_out", IoDir::Ao, PlcType::Real, 0.0, "", ""),
         ];
         let reg_map = ModbusRegisterMap::from_bindings(&bindings);
-        let rt = PlcRuntime::new(ir, bindings.clone(), vec![], 0.01, 0.05, false)
-            .expect("PlcRuntime::new for SIL");
-        let mut srv = LoopbackModbusTcpServer::start_loopback(0, Some(rt), reg_map)
-            .expect("start loopback Modbus-TCP server");
+        let rt = PlcRuntime::new(ir, bindings.clone(), vec![], 0.01, 0.05, false).expect("PlcRuntime::new for SIL");
+        let mut srv =
+            LoopbackModbusTcpServer::start_loopback(0, Some(rt), reg_map).expect("start loopback Modbus-TCP server");
         let port = srv.local_addr().port();
 
         let bus_faults = vec![FaultSpec {
@@ -522,16 +444,9 @@ fn perturb_plc_scan_rates_faults_chatter_and_modbus_sil() {
             value: Some(1.0),
             delay_scans: 0,
         }];
-        let mut client = LoopbackModbusTcpBus::new(
-            "stress_sil",
-            "127.0.0.1",
-            port,
-            1,
-            bindings,
-            bus_faults,
-            Duration::from_secs(2),
-        )
-        .expect("construct LoopbackModbusTcpBus");
+        let mut client =
+            LoopbackModbusTcpBus::new("stress_sil", "127.0.0.1", port, 1, bindings, bus_faults, Duration::from_secs(2))
+                .expect("construct LoopbackModbusTcpBus");
 
         for cycle in 0..40 {
             let t = (cycle + 1) as f64 * 0.01;
@@ -546,10 +461,7 @@ fn perturb_plc_scan_rates_faults_chatter_and_modbus_sil() {
                 .unwrap_or_else(|e| panic!("Modbus-TCP SIL cycle {cycle} failed: {e}"));
             let motor_on = out["motor_on"];
             let speed_out = out["speed_out"];
-            assert!(
-                motor_on.is_finite() && speed_out.is_finite(),
-                "Modbus-TCP SIL cycle {cycle}: non-finite output"
-            );
+            assert!(motor_on.is_finite() && speed_out.is_finite(), "Modbus-TCP SIL cycle {cycle}: non-finite output");
             if (0.15 - 1e-9..=0.25 + 1e-9).contains(&t) {
                 assert_eq!(motor_on, 0.0, "SIL cycle {cycle} t={t:.2}: fault should stop motor");
                 assert_eq!(speed_out, 0.0, "SIL cycle {cycle} t={t:.2}: fault should zero speed");
@@ -595,8 +507,7 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
             { "kind": "volume_m3", "expected": 8.0e-6, "rel_tol": 1.0e-3 }
         ]
     });
-    let seed_rep = run_solidcraft_batch_on_assembly(&mut asm, &seed_batch)
-        .expect("baseline SolidCraft batch failed");
+    let seed_rep = run_solidcraft_batch_on_assembly(&mut asm, &seed_batch).expect("baseline SolidCraft batch failed");
     assert_eq!(seed_rep.assertions_passed, 2);
     let baseline_json = asm.solidcraft_json.clone().expect("solidcraft_json populated");
     let baseline_meas = measure_solidcraft_assembly(&asm).expect("baseline measure_si");
@@ -628,10 +539,7 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
             { "cmd": "solid.extrude", "params": { "sketch": "ZeroSk", "distance": 0.0, "operation": "new" } }
         ]
     });
-    assert!(
-        run_solidcraft_batch_on_assembly(&mut asm, &zero_extrude).is_err(),
-        "zero extrude depth must return Err"
-    );
+    assert!(run_solidcraft_batch_on_assembly(&mut asm, &zero_extrude).is_err(), "zero extrude depth must return Err");
     check_untouched("zero_extrude", &asm);
 
     // 1b. Zero box dimension -> clean Err, assembly untouched.
@@ -641,10 +549,7 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
             { "cmd": "solid.box", "params": { "length": 10.0, "width": 10.0, "height": 0.0, "operation": "new" } }
         ]
     });
-    assert!(
-        run_solidcraft_batch_on_assembly(&mut asm, &zero_box).is_err(),
-        "zero box height must return Err"
-    );
+    assert!(run_solidcraft_batch_on_assembly(&mut asm, &zero_box).is_err(), "zero box height must return Err");
     check_untouched("zero_box", &asm);
 
     // 1b-2. Negative box dimension in dry_run mode (signed extent or Err; must never panic or mutate).
@@ -714,12 +619,9 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
             { "kind": "volume_m3", "expected": 123.0, "rel_tol": 1.0e-3 }
         ]
     });
-    let err_msg = run_solidcraft_batch_on_assembly(&mut asm, &failed_assert)
-        .expect_err("failed SI assertion must return Err");
-    assert!(
-        err_msg.contains("rolled back"),
-        "expected rollback marker in error: {err_msg}"
-    );
+    let err_msg =
+        run_solidcraft_batch_on_assembly(&mut asm, &failed_assert).expect_err("failed SI assertion must return Err");
+    assert!(err_msg.contains("rolled back"), "expected rollback marker in error: {err_msg}");
     check_untouched("failed_si_assertion", &asm);
 
     // 1f. Invalid `$select` topology query -> clean Err, assembly untouched.
@@ -738,10 +640,7 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
             }
         ]
     });
-    assert!(
-        run_solidcraft_batch_on_assembly(&mut asm, &bad_select).is_err(),
-        "invalid $select query must return Err"
-    );
+    assert!(run_solidcraft_batch_on_assembly(&mut asm, &bad_select).is_err(), "invalid $select query must return Err");
     check_untouched("invalid_select", &asm);
 
     // 2. Out-of-bounds / zero-dimension CadLink parameter sweep: clean error or safe handling,
@@ -754,11 +653,7 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
         "box",
         CadFeatureKind::PrimitiveBox {
             center: [0.0; 3],
-            size: [
-                DimValue::Param("L".into()),
-                DimValue::Value(0.05),
-                DimValue::Value(0.05),
-            ],
+            size: [DimValue::Param("L".into()), DimValue::Value(0.05), DimValue::Value(0.05)],
             op: FeatureOp::Add,
         },
     );
@@ -794,16 +689,9 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
     }
 
     let assert_body_mass_inertia_finite = |tag: &str, p: &Project| {
-        let comp = p
-            .components
-            .iter()
-            .find(|c| c.name == "LinkBox")
-            .expect("LinkBox component missing");
+        let comp = p.components.iter().find(|c| c.name == "LinkBox").expect("LinkBox component missing");
         match comp.params.get("mass") {
-            Some(Value::Num(m)) => assert!(
-                m.is_finite() && *m > 0.0,
-                "{tag}: invalid LinkBox mass {m}"
-            ),
+            Some(Value::Num(m)) => assert!(m.is_finite() && *m > 0.0, "{tag}: invalid LinkBox mass {m}"),
             other => panic!("{tag}: unexpected LinkBox mass {other:?}"),
         }
         if let Some(Value::Vec3(inert)) = comp.params.get("inertia") {
@@ -813,10 +701,7 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
             );
         }
         if let Some(Value::Vec3(ixy)) = comp.params.get("inertia_xy") {
-            assert!(
-                ixy.iter().all(|v| v.is_finite()),
-                "{tag}: non-finite LinkBox inertia_xy {ixy:?}"
-            );
+            assert!(ixy.iter().all(|v| v.is_finite()), "{tag}: non-finite LinkBox inertia_xy {ixy:?}");
         }
     };
 
@@ -825,16 +710,10 @@ fn perturb_solidcraft_batch_and_cad_link_degenerate_sweeps() {
     assert_body_mass_inertia_finite("cad_link/valid_0.20", &proj);
 
     // Case 1 (zero L = 0.0) and Case 2 (negative L = -0.10) must fail cleanly without corrupting inertia.
-    assert!(
-        sync_assemblies_for_case(&mut proj, 1).is_err(),
-        "CadLink sync with zero dimension should return Err"
-    );
+    assert!(sync_assemblies_for_case(&mut proj, 1).is_err(), "CadLink sync with zero dimension should return Err");
     assert_body_mass_inertia_finite("cad_link/zero_dim", &proj);
 
-    assert!(
-        sync_assemblies_for_case(&mut proj, 2).is_err(),
-        "CadLink sync with negative dimension should return Err"
-    );
+    assert!(sync_assemblies_for_case(&mut proj, 2).is_err(), "CadLink sync with negative dimension should return Err");
     assert_body_mass_inertia_finite("cad_link/neg_dim", &proj);
 
     // Case 3 (out-of-bounds large L = 5.0 m > max 0.50 m): must either sync cleanly with finite
@@ -854,11 +733,7 @@ fn add_box_obstacle(asm: &mut AssemblyAsset, id: &str, center: [f64; 3], size: [
         "box",
         CadFeatureKind::PrimitiveBox {
             center: [0.0; 3],
-            size: [
-                DimValue::Value(size[0]),
-                DimValue::Value(size[1]),
-                DimValue::Value(size[2]),
-            ],
+            size: [DimValue::Value(size[0]), DimValue::Value(size[1]), DimValue::Value(size[2])],
             op: FeatureOp::Add,
         },
     );
@@ -896,27 +771,17 @@ fn perturb_cable_routing_cluttered_tight_and_unreachable() {
         color_rgba: [0.9, 0.5, 0.1, 1.0],
         waypoints_hint: Vec::new(),
     };
-    let res = route_cable_around_assembly(&cluttered, &tight_spec)
-        .expect("feasible cluttered cable route failed");
+    let res = route_cable_around_assembly(&cluttered, &tight_spec).expect("feasible cluttered cable route failed");
     assert!(res.centerline.len() >= 20);
     assert!(
-        res.centerline
-            .iter()
-            .all(|p| p.iter().all(|v| v.is_finite())),
+        res.centerline.iter().all(|p| p.iter().all(|v| v.is_finite())),
         "cluttered route contains non-finite centerline point"
     );
     assert!(
-        res.swept_verts
-            .iter()
-            .all(|p| p.iter().all(|v| v.is_finite()))
-            && !res.swept_tris.is_empty(),
+        res.swept_verts.iter().all(|p| p.iter().all(|v| v.is_finite())) && !res.swept_tris.is_empty(),
         "cluttered route swept mesh invalid"
     );
-    assert!(
-        res.length_m > 1.0,
-        "cluttered route must detour around obstacles (length = {:.4} m)",
-        res.length_m
-    );
+    assert!(res.length_m > 1.0, "cluttered route must detour around obstacles (length = {:.4} m)", res.length_m);
     assert!(
         res.clearance_ok && res.min_obstacle_clearance_m + 1.0e-6 >= tight_spec.clearance_m,
         "cluttered route violated clearance: min_clr = {:.4} m < {:.4} m",
@@ -952,11 +817,7 @@ fn perturb_cable_routing_cluttered_tight_and_unreachable() {
     };
     let t0 = Instant::now();
     let outcome = route_cable_around_assembly(&sealed, &unreachable_spec);
-    assert!(
-        t0.elapsed() < Duration::from_secs(15),
-        "unreachable cable route took too long ({:?})",
-        t0.elapsed()
-    );
+    assert!(t0.elapsed() < Duration::from_secs(15), "unreachable cable route took too long ({:?})", t0.elapsed());
     match outcome {
         Err(_) => {} // Clean unreachable error.
         Ok(r) => {
@@ -999,10 +860,7 @@ fn perturb_cable_routing_cluttered_tight_and_unreachable() {
         }),
     ] {
         bad.name = tag.into();
-        assert!(
-            route_cable_around_assembly(&cluttered, &bad).is_err(),
-            "routing/{tag}: expected Err for invalid spec"
-        );
+        assert!(route_cable_around_assembly(&cluttered, &bad).is_err(), "routing/{tag}: expected Err for invalid spec");
     }
 }
 
@@ -1031,12 +889,7 @@ fn perturb_lidar_localize_high_noise_and_large_offset() {
         ..LidarLocalizerConfig::default()
     });
     let init_sparse = Pose2D::new(true_pose.x + 0.25, true_pose.y - 0.20, true_pose.theta + 0.12);
-    let rep_sparse = loc_sparse.match_scan_detailed(
-        init_sparse,
-        &sparse_scan.ranges,
-        &sparse_scan.angles,
-        &map,
-    );
+    let rep_sparse = loc_sparse.match_scan_detailed(init_sparse, &sparse_scan.ranges, &sparse_scan.angles, &map);
     assert!(
         rep_sparse.est_pose.x.is_finite()
             && rep_sparse.est_pose.y.is_finite()
@@ -1062,12 +915,7 @@ fn perturb_lidar_localize_high_noise_and_large_offset() {
     });
     let init_large = Pose2D::new(true_pose.x + 0.55, true_pose.y - 0.45, true_pose.theta + 0.28);
     let init_dist = init_large.pos_dist(true_pose);
-    let rep_large = loc_large.match_scan_detailed(
-        init_large,
-        &noisy_scan.ranges,
-        &noisy_scan.angles,
-        &map,
-    );
+    let rep_large = loc_large.match_scan_detailed(init_large, &noisy_scan.ranges, &noisy_scan.angles, &map);
     assert!(
         rep_large.est_pose.x.is_finite()
             && rep_large.est_pose.y.is_finite()
@@ -1096,12 +944,7 @@ fn perturb_lidar_localize_high_noise_and_large_offset() {
             sparse_scan.ranges.iter().step_by(9).copied().collect(),
             sparse_scan.angles.iter().step_by(9).copied().collect(),
         ),
-        (
-            "far_off_map",
-            Pose2D::new(50.0, -50.0, 1.2),
-            sparse_scan.ranges.clone(),
-            sparse_scan.angles.clone(),
-        ),
+        ("far_off_map", Pose2D::new(50.0, -50.0, 1.2), sparse_scan.ranges.clone(), sparse_scan.angles.clone()),
     ];
     for (tag, pred, ranges, angles) in pathological {
         let rep = loc_sparse.match_scan_detailed(pred, &ranges, &angles, &map);
@@ -1180,10 +1023,7 @@ fn perturb_usd_crate_and_import_malformed_and_edge_inputs() {
     ];
 
     for (tag, buf) in &bad_usdc_cases {
-        assert!(
-            parse_usdc(buf).is_err(),
-            "usdc/{tag}: parse_usdc must reject malformed buffer"
-        );
+        assert!(parse_usdc(buf).is_err(), "usdc/{tag}: parse_usdc must reject malformed buffer");
         if !buf.is_empty() {
             let _ = parse_usd_bytes(buf);
             let _ = import_usd_physics_bytes(buf, None);
@@ -1199,10 +1039,7 @@ fn perturb_usd_crate_and_import_malformed_and_edge_inputs() {
     ];
     for (tag, src, max_out) in bad_lz4_cases {
         let mut out = Vec::new();
-        assert!(
-            lz4_decompress_block(src, &mut out, max_out).is_err(),
-            "lz4/{tag}: expected Err for corrupt block"
-        );
+        assert!(lz4_decompress_block(src, &mut out, max_out).is_err(), "lz4/{tag}: expected Err for corrupt block");
     }
 
     // 3. Invalid .usdz archives (empty, truncated ZIP header, ZIP without any USD root layer).
@@ -1211,13 +1048,9 @@ fn perturb_usd_crate_and_import_malformed_and_edge_inputs() {
     assert!(import_usd_physics_bytes(b"PK\x03\x04truncated_zip_payload", None).is_err());
 
     let mut zw = ZipWriter::new();
-    zw.add("readme.txt", b"no usd layer here", 0o644)
-        .expect("zip add");
+    zw.add("readme.txt", b"no usd layer here", 0o644).expect("zip add");
     let non_usd_zip = zw.finish().expect("zip finish");
-    assert!(
-        import_usdz_bytes(&non_usd_zip).is_err(),
-        "usdz without .usda/.usdc root must return Err"
-    );
+    assert!(import_usdz_bytes(&non_usd_zip).is_err(), "usdz without .usda/.usdc root must return Err");
 
     // 4. Empty, malformed, deeply nested, and cyclic .usda stages.
     let _ = parse_usda("");
@@ -1246,10 +1079,7 @@ fn perturb_usd_crate_and_import_malformed_and_edge_inputs() {
         cur = p.children.first();
     }
     assert_eq!(counted, depth, "nested .usda prim depth mismatch");
-    assert!(
-        import_usd_physics_str(&deep).is_ok(),
-        "importing 48-level empty Xform hierarchy should succeed cleanly"
-    );
+    assert!(import_usd_physics_str(&deep).is_ok(), "importing 48-level empty Xform hierarchy should succeed cleanly");
 
     // Self-referential / cyclic prim reference must terminate cleanly without infinite recursion.
     let cyclic = "#usda 1.0\n\
@@ -1265,11 +1095,7 @@ fn perturb_usd_crate_and_import_malformed_and_edge_inputs() {
 // 7. FE/Thermal Software Camera Rasterizer: Degenerate Ranges & Geometry
 // =========================================================================
 
-fn assert_overlay_stats_finite(
-    label: &str,
-    stats: &omp::sensors::link::CameraOverlayStats,
-    depth: &CameraDepthFrame,
-) {
+fn assert_overlay_stats_finite(label: &str, stats: &omp::sensors::link::CameraOverlayStats, depth: &CameraDepthFrame) {
     assert!(
         stats.mean_r.is_finite()
             && stats.mean_g.is_finite()
@@ -1282,10 +1108,7 @@ fn assert_overlay_stats_finite(
             && stats.valid_fraction.is_finite(),
         "{label}: non-finite CameraOverlayStats {stats:?}"
     );
-    assert!(
-        depth.depth.iter().all(|d| d.is_finite()),
-        "{label}: non-finite depth buffer pixel"
-    );
+    assert!(depth.depth.iter().all(|d| d.is_finite()), "{label}: non-finite depth buffer pixel");
 }
 
 #[test]
@@ -1295,18 +1118,8 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
     let n_px = (w * h) as usize;
     let mk_frames = || {
         (
-            CameraRgbaFrame {
-                t: 0.0,
-                width: w,
-                height: h,
-                rgba: vec![0u8; n_px * 4],
-            },
-            CameraDepthFrame {
-                t: 0.0,
-                width: w,
-                height: h,
-                depth: vec![100.0f32; n_px],
-            },
+            CameraRgbaFrame { t: 0.0, width: w, height: h, rgba: vec![0u8; n_px * 4] },
+            CameraDepthFrame { t: 0.0, width: w, height: h, depth: vec![100.0f32; n_px] },
         )
     };
 
@@ -1314,12 +1127,7 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
         pos: [0.0, 0.0, 0.0],
         quat: [1.0, 0.0, 0.0, 0.0], // +X forward, +Y left, +Z up
     };
-    let quad_verts = [
-        [1.0f32, -0.4, -0.3],
-        [1.0, 0.4, -0.3],
-        [1.0, 0.4, 0.3],
-        [1.0, -0.4, 0.3],
-    ];
+    let quad_verts = [[1.0f32, -0.4, -0.3], [1.0, 0.4, -0.3], [1.0, 0.4, 0.3], [1.0, -0.4, 0.3]];
     let quad_tris = [[0u32, 1, 2], [0, 2, 3]];
     let quad_temps = [300.0f32, 500.0, 800.0, 1200.0];
 
@@ -1336,30 +1144,16 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
             t_max_k: t_max,
             colormap: Colormap::Turbo,
         };
-        let stats = composite_fe_surface_onto_camera(
-            Some(&mut rgba),
-            Some(&mut depth),
-            pose_origin,
-            FRAC_PI_2,
-            100.0,
-            &[surf],
-        );
+        let stats =
+            composite_fe_surface_onto_camera(Some(&mut rgba), Some(&mut depth), pose_origin, FRAC_PI_2, 100.0, &[surf]);
         assert_overlay_stats_finite(tag, &stats, &depth);
-        assert!(
-            stats.fe_pixels_drawn > 0,
-            "{tag}: expected visible quad to draw pixels"
-        );
+        assert!(stats.fe_pixels_drawn > 0, "{tag}: expected visible quad to draw pixels");
     }
 
     // 2. Degenerate zero-area triangles (collinear, collapsed, and out-of-bounds vertex index).
     {
         let (mut rgba, mut depth) = mk_frames();
-        let deg_verts = [
-            [1.0f32, 0.0, 0.0],
-            [1.0, 0.5, 0.0],
-            [1.0, 1.0, 0.0],
-            [1.0, 0.0, 0.0],
-        ];
+        let deg_verts = [[1.0f32, 0.0, 0.0], [1.0, 0.5, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
         let deg_tris = [[0u32, 1, 2], [0, 3, 0], [0, 1, 99]];
         let deg_temps = [400.0f32; 4];
         let surf = FeSurfaceOverlay {
@@ -1372,19 +1166,10 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
             t_max_k: 900.0,
             colormap: Colormap::Viridis,
         };
-        let stats = composite_fe_surface_onto_camera(
-            Some(&mut rgba),
-            Some(&mut depth),
-            pose_origin,
-            FRAC_PI_2,
-            100.0,
-            &[surf],
-        );
+        let stats =
+            composite_fe_surface_onto_camera(Some(&mut rgba), Some(&mut depth), pose_origin, FRAC_PI_2, 100.0, &[surf]);
         assert_overlay_stats_finite("degenerate_tris", &stats, &depth);
-        assert_eq!(
-            stats.fe_pixels_drawn, 0,
-            "degenerate zero-area / OOB triangles should draw 0 pixels"
-        );
+        assert_eq!(stats.fe_pixels_drawn, 0, "degenerate zero-area / OOB triangles should draw 0 pixels");
     }
 
     // 3. Camera directly ON the mesh plane and INSIDE a closed unit cube, plus NaN/Inf temperatures.
@@ -1399,12 +1184,18 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
         [-0.5, 0.5, 0.5],
     ];
     let cube_tris = [
-        [0u32, 1, 2], [0, 2, 3], // -Z
-        [4, 6, 5], [4, 7, 6], // +Z
-        [0, 4, 5], [0, 5, 1], // -Y
-        [2, 6, 7], [2, 7, 3], // +Y
-        [0, 3, 7], [0, 7, 4], // -X
-        [1, 5, 6], [1, 6, 2], // +X
+        [0u32, 1, 2],
+        [0, 2, 3], // -Z
+        [4, 6, 5],
+        [4, 7, 6], // +Z
+        [0, 4, 5],
+        [0, 5, 1], // -Y
+        [2, 6, 7],
+        [2, 7, 3], // +Y
+        [0, 3, 7],
+        [0, 7, 4], // -X
+        [1, 5, 6],
+        [1, 6, 2], // +X
     ];
     let cube_temps = [300.0f32, 450.0, 600.0, 750.0, 900.0, 1050.0, f32::NAN, f32::INFINITY];
 
@@ -1448,14 +1239,8 @@ fn perturb_thermal_camera_degenerate_ranges_and_geometry() {
             t_max_k: 1200.0,
             colormap: Colormap::Default,
         };
-        let stats = composite_fe_surface_onto_camera(
-            Some(&mut rgba),
-            Some(&mut depth),
-            pose_origin,
-            fov,
-            100.0,
-            &[surf],
-        );
+        let stats =
+            composite_fe_surface_onto_camera(Some(&mut rgba), Some(&mut depth), pose_origin, fov, 100.0, &[surf]);
         assert_overlay_stats_finite(tag, &stats, &depth);
         assert_eq!(stats.fe_pixels_drawn, 0);
     }

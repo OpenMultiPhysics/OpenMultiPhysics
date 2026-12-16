@@ -12,9 +12,9 @@
 //! * the visual and the snapshot survive JSON, and a snapshot saved before `scalars` existed still loads (empty).
 
 use crate::common::*;
-use omp::assemble::{assemble, Visual};
-use omp::run::{snapshot, Snapshot};
-use omp::valvetrain::viz::{Face, PartKind, Tone, Viz, N_BASE, N_SAMPLES};
+use omp::assemble::{Visual, assemble};
+use omp::run::{Snapshot, snapshot};
+use omp::valvetrain::viz::{Face, N_BASE, N_SAMPLES, PartKind, Tone, Viz};
 use std::sync::Arc;
 
 fn model() -> Project {
@@ -40,11 +40,42 @@ fn model() -> Project {
             ("angle0", n(90.0)),
         ],
     );
-    let lifter = b.add("vt_tappet", "Lifter", 200.0, 0.0, &[("mass", n(75.0)), ("k_in", n(k)), ("zeta", n(0.05)), ("face", ch("Roller")), ("r_roller", n(11.0))]);
+    let lifter = b.add(
+        "vt_tappet",
+        "Lifter",
+        200.0,
+        0.0,
+        &[("mass", n(75.0)), ("k_in", n(k)), ("zeta", n(0.05)), ("face", ch("Roller")), ("r_roller", n(11.0))],
+    );
     let rod = b.add("vt_pushrod", "Rod", 300.0, 0.0, &[]);
-    let rocker = b.add("vt_rocker", "Rocker", 400.0, 0.0, &[("l_in", n(25.0)), ("l_out", n(40.0)), ("inertia", n(77.0)), ("k_in", n(k)), ("k_arm", n(k)), ("zeta", n(0.02))]);
-    let valve = b.add("vt_valve", "Valve", 600.0, 0.0, &[("mass", n(113.0)), ("k_tip", n(k)), ("zeta", n(0.05)), ("k_seat", n(5.0e5)), ("seat_zeta", n(0.4))]);
-    let spring = b.add("vt_spring", "Spring", 600.0, 200.0, &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))]);
+    let rocker = b.add(
+        "vt_rocker",
+        "Rocker",
+        400.0,
+        0.0,
+        &[
+            ("l_in", n(25.0)),
+            ("l_out", n(40.0)),
+            ("inertia", n(77.0)),
+            ("k_in", n(k)),
+            ("k_arm", n(k)),
+            ("zeta", n(0.02)),
+        ],
+    );
+    let valve = b.add(
+        "vt_valve",
+        "Valve",
+        600.0,
+        0.0,
+        &[("mass", n(113.0)), ("k_tip", n(k)), ("zeta", n(0.05)), ("k_seat", n(5.0e5)), ("seat_zeta", n(0.4))],
+    );
+    let spring = b.add(
+        "vt_spring",
+        "Spring",
+        600.0,
+        200.0,
+        &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))],
+    );
     b.con(cam, "follower", lifter, "in");
     b.con(lifter, "out", rod, "in");
     b.con(rod, "out", rocker, "in");
@@ -60,7 +91,8 @@ fn model() -> Project {
 }
 
 fn viz_of(visuals: &[Visual]) -> Arc<Viz> {
-    let all: Vec<&Arc<Viz>> = visuals.iter().filter_map(|v| if let Visual::Valvetrain { viz, .. } = v { Some(viz) } else { None }).collect();
+    let all: Vec<&Arc<Viz>> =
+        visuals.iter().filter_map(|v| if let Visual::Valvetrain { viz, .. } = v { Some(viz) } else { None }).collect();
     assert_eq!(all.len(), 1, "one visual for the one valve");
     all[0].clone()
 }
@@ -68,7 +100,10 @@ fn viz_of(visuals: &[Visual]) -> Arc<Viz> {
 #[test]
 fn valve_visual_carries_the_cam_the_chain_and_the_valve() {
     let built = assemble(&model(), 0).expect("assembly");
-    let Some(Visual::Valvetrain { name, .. }) = built.visuals.iter().find(|v| matches!(v, Visual::Valvetrain { .. })) else { panic!("no valvetrain visual") };
+    let Some(Visual::Valvetrain { name, .. }) = built.visuals.iter().find(|v| matches!(v, Visual::Valvetrain { .. }))
+    else {
+        panic!("no valvetrain visual")
+    };
     assert_eq!(name, "Valve");
     let viz = viz_of(&built.visuals);
     let cam = viz.cam.as_ref().expect("cam");
@@ -83,7 +118,11 @@ fn valve_visual_carries_the_cam_the_chain_and_the_valve() {
     let kinds: Vec<PartKind> = viz.parts.iter().map(|p| p.kind).collect();
     assert_eq!(kinds, vec![PartKind::Tappet, PartKind::Pushrod, PartKind::Rocker]);
     let rocker = &viz.parts[2];
-    assert!((rocker.dims[0] - 0.025).abs() < 1e-12 && (rocker.dims[1] - 0.040).abs() < 1e-12, "rocker arms {:?} m", rocker.dims);
+    assert!(
+        (rocker.dims[0] - 0.025).abs() < 1e-12 && (rocker.dims[1] - 0.040).abs() < 1e-12,
+        "rocker arms {:?} m",
+        rocker.dims
+    );
     // lifted parts get a value after the three base values; the pushrod follows its neighbours
     assert_eq!((viz.parts[0].lift, viz.parts[1].lift, viz.parts[2].lift), (Some(N_BASE), None, Some(N_BASE + 1)));
     assert_eq!((viz.n_values, viz.slot, viz.springs), (5, 0, 1));
@@ -103,7 +142,12 @@ fn initial_snapshot_carries_the_values_and_draws_the_valve_at_rest() {
     // at the start angle of 90 deg
     assert!(snap.scalars[2].abs() < 0.01, "valve lift {} mm", snap.scalars[2]);
     let d = viz.draw(&snap.scalars);
-    let head_z = d.tris.iter().filter(|t| t.0 == Tone::Valve).flat_map(|t| t.1.iter().map(|p| p[2])).fold(f64::INFINITY, f64::min);
+    let head_z = d
+        .tris
+        .iter()
+        .filter(|t| t.0 == Tone::Valve)
+        .flat_map(|t| t.1.iter().map(|p| p[2]))
+        .fold(f64::INFINITY, f64::min);
     assert!(head_z.abs() < 2e-5, "head face at z = {head_z} m, on the seat plane");
 }
 
@@ -113,7 +157,9 @@ fn visual_and_snapshot_survive_json_and_old_snapshots_load() {
     let viz = viz_of(&built.visuals);
     let v = Visual::Valvetrain { comp: 5, name: "Valve".into(), viz: viz.clone() };
     let j = serde_json::to_string(&v).unwrap();
-    let Visual::Valvetrain { comp, viz: back, .. } = serde_json::from_str::<Visual>(&j).expect("round trip") else { panic!("not a valvetrain visual") };
+    let Visual::Valvetrain { comp, viz: back, .. } = serde_json::from_str::<Visual>(&j).expect("round trip") else {
+        panic!("not a valvetrain visual")
+    };
     assert_eq!(comp, 5);
     assert_eq!((back.n_values, back.parts.len()), (viz.n_values, viz.parts.len()));
     assert_eq!(back.cam.as_ref().map(|c| c.lift.len()), Some(N_SAMPLES));

@@ -13,8 +13,31 @@ fn sparse_solvers_agree() {
             continue;
         }
         let mut bld = B::new("strip", "");
-        let sh = bld.add("fe_shell", "Strip", 300.0, 100.0, &[("element", ch("ANCF shell 3423 (4-node)")), ("size", n(0.05)), ("min_size", n(0.05)), ("t", n(0.01)), ("E", n(2e8)), ("nu", n(0.3)), ("rho", n(500.0))]);
-        bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5, 0.05], size: [1.0, 0.1], angle: 0.0 })], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+        let sh = bld.add(
+            "fe_shell",
+            "Strip",
+            300.0,
+            100.0,
+            &[
+                ("element", ch("ANCF shell 3423 (4-node)")),
+                ("size", n(0.05)),
+                ("min_size", n(0.05)),
+                ("t", n(0.01)),
+                ("E", n(2e8)),
+                ("nu", n(0.3)),
+                ("rho", n(500.0)),
+            ],
+        );
+        bld.set_fe(
+            sh,
+            shell(
+                vec![union(Shape::Rect { center: [0.5, 0.05], size: [1.0, 0.1], angle: 0.0 })],
+                vec![
+                    plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]),
+                    plane_area("tip", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                ],
+            ),
+        );
         bld.fix(sh, "root", 100.0, 100.0);
         let mut p = bld.p;
         p.study.t_end = 0.2;

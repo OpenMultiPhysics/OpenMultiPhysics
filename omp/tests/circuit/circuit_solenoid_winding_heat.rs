@@ -23,7 +23,12 @@ fn solenoid_coil_heats_its_node_and_raises_its_resistance() {
     // energy
     let stored = c_th * (t_k - 298.15);
     let passed = last(&r, "Rth", "heat transferred");
-    assert_rel_close(stored + passed, last(&r, "Supply", "energy delivered"), 0.01, "node energy + heat to the ambient = supply energy");
+    assert_rel_close(
+        stored + passed,
+        last(&r, "Supply", "energy delivered"),
+        0.01,
+        "node energy + heat to the ambient = supply energy",
+    );
     // against the steady state
     let dt_inf = (-1.0 + (1.0 + 4.0 * alpha * v * v * r_th / r0).sqrt()) / (2.0 * alpha);
     let dt = t_k - 298.15;

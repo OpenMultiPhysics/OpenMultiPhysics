@@ -49,7 +49,9 @@ fn pde_fe_rt0_mixed_poisson() {
     let (u16, s16, c16) = run(16);
     let (u32_, s32, c32) = run(32);
     let (ru, rs, rc) = ((u16 / u32_).log2(), (s16 / s32).log2(), (c16 / c32).log2());
-    println!("u {u16:.3e} → {u32_:.3e} ({ru:.3}), σ {s16:.3e} → {s32:.3e} ({rs:.3}), centroid {c16:.3e} → {c32:.3e} ({rc:.3})");
+    println!(
+        "u {u16:.3e} → {u32_:.3e} ({ru:.3}), σ {s16:.3e} → {s32:.3e} ({rs:.3}), centroid {c16:.3e} → {c32:.3e} ({rc:.3})"
+    );
     assert!((ru - 1.0).abs() < 0.1, "u rate {ru}");
     assert!((rs - 1.0).abs() < 0.1, "σ rate {rs}");
     assert!((rc - 2.0).abs() < 0.15, "centroid rate {rc}");

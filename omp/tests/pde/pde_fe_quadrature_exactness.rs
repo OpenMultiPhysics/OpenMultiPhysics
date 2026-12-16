@@ -36,7 +36,12 @@ fn pde_fe_quadrature_exactness() {
             for r in 0..=(deg - p) {
                 for s in 0..=(deg - p - r) {
                     let exact = fact(p) * fact(r) * fact(s) / fact(p + r + s + 3);
-                    let num: f64 = q.pts.iter().zip(&q.w).map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32) * x[2].powi(s as i32)).sum();
+                    let num: f64 = q
+                        .pts
+                        .iter()
+                        .zip(&q.w)
+                        .map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32) * x[2].powi(s as i32))
+                        .sum();
                     assert!((num - exact).abs() < 1e-13, "tetrahedron deg {deg}: {num} vs {exact}");
                 }
             }

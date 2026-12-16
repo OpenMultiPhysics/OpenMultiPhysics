@@ -25,9 +25,37 @@ fn electrostatics_mw_port_step() {
     let tau_half = (eps1 + eps2) / sig2; // equal layers
     let c_inst_half = area / (0.5 * d / eps1 + 0.5 * d / eps2);
     let mut bld = B::new("leaky two-layer capacitor in a circuit", "");
-    let bl = bld.add("fe_solid", "Slab", 300.0, 200.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.00125)), ("min_size", n(0.00125)), ("eps", n(eps1)), ("sigma", n(0.0))]);
-    let right = fe::Area { name: "layer 2".into(), sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }], surface_only: false };
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]), right]));
+    let bl = bld.add(
+        "fe_solid",
+        "Slab",
+        300.0,
+        200.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.00125)),
+            ("min_size", n(0.00125)),
+            ("eps", n(eps1)),
+            ("sigma", n(0.0)),
+        ],
+    );
+    let right = fe::Area {
+        name: "layer 2".into(),
+        sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }],
+        surface_only: false,
+    };
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                right,
+            ],
+        ),
+    );
     let vp = bld.add("voltage_bc", "Plus", 150.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(vp, "surface", bl, "plus");
     let vg = bld.add("voltage_bc", "Ground", 450.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);

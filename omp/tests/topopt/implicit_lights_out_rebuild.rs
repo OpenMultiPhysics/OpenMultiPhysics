@@ -30,13 +30,12 @@ use std::f64::consts::PI;
 
 use omp::geom::dfm::{DfmSpec, evaluate_dfm_2d};
 use omp::geom::export_implicit::{
-    ThreeMfUnit, export_3mf_model_xml, export_dxf_2d, export_stl_3d, extract_contours_2d,
-    extract_surface_3d,
+    ThreeMfUnit, export_3mf_model_xml, export_dxf_2d, export_stl_3d, extract_contours_2d, extract_surface_3d,
 };
 use omp::geom::implicit::{
-    Implicit2D, Implicit3D, IpmBarrierMode, IpmMagnetSpec, IpmRotorParams, MmvCapsule2D,
-    ipm_rotor_sector_implicit, sd_capsule_3d_dual, sd_capsule_dual, sd_rounded_box_3d_dual,
-    sd_rounded_box_dual, shape_velocity_2d, smax_dual, smin_dual,
+    Implicit2D, Implicit3D, IpmBarrierMode, IpmMagnetSpec, IpmRotorParams, MmvCapsule2D, ipm_rotor_sector_implicit,
+    sd_capsule_3d_dual, sd_capsule_dual, sd_rounded_box_3d_dual, sd_rounded_box_dual, shape_velocity_2d, smax_dual,
+    smin_dual,
 };
 use omp::opt::ad::Dual64;
 use omp::opt::samplers::SobolSeq;
@@ -103,30 +102,14 @@ fn dual64_sdf_gradients_match_centered_fd() {
         let p = [d[0], d[1], d[2]];
         let cap = sd_capsule_3d_dual(
             p,
-            [
-                Dual64::constant(-0.015),
-                Dual64::constant(-0.010),
-                Dual64::constant(-0.008),
-            ],
-            [
-                Dual64::constant(0.018),
-                Dual64::constant(0.012),
-                Dual64::constant(0.010),
-            ],
+            [Dual64::constant(-0.015), Dual64::constant(-0.010), Dual64::constant(-0.008)],
+            [Dual64::constant(0.018), Dual64::constant(0.012), Dual64::constant(0.010)],
             d[3],
         );
         let rbox = sd_rounded_box_3d_dual(
             p,
-            [
-                Dual64::constant(0.008),
-                Dual64::constant(0.005),
-                Dual64::constant(0.003),
-            ],
-            [
-                Dual64::constant(0.016),
-                Dual64::constant(0.014),
-                Dual64::constant(0.012),
-            ],
+            [Dual64::constant(0.008), Dual64::constant(0.005), Dual64::constant(0.003)],
+            [Dual64::constant(0.016), Dual64::constant(0.014), Dual64::constant(0.012)],
             d[4],
         );
         smin_dual(cap, rbox, 0.009)
@@ -153,16 +136,10 @@ fn dual64_sdf_gradients_match_centered_fd() {
     }
 
     // Analytic shape velocity check: circle phi(p; R) = ||p|| - R => dphi/dR = -1, |grad|=1 => V_n = +1.
-    let circle = Implicit2D::Circle {
-        center: [0.0, 0.0],
-        radius: 0.04,
-    };
+    let circle = Implicit2D::Circle { center: [0.0, 0.0], radius: 0.04 };
     let grad_c = circle.grad([0.04, 0.0], 1e-7);
     let vn = shape_velocity_2d(-1.0, grad_c);
-    assert!(
-        (vn - 1.0).abs() < 1e-9,
-        "circle normal shape velocity expected 1.0, got {vn}"
-    );
+    assert!((vn - 1.0).abs() < 1e-9, "circle normal shape velocity expected 1.0, got {vn}");
 }
 
 #[test]
@@ -173,11 +150,7 @@ fn analytic_annulus_dfm_and_dxf_stl_3mf_exports() {
     let exact_r_min = r_in; // 0.030 m (inner circle has highest curvature 1/r_in)
     let exact_area = PI * (r_out * r_out - r_in * r_in);
 
-    let annulus = Implicit2D::Annulus {
-        center: [0.0, 0.0],
-        inner_radius: r_in,
-        outer_radius: r_out,
-    };
+    let annulus = Implicit2D::Annulus { center: [0.0, 0.0], inner_radius: r_in, outer_radius: r_out };
     let bbox2 = [[-0.050, -0.050], [0.050, 0.050]];
 
     // 1. Feasible DFM check (trapped_voids disabled because a 2D annulus encloses its bore hole).
@@ -190,11 +163,7 @@ fn analytic_annulus_dfm_and_dxf_stl_3mf_exports() {
     spec.grid_res_2d = [96, 96];
 
     let rep = evaluate_dfm_2d(&annulus, bbox2, &spec);
-    assert!(
-        rep.passed,
-        "annulus DFM should be feasible: violations={:?}",
-        rep.violations
-    );
+    assert!(rep.passed, "annulus DFM should be feasible: violations={:?}", rep.violations);
     assert_eq!(rep.disconnected_islands, 0);
     // Tolerance 3% justified by 96x96 grid spacing h ~ 1.05 mm (~8.8% of wall, bisected in 6 steps).
     let wall_err = (rep.min_wall_m - exact_wall).abs() / exact_wall;
@@ -234,18 +203,11 @@ fn analytic_annulus_dfm_and_dxf_stl_3mf_exports() {
 
     // 2. 2D Marching Squares contour extraction & DXF export.
     let contours = extract_contours_2d(&annulus, bbox2, 80, 80, 0.0, 3);
-    assert_eq!(
-        contours.len(),
-        2,
-        "annulus must extract exactly 2 closed contours (outer + bore)"
-    );
+    assert_eq!(contours.len(), 2, "annulus must extract exactly 2 closed contours (outer + bore)");
     assert!(contours.iter().all(|c| c.closed));
     let net_area: f64 = contours.iter().map(|c| c.signed_area()).sum();
     let area_err = (net_area - exact_area).abs() / exact_area;
-    assert!(
-        area_err < 0.01,
-        "annulus contour area={net_area:.8e} vs exact={exact_area:.8e} (rel={area_err:.3e})"
-    );
+    assert!(area_err < 0.01, "annulus contour area={net_area:.8e} vs exact={exact_area:.8e} (rel={area_err:.3e})");
     let dxf = export_dxf_2d(&contours, "ANNULUS");
     assert!(dxf.contains("$INSUNITS"));
     assert!(dxf.contains("LWPOLYLINE"));
@@ -254,28 +216,16 @@ fn analytic_annulus_dfm_and_dxf_stl_3mf_exports() {
 
     // 3. 3D Kuhn Marching Tetrahedra watertight surface + binary STL & 3MF XML export.
     let r_sph = 0.025_f64;
-    let sphere = Implicit3D::Sphere {
-        center: [0.0, 0.0, 0.0],
-        radius: r_sph,
-    };
+    let sphere = Implicit3D::Sphere { center: [0.0, 0.0, 0.0], radius: r_sph };
     let bbox3 = [[-0.035; 3], [0.035; 3]];
     let surf = extract_surface_3d(&sphere, bbox3, 24, 24, 24, 0.0, 2);
-    assert!(
-        surf.is_watertight_manifold(),
-        "extracted 3D sphere mesh must be a closed watertight 2-manifold"
-    );
+    assert!(surf.is_watertight_manifold(), "extracted 3D sphere mesh must be a closed watertight 2-manifold");
     let exact_vol = (4.0 / 3.0) * PI * r_sph.powi(3);
     let exact_surf = 4.0 * PI * r_sph * r_sph;
     // 1.5% tolerance justified by O(h^2) facet approximation on a 24^3 grid with 2 Newton steps.
     let vol_err = (surf.volume() - exact_vol).abs() / exact_vol;
     let surf_err = (surf.surface_area() - exact_surf).abs() / exact_surf;
-    assert!(
-        vol_err < 0.015,
-        "sphere volume={:.6e} vs exact={:.6e} (rel={:.3e})",
-        surf.volume(),
-        exact_vol,
-        vol_err
-    );
+    assert!(vol_err < 0.015, "sphere volume={:.6e} vs exact={:.6e} (rel={:.3e})", surf.volume(), exact_vol, vol_err);
     assert!(
         surf_err < 0.015,
         "sphere area={:.6e} vs exact={:.6e} (rel={:.3e})",
@@ -285,11 +235,7 @@ fn analytic_annulus_dfm_and_dxf_stl_3mf_exports() {
     );
 
     let stl_bin = export_stl_3d(&surf, "unit_sphere", true);
-    assert_eq!(
-        stl_bin.len(),
-        84 + 50 * surf.tris.len(),
-        "binary STL byte length must equal 84 + 50 * n_tris"
-    );
+    assert_eq!(stl_bin.len(), 84 + 50 * surf.tris.len(), "binary STL byte length must equal 84 + 50 * n_tris");
     let threemf = export_3mf_model_xml(&surf, "unit_sphere", ThreeMfUnit::Millimeter);
     assert!(threemf.contains("unit=\"millimeter\""));
     assert!(threemf.contains("<vertices>"));
@@ -303,11 +249,7 @@ fn lights_out_rebuild_24_gearbox_and_24_ipm_rotors() {
     //    exact SDF builds, watertight closed surfaces, and zero-inverted Tet4 meshes.
     let report = run_lights_out_rebuild_benchmark(24);
     assert_eq!(report.n_samples, 24);
-    assert_eq!(
-        report.exact_builds, 24,
-        "expected 24/24 exact 3D gearbox SDF builds, got {}",
-        report.exact_builds
-    );
+    assert_eq!(report.exact_builds, 24, "expected 24/24 exact 3D gearbox SDF builds, got {}", report.exact_builds);
     assert_eq!(
         report.watertight_surfaces, 24,
         "expected 24/24 watertight 3D gearbox surfaces, got {}",
@@ -388,8 +330,5 @@ fn lights_out_rebuild_24_gearbox_and_24_ipm_rotors() {
         }
     }
 
-    assert_eq!(
-        valid_rotors, 24,
-        "expected 24/24 valid 8-pole IPM implicit rotor sector builds, got {valid_rotors}/24"
-    );
+    assert_eq!(valid_rotors, 24, "expected 24/24 valid 8-pole IPM implicit rotor sector builds, got {valid_rotors}/24");
 }

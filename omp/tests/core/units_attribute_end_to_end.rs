@@ -123,7 +123,10 @@ fn rc_step_with_unit_suffixed_values_equals_si() {
     assert_rel_close(num_attr(&q2, "C1", "c"), 1e-6, 1e-12, "C1.c from '1000 nF'");
 
     // 2. unit-annotated expressions stored in the model
-    let e = with_params(si.clone(), &[("R1", "r", Value::Param("1[kΩ]".into())), ("C1", "c", Value::Param("1000[nF]".into()))]);
+    let e = with_params(
+        si.clone(),
+        &[("R1", "r", Value::Param("1[kΩ]".into())), ("C1", "c", Value::Param("1000[nF]".into()))],
+    );
     let r_e = run(&e, 0);
     let dev = max_dev(&r_si, &r_e, "C1", "voltage");
     assert!(dev <= 1e-12, "expression route: v_C deviates from the SI run by {dev:.3e} of its range (limit 1e-12)");
@@ -152,7 +155,16 @@ fn spring_mass_with_unit_suffixed_values_equals_si() {
 
     // 1. through the assistant tools: mass in g, stiffness in kN/m, damping in kN s/m, length in mm
     let dir = Dir::new("sm");
-    let q = edit_with_tools(&si, &dir, &[("Mass", "mass", "10000 g"), ("Suspension", "k", "2 kN/m"), ("Suspension", "c", "0.02 kN·s/m"), ("Suspension", "l0", "500 mm")]);
+    let q = edit_with_tools(
+        &si,
+        &dir,
+        &[
+            ("Mass", "mass", "10000 g"),
+            ("Suspension", "k", "2 kN/m"),
+            ("Suspension", "c", "0.02 kN·s/m"),
+            ("Suspension", "l0", "500 mm"),
+        ],
+    );
     assert_rel_close(num_attr(&q, "Mass", "mass"), 10.0, 1e-12, "mass from '10000 g'");
     assert_rel_close(num_attr(&q, "Suspension", "k"), 2000.0, 1e-12, "k from '2 kN/m'");
     assert_rel_close(num_attr(&q, "Suspension", "c"), 20.0, 1e-12, "c from '0.02 kN·s/m'");

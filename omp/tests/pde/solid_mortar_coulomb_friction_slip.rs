@@ -21,8 +21,10 @@ fn solid_mortar_coulomb_friction_slip() {
     let mut mesh = lower;
     mesh.append(&upper);
     let at = |y: f64| move |q: [f64; 2]| (q[1] - y).abs() < 1e-12;
-    let slave = mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem >= nl).collect::<Vec<_>>()).unwrap();
-    let master = mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem < nl).collect::<Vec<_>>()).unwrap();
+    let slave =
+        mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem >= nl).collect::<Vec<_>>()).unwrap();
+    let master =
+        mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem < nl).collect::<Vec<_>>()).unwrap();
     let solid = Solid2d::new(mesh, vec![iso_plane(1.0e9, 0.3, PlaneKind::Strain)], 1.0);
     let m = &solid.mesh;
     let mortar = Mortar2d::new(&m.nodes, &slave, &master, LmBasis::Standard, 1.0, 4, f64::INFINITY).unwrap();
@@ -47,7 +49,13 @@ fn solid_mortar_coulomb_friction_slip() {
         let s2 = solve_contact(solid.ndof(), &k, &f, &fixed, &mortar, mode, Some(&s1), opt).unwrap();
         let fn_ = s2.normal_force(&mortar);
         let ft = s2.tangential_force(&mortar);
-        println!("δ = {delta:.1e}: N = {fn_:.6e}, T = {ft:.6e}, T/N = {:.6}, stick {}/{}, PDAS {} it", ft / fn_, s2.stick.iter().filter(|s| **s).count(), s2.stick.len(), s2.iterations);
+        println!(
+            "δ = {delta:.1e}: N = {fn_:.6e}, T = {ft:.6e}, T/N = {:.6}, stick {}/{}, PDAS {} it",
+            ft / fn_,
+            s2.stick.iter().filter(|s| **s).count(),
+            s2.stick.len(),
+            s2.iterations
+        );
         assert!((fn_ - p).abs() < 1e-8 * p, "normal force must equal p·L");
         if expect_slip {
             // the frictional moment lifts the trailing corner off; every node still in contact slips

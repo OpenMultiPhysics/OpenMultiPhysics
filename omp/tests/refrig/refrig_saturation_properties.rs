@@ -67,11 +67,7 @@ fn native_helmholtz_eos_matches_nist_srd69() {
         "R-718 IAPWS-95 psat(100 °C) = {} Pa vs NIST 101418 Pa",
         w.psat(373.15)
     );
-    assert!(
-        (w.tsat(101325.0) - 373.124).abs() < 0.1,
-        "R-718 IAPWS-95 NBP {} K vs NIST 373.124 K",
-        w.tsat(101325.0)
-    );
+    assert!((w.tsat(101325.0) - 373.124).abs() < 0.1, "R-718 IAPWS-95 NBP {} K vs NIST 373.124 K", w.tsat(101325.0));
     let sw = w.sat(101.418e3);
     assert!(rel(sw.hv - sw.hl, 2256.4e3) < 0.003, "R-718 IAPWS-95 h_fg(100 °C) = {} J/kg", sw.hv - sw.hl);
     assert!(
@@ -115,14 +111,24 @@ fn saturation_data_of_the_refrigerants() {
     assert!((s0.hl - 200e3).abs() < 500.0, "IIR reference h_l(0 °C) = {}", s0.hl);
     assert!(rel(s0.hv, 398.60e3) < 0.005, "R-134a TPX h_v(0 °C) = {} J/kg", s0.hv);
     assert!(rel(s0.hv - s0.hl, 198.60e3) < 0.015, "R-134a TPX h_fg(0 °C) = {} J/kg", s0.hv - s0.hl);
-    assert!((r134a.tc - 374.21).abs() < 0.5 && rel(r134a.pc, 4.0593e6) < 0.01, "R-134a TPX critical point {} K {} Pa", r134a.tc, r134a.pc);
+    assert!(
+        (r134a.tc - 374.21).abs() < 0.5 && rel(r134a.pc, 4.0593e6) < 0.01,
+        "R-134a TPX critical point {} K {} Pa",
+        r134a.tc,
+        r134a.pc
+    );
     // R-744 (CO2)
     let co2 = fluid("R-744 (carbon dioxide)").unwrap();
     for (t, p) in [(273.15, 3485.1e3), (253.15, 1969.6e3), (233.15, 1004.5e3)] {
         let ps = co2.psat(t);
         assert!(rel(ps, p) < 0.015, "CO2 TPX psat({t} K) = {ps} Pa vs {p} Pa");
     }
-    assert!((co2.tc - 304.13).abs() < 0.5 && rel(co2.pc, 7.3773e6) < 0.01, "CO2 TPX critical point {} K {} Pa", co2.tc, co2.pc);
+    assert!(
+        (co2.tc - 304.13).abs() < 0.5 && rel(co2.pc, 7.3773e6) < 0.01,
+        "CO2 TPX critical point {} K {} Pa",
+        co2.tc,
+        co2.pc
+    );
     let sc = co2.sat(co2.psat(273.15));
     assert!(rel(sc.hv - sc.hl, 230.5e3) < 0.02, "CO2 TPX h_fg(0 °C) = {} J/kg", sc.hv - sc.hl);
     // R-718 (water)

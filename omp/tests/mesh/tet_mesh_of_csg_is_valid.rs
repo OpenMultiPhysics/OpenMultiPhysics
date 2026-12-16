@@ -16,7 +16,8 @@ fn tet_mesh_of_csg_is_valid() {
     println!("tet mesh: {} in {:?}", m.stats(), t.elapsed());
     let mut vol = 0.0;
     for e in &m.elems {
-        let v = tet_volume(m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize], m.nodes[e[3] as usize]);
+        let v =
+            tet_volume(m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize], m.nodes[e[3] as usize]);
         assert!(v > 0.0, "inverted tetrahedron");
         vol += v;
     }
@@ -24,6 +25,7 @@ fn tet_mesh_of_csg_is_valid() {
     assert!((vol - exact).abs() / exact < 0.015, "volume {vol} vs {exact}");
     // the hole surface is resolved: boundary nodes lie on the geometry
     let solid = fe::geom::Solid::new(&p.features).unwrap();
-    let worst = m.nodes.iter().zip(&m.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
+    let worst =
+        m.nodes.iter().zip(&m.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
     assert!(worst < 1e-3, "boundary node off the surface by {worst}");
 }

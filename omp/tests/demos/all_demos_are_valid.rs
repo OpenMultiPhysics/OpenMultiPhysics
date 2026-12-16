@@ -92,7 +92,10 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("mag_sphere_eddy_loss_edge_harmonic_3d", "under-resolved eddy-current skin layers"),
     // closed-reactor composition/motoring/chemistry demos intentionally run closed cylinders (zero valve lift) and isolated vessels (including a frozen-chemistry reference case)
     ("gas_composition_forms_closed_elements", "an unconnected valve interface opens to the ambient"),
-    ("gas_cylinder_motored_adiabatic_closed_cycle_heat_transfer_cases", "an unconnected valve interface opens to the ambient"),
+    (
+        "gas_cylinder_motored_adiabatic_closed_cycle_heat_transfer_cases",
+        "an unconnected valve interface opens to the ambient",
+    ),
     ("gas_chemistry_models_closed_reactors", "no gas interface is connected and the chemistry is frozen"),
     ("gas_chemistry_models_closed_reactors", "both ends are closed and nothing is connected"),
     // two-fluid heated-wall case study includes an unheated reference case (Heated side walls = None) in case 0
@@ -128,12 +131,20 @@ fn all_demos_are_valid() {
             .iter()
             .filter(|i| !i.error)
             .map(|i| i.text(&p))
-            .filter(|t| !t.contains("no compute device found") && !t.contains("omp-lbm CFD helper") && !t.contains("multithreaded direct solver"))
+            .filter(|t| {
+                !t.contains("no compute device found")
+                    && !t.contains("omp-lbm CFD helper")
+                    && !t.contains("multithreaded direct solver")
+            })
             .filter(|t| !EXPECTED_WARNINGS.iter().any(|(id, part)| *id == d.id && t.contains(part)))
             .collect();
         if !unexpected.is_empty() {
             problems.push(format!("{}: unexpected model-check warnings {:?}", d.id, unexpected));
         }
     }
-    assert!(problems.is_empty(), "fix the examples, or list intended warnings in EXPECTED_WARNINGS with the reason:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "fix the examples, or list intended warnings in EXPECTED_WARNINGS with the reason:\n{}",
+        problems.join("\n")
+    );
 }

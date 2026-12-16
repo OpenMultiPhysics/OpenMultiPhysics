@@ -22,7 +22,9 @@ fn fwh_moving_monopole_matches_lienard_wiechert() {
     let s0 = [0.0; 3];
     let (ht, hx) = (period / 2000.0, 1e-4 * a);
     let surf = FwhSurface { panels: sphere_panels(s0, a, 12, 24), velocity: vel };
-    let data = FwhData::from_fn(&surf, 0.0, dt, nt, |x, t| analytic::moving_monopole_field(x, t, s0, vel, q0, omega, rho0, c0, ht, hx));
+    let data = FwhData::from_fn(&surf, 0.0, dt, nt, |x, t| {
+        analytic::moving_monopole_field(x, t, s0, vel, q0, omega, rho0, c0, ht, hx)
+    });
     let obs = [[60.0, 0.0, 0.0], [-60.0, 0.0, 0.0], [0.0, 0.0, 60.0], [40.0, 0.0, 40.0]];
     let res = fwh_pressure(&surf, &data, &FwhMedium { rho0, c0 }, &obs).unwrap();
     let t = res.times();

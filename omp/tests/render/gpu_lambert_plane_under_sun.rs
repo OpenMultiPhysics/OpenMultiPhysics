@@ -19,7 +19,11 @@ fn lambert_plane_radiance_follows_cosine_law() {
         let x = 200.0f64 / 255.0;
         ((x + 0.055) / 1.055).powf(2.4)
     };
-    assert!((num(&c["albedo_linear"]) - rho).abs() < 1e-6, "the check lights an albedo of {}, expected {rho}", c["albedo_linear"]);
+    assert!(
+        (num(&c["albedo_linear"]) - rho).abs() < 1e-6,
+        "the check lights an albedo of {}, expected {rho}",
+        c["albedo_linear"]
+    );
     let e = num(&c["irradiance"]);
     assert!((e - 5.0).abs() < 1e-12, "irradiance of the check is {e}, expected 5");
     let cases = arr(&c["cases"]);
@@ -32,7 +36,13 @@ fn lambert_plane_radiance_follows_cosine_law() {
         let want = k * rho / PI * (e * theta.cos() + PI * l_env);
         let mean = num(&arr(&case["mean"])[1]);
         let err = rel(mean, want);
-        assert!(err < 0.01, "{} sun at {} deg: radiance {mean} vs {want} ({:.3} % off)", case["sun"], case["theta_deg"], 100.0 * err);
+        assert!(
+            err < 0.01,
+            "{} sun at {} deg: radiance {mean} vs {want} ({:.3} % off)",
+            case["sun"],
+            case["theta_deg"],
+            100.0 * err
+        );
     }
     assert!(c["pass"].as_bool().unwrap_or(false), "the lambert check reports a failure: {c}");
 }

@@ -48,7 +48,8 @@ fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
         }
         let dom = b.add("cfd_domain", name, 0.0, 200.0 * k as f32, &attrs);
         b.set_geom(dom, rect_asset(name, [0.0, 0.0], [0.2, 0.02], 0.0));
-        let probe = b.add("cfd_probe", &format!("{name} probe"), 200.0, 200.0 * k as f32, &[("pos", v3(0.0, 0.0, 0.0))]);
+        let probe =
+            b.add("cfd_probe", &format!("{name} probe"), 200.0, 200.0 * k as f32, &[("pos", v3(0.0, 0.0, 0.0))]);
         b.con(probe, "domain", dom, "objects");
     }
     let mut p = b.p;
@@ -72,7 +73,10 @@ fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
         let h2_out = mean(dom, "H2 mass flow out of the box");
         let h2o_out = mean(dom, "H2O mass flow out of the box");
         assert!(rel(-h2_out, burned) < 0.02, "{dom}: net H2 out of the box {h2_out} kg/s vs burned {burned} kg/s");
-        assert!(rel(h2o_out, 8.936 * burned) < 0.02, "{dom}: H2O out of the box {h2o_out} kg/s vs 8.936 × burned {burned} kg/s");
+        assert!(
+            rel(h2o_out, 8.936 * burned) < 0.02,
+            "{dom}: H2O out of the box {h2o_out} kg/s vs 8.936 × burned {burned} kg/s"
+        );
         // ṁ·Y_H2·q per unit conversion: 3.72·10⁻⁴ kg/s × 2.806·10⁻⁴ × 122.0 MJ/kg = 12.74 W
         let q = mean(dom, "heat release rate");
         let x = mean(dom, "H2 conversion");

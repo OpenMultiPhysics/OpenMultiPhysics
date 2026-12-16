@@ -17,7 +17,8 @@ fn clutch_locks_up_at_the_analytic_time() {
     let alpha = tmax * (1.0 / j1 + 1.0 / j2);
     let t_lock = t_eng + w0 / alpha;
     let slip = channel(&r, "Clutch", "slip speed");
-    let k = (0..r.time.len()).find(|&k| r.time[k] > t_eng + 0.05 && slip[k].abs() < 0.01).expect("the clutch never locks");
+    let k =
+        (0..r.time.len()).find(|&k| r.time[k] > t_eng + 0.05 && slip[k].abs() < 0.01).expect("the clutch never locks");
     close(r.time[k], t_lock, 6e-3, "lock-up time");
     // phase of slip: the engine decelerates at T_max/J1, the load accelerates at T_max/J2
     let t_mid = t_eng + 0.4;

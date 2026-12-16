@@ -20,7 +20,13 @@ fn model(eps: f64, view: f64, kind: StudyKind) -> Project {
     let s = b.add("th_mass", "S", 150.0, 0.0, &[("c", n(50.0)), ("T0", n(300.0))]);
     let rd = b.add("th_radiation", "Rad", 300.0, 0.0, &[("emissivity", n(eps)), ("view", n(view)), ("area", n(0.1))]);
     let e = b.add("th_mass", "E", 450.0, 0.0, &[("c", n(100.0)), ("T0", n(300.0))]);
-    let cv = b.add("th_convection", "Air", 450.0, 120.0, &[("h", n(20.0)), ("area", n(0.1)), ("Tf", f(FnSpec::Const { v: 300.0 }))]);
+    let cv = b.add(
+        "th_convection",
+        "Air",
+        450.0,
+        120.0,
+        &[("h", n(20.0)), ("area", n(0.1)), ("Tf", f(FnSpec::Const { v: 300.0 }))],
+    );
     b.con(q, "node", s, "node");
     b.con(rd, "surface", s, "node");
     b.con(rd, "env", e, "node");
@@ -52,7 +58,11 @@ fn thermal_radiation_two_node_exchange() {
     assert!(rel(last(&r, "Air", "heat flow"), pw) < 1e-6, "convection carries {} W", last(&r, "Air", "heat flow"));
     // only ε·F matters
     let r2 = run(&model(0.4, 1.0, StudyKind::Static), 0);
-    assert!((last(&r2, "S", "temperature") - s).abs() < 1e-9 && (last(&r2, "E", "temperature") - e).abs() < 1e-9, "ε·F product: {} K vs {s} K", last(&r2, "S", "temperature"));
+    assert!(
+        (last(&r2, "S", "temperature") - s).abs() < 1e-9 && (last(&r2, "E", "temperature") - e).abs() < 1e-9,
+        "ε·F product: {} K vs {s} K",
+        last(&r2, "S", "temperature")
+    );
     // transient end state
     let rt = run(&model(0.8, 0.5, StudyKind::Transient), 0);
     let (st, et) = (last(&rt, "S", "temperature"), last(&rt, "E", "temperature"));

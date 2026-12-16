@@ -12,7 +12,7 @@
 //! Skipped when Cantera is not available (refrigerant properties).
 
 use crate::common::*;
-use omp::refrig::ahri::{poly, DEFAULT_MDOT, DEFAULT_POWER};
+use omp::refrig::ahri::{DEFAULT_MDOT, DEFAULT_POWER, poly};
 
 #[test]
 fn map_compressor_and_eev_follow_polynomial_orifice_law_and_setpoints() {
@@ -22,23 +22,56 @@ fn map_compressor_and_eev_follow_polynomial_orifice_law_and_setpoints() {
     let t = &r.time;
     let at = |t0: f64| t.iter().position(|x| *x >= t0 - 1e-6).unwrap();
     let ch = |c: &str, n: &str| channel(&r, c, n);
-    let (te, tc, md, pw) = (ch("Compressor", "evaporating temperature"), ch("Compressor", "condensing temperature"), ch("Compressor", "mass flow"), ch("Compressor", "shaft power"));
+    let (te, tc, md, pw) = (
+        ch("Compressor", "evaporating temperature"),
+        ch("Compressor", "condensing temperature"),
+        ch("Compressor", "mass flow"),
+        ch("Compressor", "shaft power"),
+    );
     // (1) the map
     let k = at(850.0);
     let (ts, td) = (te[k] - 273.15, tc[k] - 273.15);
     let (m_map, p_map) = (poly(&DEFAULT_MDOT, ts, td), poly(&DEFAULT_POWER, ts, td));
-    assert!(rel(md[k], m_map) < 0.03, "at ({ts:.1} °C, {td:.1} °C): ṁ {} g/s vs polynomial {} g/s", md[k] * 1e3, m_map * 1e3);
+    assert!(
+        rel(md[k], m_map) < 0.03,
+        "at ({ts:.1} °C, {td:.1} °C): ṁ {} g/s vs polynomial {} g/s",
+        md[k] * 1e3,
+        m_map * 1e3
+    );
     assert!(rel(pw[k], p_map) < 0.03, "at ({ts:.1} °C, {td:.1} °C): P {} W vs polynomial {} W", pw[k], p_map);
     // (2) orifice law
-    let (vm, va, vp, vs) = (ch("EEV", "mass flow"), ch("EEV", "flow area C_d·A"), ch("EEV", "pressure drop"), ch("EEV", "stroke fraction"));
+    let (vm, va, vp, vs) = (
+        ch("EEV", "mass flow"),
+        ch("EEV", "flow area C_d·A"),
+        ch("EEV", "pressure drop"),
+        ch("EEV", "stroke fraction"),
+    );
     let rho_eq = vm[k] * vm[k] / (2.0 * (va[k] * 1e-6).powi(2) * vp[k]);
-    assert!((1000.0..1300.0).contains(&rho_eq), "equivalent density {rho_eq} kg/m³ (ṁ {} g/s, C_d·A {} mm², Δp {} bar)", vm[k] * 1e3, va[k], vp[k] / 1e5);
+    assert!(
+        (1000.0..1300.0).contains(&rho_eq),
+        "equivalent density {rho_eq} kg/m³ (ṁ {} g/s, C_d·A {} mm², Δp {} bar)",
+        vm[k] * 1e3,
+        va[k],
+        vp[k] / 1e5
+    );
     // (3) characteristic and stepper
     for j in 0..t.len() {
-        assert!((va[j] - 0.3 * vs[j]).abs() < 1e-3 * 0.3 + 1e-9 || va[j] <= 0.0201, "t = {} s: C_d·A {} mm² vs 0.3·stroke {}", t[j], va[j], 0.3 * vs[j]);
+        assert!(
+            (va[j] - 0.3 * vs[j]).abs() < 1e-3 * 0.3 + 1e-9 || va[j] <= 0.0201,
+            "t = {} s: C_d·A {} mm² vs 0.3·stroke {}",
+            t[j],
+            va[j],
+            0.3 * vs[j]
+        );
         if j > 0 {
             let dmax = 0.1 * (t[j] - t[j - 1]) * 1.02 + 1.0 / 500.0;
-            assert!((vs[j] - vs[j - 1]).abs() <= dmax, "t = {} s: stroke moved {} in {} s", t[j], vs[j] - vs[j - 1], t[j] - t[j - 1]);
+            assert!(
+                (vs[j] - vs[j - 1]).abs() <= dmax,
+                "t = {} s: stroke moved {} in {} s",
+                t[j],
+                vs[j] - vs[j - 1],
+                t[j] - t[j - 1]
+            );
         }
     }
     // (4) superheat setpoints

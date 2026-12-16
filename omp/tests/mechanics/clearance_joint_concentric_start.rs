@@ -18,14 +18,29 @@ use omp::model::LinearSolver;
 fn pin_model(clearance: f64, v0: f64, gravity: f64, t_end: f64) -> Project {
     let mut bld = B::new("clearance", "");
     let gnd = bld.add("ground", "Hole", 0.0, 0.0, &[]);
-    let pin = bld.add("body", "Pin", 100.0, 0.0, &[("density", n(7800.0)), ("pos", v3(0.0, 0.0, 0.0)), ("vel", v3(v0, 0.0, 0.0))]);
+    let pin = bld.add(
+        "body",
+        "Pin",
+        100.0,
+        0.0,
+        &[("density", n(7800.0)), ("pos", v3(0.0, 0.0, 0.0)), ("vel", v3(v0, 0.0, 0.0))],
+    );
     bld.set_geom(pin, cyl_asset("Pin", [0.0, 0.0, -0.05], [0.0, 0.0, 0.05], 0.01));
     let j = bld.add(
         "clearance_joint",
         "Clearance",
         50.0,
         0.0,
-        &[("loc_mode", ch("Absolute")), ("axis_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("clearance", n(clearance)), ("diameter", n(0.02)), ("friction", n(0.0)), ("restitution", n(0.5))],
+        &[
+            ("loc_mode", ch("Absolute")),
+            ("axis_mode", ch("Absolute")),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("axis", v3(0.0, 0.0, 1.0)),
+            ("clearance", n(clearance)),
+            ("diameter", n(0.02)),
+            ("friction", n(0.0)),
+            ("restitution", n(0.5)),
+        ],
     );
     bld.con(j, "A", pin, "frame");
     bld.con(j, "B", gnd, "frame");

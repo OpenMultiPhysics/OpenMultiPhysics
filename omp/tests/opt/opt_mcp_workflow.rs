@@ -43,24 +43,15 @@ fn ok(l: &Local, tool: &str, args: Value) -> String {
 
 fn ok_json(l: &Local, tool: &str, args: Value) -> Value {
     let raw = ok(l, tool, args.clone());
-    assert!(
-        raw.len() < MAX_OUT,
-        "{tool} output length {} >= MAX_OUT ({MAX_OUT}): {raw}",
-        raw.len()
-    );
-    serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("{tool} returned invalid JSON ({e}): {raw}"))
+    assert!(raw.len() < MAX_OUT, "{tool} output length {} >= MAX_OUT ({MAX_OUT}): {raw}", raw.len());
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{tool} returned invalid JSON ({e}): {raw}"))
 }
 
 #[test]
 fn mcp_end_to_end_surrogate_screening_and_guardrails() {
     let l = Local::new();
     ok(&l, "load_example", json!({"name": "spring_mass_cases"}));
-    ok(
-        &l,
-        "set_study",
-        json!({"kind": "transient", "t_end": 1.0, "dt": 0.002, "out_dt": 0.005}),
-    );
+    ok(&l, "set_study", json!({"kind": "transient", "t_end": 1.0, "dt": 0.002, "out_dt": 0.005}));
 
     // 1. Define 2-variable optimization on spring stiffness k and damping c
     let def_j = ok_json(
@@ -92,11 +83,7 @@ fn mcp_end_to_end_surrogate_screening_and_guardrails() {
     assert!(def_j["validation_errors"].as_array().unwrap().is_empty());
 
     // 2. Run Sobol DOE with 8 samples
-    let doe_j = ok_json(
-        &l,
-        "run_doe",
-        json!({"doe_samples": 8, "doe_sampler": "sobol", "seed": 42, "top_k": 4}),
-    );
+    let doe_j = ok_json(&l, "run_doe", json!({"doe_samples": 8, "doe_sampler": "sobol", "seed": 42, "top_k": 4}));
     assert_eq!(doe_j["n_evaluated"], json!(8), "DOE summary: {doe_j}");
     let doe_top = doe_j["top_candidates"].as_array().unwrap();
     assert_eq!(doe_top.len(), 4);
@@ -120,11 +107,7 @@ fn mcp_end_to_end_surrogate_screening_and_guardrails() {
     }
 
     // 4. Screen 500 QMC surrogate samples -> top 4 unverified candidates with finite pred_std
-    let scr_j = ok_json(
-        &l,
-        "screen_surrogate",
-        json!({"n_candidates": 500, "top_k": 4, "seed": 42}),
-    );
+    let scr_j = ok_json(&l, "screen_surrogate", json!({"n_candidates": 500, "top_k": 4, "seed": 42}));
     assert_eq!(scr_j["n_screened"], json!(500));
     assert_eq!(scr_j["top_k"], json!(4));
     let screened = scr_j["candidates"].as_array().unwrap();
@@ -153,23 +136,15 @@ fn mcp_end_to_end_surrogate_screening_and_guardrails() {
         err_omitted.contains("unverified") && err_omitted.contains("promote_and_verify"),
         "unexpected refusal message: {err_omitted}"
     );
-    let err_false = call(
-        &l,
-        "apply_design",
-        json!({"params": top_params, "allow_unverified": false}),
-    )
-    .expect_err("apply_design with allow_unverified=false must refuse unverified params");
+    let err_false = call(&l, "apply_design", json!({"params": top_params, "allow_unverified": false}))
+        .expect_err("apply_design with allow_unverified=false must refuse unverified params");
     assert!(
         err_false.contains("unverified") && err_false.contains("promote_and_verify"),
         "unexpected refusal message: {err_false}"
     );
 
     // 6. Promote and verify top screened candidate in full solver mode
-    let ver_j = ok_json(
-        &l,
-        "promote_and_verify",
-        json!({"designs": [top_params], "eval_mode": "full"}),
-    );
+    let ver_j = ok_json(&l, "promote_and_verify", json!({"designs": [top_params], "eval_mode": "full"}));
     assert_eq!(ver_j["eval_mode"], json!("full"));
     assert_eq!(ver_j["n_verified"], json!(1), "promote_and_verify: {ver_j}");
     assert_eq!(ver_j["n_failed"], json!(0));
@@ -191,26 +166,16 @@ fn mcp_end_to_end_surrogate_screening_and_guardrails() {
         "check full results",
         Box::new(|ctx| {
             assert_eq!(ctx.results.len(), 1, "expected 1 full result in session");
-            assert!(
-                !ctx.results[0].frames.is_empty(),
-                "full mode promote_and_verify must populate 3D frames"
-            );
-            assert_eq!(
-                ctx.project.cases.cases.len(),
-                3,
-                "guardrail refusals must not mutate CaseSetup"
-            );
+            assert!(!ctx.results[0].frames.is_empty(), "full mode promote_and_verify must populate 3D frames");
+            assert_eq!(ctx.project.cases.cases.len(), 3, "guardrail refusals must not mutate CaseSetup");
             Ok(Value::Null)
         }),
     )
     .unwrap();
 
     // 7. Apply verified candidate as a new case "VerifiedBest" and verify CaseSetup
-    let app_j = ok_json(
-        &l,
-        "apply_design",
-        json!({"candidate_id": cid, "mode": "add_case", "case_name": "VerifiedBest"}),
-    );
+    let app_j =
+        ok_json(&l, "apply_design", json!({"candidate_id": cid, "mode": "add_case", "case_name": "VerifiedBest"}));
     assert_eq!(app_j["ok"], json!(true));
     assert_eq!(app_j["mode"], json!("add_case"));
     assert_eq!(app_j["case_index"], json!(3));
@@ -224,41 +189,24 @@ fn mcp_end_to_end_surrogate_screening_and_guardrails() {
             assert_eq!(ctx.project.cases.cases[3].name, "VerifiedBest");
             let applied_k = ctx.project.cases.value("k", 3).expect("case 3 k");
             let applied_c = ctx.project.cases.value("c", 3).expect("case 3 c");
-            assert!(
-                (applied_k - ver_k).abs() < 1e-9,
-                "CaseSetup k={applied_k} vs verified k={ver_k}"
-            );
-            assert!(
-                (applied_c - ver_c).abs() < 1e-9,
-                "CaseSetup c={applied_c} vs verified c={ver_c}"
-            );
+            assert!((applied_k - ver_k).abs() < 1e-9, "CaseSetup k={applied_k} vs verified k={ver_k}");
+            assert!((applied_c - ver_c).abs() < 1e-9, "CaseSetup c={applied_c} vs verified c={ver_c}");
             Ok(Value::Null)
         }),
     )
     .unwrap();
 
     // 8. Query design-space summary and check size bound + complete Engineering Design Log
-    let sum_j = ok_json(
-        &l,
-        "get_design_space_summary",
-        json!({"pareto_only": false, "include_log": true}),
-    );
+    let sum_j = ok_json(&l, "get_design_space_summary", json!({"pareto_only": false, "include_log": true}));
     assert_eq!(sum_j["has_opt_setup"], json!(true));
     assert_eq!(sum_j["has_opt_result"], json!(true));
     assert_eq!(sum_j["opt"]["total_candidates"], json!(9));
     assert_eq!(sum_j["opt"]["n_verified"], json!(9));
 
-    let stages: Vec<&str> = sum_j["design_log"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["stage"].as_str())
-        .collect();
+    let stages: Vec<&str> =
+        sum_j["design_log"].as_array().unwrap().iter().filter_map(|e| e["stage"].as_str()).collect();
     for expected_stage in ["Define Opt", "DOE", "Surrogate", "Verify", "Apply"] {
-        assert!(
-            stages.contains(&expected_stage),
-            "design_log missing stage '{expected_stage}'; stages = {stages:?}"
-        );
+        assert!(stages.contains(&expected_stage), "design_log missing stage '{expected_stage}'; stages = {stages:?}");
     }
 }
 
@@ -268,21 +216,9 @@ fn mcp_end_to_end_monte_carlo_uq() {
     ok(&l, "new_model", json!({"name": "divider_mc"}));
 
     // Build DC voltage divider: VsSrc -> R1 -> (Vout) -> R2 -> GND
-    ok(
-        &l,
-        "add_component",
-        json!({"kind": "el_vsource", "name": "VsSrc", "params": {"dc": "[Vs]"}}),
-    );
-    ok(
-        &l,
-        "add_component",
-        json!({"kind": "el_resistor", "name": "R1", "params": {"r": "[R1]"}}),
-    );
-    ok(
-        &l,
-        "add_component",
-        json!({"kind": "el_resistor", "name": "R2", "params": {"r": "[R2]"}}),
-    );
+    ok(&l, "add_component", json!({"kind": "el_vsource", "name": "VsSrc", "params": {"dc": "[Vs]"}}));
+    ok(&l, "add_component", json!({"kind": "el_resistor", "name": "R1", "params": {"r": "[R1]"}}));
+    ok(&l, "add_component", json!({"kind": "el_resistor", "name": "R2", "params": {"r": "[R2]"}}));
     ok(&l, "add_component", json!({"kind": "el_voltmeter", "name": "Vout"}));
     ok(&l, "add_component", json!({"kind": "el_ground", "name": "GND"}));
 
@@ -388,23 +324,15 @@ fn mcp_end_to_end_monte_carlo_uq() {
     assert!(vs_s1 > 0.70, "expected Vs S_1 > 0.70 (analytic ~0.87), got {vs_s1}");
 
     // Verify get_design_space_summary exposes MC summary cleanly under MAX_OUT
-    let sum_j = ok_json(
-        &l,
-        "get_design_space_summary",
-        json!({"include_mc": true, "include_log": true}),
-    );
+    let sum_j = ok_json(&l, "get_design_space_summary", json!({"include_mc": true, "include_log": true}));
     assert_eq!(sum_j["has_mc_setup"], json!(true));
     assert_eq!(sum_j["has_mc_result"], json!(true));
     assert_eq!(sum_j["mc"]["n_samples"], json!(500));
     assert_eq!(sum_j["mc"]["pf"], mc_j["pf"]);
     assert_eq!(sum_j["mc"]["stats_summary"][0]["cpk"], st["cpk"]);
 
-    let stages: Vec<&str> = sum_j["design_log"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["stage"].as_str())
-        .collect();
+    let stages: Vec<&str> =
+        sum_j["design_log"].as_array().unwrap().iter().filter_map(|e| e["stage"].as_str()).collect();
     assert!(stages.contains(&"Define MC"), "design_log missing 'Define MC': {stages:?}");
     assert!(stages.contains(&"Monte Carlo"), "design_log missing 'Monte Carlo': {stages:?}");
 }

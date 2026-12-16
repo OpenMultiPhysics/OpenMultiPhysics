@@ -13,7 +13,8 @@ fn a_binary_input_frame_sets_the_plant_input_and_frames_carry_the_response() {
     client.publish(&Packet::data("omp/u", input, false)).unwrap();
 
     let mut plant = Lag::new(0.05, 0.01);
-    let cfg = StreamConfig { rate_hz: 50.0, speed: 0.0, t_end: Some(0.5), format: Format::Binary, ..Default::default() };
+    let cfg =
+        StreamConfig { rate_hz: 50.0, speed: 0.0, t_end: Some(0.5), format: Format::Binary, ..Default::default() };
     let stop = AtomicBool::new(false);
     let stats = run(&mut plant, &mut model_end, &cfg, None, &stop, &mut |l| eprintln!("{l}")).unwrap();
     assert_eq!((stats.steps, stats.inputs_applied, stats.rejected, stats.decode_errors), (50, 1, 0, 0));

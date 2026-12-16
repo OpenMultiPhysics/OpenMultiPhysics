@@ -20,7 +20,13 @@ fn eos_tables_match_the_equations_of_state() {
         for i in 0..=12 {
             let p = (tab.p_min.ln() + (i as f64 + 0.37) / 13.0 * ((0.8 * f.pc).ln() - tab.p_min.ln())).exp();
             let sat = f.sat_p(p).unwrap();
-            assert!((tab.tsat(p) - sat.t).abs() < dt_sat, "{}: table T_sat({p} Pa) {} vs EOS {}", spec.label, tab.tsat(p), sat.t);
+            assert!(
+                (tab.tsat(p) - sat.t).abs() < dt_sat,
+                "{}: table T_sat({p} Pa) {} vs EOS {}",
+                spec.label,
+                tab.tsat(p),
+                sat.t
+            );
             for j in 0..=10 {
                 let t = spec.t_min + 1.0 + (j as f64 + 0.5) / 11.0 * (spec.t_max - spec.t_min - 2.0);
                 if (t - sat.t).abs() < 0.5 {
@@ -28,7 +34,12 @@ fn eos_tables_match_the_equations_of_state() {
                 }
                 let d = f.pt(p, t).unwrap();
                 let h = tab.h_pt(p, t);
-                assert!((h - d.h).abs() / d.cp < dt_h, "{} at {p:.0} Pa, {t:.1} K: table h {h} vs EOS {} J/kg", spec.label, d.h);
+                assert!(
+                    (h - d.h).abs() / d.cp < dt_h,
+                    "{} at {p:.0} Pa, {t:.1} K: table h {h} vs EOS {} J/kg",
+                    spec.label,
+                    d.h
+                );
                 let st = tab.state(p, d.h);
                 assert!((st.v * d.rho - 1.0).abs() < 2e-3, "{}: table v {} vs EOS {}", spec.label, st.v, 1.0 / d.rho);
                 assert!((st.s - d.s).abs() / d.cp < 1e-3, "{}: table s {} vs EOS {}", spec.label, st.s, d.s);

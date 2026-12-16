@@ -40,10 +40,7 @@ fn tendon_capstan_friction_and_stiffness_sensitivity() {
             .find(|c| c.kind == "spatial_tendon")
             .expect("spatial_tendon in tendon_capstan_benchmark");
         if let Some(Value::Text(s)) = c.params.get_mut("path_json") {
-            assert!(
-                s.contains("\"mu\":0.25"),
-                "expected nominal capstan mu in path_json: {s}"
-            );
+            assert!(s.contains("\"mu\":0.25"), "expected nominal capstan mu in path_json: {s}");
             *s = s.replace("\"mu\":0.25", &format!("\"mu\":{mu}"));
         }
         let r = run(&p, 0);
@@ -76,10 +73,7 @@ fn tendon_capstan_friction_and_stiffness_sensitivity() {
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
         let ratio = last(&r, "CapstanTendon", "capstan_ratio");
-        assert!(
-            rel(ratio, expected_nom) < 5.0e-3,
-            "{label}: capstan_ratio = {ratio:.5} vs {expected_nom:.5}"
-        );
+        assert!(rel(ratio, expected_nom) < 5.0e-3, "{label}: capstan_ratio = {ratio:.5} vs {expected_nom:.5}");
     }
 
     // 3. 3D continuum mast: stiffness sensitivity (0.5x vs 2x -> monotonically larger tip deflection).
@@ -155,10 +149,7 @@ fn robotics_ik_diff_ik_osc_and_onnx_perturbations() {
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
         let pos_err = max_abs(&channel(&r, "IK", "pos_err"));
-        assert!(
-            pos_err < 1.0e-5,
-            "{label}: IK pos_err = {pos_err:.3e} m >= 1e-5 m"
-        );
+        assert!(pos_err < 1.0e-5, "{label}: IK pos_err = {pos_err:.3e} m >= 1e-5 m");
     }
 
     // 2. ctl_diff_ik: dt/2 and damping sensitivity.
@@ -172,30 +163,19 @@ fn robotics_ik_diff_ik_osc_and_onnx_perturbations() {
         assert_audit_pass(&label, &p, &r);
         let ex = max_abs(&channel(&r, "ErrX", "out"));
         let ey = max_abs(&channel(&r, "ErrY", "out"));
-        assert!(
-            ex < 5.0e-3 && ey < 5.0e-3,
-            "{label}: circle tracking error (ex={ex:.3e}, ey={ey:.3e}) >= 5 mm"
-        );
+        assert!(ex < 5.0e-3 && ey < 5.0e-3, "{label}: circle tracking error (ex={ex:.3e}, ey={ey:.3e}) >= 5 mm");
     }
 
     // 3. ctl_osc hybrid force-motion polishing: force setpoint sweep & friction sweep.
     for f_cmd in [10.0_f64, 15.0, 25.0] {
         let mut p = demo_id("robot_hybrid_force_polishing");
-        set_attr(
-            &mut p,
-            "ctl_osc",
-            "f_target",
-            Value::Text(format!("0, 0, {f_cmd}")),
-        );
+        set_attr(&mut p, "ctl_osc", "f_target", Value::Text(format!("0, 0, {f_cmd}")));
         let r = run(&p, 0);
         let label = format!("ctl_osc/fz_{f_cmd:.0}N");
         assert_all_finite(&label, &r);
         assert_audit_not_fail(&label, &p, &r);
         let fz_meas = last(&r, "PadForce", "fz");
-        assert!(
-            rel(fz_meas, f_cmd) < 0.05,
-            "{label}: regulated PadForce fz = {fz_meas:.3} N vs setpoint {f_cmd:.1} N"
-        );
+        assert!(rel(fz_meas, f_cmd) < 0.05, "{label}: regulated PadForce fz = {fz_meas:.3} N vs setpoint {f_cmd:.1} N");
     }
     let mut ft_by_mu = Vec::new();
     for mu in [0.0_f64, 0.15, 0.30] {
@@ -213,12 +193,9 @@ fn robotics_ik_diff_ik_osc_and_onnx_perturbations() {
     );
 
     // 4. ctl_onnx policy timing & latency sensitivity: rate = 0 (continuous), 50 Hz, 100 Hz; delay = 0, 1, 2.
-    for (tag, rate, delay) in [
-        ("continuous_d0", 0.0_f64, 0i64),
-        ("continuous_d1", 0.0, 1),
-        ("50hz_d1", 50.0, 1),
-        ("100hz_d2", 100.0, 2),
-    ] {
+    for (tag, rate, delay) in
+        [("continuous_d0", 0.0_f64, 0i64), ("continuous_d1", 0.0, 1), ("50hz_d1", 50.0, 1), ("100hz_d2", 100.0, 2)]
+    {
         let mut p = demo_id("robot_cartpole_onnx_policy");
         set_attr(&mut p, "ctl_onnx", "rate", n(rate));
         set_attr(&mut p, "ctl_onnx", "delay_steps", i(delay));
@@ -227,10 +204,7 @@ fn robotics_ik_diff_ik_osc_and_onnx_perturbations() {
         assert_all_finite(&label, &r);
         assert_audit_pass(&label, &p, &r);
         let theta_end = last(&r, "PoleAngle", "out").abs();
-        assert!(
-            theta_end < 0.02,
-            "{label}: cartpole did not stabilize (|theta_end| = {theta_end:.4} rad)"
-        );
+        assert!(theta_end < 0.02, "{label}: cartpole did not stabilize (|theta_end| = {theta_end:.4} rad)");
     }
 }
 
@@ -271,17 +245,9 @@ fn contact_sensor_and_collider_primitives_sensitivity() {
         assert_audit_not_fail(&label, &p, &r);
         let zs = channel(&r, "DropSphere", "position z");
         // Find max rebound height after initial impact (t > 0.35 s).
-        let rebound_peak = r
-            .time
-            .iter()
-            .zip(&zs)
-            .filter(|&(&t, _)| t > 0.35)
-            .map(|(_, &z)| z)
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            zs.iter().all(|&z| z > -0.25),
-            "{label}: sphere tunneled below heightfield"
-        );
+        let rebound_peak =
+            r.time.iter().zip(&zs).filter(|&(&t, _)| t > 0.35).map(|(_, &z)| z).fold(f64::NEG_INFINITY, f64::max);
+        assert!(zs.iter().all(|&z| z > -0.25), "{label}: sphere tunneled below heightfield");
         z_min_by_e.push(rebound_peak);
     }
     assert!(
@@ -297,17 +263,10 @@ fn contact_sensor_and_collider_primitives_sensitivity() {
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
     // 1. CoSim::reset_in_place bit-exact episode reproducibility across newly enabled domains.
-    for id in [
-        "tendon_capstan_benchmark",
-        "robot_cartpole_onnx_policy",
-        "robot_ik_pose_tracking",
-    ] {
+    for id in ["tendon_capstan_benchmark", "robot_cartpole_onnx_policy", "robot_ik_pose_tracking"] {
         let p = demo_id(id);
         let mut sim = CoSim::open(&p, 0).unwrap_or_else(|e| panic!("{id}: CoSim::open: {e}"));
-        assert!(
-            sim.can_reset_in_place(),
-            "{id}: expected CoSim::can_reset_in_place() == true"
-        );
+        assert!(sim.can_reset_in_place(), "{id}: expected CoSim::can_reset_in_place() == true");
         // Episode 1 (baseline).
         let mut ep1 = Vec::new();
         for _ in 0..25 {
@@ -327,11 +286,7 @@ fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
 
         // Episode 2 must reproduce Episode 1 closely after reset_in_place
         // (excluding wall-clock solver telemetry channels).
-        let outs: Vec<(String, String)> = sim
-            .outputs()
-            .iter()
-            .map(|o| (o.comp.clone(), o.channel.clone()))
-            .collect();
+        let outs: Vec<(String, String)> = sim.outputs().iter().map(|o| (o.comp.clone(), o.channel.clone())).collect();
         let mut max_diff = 0.0_f64;
         let mut max_ch = String::new();
         for step_ref in &ep1 {
@@ -353,10 +308,7 @@ fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
                 }
             }
         }
-        assert!(
-            max_diff < 1.0e-10,
-            "{id}: CoSim::reset_in_place drift {max_diff:.3e} >= 1e-10 on '{max_ch}'"
-        );
+        assert!(max_diff < 1.0e-10, "{id}: CoSim::reset_in_place drift {max_diff:.3e} >= 1e-10 on '{max_ch}'");
     }
 
     // 2. MJCF explicit inertial mass perturbation scales imported body mass linearly (never steel proxy).
@@ -373,21 +325,14 @@ fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
   </worldbody>
 </mujoco>"#
         );
-        let (proj, _) = import_robot_from_str(&xml, RobotFormat::Mjcf, &RobotImportOptions::default())
-            .expect("MJCF import");
-        let link = proj
-            .components
-            .iter()
-            .find(|c| c.name == "link1")
-            .expect("link1 body");
+        let (proj, _) =
+            import_robot_from_str(&xml, RobotFormat::Mjcf, &RobotImportOptions::default()).expect("MJCF import");
+        let link = proj.components.iter().find(|c| c.name == "link1").expect("link1 body");
         let got_mass = match link.params.get("mass") {
             Some(Value::Num(x)) => *x,
             other => panic!("expected numeric mass on link1, got {other:?}"),
         };
-        assert!(
-            rel(got_mass, m_link) < 1.0e-9,
-            "MJCF mass={m_link} imported as {got_mass} (inertia override broken)"
-        );
+        assert!(rel(got_mass, m_link) < 1.0e-9, "MJCF mass={m_link} imported as {got_mass} (inertia override broken)");
         imported_masses.push(got_mass);
     }
     assert!(rel(imported_masses[2] / imported_masses[0], 4.0) < 1.0e-9);
@@ -396,10 +341,7 @@ fn cosim_in_place_reset_and_usd_mjcf_perturbation_invariance() {
     for (idx, g_z) in [-3.71_f64, -9.81, -24.79].into_iter().enumerate() {
         let mut p = demo_id("pendulum");
         p.study.gravity = [0.0, 0.0, g_z];
-        let tmp = std::env::temp_dir().join(format!(
-            "omp_perturb_usd_{}_{idx}.usda",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("omp_perturb_usd_{}_{idx}.usda", std::process::id()));
         omp::usd_export::export_usd_physics_project(&p, &tmp).expect("export_usd_physics");
         let usda = std::fs::read_to_string(&tmp).expect("read exported usda");
         let _ = std::fs::remove_file(&tmp);

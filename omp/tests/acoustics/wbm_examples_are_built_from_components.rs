@@ -14,7 +14,11 @@ fn wbm_examples_are_built_from_components() {
         let p = (d.build)();
         if d.id == "wbm_example_models_cases" {
             saw_cases_demo = true;
-            let ac = p.components.iter().find(|c| c.kind == "wbm_acoustics").expect("wbm_acoustics in wbm_example_models_cases");
+            let ac = p
+                .components
+                .iter()
+                .find(|c| c.kind == "wbm_acoustics")
+                .expect("wbm_acoustics in wbm_example_models_cases");
             assert_eq!(ac.params.get("mode"), Some(&Value::Choice("WBM example model".into())));
             continue;
         }
@@ -25,7 +29,11 @@ fn wbm_examples_are_built_from_components() {
                 Some(Value::Choice(m)) => m.as_str(),
                 _ => "",
             };
-            assert!(!mode.contains("example") && !mode.contains("file"), "{}: Acoustics (WBM) runs a hardcoded model ('{mode}')", d.id);
+            assert!(
+                !mode.contains("example") && !mode.contains("file"),
+                "{}: Acoustics (WBM) runs a hardcoded model ('{mode}')",
+                d.id
+            );
         }
         // acoustic models: the domain is wired to the analysis and every other acoustic part to something
         if p.components.iter().any(|c| c.kind == "ac_domain") {

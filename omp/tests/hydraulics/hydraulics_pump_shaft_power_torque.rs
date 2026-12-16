@@ -40,26 +40,45 @@ fn pump_on_a_shaft_loads_it_with_power_over_speed_and_follows_the_affinity_laws(
         let q2 = G * h0 * s * s / (1.0 / (2.0 * cda * cda) + G * h0 / (qmax * qmax));
         let q = q2.sqrt();
         let head_ref = h0 * s * s * (1.0 - q2 / (qmax * qmax * s * s));
-        let (q_m, head, dp) = (last(&r, "Pump", "flow") / 60000.0, last(&r, "Pump", "head"), last(&r, "Pump", "pressure rise"));
+        let (q_m, head, dp) =
+            (last(&r, "Pump", "flow") / 60000.0, last(&r, "Pump", "head"), last(&r, "Pump", "pressure rise"));
         assert!(rel(q_m, q) < 5e-3, "{rpm} rpm: flow {} L/min vs {} L/min", q_m * 60000.0, q * 60000.0);
         assert!(rel(head, head_ref) < 5e-3, "{rpm} rpm: head {head} m vs {head_ref} m");
         let rho = dp / (G * head);
-        assert!((rho - 998.2).abs() < 0.5, "{rpm} rpm: liquid density behind the pressure rise {rho} kg/m³ (expected 998.2 ± 0.5)");
+        assert!(
+            (rho - 998.2).abs() < 0.5,
+            "{rpm} rpm: liquid density behind the pressure rise {rho} kg/m³ (expected 998.2 ± 0.5)"
+        );
         // efficiency island, hydraulic, shaft and electrical power
         let x = q_m / (s * q_bep);
         let eta_ref = eta_pk * (2.0 * x - x * x);
         let eta = last(&r, "Pump", "efficiency");
         assert!(rel(eta, eta_ref) < 2e-3, "{rpm} rpm: efficiency {eta} vs {eta_ref} (x = {x})");
         let p_h = dp * q_m;
-        assert!(rel(last(&r, "Pump", "hydraulic power"), p_h) < 2e-3, "{rpm} rpm: hydraulic power {} W vs dp Q = {p_h} W", last(&r, "Pump", "hydraulic power"));
+        assert!(
+            rel(last(&r, "Pump", "hydraulic power"), p_h) < 2e-3,
+            "{rpm} rpm: hydraulic power {} W vs dp Q = {p_h} W",
+            last(&r, "Pump", "hydraulic power")
+        );
         let p_shaft = last(&r, "Pump", "shaft power");
         assert!(rel(p_shaft, p_h / eta) < 2e-3, "{rpm} rpm: shaft power {p_shaft} W vs P_h/eta = {} W", p_h / eta);
-        assert!(rel(last(&r, "Pump", "electrical power"), p_shaft / eta_motor) < 2e-3, "{rpm} rpm: electrical power {} W", last(&r, "Pump", "electrical power"));
+        assert!(
+            rel(last(&r, "Pump", "electrical power"), p_shaft / eta_motor) < 2e-3,
+            "{rpm} rpm: electrical power {} W",
+            last(&r, "Pump", "electrical power")
+        );
         // the pump loads the shaft with P/omega; the speed motor supplies the same torque and power
         let tq = last(&r, "Pump", "torque");
-        assert!(tq > 0.0 && rel(tq * w, p_shaft) < 2e-3, "{rpm} rpm: torque {tq} N·m x omega = {} W vs shaft power {p_shaft} W", tq * w);
+        assert!(
+            tq > 0.0 && rel(tq * w, p_shaft) < 2e-3,
+            "{rpm} rpm: torque {tq} N·m x omega = {} W vs shaft power {p_shaft} W",
+            tq * w
+        );
         let (tq_motor, pw_motor) = (last(&r, "Motor", "motor torque"), last(&r, "Motor", "power"));
-        assert!(rel(tq_motor, tq) < 1e-3, "{rpm} rpm: motor torque {tq_motor} N·m vs pump torque {tq} N·m (action = reaction)");
+        assert!(
+            rel(tq_motor, tq) < 1e-3,
+            "{rpm} rpm: motor torque {tq_motor} N·m vs pump torque {tq} N·m (action = reaction)"
+        );
         assert!(rel(pw_motor, p_shaft) < 1e-3, "{rpm} rpm: motor power {pw_motor} W vs shaft power {p_shaft} W");
         pts.push(Point { s, q: q_m * 60000.0, head, p_shaft, torque: tq });
     }
@@ -69,7 +88,17 @@ fn pump_on_a_shaft_loads_it_with_power_over_speed_and_follows_the_affinity_laws(
         let k = pt.s;
         assert!(rel(pt.q / r0.q, k) < 3e-3, "s = {k}: flow ratio {}", pt.q / r0.q);
         assert!(rel(pt.head / r0.head, k * k) < 3e-3, "s = {k}: head ratio {} vs s² = {}", pt.head / r0.head, k * k);
-        assert!(rel(pt.p_shaft / r0.p_shaft, k.powi(3)) < 3e-3, "s = {k}: shaft power ratio {} vs s³ = {}", pt.p_shaft / r0.p_shaft, k.powi(3));
-        assert!(rel(pt.torque / r0.torque, k * k) < 3e-3, "s = {k}: torque ratio {} vs s² = {}", pt.torque / r0.torque, k * k);
+        assert!(
+            rel(pt.p_shaft / r0.p_shaft, k.powi(3)) < 3e-3,
+            "s = {k}: shaft power ratio {} vs s³ = {}",
+            pt.p_shaft / r0.p_shaft,
+            k.powi(3)
+        );
+        assert!(
+            rel(pt.torque / r0.torque, k * k) < 3e-3,
+            "s = {k}: torque ratio {} vs s² = {}",
+            pt.torque / r0.torque,
+            k * k
+        );
     }
 }

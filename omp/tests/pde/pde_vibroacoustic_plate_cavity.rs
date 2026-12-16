@@ -47,7 +47,9 @@ fn pde_vibroacoustic_plate_cavity() {
     let modes = StructuralModes {
         omega: sm.iter().map(|s| s.2).collect(),
         mass: vec![mm; 12],
-        shape: Arc::new(move |k: usize, x: [f64; 3]| (mn[k].0 as f64 * PI * x[0] / a).sin() * (mn[k].1 as f64 * PI * x[1] / b).sin()),
+        shape: Arc::new(move |k: usize, x: [f64; 3]| {
+            (mn[k].0 as f64 * PI * x[0] / a).sin() * (mn[k].1 as f64 * PI * x[1] / b).sin()
+        }),
     };
     let mesh = SimplexMesh::brick([0.0; 3], [a, b, d], [10, 8, 2]).unwrap();
     let space = Space::new(&mesh, SpaceKind::P2);
@@ -64,8 +66,12 @@ fn pde_vibroacoustic_plate_cavity() {
     // coupled modes (among the lowest 8) that carry the (1,1) motion: at least 10 % of the largest participation q²
     let qmax = (0..f.len().min(8)).map(|i| r.q[i][0].powi(2)).fold(0.0, f64::max);
     let share: Vec<usize> = (0..f.len().min(8)).filter(|&i| r.q[i][0].powi(2) >= 0.1 * qmax).collect();
-    let (lo, hi) = (share.iter().map(|&i| f[i]).fold(f64::INFINITY, f64::min), share.iter().map(|&i| f[i]).fold(0.0, f64::max));
-    println!("(1,1) motion in coupled modes {:?} Hz, Pretlove {pretlove} Hz", share.iter().map(|&i| f[i]).collect::<Vec<_>>());
+    let (lo, hi) =
+        (share.iter().map(|&i| f[i]).fold(f64::INFINITY, f64::min), share.iter().map(|&i| f[i]).fold(0.0, f64::max));
+    println!(
+        "(1,1) motion in coupled modes {:?} Hz, Pretlove {pretlove} Hz",
+        share.iter().map(|&i| f[i]).collect::<Vec<_>>()
+    );
     assert!(share.len() >= 2, "the (1,1) motion must split over interacting odd-odd modes");
     assert!(lo < pretlove && pretlove < hi, "Pretlove {pretlove} Hz not between the (1,1) modes {lo} .. {hi} Hz");
     // the air spring pushes the (1,1) mode from 24.8 Hz far up (hand check above: 84.09 Hz, uniform-compression only)

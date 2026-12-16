@@ -38,7 +38,9 @@ fn laminate_strip_matches_clt() {
 #[test]
 fn layup_text_is_the_stacking_notation() {
     let a = parse_layup(LAYUP).unwrap();
-    let b = parse_layup("carbon_epoxy 0.5 mm 0\ncarbon_epoxy 0.5 mm 90; carbon_epoxy 0.0005 90\ncarbon_epoxy, 0.0005, 0").unwrap();
+    let b =
+        parse_layup("carbon_epoxy 0.5 mm 0\ncarbon_epoxy 0.5 mm 90; carbon_epoxy 0.0005 90\ncarbon_epoxy, 0.0005, 0")
+            .unwrap();
     assert_eq!(a.len(), 4);
     assert_eq!(a, b);
     let (abd_a, abd_b) = (

@@ -55,20 +55,43 @@ fn build_body_coupled_cylinder_flow_source(use_junction: bool, with_housing: boo
         "Pump",
         0.0,
         0.0,
-        &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: 10.0 })), ("T", f(FnSpec::Const { v: 300.0 })), ("fluid", ch("Hydraulic oil ISO VG 46"))],
+        &[
+            ("mode", ch("Flow source")),
+            ("q", f(FnSpec::Const { v: 10.0 })),
+            ("T", f(FnSpec::Const { v: 300.0 })),
+            ("fluid", ch("Hydraulic oil ISO VG 46")),
+        ],
     );
     let cyl = mb.add(
         "hyd_cylinder",
         "Cylinder",
         250.0,
         0.0,
-        &[("bore", n(50.0)), ("rod_d", n(28.0)), ("stroke", n(200.0)), ("v_dead", n(200.0)), ("axis", v3(1.0, 0.0, 0.0))],
+        &[
+            ("bore", n(50.0)),
+            ("rod_d", n(28.0)),
+            ("stroke", n(200.0)),
+            ("v_dead", n(200.0)),
+            ("axis", v3(1.0, 0.0, 0.0)),
+        ],
     );
     let tank = mb.add("hyd_tank", "Tank", 500.0, 0.0, &[("T0", n(300.0)), ("fluid", ch("Hydraulic oil ISO VG 46"))]);
-    let rod = mb.add("body", "RodBody", 250.0, 150.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(20.0)), ("inertia", v3(0.1, 0.1, 0.1))]);
+    let rod = mb.add(
+        "body",
+        "RodBody",
+        250.0,
+        150.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(20.0)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
     mb.set_geom(rod, box_asset("RodBody", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
     let guide = mb.add("prismatic", "Guide", 120.0, 150.0, &[("axis", v3(1.0, 0.0, 0.0))]);
-    let damp = mb.add("tsda", "Damper", 380.0, 150.0, &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(1.0, 0.0, 0.0)), ("k", n(0.0)), ("c", n(4000.0))]);
+    let damp = mb.add(
+        "tsda",
+        "Damper",
+        380.0,
+        150.0,
+        &[("pa", v3(0.0, 0.0, 0.0)), ("pb", v3(1.0, 0.0, 0.0)), ("k", n(0.0)), ("c", n(4000.0))],
+    );
     if use_junction {
         let j = mb.add("hyd_junction", "LineA", 125.0, 0.0, &[("vol", n(0.01))]);
         mb.con(pump, "node", j, "node");
@@ -86,7 +109,13 @@ fn build_body_coupled_cylinder_flow_source(use_junction: bool, with_housing: boo
             "Housing",
             250.0,
             -150.0,
-            &[("fixed", b(true)), ("mass_mode", ch("Given mass and inertia")), ("mass", n(50.0)), ("inertia", v3(1.0, 1.0, 1.0)), ("pos", v3(-0.5, 0.0, 0.0))],
+            &[
+                ("fixed", b(true)),
+                ("mass_mode", ch("Given mass and inertia")),
+                ("mass", n(50.0)),
+                ("inertia", v3(1.0, 1.0, 1.0)),
+                ("pos", v3(-0.5, 0.0, 0.0)),
+            ],
         );
         mb.set_geom(hs, box_asset("Housing", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
         mb.con(cyl, "housing", hs, "frame");
@@ -114,11 +143,9 @@ fn body_coupled_cylinder_with_direct_flow_source_enforces_continuity() {
     let v_ref = (q_lpm / 60_000.0) / a_a;
     let f_ref = 4000.0 * v_ref;
 
-    for (label, use_junction, with_housing) in [
-        ("direct", false, false),
-        ("junction", true, false),
-        ("direct+housing", false, true),
-    ] {
+    for (label, use_junction, with_housing) in
+        [("direct", false, false), ("junction", true, false), ("direct+housing", false, true)]
+    {
         let p = build_body_coupled_cylinder_flow_source(use_junction, with_housing, 1e-4);
         let r = run(&p, 0);
         let v_rod = last(&r, "RodBody", "velocity x");

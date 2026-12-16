@@ -72,7 +72,12 @@ fn round_trip(id: &str) -> (CaseResult, CaseResult) {
     let back = rs.into_iter().next().unwrap();
     let (a, b) = (serde_json::to_value(&r).unwrap(), serde_json::to_value(&back).unwrap());
     let diff = differing_keys(&a, &b);
-    assert!(diff.is_empty(), "{id}: the reloaded result differs from the saved one in {} key(s):\n  {}", diff.len(), diff.join("\n  "));
+    assert!(
+        diff.is_empty(),
+        "{id}: the reloaded result differs from the saved one in {} key(s):\n  {}",
+        diff.len(),
+        diff.join("\n  ")
+    );
     // the native f64 columns are the part of the file that is not JSON: compare the bits
     assert_eq!(r.time.len(), back.time.len(), "{id}: time samples");
     for (i, (x, y)) in r.time.iter().zip(&back.time).enumerate() {
@@ -82,7 +87,12 @@ fn round_trip(id: &str) -> (CaseResult, CaseResult) {
     for (k, (col, col2)) in r.data.iter().zip(&back.data).enumerate() {
         assert_eq!(col.len(), col2.len(), "{id}: channel {} length", r.channels[k].name);
         for (i, (x, y)) in col.iter().zip(col2).enumerate() {
-            assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()), "{id}: {}:{}[{i}] saved {x:e} reloaded {y:e}", r.channels[k].comp, r.channels[k].name);
+            assert!(
+                x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+                "{id}: {}:{}[{i}] saved {x:e} reloaded {y:e}",
+                r.channels[k].comp,
+                r.channels[k].name
+            );
         }
     }
     (r, back)
@@ -130,8 +140,26 @@ fn optimization_and_monte_carlo_archives_reload_identically() {
         con_names: vec!["vmax".into()],
         method_used: "BayesianOpt".into(),
         candidates: vec![
-            Candidate { id: 0, params: vec![1000.0, 1e-6], objectives: vec![5.0e-3], constraints: vec![-0.25], feasible: true, max_violation: 0.0, wall_time: 0.125, ..Default::default() },
-            Candidate { id: 1, params: vec![2200.0, 4.7e-7], objectives: vec![1.0 / 3.0], constraints: vec![0.1], feasible: false, max_violation: 0.1, wall_time: 0.5, ..Default::default() },
+            Candidate {
+                id: 0,
+                params: vec![1000.0, 1e-6],
+                objectives: vec![5.0e-3],
+                constraints: vec![-0.25],
+                feasible: true,
+                max_violation: 0.0,
+                wall_time: 0.125,
+                ..Default::default()
+            },
+            Candidate {
+                id: 1,
+                params: vec![2200.0, 4.7e-7],
+                objectives: vec![1.0 / 3.0],
+                constraints: vec![0.1],
+                feasible: false,
+                max_violation: 0.1,
+                wall_time: 0.5,
+                ..Default::default()
+            },
         ],
         pareto_indices: vec![0],
         best_index: Some(0),

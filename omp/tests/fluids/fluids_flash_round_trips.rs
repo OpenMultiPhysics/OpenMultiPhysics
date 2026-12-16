@@ -11,13 +11,26 @@ fn flashes_invert_each_other() {
         let t0 = (0.7 * f.tc).max(f.t_triple + 5.0);
         let p0 = f.sat_t(t0).unwrap().p;
         let mut states = vec![];
-        for (t, p) in [(t0 - 3.0, 2.0 * p0), (0.9 * f.tc, 1.2 * f.sat_t(0.9 * f.tc).unwrap().p), (t0 + 30.0, 0.5 * p0), (1.05 * f.tc, 0.5 * f.pc), (1.02 * f.tc, 1.1 * f.pc), (1.3 * f.tc, 2.0 * f.pc)] {
+        for (t, p) in [
+            (t0 - 3.0, 2.0 * p0),
+            (0.9 * f.tc, 1.2 * f.sat_t(0.9 * f.tc).unwrap().p),
+            (t0 + 30.0, 0.5 * p0),
+            (1.05 * f.tc, 0.5 * f.pc),
+            (1.02 * f.tc, 1.1 * f.pc),
+            (1.3 * f.tc, 2.0 * f.pc),
+        ] {
             states.push(f.pt(p, t).unwrap_or_else(|e| panic!("{id}: (p, T) = ({p}, {t}): {e}")));
         }
         for s in &states {
             // the flashes stop at |Δh| < 1e-10·scale, i.e. |ΔT| ≲ 1e-7 K; 1e-6 K leaves a decade
             let a = f.ph(s.p, s.h).unwrap();
-            assert!((a.t - s.t).abs() < 1e-6 && (a.rho / s.rho - 1.0).abs() < 1e-6, "{id}: p–h flash at {} K, {} Pa gave {} K", s.t, s.p, a.t);
+            assert!(
+                (a.t - s.t).abs() < 1e-6 && (a.rho / s.rho - 1.0).abs() < 1e-6,
+                "{id}: p–h flash at {} K, {} Pa gave {} K",
+                s.t,
+                s.p,
+                a.t
+            );
             let b = f.ps(s.p, s.s).unwrap();
             assert!((b.t - s.t).abs() < 1e-6, "{id}: p–s flash at {} K, {} Pa gave {} K", s.t, s.p, b.t);
         }
@@ -29,7 +42,12 @@ fn flashes_invert_each_other() {
                 let s = f.tq(t, q).unwrap();
                 let a = f.ph(s.p, s.h).unwrap();
                 let qa = a.q.unwrap_or(if a.rho > sat.rho_l * 0.5 + sat.rho_v * 0.5 { 0.0 } else { 1.0 });
-                assert!((a.t - t).abs() < 1e-6 && (qa - q).abs() < 1e-6, "{id}: (T, q) = ({t}, {q}) → p–h flash gave {} K, q {:?}", a.t, a.q);
+                assert!(
+                    (a.t - t).abs() < 1e-6 && (qa - q).abs() < 1e-6,
+                    "{id}: (T, q) = ({t}, {q}) → p–h flash gave {} K, q {:?}",
+                    a.t,
+                    a.q
+                );
                 let pq = f.pq(s.p, q).unwrap();
                 assert!((pq.h - s.h).abs() < 1e-6 * s.h.abs().max(1e5), "{id}: p–q {} vs T–q {} J/kg", pq.h, s.h);
             }

@@ -26,7 +26,13 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
     let (pp, rs, ls, psif, rl, j, w0) = (3.0, 0.5, 5e-3, 0.1, 2.0, 5.0, 100.0);
     let mut m = B::new("pmsm generator", "");
     let g = m.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let mot = m.add("el_pmsm", "Gen", 100.0, 0.0, &[("preset", ch("Custom")), ("pp", i(3)), ("rs", n(rs)), ("ld", n(ls)), ("lq", n(ls)), ("psif", n(psif))]);
+    let mot = m.add(
+        "el_pmsm",
+        "Gen",
+        100.0,
+        0.0,
+        &[("preset", ch("Custom")), ("pp", i(3)), ("rs", n(rs)), ("ld", n(ls)), ("lq", n(ls)), ("psif", n(psif))],
+    );
     let sh = m.add("shaft", "Rotor", 300.0, 0.0, &[("inertia", n(j)), ("speed0", n(w0))]);
     m.con(mot, "shaft", sh, "shaft");
     for ph in ["a", "b", "c"] {
@@ -43,7 +49,12 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
     let r = run(&p, 0);
 
     let w = channel(&r, "Rotor", "speed");
-    let (p_el, p_cu, te, amp) = (channel(&r, "Gen", "electrical power"), channel(&r, "Gen", "copper loss"), channel(&r, "Gen", "electromagnetic torque"), channel(&r, "Gen", "current amplitude"));
+    let (p_el, p_cu, te, amp) = (
+        channel(&r, "Gen", "electrical power"),
+        channel(&r, "Gen", "copper loss"),
+        channel(&r, "Gen", "electromagnetic torque"),
+        channel(&r, "Gen", "current amplitude"),
+    );
     let pl: Vec<Vec<f64>> = ["RLa", "RLb", "RLc"].iter().map(|c| channel(&r, c, "power")).collect();
     let k0 = r.time.iter().position(|t| *t >= 0.05).unwrap();
     for q in k0..r.time.len() {
@@ -51,10 +62,28 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
         let i_ref = we * psif / ((rs + rl).powi(2) + (we * ls).powi(2)).sqrt();
         assert!(rel(amp[q], i_ref) < 5e-3, "t = {}: current amplitude {} A vs {i_ref} A", r.time[q], amp[q]);
         let p_load: f64 = pl.iter().map(|x| x[q]).sum();
-        assert!((p_el[q] + p_load).abs() < 1e-4 * p_el[q].abs(), "t = {}: Tellegen, p_el {} W vs −Σ load {} W", r.time[q], p_el[q], -p_load);
+        assert!(
+            (p_el[q] + p_load).abs() < 1e-4 * p_el[q].abs(),
+            "t = {}: Tellegen, p_el {} W vs −Σ load {} W",
+            r.time[q],
+            p_el[q],
+            -p_load
+        );
         let p_mech = te[q] * w[q];
-        assert!((p_el[q] - p_cu[q] - p_mech).abs() < 1e-2 * p_el[q].abs(), "t = {}: p_el {} W vs p_cu + T·ω = {} W", r.time[q], p_el[q], p_cu[q] + p_mech);
-        assert!(p_el[q] < 0.0 && te[q] < 0.0, "t = {}: generator signs, p_el {} W, T_e {} N·m", r.time[q], p_el[q], te[q]);
+        assert!(
+            (p_el[q] - p_cu[q] - p_mech).abs() < 1e-2 * p_el[q].abs(),
+            "t = {}: p_el {} W vs p_cu + T·ω = {} W",
+            r.time[q],
+            p_el[q],
+            p_cu[q] + p_mech
+        );
+        assert!(
+            p_el[q] < 0.0 && te[q] < 0.0,
+            "t = {}: generator signs, p_el {} W, T_e {} N·m",
+            r.time[q],
+            p_el[q],
+            te[q]
+        );
     }
     assert!(w[w.len() - 1] < w[0], "the shaft must slow down: {} -> {} rad/s", w[0], w[w.len() - 1]);
     // electrical power level at the start speed: 3/2·I²·(R_s + R_L)
@@ -63,7 +92,8 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
     assert!(rel(-te[k0] * w[k0], p_ref) < 1e-2, "shaft power {} W vs {p_ref} W", -te[k0] * w[k0]);
 
     // energy balance over the whole run
-    let trap = |y: &[f64]| r.time.windows(2).zip(y.windows(2)).map(|(t, y)| 0.5 * (y[0] + y[1]) * (t[1] - t[0])).sum::<f64>();
+    let trap =
+        |y: &[f64]| r.time.windows(2).zip(y.windows(2)).map(|(t, y)| 0.5 * (y[0] + y[1]) * (t[1] - t[0])).sum::<f64>();
     let p_load_t: Vec<f64> = (0..r.time.len()).map(|q| pl.iter().map(|x| x[q]).sum::<f64>()).collect();
     let (e_load, e_cu) = (trap(&p_load_t), trap(&p_cu));
     let (id, iq) = (last(&r, "Gen", "id"), last(&r, "Gen", "iq"));

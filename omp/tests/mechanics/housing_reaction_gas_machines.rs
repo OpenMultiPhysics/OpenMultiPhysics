@@ -13,10 +13,16 @@ fn check(r: &CaseResult, fly: &str, frame: &str, jf: f64, jb: f64, w0: f64, min_
     let wf = channel(r, fly, "speed");
     let wb = channel(r, frame, "angular velocity z");
     let exchanged = wb.iter().fold(0.0f64, |a, x| a.max((jb * x).abs()));
-    assert!(exchanged > min_exchange, "{frame}: only {exchanged} kg·m²/s exchanged with the housing (< {min_exchange})");
+    assert!(
+        exchanged > min_exchange,
+        "{frame}: only {exchanged} kg·m²/s exchanged with the housing (< {min_exchange})"
+    );
     for (k, (a, c)) in wf.iter().zip(&wb).enumerate() {
         let l = jf * (a - w0) + jb * c;
-        assert!(l.abs() < 1e-3 * exchanged, "{fly}/{frame} sample {k}: momentum {l} (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})");
+        assert!(
+            l.abs() < 1e-3 * exchanged,
+            "{fly}/{frame} sample {k}: momentum {l} (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"
+        );
     }
     (*wf.last().unwrap(), *wb.last().unwrap())
 }

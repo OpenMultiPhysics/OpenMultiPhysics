@@ -40,11 +40,7 @@ fn auto_adaptive_sub_half_ms_demos_no_panic() {
         let label = format!("{id}/AutoAdaptive");
         assert_all_finite(&label, &r);
         assert_audit_not_fail(&label, &p, &r);
-        assert!(
-            r.time.len() >= 2,
-            "{label}: expected at least 2 time samples, got {}",
-            r.time.len()
-        );
+        assert!(r.time.len() >= 2, "{label}: expected at least 2 time samples, got {}", r.time.len());
     }
 }
 
@@ -107,10 +103,7 @@ fn custom_multirate_thermal_fluid_energy_conservation() {
         assert_all_finite("r290_monobloc_heat_pump_scop/CustomMultiRate", &r_mr);
         assert_audit_not_fail("r290_monobloc_heat_pump_scop/CustomMultiRate", &p_mr, &r_mr);
 
-        for (comp, name) in [
-            ("CondWaterSide", "heat to the liquid"),
-            ("FloorHeatingEmitter", "heat to the liquid"),
-        ] {
+        for (comp, name) in [("CondWaterSide", "heat to the liquid"), ("FloorHeatingEmitter", "heat to the liquid")] {
             let s_base = channel(&r_base, comp, name);
             let s_mr = channel(&r_mr, comp, name);
             let mean_base = s_base.iter().sum::<f64>() / s_base.len() as f64;
@@ -143,11 +136,9 @@ fn custom_multirate_thermal_fluid_energy_conservation() {
         assert_all_finite("ref_ashp_frost_defrost/CustomMultiRate", &r_mr);
         assert_audit_not_fail("ref_ashp_frost_defrost/CustomMultiRate", &p_mr, &r_mr);
 
-        for (comp, mname) in [
-            ("Load", "average heat flow"),
-            ("Compressor", "heating energy"),
-            ("Compressor", "mean COP heating"),
-        ] {
+        for (comp, mname) in
+            [("Load", "average heat flow"), ("Compressor", "heating energy"), ("Compressor", "mean COP heating")]
+        {
             let v_base = metric(&r_base, comp, mname);
             let v_mr = metric(&r_mr, comp, mname);
             assert_eq!(

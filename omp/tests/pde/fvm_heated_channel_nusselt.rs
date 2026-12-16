@@ -19,10 +19,12 @@ fn fvm_heated_channel_nusselt() {
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => PatchBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1] / h;
-                    [6.0 * ub * y * (1.0 - y), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1] / h;
+                        [6.0 * ub * y * (1.0 - y), 0.0, 0.0]
+                    })
+                    .collect(),
                 k: 0.0,
                 omega: 1.0,
                 t: 300.0,
@@ -31,8 +33,17 @@ fn fvm_heated_channel_nusselt() {
             _ => PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Temperature(350.0) },
         })
         .collect();
-    let set = Settings { rho: 1.0, mu: 1e-3, cp: 1000.0, conductivity: kth, energy: true, alpha_u: 0.9, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [ub, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 300.0 }).unwrap();
+    let set = Settings {
+        rho: 1.0,
+        mu: 1e-3,
+        cp: 1000.0,
+        conductivity: kth,
+        energy: true,
+        alpha_u: 0.9,
+        ..Settings::default()
+    };
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [ub, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 300.0 }).unwrap();
     let (it, conv) = s.solve_steady(5000, 1e-8, &mut |_, _| true);
     assert!(conv, "not converged after {it} iterations");
     let dx = l / nx as f64;
@@ -46,7 +57,11 @@ fn fvm_heated_channel_nusselt() {
     }
     let tb = num / den;
     let w = s.mesh.patch("wall").unwrap();
-    let qs: Vec<f64> = s.mesh.patches[w].faces().filter(|&f| (s.mesh.face_center[f][0] - x0).abs() < 0.5 * dx).map(|f| s.wall_heat_flux(f)).collect();
+    let qs: Vec<f64> = s.mesh.patches[w]
+        .faces()
+        .filter(|&f| (s.mesh.face_center[f][0] - x0).abs() < 0.5 * dx)
+        .map(|f| s.wall_heat_flux(f))
+        .collect();
     let q = qs.iter().sum::<f64>() / qs.len() as f64;
     let nu = q * 2.0 * h / (kth * (350.0 - tb));
     println!("{it} iterations: x {x0:.3} m, T_b {tb:.4} K, q_w {q:.4} W/m², Nu {nu:.4} (exact {NU_PLATES_T})");

@@ -1,0 +1,14 @@
+{"name":"Spring-mass oscillator (format 1 file)",
+ "description":"Synthetic format-1 model: post-v1 interface keys (no port alias), pre-format-2 (no subassemblies), and pre-format-3 inline body shape/size attributes. A 1 kg mass on a k = 100 N/m undamped spring oscillates vertically under gravity.",
+ "components":[
+  {"id":1,"kind":"ground","name":"Ground","pos":[0,100],"params":{}},
+  {"id":2,"kind":"body","name":"Mass","pos":[180,100],"params":{"shape":{"Choice":"Sphere"},"size":{"Vec3":[0.05,0.05,0.05]},"pos":{"Vec3":[0,0,-1]},"mass":{"Num":1.0}}},
+  {"id":3,"kind":"prismatic","name":"Guide","pos":[180,220],"params":{"axis":{"Vec3":[0,0,1]}}},
+  {"id":4,"kind":"tsda","name":"Spring","pos":[0,220],"params":{"pa":{"Vec3":[0,0,0]},"pb":{"Vec3":[0,0,-1]},"k":{"Num":100.0},"c":{"Num":0.0},"l0":{"Num":1.0}}}],
+ "connections":[
+  {"a":{"comp":3,"interface":"A"},"b":{"comp":2,"interface":"frame"}},
+  {"a":{"comp":3,"interface":"B"},"b":{"comp":1,"interface":"frame"}},
+  {"a":{"comp":4,"interface":"A"},"b":{"comp":1,"interface":"frame"}},
+  {"a":{"comp":4,"interface":"B"},"b":{"comp":2,"interface":"frame"}}],
+ "study":{"kind":"Transient","t_end":1.0,"dt":0.0005,"out_dt":0.005,"integrator":"Hht","max_iters":10,"tol":0,"gravity":[0,0,-9.81],"n_modes":4,"damped_modal":false,"modal_preload":false,"static_nonlinear":true},
+ "format":1,"next_id":5}

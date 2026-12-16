@@ -12,7 +12,9 @@ use omp::acoustics1d::tmm::Gas;
 use std::f64::consts::PI;
 
 fn curve<'a>(r: &'a CaseResult, name: &str) -> &'a omp::run::Curve {
-    r.curves.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no curve '{name}': {:?}", r.curves.iter().map(|c| (&c.comp, &c.name)).collect::<Vec<_>>()))
+    r.curves.iter().find(|c| c.name == name).unwrap_or_else(|| {
+        panic!("no curve '{name}': {:?}", r.curves.iter().map(|c| (&c.comp, &c.name)).collect::<Vec<_>>())
+    })
 }
 
 #[test]
@@ -37,7 +39,9 @@ fn area_transitions_give_the_expansion_chamber_transmission_loss_in_every_case()
         assert!((peak - 6.547).abs() < 0.01, "case {case}: peak TL {peak} dB");
         match &first {
             None => first = Some(tl.y.clone()),
-            Some(a) => assert!(a.iter().zip(&tl.y).all(|(x, y)| (x - y).abs() < 1e-6), "case {case}: TL depends on the source"),
+            Some(a) => {
+                assert!(a.iter().zip(&tl.y).all(|(x, y)| (x - y).abs() < 1e-6), "case {case}: TL depends on the source")
+            }
         }
         if case == 0 {
             let il = curve(&r, "insertion loss");

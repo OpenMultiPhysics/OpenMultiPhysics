@@ -60,10 +60,18 @@ fn fe_winding_copper_loss_heats_mass_with_temperature_dependent_resistance() {
 
     // The warm winding dissipates more: P = P0 (1 + alpha dT).
     let d_final = last(&r, "Body", "temperature") - T_AMB;
-    assert_rel_close(last(&r, "Coax", "copper loss"), p0 * (1.0 + ALPHA * d_final), 1e-3, "copper loss at the final temperature");
+    assert_rel_close(
+        last(&r, "Coax", "copper loss"),
+        p0 * (1.0 + ALPHA * d_final),
+        1e-3,
+        "copper loss at the final temperature",
+    );
     assert_rel_close(last(&r, "Leak", "heat flow"), G * d_final, 1e-3, "heat flow into the ambient");
     // The domain heat interface carries no loss of a magnetostatic field.
-    assert!(channel(&r, "DomainBody", "temperature").iter().all(|&x| (x - T_AMB).abs() < 1e-9), "the domain node must stay at its initial temperature");
+    assert!(
+        channel(&r, "DomainBody", "temperature").iter().all(|&x| (x - T_AMB).abs() < 1e-9),
+        "the domain node must stay at its initial temperature"
+    );
 
     // Energy across the interface, first order in dt.
     let res1 = balance_residual(&r).abs();

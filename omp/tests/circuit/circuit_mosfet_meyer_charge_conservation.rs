@@ -24,16 +24,10 @@ fn mosfet_ward_dutton_charge_conservation() {
                 for vb in [0.0, -0.5] {
                     let ev = params.eval([vd, vg, 0.0, vb], 25.0);
                     let q_sum: f64 = ev.q.iter().sum();
-                    assert!(
-                        q_sum.abs() < 1e-22,
-                        "Q_sum = {q_sum:.3e} C != 0 at v=[{vd},{vg},0,{vb}]"
-                    );
+                    assert!(q_sum.abs() < 1e-22, "Q_sum = {q_sum:.3e} C != 0 at v=[{vd},{vg},0,{vb}]");
                     for col in 0..4 {
                         let c_col_sum: f64 = (0..4).map(|row| ev.cap[row][col]).sum();
-                        assert!(
-                            c_col_sum.abs() < 1e-20,
-                            "Cap col {col} sum = {c_col_sum:.3e} F != 0"
-                        );
+                        assert!(c_col_sum.abs() < 1e-20, "Cap col {col} sum = {c_col_sum:.3e} F != 0");
                     }
                 }
             }
@@ -64,11 +58,7 @@ fn mosfet_ward_dutton_charge_conservation() {
         "Mpass",
         150.0,
         50.0,
-        &[
-            ("preset", ch("Generic 180 nm NMOS")),
-            ("w", n(2e-6)),
-            ("l", n(180e-9)),
-        ],
+        &[("preset", ch("Generic 180 nm NMOS")), ("w", n(2e-6)), ("l", n(180e-9))],
     );
     let cap = b.add("el_capacitor", "Chold", 300.0, 50.0, &[("c", n(c_hold)), ("ic", n(0.0))]);
     let r_dc = b.add("el_resistor", "Rleak", 300.0, 150.0, &[("r", n(1e9))]);
@@ -94,20 +84,13 @@ fn mosfet_ward_dutton_charge_conservation() {
     // At t = 0 (dc_init = false), applying Vin = 1.2 V to Mpass drain during the initial
     // 25 ps companion solve induces ~-0.29 mV of drain-to-source capacitive charge coupling
     // into the 100 fF discharged capacitor (< 0.1% of the 1.2 V target swing).
-    assert!(
-        v_ch[0].abs() < 1e-3,
-        "Chold must start discharged near 0 V (|v0| < 1 mV), got {} V",
-        v_ch[0]
-    );
+    assert!(v_ch[0].abs() < 1e-3, "Chold must start discharged near 0 V (|v0| < 1 mV), got {} V", v_ch[0]);
     let v_hold = *v_ch.last().unwrap();
     let q_hold = c_hold * v_hold;
     let q_ref = c_hold * v_in;
     // Overlap feedthrough + half-channel charge injection on 100 fF is ~14 mV (~1.4e-15 C),
     // and zero cumulative drift across 1000 cycles keeps |V_hold - V_in| < 0.05 V and |Q_hold - Q_ref| < 1e-14 C.
-    assert!(
-        (v_hold - v_in).abs() < 0.05,
-        "1000-cycle switched-cap V_hold={v_hold:.4} V vs Vin={v_in:.4} V"
-    );
+    assert!((v_hold - v_in).abs() < 0.05, "1000-cycle switched-cap V_hold={v_hold:.4} V vs Vin={v_in:.4} V");
     assert!(
         (q_hold - q_ref).abs() < 1e-14,
         "1000-cycle switched-cap Q_hold={q_hold:.4e} C vs C*Vin={q_ref:.4e} C (Vhold={v_hold:.4} V)"

@@ -12,7 +12,19 @@ fn incline_stick_slip() {
         let mut bld = B::new("incline", "");
         let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(mu)), ("restitution", n(0.0))]);
         bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
-        let bx = bld.add("body", "Box", 100.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(mu)), ("restitution", n(0.0))]);
+        let bx = bld.add(
+            "body",
+            "Box",
+            100.0,
+            0.0,
+            &[
+                ("density", n(1000.0)),
+                ("pos", v3(0.0, 0.0, 0.1)),
+                ("collide", b(true)),
+                ("friction", n(mu)),
+                ("restitution", n(0.0)),
+            ],
+        );
         bld.set_geom(bx, box_asset("Box", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
         let mut p = bld.p;
         p.study.gravity = [g * th.sin(), 0.0, -g * th.cos()];

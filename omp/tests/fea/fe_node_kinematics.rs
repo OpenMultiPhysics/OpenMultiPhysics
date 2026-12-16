@@ -6,7 +6,23 @@ use crate::common::*;
 #[test]
 fn fe_node_kinematics() {
     let mut bld = B::new("falling beam", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(0.01)), ("wz", n(0.01)), ("E", n(2e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(true))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(0.1)),
+            ("min_size", n(0.1)),
+            ("wy", n(0.01)),
+            ("wz", n(0.01)),
+            ("E", n(2e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(true)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![]));
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;

@@ -10,7 +10,7 @@
 //! `source_q`.
 
 use num_complex::Complex64;
-use omp::gas::acoustic::{solve_freq_adjoint, AcElem, AcNet, Medium, TermKind};
+use omp::gas::acoustic::{AcElem, AcNet, Medium, TermKind, solve_freq_adjoint};
 use std::f64::consts::TAU;
 
 #[derive(Clone, Copy)]
@@ -52,32 +52,10 @@ fn build_net(p: AcParams) -> AcNet {
         n_nodes: 4,
         elems: vec![
             AcElem::Source { comp: "src".into(), node: 0, q: p.q_src, area: 1.0e-3, m, anechoic: true },
-            AcElem::Duct {
-                comp: "duct".into(),
-                a: 0,
-                b: 1,
-                segs: vec![(p.a0, p.l0), (p.a1, p.l1)],
-                m,
-                losses: true,
-            },
-            AcElem::Neck {
-                comp: "neck".into(),
-                a: 1,
-                b: Some(2),
-                area: p.a_neck,
-                l_eff: p.l_neck,
-                r: p.r_neck,
-                m,
-            },
+            AcElem::Duct { comp: "duct".into(), a: 0, b: 1, segs: vec![(p.a0, p.l0), (p.a1, p.l1)], m, losses: true },
+            AcElem::Neck { comp: "neck".into(), a: 1, b: Some(2), area: p.a_neck, l_eff: p.l_neck, r: p.r_neck, m },
             AcElem::Volume { comp: "vol".into(), node: 2, v: p.vol, m },
-            AcElem::Duct {
-                comp: "tail".into(),
-                a: 1,
-                b: 3,
-                segs: vec![(1.5e-3, 0.30)],
-                m,
-                losses: true,
-            },
+            AcElem::Duct { comp: "tail".into(), a: 1, b: 3, segs: vec![(1.5e-3, 0.30)], m, losses: true },
             AcElem::Term { comp: "term".into(), node: 3, kind: TermKind::Anechoic, area: 1.5e-3, m },
         ],
         mics: vec![],
@@ -87,10 +65,7 @@ fn build_net(p: AcParams) -> AcNet {
 fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);
     let err = (got - expected).abs() / denom;
-    assert!(
-        err < tol,
-        "{label}: adjoint = {got:.12e}, FD = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}"
-    );
+    assert!(err < tol, "{label}: adjoint = {got:.12e}, FD = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}");
 }
 
 #[test]

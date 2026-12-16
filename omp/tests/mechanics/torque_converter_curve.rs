@@ -39,7 +39,8 @@ fn converter(sr: f64) -> Project {
     let mut bld = B::new("torque converter", "");
     let imp = bld.add("shaft", "Impeller", 0.0, 0.0, &[("inertia", n(0.1)), ("speed0", n(W_IN))]);
     let tur = bld.add("shaft", "Turbine", 200.0, 0.0, &[("inertia", n(0.1)), ("speed0", n(sr * W_IN))]);
-    let k = FnSpec::Table { pts: vec![[0.0, 15.0], [0.25, 15.0], [0.5, 15.5], [0.75, 17.0], [0.9, 26.0], [1.0, 1000.0]] };
+    let k =
+        FnSpec::Table { pts: vec![[0.0, 15.0], [0.25, 15.0], [0.5, 15.5], [0.75, 17.0], [0.9, 26.0], [1.0, 1000.0]] };
     let tr = FnSpec::Table { pts: vec![[0.0, 2.0], [0.25, 1.8], [0.5, 1.5], [0.75, 1.15], [1.0, 1.0]] };
     let tc = bld.add("torque_converter", "TC", 100.0, 0.0, &[("capacity", f(k)), ("torque_ratio", f(tr))]);
     let m1 = bld.add("motor_speed", "DriveI", 0.0, 100.0, &[("speed", f(FnSpec::Const { v: W_IN }))]);

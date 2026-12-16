@@ -23,7 +23,23 @@ const RHO: f64 = 7800.0;
 fn bending_frequencies(n_el: usize) -> (f64, f64) {
     let size = L / n_el as f64;
     let mut bld = B::new("cantilever", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch("Euler beam")), ("size", n(size)), ("min_size", n(size)), ("wy", n(W)), ("wz", n(W)), ("E", n(E)), ("nu", n(0.3)), ("rho", n(RHO)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("wy", n(W)),
+            ("wz", n(W)),
+            ("E", n(E)),
+            ("nu", n(0.3)),
+            ("rho", n(RHO)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [L, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
     let mut p = bld.p;
@@ -36,7 +52,8 @@ fn bending_frequencies(n_el: usize) -> (f64, f64) {
 
 #[test]
 fn beam_euler_frequency_convergence() {
-    let f_exact = 1.875104068711961f64.powi(2) / (2.0 * std::f64::consts::PI * L * L) * (E * W.powi(4) / 12.0 / (RHO * W * W)).sqrt();
+    let f_exact = 1.875104068711961f64.powi(2) / (2.0 * std::f64::consts::PI * L * L)
+        * (E * W.powi(4) / 12.0 / (RHO * W * W)).sqrt();
     let mut f = vec![];
     for n_el in [4usize, 8, 16] {
         let (f1, f2) = bending_frequencies(n_el);
@@ -47,7 +64,13 @@ fn beam_euler_frequency_convergence() {
     let p01 = (err[0] / err[1]).abs().log2();
     let p12 = (err[1] / err[2]).abs().log2();
     let limit = f[2] + (f[2] - f[1]) / 3.0;
-    println!("f1 / closed form ({f_exact:.5} Hz) − 1 = {:+.5} / {:+.5} / {:+.5} at 4 / 8 / 16 elements, observed order {p01:.2} and {p12:.2}, extrapolated {:+.6}", err[0], err[1], err[2], limit / f_exact - 1.0);
+    println!(
+        "f1 / closed form ({f_exact:.5} Hz) − 1 = {:+.5} / {:+.5} / {:+.5} at 4 / 8 / 16 elements, observed order {p01:.2} and {p12:.2}, extrapolated {:+.6}",
+        err[0],
+        err[1],
+        err[2],
+        limit / f_exact - 1.0
+    );
     assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "error not decreasing: {err:?}");
     assert!(p01 >= 1.9 && p12 >= 1.9, "observed order {p01:.2} / {p12:.2} below 1.9 (errors {err:?})");
     assert!(rel(limit, f_exact) < 1e-4, "extrapolated f1 = {limit:.6} Hz vs closed form {f_exact:.6} Hz");

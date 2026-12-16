@@ -9,7 +9,21 @@ use crate::common::*;
 fn gas_wall_heat_reaches_the_thermal_node() {
     let (v, p0, tg0, tw0, c, ha) = (0.01, 2.0e6, 600.0, 300.0, 100.0, 2.5);
     let mut b = B::new("wall heat interface", "");
-    let vol = b.add("gas_volume", "Vessel", 0.0, 0.0, &[("v", n(v)), ("p0", n(p0)), ("T0", n(tg0)), ("wall", ch("Heat transfer (h·A)")), ("h_wall", n(ha / 0.05)), ("a_wall", n(0.05)), ("T_wall", n(999.0))]);
+    let vol = b.add(
+        "gas_volume",
+        "Vessel",
+        0.0,
+        0.0,
+        &[
+            ("v", n(v)),
+            ("p0", n(p0)),
+            ("T0", n(tg0)),
+            ("wall", ch("Heat transfer (h·A)")),
+            ("h_wall", n(ha / 0.05)),
+            ("a_wall", n(0.05)),
+            ("T_wall", n(999.0)),
+        ],
+    );
     let wall = b.add("th_mass", "Wall", 200.0, 0.0, &[("c", n(c)), ("T0", n(tw0))]);
     b.con(vol, "heat", wall, "node");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text(String::new()))]);
@@ -29,7 +43,11 @@ fn gas_wall_heat_reaches_the_thermal_node() {
     for k in 1..r.time.len() {
         let q_gas = m * (mix.e(tg0) - mix.e(tg[k]));
         let q_node = c * (tw[k] - tw0);
-        assert!((q_gas - q_node).abs() < 1e-3 * q_gas.abs().max(c), "t = {}: gas lost {q_gas} J, node gained {q_node} J", r.time[k]);
+        assert!(
+            (q_gas - q_node).abs() < 1e-3 * q_gas.abs().max(c),
+            "t = {}: gas lost {q_gas} J, node gained {q_node} J",
+            r.time[k]
+        );
     }
     // common final temperature from the energy balance (time constant ≈ 19 s, 200 s run)
     let total = m * mix.e(tg0) + c * tw0;

@@ -43,7 +43,13 @@ fn run_log_lists_devices_beyond_their_ratings() {
     p.study.out_dt = 1e-5;
     let r = run(&p, 0);
     let log = r.log.join("\n");
-    assert!(log.contains("Q1: current 60.0000 A exceeds the rated current 40.0000 A"), "no current note for Q1:\n{log}");
-    assert!(log.contains("Q2: blocking voltage 150.0000 V exceeds the rating 100.0000 V"), "no voltage note for Q2:\n{log}");
+    assert!(
+        log.contains("Q1: current 60.0000 A exceeds the rated current 40.0000 A"),
+        "no current note for Q1:\n{log}"
+    );
+    assert!(
+        log.contains("Q2: blocking voltage 150.0000 V exceeds the rating 100.0000 V"),
+        "no voltage note for Q2:\n{log}"
+    );
     assert!(!log.contains("Q3:"), "note for a device within its ratings:\n{log}");
 }

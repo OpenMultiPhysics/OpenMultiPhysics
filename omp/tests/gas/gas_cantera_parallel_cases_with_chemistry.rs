@@ -25,7 +25,12 @@ fn parallel_cantera_cases_reach_their_uv_equilibrium() {
         }
     }
     p.cases.cases = (0..t0s.len()).map(|i| omp::model::Case { name: format!("T0 {}", t0s[i]), active: true }).collect();
-    p.cases.params = vec![omp::model::CaseParam { name: "T0".into(), unit: "K".into(), description: "initial temperature".into(), values: t0s.to_vec() }];
+    p.cases.params = vec![omp::model::CaseParam {
+        name: "T0".into(),
+        unit: "K".into(),
+        description: "initial temperature".into(),
+        values: t0s.to_vec(),
+    }];
 
     let cases: Vec<usize> = (0..t0s.len()).collect();
     let cancel = AtomicBool::new(false);

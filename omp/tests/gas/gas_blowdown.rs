@@ -29,7 +29,13 @@ fn blowdown_choked_mass_flow_and_pressure_decay() {
     // still choked at 5 bar (t = 1 … 2 s): compare as well
     let k = r.time.iter().position(|t| *t >= 1.5).unwrap();
     assert!(pt[k] > 2.0 * 101325.0);
-    assert!(rel(md[k], choked(pt[k], tt[k])) < 0.02, "mass flow {} vs {} at p = {} Pa", md[k], choked(pt[k], tt[k]), pt[k]);
+    assert!(
+        rel(md[k], choked(pt[k], tt[k])) < 0.02,
+        "mass flow {} vs {} at p = {} Pa",
+        md[k],
+        choked(pt[k], tt[k]),
+        pt[k]
+    );
     // monotonic emptying
     assert!(pt.windows(2).all(|w| w[1] <= w[0] + 1e-3), "tank pressure not monotonic");
     assert!(pt[0] > 9.99e5 && *pt.last().unwrap() < 1.05 * 101325.0, "end pressure {}", pt.last().unwrap());

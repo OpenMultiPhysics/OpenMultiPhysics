@@ -26,7 +26,13 @@ fn comparator_model(open_drain: bool, vos: f64) -> Project {
         "Cmp",
         300.0,
         150.0,
-        &[("hyst", n(0.2)), ("vos", n(vos)), ("tpd", n(5e-6)), ("rout", n(20.0)), ("open_drain", Value::Bool(open_drain))],
+        &[
+            ("hyst", n(0.2)),
+            ("vos", n(vos)),
+            ("tpd", n(5e-6)),
+            ("rout", n(20.0)),
+            ("open_drain", Value::Bool(open_drain)),
+        ],
     );
     let rl = b.add("el_resistor", "Rl", 500.0, 150.0, &[("r", n(if open_drain { 1e6 } else { 100e3 }))]);
     b.con(vdd, "n", g, "p");

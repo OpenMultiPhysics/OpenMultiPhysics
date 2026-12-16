@@ -36,14 +36,21 @@ fn mesh_boundary_not_jagged() {
     eprintln!("tet: jagged {:.4}, {} elements, warnings {:?}", m.jagged, m.elems.len(), m.warnings);
     assert!(m.jagged <= omp::fe::mesh3d::JAGGED_FRACTION, "still jagged: {}", m.jagged);
     let solid = fe::geom::Solid::new(&plate(0.18).features).unwrap();
-    let off = m.nodes.iter().zip(&m.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
+    let off =
+        m.nodes.iter().zip(&m.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
     assert!(off < 1e-9, "boundary node {off:.3e} off the surface");
     volume(&m);
     // a hole of radius 0.04 (elements 0.2): missed by the lattice, found, refined
     let small = fe::mesh(&plate(0.04), &coarse).unwrap();
     let exact = 0.25 - std::f64::consts::PI * 0.04 * 0.04 * 0.25;
     let v = volume(&small);
-    eprintln!("small hole: {} elements, volume {:+.3} % (hole {:.3} %), warnings {:?}", small.elems.len(), 100.0 * (v - exact) / exact, 100.0 * (0.25 - exact) / exact, small.warnings);
+    eprintln!(
+        "small hole: {} elements, volume {:+.3} % (hole {:.3} %), warnings {:?}",
+        small.elems.len(),
+        100.0 * (v - exact) / exact,
+        100.0 * (0.25 - exact) / exact,
+        small.warnings
+    );
     assert!(small.warnings.iter().any(|w| w.contains("refined automatically")), "{:?}", small.warnings);
     assert!(rel(v, exact) < 0.25 * (0.25 - exact) / exact, "small hole not in the mesh: volume {v} vs {exact}");
     // hexahedra: a plate thinner than the hexahedral core needs is refused with the reason; at a
@@ -53,7 +60,8 @@ fn mesh_boundary_not_jagged() {
     eprintln!("hex h 0.2: {err}");
     assert!(err.contains("too thin") && err.contains("tetrahedra"), "{err}");
     let mh = fe::mesh(&plate(0.18), &hex(0.0625)).unwrap();
-    let off = mh.nodes.iter().zip(&mh.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
+    let off =
+        mh.nodes.iter().zip(&mh.boundary).filter(|(_, b)| **b).map(|(x, _)| solid.sdf(*x).abs()).fold(0.0, f64::max);
     eprintln!("hex h 0.0625: {} elements, nodes off ≤ {off:.2e}, warnings {:?}", mh.elems.len(), mh.warnings);
     assert!(off < 1e-9, "hex boundary node {off:.3e} off the surface");
 }

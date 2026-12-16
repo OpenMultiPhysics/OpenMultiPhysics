@@ -30,17 +30,32 @@ fn field(text: &str, key: &str) -> f64 {
         .lines()
         .find(|l| l.trim_start().starts_with(&format!("{key}: ")))
         .unwrap_or_else(|| panic!("no '{key}' line in:\n{text}"));
-    line.split_once(": ").unwrap().1.split_whitespace().next().unwrap().parse().unwrap_or_else(|_| panic!("number in '{line}'"))
+    line.split_once(": ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|_| panic!("number in '{line}'"))
 }
 
 fn sine_model() -> Local {
     let l = Local::new();
     ok(&l, "new_model", json!({}));
-    ok(&l, "add_component", json!({"kind": "el_vsource", "name": "V1", "x": 80, "y": 120, "params": {"wave": "Sine", "amp": 100, "freq": 50}}));
+    ok(
+        &l,
+        "add_component",
+        json!({"kind": "el_vsource", "name": "V1", "x": 80, "y": 120, "params": {"wave": "Sine", "amp": 100, "freq": 50}}),
+    );
     ok(&l, "add_component", json!({"kind": "el_resistor", "name": "R1", "x": 260, "y": 60, "params": {"r": 10}}));
     ok(&l, "add_component", json!({"kind": "el_ground", "name": "GND", "x": 260, "y": 220}));
     let link = |a: &str, ia: &str, b: &str, ib: &str| json!({"a": a, "interface_a": ia, "b": b, "interface_b": ib});
-    ok(&l, "connect", json!({"links": [link("V1", "p", "R1", "p"), link("R1", "n", "GND", "p"), link("V1", "n", "GND", "p")]}));
+    ok(
+        &l,
+        "connect",
+        json!({"links": [link("V1", "p", "R1", "p"), link("R1", "n", "GND", "p"), link("V1", "n", "GND", "p")]}),
+    );
     ok(&l, "set_study", json!({"kind": "transient", "t_end": 0.4, "dt": 1e-4, "out_dt": 1e-4}));
     l
 }

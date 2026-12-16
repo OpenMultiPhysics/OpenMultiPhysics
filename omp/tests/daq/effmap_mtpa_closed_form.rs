@@ -49,9 +49,7 @@ fn mtpa_angle_torque_and_base_speed_match_closed_forms() {
         let g_ref = (-id_ref).atan2(iq_ref);
         assert!((g - g_ref).abs() < 1e-12, "i={i}: angle {g} vs {g_ref}");
         let t = |a: f64| torque_dq(PP, PSIF, LD, LQ, -i * a.sin(), i * a.cos());
-        let best = (0..=9000)
-            .map(|k| t(k as f64 / 9000.0 * std::f64::consts::FRAC_PI_2))
-            .fold(f64::MIN, f64::max);
+        let best = (0..=9000).map(|k| t(k as f64 / 9000.0 * std::f64::consts::FRAC_PI_2)).fold(f64::MIN, f64::max);
         assert!(t(g) >= best * (1.0 - 1e-6), "i = {i}: closed form {} < scan {best}", t(g));
     }
 
@@ -85,29 +83,21 @@ fn mtpa_angle_torque_and_base_speed_match_closed_forms() {
     // Copper loss at the MTPA minimum is stationary in i_d (error O((delta_id/I)^2) ~ 1e-9): limit 1e-5.
     let i_mtpa = id_c.hypot(iq_c);
     let pcu = 1.5 * RS * i_mtpa * i_mtpa;
-    assert!(
-        (p.p_cu - pcu).abs() / pcu < 1e-5,
-        "P_Cu = {:.6} W vs closed-form MTPA {pcu:.6} W (limit 0.001%)",
-        p.p_cu
-    );
+    assert!((p.p_cu - pcu).abs() / pcu < 1e-5, "P_Cu = {:.6} W vs closed-form MTPA {pcu:.6} W (limit 0.001%)", p.p_cu);
 
     // Peak torque at the current limit: extreme_torque scans 180 i_d points (quadratic near peak -> ~2.5e-5).
     let (_, t_peak) = d.torque_envelope(10.0 * RPM);
     let id400 = closed_form_mtpa_id(PSIF, LD, LQ, 400.0);
     let iq400 = (400.0_f64 * 400.0 - id400 * id400).sqrt();
     let t_closed = torque_dq(PP, PSIF, LD, LQ, id400, iq400);
-    assert!(
-        (t_peak - t_closed).abs() < 2e-4 * t_closed,
-        "peak torque {t_peak:.5} vs {t_closed:.5} N·m (limit 0.02%)"
-    );
+    assert!((t_peak - t_closed).abs() < 2e-4 * t_closed, "peak torque {t_peak:.5} vs {t_closed:.5} N·m (limit 0.02%)");
 
     // Exact base speed where the MTPA peak reaches V_max: verify regime transitions from MTPA (0)
     // to field weakening (1) within ±0.2% of w_closed, and verify numerical base_speed().
     let v_max = d.limits.v_max();
     let w_closed = base_speed_mtpa(PP, RS, PSIF, LD, LQ, 400.0, v_max);
-    let p_below = d
-        .solve_point(0.999 * t_closed, w_closed * (1.0 - 2e-3))
-        .expect("0.999 * T_peak at 0.998 * w_base is feasible");
+    let p_below =
+        d.solve_point(0.999 * t_closed, w_closed * (1.0 - 2e-3)).expect("0.999 * T_peak at 0.998 * w_base is feasible");
     let p_above = d
         .solve_point(0.999 * t_closed, w_closed * (1.0 + 2e-3))
         .expect("0.999 * T_peak at 1.002 * w_base is feasible in FW");

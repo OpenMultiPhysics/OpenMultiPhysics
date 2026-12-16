@@ -8,10 +8,9 @@
 use omp::pcb::board::BoardModel;
 use omp::pcb::intent::{BoardType, DesignIntent};
 use omp::pcb::l0::{
-    C0, TraceAmpacityInput, coupled_line_crosstalk, decap_mounting_inductance_nh,
-    diff_microstrip_kirschning_jansen, diff_stripline_cohn, evaluate_l0,
-    microstrip_hammerstad_jansen, onderdonk_fusing_current, rectangular_loop_inductance_nh,
-    stripline_wheeler, trace_ampacity, via_current_capacity, via_parasitics,
+    C0, TraceAmpacityInput, coupled_line_crosstalk, decap_mounting_inductance_nh, diff_microstrip_kirschning_jansen,
+    diff_stripline_cohn, evaluate_l0, microstrip_hammerstad_jansen, onderdonk_fusing_current,
+    rectangular_loop_inductance_nh, stripline_wheeler, trace_ampacity, via_current_capacity, via_parasitics,
 };
 
 #[test]
@@ -19,16 +18,8 @@ fn l0_microstrip_stripline_and_differential_impedances_match_textbooks() {
     // 1. Static thin microstrip (Hammerstad & Jensen 1980): ε_r = 4.2, w/h = 1.85, t = 0
     //    => Z_0 = 52.098 Ω, ε_eff = 3.1861.
     let ms = microstrip_hammerstad_jansen(0.37, 0.20, 0.0, 4.2, 0.0);
-    assert!(
-        (ms.z0_ohm - 52.0979).abs() < 0.05,
-        "microstrip Z0 = {:.4} Ω vs Hammerstad-Jensen 52.0979 Ω",
-        ms.z0_ohm
-    );
-    assert!(
-        (ms.eps_eff - 3.1861).abs() < 0.005,
-        "microstrip ε_eff = {:.5} vs Hammerstad-Jensen 3.1861",
-        ms.eps_eff
-    );
+    assert!((ms.z0_ohm - 52.0979).abs() < 0.05, "microstrip Z0 = {:.4} Ω vs Hammerstad-Jensen 52.0979 Ω", ms.z0_ohm);
+    assert!((ms.eps_eff - 3.1861).abs() < 0.005, "microstrip ε_eff = {:.5} vs Hammerstad-Jensen 3.1861", ms.eps_eff);
 
     // 2. Quantitative Hammerstad–Jensen (1980, Eq. 9) finite-thickness static + Kirschning–Jansen (1982) ε_eff(f)
     //    & Hammerstad–Jensen (1980, Eq. 17) Z_0(f) dispersion on h = 1.0 mm, w = 1.85 mm, t = 0.035 mm, ε_r = 4.2
@@ -53,11 +44,7 @@ fn l0_microstrip_stripline_and_differential_impedances_match_textbooks() {
     // 3. Centered stripline (Wheeler 1978 / Wadell §3.3.1): b = 0.60 mm, w = 0.24 mm, t = 0.035 mm,
     //    ε_r = 4.2 => exact Wheeler Z_0 = 48.3533 Ω (agrees within 0.44% of Cohn thick stripline 48.1428 Ω).
     let sl = stripline_wheeler(0.24, 0.60, 0.035, 4.2);
-    assert!(
-        (sl.z0_ohm - 48.3533).abs() < 0.05,
-        "stripline Z0 = {:.4} Ω vs exact Wheeler 48.3533 Ω",
-        sl.z0_ohm
-    );
+    assert!((sl.z0_ohm - 48.3533).abs() < 0.05, "stripline Z0 = {:.4} Ω vs exact Wheeler 48.3533 Ω", sl.z0_ohm);
     assert!((sl.eps_eff - 4.2).abs() < 1e-12);
 
     // Zero-thickness stripline check against exact conformal-mapping elliptic integral (55.10 Ω):
@@ -72,8 +59,7 @@ fn l0_microstrip_stripline_and_differential_impedances_match_textbooks() {
     //    Narrow pair (u = 0.5, g = 2.0, t = 0, ε_r = 4.2): Z_e = 103.840 Ω, Z_o = 90.859 Ω.
     let dp_narrow = diff_microstrip_kirschning_jansen(0.10, 0.40, 0.20, 0.0, 4.2, 0.0);
     assert!(
-        (dp_narrow.z_even_ohm - 103.8400).abs() < 0.05
-            && (dp_narrow.z_odd_ohm - 90.8586).abs() < 0.05,
+        (dp_narrow.z_even_ohm - 103.8400).abs() < 0.05 && (dp_narrow.z_odd_ohm - 90.8586).abs() < 0.05,
         "KJ84 narrow (u=0.5, g=2.0): Z_e={:.4} (exp 103.840), Z_o={:.4} (exp 90.859)",
         dp_narrow.z_even_ohm,
         dp_narrow.z_odd_ohm
@@ -161,11 +147,7 @@ fn l0_ampacity_onderdonk_via_stub_and_board_return_path_checks() {
 
     // 2. Exact Onderdonk fusing current for 1 mm x 0.035 mm trace over 10 ms pulse: 101.0518 A.
     let i_fuse = onderdonk_fusing_current(0.035, 25.0, 0.01);
-    assert!(
-        (i_fuse - 101.0518).abs() < 0.05,
-        "Onderdonk 10 ms fusing current = {:.4} A vs exact 101.0518 A",
-        i_fuse
-    );
+    assert!((i_fuse - 101.0518).abs() < 0.05, "Onderdonk 10 ms fusing current = {:.4} A vs exact 101.0518 A", i_fuse);
 
     // 3. Via current capacity & stub resonance exact formula f = c / (4 * L_stub * sqrt(eps_r)).
     let (v_area, v_r, v_i) = via_current_capacity(0.30, 0.025, 1.6, 10.0, 25.0);
@@ -203,9 +185,7 @@ fn l0_ampacity_onderdonk_via_stub_and_board_return_path_checks() {
     let rep_clean = evaluate_l0(&board, &intent, None);
     assert_eq!(rep_clean.plane_split_crossings, 0);
 
-    board.zones[0]
-        .cutouts_mm
-        .push(vec![[52.0, 15.0], [58.0, 15.0], [58.0, 25.0], [52.0, 25.0]]);
+    board.zones[0].cutouts_mm.push(vec![[52.0, 15.0], [58.0, 15.0], [58.0, 25.0], [52.0, 25.0]]);
     let rep_split = evaluate_l0(&board, &intent, None);
     assert!(
         rep_split.plane_split_crossings >= 2,

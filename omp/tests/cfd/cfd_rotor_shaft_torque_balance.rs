@@ -28,9 +28,27 @@ fn rotor_shaft_torque_balance() {
         return;
     }
     let mut b = B::new("Rotor shaft torque balance", "");
-    let d = b.add("cfd_domain", "Air", 0.0, 0.0, &[("dim", ch("3D (D3Q19)")), ("cells", i(48)), ("u_inf", f(FnSpec::Const { v: 0.0 })), ("frame_px", i(16)), ("vol_cells", i(0))]);
+    let d = b.add(
+        "cfd_domain",
+        "Air",
+        0.0,
+        0.0,
+        &[
+            ("dim", ch("3D (D3Q19)")),
+            ("cells", i(48)),
+            ("u_inf", f(FnSpec::Const { v: 0.0 })),
+            ("frame_px", i(16)),
+            ("vol_cells", i(0)),
+        ],
+    );
     b.set_geom(d, box_asset("Air", [0.0; 3], [0.6, 0.6, 0.6], [0.0; 3]));
-    let rot = b.add("cfd_rotor", "Prop", 100.0, 0.0, &[("diameter", n(0.254)), ("pitch", n(0.114)), ("axis", v3(0.0, 0.0, 1.0)), ("rpm_max", n(7000.0))]);
+    let rot = b.add(
+        "cfd_rotor",
+        "Prop",
+        100.0,
+        0.0,
+        &[("diameter", n(0.254)), ("pitch", n(0.114)), ("axis", v3(0.0, 0.0, 1.0)), ("rpm_max", n(7000.0))],
+    );
     let sh = b.add("shaft", "Rotor", 200.0, 0.0, &[("inertia", n(J))]);
     let tq = b.add("torque_source", "Drive", 200.0, 100.0, &[("torque", f(FnSpec::Const { v: TORQUE }))]);
     b.con(tq, "out", sh, "shaft");
@@ -54,24 +72,50 @@ fn rotor_shaft_torque_balance() {
     // power = torque × speed (rotor speed channel matches pre-step load evaluation), and tracks Chrono shaft speed within one step
     for k in 0..=k_end {
         let om = w_prop[k] * std::f64::consts::PI / 30.0;
-        assert!((pw[k] - q[k] * om).abs() <= 1e-6 * (1.0 + pw[k].abs()), "t = {} s: power {} W vs Q·ω = {} W", t[k], pw[k], q[k] * om);
+        assert!(
+            (pw[k] - q[k] * om).abs() <= 1e-6 * (1.0 + pw[k].abs()),
+            "t = {} s: power {} W vs Q·ω = {} W",
+            t[k],
+            pw[k],
+            q[k] * om
+        );
         if k >= 1 {
-            assert!((w[k] - om).abs() <= (TORQUE / J) * p.study.dt * 1.1 + 1e-6 * (1.0 + w[k].abs()), "t = {} s: shaft ω {} vs rotor ω {}", t[k], w[k], om);
+            assert!(
+                (w[k] - om).abs() <= (TORQUE / J) * p.study.dt * 1.1 + 1e-6 * (1.0 + w[k].abs()),
+                "t = {} s: shaft ω {} vs rotor ω {}",
+                t[k],
+                w[k],
+                om
+            );
         }
     }
-    assert!(rel(w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end]) < 1e-3, "steady rotor ω {} vs shaft ω {}", w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end]);
-    let trapz = |y: &dyn Fn(usize) -> f64| (1..=k_end).map(|k| 0.5 * (y(k) + y(k - 1)) * (t[k] - t[k - 1])).sum::<f64>();
+    assert!(
+        rel(w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end]) < 1e-3,
+        "steady rotor ω {} vs shaft ω {}",
+        w_prop[k_end] * std::f64::consts::PI / 30.0,
+        w[k_end]
+    );
+    let trapz =
+        |y: &dyn Fn(usize) -> f64| (1..=k_end).map(|k| 0.5 * (y(k) + y(k - 1)) * (t[k] - t[k - 1])).sum::<f64>();
     // angular impulse
     let int_q = trapz(&|k| q[k]);
     let impulse = TORQUE * t[k_end];
     assert!(int_q > 0.3 * impulse, "the rotor took almost no torque: ∫Q dt = {int_q} N·m·s of {impulse} N·m·s");
     let jw = J * w[k_end];
-    assert!((jw - (impulse - int_q)).abs() < 0.02 * impulse, "J ω = {jw} N·m·s vs τ t − ∫Q dt = {} N·m·s (τ t = {impulse}, ∫Q dt = {int_q})", impulse - int_q);
+    assert!(
+        (jw - (impulse - int_q)).abs() < 0.02 * impulse,
+        "J ω = {jw} N·m·s vs τ t − ∫Q dt = {} N·m·s (τ t = {impulse}, ∫Q dt = {int_q})",
+        impulse - int_q
+    );
     // energy
     let work = trapz(&|k| TORQUE * w[k]);
     let aero = trapz(&|k| pw[k]);
     let ke = 0.5 * J * w[k_end] * w[k_end];
-    assert!((ke - (work - aero)).abs() < 0.03 * work, "½ J ω² = {ke} J vs ∫τω dt − ∫P dt = {} J (work {work} J, aerodynamic {aero} J)", work - aero);
+    assert!(
+        (ke - (work - aero)).abs() < 0.03 * work,
+        "½ J ω² = {ke} J vs ∫τω dt − ∫P dt = {} J (work {work} J, aerodynamic {aero} J)",
+        work - aero
+    );
     // steady torque balance over the last 0.4 s
     let n0 = t.iter().position(|x| *x >= 1.6).unwrap();
     let q_mean = q[n0..].iter().sum::<f64>() / (q.len() - n0) as f64;

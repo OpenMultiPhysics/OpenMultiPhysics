@@ -11,9 +11,39 @@ fn hmmwv_double_lane_change() {
     }
     let offset = 3.6;
     let mut bld = B::new("HMMWV DLC", "");
-    let v = bld.add("vehicle_wheeled", "HMMWV", 300.0, 100.0, &[("model", ch("HMMWV (full)")), ("tire", ch("TMeasy")), ("drive", ch("AWD")), ("init_pos", v3(0.0, 0.0, 0.7)), ("init_speed", n(12.0))]);
-    let t = bld.add("vehicle_terrain", "Road", 100.0, 250.0, &[("type", ch("Rigid box patch")), ("length", n(400.0)), ("width", n(40.0))]);
-    let d = bld.add("vehicle_driver", "Driver", 500.0, 250.0, &[("type", ch("Path follower")), ("path", ch("Double lane change")), ("path_length", n(25.0)), ("offset", n(offset)), ("speed", f(FnSpec::Const { v: 12.0 }))]);
+    let v = bld.add(
+        "vehicle_wheeled",
+        "HMMWV",
+        300.0,
+        100.0,
+        &[
+            ("model", ch("HMMWV (full)")),
+            ("tire", ch("TMeasy")),
+            ("drive", ch("AWD")),
+            ("init_pos", v3(0.0, 0.0, 0.7)),
+            ("init_speed", n(12.0)),
+        ],
+    );
+    let t = bld.add(
+        "vehicle_terrain",
+        "Road",
+        100.0,
+        250.0,
+        &[("type", ch("Rigid box patch")), ("length", n(400.0)), ("width", n(40.0))],
+    );
+    let d = bld.add(
+        "vehicle_driver",
+        "Driver",
+        500.0,
+        250.0,
+        &[
+            ("type", ch("Path follower")),
+            ("path", ch("Double lane change")),
+            ("path_length", n(25.0)),
+            ("offset", n(offset)),
+            ("speed", f(FnSpec::Const { v: 12.0 })),
+        ],
+    );
     bld.con(t, "vehicle", v, "systems");
     bld.con(d, "vehicle", v, "systems");
     let mut p = bld.p;
@@ -24,7 +54,8 @@ fn hmmwv_double_lane_change() {
     let r = run(&p, 0);
     let y = channel(&r, "HMMWV", "position y");
     let speed = channel(&r, "HMMWV", "speed");
-    let ymax = y.iter().cloned().fold(f64::NEG_INFINITY, f64::max).max(-y.iter().cloned().fold(f64::INFINITY, f64::min));
+    let ymax =
+        y.iter().cloned().fold(f64::NEG_INFINITY, f64::max).max(-y.iter().cloned().fold(f64::INFINITY, f64::min));
     assert!((ymax - offset).abs() < 0.35, "lateral excursion {ymax} m vs lane offset {offset} m");
     assert!(y.last().unwrap().abs() < 0.20, "back in the original lane: {} m", y.last().unwrap());
     let v_end = *speed.last().unwrap();

@@ -69,7 +69,14 @@ fn exr_round_trip_is_bit_exact_and_holds_only_the_requested_layers() {
 
     let ((rw, rh), ch) = read_exr(&file).expect("read back");
     assert_eq!((rw, rh), (W, H), "image size");
-    assert_eq!(names(&ch), sorted(&["R", "G", "B", "A", "albedo.R", "albedo.G", "albedo.B", "normal.X", "normal.Y", "normal.Z", "depth.Z", "value.V"]), "layers of an all-AOV file");
+    assert_eq!(
+        names(&ch),
+        sorted(&[
+            "R", "G", "B", "A", "albedo.R", "albedo.G", "albedo.B", "normal.X", "normal.Y", "normal.Z", "depth.Z",
+            "value.V"
+        ]),
+        "layers of an all-AOV file"
+    );
     let get = |name: &str| ch.iter().find(|c| c.0 == name).map(|c| c.1.clone()).unwrap_or_default();
     let plane = |src: &[f32], k: usize, c: usize| -> Vec<f32> { (0..n).map(|i| src[k * i + c]).collect() };
     let mut expect: Vec<(String, Vec<f32>)> = Vec::new();
@@ -88,15 +95,30 @@ fn exr_round_trip_is_bit_exact_and_holds_only_the_requested_layers() {
         let got = get(name);
         assert_eq!(got.len(), n, "{name}: sample count");
         if let Some(i) = (0..n).find(|&i| !same(&got[i..=i], &want[i..=i])) {
-            panic!("{name}: sample {i} (x {}, y {}) is {:e} (bits {:#x}), written {:e} (bits {:#x})", i % W, i / W, got[i], got[i].to_bits(), want[i], want[i].to_bits());
+            panic!(
+                "{name}: sample {i} (x {}, y {}) is {:e} (bits {:#x}), written {:e} (bits {:#x})",
+                i % W,
+                i / W,
+                got[i],
+                got[i].to_bits(),
+                want[i],
+                want[i].to_bits()
+            );
         }
     }
-    assert!(get("depth.Z").iter().any(|d| d.is_infinite()) && get("value.V").iter().any(|v| v.is_nan()), "the special values were not exercised");
+    assert!(
+        get("depth.Z").iter().any(|d| d.is_infinite()) && get("value.V").iter().any(|v| v.is_nan()),
+        "the special values were not exercised"
+    );
 
     // subsets: color plus the chosen layers only
     for (label, aovs, extra) in [
         ("none", Aovs::default(), vec![]),
-        ("albedo+value", Aovs { albedo: true, value: true, ..Default::default() }, vec!["albedo.R", "albedo.G", "albedo.B", "value.V"]),
+        (
+            "albedo+value",
+            Aovs { albedo: true, value: true, ..Default::default() },
+            vec!["albedo.R", "albedo.G", "albedo.B", "value.V"],
+        ),
         ("normal", Aovs { normal: true, ..Default::default() }, vec!["normal.X", "normal.Y", "normal.Z"]),
         ("depth", Aovs { depth: true, ..Default::default() }, vec!["depth.Z"]),
     ] {
@@ -112,8 +134,24 @@ fn exr_round_trip_is_bit_exact_and_holds_only_the_requested_layers() {
     // errors: a layer without the auxiliary images, buffers of the wrong size
     let bad = dir.join("bad.exr");
     let depth = Aovs { depth: true, ..Default::default() };
-    assert!(write_exr(&bad, W, H, &rgba, None, depth).is_err(), "AOV layers without the auxiliary images must be an error");
-    assert!(write_exr(&bad, W, H, &rgba[..4 * n - 4], None, Aovs::default()).is_err(), "a short color buffer must be an error");
-    let short = PtAux { depth: aux.depth[..n - 1].to_vec(), albedo: aux.albedo.clone(), normal: aux.normal.clone(), value: aux.value.clone(), width: W as u32, height: H as u32 };
-    assert!(write_exr(&bad, W, H, &rgba, Some(&short), depth).is_err(), "auxiliary images of the wrong size must be an error");
+    assert!(
+        write_exr(&bad, W, H, &rgba, None, depth).is_err(),
+        "AOV layers without the auxiliary images must be an error"
+    );
+    assert!(
+        write_exr(&bad, W, H, &rgba[..4 * n - 4], None, Aovs::default()).is_err(),
+        "a short color buffer must be an error"
+    );
+    let short = PtAux {
+        depth: aux.depth[..n - 1].to_vec(),
+        albedo: aux.albedo.clone(),
+        normal: aux.normal.clone(),
+        value: aux.value.clone(),
+        width: W as u32,
+        height: H as u32,
+    };
+    assert!(
+        write_exr(&bad, W, H, &rgba, Some(&short), depth).is_err(),
+        "auxiliary images of the wrong size must be an error"
+    );
 }

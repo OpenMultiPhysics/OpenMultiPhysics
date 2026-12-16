@@ -15,29 +15,13 @@ use crate::common::{demo_id, run};
 use omp::run::CaseResult;
 
 fn assert_has_viewable_topopt_geometry(label: &str, r: &CaseResult, expect_3d: bool) {
-    assert!(
-        !r.fields.is_empty(),
-        "{label}: expected at least one 2D field in CaseResult::fields for the Fields tab"
-    );
+    assert!(!r.fields.is_empty(), "{label}: expected at least one 2D field in CaseResult::fields for the Fields tab");
 
-    let study = r
-        .topopt
-        .as_ref()
-        .unwrap_or_else(|| panic!("{label}: CaseResult::topopt must be populated"));
-    assert!(
-        !study.candidates.is_empty(),
-        "{label}: TopOptStudyResult must contain evaluated candidates"
-    );
+    let study = r.topopt.as_ref().unwrap_or_else(|| panic!("{label}: CaseResult::topopt must be populated"));
+    assert!(!study.candidates.is_empty(), "{label}: TopOptStudyResult must contain evaluated candidates");
 
-    let snaps: Vec<_> = study
-        .candidates
-        .iter()
-        .filter_map(|c| c.snapshot.as_ref())
-        .collect();
-    assert!(
-        !snaps.is_empty(),
-        "{label}: expected at least one candidate with TopologySnapshot"
-    );
+    let snaps: Vec<_> = study.candidates.iter().filter_map(|c| c.snapshot.as_ref()).collect();
+    assert!(!snaps.is_empty(), "{label}: expected at least one candidate with TopologySnapshot");
 
     // Check winning (best feasible or last) snapshot plus all captured snapshots.
     let best_snap = study
@@ -57,20 +41,13 @@ fn assert_has_viewable_topopt_geometry(label: &str, r: &CaseResult, expect_3d: b
         best_snap.grid_nx * best_snap.grid_ny,
         "{label}: primary_field length must match grid_nx * grid_ny"
     );
-    assert!(
-        best_snap.primary_field.iter().all(|v| v.is_finite()),
-        "{label}: primary_field contains non-finite values"
-    );
+    assert!(best_snap.primary_field.iter().all(|v| v.is_finite()), "{label}: primary_field contains non-finite values");
     assert!(
         !best_snap.contours.is_empty(),
         "{label}: expected non-empty extracted 2D geometry contours on winning snapshot"
     );
     for (ci, poly) in best_snap.contours.iter().enumerate() {
-        assert!(
-            poly.pts.len() >= 2,
-            "{label}: contour {ci} ('{}') has fewer than 2 points",
-            poly.region
-        );
+        assert!(poly.pts.len() >= 2, "{label}: contour {ci} ('{}') has fewer than 2 points", poly.region);
         assert!(
             poly.pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
             "{label}: contour {ci} contains non-finite coordinates"
@@ -78,10 +55,8 @@ fn assert_has_viewable_topopt_geometry(label: &str, r: &CaseResult, expect_3d: b
     }
 
     if expect_3d {
-        let mesh = best_snap
-            .mesh_3d
-            .as_ref()
-            .unwrap_or_else(|| panic!("{label}: 3D study must populate snapshot.mesh_3d"));
+        let mesh =
+            best_snap.mesh_3d.as_ref().unwrap_or_else(|| panic!("{label}: 3D study must populate snapshot.mesh_3d"));
         assert!(
             mesh.verts.len() > 50 && mesh.tris.len() > 100,
             "{label}: 3D mesh_3d too small (verts={}, tris={})",
@@ -89,16 +64,12 @@ fn assert_has_viewable_topopt_geometry(label: &str, r: &CaseResult, expect_3d: b
             mesh.tris.len()
         );
         assert!(
-            mesh.verts
-                .iter()
-                .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()),
+            mesh.verts.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()),
             "{label}: mesh_3d contains non-finite vertex coordinates"
         );
         let n_verts = mesh.verts.len() as u32;
         assert!(
-            mesh.tris
-                .iter()
-                .all(|t| t[0] < n_verts && t[1] < n_verts && t[2] < n_verts),
+            mesh.tris.iter().all(|t| t[0] < n_verts && t[1] < n_verts && t[2] < n_verts),
             "{label}: mesh_3d has out-of-range triangle indices"
         );
         assert!(
@@ -150,11 +121,7 @@ fn implicit_3d_housing_and_tpms_emit_3d_surface_meshes_and_visuals() {
     assert_eq!(housing.cases.cases.len(), 2);
     for case in 0..housing.cases.cases.len() {
         let r = run(&housing, case);
-        assert_has_viewable_topopt_geometry(
-            &format!("topopt_implicit_gearbox_3d[{case}]"),
-            &r,
-            true,
-        );
+        assert_has_viewable_topopt_geometry(&format!("topopt_implicit_gearbox_3d[{case}]"), &r, true);
     }
 }
 
@@ -164,20 +131,14 @@ fn implicit_ipm_motor_emits_multiregion_rotor_geometry() {
     let r = run(&motor, 0);
     assert_has_viewable_topopt_geometry("topopt_ipm_motor_wltc[0]", &r, false);
     let study = r.topopt.as_ref().unwrap();
-    let best = study
-        .best_feasible_index
-        .and_then(|i| study.candidates.get(i))
-        .and_then(|c| c.snapshot.as_ref())
-        .unwrap();
+    let best =
+        study.best_feasible_index.and_then(|i| study.candidates.get(i)).and_then(|c| c.snapshot.as_ref()).unwrap();
     // Multi-region IPM rotor should distinguish at least two material/contour regions (e.g. iron + air/magnet).
     let mut regions: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for c in &best.contours {
         regions.insert(c.region.as_str());
     }
-    assert!(
-        regions.len() >= 2,
-        "expected multi-region IPM rotor contours, got {regions:?}"
-    );
+    assert!(regions.len() >= 2, "expected multi-region IPM rotor contours, got {regions:?}");
     // Stage-0/Stage-1/Stage-2 snapshot merging should retain geometry SDF + stress overlays alongside |B|.
     assert!(
         best.overlay_fields.contains_key("rotor_sdf_m"),

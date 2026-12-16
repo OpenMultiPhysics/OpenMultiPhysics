@@ -30,10 +30,7 @@ fn geom_wbm_cats_eye() {
                 enabled: true,
                 op: BoolOpOrMod::Union,
                 region: None,
-                shape: GeomOp::Sphere {
-                    center: v3_num([0.0; 3]),
-                    radius: ParamNum::Num(0.5),
-                },
+                shape: GeomOp::Sphere { center: v3_num([0.0; 3]), radius: ParamNum::Num(0.5) },
             },
             GeomFeature {
                 id: 2,
@@ -80,20 +77,14 @@ fn geom_wbm_cats_eye() {
         "Microphones",
         520.0,
         130.0,
-        &[
-            ("layout", ch("Point list")),
-            ("points", Value::Text("1.2 1.2 1.2; -1.2 -1.2 -1.2".into())),
-        ],
+        &[("layout", ch("Point list")), ("points", Value::Text("1.2 1.2 1.2; -1.2 -1.2 -1.2".into()))],
     );
     let ac = bld.add(
         "wbm_acoustics",
         "Acoustics",
         640.0,
         320.0,
-        &[
-            ("mode", ch("Acoustic model built on the map")),
-            ("n_trunc", n(1.5)),
-        ],
+        &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.5))],
     );
 
     bld.con(obs, "domain", dom, "boundaries");
@@ -121,11 +112,7 @@ fn geom_wbm_cats_eye() {
     let ref_res = run(&omp::demos::wbm::wbm_demo("cats_eye"), 0);
 
     let spl_of = |r: &CaseResult| -> Vec<(String, Vec<f64>)> {
-        r.spectra
-            .iter()
-            .filter(|s| s.name.starts_with("SPL"))
-            .map(|s| (s.name.clone(), s.data.clone()))
-            .collect()
+        r.spectra.iter().filter(|s| s.name.starts_with("SPL")).map(|s| (s.name.clone(), s.data.clone())).collect()
     };
     let got = spl_of(&res);
     let expected = spl_of(&ref_res);
@@ -138,11 +125,7 @@ fn geom_wbm_cats_eye() {
         assert_eq!(g.0, e.0);
         assert_eq!(g.1.len(), e.1.len());
         for (k, (u, v)) in g.1.iter().zip(&e.1).enumerate() {
-            assert!(
-                (u - v).abs() <= tol_db,
-                "{} freq[{k}]: got {u:.4} dB vs reference {v:.4} dB",
-                g.0
-            );
+            assert!((u - v).abs() <= tol_db, "{} freq[{k}]: got {u:.4} dB vs reference {v:.4} dB", g.0);
         }
     }
 }

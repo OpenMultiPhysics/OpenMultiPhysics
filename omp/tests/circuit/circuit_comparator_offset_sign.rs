@@ -16,7 +16,13 @@ fn comparator_offset_sign() {
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
     let vdd = b.add("el_vsource", "Vdd", 0.0, 100.0, &[("dc", n(3.3))]);
     let sig = b.add("el_vsource", "Vsig", 0.0, 200.0, &[("wave", ch("Sine")), ("amp", n(1.0)), ("freq", n(1000.0))]);
-    let cmp = b.add("el_comparator", "Cmp", 300.0, 150.0, &[("hyst", n(0.2)), ("vos", n(0.02)), ("tpd", n(5e-6)), ("rout", n(20.0))]);
+    let cmp = b.add(
+        "el_comparator",
+        "Cmp",
+        300.0,
+        150.0,
+        &[("hyst", n(0.2)), ("vos", n(0.02)), ("tpd", n(5e-6)), ("rout", n(20.0))],
+    );
     let rl = b.add("el_resistor", "Rl", 500.0, 150.0, &[("r", n(100e3))]);
     b.con(vdd, "n", g, "p");
     b.con(sig, "p", cmp, "inp");

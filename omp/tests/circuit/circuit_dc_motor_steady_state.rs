@@ -11,7 +11,15 @@ fn model(kind: StudyKind) -> Project {
         "M1",
         200.0,
         0.0,
-        &[("preset", ch("Custom")), ("ra", n(1.0)), ("la", n(1e-3)), ("k", n(0.1)), ("j", n(1e-3)), ("b", n(1e-4)), ("load", f(FnSpec::Const { v: 0.05 }))],
+        &[
+            ("preset", ch("Custom")),
+            ("ra", n(1.0)),
+            ("la", n(1e-3)),
+            ("k", n(0.1)),
+            ("j", n(1e-3)),
+            ("b", n(1e-4)),
+            ("load", f(FnSpec::Const { v: 0.05 })),
+        ],
     );
     let g = b.add("el_ground", "GND", 100.0, 100.0, &[]);
     b.con(v, "p", m, "p");

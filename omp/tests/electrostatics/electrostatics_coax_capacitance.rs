@@ -13,11 +13,31 @@ fn electrostatics_coax_capacitance() {
     let (a, b_, l, eps_r, v) = (1e-3f64, 3.5e-3f64, 2e-3f64, 2.25f64, 1.0f64);
     let eps = eps_r * 8.8541878128e-12;
     let mut bld = B::new("coaxial capacitor", "");
-    let bl = bld.add("fe_solid", "Dielectric", 300.0, 100.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(2e-4)), ("min_size", n(1e-4)), ("growth", n(1.3)), ("eps", n(eps))]);
-    let tangent = |name: &str, r: f64| fe::Area { name: name.into(), sel: vec![fe::Selector::Tangent { seed: [r, 0.0, 0.5 * l], angle: 40.0 }], surface_only: true };
+    let bl = bld.add(
+        "fe_solid",
+        "Dielectric",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(2e-4)),
+            ("min_size", n(1e-4)),
+            ("growth", n(1.3)),
+            ("eps", n(eps)),
+        ],
+    );
+    let tangent = |name: &str, r: f64| fe::Area {
+        name: name.into(),
+        sel: vec![fe::Selector::Tangent { seed: [r, 0.0, 0.5 * l], angle: 40.0 }],
+        surface_only: true,
+    };
     let part = FePart {
         dim: PartDim::Solid,
-        features: vec![union(Shape::Cylinder { a: [0.0; 3], b: [0.0, 0.0, l], r: b_ }), subtract(Shape::Cylinder { a: [0.0, 0.0, -l], b: [0.0, 0.0, 2.0 * l], r: a })],
+        features: vec![
+            union(Shape::Cylinder { a: [0.0; 3], b: [0.0, 0.0, l], r: b_ }),
+            subtract(Shape::Cylinder { a: [0.0, 0.0, -l], b: [0.0, 0.0, 2.0 * l], r: a }),
+        ],
         plane: Plane::default(),
         areas: vec![tangent("inner", a), tangent("outer", b_)],
     };

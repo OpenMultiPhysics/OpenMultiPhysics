@@ -38,8 +38,20 @@ fn check(r: &CaseResult, sign: f64) {
     assert_rel_close(flux[n - 1], sign * PHI_SP, 1e-3, "regulated flux");
     assert_rel_close(cur[n - 1], i_ss, 1e-3, "winding current Phi_sp R / N");
     for k in 0..n {
-        assert!((u[k] - cmd[k]).abs() < 1e-9 * (1.0 + u[k].abs()), "t = {}: controller output {} vs actuator command {}", t[k], u[k], cmd[k]);
-        assert!((cmd[k] - cur[k]).abs() < 1e-9 * (1.0 + cmd[k].abs()), "t = {}: actuator command {} vs winding current {}", t[k], cmd[k], cur[k]);
+        assert!(
+            (u[k] - cmd[k]).abs() < 1e-9 * (1.0 + u[k].abs()),
+            "t = {}: controller output {} vs actuator command {}",
+            t[k],
+            u[k],
+            cmd[k]
+        );
+        assert!(
+            (cmd[k] - cur[k]).abs() < 1e-9 * (1.0 + cmd[k].abs()),
+            "t = {}: actuator command {} vs winding current {}",
+            t[k],
+            cmd[k],
+            cur[k]
+        );
     }
     let dt = t[1] - t[0];
     let a = KI * (N / reluctance()) * dt;
@@ -49,7 +61,13 @@ fn check(r: &CaseResult, sign: f64) {
         disc[k] = disc[k - 1] + a * (sign * PHI_SP - disc[k - 2]);
     }
     for k in 0..n {
-        assert!((flux[k] - disc[k]).abs() < 1e-6 * PHI_SP, "t = {}: flux {} vs exact discrete loop {}", t[k], flux[k], disc[k]);
+        assert!(
+            (flux[k] - disc[k]).abs() < 1e-6 * PHI_SP,
+            "t = {}: flux {} vs exact discrete loop {}",
+            t[k],
+            flux[k],
+            disc[k]
+        );
         let want = sign * PHI_SP * (1.0 - (-(t[k] - dt).max(0.0) / tau).exp());
         assert!((flux[k] - want).abs() < 0.15 * PHI_SP, "t = {}: flux {} vs delayed exponential {want}", t[k], flux[k]);
     }

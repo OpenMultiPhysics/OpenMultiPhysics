@@ -10,7 +10,18 @@ use omp::model::ContactMethod;
 
 fn applied(method: ContactMethod, envelope: f64, margin: f64) -> (f64, f64) {
     let mut bld = B::new("vehicle collision", "");
-    let v = bld.add("vehicle_wheeled", "HMMWV", 300.0, 100.0, &[("model", ch("HMMWV (full)")), ("tire", ch("TMeasy")), ("init_pos", v3(0.0, 0.0, 0.7)), ("init_speed", n(5.0))]);
+    let v = bld.add(
+        "vehicle_wheeled",
+        "HMMWV",
+        300.0,
+        100.0,
+        &[
+            ("model", ch("HMMWV (full)")),
+            ("tire", ch("TMeasy")),
+            ("init_pos", v3(0.0, 0.0, 0.7)),
+            ("init_speed", n(5.0)),
+        ],
+    );
     let t = bld.add("vehicle_terrain", "Road", 100.0, 250.0, &[("type", ch("Flat rigid"))]);
     let d = bld.add("vehicle_driver", "Driver", 500.0, 250.0, &[]);
     bld.con(t, "vehicle", v, "systems");
@@ -27,6 +38,9 @@ fn applied(method: ContactMethod, envelope: f64, margin: f64) -> (f64, f64) {
 fn vehicle_probe_keeps_collision_envelope() {
     for method in [ContactMethod::Smc, ContactMethod::Nsc] {
         let (e, m) = applied(method, 0.004, 0.003);
-        assert!((e - 0.004).abs() < 1e-12 && (m - 0.003).abs() < 1e-12, "{method:?}: applied (envelope, margin) = ({e}, {m}), expected (0.004, 0.003)");
+        assert!(
+            (e - 0.004).abs() < 1e-12 && (m - 0.003).abs() < 1e-12,
+            "{method:?}: applied (envelope, margin) = ({e}, {m}), expected (0.004, 0.003)"
+        );
     }
 }

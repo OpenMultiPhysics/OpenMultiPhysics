@@ -22,7 +22,23 @@ const G: f64 = 9.81;
 
 fn weight_reaction(element: &str) -> CaseResult {
     let mut bld = B::new("self weight", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(element)), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(W)), ("wz", n(W)), ("E", n(2e11)), ("nu", n(0.0)), ("rho", n(RHO)), ("gravity", b(true))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(0.1)),
+            ("min_size", n(0.1)),
+            ("wy", n(W)),
+            ("wz", n(W)),
+            ("E", n(2e11)),
+            ("nu", n(0.0)),
+            ("rho", n(RHO)),
+            ("gravity", b(true)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [L, 0.0, 0.0]], vec![]));
     let root = bld.add("fixed_support", "Root", 100.0, 100.0, &[]);
     bld.con(root, "to", bm, "end A");
@@ -54,5 +70,9 @@ fn ancf_beam_support_reaction_carries_the_full_weight() {
     let weight = RHO * W * W * L * G;
     let r = weight_reaction("ANCF beam 3243");
     let fz = last(&r, "Root", "reaction Fz");
-    assert!(rel(fz, weight) < 0.01, "ANCF beam 3243: support force Fz = {fz:.4} N vs m·g = {weight:.4} N ({:.2} % off)", 100.0 * (fz / weight - 1.0));
+    assert!(
+        rel(fz, weight) < 0.01,
+        "ANCF beam 3243: support force Fz = {fz:.4} N vs m·g = {weight:.4} N ({:.2} % off)",
+        100.0 * (fz / weight - 1.0)
+    );
 }

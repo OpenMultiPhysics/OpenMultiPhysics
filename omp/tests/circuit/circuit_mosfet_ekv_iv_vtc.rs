@@ -58,17 +58,10 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     p.study.dc_sweep.steps = 9;
     let r = run(&p, 0);
 
-    let curve = r
-        .curves
-        .iter()
-        .find(|c| c.comp == "M1" && c.name == "Ids")
-        .expect("M1 Ids curve");
+    let curve = r.curves.iter().find(|c| c.comp == "M1" && c.name == "Ids").expect("M1 Ids curve");
     for (&vg_val, &id_sim) in curve.x.iter().zip(&curve.y) {
         let id_quad = 0.5 * k_n * (vg_val - vth0).powi(2) * (1.0 + lambda * 1.8);
-        assert!(
-            rel(id_sim, id_quad) < 0.01,
-            "Vgs={vg_val}: Ids={id_sim:.6e} A vs quadratic {id_quad:.6e} A"
-        );
+        assert!(rel(id_sim, id_quad) < 0.01, "Vgs={vg_val}: Ids={id_sim:.6e} A vs quadratic {id_quad:.6e} A");
     }
 
     // 2. Subthreshold slope S = dVgs / d(log10 Id) with non-zero body factor γ = 0.42
@@ -80,12 +73,7 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
         "Msub",
         100.0,
         50.0,
-        &[
-            ("preset", ch("Generic 180 nm NMOS")),
-            ("w", n(1e-6)),
-            ("l", n(1e-6)),
-            ("vth0", n(0.50)),
-        ],
+        &[("preset", ch("Generic 180 nm NMOS")), ("w", n(1e-6)), ("l", n(1e-6)), ("vth0", n(0.50))],
     );
     let gs = bs.add("el_ground", "GND", 100.0, 200.0, &[]);
     bs.con(vds_s, "p", ms, "d");
@@ -103,11 +91,7 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     ps.study.dc_sweep.steps = 5;
     let rs = run(&ps, 0);
 
-    let sub_c = rs
-        .curves
-        .iter()
-        .find(|c| c.comp == "Msub" && c.name == "Ids")
-        .expect("Msub Ids curve");
+    let sub_c = rs.curves.iter().find(|c| c.comp == "Msub" && c.name == "Ids").expect("Msub Ids curve");
     let s_meas = (sub_c.x[4] - sub_c.x[0]) / (sub_c.y[4].log10() - sub_c.y[0].log10());
     // Compute exact local slope factor n from EkvmosParams at midpoint Vgs = 0.15 V
     let mut ep = EkvmosParams::nmos_180nm();

@@ -30,9 +30,20 @@ fn sedan_steady_state_cornering_lateral_acceleration() {
         "Sedan",
         360.0,
         200.0,
-        &[("model", ch("Sedan")), ("tire", ch("TMeasy")), ("init_pos", v3(0.0, 0.0, 0.22)), ("init_speed", n(target_v))],
+        &[
+            ("model", ch("Sedan")),
+            ("tire", ch("TMeasy")),
+            ("init_pos", v3(0.0, 0.0, 0.22)),
+            ("init_speed", n(target_v)),
+        ],
     );
-    let t = bld.add("vehicle_terrain", "Road", 200.0, 380.0, &[("type", ch("Flat rigid")), ("length", n(200.0)), ("width", n(200.0))]);
+    let t = bld.add(
+        "vehicle_terrain",
+        "Road",
+        200.0,
+        380.0,
+        &[("type", ch("Flat rigid")), ("length", n(200.0)), ("width", n(200.0))],
+    );
     let d = bld.add(
         "vehicle_driver",
         "Driver",
@@ -85,7 +96,10 @@ fn sedan_steady_state_cornering_lateral_acceleration() {
     let fz_left = mean_of(&fz[0]) + mean_of(&fz[2]);
     let fz_right = mean_of(&fz[1]) + mean_of(&fz[3]);
     // left turn (+yaw_rate) transfers vertical load to the right (outer) wheels
-    assert!(fz_right > fz_left + 1500.0, "expected lateral weight transfer to outer wheels: R {fz_right} N vs L {fz_left} N");
+    assert!(
+        fz_right > fz_left + 1500.0,
+        "expected lateral weight transfer to outer wheels: R {fz_right} N vs L {fz_left} N"
+    );
 }
 
 #[test]

@@ -36,10 +36,10 @@ use omp::mag::materials::BhCurve;
 use omp::studies::drive_cycle::{DriveCycle, simulate_drive_cycle};
 use omp::studies::effmap::{EffMapSettings, MachineKind, MotorDrive, PmsmSpec, compute_map};
 use omp::topopt::{
-    CachedStatorMotorHarness, MagAdjointConfig, MagAdjointObjective, MotorHarnessOptions,
-    MotorTopOptSpec, ReluctivityInterpolation, TopOptMode, TopOptPhysics, TopOptSearchMethod,
-    TopOptStudyConfig, compute_wltc_rop_clusters, eval_nonlinear_mag_adjoint,
-    eval_wltc_rop_from_map, maxwell_stress_band_normals, run_topopt_study,
+    CachedStatorMotorHarness, MagAdjointConfig, MagAdjointObjective, MotorHarnessOptions, MotorTopOptSpec,
+    ReluctivityInterpolation, TopOptMode, TopOptPhysics, TopOptSearchMethod, TopOptStudyConfig,
+    compute_wltc_rop_clusters, eval_nonlinear_mag_adjoint, eval_wltc_rop_from_map, maxwell_stress_band_normals,
+    run_topopt_study,
 };
 
 #[test]
@@ -47,26 +47,16 @@ fn prius_and_ev150kw_magnet_mass_and_stage0_dfm() {
     // 1. ORNL 2010 Prius 8p/48s IPM exact closed-form magnet mass.
     let prius = MotorTopOptSpec::prius_2010_ipm();
     let th_prius = prius.baseline_theta();
-    let m_prius = prius
-        .magnet_mass_kg_for_theta(&th_prius)
-        .expect("Prius magnet mass");
+    let m_prius = prius.magnet_mass_kg_for_theta(&th_prius).expect("Prius magnet mass");
     let exact_prius = 16.0 * 0.0508 * 7500.0 * 0.01788 * 0.00716;
-    assert!(
-        (m_prius - exact_prius).abs() < 1e-9,
-        "Prius PM mass={m_prius:.9} kg vs exact={exact_prius:.9} kg"
-    );
+    assert!((m_prius - exact_prius).abs() < 1e-9, "Prius PM mass={m_prius:.9} kg vs exact={exact_prius:.9} kg");
 
     // 2. EV 150 kW hairpin IPM exact closed-form magnet mass + Stage 0 stamping DFM.
     let ev = MotorTopOptSpec::ev_150kw_hairpin_ipm();
     let th_ev = ev.baseline_theta();
-    let m_ev = ev
-        .magnet_mass_kg_for_theta(&th_ev)
-        .expect("EV 150kW magnet mass");
+    let m_ev = ev.magnet_mass_kg_for_theta(&th_ev).expect("EV 150kW magnet mass");
     let exact_ev = 16.0 * 0.1400 * 7500.0 * 0.0220 * 0.0065;
-    assert!(
-        (m_ev - exact_ev).abs() < 1e-9,
-        "EV 150kW PM mass={m_ev:.9} kg vs exact={exact_ev:.9} kg"
-    );
+    assert!((m_ev - exact_ev).abs() < 1e-9, "EV 150kW PM mass={m_ev:.9} kg vs exact={exact_ev:.9} kg");
 
     let fast_opts = MotorHarnessOptions {
         stator_mesh_size_m: 0.0042,
@@ -88,46 +78,25 @@ fn prius_and_ev150kw_magnet_mass_and_stage0_dfm() {
     let cancel = AtomicBool::new(false);
     let mut state: Box<dyn Any + Send> = Box::new(());
 
-    let s0_base = harness
-        .eval_stage(0, &th_ev, false, &mut state, &cancel)
-        .expect("Stage 0 baseline");
-    assert!(
-        s0_base.is_feasible(),
-        "EV 150 kW baseline should pass Stage 0 stamping DFM: {:?}",
-        s0_base.constraints
-    );
+    let s0_base = harness.eval_stage(0, &th_ev, false, &mut state, &cancel).expect("Stage 0 baseline");
+    assert!(s0_base.is_feasible(), "EV 150 kW baseline should pass Stage 0 stamping DFM: {:?}", s0_base.constraints);
     assert!(
         (s0_base.objectives["magnet_mass_kg"] - exact_ev).abs() < 1e-9,
         "Stage 0 magnet_mass_kg objective mismatch"
     );
     assert!(
-        s0_base
-            .snapshot
-            .as_ref()
-            .is_some_and(|sn| !sn.contours.is_empty()),
+        s0_base.snapshot.as_ref().is_some_and(|sn| !sn.contours.is_empty()),
         "Stage 0 must emit 2D lamination contours"
     );
 
     // Push outer barrier capsule radially outward to breach the outer bridge limit.
     let mut th_bad = th_ev.clone();
     th_bad[8] = 0.0080; // cap_out_dr_m_0
-    let s0_bad = harness
-        .eval_stage(0, &th_bad, false, &mut state, &cancel)
-        .expect("Stage 0 breached bridge");
-    assert!(
-        !s0_bad.is_feasible(),
-        "breached outer bridge candidate must fail Stage 0 DFM"
-    );
-    let bridge_c = s0_bad
-        .constraints
-        .iter()
-        .find(|c| c.name == "radial_bridge_m")
-        .expect("radial_bridge_m constraint missing");
-    assert!(
-        bridge_c.violation > 0.0,
-        "expected positive radial_bridge_m violation, got {:?}",
-        bridge_c
-    );
+    let s0_bad = harness.eval_stage(0, &th_bad, false, &mut state, &cancel).expect("Stage 0 breached bridge");
+    assert!(!s0_bad.is_feasible(), "breached outer bridge candidate must fail Stage 0 DFM");
+    let bridge_c =
+        s0_bad.constraints.iter().find(|c| c.name == "radial_bridge_m").expect("radial_bridge_m constraint missing");
+    assert!(bridge_c.violation > 0.0, "expected positive radial_bridge_m violation, got {:?}", bridge_c);
 }
 
 #[test]
@@ -136,39 +105,24 @@ fn wltc_rop_clusters_match_full_1800s_drive_cycle() {
     let pmsm = PmsmSpec {
         pole_pairs: spec.pole_pairs as f64,
         rs: 0.011,
-        machine: MachineKind::Linear {
-            ld: 0.18e-3,
-            lq: 0.52e-3,
-            psif: 0.082,
-        },
+        machine: MachineKind::Linear { ld: 0.18e-3, lq: 0.52e-3, psif: 0.082 },
         k_hyst: 0.045,
         k_eddy: 0.00018,
         t_coulomb: spec.t_coulomb,
         b_visc: spec.b_visc,
     };
     let drive = MotorDrive::new(pmsm, spec.limits.clone());
-    let eff_map = compute_map(
-        &drive,
-        &EffMapSettings {
-            speed_max_rpm: spec.speed_max_rpm,
-            n_speed: 37,
-            n_torque: 31,
-        },
-    )
-    .expect("EffMap computation");
+    let eff_map = compute_map(&drive, &EffMapSettings { speed_max_rpm: spec.speed_max_rpm, n_speed: 37, n_torque: 31 })
+        .expect("EffMap computation");
 
     let cycle = DriveCycle::wltp_class3();
     assert_eq!(cycle.time.len(), 1801, "WLTC Class 3b has 1801 1-Hz samples");
-    let full = simulate_drive_cycle(&cycle, &spec.vehicle, &eff_map)
-        .expect("full 1800-s WLTC simulation");
+    let full = simulate_drive_cycle(&cycle, &spec.vehicle, &eff_map).expect("full 1800-s WLTC simulation");
 
     let rops = compute_wltc_rop_clusters(&cycle, &spec.vehicle, 24);
     assert_eq!(rops.len(), 24);
     let weight_sum: f64 = rops.iter().map(|r| r.weight).sum();
-    assert!(
-        (weight_sum - 1.0).abs() < 1e-10,
-        "ROP weights must sum to 1.0, got {weight_sum:.12}"
-    );
+    assert!((weight_sum - 1.0).abs() < 1e-10, "ROP weights must sum to 1.0, got {weight_sum:.12}");
 
     let rop_eval = eval_wltc_rop_from_map(&rops, &eff_map);
     let full_eff_pct = 100.0 * full.mean_motor_efficiency;
@@ -229,13 +183,7 @@ fn nonlinear_mag_adjoint_matches_centered_fd() {
         }
     }
 
-    let mut mesh = Mesh {
-        nodes,
-        elems,
-        shape: ElemShape::Tri3,
-        elem_region,
-        ..Default::default()
-    };
+    let mut mesh = Mesh { nodes, elems, shape: ElemShape::Tri3, elem_region, ..Default::default() };
     mesh.finalize();
 
     let mut dirichlet = Vec::new();
@@ -257,22 +205,11 @@ fn nonlinear_mag_adjoint_matches_centered_fd() {
             }
         }
     }
-    let mst_normals = maxwell_stress_band_normals(
-        &mesh,
-        &[reg_air],
-        ([0.042, 0.012], [0.056, 0.048]),
-        [1.0, 0.0],
-        dx,
-    );
+    let mst_normals = maxwell_stress_band_normals(&mesh, &[reg_air], ([0.042, 0.012], [0.056, 0.048]), [1.0, 0.0], dx);
     assert!(!mst_normals.is_empty(), "Maxwell stress band must contain air elements");
 
-    let probes: Vec<usize> = design_mask
-        .iter()
-        .enumerate()
-        .filter_map(|(ei, &m)| m.then_some(ei))
-        .step_by(7)
-        .take(4)
-        .collect();
+    let probes: Vec<usize> =
+        design_mask.iter().enumerate().filter_map(|(ei, &m)| m.then_some(ei)).step_by(7).take(4).collect();
     assert!(!probes.is_empty());
 
     let h = 1e-6_f64;
@@ -280,18 +217,12 @@ fn nonlinear_mag_adjoint_matches_centered_fd() {
         (
             "FluxLinkage",
             ReluctivityInterpolation::Simp { penalty: 3.0 },
-            MagAdjointObjective::FluxLinkage {
-                coil_vec: coil_vec.clone(),
-                depth: 0.05,
-            },
+            MagAdjointObjective::FluxLinkage { coil_vec: coil_vec.clone(), depth: 0.05 },
         ),
         (
             "MagneticCoEnergy",
             ReluctivityInterpolation::Ramp { q: 4.0 },
-            MagAdjointObjective::MagneticCoEnergy {
-                regions: Some(vec![reg_air, reg_design]),
-                depth: 0.05,
-            },
+            MagAdjointObjective::MagneticCoEnergy { regions: Some(vec![reg_air, reg_design]), depth: 0.05 },
         ),
         (
             "MaxwellStressForce",
@@ -317,39 +248,21 @@ fn nonlinear_mag_adjoint_matches_centered_fd() {
         };
         let res = eval_nonlinear_mag_adjoint(&mesh, &rho_bar, Some(&design_mask), &cfg, &obj)
             .expect("nonlinear magnetostatic adjoint solve");
-        assert!(
-            res.relative_residual < 1e-10,
-            "{label} Newton residual {:.3e} >= 1e-10",
-            res.relative_residual
-        );
-        let max_b = res
-            .elem_b
-            .iter()
-            .map(|b| b[0].hypot(b[1]))
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_b > 1.1,
-            "{label}: expected iron saturation > 1.1 T, got {max_b:.3} T"
-        );
+        assert!(res.relative_residual < 1e-10, "{label} Newton residual {:.3e} >= 1e-10", res.relative_residual);
+        let max_b = res.elem_b.iter().map(|b| b[0].hypot(b[1])).fold(0.0_f64, f64::max);
+        assert!(max_b > 1.1, "{label}: expected iron saturation > 1.1 T, got {max_b:.3} T");
 
         for &ei in &probes {
             let mut rp = rho_bar.clone();
             let mut rm = rho_bar.clone();
             rp[ei] += h;
             rm[ei] -= h;
-            let jp = eval_nonlinear_mag_adjoint(&mesh, &rp, Some(&design_mask), &cfg, &obj)
-                .unwrap()
-                .objective;
-            let jm = eval_nonlinear_mag_adjoint(&mesh, &rm, Some(&design_mask), &cfg, &obj)
-                .unwrap()
-                .objective;
+            let jp = eval_nonlinear_mag_adjoint(&mesh, &rp, Some(&design_mask), &cfg, &obj).unwrap().objective;
+            let jm = eval_nonlinear_mag_adjoint(&mesh, &rm, Some(&design_mask), &cfg, &obj).unwrap().objective;
             let fd = (jp - jm) / (2.0 * h);
             let adj = res.d_obj_d_rho[ei];
             let rel = (adj - fd).abs() / fd.abs().max(adj.abs()).max(1e-10);
-            assert!(
-                rel < 1e-5,
-                "{label} adjoint FD mismatch at elem {ei}: adj={adj:.8e}, fd={fd:.8e}, rel={rel:.2e}"
-            );
+            assert!(rel < 1e-5, "{label} adjoint FD mismatch at elem {ei}: adj={adj:.8e}, fd={fd:.8e}, rel={rel:.2e}");
         }
     }
 }
@@ -403,8 +316,7 @@ fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
     };
 
     let cancel = AtomicBool::new(false);
-    let result = run_topopt_study(&harness, &study_cfg, &cancel, None)
-        .expect("cascaded IPM motor topopt study");
+    let result = run_topopt_study(&harness, &study_cfg, &cancel, None).expect("cascaded IPM motor topopt study");
 
     assert_eq!(result.stage_eval_counts.len(), 4);
     assert_eq!(result.stage_pass_counts.len(), 4);
@@ -414,38 +326,22 @@ fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
         result.total_evals,
         result.candidates.len()
     );
+    assert!(result.stage_eval_counts[0] >= 6, "Stage 0 must evaluate all candidates: {:?}", result.stage_eval_counts);
     assert!(
-        result.stage_eval_counts[0] >= 6,
-        "Stage 0 must evaluate all candidates: {:?}",
-        result.stage_eval_counts
-    );
-    assert!(
-        result.stage_eval_counts[1] >= 1
-            && result.stage_eval_counts[2] >= 1
-            && result.stage_eval_counts[3] >= 1,
+        result.stage_eval_counts[1] >= 1 && result.stage_eval_counts[2] >= 1 && result.stage_eval_counts[3] >= 1,
         "cascade must execute through Stage 0 -> 1 -> 2 -> 3: eval_counts={:?}, pass_counts={:?}",
         result.stage_eval_counts,
         result.stage_pass_counts
     );
-    assert!(
-        result.rebuild_success_count >= 1,
-        "expected lights-out SDF rebuilds to succeed"
-    );
+    assert!(result.rebuild_success_count >= 1, "expected lights-out SDF rebuilds to succeed");
 
-    let base = result
-        .baseline_candidate
-        .as_ref()
-        .expect("baseline candidate must be recorded");
+    let base = result.baseline_candidate.as_ref().expect("baseline candidate must be recorded");
     assert_eq!(
         base.highest_stage_reached, 3,
         "baseline candidate should complete Stage 3, reached stage {} (constraints={:?})",
         base.highest_stage_reached, base.constraints
     );
-    let base_wltc_eff = base
-        .metrics
-        .get("wltc_eff_pct")
-        .copied()
-        .expect("Stage 3 must emit wltc_eff_pct");
+    let base_wltc_eff = base.metrics.get("wltc_eff_pct").copied().expect("Stage 3 must emit wltc_eff_pct");
     assert!(
         (60.0..=99.5).contains(&base_wltc_eff),
         "baseline WLTC efficiency {base_wltc_eff:.2}% outside physical range [60, 99.5]%"
@@ -455,12 +351,6 @@ fn ipm_motor_bounded_cascaded_topopt_study_stage0_to_stage3() {
         "baseline objectives must be finite: {:?}",
         base.objectives
     );
-    assert!(
-        result.best_feasible_index.is_some(),
-        "study must record at least one feasible candidate"
-    );
-    assert!(
-        !result.pareto_indices.is_empty(),
-        "study must extract a non-empty feasible Pareto front"
-    );
+    assert!(result.best_feasible_index.is_some(), "study must record at least one feasible candidate");
+    assert!(!result.pareto_indices.is_empty(), "study must extract a non-empty feasible Pareto front");
 }

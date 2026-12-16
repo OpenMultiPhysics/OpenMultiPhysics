@@ -7,7 +7,8 @@ use omp::model::Project;
 #[test]
 fn zip_writer_and_reader_round_trip_stored_and_compressed_entries() {
     assert_eq!(zipio::crc32(b"123456789"), 0xCBF4_3926, "CRC-32 check value");
-    let big: Vec<u8> = (0..20_000u32).flat_map(|k| format!("line {} of a repetitive text\n", k % 7).into_bytes()).collect();
+    let big: Vec<u8> =
+        (0..20_000u32).flat_map(|k| format!("line {} of a repetitive text\n", k % 7).into_bytes()).collect();
     let bin: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
     let mut z = zipio::ZipWriter::new();
     z.add("modelDescription.xml", b"<a/>", 0o644).unwrap();
@@ -42,7 +43,12 @@ fn exported_fmu_has_the_standard_layout_and_resources_that_load_again() {
     let dummy = dir.join("libdummy.bin");
     std::fs::write(&dummy, b"not a real library").unwrap();
     for version in [FmiVersion::V2, FmiVersion::V3] {
-        let opts = FmuOptions { version, model_identifier: Some("rc plant".into()), binary: Some(dummy.clone()), ..Default::default() };
+        let opts = FmuOptions {
+            version,
+            model_identifier: Some("rc plant".into()),
+            binary: Some(dummy.clone()),
+            ..Default::default()
+        };
         let spec = FmuSpec::from_project(&project, &opts).unwrap();
         assert_eq!(spec.model_identifier, "rc_plant", "the identifier is made file-system friendly");
         let out = package_fmu(&project, &spec, &opts, Some(&dummy)).unwrap();
@@ -54,7 +60,13 @@ fn exported_fmu_has_the_standard_layout_and_resources_that_load_again() {
         let entries = zipio::read_zip(&out.bytes).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         let lib_entry = format!("binaries/{}/rc_plant.{}", platform_dir(version), omp::fmu_export::lib_ext());
-        for want in ["modelDescription.xml", lib_entry.as_str(), "resources/model.json", "resources/omp_fmu.json", "documentation/index.html"] {
+        for want in [
+            "modelDescription.xml",
+            lib_entry.as_str(),
+            "resources/model.json",
+            "resources/omp_fmu.json",
+            "documentation/index.html",
+        ] {
             assert!(names.contains(&want), "{version:?}: {want} missing from {names:?}");
         }
         assert_eq!(names[0], "modelDescription.xml", "the description comes first");
@@ -63,9 +75,11 @@ fn exported_fmu_has_the_standard_layout_and_resources_that_load_again() {
         let xml = String::from_utf8(get("modelDescription.xml")).unwrap();
         assert!(xml.contains(&format!("fmiVersion=\"{}\"", version.text())));
         assert!(xml.contains(&out.guid), "the GUID of the export is in the description");
-        let model: Project = serde_json::from_slice(&get("resources/model.json")).expect("resources/model.json is the model");
+        let model: Project =
+            serde_json::from_slice(&get("resources/model.json")).expect("resources/model.json is the model");
         assert_eq!(model.name, project.name);
-        let stored: FmuSpec = serde_json::from_slice(&get("resources/omp_fmu.json")).expect("resources/omp_fmu.json is the interface");
+        let stored: FmuSpec =
+            serde_json::from_slice(&get("resources/omp_fmu.json")).expect("resources/omp_fmu.json is the interface");
         assert_eq!(stored, spec);
         // the archive alone is enough to run the model
         let mut rt = runtime_from_fmu_bytes(&out.bytes).expect("runtime from the archive");

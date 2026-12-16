@@ -90,7 +90,8 @@ fn e7a_sweep_by_revolution_matches_pappus() {
     // section [1,2] x [0,0.5] revolved by 90 degrees about the y axis
     let prof = quad_grid(3, 2, 1.0, 2.0, 0.0, 0.5);
     let n = 8usize;
-    let m = sweep(&prof, &SweepPath::Revolve { point: [0.0; 3], axis: [0.0, 1.0, 0.0], angle_deg: 90.0 }, n, 1.0).unwrap();
+    let m =
+        sweep(&prof, &SweepPath::Revolve { point: [0.0; 3], axis: [0.0, 1.0, 0.0], angle_deg: 90.0 }, n, 1.0).unwrap();
     let dth = std::f64::consts::FRAC_PI_2 / n as f64;
     let straight = n as f64 * 0.5 * dth.sin() * 0.5 * (4.0 - 1.0);
     close(volume(&m), straight, 1e-12, "straight-sided cells");
@@ -104,7 +105,8 @@ fn e7a_sweep_by_revolution_matches_pappus() {
         close(q[1], p[1], 1e-12, "y");
     }
     // finer layers approach Pappus
-    let m2 = sweep(&prof, &SweepPath::Revolve { point: [0.0; 3], axis: [0.0, 1.0, 0.0], angle_deg: 90.0 }, 32, 1.0).unwrap();
+    let m2 =
+        sweep(&prof, &SweepPath::Revolve { point: [0.0; 3], axis: [0.0, 1.0, 0.0], angle_deg: 90.0 }, 32, 1.0).unwrap();
     assert!((volume(&m2) - pappus).abs() < (volume(&m) - pappus).abs());
 }
 

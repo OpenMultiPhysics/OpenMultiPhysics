@@ -19,7 +19,12 @@ fn drive(terrain: &[(&str, Value)]) -> Project {
         "HMMWV",
         360.0,
         200.0,
-        &[("model", ch("HMMWV (full)")), ("tire", ch("Rigid")), ("init_pos", v3(-5.0, 0.0, 0.50)), ("init_speed", n(1.0))],
+        &[
+            ("model", ch("HMMWV (full)")),
+            ("tire", ch("Rigid")),
+            ("init_pos", v3(-5.0, 0.0, 0.50)),
+            ("init_speed", n(1.0)),
+        ],
     );
     let t = bld.add("vehicle_terrain", "Soil", 200.0, 380.0, terrain);
     let d = bld.add("vehicle_driver", "Driver", 520.0, 380.0, &[("throttle", f(FnSpec::Const { v: 0.35 }))]);
@@ -41,9 +46,18 @@ fn vehicle_scm_sinkage() {
     // HMMWV rigid tire geometry (HMMWV_RigidTire.cpp) and Bekker-Wong parameters (n = 1.1, kc = 0)
     let (b_tire, d_tire, n_exp) = (0.254f64, 0.934f64, 1.1f64);
     let w_wheel = 2573.14 * 9.81 / 4.0;
-    let bekker_z = |kphi: f64| (3.0 * w_wheel / ((3.0 - n_exp) * b_tire * kphi * d_tire.sqrt())).powf(2.0 / (2.0 * n_exp + 1.0));
+    let bekker_z =
+        |kphi: f64| (3.0 * w_wheel / ((3.0 - n_exp) * b_tire * kphi * d_tire.sqrt())).powf(2.0 / (2.0 * n_exp + 1.0));
 
-    let soil = |kphi: f64| [("type", ch("SCM deformable soil")), ("length", n(20.0)), ("width", n(6.0)), ("resolution", n(0.08)), ("kphi", n(kphi))];
+    let soil = |kphi: f64| {
+        [
+            ("type", ch("SCM deformable soil")),
+            ("length", n(20.0)),
+            ("width", n(6.0)),
+            ("resolution", n(0.08)),
+            ("kphi", n(kphi)),
+        ]
+    };
     let mut mean = vec![];
     for kphi in [0.6e6, 3.0e6] {
         let r = run(&drive(&soil(kphi)), 0);
@@ -62,7 +76,10 @@ fn vehicle_scm_sinkage() {
     // Bekker-Wong K_phi power-law scaling: z2 / z1 = (kphi2 / kphi1)^(-1 / (n + 0.5))
     let ratio_bw = (3.0e6f64 / 0.6e6).powf(-1.0 / (n_exp + 0.5));
     let ratio_got = mean[1] / mean[0];
-    assert!(rel(ratio_got, ratio_bw) < 0.25, "K_phi sinkage ratio {ratio_got} vs Bekker-Wong {ratio_bw} (means {mean:?})");
+    assert!(
+        rel(ratio_got, ratio_bw) < 0.25,
+        "K_phi sinkage ratio {ratio_got} vs Bekker-Wong {ratio_bw} (means {mean:?})"
+    );
 
     // rigid terrain: no sinkage channels
     let r = run(&drive(&[("type", ch("Rigid box patch")), ("length", n(40.0)), ("width", n(10.0))]), 0);

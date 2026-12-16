@@ -11,7 +11,8 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -20,7 +21,9 @@ fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
 #[test]
 fn imu_gyroscope_loop_damps_the_spin_exponentially() {
     if omp::chrono::sensor_available() == 0 {
-        eprintln!("skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)");
+        eprintln!(
+            "skipped: Chrono was built without Chrono::Sensor (reconfigure Chrono with -DCH_ENABLE_MODULE_SENSOR=ON)"
+        );
         return;
     }
     let p = demo_id("sens_imu_gyro_damping_loop");
@@ -52,7 +55,11 @@ fn imu_gyroscope_loop_damps_the_spin_exponentially() {
     // the IMU gyroscope reads the same spin at its sample times; zero x / y rates and accelerations
     let (st, wz) = (channel(&r, "IMU", "sample time"), channel(&r, "IMU", "angular velocity z"));
     let (wx, wy) = (channel(&r, "IMU", "angular velocity x"), channel(&r, "IMU", "angular velocity y"));
-    let (ax, ay, az) = (channel(&r, "IMU", "acceleration x"), channel(&r, "IMU", "acceleration y"), channel(&r, "IMU", "acceleration z"));
+    let (ax, ay, az) = (
+        channel(&r, "IMU", "acceleration x"),
+        channel(&r, "IMU", "acceleration y"),
+        channel(&r, "IMU", "acceleration z"),
+    );
     let mut n_samples = 0;
     for i in 0..st.len() {
         if st[i] < 0.02 {
@@ -61,7 +68,13 @@ fn imu_gyroscope_loop_damps_the_spin_exponentially() {
         n_samples += 1;
         close(wz[i], w0 * (-st[i] / tau_c).exp(), 0.02 * w0, &format!("IMU wz at its sample time {}", st[i]));
         assert!(wx[i].abs() < 1e-3 && wy[i].abs() < 1e-3, "x / y rates {} {}", wx[i], wy[i]);
-        assert!(ax[i].abs() < 1e-3 && ay[i].abs() < 1e-3 && az[i].abs() < 1e-3, "accelerations {} {} {}", ax[i], ay[i], az[i]);
+        assert!(
+            ax[i].abs() < 1e-3 && ay[i].abs() < 1e-3 && az[i].abs() < 1e-3,
+            "accelerations {} {} {}",
+            ax[i],
+            ay[i],
+            az[i]
+        );
     }
     // Output interval is 0.01 s over 2.0 s (201 frames); skipping st < 0.02 s leaves 198 frames.
     let expected_min = (((t_end - 0.02) / p.study.out_dt) as usize).saturating_sub(8);
@@ -70,7 +83,11 @@ fn imu_gyroscope_loop_damps_the_spin_exponentially() {
     // monitor gains on the five other outputs stay at zero
     for (name, label) in [("AxMon", "ax"), ("AyMon", "ay"), ("AzMon", "az"), ("WxMon", "wx"), ("WyMon", "wy")] {
         let m = channel(&r, name, "out");
-        assert!(m.iter().all(|x| x.abs() < 1e-3), "monitor {label} not zero (max {})", m.iter().fold(0.0_f64, |a, b| a.max(b.abs())));
+        assert!(
+            m.iter().all(|x| x.abs() < 1e-3),
+            "monitor {label} not zero (max {})",
+            m.iter().fold(0.0_f64, |a, b| a.max(b.abs()))
+        );
     }
 
     // torque: starts at K w0 and the angular impulse removes the angular momentum

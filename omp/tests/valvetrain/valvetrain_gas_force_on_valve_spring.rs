@@ -40,15 +40,44 @@ fn model(dp: f64) -> (Project, f64) {
             ("angle0", n(300.0)),
         ],
     );
-    let lifter = b.add("vt_tappet", "Lifter", 200.0, 0.0, &[("mass", n(75.0)), ("k_in", n(5e5)), ("zeta", n(0.05)), ("lash", n(0.0)), ("return_force", n(0.0)), ("face", ch("Roller")), ("r_roller", n(11.0))]);
+    let lifter = b.add(
+        "vt_tappet",
+        "Lifter",
+        200.0,
+        0.0,
+        &[
+            ("mass", n(75.0)),
+            ("k_in", n(5e5)),
+            ("zeta", n(0.05)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+            ("face", ch("Roller")),
+            ("r_roller", n(11.0)),
+        ],
+    );
     let valve = b.add(
         "vt_valve",
         "Valve",
         400.0,
         0.0,
-        &[("mass", n(85.0)), ("diameter", n(36.0)), ("k_tip", n(5e5)), ("zeta", n(0.05)), ("tip_lash", n(0.1)), ("k_seat", n(5e5)), ("seat_zeta", n(0.4)), ("gas_force", f(FnSpec::Const { v: dp * area }))],
+        &[
+            ("mass", n(85.0)),
+            ("diameter", n(36.0)),
+            ("k_tip", n(5e5)),
+            ("zeta", n(0.05)),
+            ("tip_lash", n(0.1)),
+            ("k_seat", n(5e5)),
+            ("seat_zeta", n(0.4)),
+            ("gas_force", f(FnSpec::Const { v: dp * area })),
+        ],
     );
-    let spring = b.add("vt_spring", "Spring", 400.0, 200.0, &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(25.0)), ("mass", n(36.0))]);
+    let spring = b.add(
+        "vt_spring",
+        "Spring",
+        400.0,
+        200.0,
+        &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(25.0)), ("mass", n(36.0))],
+    );
     b.con(cam, "follower", lifter, "in");
     b.con(lifter, "out", valve, "in");
     b.con(spring, "valve", valve, "spring");
@@ -78,7 +107,11 @@ fn gas_force_loads_the_seat_and_opens_the_valve_on_the_spring() {
     let lift = channel(&r, "Valve", "lift");
     let x_end = lift[lift.len() - 1];
     assert!(rel(x_end, x_eq) < 2e-3, "equilibrium lift {x_end} mm vs (Δp·A − F_0)/k = {x_eq} mm");
-    assert!(rel(last(&r, "Spring", "force"), f_gas) < 2e-3, "spring force {} N vs gas force {f_gas} N", last(&r, "Spring", "force"));
+    assert!(
+        rel(last(&r, "Spring", "force"), f_gas) < 2e-3,
+        "spring force {} N vs gas force {f_gas} N",
+        last(&r, "Spring", "force")
+    );
     let (wn, zeta) = ((k / m).sqrt(), c / (2.0 * (k * m).sqrt()));
     let half_period = std::f64::consts::PI / (wn * (1.0 - zeta * zeta).sqrt());
     let mut cross = vec![];
@@ -90,5 +123,8 @@ fn gas_force_loads_the_seat_and_opens_the_valve_on_the_spring() {
     }
     assert!(cross.len() >= 6, "only {} crossings of the equilibrium lift", cross.len());
     let measured = (cross[5] - cross[0]) / 5.0;
-    assert!(rel(measured, half_period) < 0.01, "half period {measured} s vs π/ω_d = {half_period} s (ω_n = {wn} rad/s, ζ = {zeta})");
+    assert!(
+        rel(measured, half_period) < 0.01,
+        "half period {measured} s vs π/ω_d = {half_period} s (ω_n = {wn} rad/s, ζ = {zeta})"
+    );
 }

@@ -28,11 +28,16 @@ fn strength_limit_state_form_is_exact_and_ispud_has_zero_variance() {
     assert!((form.pf / norm_cdf(-beta_exact) - 1.0).abs() < 1e-3);
     let names = &r.var_names;
     let imp = |n: &str| form.importance[names.iter().position(|v| v == n).unwrap()];
-    assert!((imp("sigma_y") - 0.553).abs() < 5e-3 && (imp("f_tip") - 0.447).abs() < 5e-3, "importance {:?}", form.importance);
+    assert!(
+        (imp("sigma_y") - 0.553).abs() < 5e-3 && (imp("f_tip") - 0.447).abs() < 5e-3,
+        "importance {:?}",
+        form.importance
+    );
     assert!(imp("e_mod") < 1e-6 && imp("h_beam") < 1e-6);
 
     // line sampling along alpha: every line crosses the surface at the same distance for a linear limit state
-    let st = ReliabilitySettings { constraint: 0, method: ReliabilityMethod::Ispud, n_samples: 64, ..Default::default() };
+    let st =
+        ReliabilitySettings { constraint: 0, method: ReliabilityMethod::Ispud, n_samples: 64, ..Default::default() };
     let r = run_reliability_with_setup(&p, setup, &st, &cancel).expect("ISPUD");
     let s = r.sampling.as_ref().unwrap();
     assert!((s.pf / norm_cdf(-beta_exact) - 1.0).abs() < 1e-3, "ISPUD pf {} vs {}", s.pf, norm_cdf(-beta_exact));
@@ -50,7 +55,11 @@ fn deflection_limit_state_form_and_sorm_match_the_exact_tail() {
     assert!(form.converged, "{:?}", form.warnings);
     assert!((form.beta - 2.389).abs() < 5e-3, "FORM beta {}", form.beta);
     let imp = |n: &str| form.importance[r.var_names.iter().position(|v| v == n).unwrap()];
-    assert!((imp("h_beam") - 0.60).abs() < 0.03 && (imp("f_tip") - 0.34).abs() < 0.03 && (imp("e_mod") - 0.06).abs() < 0.02, "{:?}", form.importance);
+    assert!(
+        (imp("h_beam") - 0.60).abs() < 0.03 && (imp("f_tip") - 0.34).abs() < 0.03 && (imp("e_mod") - 0.06).abs() < 0.02,
+        "{:?}",
+        form.importance
+    );
     let sorm = r.sorm.as_ref().unwrap();
     let exact = 8.238e-3;
     assert!((sorm.pf_tvedt / exact - 1.0).abs() < 0.02, "Tvedt {} vs {exact}", sorm.pf_tvedt);

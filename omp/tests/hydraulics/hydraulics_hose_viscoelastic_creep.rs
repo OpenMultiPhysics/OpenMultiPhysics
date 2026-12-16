@@ -22,8 +22,10 @@ use omp::hyd::fluid::fluid;
 
 /// Period [s] from the zero crossings of `y − level` in `t0 < t ≤ t1` (linear interpolation, needs at least 3 crossings).
 fn period_about(t: &[f64], y: &[f64], level: f64, t0: f64, t1: f64) -> f64 {
-    let cross: Vec<f64> =
-        (0..t.len() - 1).filter(|&i| t[i] > t0 && t[i + 1] <= t1 && (y[i] - level) * (y[i + 1] - level) < 0.0).map(|i| t[i] + (t[i + 1] - t[i]) * (level - y[i]) / (y[i + 1] - y[i])).collect();
+    let cross: Vec<f64> = (0..t.len() - 1)
+        .filter(|&i| t[i] > t0 && t[i + 1] <= t1 && (y[i] - level) * (y[i + 1] - level) < 0.0)
+        .map(|i| t[i] + (t[i + 1] - t[i]) * (level - y[i]) / (y[i + 1] - y[i]))
+        .collect();
     assert!(cross.len() >= 3, "too few oscillations");
     2.0 * (cross[cross.len() - 1] - cross[0]) / (cross.len() - 1) as f64
 }

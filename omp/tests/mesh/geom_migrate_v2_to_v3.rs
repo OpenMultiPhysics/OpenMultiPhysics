@@ -20,11 +20,7 @@ use std::f64::consts::PI;
 
 fn assert_no_validation_errors(label: &str, p: &Project) {
     let issues = validate(p);
-    let errs: Vec<String> = issues
-        .iter()
-        .filter(|i| i.error)
-        .map(|i| i.text(p))
-        .collect();
+    let errs: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(p)).collect();
     assert!(errs.is_empty(), "{label}: unexpected validation errors: {errs:#?}");
 }
 
@@ -42,11 +38,7 @@ fn preview_bounds(verts: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
 
 #[test]
 fn geom_migrate_v0_structural_and_thermal() {
-    let study = Study {
-        kind: StudyKind::Transient,
-        gravity: [0.0; 3],
-        ..Study::default()
-    };
+    let study = Study { kind: StudyKind::Transient, gravity: [0.0; 3], ..Study::default() };
     let study_json = serde_json::to_value(&study).unwrap();
 
     // Format 0 fixture: solid, thermal_solid, beam (wired to fixed_support), cable (wired to fixed_support), plate
@@ -173,10 +165,7 @@ fn geom_migrate_v0_structural_and_thermal() {
     assert_eq!(FORMAT, 4);
 
     for retired in ["solid", "thermal_solid", "beam", "cable", "plate", "ac_cutout"] {
-        assert!(
-            p.components.iter().all(|c| c.kind != retired),
-            "retired component kind '{retired}' still present"
-        );
+        assert!(p.components.iter().all(|c| c.kind != retired), "retired component kind '{retired}' still present");
     }
 
     assert_eq!(p.comp(1).unwrap().kind, "fe_solid");
@@ -196,7 +185,9 @@ fn geom_migrate_v0_structural_and_thermal() {
     let has_conn = |cid: u32, iface: &str, peer_kind: &str| {
         p.connections.iter().any(|cn| {
             (cn.a.comp == cid && cn.a.interface == iface && p.comp(cn.b.comp).is_some_and(|x| x.kind == peer_kind))
-                || (cn.b.comp == cid && cn.b.interface == iface && p.comp(cn.a.comp).is_some_and(|x| x.kind == peer_kind))
+                || (cn.b.comp == cid
+                    && cn.b.interface == iface
+                    && p.comp(cn.a.comp).is_some_and(|x| x.kind == peer_kind))
         })
     };
     assert!(has_conn(1, "face x0", "fixed_support"));
@@ -212,15 +203,19 @@ fn geom_migrate_v0_structural_and_thermal() {
 
     // Assert actual migrated geometry coordinates, dimensions, and volumes
     let env = empty_env();
-    for (cid, exp_vol, exp_ctr) in [
-        (1u32, 1.0 * 0.1 * 0.1, [0.5, 0.05, 0.05]),
-        (2u32, 1.0 * 0.1 * 0.1, [0.5, 1.05, 0.05]),
-    ] {
+    for (cid, exp_vol, exp_ctr) in
+        [(1u32, 1.0 * 0.1 * 0.1, [0.5, 0.05, 0.05]), (2u32, 1.0 * 0.1 * 0.1, [0.5, 1.05, 0.05])]
+    {
         let aid = p.comp(cid).unwrap().geom.as_ref().unwrap().asset_id;
         let prev = eval_preview(p.geometry(aid).unwrap(), &env, None).unwrap();
         assert!(rel(prev.props.volume, exp_vol) < 0.05, "comp {cid} vol {} vs {exp_vol}", prev.props.volume);
         for k in 0..3 {
-            assert!((prev.props.centroid[k] - exp_ctr[k]).abs() < 0.01, "comp {cid} ctr[{k}] {} vs {}", prev.props.centroid[k], exp_ctr[k]);
+            assert!(
+                (prev.props.centroid[k] - exp_ctr[k]).abs() < 0.01,
+                "comp {cid} ctr[{k}] {} vs {}",
+                prev.props.centroid[k],
+                exp_ctr[k]
+            );
         }
     }
     let plate_aid = p.comp(7).unwrap().geom.as_ref().unwrap().asset_id;
@@ -254,31 +249,19 @@ fn geom_migrate_v0_structural_and_thermal() {
 
 #[test]
 fn geom_migrate_v2_fe_body_peri_nozzle() {
-    let study = Study {
-        kind: StudyKind::Transient,
-        gravity: [0.0; 3],
-        ..Study::default()
-    };
+    let study = Study { kind: StudyKind::Transient, gravity: [0.0; 3], ..Study::default() };
     let study_json = serde_json::to_value(&study).unwrap();
 
     let legacy_fe = FePart {
         dim: PartDim::Solid,
         features: vec![Feature {
             op: BoolOp::Union,
-            shape: Shape::Box {
-                center: [0.1, 0.1, 0.1],
-                size: [0.2, 0.2, 0.2],
-                rot: [0.0; 3],
-            },
+            shape: Shape::Box { center: [0.1, 0.1, 0.1], size: [0.2, 0.2, 0.2], rot: [0.0; 3] },
         }],
         plane: Plane::default(),
         areas: vec![Area {
             name: "face x0".into(),
-            sel: vec![Selector::Plane {
-                point: [0.0, 0.1, 0.1],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-4,
-            }],
+            sel: vec![Selector::Plane { point: [0.0, 0.1, 0.1], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
             surface_only: true,
         }],
     };
@@ -587,7 +570,11 @@ fn geom_migrate_v2_acoustics_cutout_and_wall() {
     let obs_prev = eval_preview(asset, &env, None).unwrap();
     let exp_v_obs = (7.0 / 6.0) * PI * 0.5f64.powi(3);
     let v_tol = if obs_prev.used_occt { 1e-4 } else { 0.06 };
-    assert!(rel(obs_prev.props.volume, exp_v_obs) < v_tol, "Sphere-cutout vol {} vs {exp_v_obs}", obs_prev.props.volume);
+    assert!(
+        rel(obs_prev.props.volume, exp_v_obs) < v_tol,
+        "Sphere-cutout vol {} vs {exp_v_obs}",
+        obs_prev.props.volume
+    );
 
     let wall_wired = p.connections.iter().any(|cn| {
         (cn.a.comp == 4 && cn.b.comp == 2 && cn.b.interface == "Surface")
@@ -598,11 +585,8 @@ fn geom_migrate_v2_acoustics_cutout_and_wall() {
     // Valid ac_wall face choice ("x max") must produce GeomSelector::Plane at x = 2.2 (NOT GeomSelector::All)
     let box_aid = p.comp(8).unwrap().geom.as_ref().unwrap().asset_id;
     let box_asset = p.geometry(box_aid).unwrap();
-    let xmax_iface = box_asset
-        .interfaces
-        .iter()
-        .find(|i| i.name == "x max")
-        .expect("BoxObs should have 'x max' interface");
+    let xmax_iface =
+        box_asset.interfaces.iter().find(|i| i.name == "x max").expect("BoxObs should have 'x max' interface");
     assert!(
         matches!(
             xmax_iface.selectors.as_slice(),
@@ -623,11 +607,7 @@ fn geom_migrate_v2_acoustics_cutout_and_wall() {
 
 #[test]
 fn geom_migrate_v2_missing_kinds_and_param_exprs() {
-    let study = Study {
-        kind: StudyKind::Transient,
-        gravity: [0.0, 0.0, -9.81],
-        ..Study::default()
-    };
+    let study = Study { kind: StudyKind::Transient, gravity: [0.0, 0.0, -9.81], ..Study::default() };
     let study_json = serde_json::to_value(&study).unwrap();
 
     // Includes floor, conveyor, particle_cloud, granular, cfd_domain, cfd_body, cfd_inlet, cfd_rotor,
@@ -815,7 +795,11 @@ fn geom_migrate_v2_missing_kinds_and_param_exprs() {
     let floor_prev = eval_preview(p.geometry(floor_aid).unwrap(), &env, None).unwrap();
     let exp_floor_v = 20.0 * 20.0 * 0.2; // (2 * S_fl)^2 * 0.2
     let f_tol = if floor_prev.used_occt { 1e-4 } else { 0.08 };
-    assert!(rel(floor_prev.props.volume, exp_floor_v) < f_tol, "Floor1 vol {} vs {exp_floor_v}", floor_prev.props.volume);
+    assert!(
+        rel(floor_prev.props.volume, exp_floor_v) < f_tol,
+        "Floor1 vol {} vs {exp_floor_v}",
+        floor_prev.props.volume
+    );
 
     let conv_aid = p.comp(2).unwrap().geom.as_ref().unwrap().asset_id;
     let conv_asset = p.geometry(conv_aid).unwrap();
@@ -846,7 +830,9 @@ fn geom_migrate_v2_missing_kinds_and_param_exprs() {
     let inlet_asset = p.geometry(inlet_aid).unwrap();
     assert_eq!(inlet_asset.dim, GeomDim::D2);
     match &inlet_asset.features[0].shape {
-        GeomOp::Circle { radius, .. } => assert!(matches!(radius, ParamNum::Expr(_)), "CfdIn diameter expression dropped"),
+        GeomOp::Circle { radius, .. } => {
+            assert!(matches!(radius, ParamNum::Expr(_)), "CfdIn diameter expression dropped")
+        }
         other => panic!("expected Circle, got {other:?}"),
     }
     let inlet_prev = eval_preview(inlet_asset, &env, None).unwrap();
@@ -877,20 +863,12 @@ fn geom_migrate_v2_subfile_read_and_import() {
         dim: PartDim::Solid,
         features: vec![Feature {
             op: BoolOp::Union,
-            shape: Shape::Box {
-                center: [0.15, 0.1, 0.05],
-                size: [0.3, 0.2, 0.1],
-                rot: [0.0; 3],
-            },
+            shape: Shape::Box { center: [0.15, 0.1, 0.05], size: [0.3, 0.2, 0.1], rot: [0.0; 3] },
         }],
         plane: Plane::default(),
         areas: vec![Area {
             name: "face x0".into(),
-            sel: vec![Selector::Plane {
-                point: [0.0, 0.1, 0.05],
-                normal: [1.0, 0.0, 0.0],
-                tol: 1e-4,
-            }],
+            sel: vec![Selector::Plane { point: [0.0, 0.1, 0.05], normal: [1.0, 0.0, 0.0], tol: 1e-4 }],
             surface_only: true,
         }],
     };

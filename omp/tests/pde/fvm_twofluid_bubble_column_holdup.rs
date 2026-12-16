@@ -16,15 +16,26 @@
 //! within 10⁻⁶ relative (steady phase mass conservation), slip within 10⁻⁶ of the terminal velocity.
 
 use omp::pde::fvm::linalg::SolverControl;
-use omp::pde::fvm::mesh::{graded, structured_2d, V3};
-use omp::pde::fvm::multiphase::{drift_flux_holdup, TfBc, TwoFluid, TwoFluidSettings};
+use omp::pde::fvm::mesh::{V3, graded, structured_2d};
+use omp::pde::fvm::multiphase::{TfBc, TwoFluid, TwoFluidSettings, drift_flux_holdup};
 
 #[test]
 fn fvm_twofluid_bubble_column_holdup() {
     let (h, w) = (1.0, 0.1);
     let e = 1e-9;
     let mesh = structured_2d(&graded(2, w, 1.0), &graded(40, h, 1.0), 0.1, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[1] < e { "inlet".into() } else if c[1] > h - e { "outlet".into() } else { "side".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[1] < e {
+                    "inlet".into()
+                } else if c[1] > h - e {
+                    "outlet".into()
+                } else {
+                    "side".into()
+                }
+            },
+            &[],
+        )
         .unwrap();
     let (jc, jd, a_in) = (0.1, 0.02, 0.1);
     let bc: Vec<TfBc> = mesh
@@ -36,7 +47,10 @@ fn fvm_twofluid_bubble_column_holdup() {
             _ => TfBc::Symmetry,
         })
         .collect();
-    let set = TwoFluidSettings { p_ctrl: SolverControl { tol: 1e-14, rel_tol: 0.0, max_iter: 5000 }, ..TwoFluidSettings::default() };
+    let set = TwoFluidSettings {
+        p_ctrl: SolverControl { tol: 1e-14, rel_tol: 0.0, max_iter: 5000 },
+        ..TwoFluidSettings::default()
+    };
     let ur = set.terminal_slip();
     let a_ex = drift_flux_holdup(jc, jd, ur);
     println!("terminal slip {ur:.6} m/s, drift-flux hold-up {a_ex:.8}");
@@ -47,7 +61,12 @@ fn fvm_twofluid_bubble_column_holdup() {
     for n in 0..4000 {
         sum_err = sum_err.max(s.step(dt).unwrap());
         if n % 1000 == 0 {
-            println!("t = {:.1} s: Courant {:.3}, mean α_d {:.6}", s.time, s.courant(dt), s.dispersed_volume() / s.mesh.volume());
+            println!(
+                "t = {:.1} s: Courant {:.3}, mean α_d {:.6}",
+                s.time,
+                s.courant(dt),
+                s.dispersed_volume() / s.mesh.volume()
+            );
         }
     }
     let nc = s.mesh.n_cells();
@@ -60,7 +79,9 @@ fn fvm_twofluid_bubble_column_holdup() {
     let area = w * 0.1;
     let (gin, gout) = (-s.patch_phase_flow(pin, 1), s.patch_phase_flow(pout, 1));
     let (lin, lout) = (-s.patch_phase_flow(pin, 0), s.patch_phase_flow(pout, 0));
-    println!("hold-up {hold:.10} (exact {a_ex:.10}), slip {slip:.8}, gas in/out {gin:.6e}/{gout:.6e}, liquid {lin:.6e}/{lout:.6e}, |Σα − 1| ≤ {sum_err:.1e}");
+    println!(
+        "hold-up {hold:.10} (exact {a_ex:.10}), slip {slip:.8}, gas in/out {gin:.6e}/{gout:.6e}, liquid {lin:.6e}/{lout:.6e}, |Σα − 1| ≤ {sum_err:.1e}"
+    );
     assert!((hold / a_ex - 1.0).abs() < 1e-6, "hold-up {hold} vs {a_ex}");
     assert!((slip - ur).abs() < 1e-6, "slip {slip} vs {ur}");
     assert!(sum_err < 1e-8);

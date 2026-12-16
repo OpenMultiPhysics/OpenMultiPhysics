@@ -19,7 +19,13 @@ fn model(kind: StudyKind, p_w: f64) -> Project {
     let mut b = B::new("radiating mass", "");
     let m = b.add("th_mass", "Plate", 0.0, 0.0, &[("c", n(1000.0)), ("T0", n(300.0))]);
     let q = b.add("th_heat_source", "Heater", 150.0, 0.0, &[("P", f(FnSpec::Const { v: p_w }))]);
-    let r = b.add("th_radiation", "Rad", 300.0, 0.0, &[("emissivity", n(1.0)), ("view", n(1.0)), ("area", n(1.0)), ("Tenv", f(FnSpec::Const { v: 300.0 }))]);
+    let r = b.add(
+        "th_radiation",
+        "Rad",
+        300.0,
+        0.0,
+        &[("emissivity", n(1.0)), ("view", n(1.0)), ("area", n(1.0)), ("Tenv", f(FnSpec::Const { v: 300.0 }))],
+    );
     b.con(q, "node", m, "node");
     b.con(r, "surface", m, "node");
     let mut p = b.p;
@@ -47,5 +53,9 @@ fn radiation_balance_above_the_old_clamp() {
 #[test]
 fn unreachable_temperature_is_an_error() {
     let r = run_case(&model(StudyKind::Static, SIGMA * 1.2e5f64.powi(4)), 0, &AtomicBool::new(false), &mut |_| {});
-    assert!(r.error.is_some(), "a 1.2e5 K steady state returned T = {:?} K without an error", r.data.first().and_then(|d| d.last()));
+    assert!(
+        r.error.is_some(),
+        "a 1.2e5 K steady state returned T = {:?} K without an error",
+        r.data.first().and_then(|d| d.last())
+    );
 }

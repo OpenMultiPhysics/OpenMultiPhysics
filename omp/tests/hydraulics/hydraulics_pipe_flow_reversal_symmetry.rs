@@ -29,10 +29,22 @@ struct Run {
 
 fn run_with(p_in: f64, p_out: f64) -> Run {
     let mut b = B::new("pipe and orifice between two reservoirs", "flow reversal");
-    let a = b.add("hyd_ambient", "Left", 0.0, 0.0, &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let a = b.add(
+        "hyd_ambient",
+        "Left",
+        0.0,
+        0.0,
+        &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
     let pipe = b.add("hyd_pipe", "Pipe", 200.0, 0.0, &[("len", n(5.0)), ("d", n(10.0)), ("rough", n(15.0))]);
     let ori = b.add("hyd_orifice", "Orifice", 400.0, 0.0, &[("d", n(6.0)), ("cd", n(0.65))]);
-    let c = b.add("hyd_ambient", "Right", 600.0, 0.0, &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_out })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let c = b.add(
+        "hyd_ambient",
+        "Right",
+        600.0,
+        0.0,
+        &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_out })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
     b.con(a, "node", pipe, "in");
     b.con(pipe, "out", ori, "in");
     b.con(ori, "out", c, "node");
@@ -59,9 +71,21 @@ fn reversing_the_pressure_difference_reverses_the_flow_with_the_same_magnitude()
     // 1. Symmetric single pipe: exact reversal symmetry to 1e-6 (identical mean pressure & inlet T)
     let pipe_only = |p_in: f64, p_out: f64| -> (f64, f64) {
         let mut b = B::new("single pipe reversal", "");
-        let a = b.add("hyd_ambient", "Left", 0.0, 0.0, &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+        let a = b.add(
+            "hyd_ambient",
+            "Left",
+            0.0,
+            0.0,
+            &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_in })), ("T", f(FnSpec::Const { v: 293.15 }))],
+        );
         let pipe = b.add("hyd_pipe", "Pipe", 200.0, 0.0, &[("len", n(5.0)), ("d", n(10.0)), ("rough", n(15.0))]);
-        let c = b.add("hyd_ambient", "Right", 400.0, 0.0, &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_out })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+        let c = b.add(
+            "hyd_ambient",
+            "Right",
+            400.0,
+            0.0,
+            &[("fluid", ch("Water")), ("p", f(FnSpec::Const { v: p_out })), ("T", f(FnSpec::Const { v: 293.15 }))],
+        );
         b.con(a, "node", pipe, "in");
         b.con(pipe, "out", c, "node");
         let s = &mut b.p.study;
@@ -85,14 +109,45 @@ fn reversing_the_pressure_difference_reverses_the_flow_with_the_same_magnitude()
     assert!(fwd.q > 1.0 && rev.q < -1.0, "flows {} / {} L/min", fwd.q, rev.q);
     assert!(rel(-rev.q, fwd.q) < 1e-4, "|Q| reversed {} vs forward {} L/min", -rev.q, fwd.q);
     // signed pressure drops flip, magnitudes agree within compressibility / viscous-heating shift
-    assert!(fwd.dp_pipe > 0.0 && rev.dp_pipe < 0.0 && fwd.dp_orifice > 0.0 && rev.dp_orifice < 0.0, "drops {} {} / {} {} Pa", fwd.dp_pipe, fwd.dp_orifice, rev.dp_pipe, rev.dp_orifice);
-    assert!(rel(-rev.dp_pipe, fwd.dp_pipe) < 2e-4 && rel(-rev.dp_orifice, fwd.dp_orifice) < 2e-4, "drop magnitudes {} {} vs {} {}", -rev.dp_pipe, -rev.dp_orifice, fwd.dp_pipe, fwd.dp_orifice);
+    assert!(
+        fwd.dp_pipe > 0.0 && rev.dp_pipe < 0.0 && fwd.dp_orifice > 0.0 && rev.dp_orifice < 0.0,
+        "drops {} {} / {} {} Pa",
+        fwd.dp_pipe,
+        fwd.dp_orifice,
+        rev.dp_pipe,
+        rev.dp_orifice
+    );
+    assert!(
+        rel(-rev.dp_pipe, fwd.dp_pipe) < 2e-4 && rel(-rev.dp_orifice, fwd.dp_orifice) < 2e-4,
+        "drop magnitudes {} {} vs {} {}",
+        -rev.dp_pipe,
+        -rev.dp_orifice,
+        fwd.dp_pipe,
+        fwd.dp_orifice
+    );
     // the two drops add up to the 1 bar difference of the reservoirs in both directions
-    assert!(rel(fwd.dp_pipe + fwd.dp_orifice, 1.0e5) < 1e-5 && rel(-(rev.dp_pipe + rev.dp_orifice), 1.0e5) < 1e-5, "sum of the drops {} / {} Pa", fwd.dp_pipe + fwd.dp_orifice, rev.dp_pipe + rev.dp_orifice);
+    assert!(
+        rel(fwd.dp_pipe + fwd.dp_orifice, 1.0e5) < 1e-5 && rel(-(rev.dp_pipe + rev.dp_orifice), 1.0e5) < 1e-5,
+        "sum of the drops {} / {} Pa",
+        fwd.dp_pipe + fwd.dp_orifice,
+        rev.dp_pipe + rev.dp_orifice
+    );
     // unsigned quantities agree within the physical property shift, temperature stays near supply
-    assert!(rel(rev.re, fwd.re) < 5e-4 && rel(rev.diss, fwd.diss) < 2e-4, "Re {} / {}, dissipation {} / {} W", fwd.re, rev.re, fwd.diss, rev.diss);
+    assert!(
+        rel(rev.re, fwd.re) < 5e-4 && rel(rev.diss, fwd.diss) < 2e-4,
+        "Re {} / {}, dissipation {} / {} W",
+        fwd.re,
+        rev.re,
+        fwd.diss,
+        rev.diss
+    );
     assert!(rel(rev.v.abs(), fwd.v.abs()) < 1e-4 && rev.v < 0.0 && fwd.v > 0.0, "velocity {} / {} m/s", fwd.v, rev.v);
-    assert!((fwd.t_out - 293.15).abs() < 0.05 && (rev.t_out - 293.15).abs() < 0.05, "outlet temperature {} / {} K", fwd.t_out, rev.t_out);
+    assert!(
+        (fwd.t_out - 293.15).abs() < 0.05 && (rev.t_out - 293.15).abs() < 0.05,
+        "outlet temperature {} / {} K",
+        fwd.t_out,
+        rev.t_out
+    );
 
     // anchor: series resistance with the turbulent Darcy factor (Haaland)
     let (d, l, rough) = (0.01_f64, 5.0_f64, 15.0e-6_f64);

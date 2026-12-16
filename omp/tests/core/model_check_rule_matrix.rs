@@ -54,7 +54,8 @@ fn plus(kind: &str, params: &[(&str, Value)]) -> Project {
 
 /// Attributes of an FE solid part with the Drucker-Prager plasticity of the ANCF brick, with `over` replacing defaults.
 fn dp(over: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
-    let mut v: Vec<(&'static str, Value)> = vec![("element", ch("Hexa ANCF 3813_9")), ("plasticity", ch("Drucker-Prager")), ("yield", n(1.0e5))];
+    let mut v: Vec<(&'static str, Value)> =
+        vec![("element", ch("Hexa ANCF 3813_9")), ("plasticity", ch("Drucker-Prager")), ("yield", n(1.0e5))];
     for (k, val) in over {
         v.retain(|(key, _)| key != k);
         v.push((*k, val.clone()));
@@ -102,13 +103,18 @@ fn rows() -> Vec<Row> {
                 b.p.connections.push(dup);
             })
         }),
-        r("domains differ", true, "only interfaces of the same domain connect (delete it, and use a bridging component such as shaft_body between a shaft and a 3D body)", || {
-            with(|b| {
-                let m = b.add("th_mass", "M", 200.0, 0.0, &[]);
-                let res = b.add("el_resistor", "R", 400.0, 0.0, &[]);
-                b.con(m, "node", res, "p");
-            })
-        }),
+        r(
+            "domains differ",
+            true,
+            "only interfaces of the same domain connect (delete it, and use a bridging component such as shaft_body between a shaft and a 3D body)",
+            || {
+                with(|b| {
+                    let m = b.add("th_mass", "M", 200.0, 0.0, &[]);
+                    let res = b.add("el_resistor", "R", 400.0, 0.0, &[]);
+                    b.con(m, "node", res, "p");
+                })
+            },
+        ),
         r("missing interface", true, "an interface does not exist on its component", || {
             with(|b| {
                 let m = b.add("th_mass", "M", 200.0, 0.0, &[]);
@@ -116,12 +122,24 @@ fn rows() -> Vec<Row> {
                 b.con(m, "nope", s, "node");
             })
         }),
-        r("unconnected boundary condition", true, "is not connected: boundary conditions act on the object they are wired to", || plus("force", &[])),
-        r("joint with both sides free", true, "both sides are unconnected (ground to ground): connect at least one side to a part", || plus("clearance_joint", &[])),
+        r(
+            "unconnected boundary condition",
+            true,
+            "is not connected: boundary conditions act on the object they are wired to",
+            || plus("force", &[]),
+        ),
+        r(
+            "joint with both sides free",
+            true,
+            "both sides are unconnected (ground to ground): connect at least one side to a part",
+            || plus("clearance_joint", &[]),
+        ),
         // ------------------------------------------------------------------------------------ Run Setup
         r("end time", true, "end time must be positive", || with(|b| b.p.study.t_end = 0.0)),
         r("time step", true, "(negative, zero and smaller values are not allowed)", || with(|b| b.p.study.dt = 0.0)),
-        r("output interval zero", true, "Run Setup: output interval must be at least", || with(|b| b.p.study.out_dt = 0.0)),
+        r("output interval zero", true, "Run Setup: output interval must be at least", || {
+            with(|b| b.p.study.out_dt = 0.0)
+        }),
         r("output interval below step", false, "output interval is smaller than the time step", || {
             with(|b| {
                 b.p.study.dt = 0.01;
@@ -135,7 +153,9 @@ fn rows() -> Vec<Row> {
                 b.p.study.out_dt = 0.8;
             })
         }),
-        r("negative per-physics step", true, "time step must be >= 0 (0 = use Study time step)", || with(|b| b.p.study.substeps.thermal_dt = -1.0)),
+        r("negative per-physics step", true, "time step must be >= 0 (0 = use Study time step)", || {
+            with(|b| b.p.study.substeps.thermal_dt = -1.0)
+        }),
         r("per-physics step beyond the end time", false, "exceeds End time", || {
             with(|b| {
                 b.p.study.t_end = 1.0;
@@ -203,19 +223,36 @@ fn rows() -> Vec<Row> {
                 b.p.study.static_continuation = StaticContinuation::ArcLength;
             })
         }),
-        r("checkpoint with a blank name", false, "the file name is blank, no checkpoint is written", || with(|b| b.p.study.save_checkpoint_file = " ".into())),
-        r("checkpoint with a foreign extension", false, "does not end in .omps, the extension of state checkpoints", || {
-            with(|b| b.p.study.save_checkpoint_file = std::env::temp_dir().join("omp_rule_matrix_state.txt").display().to_string())
+        r("checkpoint with a blank name", false, "the file name is blank, no checkpoint is written", || {
+            with(|b| b.p.study.save_checkpoint_file = " ".into())
         }),
+        r(
+            "checkpoint with a foreign extension",
+            false,
+            "does not end in .omps, the extension of state checkpoints",
+            || {
+                with(|b| {
+                    b.p.study.save_checkpoint_file =
+                        std::env::temp_dir().join("omp_rule_matrix_state.txt").display().to_string()
+                })
+            },
+        ),
         r("restart file missing", true, "does not exist (the run would fail to load it)", || {
-            with(|b| b.p.study.restart_file = std::env::temp_dir().join("omp_rule_matrix_missing.omps").display().to_string())
-        }),
-        r("periodic stop outside Transient", false, "periodic steady-state stop only acts in the Transient study", || {
             with(|b| {
-                b.p.study.kind = StudyKind::Modal;
-                b.p.study.auto_stop_periodic = true;
+                b.p.study.restart_file = std::env::temp_dir().join("omp_rule_matrix_missing.omps").display().to_string()
             })
         }),
+        r(
+            "periodic stop outside Transient",
+            false,
+            "periodic steady-state stop only acts in the Transient study",
+            || {
+                with(|b| {
+                    b.p.study.kind = StudyKind::Modal;
+                    b.p.study.auto_stop_periodic = true;
+                })
+            },
+        ),
         r("periodic stop without period", false, "the cycle period is not > 0: the stop stays off", || {
             with(|b| {
                 b.p.study.auto_stop_periodic = true;
@@ -270,12 +307,17 @@ fn rows() -> Vec<Row> {
             })
         }),
         // ------------------------------------------------------------------------------------ solver and contact
-        r("stiff contact with an iterative solver", true, "stiff (implicit) SMC contact adds contact stiffness/damping blocks (KRM)", || {
-            with(|b| {
-                b.p.study.stiff_contact = true;
-                b.p.study.solver = Some(LinearSolver::Apgd);
-            })
-        }),
+        r(
+            "stiff contact with an iterative solver",
+            true,
+            "stiff (implicit) SMC contact adds contact stiffness/damping blocks (KRM)",
+            || {
+                with(|b| {
+                    b.p.study.stiff_contact = true;
+                    b.p.study.solver = Some(LinearSolver::Apgd);
+                })
+            },
+        ),
         r("complementarity contact with a direct solver", true, "NSC contact is a complementarity problem", || {
             with(|b| {
                 b.add("floor", "Floor", 200.0, 0.0, &[]);
@@ -283,76 +325,171 @@ fn rows() -> Vec<Row> {
                 b.p.study.contact_method = ContactMethod::Nsc;
             })
         }),
-        r("feeder with smooth contact", true, "ChFeeder works with NSC contact only: select NSC in the Run Setup", || plus("feeder", &[])),
+        r(
+            "feeder with smooth contact",
+            true,
+            "ChFeeder works with NSC contact only: select NSC in the Run Setup",
+            || plus("feeder", &[]),
+        ),
         r("FE part with an iterative solver", true, "ChSolverBB / APGD / PSOR handle rigid systems only", || {
             with(|b| {
                 b.add("fe_shell", "X", 200.0, 0.0, &[]);
                 b.p.study.solver = Some(LinearSolver::BarzilaiBorwein);
             })
         }),
-        r("vehicle with SparseLU", true, "Chrono::Vehicle models contain redundant constraints: use the SparseQR solver", || {
-            with(|b| {
-                b.add("vehicle_wheeled", "X", 200.0, 0.0, &[]);
-                b.p.study.solver = Some(LinearSolver::SparseLU);
-            })
+        r(
+            "vehicle with SparseLU",
+            true,
+            "Chrono::Vehicle models contain redundant constraints: use the SparseQR solver",
+            || {
+                with(|b| {
+                    b.add("vehicle_wheeled", "X", 200.0, 0.0, &[]);
+                    b.p.study.solver = Some(LinearSolver::SparseLU);
+                })
+            },
+        ),
+        r("clutch with a direct solver", false, "direct solvers treat clutch / brake friction limits as rigid", || {
+            plus("clutch", &[])
         }),
-        r("clutch with a direct solver", false, "direct solvers treat clutch / brake friction limits as rigid", || plus("clutch", &[])),
-        r("clearance joint with a direct solver", true, "the clearance joint is a one-sided contact constraint", || plus("clearance_joint", &[])),
+        r(
+            "clearance joint with a direct solver",
+            true,
+            "the clearance joint is a one-sided contact constraint",
+            || plus("clearance_joint", &[]),
+        ),
         // ------------------------------------------------------------------------------------ component data
-        r("negative rolling friction", true, "must be ≥ 0 (a length in m; 0 switches it off)", || plus("floor", &[("rolling_friction", n(-1.0))])),
-        r("capsule radius", true, "radius must be positive", || plus("body", &[("mass_mode", ch("Point mass")), ("shape", ch("Capsule")), ("radius", n(0.0))])),
-        r("cone height", true, "Cone height must be positive", || plus("body", &[("mass_mode", ch("Point mass")), ("shape", ch("Cone")), ("height", n(0.0))])),
-        r("density mass mode without geometry", true, "requires a bound 3D Geometry Asset (or choose 'Point mass' / 'Given mass and inertia')", || {
-            with(|b| {
-                b.p.set(1, "mass_mode", ch("From density"));
-            })
+        r("negative rolling friction", true, "must be ≥ 0 (a length in m; 0 switches it off)", || {
+            plus("floor", &[("rolling_friction", n(-1.0))])
         }),
-        r("unsupported body in a static study", true, "is unconstrained: a static analysis needs every body to be supported", || with(|b| b.p.study.kind = StudyKind::Static)),
-        r("heightfield extents", true, "heightfield extents lx and ly must be positive", || plus("heightfield", &[("lx", n(0.0))])),
+        r("capsule radius", true, "radius must be positive", || {
+            plus("body", &[("mass_mode", ch("Point mass")), ("shape", ch("Capsule")), ("radius", n(0.0))])
+        }),
+        r("cone height", true, "Cone height must be positive", || {
+            plus("body", &[("mass_mode", ch("Point mass")), ("shape", ch("Cone")), ("height", n(0.0))])
+        }),
+        r(
+            "density mass mode without geometry",
+            true,
+            "requires a bound 3D Geometry Asset (or choose 'Point mass' / 'Given mass and inertia')",
+            || {
+                with(|b| {
+                    b.p.set(1, "mass_mode", ch("From density"));
+                })
+            },
+        ),
+        r(
+            "unsupported body in a static study",
+            true,
+            "is unconstrained: a static analysis needs every body to be supported",
+            || with(|b| b.p.study.kind = StudyKind::Static),
+        ),
+        r("heightfield extents", true, "heightfield extents lx and ly must be positive", || {
+            plus("heightfield", &[("lx", n(0.0))])
+        }),
         r("FE Poisson ratio", true, "Poisson ratio must be in [0, 0.5)", || plus("fe_solid", &[("nu", n(0.7))])),
         r("FE density", true, "'rho' must be positive", || plus("fe_solid", &[("rho", n(0.0))])),
-        r("contact on a thermal FE part", true, "contact needs a deforming part", || plus("fe_solid", &[("physics", ch("Thermal (multiphysics)")), ("contact", ch("Node cloud"))])),
-        r("segment contact on a shell", true, "segment contact is for beams and cables (FE Line Part)", || plus("fe_shell", &[("contact", ch("Segments (beams, cables)"))])),
-        r("housing wired to an FE part", true, "the housing interface must be wired to a rigid body, not to the FE part", || {
-            with(|b| {
-                let g = b.add("gearbox", "G", 200.0, 0.0, &[]);
-                let fe = b.add("fe_solid", "Part", 400.0, 0.0, &[]);
-                b.con(g, "housing", fe, "x");
-            })
+        r("contact on a thermal FE part", true, "contact needs a deforming part", || {
+            plus("fe_solid", &[("physics", ch("Thermal (multiphysics)")), ("contact", ch("Node cloud"))])
         }),
-        r("state-based peridynamic material with a critical stretch", false, "ignores the critical bond stretch: its bonds never break", || {
-            plus("peri_solid", &[("material", ch("Linear elastic state-based (ChMatterPeriLinearElastic)")), ("max_stretch", n(1.2))])
+        r("segment contact on a shell", true, "segment contact is for beams and cables (FE Line Part)", || {
+            plus("fe_shell", &[("contact", ch("Segments (beams, cables)"))])
         }),
+        r(
+            "housing wired to an FE part",
+            true,
+            "the housing interface must be wired to a rigid body, not to the FE part",
+            || {
+                with(|b| {
+                    let g = b.add("gearbox", "G", 200.0, 0.0, &[]);
+                    let fe = b.add("fe_solid", "Part", 400.0, 0.0, &[]);
+                    b.con(g, "housing", fe, "x");
+                })
+            },
+        ),
+        r(
+            "state-based peridynamic material with a critical stretch",
+            false,
+            "ignores the critical bond stretch: its bonds never break",
+            || {
+                plus(
+                    "peri_solid",
+                    &[
+                        ("material", ch("Linear elastic state-based (ChMatterPeriLinearElastic)")),
+                        ("max_stretch", n(1.2)),
+                    ],
+                )
+            },
+        ),
         r("body mass", true, "mass must be positive", || with(|b| b.p.set(1, "mass", n(0.0)))),
         r("capsule height", true, "Capsule height cannot be negative", || {
             plus("body", &[("mass_mode", ch("Point mass")), ("shape", ch("Capsule")), ("height", n(-1.0))])
         }),
-        r("body density", true, "density must be positive", || with(|b| {
-            b.p.set(1, "mass_mode", ch("From density"));
-            b.p.set(1, "density", n(0.0));
-        })),
-        r("heightfield CSV grid without a file", true, "heightfield preset 'CSV Grid' requires a CSV file path", || plus("heightfield", &[("preset", ch("CSV Grid"))])),
-        r("heightfield grid samples", true, "heightfield grid samples nx and ny must be at least 2", || plus("heightfield", &[("nx", i(1))])),
-        r("heightfield wavelength", true, "wavelength must be positive", || plus("heightfield", &[("preset", ch("Sinusoidal")), ("wavelength", n(0.0))])),
-        r("heightfield swept radius", true, "collision swept radius cannot be negative", || plus("heightfield", &[("swept_radius", n(-1.0))])),
-        r("movable heightfield mass", true, "movable heightfield mass must be positive", || plus("heightfield", &[("fixed", Value::Bool(false)), ("mass", n(0.0))])),
+        r("body density", true, "density must be positive", || {
+            with(|b| {
+                b.p.set(1, "mass_mode", ch("From density"));
+                b.p.set(1, "density", n(0.0));
+            })
+        }),
+        r(
+            "heightfield CSV grid without a file",
+            true,
+            "heightfield preset 'CSV Grid' requires a CSV file path",
+            || plus("heightfield", &[("preset", ch("CSV Grid"))]),
+        ),
+        r("heightfield grid samples", true, "heightfield grid samples nx and ny must be at least 2", || {
+            plus("heightfield", &[("nx", i(1))])
+        }),
+        r("heightfield wavelength", true, "wavelength must be positive", || {
+            plus("heightfield", &[("preset", ch("Sinusoidal")), ("wavelength", n(0.0))])
+        }),
+        r("heightfield swept radius", true, "collision swept radius cannot be negative", || {
+            plus("heightfield", &[("swept_radius", n(-1.0))])
+        }),
+        r("movable heightfield mass", true, "movable heightfield mass must be positive", || {
+            plus("heightfield", &[("fixed", Value::Bool(false)), ("mass", n(0.0))])
+        }),
         r("FE unknown element", true, "unknown element type", || plus("fe_solid", &[("element", ch("Nonsense"))])),
-        r("FE multiphysics part with segment contact", true, "multiphysics parts support surface or node-cloud contact", || {
-            plus("fe_solid", &[("physics", ch("Thermal (multiphysics)")), ("contact", ch("Segments (beams, cables)"))])
+        r(
+            "FE multiphysics part with segment contact",
+            true,
+            "multiphysics parts support surface or node-cloud contact",
+            || {
+                plus(
+                    "fe_solid",
+                    &[("physics", ch("Thermal (multiphysics)")), ("contact", ch("Segments (beams, cables)"))],
+                )
+            },
+        ),
+        r("FE reduced part with contact", true, "contact is not available on modally reduced parts", || {
+            plus("fe_solid", &[("contact", ch("Node cloud")), ("reduce", Value::Bool(true))])
         }),
-        r("FE reduced part with contact", true, "contact is not available on modally reduced parts", || plus("fe_solid", &[("contact", ch("Node cloud")), ("reduce", Value::Bool(true))])),
-        r("FE contact thickness", true, "sphere-swept thickness must be ≥ 0", || plus("fe_solid", &[("contact", ch("Node cloud")), ("contact_radius", n(-1.0))])),
-        r("plasticity without yield stress", true, "plasticity needs a positive yield stress (cohesion)", || plus("fe_solid", &dp(&[("yield", n(0.0))]))),
-        r("Drucker-Prager friction angle", true, "Drucker-Prager friction angle must be in [0°, 90°)", || plus("fe_solid", &dp(&[("friction_angle", n(95.0))]))),
-        r("Drucker-Prager compression match", true, "Drucker-Prager 'Compression' match needs tan(friction angle) < 3", || {
-            plus("fe_solid", &dp(&[("friction_angle", n(75.0)), ("dp_match", ch("Compression"))]))
+        r("FE contact thickness", true, "sphere-swept thickness must be ≥ 0", || {
+            plus("fe_solid", &[("contact", ch("Node cloud")), ("contact_radius", n(-1.0))])
         }),
-        r("Drucker-Prager dilatancy angle", true, "Drucker-Prager dilatancy angle must be in [0°, 90°)", || plus("fe_solid", &dp(&[("dilatancy", n(95.0))]))),
-        r("dilatancy above friction", false, "dilatancy angle larger than the friction angle", || plus("fe_solid", &dp(&[("friction_angle", n(20.0)), ("dilatancy", n(30.0))]))),
+        r("plasticity without yield stress", true, "plasticity needs a positive yield stress (cohesion)", || {
+            plus("fe_solid", &dp(&[("yield", n(0.0))]))
+        }),
+        r("Drucker-Prager friction angle", true, "Drucker-Prager friction angle must be in [0°, 90°)", || {
+            plus("fe_solid", &dp(&[("friction_angle", n(95.0))]))
+        }),
+        r(
+            "Drucker-Prager compression match",
+            true,
+            "Drucker-Prager 'Compression' match needs tan(friction angle) < 3",
+            || plus("fe_solid", &dp(&[("friction_angle", n(75.0)), ("dp_match", ch("Compression"))])),
+        ),
+        r("Drucker-Prager dilatancy angle", true, "Drucker-Prager dilatancy angle must be in [0°, 90°)", || {
+            plus("fe_solid", &dp(&[("dilatancy", n(95.0))]))
+        }),
+        r("dilatancy above friction", false, "dilatancy angle larger than the friction angle", || {
+            plus("fe_solid", &dp(&[("friction_angle", n(20.0)), ("dilatancy", n(30.0))]))
+        }),
         r("cap without friction angle", true, "Drucker-Prager cap needs a friction angle above 0°", || {
             plus("fe_solid", &dp(&[("plasticity", ch("Drucker-Prager cap")), ("friction_angle", n(0.0))]))
         }),
-        r("cap ratio", true, "cap ratio β must be ≥ 0", || plus("fe_solid", &dp(&[("plasticity", ch("Drucker-Prager cap")), ("cap_beta", n(-1.0))]))),
+        r("cap ratio", true, "cap ratio β must be ≥ 0", || {
+            plus("fe_solid", &dp(&[("plasticity", ch("Drucker-Prager cap")), ("cap_beta", n(-1.0))]))
+        }),
         // ------------------------------------------------------------------------------------ vehicles
         r("terrain without a vehicle", true, "is not connected to a vehicle", || plus("vehicle_driver", &[])),
         r("custom vehicle without systems", true, "component on its systems interface", || plus("vehicle_custom", &[])),
@@ -365,55 +502,100 @@ fn rows() -> Vec<Row> {
                 b.con(t2, "vehicle", v, "systems");
             })
         }),
-        r("driver on two vehicles", true, "is connected to more than one vehicle: use a separate component per vehicle", || {
-            with(|b| {
-                let v1 = b.add("vehicle_wheeled", "V1", 200.0, 0.0, &[]);
-                let v2 = b.add("vehicle_wheeled", "V2", 200.0, 200.0, &[]);
-                let d = b.add("vehicle_driver", "D", 400.0, 0.0, &[]);
-                b.con(d, "vehicle", v1, "systems");
-                b.con(d, "vehicle", v2, "systems");
-            })
+        r(
+            "driver on two vehicles",
+            true,
+            "is connected to more than one vehicle: use a separate component per vehicle",
+            || {
+                with(|b| {
+                    let v1 = b.add("vehicle_wheeled", "V1", 200.0, 0.0, &[]);
+                    let v2 = b.add("vehicle_wheeled", "V2", 200.0, 200.0, &[]);
+                    let d = b.add("vehicle_driver", "D", 400.0, 0.0, &[]);
+                    b.con(d, "vehicle", v1, "systems");
+                    b.con(d, "vehicle", v2, "systems");
+                })
+            },
+        ),
+        r(
+            "deformable tires with the linearized integrator",
+            false,
+            "deformable (FEA) tires lose their wheel spin with the linearized Euler integrator",
+            || plus("vehicle_wheeled", &[("tire", ch("ANCF shell"))]),
+        ),
+        r("deformable tires with a long step", false, "deformable (FEA) tires: use dt ≤ 5e-4 s", || {
+            plus("vehicle_wheeled", &[("tire", ch("ANCF shell"))])
         }),
-        r("deformable tires with the linearized integrator", false, "deformable (FEA) tires lose their wheel spin with the linearized Euler integrator", || plus("vehicle_wheeled", &[("tire", ch("ANCF shell"))])),
-        r("deformable tires with a long step", false, "deformable (FEA) tires: use dt ≤ 5e-4 s", || plus("vehicle_wheeled", &[("tire", ch("ANCF shell"))])),
-        r("tracked vehicle with a direct solver", false, "tracked vehicles: use the Barzilai-Borwein solver (Run Setup)", || plus("vehicle_tracked", &[])),
-        r("tracked vehicle with a long step", false, "tracked vehicle with SMC contact needs dt ≤ 5e-4 s", || plus("vehicle_tracked", &[])),
-        r("vehicle with complementarity contact", false, "Chrono::Vehicle models are tuned for SMC contact in this application", || {
-            with(|b| {
-                b.add("vehicle_wheeled", "X", 200.0, 0.0, &[]);
-                b.p.study.contact_method = ContactMethod::Nsc;
-                b.p.study.solver = Some(LinearSolver::Psor);
-            })
+        r(
+            "tracked vehicle with a direct solver",
+            false,
+            "tracked vehicles: use the Barzilai-Borwein solver (Run Setup)",
+            || plus("vehicle_tracked", &[]),
+        ),
+        r("tracked vehicle with a long step", false, "tracked vehicle with SMC contact needs dt ≤ 5e-4 s", || {
+            plus("vehicle_tracked", &[])
         }),
+        r(
+            "vehicle with complementarity contact",
+            false,
+            "Chrono::Vehicle models are tuned for SMC contact in this application",
+            || {
+                with(|b| {
+                    b.add("vehicle_wheeled", "X", 200.0, 0.0, &[]);
+                    b.p.study.contact_method = ContactMethod::Nsc;
+                    b.p.study.solver = Some(LinearSolver::Psor);
+                })
+            },
+        ),
         // ------------------------------------------------------------------------------------ acoustics
-        r("acoustic speed of sound", true, "acoustic speed of sound c must be > 0", || plus("ac_domain", &[("c", n(0.0))])),
-        r("acoustic density", true, "acoustic fluid density rho must be > 0", || plus("ac_domain", &[("rho", n(-1.0))])),
+        r("acoustic speed of sound", true, "acoustic speed of sound c must be > 0", || {
+            plus("ac_domain", &[("c", n(0.0))])
+        }),
+        r("acoustic density", true, "acoustic fluid density rho must be > 0", || {
+            plus("ac_domain", &[("rho", n(-1.0))])
+        }),
         r("acoustic wall without a domain", true, "is not wired to an Acoustic Fluid Domain", || plus("ac_wall", &[])),
-        r("acoustic model without a domain", true, "wire the model interface to an Acoustic Fluid Domain", || plus("wbm_acoustics", &[("mode", ch("Acoustic model built on the map"))])),
+        r("acoustic model without a domain", true, "wire the model interface to an Acoustic Fluid Domain", || {
+            plus("wbm_acoustics", &[("mode", ch("Acoustic model built on the map"))])
+        }),
         // ------------------------------------------------------------------------------------ frequency domain
-        r("frequency range invalid", true, "frequency-domain study: the frequency range must satisfy 0 < f_min ≤ f_max: set a positive start frequency f_min with f_min ≤ f_max in Run Setup", || {
-            with(|b| {
-                b.p.study.kind = StudyKind::Frequency;
-                b.p.study.f_min = 0.0;
-                b.p.study.f_max = 100.0;
-            })
-        }),
-        r("frequency points zero", true, "frequency-domain study: number of frequency points must be ≥ 1: set 'Number of frequencies' to at least 1 in Run Setup", || {
-            with(|b| {
-                b.p.study.kind = StudyKind::Frequency;
-                b.p.study.f_min = 1.0;
-                b.p.study.f_max = 100.0;
-                b.p.study.n_freq = 0;
-            })
-        }),
-        r("frequency limits equal", false, "all points evaluate the same frequency): set f_max > f_min for a sweep, or set 'Number of frequencies' to 1", || {
-            with(|b| {
-                b.p.study.kind = StudyKind::Frequency;
-                b.p.study.f_min = 10.0;
-                b.p.study.f_max = 10.0;
-                b.p.study.n_freq = 5;
-            })
-        }),
+        r(
+            "frequency range invalid",
+            true,
+            "frequency-domain study: the frequency range must satisfy 0 < f_min ≤ f_max: set a positive start frequency f_min with f_min ≤ f_max in Run Setup",
+            || {
+                with(|b| {
+                    b.p.study.kind = StudyKind::Frequency;
+                    b.p.study.f_min = 0.0;
+                    b.p.study.f_max = 100.0;
+                })
+            },
+        ),
+        r(
+            "frequency points zero",
+            true,
+            "frequency-domain study: number of frequency points must be ≥ 1: set 'Number of frequencies' to at least 1 in Run Setup",
+            || {
+                with(|b| {
+                    b.p.study.kind = StudyKind::Frequency;
+                    b.p.study.f_min = 1.0;
+                    b.p.study.f_max = 100.0;
+                    b.p.study.n_freq = 0;
+                })
+            },
+        ),
+        r(
+            "frequency limits equal",
+            false,
+            "all points evaluate the same frequency): set f_max > f_min for a sweep, or set 'Number of frequencies' to 1",
+            || {
+                with(|b| {
+                    b.p.study.kind = StudyKind::Frequency;
+                    b.p.study.f_min = 10.0;
+                    b.p.study.f_max = 10.0;
+                    b.p.study.n_freq = 5;
+                })
+            },
+        ),
         // ------------------------------------------------------------------------------------ optimization and Monte Carlo
         r("optimization without variables", true, "optimization: at least one design variable is required", || {
             with(|b| b.p.opt = Some(omp::opt::schema::OptSetup::default()))
@@ -421,23 +603,50 @@ fn rows() -> Vec<Row> {
         r("optimization without objectives", true, "optimization: at least one objective is required", || {
             with(|b| b.p.opt = Some(omp::opt::schema::OptSetup::default()))
         }),
-        r("optimization unused design variable", false, "is not referenced in any component attribute, geometry expression, or KPI expression (varying it will have no effect)", || {
-            with(|b| {
-                use omp::opt::schema::{DesignVar, Objective, OptGoal, OptSetup, VarKind};
-                b.p.opt = Some(OptSetup {
-                    vars: vec![DesignVar { param: "unused_p".into(), kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false }, unit: String::new(), initial: None }],
-                    objectives: vec![Objective { name: "J".into(), expr: "final(\"A.position x\")".into(), goal: OptGoal::Minimize, weight: 1.0, unit: String::new() }],
-                    constraints: vec![],
-                    settings: Default::default(),
-                });
-            })
-        }),
+        r(
+            "optimization unused design variable",
+            false,
+            "is not referenced in any component attribute, geometry expression, or KPI expression (varying it will have no effect)",
+            || {
+                with(|b| {
+                    use omp::opt::schema::{DesignVar, Objective, OptGoal, OptSetup, VarKind};
+                    b.p.opt = Some(OptSetup {
+                        vars: vec![DesignVar {
+                            param: "unused_p".into(),
+                            kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false },
+                            unit: String::new(),
+                            initial: None,
+                        }],
+                        objectives: vec![Objective {
+                            name: "J".into(),
+                            expr: "final(\"A.position x\")".into(),
+                            goal: OptGoal::Minimize,
+                            weight: 1.0,
+                            unit: String::new(),
+                        }],
+                        constraints: vec![],
+                        settings: Default::default(),
+                    });
+                })
+            },
+        ),
         r("optimization objective unknown component", true, ": references unknown component", || {
             with(|b| {
                 use omp::opt::schema::{DesignVar, Objective, OptGoal, OptSetup, VarKind};
                 b.p.opt = Some(OptSetup {
-                    vars: vec![DesignVar { param: "p".into(), kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false }, unit: String::new(), initial: None }],
-                    objectives: vec![Objective { name: "J".into(), expr: "final(\"MissingComp.position x\")".into(), goal: OptGoal::Minimize, weight: 1.0, unit: String::new() }],
+                    vars: vec![DesignVar {
+                        param: "p".into(),
+                        kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false },
+                        unit: String::new(),
+                        initial: None,
+                    }],
+                    objectives: vec![Objective {
+                        name: "J".into(),
+                        expr: "final(\"MissingComp.position x\")".into(),
+                        goal: OptGoal::Minimize,
+                        weight: 1.0,
+                        unit: String::new(),
+                    }],
                     constraints: vec![],
                     settings: Default::default(),
                 });
@@ -447,47 +656,110 @@ fn rows() -> Vec<Row> {
             with(|b| {
                 use omp::opt::schema::{CmpOp, Constraint, DesignVar, Objective, OptGoal, OptSetup, VarKind};
                 b.p.opt = Some(OptSetup {
-                    vars: vec![DesignVar { param: "p".into(), kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false }, unit: String::new(), initial: None }],
-                    objectives: vec![Objective { name: "J".into(), expr: "final(\"A.position x\")".into(), goal: OptGoal::Minimize, weight: 1.0, unit: String::new() }],
-                    constraints: vec![Constraint { name: "G".into(), expr: "max(\"MissingComp.position x\")".into(), op: CmpOp::Le, limit: 1.0, tol: 0.0 }],
+                    vars: vec![DesignVar {
+                        param: "p".into(),
+                        kind: VarKind::Continuous { lo: 1.0, hi: 2.0, log_scale: false },
+                        unit: String::new(),
+                        initial: None,
+                    }],
+                    objectives: vec![Objective {
+                        name: "J".into(),
+                        expr: "final(\"A.position x\")".into(),
+                        goal: OptGoal::Minimize,
+                        weight: 1.0,
+                        unit: String::new(),
+                    }],
+                    constraints: vec![Constraint {
+                        name: "G".into(),
+                        expr: "max(\"MissingComp.position x\")".into(),
+                        op: CmpOp::Le,
+                        limit: 1.0,
+                        tol: 0.0,
+                    }],
                     settings: Default::default(),
                 });
             })
         }),
-        r("Monte Carlo without outputs", true, "Monte Carlo: at least one output KPI or constraint is required", || {
-            with(|b| b.p.mc = Some(omp::opt::schema::McSetup::default()))
-        }),
-        r("Monte Carlo unused uncertain variable", false, "is not referenced in any component attribute, geometry expression, or KPI expression (varying it will have no effect)", || {
-            with(|b| {
-                use omp::opt::schema::{Distribution, McOutputSpec, McSetup, UncertainVar};
-                b.p.mc = Some(McSetup {
-                    vars: vec![UncertainVar { param: "unused_u".into(), unit: String::new(), dist: Distribution::Uniform { lo: 1.0, hi: 2.0 } }],
-                    outputs: vec![McOutputSpec { name: "Y".into(), expr: "final(\"A.position x\")".into(), unit: String::new(), lsl: None, usl: None }],
-                    ..Default::default()
-                });
-            })
-        }),
+        r(
+            "Monte Carlo without outputs",
+            true,
+            "Monte Carlo: at least one output KPI or constraint is required",
+            || with(|b| b.p.mc = Some(omp::opt::schema::McSetup::default())),
+        ),
+        r(
+            "Monte Carlo unused uncertain variable",
+            false,
+            "is not referenced in any component attribute, geometry expression, or KPI expression (varying it will have no effect)",
+            || {
+                with(|b| {
+                    use omp::opt::schema::{Distribution, McOutputSpec, McSetup, UncertainVar};
+                    b.p.mc = Some(McSetup {
+                        vars: vec![UncertainVar {
+                            param: "unused_u".into(),
+                            unit: String::new(),
+                            dist: Distribution::Uniform { lo: 1.0, hi: 2.0 },
+                        }],
+                        outputs: vec![McOutputSpec {
+                            name: "Y".into(),
+                            expr: "final(\"A.position x\")".into(),
+                            unit: String::new(),
+                            lsl: None,
+                            usl: None,
+                        }],
+                        ..Default::default()
+                    });
+                })
+            },
+        ),
         r("Monte Carlo output unknown component", true, ": references unknown component", || {
             with(|b| {
                 use omp::opt::schema::{Distribution, McOutputSpec, McSetup, UncertainVar};
                 b.p.mc = Some(McSetup {
-                    vars: vec![UncertainVar { param: "u".into(), unit: String::new(), dist: Distribution::Uniform { lo: 1.0, hi: 2.0 } }],
-                    outputs: vec![McOutputSpec { name: "Y".into(), expr: "final(\"MissingComp.position x\")".into(), unit: String::new(), lsl: None, usl: None }],
+                    vars: vec![UncertainVar {
+                        param: "u".into(),
+                        unit: String::new(),
+                        dist: Distribution::Uniform { lo: 1.0, hi: 2.0 },
+                    }],
+                    outputs: vec![McOutputSpec {
+                        name: "Y".into(),
+                        expr: "final(\"MissingComp.position x\")".into(),
+                        unit: String::new(),
+                        lsl: None,
+                        usl: None,
+                    }],
                     ..Default::default()
                 });
             })
         }),
-        r("Monte Carlo tracked channel unknown component", false, "(update or remove it from tracked_channels)", || {
-            with(|b| {
-                use omp::opt::schema::{Distribution, McOutputSpec, McSettings, McSetup, UncertainVar};
-                b.p.mc = Some(McSetup {
-                    vars: vec![UncertainVar { param: "u".into(), unit: String::new(), dist: Distribution::Uniform { lo: 1.0, hi: 2.0 } }],
-                    outputs: vec![McOutputSpec { name: "Y".into(), expr: "final(\"A.position x\")".into(), unit: String::new(), lsl: None, usl: None }],
-                    settings: McSettings { tracked_channels: vec!["MissingComp.position x".into()], ..Default::default() },
-                    ..Default::default()
-                });
-            })
-        }),
+        r(
+            "Monte Carlo tracked channel unknown component",
+            false,
+            "(update or remove it from tracked_channels)",
+            || {
+                with(|b| {
+                    use omp::opt::schema::{Distribution, McOutputSpec, McSettings, McSetup, UncertainVar};
+                    b.p.mc = Some(McSetup {
+                        vars: vec![UncertainVar {
+                            param: "u".into(),
+                            unit: String::new(),
+                            dist: Distribution::Uniform { lo: 1.0, hi: 2.0 },
+                        }],
+                        outputs: vec![McOutputSpec {
+                            name: "Y".into(),
+                            expr: "final(\"A.position x\")".into(),
+                            unit: String::new(),
+                            lsl: None,
+                            usl: None,
+                        }],
+                        settings: McSettings {
+                            tracked_channels: vec!["MissingComp.position x".into()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                })
+            },
+        ),
         r("Newmark gamma out of range", true, "Run Setup: Newmark gamma must be in [0.5, 1.0]", || {
             with(|b| {
                 b.p.study.integrator = Integrator::Newmark;
@@ -498,6 +770,40 @@ fn rows() -> Vec<Row> {
             with(|b| {
                 b.p.study.integrator = Integrator::Newmark;
                 b.p.study.newmark_beta = Some(-0.1);
+            })
+        }),
+        r("ANCF cable in linear static study", false, "ANCF cables lack transverse geometric stiffness", || {
+            with(|b| {
+                let beam = b.add("fe_line", "Beam", 0.0, 0.0, &[("element", Value::Choice("ANCF cable".into()))]);
+                let fs = b.add("fixed_support", "Fix", 100.0, 0.0, &[]);
+                b.con(beam, "a", fs, "target");
+                b.p.study.kind = StudyKind::Static;
+                b.p.study.static_nonlinear = false;
+            })
+        }),
+        r("point_probe unconnected", true, "is not connected: wire its 'at' interface", || {
+            with(|b| {
+                b.add("point_probe", "P", 0.0, 0.0, &[]);
+            })
+        }),
+        r("relative_probe unconnected", true, "both interfaces (A, B) must be wired", || {
+            with(|b| {
+                b.add("relative_probe", "R", 0.0, 0.0, &[]);
+            })
+        }),
+        r("wbm_acoustics missing file", true, "choose a WBM model file", || {
+            with(|b| {
+                b.add("wbm_acoustics", "W", 0.0, 0.0, &[("mode", Value::Choice("Model file".into()))]);
+            })
+        }),
+        r("fe_rbe2 unconnected interface", true, "a face of an FE part ('nodes') and a rigid body ('ref')", || {
+            with(|b| {
+                b.add("fe_rbe2", "Rbe", 0.0, 0.0, &[]);
+            })
+        }),
+        r("bolt_pretension unconnected interface", true, "a cut face of an FE solid part", || {
+            with(|b| {
+                b.add("bolt_pretension", "Bolt", 0.0, 0.0, &[]);
             })
         }),
     ]
@@ -530,7 +836,8 @@ fn every_row_reports_its_rule() {
 fn every_row_names_a_message_of_validate_rs() {
     // a row whose fragment is in no message of validate.rs belongs to another file: it must not be here
     let sites = message_sites(VALIDATE_RS);
-    let stray: Vec<&str> = rows().iter().filter(|row| !sites.iter().any(|(_, lit)| lit.contains(row.needle))).map(|row| row.id).collect();
+    let stray: Vec<&str> =
+        rows().iter().filter(|row| !sites.iter().any(|(_, lit)| lit.contains(row.needle))).map(|row| row.id).collect();
     assert!(stray.is_empty(), "rows whose fragment is not a message of validate.rs: {stray:?}");
 }
 
@@ -545,15 +852,26 @@ fn preflight_warns_before_a_very_large_lattice_and_a_very_long_run() {
     b.p.study.kind = StudyKind::Transient;
     let a = assess_run(&b.p, &[0], 1);
     let lattice: Vec<_> = a.warnings.iter().filter(|w| w.title.contains("CFD LBM lattice")).collect();
-    assert!(!lattice.is_empty(), "no lattice warning for 2000^3 cells: {:#?}", a.warnings.iter().map(|w| &w.title).collect::<Vec<_>>());
-    assert!(lattice.iter().all(|w| w.severity != PreflightSeverity::Ok && w.mitigation.contains("Cells along the longest side")), "lattice warning lacks severity or the attribute to change");
+    assert!(
+        !lattice.is_empty(),
+        "no lattice warning for 2000^3 cells: {:#?}",
+        a.warnings.iter().map(|w| &w.title).collect::<Vec<_>>()
+    );
+    assert!(
+        lattice
+            .iter()
+            .all(|w| w.severity != PreflightSeverity::Ok && w.mitigation.contains("Cells along the longest side")),
+        "lattice warning lacks severity or the attribute to change"
+    );
     assert_ne!(a.severity, PreflightSeverity::Ok, "assessment of a huge lattice must not be Ok");
 
     // a trivial model repeated a hundred thousand times (an optimization with that many evaluations) takes hours
     let p = base().p;
     let a = assess_run(&p, &[0], 100_000);
     assert!(
-        a.warnings.iter().any(|w| w.title == "Long simulation wall time expected" && w.severity == PreflightSeverity::HighRisk && w.mitigation.contains("Reduce end time")),
+        a.warnings.iter().any(|w| w.title == "Long simulation wall time expected"
+            && w.severity == PreflightSeverity::HighRisk
+            && w.mitigation.contains("Reduce end time")),
         "no long-run warning for 100000 evaluations: {:#?}",
         a.warnings.iter().map(|w| (&w.title, w.severity)).collect::<Vec<_>>()
     );
@@ -561,7 +879,7 @@ fn preflight_warns_before_a_very_large_lattice_and_a_very_long_run() {
 
 // ---------------------------------------------------------------------------------------------- ratchet over validate.rs
 
-const VALIDATE_RS: &str = include_str!("../../src/validate.rs");
+const VALIDATE_RS: &str = include_str!("../../../omp-core/src/validate.rs");
 
 /// Source lines that can carry a message.
 const MARKERS: [&str; 7] = ["err(", "warn(", "issue(", "msg:", "Issue {", ".into()", "format!("];
@@ -631,17 +949,42 @@ fn message_sites(src: &str) -> Vec<(String, String)> {
     let mut out = vec![];
     // the unit tests at the end of the file are not message sites
     let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+    // Track multi-line `matches!(...)` and string-array literals `[ ... ]` created by rustfmt so
+    // non-message choice/kind constants wrapped onto quote-leading lines are not treated as messages.
+    let mut matches_depth: i32 = 0;
+    let mut list_depth: i32 = 0;
     for line in src.lines() {
-        // a line with a message call, or a continuation line that starts with a literal (multi-line `format!`)
-        if !MARKERS.iter().any(|m| line.contains(m)) && !line.trim_start().starts_with('"') {
-            continue;
+        let trim = line.trim();
+        let has_marker = MARKERS.iter().any(|m| line.contains(m));
+        let in_non_msg = matches_depth > 0 || list_depth > 0;
+        let starts_matches = trim.contains("matches!(") && !trim.ends_with(')');
+        let starts_list = (trim.ends_with("= [") || trim.ends_with("= &[")) && !has_marker;
+        if has_marker || (!in_non_msg && !starts_matches && !starts_list && trim.starts_with('"')) {
+            if let Some(lit) = first_literal(line) {
+                if lit.chars().count() >= 18
+                    && let Some(f) = fragment(&lit)
+                {
+                    out.push((f, lit));
+                }
+            }
         }
-        let Some(lit) = first_literal(line) else { continue };
-        if lit.chars().count() < 18 {
-            continue;
+        if matches_depth > 0 || starts_matches {
+            for ch in trim.chars() {
+                match ch {
+                    '(' => matches_depth += 1,
+                    ')' => matches_depth = (matches_depth - 1).max(0),
+                    _ => {}
+                }
+            }
         }
-        if let Some(f) = fragment(&lit) {
-            out.push((f, lit));
+        if list_depth > 0 || starts_list {
+            for ch in trim.chars() {
+                match ch {
+                    '[' => list_depth += 1,
+                    ']' => list_depth = (list_depth - 1).max(0),
+                    _ => {}
+                }
+            }
         }
     }
     out
@@ -657,8 +1000,12 @@ fn message_sites_without_a_row_only_shrink() {
         let open = OPEN_SITES.contains(&frag.as_str());
         let elsewhere = COVERED_ELSEWHERE.contains(&frag.as_str());
         match row {
-            Some(row) if open || elsewhere => problems.push(format!("'{frag}' has the row '{}': delete it from the lists", row.id)),
-            None if !open && !elsewhere => problems.push(format!("new message site without a row: '{frag}' (add a row, or list it in OPEN_SITES)")),
+            Some(row) if open || elsewhere => {
+                problems.push(format!("'{frag}' has the row '{}': delete it from the lists", row.id))
+            }
+            None if !open && !elsewhere => {
+                problems.push(format!("new message site without a row: '{frag}' (add a row, or list it in OPEN_SITES)"))
+            }
             _ => {}
         }
     }
@@ -667,7 +1014,11 @@ fn message_sites_without_a_row_only_shrink() {
             problems.push(format!("listed site no longer exists: '{listed}'"));
         }
     }
-    assert!(OPEN_SITES.len() <= OPEN_LIMIT, "OPEN_SITES grew to {} (limit {OPEN_LIMIT}): add rows instead of entries", OPEN_SITES.len());
+    assert!(
+        OPEN_SITES.len() <= OPEN_LIMIT,
+        "OPEN_SITES grew to {} (limit {OPEN_LIMIT}): add rows instead of entries",
+        OPEN_SITES.len()
+    );
     assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
 }
 
@@ -929,6 +1280,11 @@ const COVERED_ELSEWHERE: &[&str] = &[
     "cannot connect",
     "' is not a declared uncertain variable",
     "Monte Carlo: n_samples must be greater than 0",
+    "beam bending+shear: 2/ω_max",
+    "imposed motions are held at th…r switch to a Transient study",
+    "contact is not part of the lin…h linearized springs / joints",
+    "peridynamic matter is not line… for linear harmonic response",
+    "vehicles (tires, terrain conta… to simulate vehicle dynamics",
 ];
 
 #[test]
@@ -1025,7 +1381,9 @@ fn euler_beam_explicit_step_limit_is_conservative() {
     p.study.out_dt = 2.0e-4;
     let warns_200us: Vec<String> = validate(&p)
         .into_iter()
-        .filter(|i| !i.error && (i.msg.contains("explicit stability limit") || i.msg.contains("stiffness-proportional damping")))
+        .filter(|i| {
+            !i.error && (i.msg.contains("explicit stability limit") || i.msg.contains("stiffness-proportional damping"))
+        })
         .map(|i| i.msg)
         .collect();
     assert!(warns_200us.is_empty(), "dt = 0.2 ms is stable and should not warn: {warns_200us:#?}");

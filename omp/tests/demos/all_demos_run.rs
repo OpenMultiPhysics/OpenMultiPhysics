@@ -13,7 +13,9 @@ fn all_demos_run() {
             continue;
         }
         // CFD examples need `omp-lbm` and a compute device (GPU) and run for minutes: opt in with OMP_RUN_CFD=1
-        if (d.id.starts_with("cfd_") || p.components.iter().any(|c| c.kind == "cfd_domain")) && std::env::var("OMP_RUN_CFD").is_err() {
+        if (d.id.starts_with("cfd_") || p.components.iter().any(|c| c.kind == "cfd_domain"))
+            && std::env::var("OMP_RUN_CFD").is_err()
+        {
             skipped_cfd += 1;
             continue;
         }
@@ -25,7 +27,9 @@ fn all_demos_run() {
             match p.study.kind {
                 StudyKind::Modal => assert!(!r.modes.is_empty() || !r.curves.is_empty(), "{}", d.name),
                 StudyKind::Frequency => assert!(!r.spectra.is_empty() || !r.curves.is_empty(), "{}", d.name),
-                StudyKind::Static => assert!(!r.time.is_empty() || !r.curves.is_empty() || !r.metrics.is_empty(), "{}", d.name),
+                StudyKind::Static => {
+                    assert!(!r.time.is_empty() || !r.curves.is_empty() || !r.metrics.is_empty(), "{}", d.name)
+                }
                 // chemistry property sweeps and static/optimization studies return x-y curves or metrics instead of a time history
                 _ => assert!(r.time.len() >= 2 || !r.curves.is_empty() || !r.metrics.is_empty(), "{}", d.name),
             }

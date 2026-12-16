@@ -32,7 +32,8 @@ fn a_clean_module_loads() {
 
 #[test]
 fn wasi_and_host_imports_are_rejected() {
-    let wasi = module("1", r#"(import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))"#, 1);
+    let wasi =
+        module("1", r#"(import "wasi_snapshot_preview1" "fd_write" (func (param i32 i32 i32 i32) (result i32)))"#, 1);
     let msg = load_msg(&wasi, &Limits::default());
     assert!(msg.contains("wasi_snapshot_preview1::fd_write") && msg.contains("no host functions"), "{msg}");
     let env = module("1", r#"(import "env" "clock" (func (result f64)))"#, 1);
@@ -53,7 +54,8 @@ fn memory_above_the_limit_is_rejected() {
 fn abi_version_and_exports_are_checked() {
     let msg = load_msg(&module("1", "", 2), &Limits::default());
     assert!(msg.contains("ABI version 2") && msg.contains("version 1"), "{msg}");
-    let no_alloc = r#"(module (memory (export "memory") 1) (func (export "omp_abi_version") (result i32) (i32.const 1)))"#;
+    let no_alloc =
+        r#"(module (memory (export "memory") 1) (func (export "omp_abi_version") (result i32) (i32.const 1)))"#;
     assert!(load_msg(no_alloc, &Limits::default()).contains("omp_alloc"));
     let no_mem = r#"(module (func (export "omp_abi_version") (result i32) (i32.const 1)) (func (export "omp_alloc") (param i32) (result i32) (i32.const 8)))"#;
     assert!(load_msg(no_mem, &Limits::default()).contains("memory"));

@@ -20,16 +20,38 @@ fn cantilever(rbe3: bool) -> f64 {
         "Bar",
         300.0,
         100.0,
-        &[("element", ch("Hexa 8 (corotational)")), ("size", n(0.0125)), ("min_size", n(0.0125)), ("E", n(2.1e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))],
+        &[
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(0.0125)),
+            ("min_size", n(0.0125)),
+            ("E", n(2.1e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
     );
-    bld.set_fe(bar, solid_box([0.0; 3], [l, h, h], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    bld.set_fe(
+        bar,
+        solid_box(
+            [0.0; 3],
+            [l, h, h],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(bar, "root", 100.0, 100.0);
     if rbe3 {
-        let refb = bld.add("body", "Reference", 700.0, 100.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.01)), ("pos", v3(l, h / 2.0, h / 2.0))]);
+        let refb = bld.add(
+            "body",
+            "Reference",
+            700.0,
+            100.0,
+            &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.01)), ("pos", v3(l, h / 2.0, h / 2.0))],
+        );
         let c = bld.add("fe_rbe3", "RBE3", 500.0, 100.0, &[]);
         bld.con(c, "nodes", bar, "tip");
         bld.con(c, "ref", refb, "frame");
-        let f = bld.add("force", "TipLoad", 700.0, 250.0, &[("dir", v3(0.0, 0.0, -p)), ("point", v3(l, h / 2.0, h / 2.0))]);
+        let f =
+            bld.add("force", "TipLoad", 700.0, 250.0, &[("dir", v3(0.0, 0.0, -p)), ("point", v3(l, h / 2.0, h / 2.0))]);
         bld.con(f, "to", refb, "frame");
     } else {
         let f = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p))]);

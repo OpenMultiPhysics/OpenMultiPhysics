@@ -10,15 +10,10 @@ use crate::common::*;
 use omp::fe::Plane;
 use omp::fe::geom::{cross, dot, sub};
 use omp::fe::select::DEFAULT_CREASE_ANGLE;
-use omp::geom::eval::{
-    case_env, empty_env, eval_preview, referenced_params_with_assets,
-};
-use omp::geom::mesh::{
-    mesh_asset, mesh_asset_ready, mesh_asset_ready_with_assets, mesh_asset_with_assets,
-};
+use omp::geom::eval::{case_env, empty_env, eval_preview, referenced_params_with_assets};
+use omp::geom::mesh::{mesh_asset, mesh_asset_ready, mesh_asset_ready_with_assets, mesh_asset_with_assets};
 use omp::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum,
-    v2_num, v3_num,
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeometryAsset, MeshSpec, ParamNum, v2_num, v3_num,
 };
 use omp::model::{Case, CaseParam, CaseSetup};
 
@@ -26,12 +21,7 @@ fn tet_mesh_volume(m: &fe::Mesh) -> f64 {
     m.elems
         .iter()
         .map(|e| {
-            tet_volume(
-                m.nodes[e[0] as usize],
-                m.nodes[e[1] as usize],
-                m.nodes[e[2] as usize],
-                m.nodes[e[3] as usize],
-            )
+            tet_volume(m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize], m.nodes[e[3] as usize])
         })
         .sum()
 }
@@ -66,10 +56,7 @@ fn hex_mesh_volume(m: &fe::Mesh) -> f64 {
 #[test]
 fn geom_cache_invalidates_on_case_sweep() {
     let cases = CaseSetup {
-        cases: vec![
-            Case { name: "Short".into(), active: true },
-            Case { name: "Long".into(), active: true },
-        ],
+        cases: vec![Case { name: "Short".into(), active: true }, Case { name: "Long".into(), active: true }],
         params: vec![CaseParam {
             name: "L".into(),
             unit: "m".into(),
@@ -174,11 +161,7 @@ fn geom_cache_invalidates_on_case_sweep() {
             GeomInterfaceDef {
                 name: "end B".into(),
                 entity_kind: omp::geom::GeomEntityKind::Point,
-                selectors: vec![GeomSelector::Plane {
-                    point: [0.0, 0.0, 0.0],
-                    normal: [1.0, 0.0, 0.0],
-                    tol: 1e-6,
-                }],
+                selectors: vec![GeomSelector::Plane { point: [0.0, 0.0, 0.0], normal: [1.0, 0.0, 0.0], tol: 1e-6 }],
                 surface_only: true,
                 frame_axis: None,
                 default_domain: None,
@@ -205,7 +188,13 @@ fn geom_cache_invalidates_on_case_sweep() {
     beam_asset.interfaces[1].selectors = vec![GeomSelector::Nearest { point: [10.0, 0.0, 0.0] }];
     bld.set_geom(bm, beam_asset);
     bld.fix(bm, "end A", 100.0, 100.0);
-    let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -f_tip)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let fz = bld.add(
+        "force",
+        "TipLoad",
+        500.0,
+        100.0,
+        &[("dir", v3(0.0, 0.0, -f_tip)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(fz, "to", bm, "end B");
     let mut proj = bld.p;
     static_study(&mut proj);
@@ -268,10 +257,7 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
                 op: BoolOpOrMod::Union,
                 region: None,
                 shape: GeomOp::Extrude2D {
-                    profile: Box::new(ExtrudeTarget::Profile {
-                        asset_id: profile_id,
-                        profile: None,
-                    }),
+                    profile: Box::new(ExtrudeTarget::Profile { asset_id: profile_id, profile: None }),
                     origin: v3_num([0.0; 3]),
                     rot_deg: v3_num([0.0; 3]),
                     dir: v3_num([0.0, 0.0, 0.5]),
@@ -334,10 +320,7 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
     );
 
     let cases = CaseSetup {
-        cases: vec![
-            Case { name: "Narrow".into(), active: true },
-            Case { name: "Wide".into(), active: true },
-        ],
+        cases: vec![Case { name: "Narrow".into(), active: true }, Case { name: "Wide".into(), active: true }],
         params: vec![CaseParam {
             name: "W".into(),
             unit: "m".into(),

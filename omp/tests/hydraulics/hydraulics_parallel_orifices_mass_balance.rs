@@ -9,7 +9,13 @@ use crate::common::*;
 #[test]
 fn parallel_orifices_mass_balance() {
     let mut b = B::new("parallel", "flow split");
-    let src = b.add("hyd_ambient", "Source", 0.0, 0.0, &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: 100.0 })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let src = b.add(
+        "hyd_ambient",
+        "Source",
+        0.0,
+        0.0,
+        &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: 100.0 })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
     let j = b.add("hyd_junction", "Split", 150.0, 0.0, &[]);
     let o1 = b.add("hyd_orifice", "O1", 350.0, -80.0, &[("d", n(10.0)), ("cd", n(0.65))]);
     let o2 = b.add("hyd_orifice", "O2", 350.0, 80.0, &[("d", n(15.0)), ("cd", n(0.65))]);

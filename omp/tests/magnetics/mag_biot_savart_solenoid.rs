@@ -19,16 +19,8 @@ use omp::mag::link::MagInlineRegion;
 fn solenoid_axi_project(r_in: f64, r_out: f64, length: f64, turns: i64, current: f64) -> Project {
     let r_box = 0.25_f64.max(4.0 * r_out);
     let z_box = 0.45_f64.max(0.8 * length);
-    let coil_rect = Shape::Rect {
-        center: [0.5 * (r_in + r_out), 0.0],
-        size: [r_out - r_in, length],
-        angle: 0.0,
-    };
-    let air_rect = Shape::Rect {
-        center: [0.5 * r_box, 0.0],
-        size: [r_box, 2.0 * z_box],
-        angle: 0.0,
-    };
+    let coil_rect = Shape::Rect { center: [0.5 * (r_in + r_out), 0.0], size: [r_out - r_in, length], angle: 0.0 };
+    let air_rect = Shape::Rect { center: [0.5 * r_box, 0.0], size: [r_box, 2.0 * z_box], angle: 0.0 };
     let regions = vec![
         MagInlineRegion {
             id: Some(0),
@@ -81,13 +73,8 @@ fn solenoid_axi_project(r_in: f64, r_out: f64, length: f64, turns: i64, current:
             ("i_src", f(FnSpec::Const { v: current })),
         ],
     );
-    let pr = b.add(
-        "mag_field_probe",
-        "CenterProbe",
-        400.0,
-        150.0,
-        &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))],
-    );
+    let pr =
+        b.add("mag_field_probe", "CenterProbe", 400.0, 150.0, &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))]);
     b.con(w, "domain", dom, "domain");
     b.con(pr, "domain", dom, "domain");
     let mut p = b.p;
@@ -164,13 +151,8 @@ fn biot_savart_solenoid_axi_and_3d() {
             ("i_src", f(FnSpec::Const { v: 10.0 })),
         ],
     );
-    let pr3 = b3.add(
-        "mag_field_probe",
-        "Center3D",
-        400.0,
-        150.0,
-        &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))],
-    );
+    let pr3 =
+        b3.add("mag_field_probe", "Center3D", 400.0, 150.0, &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))]);
     b3.con(w3, "domain", dom3, "domain");
     b3.con(pr3, "domain", dom3, "domain");
     let mut p3 = b3.p;

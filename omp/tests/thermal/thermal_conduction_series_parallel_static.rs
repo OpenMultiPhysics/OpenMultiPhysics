@@ -18,12 +18,24 @@ use crate::common::*;
 fn thermal_conduction_series_parallel_static() {
     let mut b = B::new("ladder", "");
     let hot = b.add("th_temperature", "Hot", 0.0, 0.0, &[("T", f(FnSpec::Const { v: 400.0 }))]);
-    let k1 = b.add("th_conduction", "K1", 150.0, 0.0, &[("mode", ch("Geometry (k·A / L)")), ("k", n(200.0)), ("area", n(1e-4)), ("length", n(0.1))]);
+    let k1 = b.add(
+        "th_conduction",
+        "K1",
+        150.0,
+        0.0,
+        &[("mode", ch("Geometry (k·A / L)")), ("k", n(200.0)), ("area", n(1e-4)), ("length", n(0.1))],
+    );
     let m1 = b.add("th_mass", "Node1", 300.0, 0.0, &[]);
     let rb = b.add("th_conduction", "Rb", 450.0, -60.0, &[("mode", ch("Thermal resistance")), ("r", n(10.0))]);
     let gb = b.add("th_conduction", "Gb", 450.0, 60.0, &[("mode", ch("Thermal conductance")), ("g", n(0.2))]);
     let m2 = b.add("th_mass", "Node2", 600.0, 0.0, &[]);
-    let k3 = b.add("th_conduction", "K3", 750.0, 0.0, &[("mode", ch("Geometry (k·A / L)")), ("k", n(50.0)), ("area", n(2e-4)), ("length", n(0.05))]);
+    let k3 = b.add(
+        "th_conduction",
+        "K3",
+        750.0,
+        0.0,
+        &[("mode", ch("Geometry (k·A / L)")), ("k", n(50.0)), ("area", n(2e-4)), ("length", n(0.05))],
+    );
     let cold = b.add("th_temperature", "Cold", 900.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     b.con(k1, "a", hot, "node");
     b.con(k1, "b", m1, "node");

@@ -13,10 +13,22 @@ fn pin_fin_heat_flow_matches_tanh() {
     let base = b.add("th_temperature", "Base", 0.0, 0.0, &[("T", f(FnSpec::Const { v: 350.0 }))]);
     let mut prev = (base, "node");
     for s in 0..nseg {
-        let c = b.add("th_conduction", &format!("K{s}"), 0.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(k * area / dx))]);
+        let c = b.add(
+            "th_conduction",
+            &format!("K{s}"),
+            0.0,
+            0.0,
+            &[("mode", ch("Thermal conductance")), ("g", n(k * area / dx))],
+        );
         b.con(prev.0, prev.1, c, "a");
         let frac = if s == nseg - 1 { 0.5 } else { 1.0 };
-        let cv = b.add("th_convection", &format!("H{s}"), 0.0, 0.0, &[("h", n(h)), ("area", n(frac * per * dx)), ("Tf", f(FnSpec::Const { v: 300.0 }))]);
+        let cv = b.add(
+            "th_convection",
+            &format!("H{s}"),
+            0.0,
+            0.0,
+            &[("h", n(h)), ("area", n(frac * per * dx)), ("Tf", f(FnSpec::Const { v: 300.0 }))],
+        );
         b.con(c, "b", cv, "surface");
         prev = (c, "b");
     }

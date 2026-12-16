@@ -22,7 +22,13 @@ fn smc_rolling_sphere_implicit_energy() {
     let ke0 = 0.7 * m * v0 * v0;
     for (integrator, h) in [(Integrator::Hht, 1e-3), (Integrator::Hht, 3e-3), (Integrator::Newmark, 2e-3)] {
         let mut bld = B::new("rolling sphere", "");
-        let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(0.0))]);
+        let fl = bld.add(
+            "floor",
+            "Floor",
+            0.0,
+            0.0,
+            &[("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(1e8)), ("rolling_friction", n(0.0))],
+        );
         bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
         let ball = bld.add(
             "body",

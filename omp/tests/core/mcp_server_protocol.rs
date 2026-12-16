@@ -66,7 +66,11 @@ fn text_of(r: &Value) -> &str {
 #[test]
 fn handshake_ping_and_notifications() {
     let out = exchange(&[
-        req(json!(1), "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})),
+        req(
+            json!(1),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+        ),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
         req(json!("abc"), "ping", json!({})),
         req(json!(3), "initialize", json!({"protocolVersion": "1999-01-01"})),
@@ -115,7 +119,10 @@ fn tools_list_full_and_compact() {
         let n = t["name"].as_str().unwrap();
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()), "{n} has no description");
         assert_eq!(t["inputSchema"]["type"], "object", "{n}");
-        assert!(t["annotations"]["readOnlyHint"].is_boolean() && t["annotations"]["destructiveHint"].is_boolean(), "{n}");
+        assert!(
+            t["annotations"]["readOnlyHint"].is_boolean() && t["annotations"]["destructiveHint"].is_boolean(),
+            "{n}"
+        );
     }
     // a read-only tool is flagged as such, a model-editing one is not
     let ro = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["annotations"]["readOnlyHint"].as_bool().unwrap();
@@ -128,15 +135,17 @@ fn tools_list_full_and_compact() {
     let full_len = serde_json::to_string(&reply(&out, json!(1))["result"]).unwrap().len();
 
     // compact mode: the core tools with short schemas plus the two dispatchers
-    let out = exchange_with(
-        &[req(json!(1), "initialize", json!({})), req(json!(2), "tools/list", json!({}))],
-        true,
-    );
+    let out = exchange_with(&[req(json!(1), "initialize", json!({})), req(json!(2), "tools/list", json!({}))], true);
     let ins = reply(&out, json!(1))["result"]["instructions"].as_str().unwrap();
-    assert!(ins.contains("Compact tool mode is active") && ins.contains("omp_help") && ins.contains("omp_call"), "{ins}");
+    assert!(
+        ins.contains("Compact tool mode is active") && ins.contains("omp_help") && ins.contains("omp_call"),
+        "{ins}"
+    );
     let small = reply(&out, json!(2))["result"]["tools"].as_array().unwrap();
     let cnames: BTreeSet<&str> = small.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for core in ["model_summary", "add_component", "connect", "set_study", "run_study", "get_results", "omp_help", "omp_call"] {
+    for core in
+        ["model_summary", "add_component", "connect", "set_study", "run_study", "get_results", "omp_help", "omp_call"]
+    {
         assert!(cnames.contains(core), "compact list lacks {core}: {cnames:?}");
     }
     assert!(!cnames.contains("cad_add_feature") && !cnames.contains("fatigue_analysis"), "{cnames:?}");
@@ -212,7 +221,10 @@ fn tool_calls_return_text_content_and_is_error() {
     assert!(bad.get("error").is_none(), "a failing tool is not a protocol error: {bad}");
     assert_eq!(bad["result"]["isError"], true);
     assert_eq!(bad["result"]["content"][0]["type"], "text");
-    assert!(text_of(bad).contains("no component 'Nothing'") && text_of(bad).contains("S (#1)"), "the error lists the components: {bad}");
+    assert!(
+        text_of(bad).contains("no component 'Nothing'") && text_of(bad).contains("S (#1)"),
+        "the error lists the components: {bad}"
+    );
     let missing = reply(&out, json!(5));
     assert_eq!(missing["result"]["isError"], true);
     assert!(text_of(missing).contains("missing required argument 'kind'"), "{missing}");
@@ -230,7 +242,8 @@ fn protocol_errors_do_not_stop_the_server() {
         "42".to_string(),
         json!({"jsonrpc": "2.0", "id": 9}).to_string(),
         String::new(),
-        json!([{"jsonrpc": "2.0", "id": 10, "method": "ping"}, {"jsonrpc": "2.0", "id": 11, "method": "ping"}]).to_string(),
+        json!([{"jsonrpc": "2.0", "id": 10, "method": "ping"}, {"jsonrpc": "2.0", "id": 11, "method": "ping"}])
+            .to_string(),
         // the server still answers after all of that
         req(json!(12), "ping", json!({})),
     ]);

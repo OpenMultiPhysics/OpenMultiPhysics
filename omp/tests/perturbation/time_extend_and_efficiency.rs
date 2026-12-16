@@ -27,8 +27,7 @@
 
 use crate::common::*;
 use crate::{
-    assert_all_finite, assert_audit_not_fail, assert_audit_pass, assert_energy_efficiencies_le_100,
-    extend_transient_5x,
+    assert_all_finite, assert_audit_not_fail, assert_audit_pass, assert_energy_efficiencies_le_100, extend_transient_5x,
 };
 use omp::apps::datacenter::{PodNetworkSpec, solve_pod_steady};
 use omp::electrochem::fuel_cell::{FuelCellConfig, FuelCellSolver};
@@ -38,29 +37,18 @@ use omp::opt::schema::EvalStatus;
 use omp::studies::drive_cycle::{DriveCycle, VehicleSpec, simulate_drive_cycle};
 use omp::studies::effmap::{EffMapSettings, MotorDrive, compute_map, drive_from_project};
 use omp::turbo::pd_compressor::{
-    CompressorKind, PdCompressorConfig, RootsLobeGeometry, ScrollGeometry,
-    simulate_pd_compressor_cycle,
+    CompressorKind, PdCompressorConfig, RootsLobeGeometry, ScrollGeometry, simulate_pd_compressor_cycle,
 };
 
 /// Returns all active case indices of `p` (defaulting to `[0]` when no cases are defined).
 fn active_case_indices(p: &Project) -> Vec<usize> {
-    let active: Vec<usize> = p
-        .cases
-        .cases
-        .iter()
-        .enumerate()
-        .filter_map(|(k, c)| c.active.then_some(k))
-        .collect();
+    let active: Vec<usize> = p.cases.cases.iter().enumerate().filter_map(|(k, c)| c.active.then_some(k)).collect();
     if active.is_empty() { vec![0] } else { active }
 }
 
 /// Returns the first active case index of `p` (0 if none marked active).
 fn first_active_case(p: &Project) -> usize {
-    p.cases
-        .cases
-        .iter()
-        .position(|c| c.active)
-        .unwrap_or(0)
+    p.cases.cases.iter().position(|c| c.active).unwrap_or(0)
 }
 
 /// Runs a transient demo at `5x` duration (no artificial step cap), verifies full completion,
@@ -96,11 +84,9 @@ fn run_demo_5x(id: &str, case_idx: usize, strict_pass: bool, check_full_t_end: b
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn time_extend_5x_fea_drucker_prager_and_solids() {
-    for &id in &[
-        "fe_drucker_prager_triaxial",
-        "fe_drucker_prager_uniaxial_tension_cases",
-        "fe_drucker_prager_cap_compaction",
-    ] {
+    for &id in
+        &["fe_drucker_prager_triaxial", "fe_drucker_prager_uniaxial_tension_cases", "fe_drucker_prager_cap_compaction"]
+    {
         let base = demo_id(id);
         for case_idx in active_case_indices(&base) {
             run_demo_5x(id, case_idx, true, true);
@@ -118,10 +104,7 @@ fn time_extend_5x_fea_drucker_prager_and_solids() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn time_extend_5x_hydraulics_plunger_and_transients() {
-    for &id in &[
-        "hyd_plunger_pump",
-        "hyd_plunger_shaft_driven_cycloidal_cam_table",
-    ] {
+    for &id in &["hyd_plunger_pump", "hyd_plunger_shaft_driven_cycloidal_cam_table"] {
         let base = demo_id(id);
         run_demo_5x(id, first_active_case(&base), true, true);
     }
@@ -174,11 +157,7 @@ fn time_extend_5x_circuit_power_battery_and_thermal() {
         .iter()
         .position(|c| c.comp == "Module" && c.name == "state of charge")
         .expect("el_ev_battery_thermal missing 'Module | state of charge'");
-    let soc_scale = if r_batt.channels[soc_idx].unit.trim() == "%" {
-        0.01
-    } else {
-        1.0
-    };
+    let soc_scale = if r_batt.channels[soc_idx].unit.trim() == "%" { 0.01 } else { 1.0 };
     let mut s_min = f64::INFINITY;
     let mut s_max = f64::NEG_INFINITY;
     for &v in &r_batt.data[soc_idx] {
@@ -263,39 +242,21 @@ fn efficiency_opt_sic_edrive_and_converters_le_100() {
         rel(p_bus, p_sum)
     );
 
-    let case0_params: Vec<(String, f64)> = p_sic
-        .cases
-        .params
-        .iter()
-        .filter_map(|cp| cp.values.first().map(|&v| (cp.name.clone(), v)))
-        .collect();
+    let case0_params: Vec<(String, f64)> =
+        p_sic.cases.params.iter().filter_map(|cp| cp.values.first().map(|&v| (cp.name.clone(), v))).collect();
     let sic_opt_setup = p_sic.opt.as_ref().expect("opt_sic_edrive OptSetup");
     let nom_eff = eval_measurement(&sic_opt_setup.objectives[0].expr, &r_sic, &case0_params, "")
         .expect("nominal Net drive efficiency");
-    assert!(
-        (85.0..=99.0).contains(&nom_eff),
-        "opt_sic_edrive nominal efficiency {nom_eff:.3}% outside [85.0, 99.0]%"
-    );
+    assert!((85.0..=99.0).contains(&nom_eff), "opt_sic_edrive nominal efficiency {nom_eff:.3}% outside [85.0, 99.0]%");
 
     // 2. Full optimization runs across all three power-conversion / e-drive benchmarks.
-    for &id in &[
-        "opt_sic_edrive_inverter_motor_pareto",
-        "opt_sst_dab_design",
-        "opt_ev_charger_dab",
-    ] {
+    for &id in &["opt_sic_edrive_inverter_motor_pareto", "opt_sst_dab_design", "opt_ev_charger_dab"] {
         let p = demo_id(id);
         let opt_res = run_optimization(&p, &AtomicBool::new(false), None)
             .unwrap_or_else(|e| panic!("{id}: run_optimization failed: {e}"));
 
-        let ok_cands: Vec<_> = opt_res
-            .candidates
-            .iter()
-            .filter(|c| c.status == EvalStatus::Ok)
-            .collect();
-        assert!(
-            !ok_cands.is_empty(),
-            "{id}: optimization produced zero Ok candidates"
-        );
+        let ok_cands: Vec<_> = opt_res.candidates.iter().filter(|c| c.status == EvalStatus::Ok).collect();
+        assert!(!ok_cands.is_empty(), "{id}: optimization produced zero Ok candidates");
         for c in &ok_cands {
             let eff = c.objectives[0];
             assert!(
@@ -306,23 +267,13 @@ fn efficiency_opt_sic_edrive_and_converters_le_100() {
         }
 
         let feasible_count = ok_cands.iter().filter(|c| c.feasible).count();
-        assert!(
-            feasible_count >= 1,
-            "{id}: optimization produced zero feasible candidates"
-        );
+        assert!(feasible_count >= 1, "{id}: optimization produced zero feasible candidates");
 
         if id == "opt_sic_edrive_inverter_motor_pareto" {
-            assert!(
-                !opt_res.pareto_indices.is_empty(),
-                "{id}: expected non-empty feasible Pareto front"
-            );
+            assert!(!opt_res.pareto_indices.is_empty(), "{id}: expected non-empty feasible Pareto front");
             for &pi in &opt_res.pareto_indices {
                 let c = &opt_res.candidates[pi];
-                assert!(
-                    c.feasible,
-                    "{id}: Pareto candidate {} is not feasible",
-                    c.id
-                );
+                assert!(c.feasible, "{id}: Pareto candidate {} is not feasible", c.id);
                 let eff = c.objectives[0];
                 assert!(
                     (85.0..=99.0).contains(&eff),
@@ -331,16 +282,9 @@ fn efficiency_opt_sic_edrive_and_converters_le_100() {
                 );
             }
 
-            let eff_diag = opt_res
-                .surrogate_diag
-                .iter()
-                .find(|d| d.output_name == "Net drive efficiency")
-                .unwrap_or_else(|| {
-                    let names: Vec<&str> = opt_res
-                        .surrogate_diag
-                        .iter()
-                        .map(|d| d.output_name.as_str())
-                        .collect();
+            let eff_diag =
+                opt_res.surrogate_diag.iter().find(|d| d.output_name == "Net drive efficiency").unwrap_or_else(|| {
+                    let names: Vec<&str> = opt_res.surrogate_diag.iter().map(|d| d.output_name.as_str()).collect();
                     panic!("{id}: missing surrogate_diag for 'Net drive efficiency' (found: {names:?})")
                 });
             assert!(
@@ -370,28 +314,10 @@ fn minimal_gas_compressor(eta_max: f64) -> Project {
         "Compressor",
         200.0,
         0.0,
-        &[
-            ("r_tip", n(0.05)),
-            ("area", n(4.0e-3)),
-            ("eta_max", n(eta_max)),
-            ("phi_opt", n(0.55)),
-            ("phi_w", n(0.4)),
-        ],
+        &[("r_tip", n(0.05)), ("area", n(4.0e-3)), ("eta_max", n(eta_max)), ("phi_opt", n(0.55)), ("phi_w", n(0.4))],
     );
-    let pl = bld.add(
-        "gas_volume",
-        "Plenum",
-        400.0,
-        0.0,
-        &[("v", n(2.0e-3)), ("p0", n(p_amb)), ("T0", n(t_amb))],
-    );
-    let ori = bld.add(
-        "gas_orifice",
-        "Throttle",
-        600.0,
-        0.0,
-        &[("d", n(0.07)), ("cd", n(0.7))],
-    );
+    let pl = bld.add("gas_volume", "Plenum", 400.0, 0.0, &[("v", n(2.0e-3)), ("p0", n(p_amb)), ("T0", n(t_amb))]);
+    let ori = bld.add("gas_orifice", "Throttle", 600.0, 0.0, &[("d", n(0.07)), ("cd", n(0.7))]);
     let out = bld.add(
         "gas_ambient",
         "Exhaust",
@@ -399,20 +325,8 @@ fn minimal_gas_compressor(eta_max: f64) -> Project {
         0.0,
         &[("p", f(FnSpec::Const { v: p_amb })), ("T", f(FnSpec::Const { v: t_amb }))],
     );
-    let rotor = bld.add(
-        "shaft",
-        "Rotor",
-        200.0,
-        150.0,
-        &[("inertia", n(1.0e-3)), ("speed0", n(w))],
-    );
-    let drive = bld.add(
-        "motor_speed",
-        "Drive",
-        200.0,
-        300.0,
-        &[("speed", f(FnSpec::Const { v: w }))],
-    );
+    let rotor = bld.add("shaft", "Rotor", 200.0, 150.0, &[("inertia", n(1.0e-3)), ("speed0", n(w))]);
+    let drive = bld.add("motor_speed", "Drive", 200.0, 300.0, &[("speed", f(FnSpec::Const { v: w }))]);
     bld.con(atm, "node", comp, "in");
     bld.con(comp, "out", pl, "a");
     bld.con(pl, "b", ori, "a");
@@ -443,13 +357,7 @@ fn minimal_gas_turbine(eta_max: f64) -> Project {
         "Turbine",
         200.0,
         0.0,
-        &[
-            ("area", n(2.0e-4)),
-            ("cd", n(1.0)),
-            ("r_tip", n(0.045)),
-            ("eta_max", n(eta_max)),
-            ("bsr_opt", n(0.7)),
-        ],
+        &[("area", n(2.0e-4)), ("cd", n(1.0)), ("r_tip", n(0.045)), ("eta_max", n(eta_max)), ("bsr_opt", n(0.7))],
     );
     let exh = bld.add(
         "gas_ambient",
@@ -458,13 +366,7 @@ fn minimal_gas_turbine(eta_max: f64) -> Project {
         0.0,
         &[("p", f(FnSpec::Const { v: 1.0e5 })), ("T", f(FnSpec::Const { v: 300.0 }))],
     );
-    let spool = bld.add(
-        "shaft",
-        "Spool",
-        200.0,
-        150.0,
-        &[("inertia", n(0.01)), ("speed0", n(6900.0))],
-    );
+    let spool = bld.add("shaft", "Spool", 200.0, 150.0, &[("inertia", n(0.01)), ("speed0", n(6900.0))]);
     bld.con(sup, "node", tur, "in");
     bld.con(tur, "out", exh, "node");
     bld.con(tur, "shaft", spool, "shaft");
@@ -563,11 +465,9 @@ fn efficiency_component_extremes_le_100() {
                 let mut cfg = PdCompressorConfig::default();
                 cfg.kind = CompressorKind::Scroll(geom);
                 cfg.p_discharge_pa = cfg.p_suction_pa * pr;
-                let res = simulate_pd_compressor_cycle(&cfg, 240)
-                    .unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
+                let res = simulate_pd_compressor_cycle(&cfg, 240).unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
                 assert!(
-                    res.adiabatic_efficiency.is_finite()
-                        && (0.0..=1.0).contains(&res.adiabatic_efficiency),
+                    res.adiabatic_efficiency.is_finite() && (0.0..=1.0).contains(&res.adiabatic_efficiency),
                     "{tag} (pr={pr}): adiabatic_efficiency = {} outside [0, 1]",
                     res.adiabatic_efficiency
                 );
@@ -576,19 +476,14 @@ fn efficiency_component_extremes_le_100() {
 
         let mut roots_zero_leak = RootsLobeGeometry::default();
         roots_zero_leak.leakage_cd = 0.0;
-        for (tag, geom) in [
-            ("roots_default", RootsLobeGeometry::default()),
-            ("roots_zero_leak", roots_zero_leak),
-        ] {
+        for (tag, geom) in [("roots_default", RootsLobeGeometry::default()), ("roots_zero_leak", roots_zero_leak)] {
             for &pr in &[1.05_f64, 1.5, 2.5, 4.0] {
                 let mut cfg = PdCompressorConfig::default();
                 cfg.kind = CompressorKind::Roots(geom);
                 cfg.p_discharge_pa = cfg.p_suction_pa * pr;
-                let res = simulate_pd_compressor_cycle(&cfg, 128)
-                    .unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
+                let res = simulate_pd_compressor_cycle(&cfg, 128).unwrap_or_else(|e| panic!("{tag} pr={pr}: {e}"));
                 assert!(
-                    res.adiabatic_efficiency.is_finite()
-                        && (0.0..=1.0).contains(&res.adiabatic_efficiency),
+                    res.adiabatic_efficiency.is_finite() && (0.0..=1.0).contains(&res.adiabatic_efficiency),
                     "{tag} (pr={pr}): adiabatic_efficiency = {} outside [0, 1]",
                     res.adiabatic_efficiency
                 );
@@ -624,10 +519,7 @@ fn efficiency_component_extremes_le_100() {
             assert_audit_not_fail(&label_c, &p_c, &r_c);
             assert_energy_efficiencies_le_100(&label_c, &r_c);
             for &v in &channel(&r_c, "Compressor", "efficiency") {
-                assert!(
-                    (0.0..=1.0).contains(&v),
-                    "{label_c}: efficiency sample {v:.6} outside [0, 1]"
-                );
+                assert!((0.0..=1.0).contains(&v), "{label_c}: efficiency sample {v:.6} outside [0, 1]");
             }
 
             let p_t = minimal_gas_turbine(eta_max);
@@ -637,10 +529,7 @@ fn efficiency_component_extremes_le_100() {
             assert_audit_not_fail(&label_t, &p_t, &r_t);
             assert_energy_efficiencies_le_100(&label_t, &r_t);
             for &v in &channel(&r_t, "Turbine", "efficiency") {
-                assert!(
-                    (0.0..=1.0).contains(&v),
-                    "{label_t}: efficiency sample {v:.6} outside [0, 1]"
-                );
+                assert!((0.0..=1.0).contains(&v), "{label_t}: efficiency sample {v:.6} outside [0, 1]");
             }
         }
     }
@@ -650,37 +539,23 @@ fn efficiency_component_extremes_le_100() {
         let p = demo_id("eff_pmsm_wltp");
         let (_, spec, lim) = drive_from_project(&p).expect("eff_pmsm_wltp drive_from_project");
         let drive = MotorDrive::new(spec, lim);
-        let map = compute_map(
-            &drive,
-            &EffMapSettings {
-                speed_max_rpm: 12_000.0,
-                n_speed: 25,
-                n_torque: 21,
-            },
-        )
-        .expect("eff_pmsm_wltp compute_map");
+        let map = compute_map(&drive, &EffMapSettings { speed_max_rpm: 12_000.0, n_speed: 25, n_torque: 21 })
+            .expect("eff_pmsm_wltp compute_map");
         assert!(
-            map.peak_efficiency.is_finite()
-                && map.peak_efficiency > 0.0
-                && map.peak_efficiency <= 1.0,
+            map.peak_efficiency.is_finite() && map.peak_efficiency > 0.0 && map.peak_efficiency <= 1.0,
             "eff_pmsm_wltp: peak_efficiency = {:.6} outside (0, 1]",
             map.peak_efficiency
         );
         for &eta in &map.eta {
             if eta.is_finite() {
-                assert!(
-                    (0.0..=1.0).contains(&eta),
-                    "eff_pmsm_wltp: map eta entry = {eta:.6} outside [0, 1]"
-                );
+                assert!((0.0..=1.0).contains(&eta), "eff_pmsm_wltp: map eta entry = {eta:.6} outside [0, 1]");
             }
         }
 
         let dc = simulate_drive_cycle(&DriveCycle::wltp_class3(), &VehicleSpec::default(), &map)
             .expect("eff_pmsm_wltp simulate_drive_cycle");
         assert!(
-            dc.mean_motor_efficiency.is_finite()
-                && dc.mean_motor_efficiency > 0.0
-                && dc.mean_motor_efficiency <= 1.0,
+            dc.mean_motor_efficiency.is_finite() && dc.mean_motor_efficiency > 0.0 && dc.mean_motor_efficiency <= 1.0,
             "eff_pmsm_wltp: WLTP mean_motor_efficiency = {:.6} outside (0, 1]",
             dc.mean_motor_efficiency
         );

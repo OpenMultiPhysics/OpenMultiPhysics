@@ -6,8 +6,8 @@
 //! error to about −0.14 % (|error| < 0.5 % allowed with either quadrature, at ka = 0.1 … 6) and the pressure error to
 //! about 7e-4 (|error| < 3e-3 relative).
 
-use omp::acoustics1d::rayleigh as ry;
 use num_complex::Complex64 as C;
+use omp::acoustics1d::rayleigh as ry;
 
 #[test]
 fn piston_power_efficiency_and_axis_pressure_match_closed_forms() {
@@ -27,7 +27,11 @@ fn piston_power_efficiency_and_axis_pressure_match_closed_forms() {
         }
         let wp = ry::power(&panels, &vn, w, rho, c, ry::Quad::Mid3);
         let sigma = ry::efficiency(&panels, &vn, wp, rho, c);
-        assert!((sigma / ry::piston_efficiency(k, a) - 1.0).abs() < 5e-3, "ka = {ka}: σ = {sigma} vs {}", ry::piston_efficiency(k, a));
+        assert!(
+            (sigma / ry::piston_efficiency(k, a) - 1.0).abs() < 5e-3,
+            "ka = {ka}: σ = {sigma} vs {}",
+            ry::piston_efficiency(k, a)
+        );
         for z in [0.5, 0.1, 0.02] {
             let p = ry::pressure(&panels, &vn, w, rho, c, [0.0, 0.0, z]);
             let e = ry::piston_axis_pressure(rho, c, a, 1.0, k, z);

@@ -8,10 +8,14 @@ use crate::common::*;
 fn pulsating_sphere_power() {
     let p = demo_id("wbm_pulsating_sphere");
     let num = |kind: &str, key: &str, default: f64| {
-        p.components.iter().find(|c| c.kind == kind).and_then(|c| match c.params.get(key) {
-            Some(Value::Num(v)) => Some(*v),
-            _ => None,
-        }).unwrap_or(default)
+        p.components
+            .iter()
+            .find(|c| c.kind == kind)
+            .and_then(|c| match c.params.get(key) {
+                Some(Value::Num(v)) => Some(*v),
+                _ => None,
+            })
+            .unwrap_or(default)
     };
     let (c0, rho0) = (num("ac_domain", "c", 340.0), num("ac_domain", "rho", 1.225));
     let a = p

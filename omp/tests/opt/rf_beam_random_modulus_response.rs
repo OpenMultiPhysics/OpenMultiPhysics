@@ -10,7 +10,8 @@
 //! `delta_0 = 3.0000 mm`, mean 3.0675 mm, std 0.3658 mm (python, same discretization).
 
 use omp::opt::random_field::{
-    lognormal_from_mean_cov, response_sensitivity, CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec,
+    CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec, lognormal_from_mean_cov,
+    response_sensitivity,
 };
 
 const L: f64 = 1.0;
@@ -33,7 +34,8 @@ fn flexibility_coefficients() -> Vec<f64> {
 
 fn build_field() -> RandomField {
     let dom = FieldDomain::line(L, N).unwrap();
-    let mut spec = RandomFieldSpec::new(CovKernel::Exponential, ELL, FieldMarginal::Translated(lognormal_from_mean_cov(E0, COV)));
+    let mut spec =
+        RandomFieldSpec::new(CovKernel::Exponential, ELL, FieldMarginal::Translated(lognormal_from_mean_cov(E0, COV)));
     spec.kl = KlSettings { max_modes: N, variance_fraction: 1.0, max_cells: 4000 };
     RandomField::build(&dom, &spec).unwrap()
 }

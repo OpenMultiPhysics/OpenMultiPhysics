@@ -48,7 +48,10 @@ fn run(transition: Transition) -> Vec<(f64, f64)> {
     println!("{transition:?}: {it} iterations, final residual {r:.2e}");
     assert!(conv, "{transition:?}: not converged to 1e-5 after {it} iterations (final residual {r:.2e})");
     let wp = s.mesh.patch("wall").unwrap();
-    let mut cf: Vec<(f64, f64)> = s.mesh.patches[wp].faces().map(|f| (s.mesh.face_center[f][0] * u0 / nu, s.wall_shear(f)[0] / (0.5 * u0 * u0))).collect();
+    let mut cf: Vec<(f64, f64)> = s.mesh.patches[wp]
+        .faces()
+        .map(|f| (s.mesh.face_center[f][0] * u0 / nu, s.wall_shear(f)[0] / (0.5 * u0 * u0)))
+        .collect();
     cf.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     cf
 }
@@ -63,18 +66,20 @@ fn at(cf: &[(f64, f64)], re: f64) -> f64 {
 fn fvm_t3a_transition() {
     let cf = run(Transition::Gamma);
     for re in [5e4, 1e5, 1.5e5, 2e5, 3e5, 4e5, 5e5] {
-        println!("Re_x {re:.1e}: Cf {:.5}, Blasius {:.5}, Schlichting {:.5}", at(&cf, re), cases::cf_blasius(re), cases::cf_schlichting(re));
+        println!(
+            "Re_x {re:.1e}: Cf {:.5}, Blasius {:.5}, Schlichting {:.5}",
+            at(&cf, re),
+            cases::cf_blasius(re),
+            cases::cf_schlichting(re)
+        );
     }
     let lam = at(&cf, 5e4) / cases::cf_blasius(5e4);
     assert!(lam > 0.85 && lam < 1.3, "not laminar at Re_x = 5e4: Cf / Blasius = {lam}");
     let onset = cf.iter().find(|p| p.0 > 3e4 && p.1 > 1.3 * cases::cf_blasius(p.0)).map(|p| p.0).unwrap_or(f64::NAN);
     println!("transition onset Re_x = {onset:.3e} (T3A: {:.1e})", cases::T3A_ONSET_REX);
     assert!(onset > 1.0e5 && onset < 2.5e5, "onset Re_x {onset}");
-    let turb_ratios: Vec<f64> = cf
-        .iter()
-        .filter(|p| p.0 >= 3.5e5 && p.0 < 5.2e5)
-        .map(|p| p.1 / cases::cf_schlichting(p.0))
-        .collect();
+    let turb_ratios: Vec<f64> =
+        cf.iter().filter(|p| p.0 >= 3.5e5 && p.0 < 5.2e5).map(|p| p.1 / cases::cf_schlichting(p.0)).collect();
     let turb_min = turb_ratios.iter().copied().fold(f64::INFINITY, f64::min);
     let turb_max = turb_ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let white_max = cf
@@ -82,7 +87,12 @@ fn fvm_t3a_transition() {
         .filter(|p| p.0 >= 3.5e5 && p.0 < 5.2e5)
         .map(|p| p.1 / cases::cf_white(p.0))
         .fold(f64::NEG_INFINITY, f64::max);
-    println!("Cf / Schlichting in [3.5e5, 5.2e5): min {turb_min:.3}, max {turb_max:.3} (max Cf / White {white_max:.3})");
+    println!(
+        "Cf / Schlichting in [3.5e5, 5.2e5): min {turb_min:.3}, max {turb_max:.3} (max Cf / White {white_max:.3})"
+    );
     assert!(turb_min >= 0.80, "transition not complete downstream: min Cf / Schlichting = {turb_min}");
-    assert!(turb_max <= 1.20 && white_max <= 1.20, "turbulent Cf overshoot too high: max Cf / Schlichting = {turb_max}, Cf / White = {white_max}");
+    assert!(
+        turb_max <= 1.20 && white_max <= 1.20,
+        "turbulent Cf overshoot too high: max Cf / Schlichting = {turb_max}, Cf / White = {white_max}"
+    );
 }

@@ -17,7 +17,9 @@ fn pde_fe_component_room_modes() {
     assert_eq!(p.study.kind, StudyKind::Modal);
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let metric = |name: &str| r.metrics.iter().find(|m| m.0 == "Room" && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {name}"));
+    let metric = |name: &str| {
+        r.metrics.iter().find(|m| m.0 == "Room" && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {name}"))
+    };
     let exact = [0.0, 34.300, 42.875, 54.907, 68.600, 80.896, 85.750, 92.356, 102.900, 109.814];
     for (i, e) in exact.iter().enumerate() {
         let f = metric(&format!("f {}", i + 1));

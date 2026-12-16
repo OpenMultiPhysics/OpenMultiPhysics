@@ -77,7 +77,15 @@ fn model(semi: [f64; 3], rot: [f64; 3], scale: f64, nsc: bool, tilted: bool, t_e
         "E",
         200.0,
         0.0,
-        &[("density", n(RHO)), ("pos", v3(0.4 * scale, -0.3 * scale, z0)), ("rot", v3(rot[0], rot[1], rot[2])), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.0)), ("young", n(young))],
+        &[
+            ("density", n(RHO)),
+            ("pos", v3(0.4 * scale, -0.3 * scale, z0)),
+            ("rot", v3(rot[0], rot[1], rot[2])),
+            ("collide", b(true)),
+            ("friction", n(0.5)),
+            ("restitution", n(0.0)),
+            ("young", n(young)),
+        ],
     );
     bld.set_geom(body, ellipsoid_asset("E", [0.0; 3], s));
     let mut p = bld.p;
@@ -106,7 +114,11 @@ fn ellipsoid_multicore_contact() {
 
     // ---- rest height and contact force, ellipsoids placed flat
     // (semi-axes at unit size, rotation that puts the smallest semi-axis vertical)
-    let flat = [("oblate", [0.06, 0.06, 0.03], [0.0, 0.0, 0.0]), ("triaxial", [0.02, 0.03, 0.05], [0.0, 90.0, 0.0]), ("prolate, lying", [0.03, 0.03, 0.06], [90.0, 0.0, 0.0])];
+    let flat = [
+        ("oblate", [0.06, 0.06, 0.03], [0.0, 0.0, 0.0]),
+        ("triaxial", [0.02, 0.03, 0.05], [0.0, 90.0, 0.0]),
+        ("prolate, lying", [0.03, 0.03, 0.06], [90.0, 0.0, 0.0]),
+    ];
     for scale in [1.0, 10.0] {
         for nsc in [false, true] {
             for (kind, semi, rot) in flat {
@@ -129,12 +141,18 @@ fn ellipsoid_multicore_contact() {
                 };
                 let f_tol = if nsc { 0.05 } else { 0.005 };
                 let tag = format!("{kind} ×{scale} {}", if nsc { "NSC" } else { "SMC" });
-                eprintln!("{tag}: rest height {z_rest:.6} (expected {z_exp:.6}), contact force {f_body:.4} on the body, {f_floor:.4} on the floor (m·g = {:.4} N)", m * G);
+                eprintln!(
+                    "{tag}: rest height {z_rest:.6} (expected {z_exp:.6}), contact force {f_body:.4} on the body, {f_floor:.4} on the floor (m·g = {:.4} N)",
+                    m * G
+                );
                 if (z_rest - z_exp).abs() > z_tol {
                     fails.push(format!("{tag}: rest height {z_rest:.6} m vs {z_exp:.6} m (smallest semi-axis {smin} m, tolerance {z_tol:.1e} m)"));
                 }
                 if (f_body - m * G).abs() > f_tol * m * G || (-f_floor - m * G).abs() > f_tol * m * G {
-                    fails.push(format!("{tag}: contact force {f_body:.4} N on the body, {f_floor:.4} N on the floor vs m·g = {:.4} N", m * G));
+                    fails.push(format!(
+                        "{tag}: contact force {f_body:.4} N on the body, {f_floor:.4} N on the floor vs m·g = {:.4} N",
+                        m * G
+                    ));
                 }
             }
         }
@@ -142,7 +160,9 @@ fn ellipsoid_multicore_contact() {
 
     // ---- tilted starts: no energy gain, no tunneling
     for scale in [1.0, 10.0] {
-        for (kind, semi, rot) in [("oblate", [0.06, 0.06, 0.03], [30.0, 0.0, 0.0]), ("triaxial", [0.02, 0.03, 0.05], [20.0, 50.0, 0.0])] {
+        for (kind, semi, rot) in
+            [("oblate", [0.06, 0.06, 0.03], [30.0, 0.0, 0.0]), ("triaxial", [0.02, 0.03, 0.05], [20.0, 50.0, 0.0])]
+        {
             let (p, s) = model(semi, rot, scale, false, true, 2.5);
             let r = run(&p, 0);
             let smin = s.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -153,7 +173,10 @@ fn ellipsoid_multicore_contact() {
             let gain = ke.iter().zip(&pe).map(|(k, v)| k + v - e0).fold(f64::NEG_INFINITY, f64::max);
             let zmin = channel(&r, "E", "position z").iter().cloned().fold(f64::INFINITY, f64::min);
             let tag = format!("tilted {kind} ×{scale} SMC");
-            eprintln!("{tag}: largest energy gain {gain:.3e} J (m·g·smin = {:.3e} J), lowest center {zmin:.5} m (smallest semi-axis {smin} m)", m * G * smin);
+            eprintln!(
+                "{tag}: largest energy gain {gain:.3e} J (m·g·smin = {:.3e} J), lowest center {zmin:.5} m (smallest semi-axis {smin} m)",
+                m * G * smin
+            );
             if gain > 0.01 * m * G * smin {
                 fails.push(format!("{tag}: the energy grew by {gain:.3e} J (limit {:.3e} J)", 0.01 * m * G * smin));
             }

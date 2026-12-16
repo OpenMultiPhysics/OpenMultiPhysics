@@ -8,7 +8,19 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-const PLATFORM_TOOLS: [&str; 11] = ["validate_spec", "synthesize_from_spec", "train_rom", "predict_rom", "train_field_rom", "save_rom", "export_rom", "attest_model", "pkg_search", "pkg_install", "run_on_workers"];
+const PLATFORM_TOOLS: [&str; 11] = [
+    "validate_spec",
+    "synthesize_from_spec",
+    "train_rom",
+    "predict_rom",
+    "train_field_rom",
+    "save_rom",
+    "export_rom",
+    "attest_model",
+    "pkg_search",
+    "pkg_install",
+    "run_on_workers",
+];
 
 fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
     call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
@@ -49,16 +61,32 @@ fn valid_spec_is_accepted_and_normalized() {
 #[test]
 fn example_spec_file_and_schema_file_are_consistent() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ex: Value = serde_json::from_str(&std::fs::read_to_string(root.join("examples/requirements/heated_mass_cooling.json")).unwrap()).unwrap();
+    let ex: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("examples/requirements/heated_mass_cooling.json")).unwrap(),
+    )
+    .unwrap();
     let r = validate(&ex);
     assert!(r.ok(), "{:?}", r.errors);
-    let schema: Value = serde_json::from_str(&std::fs::read_to_string(root.join("examples/requirements/requirements_schema.json")).unwrap()).unwrap();
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("examples/requirements/requirements_schema.json")).unwrap(),
+    )
+    .unwrap();
     // every top-level field the validator accepts is described by the schema file, and the reverse
     let props: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
     for k in ex.as_object().unwrap().keys() {
         assert!(props.iter().any(|p| *p == k), "schema lacks '{k}'");
     }
-    for f in ["study", "design_variables", "targets", "constraints", "budget", "verification", "geometry", "build_hints", "physics_scope"] {
+    for f in [
+        "study",
+        "design_variables",
+        "targets",
+        "constraints",
+        "budget",
+        "verification",
+        "geometry",
+        "build_hints",
+        "physics_scope",
+    ] {
         assert!(props.iter().any(|p| *p == f), "schema lacks '{f}'");
     }
 }
@@ -171,7 +199,14 @@ fn spec_without_objective_optimizes_the_first_bound_target() {
 
 #[test]
 fn criterion_checks_use_tolerances() {
-    let c = |goal: &str, value: Option<f64>, tol: Tolerance| Criterion { id: "x".into(), expr: "1".into(), goal: goal.into(), value, tolerance: tol, ..Default::default() };
+    let c = |goal: &str, value: Option<f64>, tol: Tolerance| Criterion {
+        id: "x".into(),
+        expr: "1".into(),
+        goal: goal.into(),
+        value,
+        tolerance: tol,
+        ..Default::default()
+    };
     let eq = c("equal", Some(100.0), Tolerance { abs: None, rel: Some(0.02) });
     assert!(eq.check(101.9).0 && !eq.check(102.5).0);
     // equal without tolerance: 1 % relative
@@ -198,7 +233,10 @@ fn platform_tools_have_well_formed_schemas() {
             assert!(props.contains_key(r.as_str().unwrap()), "{name}: required '{r}' is not a property");
         }
         for (k, p) in props {
-            assert!(p.get("description").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()), "{name}.{k}: no description");
+            assert!(
+                p.get("description").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()),
+                "{name}.{k}: no description"
+            );
         }
         let m = d.mcp();
         assert_eq!(m["name"], name);
@@ -247,7 +285,9 @@ fn synthesize_on_an_empty_model_returns_a_build_brief() {
     assert!(r.contains("Convection") && r.contains("hA"), "{r}");
     let p = call(&l, "synthesize_from_spec", json!({"spec": good_spec(), "stage": "plan"})).unwrap();
     assert!(p.contains("PLAN") && !p.contains("NEEDS_BUILD"), "{p}");
-    assert!(call(&l, "synthesize_from_spec", json!({"spec": good_spec(), "stage": "dance"})).unwrap_err().contains("stage"));
+    assert!(
+        call(&l, "synthesize_from_spec", json!({"spec": good_spec(), "stage": "dance"})).unwrap_err().contains("stage")
+    );
     // an invalid spec is refused with the field names
     let mut bad = good_spec();
     bad["targets"] = json!([]);

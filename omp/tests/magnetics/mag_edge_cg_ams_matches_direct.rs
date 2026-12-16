@@ -69,10 +69,7 @@ fn torus_pec_box_bz(r_maj: f64, a_min: f64, ni: f64, box_l: f64, z: f64) -> (f64
         p.2 = ni * p.2 / w_sum;
     }
 
-    let bz_free: f64 = pts
-        .iter()
-        .map(|&(r, z0, cur)| loop_bz_on_axis(z, 0.0, 0.0, z0, r, cur, 1))
-        .sum();
+    let bz_free: f64 = pts.iter().map(|&(r, z0, cur)| loop_bz_on_axis(z, 0.0, 0.0, z0, r, cur, 1)).sum();
 
     let n_img: i32 = 4;
     let mut bz_box = 0.0;
@@ -116,7 +113,13 @@ fn ring_model(linear_solver: &str) -> Project {
         use_total_potential: Some(false),
     };
     let regions = vec![
-        region(0, "air", "Air", vec![union(Shape::Box { center: [0.0; 3], size: [0.24; 3], rot: [0.0; 3] }), subtract(torus.clone())], None),
+        region(
+            0,
+            "air",
+            "Air",
+            vec![union(Shape::Box { center: [0.0; 3], size: [0.24; 3], rot: [0.0; 3] }), subtract(torus.clone())],
+            None,
+        ),
         region(1, "coil", "Copper", vec![union(torus)], Some(0.0)),
     ];
     let mut b = B::new("ring coil", "");
@@ -141,10 +144,19 @@ fn ring_model(linear_solver: &str) -> Project {
         "Coil",
         400.0,
         50.0,
-        &[("region", Value::Text("coil".into())), ("coil_shape", ch("Region / Mesh")), ("center", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("turns", i(100)), ("i_src", f(FnSpec::Const { v: 2.0 }))],
+        &[
+            ("region", Value::Text("coil".into())),
+            ("coil_shape", ch("Region / Mesh")),
+            ("center", v3(0.0, 0.0, 0.0)),
+            ("axis", v3(0.0, 0.0, 1.0)),
+            ("turns", i(100)),
+            ("i_src", f(FnSpec::Const { v: 2.0 })),
+        ],
     );
-    let centre = b.add("mag_field_probe", "Centre", 400.0, 150.0, &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))]);
-    let axial = b.add("mag_field_probe", "Axial", 400.0, 200.0, &[("pos", v3(0.0, 0.0, 0.05)), ("component", ch("Bz"))]);
+    let centre =
+        b.add("mag_field_probe", "Centre", 400.0, 150.0, &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))]);
+    let axial =
+        b.add("mag_field_probe", "Axial", 400.0, 200.0, &[("pos", v3(0.0, 0.0, 0.05)), ("component", ch("Bz"))]);
     for c in [w, centre, axial] {
         b.con(c, "domain", dom, "domain");
     }
@@ -154,7 +166,9 @@ fn ring_model(linear_solver: &str) -> Project {
 }
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2).unwrap_or_else(|| panic!("metric {comp} / {name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>()))
+    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).map(|m| m.2).unwrap_or_else(|| {
+        panic!("metric {comp} / {name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())
+    })
 }
 
 #[test]
@@ -192,22 +206,20 @@ fn mag_edge_cg_ams_matches_direct() {
     let w_box_ref = 0.5 * l_box_ref * i_ring * i_ring;
 
     let w_d = metric(&direct, "Dom", "stored energy");
-    assert!(
-        rel(w_d, w_box_ref) < 0.06,
-        "stored energy {w_d:.6e} J vs image-corrected Grover {w_box_ref:.6e} J"
-    );
+    assert!(rel(w_d, w_box_ref) < 0.06, "stored energy {w_d:.6e} J vs image-corrected Grover {w_box_ref:.6e} J");
 
     // Winding channels: the imposed current and Psi = L I with L = 2 W / I^2.
-    assert!((last(&direct, "Coil", "current") - i_ring).abs() < 1e-12, "winding current {}", last(&direct, "Coil", "current"));
+    assert!(
+        (last(&direct, "Coil", "current") - i_ring).abs() < 1e-12,
+        "winding current {}",
+        last(&direct, "Coil", "current")
+    );
     let psi_d = last(&direct, "Coil", "flux linkage Ψ");
     let l_d = last(&direct, "Coil", "inductance L");
     let l_energy = 2.0 * w_d / (i_ring * i_ring);
     assert!(psi_d > 0.0, "flux linkage of the ring winding {psi_d} Wb is not positive");
     assert!(rel(l_d, l_energy) < 1e-3, "inductance L = Psi / I = {l_d} H vs 2 W / I^2 = {l_energy} H");
-    assert!(
-        rel(l_d, l_box_ref) < 0.06,
-        "ring inductance {l_d:.6e} H vs image-corrected Grover {l_box_ref:.6e} H"
-    );
+    assert!(rel(l_d, l_box_ref) < 0.06, "ring inductance {l_d:.6e} H vs image-corrected Grover {l_box_ref:.6e} H");
 
     for (what, d, a) in [
         ("centre Bz", bz_d, bz_a),

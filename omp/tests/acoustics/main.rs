@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod aero_bpm_and_cryo_slosh;
 mod duct_area_transitions_expansion_chamber_tl;
 mod duct_examples_reproduce_analytic_transmission_loss;
 mod duct_model_validation_reports_errors;
@@ -31,6 +32,7 @@ mod tmm_lossless_elements_are_reciprocal;
 mod tmm_mean_flow_junction_conserves_acoustic_energy;
 mod tmm_perforated_tube_limits_and_passivity;
 mod tmm_quarter_wave_and_helmholtz_tuning;
+mod transducer_klippel_directivity;
 mod vibroacoustic_plate_cavity_modes_match_dowell;
 mod wbm_blocks_split_duct_matches_plane_wave;
 mod wbm_duct_end_walls_match_plane_wave;

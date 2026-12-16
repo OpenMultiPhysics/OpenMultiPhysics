@@ -29,15 +29,16 @@ fn dynamic_loop_conserves_its_charge() {
             start = Some(k);
         }
         if let Some(k0) = start
-            && (on[k] > 0.5 || k + 1 == r.time.len()) {
-                let k1 = k - 1;
-                if r.time[k1] - r.time[k0] > 120.0 {
-                    let (d0, d1) = (pd[k0] - ps[k0], pd[k1] - ps[k1]);
-                    assert!(d1 < 0.5 * d0, "off {} … {} s: Δp {d0} → {d1} Pa", r.time[k0], r.time[k1]);
-                    checked += 1;
-                }
-                start = None;
+            && (on[k] > 0.5 || k + 1 == r.time.len())
+        {
+            let k1 = k - 1;
+            if r.time[k1] - r.time[k0] > 120.0 {
+                let (d0, d1) = (pd[k0] - ps[k0], pd[k1] - ps[k1]);
+                assert!(d1 < 0.5 * d0, "off {} … {} s: Δp {d0} → {d1} Pa", r.time[k0], r.time[k1]);
+                checked += 1;
             }
+            start = None;
+        }
     }
     assert!(checked > 0, "no off period longer than two minutes");
 }

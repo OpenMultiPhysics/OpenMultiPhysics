@@ -33,7 +33,11 @@ struct Out {
 fn nozzle(chem: &str) -> Out {
     let p = nozzle_fv(MODEL_2D, chem, true, 1197.0, 1e-3, 2e-4, (60, 10, 16));
     let r = run(&p, 1);
-    Out { isp: metric(&r, "Nozzle", "specific impulse (final, transient)"), isp_1d: metric(&r, "Nozzle", "quasi-1D steady: specific impulse (back pressure)"), x_h2o: last(&r, "Nozzle", "exit X H2O") }
+    Out {
+        isp: metric(&r, "Nozzle", "specific impulse (final, transient)"),
+        isp_1d: metric(&r, "Nozzle", "quasi-1D steady: specific impulse (back pressure)"),
+        x_h2o: last(&r, "Nozzle", "exit X H2O"),
+    }
 }
 
 #[test]
@@ -42,13 +46,35 @@ fn isp_frozen_below_finite_rate_below_equilibrium() {
         return;
     }
     let (fr, kn, eq) = (nozzle(CHEM_FROZEN), nozzle(CHEM_KIN), nozzle(CHEM_EQ));
-    assert!(fr.isp < kn.isp && kn.isp < eq.isp, "Isp frozen {} s, finite rate {} s, equilibrium {} s", fr.isp, kn.isp, eq.isp);
-    assert!((kn.isp - fr.isp) > 0.5 * (eq.isp - fr.isp), "finite-rate gain {} s of the equilibrium gain {} s", kn.isp - fr.isp, eq.isp - fr.isp);
-    assert!(fr.x_h2o < kn.x_h2o && kn.x_h2o < eq.x_h2o, "exit H2O mole fraction frozen {}, finite rate {}, equilibrium {}", fr.x_h2o, kn.x_h2o, eq.x_h2o);
+    assert!(
+        fr.isp < kn.isp && kn.isp < eq.isp,
+        "Isp frozen {} s, finite rate {} s, equilibrium {} s",
+        fr.isp,
+        kn.isp,
+        eq.isp
+    );
+    assert!(
+        (kn.isp - fr.isp) > 0.5 * (eq.isp - fr.isp),
+        "finite-rate gain {} s of the equilibrium gain {} s",
+        kn.isp - fr.isp,
+        eq.isp - fr.isp
+    );
+    assert!(
+        fr.x_h2o < kn.x_h2o && kn.x_h2o < eq.x_h2o,
+        "exit H2O mole fraction frozen {}, finite rate {}, equilibrium {}",
+        fr.x_h2o,
+        kn.x_h2o,
+        eq.x_h2o
+    );
 
     // against the quasi-1D steady analysis of the same chamber state
     for (name, o) in [("frozen", &fr), ("equilibrium", &eq)] {
-        assert!(o.isp < o.isp_1d && rel(o.isp, o.isp_1d) < 1.5e-2, "{name}: 2D Isp {} s vs quasi-1D {} s", o.isp, o.isp_1d);
+        assert!(
+            o.isp < o.isp_1d && rel(o.isp, o.isp_1d) < 1.5e-2,
+            "{name}: 2D Isp {} s vs quasi-1D {} s",
+            o.isp,
+            o.isp_1d
+        );
     }
     // the finite-rate flow cannot beat the equilibrium one of the quasi-1D analysis (which has no divergence loss)
     assert!(kn.isp < eq.isp_1d, "finite-rate Isp {} s above the quasi-1D equilibrium {} s", kn.isp, eq.isp_1d);

@@ -9,9 +9,9 @@
 //!      the armature through the air-gap center plane (< 2% agreement).
 
 use crate::common::*;
-use omp::fe::{ElemShape, MeshParams};
 use omp::fe::geom::Region;
 use omp::fe::mesh2d::mesh_multiregion_2d;
+use omp::fe::{ElemShape, MeshParams};
 use omp::mag::MU0;
 use omp::mag::fem2d::{Bc2D, Fem2dModel, RegionProp2D, Winding2D};
 use omp::mag::force::{mst_polyline_2d, virtual_work_2d};
@@ -242,12 +242,7 @@ fn maxwell_stress_and_virtual_work_airgap_force() {
     let sol = fem.solve_static(&[10.0]).unwrap();
     let f_vw = virtual_work_2d(&fem, &sol, &[2], [0.0, 0.0]).unwrap();
     // CCW contour enclosing armature through mid-gap y = 0.5*g
-    let contour = [
-        [-0.045, 0.5 * g],
-        [0.045, 0.5 * g],
-        [0.045, g + 0.032],
-        [-0.045, g + 0.032],
-    ];
+    let contour = [[-0.045, 0.5 * g], [0.045, 0.5 * g], [0.045, g + 0.032], [-0.045, g + 0.032]];
     let f_mst = mst_polyline_2d(&fem, &sol, &contour, [0.0, 0.0], true, 16).unwrap();
     assert!(
         f_mst.force[1] < 0.0 && f_vw.force[1] < 0.0,

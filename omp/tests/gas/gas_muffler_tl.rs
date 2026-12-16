@@ -11,11 +11,16 @@ fn muffler_transmission_loss_matches_expansion_chamber_formula() {
     let y = mech.y_of_x("O2:1, N2:3.76").unwrap();
     let c = mech.mix(&y).sound(298.15);
     let (m, l) = (9.0f64, 0.3);
-    let sp = r.spectra.iter().find(|s| s.comp == "Source" && s.name == "transmission loss").expect("TL spectrum of the Acoustic Source");
+    let sp = r
+        .spectra
+        .iter()
+        .find(|s| s.comp == "Source" && s.name == "transmission loss")
+        .expect("TL spectrum of the Acoustic Source");
     let mut worst: f64 = 0.0;
     let mut tl_max: f64 = 0.0;
     for (f, tl) in sp.freq.iter().zip(&sp.data) {
-        let th = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (2.0 * std::f64::consts::PI * f / c * l).sin().powi(2)).log10();
+        let th = 10.0
+            * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (2.0 * std::f64::consts::PI * f / c * l).sin().powi(2)).log10();
         if *f <= 450.0 {
             worst = worst.max((tl - th).abs());
             tl_max = tl_max.max(*tl);
@@ -27,6 +32,11 @@ fn muffler_transmission_loss_matches_expansion_chamber_formula() {
     let tl_peak_exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2)).log10();
     assert!((tl_max - tl_peak_exact).abs() < 0.6, "peak TL {tl_max} dB vs analytic {tl_peak_exact:.2} dB");
     // chamber half-wave resonance (c/(2L) ≈ 578 Hz): TL close to zero
-    let (fmin, tlmin) = sp.freq.iter().zip(&sp.data).filter(|(f, _)| **f > 500.0 && **f < 650.0).fold((0.0, f64::MAX), |a, (f, t)| if *t < a.1 { (*f, *t) } else { a });
+    let (fmin, tlmin) = sp
+        .freq
+        .iter()
+        .zip(&sp.data)
+        .filter(|(f, _)| **f > 500.0 && **f < 650.0)
+        .fold((0.0, f64::MAX), |a, (f, t)| if *t < a.1 { (*f, *t) } else { a });
     assert!(tlmin < 1.0 && (fmin - c / (2.0 * l)).abs() < 12.0, "TL minimum {tlmin} dB at {fmin} Hz");
 }

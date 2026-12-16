@@ -28,7 +28,11 @@ fn helmholtz_3d_result_raster_shows_the_solution_range() {
         assert!(a.rgba == b.rgba, "{label}: two renders differ");
         if label == "thumbnail" {
             let fg = foreground_fraction(&a.rgba, BG_LIGHT.to_array());
-            assert!((0.05..=0.95).contains(&fg), "{label}: {:.1} % of the pixels differ from the background", 100.0 * fg);
+            assert!(
+                (0.05..=0.95).contains(&fg),
+                "{label}: {:.1} % of the pixels differ from the background",
+                100.0 * fg
+            );
             let (name, lo, hi) = a.sidecar.legend.clone().expect("the magnetics display has a legend");
             assert!(name.contains("|B|"), "legend label {name}");
             assert!(lo.abs() < 1e-12, "the |B| scale starts at 0, got {lo}");

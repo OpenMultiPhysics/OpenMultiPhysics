@@ -22,8 +22,30 @@ fn thermal_fe_lumped_link_flux_conservation() {
     let q = b.add("th_heat_source", "Heater", 0.0, 0.0, &[("P", f(FnSpec::Const { v: pw }))]);
     let m = b.add("th_mass", "Node", 150.0, 0.0, &[("c", n(5.0)), ("T0", n(300.0))]);
     let link = b.add("th_conduction", "Link", 300.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(g))]);
-    let bar = b.add("fe_solid", "Bar", 450.0, 0.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(0.01)), ("min_size", n(0.01)), ("rho", n(1000.0)), ("k", n(k)), ("cp", n(100.0)), ("T0", n(300.0))]);
-    b.set_fe(bar, solid_box([0.0; 3], [l, side, side], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let bar = b.add(
+        "fe_solid",
+        "Bar",
+        450.0,
+        0.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(0.01)),
+            ("min_size", n(0.01)),
+            ("rho", n(1000.0)),
+            ("k", n(k)),
+            ("cp", n(100.0)),
+            ("T0", n(300.0)),
+        ],
+    );
+    b.set_fe(
+        bar,
+        solid_box(
+            [0.0; 3],
+            [l, side, side],
+            vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("x1", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     let cold = b.add("th_temperature", "Cold", 600.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     b.con(q, "node", m, "node");
     b.con(link, "a", m, "node");
@@ -39,12 +61,20 @@ fn thermal_fe_lumped_link_flux_conservation() {
     s.gravity = [0.0; 3];
     s.solver_qr = false;
     let r = run(&b.p, 0);
-    let (t_node, t_face, t_cold) = (last(&r, "Node", "temperature"), last(&r, "Bar", "x0 temperature mean"), last(&r, "Bar", "x1 temperature mean"));
+    let (t_node, t_face, t_cold) = (
+        last(&r, "Node", "temperature"),
+        last(&r, "Bar", "x0 temperature mean"),
+        last(&r, "Bar", "x1 temperature mean"),
+    );
     let t_exact_face = 300.0 + pw * l / (k * a);
     assert!((t_cold - 300.0).abs() < 1e-6, "fixed face {t_cold} K");
     assert!((t_face - t_exact_face).abs() < 0.05, "FE face next to the link {t_face} K vs {t_exact_face} K");
     assert!((t_node - (t_exact_face + pw / g)).abs() < 0.05, "lumped node {t_node} K vs {} K", t_exact_face + pw / g);
-    assert!((last(&r, "Link", "temperature b") - t_face).abs() < 0.05, "network end of the link {} K vs FE face {t_face} K", last(&r, "Link", "temperature b"));
+    assert!(
+        (last(&r, "Link", "temperature b") - t_face).abs() < 0.05,
+        "network end of the link {} K vs FE face {t_face} K",
+        last(&r, "Link", "temperature b")
+    );
     let q_net = last(&r, "Link", "heat flow");
     let q_fe = k * a * (t_face - t_cold) / l;
     assert!(rel(q_net, pw) < 5e-3, "network flux {q_net} W vs {pw} W");

@@ -49,9 +49,22 @@ fn nodal_loads_on_armature_sum_to_virtual_work_wrench() {
         (3, Region::new(&[union(coil_go)]).unwrap()),
         (4, Region::new(&[union(coil_ret)]).unwrap()),
     ];
-    let mesh = mesh_multiregion_2d(&regs, &MeshParams { shape: ElemShape::Tri6, size: 0.003, min_size: 0.0008, growth: 1.3 }, None).unwrap();
+    let mesh = mesh_multiregion_2d(
+        &regs,
+        &MeshParams { shape: ElemShape::Tri6, size: 0.003, min_size: 0.0008, growth: 1.3 },
+        None,
+    )
+    .unwrap();
     let mut fem = Fem2dModel::new(mesh, depth).unwrap();
-    let iron = MagMaterial { name: "Iron".into(), bh: BhCurve::linear(5000.0), sigma: 0.0, alpha_r: 0.0, t_ref: 25.0, k_stack: 1.0, pm: None };
+    let iron = MagMaterial {
+        name: "Iron".into(),
+        bh: BhCurve::linear(5000.0),
+        sigma: 0.0,
+        alpha_r: 0.0,
+        t_ref: 25.0,
+        k_stack: 1.0,
+        pm: None,
+    };
     fem.set_region(0, RegionProp2D { mat: MagMaterial::air(), ..Default::default() });
     fem.set_region(1, RegionProp2D { mat: iron.clone(), ..Default::default() });
     fem.set_region(2, RegionProp2D { mat: iron, ..Default::default() });
@@ -61,7 +74,9 @@ fn nodal_loads_on_armature_sum_to_virtual_work_wrench() {
         .nodes
         .iter()
         .enumerate()
-        .filter(|(_, p)| (p[0].abs() - 0.080).abs() < 1e-3 || (p[1] + 0.080).abs() < 1e-3 || (p[1] - 0.060).abs() < 1e-3)
+        .filter(|(_, p)| {
+            (p[0].abs() - 0.080).abs() < 1e-3 || (p[1] + 0.080).abs() < 1e-3 || (p[1] - 0.060).abs() < 1e-3
+        })
         .map(|(i, _)| i as u32)
         .collect();
     let nb = bnodes.len();
@@ -92,10 +107,20 @@ fn nodal_loads_on_armature_sum_to_virtual_work_wrench() {
     assert!(vw.force[1] < -50.0, "armature attraction F_y = {} N", vw.force[1]);
     let f_norm = (vw.force[0].hypot(vw.force[1])).max(1.0);
     for k in 0..2 {
-        assert!((sum[k] - vw.force[k]).abs() < 1e-6 * f_norm, "nodal force sum[{k}] = {} N vs virtual work {} N", sum[k], vw.force[k]);
+        assert!(
+            (sum[k] - vw.force[k]).abs() < 1e-6 * f_norm,
+            "nodal force sum[{k}] = {} N vs virtual work {} N",
+            sum[k],
+            vw.force[k]
+        );
     }
     assert!(sum[2].abs() < 1e-9 * f_norm, "planar loads have no z component: {}", sum[2]);
-    assert!((moment[2] - vw.torque[2]).abs() < 1e-3 * vw.torque[2].abs(), "nodal moment {} N m vs virtual-work torque {} N m", moment[2], vw.torque[2]);
+    assert!(
+        (moment[2] - vw.torque[2]).abs() < 1e-3 * vw.torque[2].abs(),
+        "nodal moment {} N m vs virtual-work torque {} N m",
+        moment[2],
+        vw.torque[2]
+    );
     assert!(vw.torque[2] < 0.0, "downward force right of the pivot gives a negative torque about +z: {}", vw.torque[2]);
 
     // Ties the force to the field in the gaps: F = B_g^2 A_g / mu0, B_g = mu0 N I / (2 g) for a linear core.
@@ -138,7 +163,12 @@ fn nodal_loads_on_armature_sum_to_virtual_work_wrench() {
     let (msum, mmom) = nodal_resultant(&mapped_f, &target_pos, [pivot[0], pivot[1], 0.0]);
     for k in 0..3 {
         assert!((msum[k] - sum[k]).abs() < 1e-9 * f_norm, "mapped force[{k}] = {} vs {}", msum[k], sum[k]);
-        assert!((mmom[k] + rem_t[k] - moment[k]).abs() < 1e-9 * vw.torque[2].abs().max(1.0), "mapped moment[{k}] = {} vs {}", mmom[k] + rem_t[k], moment[k]);
+        assert!(
+            (mmom[k] + rem_t[k] - moment[k]).abs() < 1e-9 * vw.torque[2].abs().max(1.0),
+            "mapped moment[{k}] = {} vs {}",
+            mmom[k] + rem_t[k],
+            moment[k]
+        );
     }
     assert!(rem_t.iter().all(|v| v.abs() < 1e-10), "3D structural node cloud needs zero residual couple: {rem_t:?}");
 }

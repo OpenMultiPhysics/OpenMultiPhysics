@@ -27,7 +27,16 @@ fn critical_points_of_the_equations_of_state() {
     }
     // pseudo-pure R-410A: critical point of its EOS (tabulated 344.494 K / 4.9012 MPa for the blend)
     let f = pure_fluid("R410A").unwrap();
-    assert!((f.tc - 344.446).abs() < 0.01 && (f.pc / 4.8963e6 - 1.0).abs() < 1e-3, "R-410A EOS critical point {} K {} Pa", f.tc, f.pc);
-    assert!((f.crit_dpdrho() / (f.r * f.tc)).abs() < 1e-6, "R-410A: (∂p/∂ρ)_T at the EOS critical point {}", f.crit_dpdrho());
+    assert!(
+        (f.tc - 344.446).abs() < 0.01 && (f.pc / 4.8963e6 - 1.0).abs() < 1e-3,
+        "R-410A EOS critical point {} K {} Pa",
+        f.tc,
+        f.pc
+    );
+    assert!(
+        (f.crit_dpdrho() / (f.r * f.tc)).abs() < 1e-6,
+        "R-410A: (∂p/∂ρ)_T at the EOS critical point {}",
+        f.crit_dpdrho()
+    );
     assert!(f.sat_t(0.999 * f.tc).is_ok(), "R-410A saturation up to 0.999 T_c");
 }

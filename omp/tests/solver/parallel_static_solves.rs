@@ -9,7 +9,22 @@ use crate::common::*;
 fn plate() -> Project {
     let a = 0.5;
     let mut bld = B::new("plate", "");
-    let sh = bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch("BST thin shell (triangle)")), ("size", n(0.025)), ("min_size", n(0.025)), ("t", n(0.002)), ("E", n(2.1e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let sh = bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("BST thin shell (triangle)")),
+            ("size", n(0.025)),
+            ("min_size", n(0.025)),
+            ("t", n(0.002)),
+            ("E", n(2.1e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     let edges = fe::Area {
         name: "edges".into(),
         sel: vec![
@@ -20,7 +35,13 @@ fn plate() -> Project {
         ],
         surface_only: true,
     };
-    bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * a, 0.5 * a], size: [a, a], angle: 0.0 })], vec![edges, all_area("surface")]));
+    bld.set_fe(
+        sh,
+        shell(
+            vec![union(Shape::Rect { center: [0.5 * a, 0.5 * a], size: [a, a], angle: 0.0 })],
+            vec![edges, all_area("surface")],
+        ),
+    );
     let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(true))).collect();
     let s = bld.add("fixed_support", "Support", 100.0, 100.0, &prm);
     bld.con(s, "to", sh, "edges");
@@ -34,10 +55,37 @@ fn plate() -> Project {
 
 fn bar() -> Project {
     let mut bld = B::new("bar", "");
-    let blk = bld.add("fe_solid", "Bar", 300.0, 160.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(0.05)), ("min_size", n(0.05)), ("E", n(2e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))]);
-    bld.set_fe(blk, solid_box([0.0; 3], [1.0, 0.2, 0.2], vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("y0", [0.0; 3], [0.0, 1.0, 0.0]), plane_area("z0", [0.0; 3], [0.0, 0.0, 1.0]), plane_area("x1", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let blk = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        160.0,
+        &[
+            ("element", ch("Tetra 4 (corotational)")),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("E", n(2e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        blk,
+        solid_box(
+            [0.0; 3],
+            [1.0, 0.2, 0.2],
+            vec![
+                plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("y0", [0.0; 3], [0.0, 1.0, 0.0]),
+                plane_area("z0", [0.0; 3], [0.0, 0.0, 1.0]),
+                plane_area("x1", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ],
+        ),
+    );
     for (k, (area, mask)) in [("x0", "cx"), ("y0", "cy"), ("z0", "cz")].iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(c == mask))).collect();
         let s = bld.add("fixed_support", &format!("Roller {area}"), 100.0, 80.0 + 80.0 * k as f32, &prm);
         bld.con(s, "to", blk, area);
     }
@@ -62,7 +110,11 @@ fn parallel_static_solves() {
             let r = run(p, 0);
             let line = r.log.iter().find(|l| l.contains("direct solver:")).cloned().unwrap_or_default();
             // the plate's matrix is not symmetric: an LU (Accelerate before macOS 15.5: QR) of the build
-            let fast = if *pl { line.contains("LU") || line.contains("Accelerate QR") } else { line.contains("LDLᵀ") || line.contains("LU") };
+            let fast = if *pl {
+                line.contains("LU") || line.contains("Accelerate QR")
+            } else {
+                line.contains("LDLᵀ") || line.contains("LU")
+            };
             assert!(fast && !line.contains("sparse QR"), "fast factorization expected: {line}");
             answer(&r, *pl)
         })

@@ -10,14 +10,16 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
 }
 
 fn text_of(p: &Project, comp: &str, key: &str) -> String {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Text(s)) => s.clone(),
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -31,7 +33,10 @@ fn contact_force_integral_loop_regulates_the_normal_force() {
     let f_t = num_of(&p, "Error", "bias");
     let ki: f64 = text_of(&p, "Integrator", "b_mat").trim().parse().expect("integrator gain");
     let (w, push_final) = (m * g, f_t - m * g);
-    assert!((ki - 5.0).abs() < 1e-12 && (f_t - 40.0).abs() < 1e-12 && (push_final - 20.38).abs() < 0.01, "example constants changed");
+    assert!(
+        (ki - 5.0).abs() < 1e-12 && (f_t - 40.0).abs() < 1e-12 && (push_final - 20.38).abs() < 0.01,
+        "example constants changed"
+    );
     let r = run(&p, 0);
     let t = r.time.clone();
     assert!(t[t.len() - 1] >= 1.99);
@@ -54,9 +59,17 @@ fn contact_force_integral_loop_regulates_the_normal_force() {
     assert_rel_close(mean(&push), push_final, 0.02, "final push force F_t - m g");
     assert_rel_close(mean(&channel(&r, "PushCmd", "command")), push_final, 0.02, "final actuator command");
     // no tangential force; the block stays on the floor
-    assert!(ft.iter().all(|x| x.abs() < 0.1), "tangential force up to {}", ft.iter().fold(0.0_f64, |a, b| a.max(b.abs())));
+    assert!(
+        ft.iter().all(|x| x.abs() < 0.1),
+        "tangential force up to {}",
+        ft.iter().fold(0.0_f64, |a, b| a.max(b.abs()))
+    );
     let z = channel(&r, "Block", "position z");
-    assert!(z.iter().all(|&v| (v - z[0]).abs() < 2e-3), "block moved by {} m", z.iter().fold(0.0_f64, |a, &b| a.max((b - z[0]).abs())));
+    assert!(
+        z.iter().all(|&v| (v - z[0]).abs() < 2e-3),
+        "block moved by {} m",
+        z.iter().fold(0.0_f64, |a, &b| a.max((b - z[0]).abs()))
+    );
     // the 30 N crossing time tau ln((F_t - m g)/(F_t - 30)) = 0.142 s
     let i30 = fnn.iter().position(|&x| x >= 30.0).expect("fn never reaches 30 N");
     let t30 = (push_final / (f_t - 30.0)).ln() / ki;

@@ -37,7 +37,11 @@ fn region_tools_write_read_and_clear_with_clear_errors() {
     assert!(ok(&l, "get_mag_regions", json!({"component": "Dom"})).ends_with("mag_regions: (none)"));
 
     // an array; the material of a region that names none is air
-    let r = ok(&l, "set_mag_regions", json!({"component": "Dom", "regions": [{"name": "core", "material": "M19"}, {"name": "gap"}]}));
+    let r = ok(
+        &l,
+        "set_mag_regions",
+        json!({"component": "Dom", "regions": [{"name": "core", "material": "M19"}, {"name": "gap"}]}),
+    );
     assert_eq!(r, "set mag_regions on Dom (2 region(s): core (M19), gap (Air))");
     let g = ok(&l, "get_mag_regions", json!({"component": "Dom"}));
     let body = g.split_once("mag_regions:\n").unwrap().1;
@@ -47,12 +51,17 @@ fn region_tools_write_read_and_clear_with_clear_errors() {
     assert_eq!(stored[1]["material"], "Air");
 
     // the object form with a source current density, and the JSON string form
-    ok(&l, "set_mag_regions", json!({"component": "Dom", "regions": {"regions": [{"name": "coil", "material": "Copper", "j_src": 1.0e6}]}}));
+    ok(
+        &l,
+        "set_mag_regions",
+        json!({"component": "Dom", "regions": {"regions": [{"name": "coil", "material": "Copper", "j_src": 1.0e6}]}}),
+    );
     let g = ok(&l, "get_mag_regions", json!({"component": "Dom"}));
     let stored: Vec<Value> = serde_json::from_str(g.split_once("mag_regions:\n").unwrap().1).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0]["j_src"].as_f64(), Some(1.0e6));
-    let r = ok(&l, "set_mag_regions", json!({"component": "Dom", "regions": r#"[{"name": "s", "material": "Copper"}]"#}));
+    let r =
+        ok(&l, "set_mag_regions", json!({"component": "Dom", "regions": r#"[{"name": "s", "material": "Copper"}]"#}));
     assert!(r.contains("1 region(s): s (Copper)"), "{r}");
 
     // an empty string clears
@@ -61,7 +70,12 @@ fn region_tools_write_read_and_clear_with_clear_errors() {
 
     // errors name the rule
     let e = call(&l, "set_mag_regions", json!({"component": "B", "regions": [{"name": "x"}]})).unwrap_err();
-    assert!(e.contains("B [body] does not support mag_regions") && e.contains("mag_domain_2d") && e.contains("mag_domain_3d"), "{e}");
+    assert!(
+        e.contains("B [body] does not support mag_regions")
+            && e.contains("mag_domain_2d")
+            && e.contains("mag_domain_3d"),
+        "{e}"
+    );
     let e = call(&l, "get_mag_regions", json!({"component": "B"})).unwrap_err();
     assert!(e.contains("B [body] has no mag_regions"), "{e}");
     let e = call(&l, "get_mag_regions", json!({"component": "Zed"})).unwrap_err();
@@ -102,7 +116,14 @@ fn field_summary_of_the_saturable_c_core_closes_amperes_law() {
     assert_eq!((s["case"].as_u64(), s["demagnetized"].as_bool()), (Some(0), Some(false)));
     let dom = &s["domains"][0];
     assert_eq!(dom["kind"], "0D reluctance network");
-    let branch = |comp: &str| dom["branches"].as_array().unwrap().iter().find(|b| b["comp"] == comp).unwrap_or_else(|| panic!("no branch {comp}: {dom}"));
+    let branch = |comp: &str| {
+        dom["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["comp"] == comp)
+            .unwrap_or_else(|| panic!("no branch {comp}: {dom}"))
+    };
     let (core, gap, winding) = (branch("Core"), branch("AirGap"), branch("Winding"));
     let f = |b: &Value, k: &str| b[k].as_f64().unwrap();
 
@@ -115,7 +136,12 @@ fn field_summary_of_the_saturable_c_core_closes_amperes_law() {
     // the gap: B = Phi / A_g, H = B / mu0, W = Phi^2 g / (2 mu0 A_g), F = W / g
     let (a_g, g) = (4e-4, 1e-3);
     assert!(close(f(gap, "b_t"), phi / a_g, 1e-3), "gap B {} vs Phi/A {}", f(gap, "b_t"), phi / a_g);
-    assert!(close(f(gap, "h_am"), f(gap, "b_t") / MU0, 1e-4), "gap H {} vs B/mu0 {}", f(gap, "h_am"), f(gap, "b_t") / MU0);
+    assert!(
+        close(f(gap, "h_am"), f(gap, "b_t") / MU0, 1e-4),
+        "gap H {} vs B/mu0 {}",
+        f(gap, "h_am"),
+        f(gap, "b_t") / MU0
+    );
     let w_gap = phi * phi * g / (2.0 * MU0 * a_g);
     assert!(close(f(gap, "energy_j"), w_gap, 1e-3), "gap energy {} vs {w_gap}", f(gap, "energy_j"));
     assert!(close(f(gap, "force_n").abs(), w_gap / g, 1e-3), "gap force {} vs {}", f(gap, "force_n"), w_gap / g);
@@ -125,12 +151,17 @@ fn field_summary_of_the_saturable_c_core_closes_amperes_law() {
     assert!(close(s["total_copper_loss_w"].as_f64().unwrap(), 288.0, 1e-4), "{}", s["total_copper_loss_w"]);
     assert!(s["peak_b_t"].as_f64().unwrap() >= f(core, "b_t") - 1e-9);
     let stored: f64 = dom["branches"].as_array().unwrap().iter().map(|b| f(b, "energy_j")).sum();
-    assert!(close(stored, s["total_stored_energy_j"].as_f64().unwrap(), 1e-9), "branch energies {stored} vs total {}", s["total_stored_energy_j"]);
+    assert!(
+        close(stored, s["total_stored_energy_j"].as_f64().unwrap(), 1e-9),
+        "branch energies {stored} vs total {}",
+        s["total_stored_energy_j"]
+    );
 
     // a domain filter that matches the network keeps it; one that matches nothing leaves no domain and zero totals
     let some: Value = serde_json::from_str(&ok(&l, "get_mag_field_summary", json!({"domain": "reluctance"}))).unwrap();
     assert_eq!(some["domains"].as_array().unwrap().len(), 1);
-    let none: Value = serde_json::from_str(&ok(&l, "get_mag_field_summary", json!({"domain": "no_such_domain"}))).unwrap();
+    let none: Value =
+        serde_json::from_str(&ok(&l, "get_mag_field_summary", json!({"domain": "no_such_domain"}))).unwrap();
     assert!(none["domains"].as_array().unwrap().is_empty());
     assert_eq!(none["peak_b_t"].as_f64(), Some(0.0));
 

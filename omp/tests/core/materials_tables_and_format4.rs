@@ -27,10 +27,10 @@
 use crate::common::*;
 use omp::expr::Verdict;
 use omp::materials::{
-    builtin_materials, find_builtin_material, MaterialCategory, MaterialDef, MaterialState,
-    PcmParams, PropLaw, TableAsset, TableAxis, TableExtrap, TableInterp, LAMBDA_D_NM, MU0, T_REF_K,
+    LAMBDA_D_NM, MU0, MaterialCategory, MaterialDef, MaterialState, PcmParams, PropLaw, T_REF_K, TableAsset, TableAxis,
+    TableExtrap, TableInterp, builtin_materials, find_builtin_material,
 };
-use omp::model::{CaseParam, PhysicsFlags, FORMAT};
+use omp::model::{CaseParam, FORMAT, PhysicsFlags};
 use std::collections::BTreeSet;
 
 fn custom_material_def() -> MaterialDef {
@@ -42,40 +42,22 @@ fn custom_material_def() -> MaterialDef {
         color: [120, 140, 160, 255],
         appearance: None,
         rho: PropLaw::Const(7900.0),
-        youngs: PropLaw::Poly {
-            coeffs: vec![205e9, -6.0e7],
-            t_ref: T_REF_K,
-        },
+        youngs: PropLaw::Poly { coeffs: vec![205e9, -6.0e7], t_ref: T_REF_K },
         poisson: PropLaw::Const(0.31),
         yield_stress: Some(PropLaw::Const(420e6)),
         hardening_modulus: Some(PropLaw::Const(1.8e9)),
         orthotropic: None,
         constitutive: None,
-        k_th: PropLaw::Table1D {
-            table: "k_of_t".into(),
-            var: "T".into(),
-        },
+        k_th: PropLaw::Table1D { table: "k_of_t".into(), var: "T".into() },
         k_th_ortho: None,
         cp: PropLaw::Const(500.0),
         alpha_cte: PropLaw::Const(1.3e-5),
         emissivity: PropLaw::Const(0.65),
-        pcm: Some(PcmParams {
-            t_melt: 400.0,
-            dt_mushy: 10.0,
-            latent_heat: 50_000.0,
-            k_liquid: 18.0,
-            cp_liquid: 600.0,
-        }),
-        sigma_el: PropLaw::Expr {
-            expr: "1.0e6 / (1 + 0.002 * (T - 293.15))".into(),
-            unit: String::new(),
-        },
+        pcm: Some(PcmParams { t_melt: 400.0, dt_mushy: 10.0, latent_heat: 50_000.0, k_liquid: 18.0, cp_liquid: 600.0 }),
+        sigma_el: PropLaw::Expr { expr: "1.0e6 / (1 + 0.002 * (T - 293.15))".into(), unit: String::new() },
         eps_r: PropLaw::Const(1.0),
         tan_delta: PropLaw::Const(0.0),
-        mu_r: PropLaw::Arrhenius {
-            pre: 10.0,
-            ea_over_r: 300.0,
-        },
+        mu_r: PropLaw::Arrhenius { pre: 10.0, ea_over_r: 300.0 },
         bh_table: None,
         bh_inline: None,
         curie_temp: Some(950.0),
@@ -94,20 +76,8 @@ fn format4_lossless_v3_migration_and_roundtrip() {
     // Build a legacy format-3 project with components and a connection, without project-level material/table assets.
     let mut bld = B::new("v3_thermal_legacy", "v3 format migration check");
     let m1 = bld.add("th_mass", "BlockA", 0.0, 0.0, &[("c", n(250.0)), ("T0", n(310.0))]);
-    let cond = bld.add(
-        "th_conduction",
-        "LinkAB",
-        150.0,
-        0.0,
-        &[("mode", ch("Thermal conductance")), ("g", n(12.5))],
-    );
-    let sink = bld.add(
-        "th_temperature",
-        "SinkB",
-        300.0,
-        0.0,
-        &[("T", f(FnSpec::Const { v: 295.0 }))],
-    );
+    let cond = bld.add("th_conduction", "LinkAB", 150.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(12.5))]);
+    let sink = bld.add("th_temperature", "SinkB", 300.0, 0.0, &[("T", f(FnSpec::Const { v: 295.0 }))]);
     bld.con(m1, "node", cond, "a");
     bld.con(cond, "b", sink, "node");
 
@@ -123,15 +93,9 @@ fn format4_lossless_v3_migration_and_roundtrip() {
     let mut migrated: Project = serde_json::from_str(&v3_json).expect("deserialize v3 project");
     assert_eq!(migrated.format, 3);
     let log = omp::migrate::migrate(&mut migrated);
-    assert!(
-        log.iter().all(|l| !l.starts_with("warning:")),
-        "unexpected migration warnings: {log:?}"
-    );
+    assert!(log.iter().all(|l| !l.starts_with("warning:")), "unexpected migration warnings: {log:?}");
     assert_eq!(migrated.format, FORMAT, "migrate must bump format 3 -> 4");
-    assert_eq!(
-        migrated.physics_flags.baseline_version, "0.4.0-legacy",
-        "v3 migration sets legacy physics baseline"
-    );
+    assert_eq!(migrated.physics_flags.baseline_version, "0.4.0-legacy", "v3 migration sets legacy physics baseline");
     assert_eq!(migrated.components, v3.components, "v3 -> v4 migration must preserve components losslessly");
     assert_eq!(migrated.connections, v3.connections, "v3 -> v4 migration must preserve connections losslessly");
     assert!(migrated.materials.is_empty());
@@ -176,7 +140,10 @@ fn format4_lossless_v3_migration_and_roundtrip() {
 
     let v4_json = serde_json::to_string_pretty(&migrated).expect("serialize v4 project");
     let roundtripped: Project = serde_json::from_str(&v4_json).expect("deserialize v4 project");
-    assert_eq!(roundtripped, migrated, "FORMAT = 4 project with materials and 1D/2D/3D tables must roundtrip identically");
+    assert_eq!(
+        roundtripped, migrated,
+        "FORMAT = 4 project with materials and 1D/2D/3D tables must roundtrip identically"
+    );
     assert_eq!(roundtripped.format, 4);
     assert_eq!(roundtripped.materials.len(), 1);
     assert_eq!(roundtripped.tables.len(), 3);
@@ -193,11 +160,7 @@ fn format4_lossless_v3_migration_and_roundtrip() {
 fn builtin_presets_sellmeier_curie_pcm_and_luts() {
     // 1. All built-in engineering material presets (>= 30; currently 32) have unique IDs and finite physical properties.
     let mats = builtin_materials();
-    assert!(
-        mats.len() >= 30,
-        "expected at least 30 curated built-in material presets, found {}",
-        mats.len()
-    );
+    assert!(mats.len() >= 30, "expected at least 30 curated built-in material presets, found {}", mats.len());
     let st_ref = MaterialState::default();
     let mut ids = BTreeSet::new();
     for m in &mats {
@@ -222,15 +185,9 @@ fn builtin_presets_sellmeier_curie_pcm_and_luts() {
         + 1.03961212 * l2 / (l2 - 0.00600069867)
         + 0.231792344 * l2 / (l2 - 0.0200179144)
         + 1.01046945 * l2 / (l2 - 103.560653))
-    .sqrt();
-    assert!(
-        (n_d - 1.51680).abs() < 1e-5,
-        "BK7-type n_d(587.5618 nm) = {n_d}, expected 1.5168"
-    );
-    assert!(
-        (n_d - n_sellmeier_ref).abs() < 1e-12,
-        "BK7-type Sellmeier mismatch: {n_d} vs {n_sellmeier_ref}"
-    );
+        .sqrt();
+    assert!((n_d - 1.51680).abs() < 1e-5, "BK7-type n_d(587.5618 nm) = {n_d}, expected 1.5168");
+    assert!((n_d - n_sellmeier_ref).abs() < 1e-12, "BK7-type Sellmeier mismatch: {n_d} vs {n_sellmeier_ref}");
     let n_hot = nbk7.eval_refractive_index(LAMBDA_D_NM, T_REF_K + 100.0, &[]).unwrap();
     assert!(
         ((n_hot - n_d) - 3.0e-4).abs() < 1e-9,
@@ -344,7 +301,8 @@ fn builtin_presets_sellmeier_curie_pcm_and_luts() {
     let h_fd = 1e-6;
     for interp in [TableInterp::Akima, TableInterp::MonotonicCubic] {
         // 1D
-        let t1 = TableAsset::new_1d("t1", "x", "-", xs.clone(), vals1.clone(), "-", interp, TableExtrap::Clamp).unwrap();
+        let t1 =
+            TableAsset::new_1d("t1", "x", "-", xs.clone(), vals1.clone(), "-", interp, TableExtrap::Clamp).unwrap();
         let q1 = [1.73];
         let g1 = t1.grad(&q1).unwrap();
         let fd1 = (t1.eval(&[q1[0] + h_fd]).unwrap() - t1.eval(&[q1[0] - h_fd]).unwrap()) / (2.0 * h_fd);
@@ -397,7 +355,8 @@ fn builtin_presets_sellmeier_curie_pcm_and_luts() {
     // 6. `TableAsset::from_doe_cases` 2D LUT construction from unordered DOE samples with floating-point jitter.
     let speeds = [1000.0, 2000.0, 3000.0, 4000.0];
     let torques = [20.0, 60.0, 100.0];
-    let eff_fn = |s: f64, tq: f64| 0.82 + 0.12 * (1.0 - ((s - 2500.0) / 2500.0).powi(2)) - 0.03 * ((tq - 60.0) / 60.0).powi(2);
+    let eff_fn =
+        |s: f64, tq: f64| 0.82 + 0.12 * (1.0 - ((s - 2500.0) / 2500.0).powi(2)) - 0.03 * ((tq - 60.0) / 60.0).powi(2);
     let mut samples = Vec::new();
     for &s in speeds.iter().rev() {
         for &tq in torques.iter().rev() {
@@ -419,11 +378,7 @@ fn builtin_presets_sellmeier_curie_pcm_and_luts() {
     let v_node = doe_lut.eval_2d(2000.0, 60.0).unwrap();
     assert!((v_node - eff_fn(2000.0, 60.0)).abs() < 1e-12, "DOE node mismatch: {v_node}");
     let v_int = doe_lut.eval_2d(2500.0, 80.0).unwrap();
-    assert!(
-        (v_int - eff_fn(2500.0, 80.0)).abs() < 1e-3,
-        "DOE interior mismatch: {v_int} vs {}",
-        eff_fn(2500.0, 80.0)
-    );
+    assert!((v_int - eff_fn(2500.0, 80.0)).abs() < 1e-3, "DOE interior mismatch: {v_int} vs {}", eff_fn(2500.0, 80.0));
 }
 
 #[test]
@@ -488,7 +443,8 @@ fn expr_table_and_mat_eval() {
     // 2. `mat("steel_s355", "E", 300)` matches Steel S355 Young's modulus at 300 K with Pressure dimension.
     let steel = find_builtin_material("steel_s355").expect("steel_s355 preset");
     let e_ref = steel.eval_prop("E", &MaterialState::at_temp_k(300.0), &[]).unwrap();
-    let e_expr = p.eval_attr_with_assets("mat(\"steel_s355\", \"E\", 300)", 0, "Pa").expect("eval mat(steel_s355, E, 300)");
+    let e_expr =
+        p.eval_attr_with_assets("mat(\"steel_s355\", \"E\", 300)", 0, "Pa").expect("eval mat(steel_s355, E, 300)");
     assert!((e_expr - e_ref).abs() < 1e-3, "mat(steel_s355, E, 300) = {e_expr} vs {e_ref}");
     assert!(e_expr > 205e9 && e_expr <= 210e9, "S355 E(300 K) out of the retention-curve range: {e_expr}");
     // Lie (1992) closed form at theta = 26.85 C: E/E20 = 0.996384 / 0.997505 = 0.998877 -> 209.764 GPa
@@ -509,9 +465,7 @@ fn expr_table_and_mat_eval() {
     assert_eq!(ck_e_ok[0].verdict, Verdict::Ok, "mat(E) vs Pa must be Ok: {:?}", ck_e_ok[0]);
 
     // Unit-annotated product: Pa * m^2 -> N (strict dimensional consistency & conversion).
-    let force_n = p
-        .eval_attr_with_assets("mat(\"steel_s355\", \"E\", 300) * 1[m^2]", 0, "N")
-        .expect("Pa * m^2 -> N");
+    let force_n = p.eval_attr_with_assets("mat(\"steel_s355\", \"E\", 300) * 1[m^2]", 0, "N").expect("Pa * m^2 -> N");
     assert!((force_n - e_ref).abs() < 1e-3, "E * 1[m^2] = {force_n} N vs {e_ref} N");
 
     // 4-argument optical lookup `mat("nbk7", "n", 293.15, 587.5618)` -> 1.51680.

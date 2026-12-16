@@ -6,14 +6,41 @@ use crate::common::*;
 
 fn plate(size: f64, modal: bool) -> CaseResult {
     let a = 0.2;
-    let ring: Vec<[f64; 3]> = (0..720).map(|k| {
-        let t = (k as f64 * 0.5).to_radians();
-        [a * t.cos(), a * t.sin(), 0.0]
-    }).collect();
-    let edge = fe::Area { name: "edge".into(), sel: vec![fe::Selector::Paint { pts: ring, radius: 0.1 * size }], surface_only: true };
+    let ring: Vec<[f64; 3]> = (0..720)
+        .map(|k| {
+            let t = (k as f64 * 0.5).to_radians();
+            [a * t.cos(), a * t.sin(), 0.0]
+        })
+        .collect();
+    let edge = fe::Area {
+        name: "edge".into(),
+        sel: vec![fe::Selector::Paint { pts: ring, radius: 0.1 * size }],
+        surface_only: true,
+    };
     let mut bld = B::new("circular plate", "");
-    let pl = bld.add("fe_shell", "Plate", 300.0, 200.0, &[("element", ch("Reissner shell (4-node)")), ("size", n(size)), ("min_size", n(size)), ("t", n(0.002)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", b(false))]);
-    bld.set_fe(pl, shell(vec![union(Shape::Circle { center: [0.0, 0.0], r: a })], vec![edge, near_area("center", [0.0; 3]), all_area("all")]));
+    let pl = bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        200.0,
+        &[
+            ("element", ch("Reissner shell (4-node)")),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("t", n(0.002)),
+            ("E", n(7e10)),
+            ("nu", n(0.33)),
+            ("rho", n(2700.0)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        pl,
+        shell(
+            vec![union(Shape::Circle { center: [0.0, 0.0], r: a })],
+            vec![edge, near_area("center", [0.0; 3]), all_area("all")],
+        ),
+    );
     bld.fix(pl, "edge", 100.0, 200.0);
     if !modal {
         let q = bld.add("pressure", "Load", 500.0, 200.0, &[("p", n(100.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);

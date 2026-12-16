@@ -44,16 +44,29 @@ fn multirate(p: &Project, thermal: bool, hyd: bool, refrig: bool) -> Project {
 
 /// First law of the compressor over a run, from its energy metrics.
 fn assert_compressor_first_law(label: &str, p: &Project, r: &CaseResult) {
-    let (eh, ec, ei) = (metric(r, "Compressor", "heating energy"), metric(r, "Compressor", "cooling energy"), metric(r, "Compressor", "energy input"));
+    let (eh, ec, ei) = (
+        metric(r, "Compressor", "heating energy"),
+        metric(r, "Compressor", "cooling energy"),
+        metric(r, "Compressor", "energy input"),
+    );
     let eta = num(p, "ref_compressor", "eta_motor") * (1.0 - num(p, "ref_compressor", "f_loss"));
     assert!(ei > 0.0, "{label}: the compressor consumed no energy");
-    assert!((eh - ec - eta * ei).abs() < 1e-4 * ei, "{label}: E_heating - E_cooling = {:.5} vs eta (1 - f_loss) E_input = {:.5}", eh - ec, eta * ei);
+    assert!(
+        (eh - ec - eta * ei).abs() < 1e-4 * ei,
+        "{label}: E_heating - E_cooling = {:.5} vs eta (1 - f_loss) E_input = {:.5}",
+        eh - ec,
+        eta * ei
+    );
 }
 
 /// Multi-rate result agrees with the fixed-step one within `tol` relative, with the same sign.
 fn assert_agree(label: &str, mr: f64, fixed: f64, tol: f64) {
     assert_eq!(mr.signum(), fixed.signum(), "{label}: sign flipped ({mr:.4} vs {fixed:.4})");
-    assert!(rel(mr, fixed) < tol, "{label}: multi-rate {mr:.5} vs fixed {fixed:.5} (rel {:.2e} > {tol:.0e})", rel(mr, fixed));
+    assert!(
+        rel(mr, fixed) < tol,
+        "{label}: multi-rate {mr:.5} vs fixed {fixed:.5} (rel {:.2e} > {tol:.0e})",
+        rel(mr, fixed)
+    );
 }
 
 #[test]
@@ -68,8 +81,14 @@ fn multirate_stepping_keeps_the_energy_balances() {
             for (pipe, wall) in [("Gnielinski", "WallGnielinski"), ("DittusBoelter", "WallDittusBoelter")] {
                 let from_wall = last(r, pipe, "heat from wall");
                 let wall_gives = last(r, wall, "heat flow in");
-                assert!(from_wall > 100.0, "htc/{label} {pipe}: pipe takes {from_wall:.2} W from the wall, expected about 1.6 kW");
-                assert!(rel(wall_gives, from_wall) < 1e-4, "htc/{label} {pipe}: wall gives {wall_gives:.3} W, pipe takes {from_wall:.3} W");
+                assert!(
+                    from_wall > 100.0,
+                    "htc/{label} {pipe}: pipe takes {from_wall:.2} W from the wall, expected about 1.6 kW"
+                );
+                assert!(
+                    rel(wall_gives, from_wall) < 1e-4,
+                    "htc/{label} {pipe}: wall gives {wall_gives:.3} W, pipe takes {from_wall:.3} W"
+                );
             }
         }
         for (comp, name) in [("Gnielinski", "heat from wall"), ("DittusBoelter", "heat from wall")] {
@@ -85,7 +104,12 @@ fn multirate_stepping_keeps_the_energy_balances() {
         let r1 = run(&p1, 0);
         assert_compressor_first_law("ashp fixed", &p0, &r0);
         assert_compressor_first_law("ashp multi-rate", &p1, &r1);
-        for (comp, name) in [("Load", "average heat flow"), ("Compressor", "heating energy"), ("Compressor", "energy input"), ("Compressor", "mean COP heating")] {
+        for (comp, name) in [
+            ("Load", "average heat flow"),
+            ("Compressor", "heating energy"),
+            ("Compressor", "energy input"),
+            ("Compressor", "mean COP heating"),
+        ] {
             assert_agree(&format!("ashp {comp}/{name}"), metric(&r1, comp, name), metric(&r0, comp, name), 1e-2);
         }
     }
@@ -98,7 +122,12 @@ fn multirate_stepping_keeps_the_energy_balances() {
         let r1 = run(&p1, 0);
         assert_compressor_first_law("r290 fixed", &p0, &r0);
         assert_compressor_first_law("r290 multi-rate", &p1, &r1);
-        for (comp, name) in [("BuildingLoad", "average heat flow"), ("Compressor", "heating energy"), ("Compressor", "energy input"), ("Compressor", "mean COP heating")] {
+        for (comp, name) in [
+            ("BuildingLoad", "average heat flow"),
+            ("Compressor", "heating energy"),
+            ("Compressor", "energy input"),
+            ("Compressor", "mean COP heating"),
+        ] {
             assert_agree(&format!("r290 {comp}/{name}"), metric(&r1, comp, name), metric(&r0, comp, name), 1e-2);
         }
     }

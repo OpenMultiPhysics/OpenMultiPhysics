@@ -211,8 +211,5 @@ fn ipc2581_xml_reader_and_design_intent_checklists() {
         unchecked.iter().any(|u| u.contains("analog_digital_partition")),
         "expected missing analog/digital zone checklist item, got {unchecked:?}"
     );
-    assert!(
-        unchecked.iter().any(|u| u.contains("Unconfirmed")),
-        "expected unconfirmed inferred datasheet items"
-    );
+    assert!(unchecked.iter().any(|u| u.contains("Unconfirmed")), "expected unconfirmed inferred datasheet items");
 }

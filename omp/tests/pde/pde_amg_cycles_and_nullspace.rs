@@ -29,7 +29,9 @@ fn pde_amg_cycles_and_nullspace() {
 
     // stationary cycles
     let mut rho = Vec::new();
-    for (cycle, smoother) in [(Cycle::V, Smoother::GaussSeidel), (Cycle::W, Smoother::GaussSeidel), (Cycle::V, Smoother::Jacobi)] {
+    for (cycle, smoother) in
+        [(Cycle::V, Smoother::GaussSeidel), (Cycle::W, Smoother::GaussSeidel), (Cycle::V, Smoother::Jacobi)]
+    {
         let amg = Amg::new(&a, &AmgOptions { cycle, smoother: smoother.clone(), ..Default::default() }).unwrap();
         let mut x = vec![0.0; nn];
         let s = amg.solve(&b, &mut x, &opts);
@@ -76,7 +78,10 @@ fn pde_amg_cycles_and_nullspace() {
         let s_ns = cg(&a2, &b2, &mut x, &with_ns, &SolverOptions::new(1e-8, 1000));
         let mut x = vec![0.0; n2];
         let s_c = cg(&a2, &b2, &mut x, &constant, &SolverOptions::new(1e-8, 1000));
-        println!("L ⊗ K, m = {m}: {} CG iterations with both component modes, {} with constants only", s_ns.iterations, s_c.iterations);
+        println!(
+            "L ⊗ K, m = {m}: {} CG iterations with both component modes, {} with constants only",
+            s_ns.iterations, s_c.iterations
+        );
         assert!(s_ns.converged && s_c.converged);
         its.push((s_ns.iterations, s_c.iterations));
     }
@@ -95,7 +100,8 @@ fn pde_amg_cycles_and_nullspace() {
     let s = minres(&ai, &b, &mut x, &amg_l, &SolverOptions::new(1e-10, 2000));
     assert!(s.converged, "MINRES+AMG on indefinite system: {:?}", s.reason);
     assert!(s.iterations <= 400, "MINRES iterations {}", s.iterations);
-    let e = x.iter().zip(&xd).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max) / xd.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    let e = x.iter().zip(&xd).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max)
+        / xd.iter().map(|v| v.abs()).fold(0.0, f64::max);
     assert!(e < 1e-8, "MINRES error vs LU {e:e}");
     // CG must refuse the indefinite operator instead of returning garbage
     let mut x = vec![0.0; nn];

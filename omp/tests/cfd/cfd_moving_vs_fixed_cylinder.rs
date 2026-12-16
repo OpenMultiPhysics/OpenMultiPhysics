@@ -38,7 +38,13 @@ fn moving_and_fixed_cylinders_have_the_same_drag() {
     // cylinder moving at −U through still air: a heavy body coasting without gravity
     let db = b.add("cfd_domain", "Still air", 200.0, 0.0, &air(960, 0.0));
     b.set_geom(db, rect_asset("Still air", [0.0, 1.0], [0.6, 0.16], 0.0));
-    let mb = b.add("body", "Mover", 200.0, 200.0, &[("mass", n(1e6)), ("pos", v3(0.2, 1.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))]);
+    let mb = b.add(
+        "body",
+        "Mover",
+        200.0,
+        200.0,
+        &[("mass", n(1e6)), ("pos", v3(0.2, 1.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))],
+    );
     b.set_geom(mb, cyl_asset("Mover", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], 0.5 * D));
     let cb = b.add("cfd_body", "Moving", 200.0, 100.0, &[("source", ch("Wired body")), ("u_max", n(U))]);
     b.con(cb, "body", mb, "frame");
@@ -46,7 +52,13 @@ fn moving_and_fixed_cylinders_have_the_same_drag() {
     // the same in a lattice that follows the body (the far field sees +U)
     let dc = b.add("cfd_domain", "Following", 400.0, 0.0, &air(640, 0.0));
     b.set_geom(dc, rect_asset("Following", [0.1, 0.0], [0.4, 0.16], 0.0));
-    let mc = b.add("body", "Follower", 400.0, 200.0, &[("mass", n(1e6)), ("pos", v3(0.0, 2.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))]);
+    let mc = b.add(
+        "body",
+        "Follower",
+        400.0,
+        200.0,
+        &[("mass", n(1e6)), ("pos", v3(0.0, 2.0, 0.0)), ("vel", v3(-U, 0.0, 0.0))],
+    );
     b.set_geom(mc, cyl_asset("Follower", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], 0.5 * D));
     let cc = b.add("cfd_body", "Followed", 400.0, 100.0, &[("source", ch("Wired body")), ("u_max", n(U))]);
     b.con(cc, "body", mc, "frame");

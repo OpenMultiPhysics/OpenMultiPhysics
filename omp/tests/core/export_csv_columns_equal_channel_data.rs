@@ -98,7 +98,12 @@ fn num(cell: &str, what: &str) -> f64 {
 }
 
 fn same(got: f64, want: f64, what: &str) {
-    assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()), "{what}: parsed {got:e} (bits {:#x}), stored {want:e} (bits {:#x})", got.to_bits(), want.to_bits());
+    assert!(
+        got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+        "{what}: parsed {got:e} (bits {:#x}), stored {want:e} (bits {:#x})",
+        got.to_bits(),
+        want.to_bits()
+    );
 }
 
 fn header(comp: &str, name: &str, unit: &str) -> String {
@@ -114,12 +119,17 @@ fn time_table_columns_equal_channel_data() {
     let r = run(&demo_id("el_rc_step"), 0);
     let text = export(std::slice::from_ref(&r));
     let bs = blocks(parse_csv(&text));
-    let table = bs.iter().find(|b| body(b).first().is_some_and(|h| h.first().map(String::as_str) == Some("time [s]"))).expect("no time table in the CSV");
+    let table = bs
+        .iter()
+        .find(|b| body(b).first().is_some_and(|h| h.first().map(String::as_str) == Some("time [s]")))
+        .expect("no time table in the CSV");
     let rows = body(table);
     let cols: Vec<usize> = (0..r.channels.len()).filter(|&k| r.data.get(k).is_some_and(|d| !d.is_empty())).collect();
     assert!(cols.len() >= 2, "el_rc_step has {} channels with data", cols.len());
     // header: time column first, then the channels in order with their units
-    let want_hdr: Vec<String> = std::iter::once("time [s]".to_string()).chain(cols.iter().map(|&k| header(&r.channels[k].comp, &r.channels[k].name, &r.channels[k].unit))).collect();
+    let want_hdr: Vec<String> = std::iter::once("time [s]".to_string())
+        .chain(cols.iter().map(|&k| header(&r.channels[k].comp, &r.channels[k].name, &r.channels[k].unit)))
+        .collect();
     assert_eq!(rows[0], want_hdr, "CSV header differs from the channel list");
     assert_eq!(rows.len() - 1, r.time.len(), "CSV rows: {}, time samples: {}", rows.len() - 1, r.time.len());
     for (i, row) in rows[1..].iter().enumerate() {
@@ -130,7 +140,12 @@ fn time_table_columns_equal_channel_data() {
         }
     }
     // the case header names the case
-    assert!(comment(&bs[0]).contains(&format!("# case: {}", r.case_name)) || text.contains(&format!("# case: {}", r.case_name)), "no '# case: {}' line", r.case_name);
+    assert!(
+        comment(&bs[0]).contains(&format!("# case: {}", r.case_name))
+            || text.contains(&format!("# case: {}", r.case_name)),
+        "no '# case: {}' line",
+        r.case_name
+    );
 }
 
 #[test]
@@ -140,9 +155,19 @@ fn spectrum_blocks_equal_stored_spectra() {
     let bs = blocks(parse_csv(&export(std::slice::from_ref(&r))));
     let found: Vec<&Vec<Vec<String>>> = bs.iter().filter(|b| comment(b).starts_with("# spectrum:")).collect();
     let stored: Vec<_> = r.spectra.iter().filter(|s| !s.freq.is_empty()).collect();
-    assert_eq!(found.len(), stored.len(), "spectrum blocks in the CSV: {}, spectra stored: {}", found.len(), stored.len());
+    assert_eq!(
+        found.len(),
+        stored.len(),
+        "spectrum blocks in the CSV: {}, spectra stored: {}",
+        found.len(),
+        stored.len()
+    );
     for (b, sp) in found.iter().zip(&stored) {
-        let want = format!("# spectrum: {}: {}", sp.comp, if sp.unit.is_empty() { sp.name.clone() } else { format!("{} [{}]", sp.name, sp.unit) });
+        let want = format!(
+            "# spectrum: {}: {}",
+            sp.comp,
+            if sp.unit.is_empty() { sp.name.clone() } else { format!("{} [{}]", sp.name, sp.unit) }
+        );
         assert_eq!(comment(b), want, "spectrum comment line");
         let rows = body(b);
         assert_eq!(rows[0][0], "frequency [Hz]", "spectrum x header");
@@ -214,13 +239,28 @@ fn channel_filter_selects_exactly_the_named_channels() {
     let r = run(&demo_id("el_rc_step"), 0);
     let first = &r.channels[0];
     let q = first.comp.to_lowercase();
-    let opts = CsvOptions { channels: Some(vec![q.clone()]), include_metrics: false, include_modes: false, include_curves: false, include_spectra: false, ..Default::default() };
+    let opts = CsvOptions {
+        channels: Some(vec![q.clone()]),
+        include_metrics: false,
+        include_modes: false,
+        include_curves: false,
+        include_spectra: false,
+        ..Default::default()
+    };
     let text = export_csv_to_string(std::slice::from_ref(&r), None, &opts).expect("filtered export");
     let bs = blocks(parse_csv(&text));
     let rows = body(&bs[0]);
     // documented rule: the query matches the component name, the channel name, or "comp: name" (case-insensitive substring)
     let want: Vec<String> = std::iter::once("time [s]".to_string())
-        .chain(r.channels.iter().enumerate().filter(|(k, c)| !r.data[*k].is_empty() && (c.comp.to_lowercase().contains(&q) || c.name.to_lowercase().contains(&q))).map(|(_, c)| header(&c.comp, &c.name, &c.unit)))
+        .chain(
+            r.channels
+                .iter()
+                .enumerate()
+                .filter(|(k, c)| {
+                    !r.data[*k].is_empty() && (c.comp.to_lowercase().contains(&q) || c.name.to_lowercase().contains(&q))
+                })
+                .map(|(_, c)| header(&c.comp, &c.name, &c.unit)),
+        )
         .collect();
     assert!(want.len() >= 2, "the filter {q:?} selects no channel");
     assert_eq!(rows[0], want, "filtered header");

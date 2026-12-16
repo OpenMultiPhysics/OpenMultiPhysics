@@ -9,15 +9,36 @@ use crate::common::*;
 fn reissner_plate_bending_stress() {
     let (a, h, e, nu, q) = (0.5f64, 0.002f64, 2.1e11f64, 0.3f64, 200.0f64);
     let mut bld = B::new("plate", "");
-    let pl = bld.add("fe_shell", "Panel", 300.0, 200.0, &[("element", ch("Reissner shell (4-node)")), ("t", n(h)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0))]);
-    let mut ifaces = omp::geom::convert::rect_edge_interfaces([0.5 * a, 0.5 * a], [a, a], 0.0, ["edge x0", "edge x1", "edge y0", "edge y1"], Some(omp::library::Domain::Mech));
+    let pl = bld.add(
+        "fe_shell",
+        "Panel",
+        300.0,
+        200.0,
+        &[("element", ch("Reissner shell (4-node)")), ("t", n(h)), ("E", n(e)), ("nu", n(nu)), ("rho", n(7800.0))],
+    );
+    let mut ifaces = omp::geom::convert::rect_edge_interfaces(
+        [0.5 * a, 0.5 * a],
+        [a, a],
+        0.0,
+        ["edge x0", "edge x1", "edge y0", "edge y1"],
+        Some(omp::library::Domain::Mech),
+    );
     ifaces.push(geom_iface("surface", GeomEntityKind::Face, GeomSelector::All));
     bld.set_geom(
         pl,
-        shell_asset(vec![geom_union(GeomOp::Rect { center: omp::demos::pv2([0.5 * a, 0.5 * a]), size: omp::demos::pv2([a, a]), angle_deg: omp::demos::pnum(0.0) })], ifaces, a / 20.0),
+        shell_asset(
+            vec![geom_union(GeomOp::Rect {
+                center: omp::demos::pv2([0.5 * a, 0.5 * a]),
+                size: omp::demos::pv2([a, a]),
+                angle_deg: omp::demos::pnum(0.0),
+            })],
+            ifaces,
+            a / 20.0,
+        ),
     );
     for (k, edge) in ["edge x0", "edge x1", "edge y0", "edge y1"].iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(!c.starts_with("cr")))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(!c.starts_with("cr")))).collect();
         let s = bld.add("fixed_support", &format!("Pin {edge}"), 100.0, 60.0 + 80.0 * k as f32, &prm);
         bld.con(s, "to", pl, edge);
     }

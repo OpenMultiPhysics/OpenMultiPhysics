@@ -59,7 +59,11 @@ fn reactor_wall_heat_reaches_the_thermal_node() {
     for k in 1..res.time.len() {
         let q_gas = m * (mix.e(tg0) - mix.e(tg[k]));
         let q_node = c * (tw[k] - tw0);
-        assert!((q_gas - q_node).abs() < 2e-3 * q_total.abs(), "t = {}: gas lost {q_gas} J, node gained {q_node} J", res.time[k]);
+        assert!(
+            (q_gas - q_node).abs() < 2e-3 * q_total.abs(),
+            "t = {}: gas lost {q_gas} J, node gained {q_node} J",
+            res.time[k]
+        );
     }
     // common final temperature from the energy balance
     let total = m * mix.e(tg0) + c * tw0;

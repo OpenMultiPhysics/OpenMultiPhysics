@@ -35,22 +35,14 @@ fn build_sloshing(devices: &str) -> Project {
         "LeftColumn",
         0.0,
         120.0,
-        &[
-            ("source", ch("Box / rectangle")),
-            ("center", v3(-0.013, -0.0075, 0.0)),
-            ("size", v3(0.036, 0.031, 1.0)),
-        ],
+        &[("source", ch("Box / rectangle")), ("center", v3(-0.013, -0.0075, 0.0)), ("size", v3(0.036, 0.031, 1.0))],
     );
     let step_r = bld.add(
         "cfd_liquid",
         "BaseLayer",
         140.0,
         120.0,
-        &[
-            ("source", ch("Box / rectangle")),
-            ("center", v3(0.0, -0.0165, 0.0)),
-            ("size", v3(0.062, 0.013, 1.0)),
-        ],
+        &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.0165, 0.0)), ("size", v3(0.062, 0.013, 1.0))],
     );
     bld.con(step_l, "domain", dom, "objects");
     bld.con(step_r, "domain", dom, "objects");

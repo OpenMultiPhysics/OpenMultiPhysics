@@ -13,9 +13,32 @@ fn rack_pinion_kinematics() {
     // the rack's center lies on the side of the pinion where the teeth mesh (below it)
     let rack = bld.add("body", "Rack", 200.0, 0.0, &[("density", n(7800.0)), ("pos", v3(0.0, -r - 0.025, 0.0))]);
     bld.set_geom(rack, box_asset("Rack", [0.0; 3], [1.0, 0.05, 0.02], [0.0; 3]));
-    let mot = bld.add("motor_rot", "Motor", 100.0, 100.0, &[("mode", ch("Speed")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", f(FnSpec::Const { v: w }))]);
-    let guide = bld.add("prismatic", "Guide", 200.0, 100.0, &[("loc_mode", ch("Relative to A")), ("axis", v3(1.0, 0.0, 0.0))]);
-    let rp = bld.add("rack_pinion", "Mesh", 150.0, 50.0, &[("radius", n(r)), ("pinion_pos", v3(0.0, 0.0, 0.0)), ("pinion_axis", v3(0.0, 0.0, 1.0)), ("rack_dir", v3(1.0, 0.0, 0.0))]);
+    let mot = bld.add(
+        "motor_rot",
+        "Motor",
+        100.0,
+        100.0,
+        &[
+            ("mode", ch("Speed")),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("axis", v3(0.0, 0.0, 1.0)),
+            ("fn", f(FnSpec::Const { v: w })),
+        ],
+    );
+    let guide =
+        bld.add("prismatic", "Guide", 200.0, 100.0, &[("loc_mode", ch("Relative to A")), ("axis", v3(1.0, 0.0, 0.0))]);
+    let rp = bld.add(
+        "rack_pinion",
+        "Mesh",
+        150.0,
+        50.0,
+        &[
+            ("radius", n(r)),
+            ("pinion_pos", v3(0.0, 0.0, 0.0)),
+            ("pinion_axis", v3(0.0, 0.0, 1.0)),
+            ("rack_dir", v3(1.0, 0.0, 0.0)),
+        ],
+    );
     bld.con(mot, "rotor", pin, "frame");
     bld.con(mot, "stator", gnd, "frame");
     bld.con(guide, "A", rack, "frame");

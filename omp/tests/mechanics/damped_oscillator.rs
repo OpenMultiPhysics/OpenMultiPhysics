@@ -8,8 +8,20 @@ fn damped_oscillator() {
     let (m, k, c) = (2.0f64, 800.0f64, 4.0f64);
     let mut bld = B::new("oscillator", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let mass = bld.add("body", "Mass", 200.0, 0.0, &[("mass", n(m)), ("inertia", v3(0.01, 0.01, 0.01)), ("pos", v3(0.0, 0.0, -0.45))]);
-    let sp = bld.add("tsda", "Spring", 100.0, 0.0, &[("pa", v3(0.0, 0.0, -0.45)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(c)), ("l0", n(0.5))]);
+    let mass = bld.add(
+        "body",
+        "Mass",
+        200.0,
+        0.0,
+        &[("mass", n(m)), ("inertia", v3(0.01, 0.01, 0.01)), ("pos", v3(0.0, 0.0, -0.45))],
+    );
+    let sp = bld.add(
+        "tsda",
+        "Spring",
+        100.0,
+        0.0,
+        &[("pa", v3(0.0, 0.0, -0.45)), ("pb", v3(0.0, 0.0, 0.0)), ("k", n(k)), ("c", n(c)), ("l0", n(0.5))],
+    );
     bld.con(sp, "A", mass, "frame");
     bld.con(sp, "B", gnd, "frame");
     let pr = bld.add("prismatic", "Guide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);

@@ -19,7 +19,11 @@ fn brake_stopping_time() {
     let w = channel(&r, "Disc", "speed");
     let at = |t: f64| r.time.iter().position(|x| *x >= t - 1e-9).unwrap();
     assert!(rel(w[at(2.0)], w0 - tb / j * 2.0) < 1e-2, "speed at 2 s: {}", w[at(2.0)]);
-    assert!(w[at(4.5)].abs() < 1e-3 && w.last().unwrap().abs() < 1e-3, "stopped at J·ω0/T = 4 s: {}", w.last().unwrap());
+    assert!(
+        w[at(4.5)].abs() < 1e-3 && w.last().unwrap().abs() < 1e-3,
+        "stopped at J·ω0/T = 4 s: {}",
+        w.last().unwrap()
+    );
 
     // joint brake (ChLinkLockBrake) of the lock-links example
     let p = demo_id("lock_links");

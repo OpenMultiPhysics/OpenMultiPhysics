@@ -39,8 +39,13 @@ fn denoiser_reduces_the_error_of_a_noisy_image_at_least_four_fold() {
 
     if !available() {
         let why = unavailable_reason().unwrap_or_default();
-        assert!(std::env::var("OMP_RENDER_REQUIRE_OIDN").map_or(true, |v| v == "0" || v.is_empty()), "OIDN is required but not available: {why}");
-        eprintln!("SKIPPED: Open Image Denoise is not available ({why}); run `omp-cli oidn-install` or set OMP_OIDN_LIB");
+        assert!(
+            std::env::var("OMP_RENDER_REQUIRE_OIDN").map_or(true, |v| v == "0" || v.is_empty()),
+            "OIDN is required but not available: {why}"
+        );
+        eprintln!(
+            "SKIPPED: Open Image Denoise is not available ({why}); run `omp-cli oidn-install` or set OMP_OIDN_LIB"
+        );
         return;
     }
 
@@ -51,7 +56,11 @@ fn denoiser_reduces_the_error_of_a_noisy_image_at_least_four_fold() {
             let (dx, dy) = (x as f64 - 63.5, y as f64 - 63.5);
             let inside = dx * dx + dy * dy < 40.0 * 40.0;
             let a = if inside { [0.8, 0.5, 0.2] } else { [0.30, 0.35, 0.40] };
-            let nrm = if inside { [dx / 40.0, dy / 40.0, (1.0 - (dx * dx + dy * dy) / 1600.0).sqrt()] } else { [0.0, 0.0, 1.0] };
+            let nrm = if inside {
+                [dx / 40.0, dy / 40.0, (1.0 - (dx * dx + dy * dy) / 1600.0).sqrt()]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
             let light = 0.4 + 0.6 * x as f64 / 127.0;
             for c in 0..3 {
                 let i = 3 * (y * N + x) + c;
@@ -70,12 +79,19 @@ fn denoiser_reduces_the_error_of_a_noisy_image_at_least_four_fold() {
     denoise(&mut guided, Some(&albedo), Some(&normal), N as u32, N as u32).expect("denoise with guides");
     assert!(guided.iter().all(|v| v.is_finite() && *v >= 0.0), "the output has negative or non-finite values");
     let after = mse(&guided, &clean);
-    assert!(after * 4.0 <= before, "with albedo and normal: mean squared error {after:e} after, {before:e} before (a factor {:.1}, at least 4 needed)", before / after);
+    assert!(
+        after * 4.0 <= before,
+        "with albedo and normal: mean squared error {after:e} after, {before:e} before (a factor {:.1}, at least 4 needed)",
+        before / after
+    );
 
     let mut plain = noisy.clone();
     denoise(&mut plain, None, None, N as u32, N as u32).expect("denoise without guides");
     assert!(plain.iter().all(|v| v.is_finite()), "non-finite output without guides");
     let after_plain = mse(&plain, &clean);
     assert!(after_plain < before, "without guides the error grew: {after_plain:e} vs {before:e}");
-    eprintln!("OIDN: mean squared error {before:.2e} -> {after:.2e} with guides ({:.1}x), {after_plain:.2e} without", before / after);
+    eprintln!(
+        "OIDN: mean squared error {before:.2e} -> {after:.2e} with guides ({:.1}x), {after_plain:.2e} without",
+        before / after
+    );
 }

@@ -28,7 +28,9 @@ fn flexible_surface_hook_reproduces_the_piston_and_selects_faces() {
     let id = p.components.iter().find(|c| c.name == "Piston").unwrap().id;
     let freqs = [300.0, 1090.0, 3000.0];
     let spectra = link::run_flex(&p, 0, id, &surface(false, &freqs)).unwrap();
-    let get = |name: &str| spectra.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no spectrum {name}")).data.clone();
+    let get = |name: &str| {
+        spectra.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no spectrum {name}")).data.clone()
+    };
     let sigma = get("radiation efficiency");
     let sp = get("SPL at point 1");
     let (rho, c, a) = (1.204, 343.2, 0.05);
@@ -39,7 +41,10 @@ fn flexible_surface_hook_reproduces_the_piston_and_selects_faces() {
         let pe = ry::piston_axis_pressure(rho, c, a, 1.0, k, 0.5).norm();
         let spl = 20.0 * (pe / std::f64::consts::SQRT_2 / 20e-6).log10();
         assert!((sp[i] - spl).abs() < 0.05, "{f} Hz: SPL {} vs {spl}", sp[i]);
-        assert!((get("surface velocity (rms)")[i] - 1.0 / std::f64::consts::SQRT_2).abs() < 1e-9, "rms velocity of a unit amplitude");
+        assert!(
+            (get("surface velocity (rms)")[i] - 1.0 / std::f64::consts::SQRT_2).abs() < 1e-9,
+            "rms velocity of a unit amplitude"
+        );
     }
     // backward facing winding: rejected for solids, radiating for shells
     let e = link::run_flex(&p, 0, id, &surface(true, &freqs)).unwrap_err();

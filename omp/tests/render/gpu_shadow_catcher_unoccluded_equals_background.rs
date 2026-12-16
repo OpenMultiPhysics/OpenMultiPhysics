@@ -21,8 +21,16 @@ fn shadow_catcher_shows_the_background_where_nothing_is_shadowed() {
     let Some(c) = gpu_check_cached("materials") else { return };
     let s = &c["shadow_catcher"];
     assert!(num(&s["unoccluded_pixels"]) >= 1024.0, "too few unshadowed ground pixels: {s}");
-    assert_eq!(s["unoccluded_equal_background"].as_bool(), Some(true), "unshadowed ground must be the background exactly (alpha 0): {s}");
-    assert_eq!(s["unoccluded_equal_environment_bits"].as_bool(), Some(true), "with a visible environment the unshadowed ground must be the environment bit for bit: {s}");
+    assert_eq!(
+        s["unoccluded_equal_background"].as_bool(),
+        Some(true),
+        "unshadowed ground must be the background exactly (alpha 0): {s}"
+    );
+    assert_eq!(
+        s["unoccluded_equal_environment_bits"].as_bool(),
+        Some(true),
+        "with a visible environment the unshadowed ground must be the environment bit for bit: {s}"
+    );
     assert!(num(&s["shadow_core_pixels"]) >= 10.0, "no shadow core was tested: {s}");
     let alpha = num(&s["shadow_core_min_alpha"]);
     assert!(alpha > 0.9, "the core of the shadow must be opaque, minimum alpha {alpha}");

@@ -25,7 +25,11 @@ fn pulsating_sphere_power_equals_intensity_flux() {
         for (k, (fr, spl)) in s.freq.iter().zip(&s.data).enumerate() {
             let p_rms = 2e-5 * 10f64.powf(spl / 20.0);
             let flux = 4.0 * std::f64::consts::PI * r * r * p_rms * p_rms / (RHO0 * C0);
-            assert!(rel(pw.data[k], flux) < 0.005, "r = {r} m, {fr} Hz: radiated power {:.4e} W vs intensity flux {flux:.4e} W", pw.data[k]);
+            assert!(
+                rel(pw.data[k], flux) < 0.005,
+                "r = {r} m, {fr} Hz: radiated power {:.4e} W vs intensity flux {flux:.4e} W",
+                pw.data[k]
+            );
         }
     }
     for (w, l) in pw.data.iter().zip(&lw.data) {

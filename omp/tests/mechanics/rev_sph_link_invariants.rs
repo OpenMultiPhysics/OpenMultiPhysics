@@ -25,10 +25,20 @@ fn rev_sph_link_invariants() {
     let (m_pend, len) = (2.0, 0.6);
     let c = |comp: &str, name: &str| channel(&r, comp, name);
     let (cx, cy, cz) = (c("Crank", "position x"), c("Crank", "position y"), c("Crank", "position z"));
-    let (qw, qx, qy, qz) = (c("Crank", "quaternion w"), c("Crank", "quaternion x"), c("Crank", "quaternion y"), c("Crank", "quaternion z"));
+    let (qw, qx, qy, qz) = (
+        c("Crank", "quaternion w"),
+        c("Crank", "quaternion x"),
+        c("Crank", "quaternion y"),
+        c("Crank", "quaternion z"),
+    );
     let (px, py, pz) = (c("Pendulum", "position x"), c("Pendulum", "position y"), c("Pendulum", "position z"));
     let e: Vec<f64> = (0..r.time.len())
-        .map(|k| c("Crank", "kinetic energy")[k] + c("Crank", "potential energy (gravity)")[k] + c("Pendulum", "kinetic energy")[k] + c("Pendulum", "potential energy (gravity)")[k])
+        .map(|k| {
+            c("Crank", "kinetic energy")[k]
+                + c("Crank", "potential energy (gravity)")[k]
+                + c("Pendulum", "kinetic energy")[k]
+                + c("Pendulum", "potential energy (gravity)")[k]
+        })
         .collect();
     let scale = m_pend * g * len;
     let mut swing = 0.0f64;

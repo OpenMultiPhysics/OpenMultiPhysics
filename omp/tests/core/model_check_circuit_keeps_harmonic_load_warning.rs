@@ -10,10 +10,18 @@ fn model_check_circuit_keeps_harmonic_load_warning() {
     b.add("body", "M", 0.0, 0.0, &[]);
     b.add("el_ground", "G", 100.0, 0.0, &[]);
     b.p.study.kind = StudyKind::Frequency;
-    assert!(validation_texts(&b.p).iter().any(|m| m.contains("without a harmonic load")), "{:?}", validation_texts(&b.p));
+    assert!(
+        validation_texts(&b.p).iter().any(|m| m.contains("without a harmonic load")),
+        "{:?}",
+        validation_texts(&b.p)
+    );
     // a circuit alone has its own AC sweep: no such warning
     let mut b = B::new("x", "");
     b.add("el_ground", "G", 100.0, 0.0, &[]);
     b.p.study.kind = StudyKind::Frequency;
-    assert!(!validation_texts(&b.p).iter().any(|m| m.contains("without a harmonic load")), "{:?}", validation_texts(&b.p));
+    assert!(
+        !validation_texts(&b.p).iter().any(|m| m.contains("without a harmonic load")),
+        "{:?}",
+        validation_texts(&b.p)
+    );
 }

@@ -65,7 +65,8 @@ fn pde_dg_sipg_convergence() {
                 let sys = assemble_sipg(&mesh, &pde, &SipgOptions { order, eta: 3.0 }).unwrap();
                 if name == "poisson" && n == 4 {
                     let at = sys.a.transpose();
-                    let asym = sys.a.add_scaled(1.0, &at, -1.0).unwrap().values().iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                    let asym =
+                        sys.a.add_scaled(1.0, &at, -1.0).unwrap().values().iter().fold(0.0f64, |m, v| m.max(v.abs()));
                     assert!(asym < 1e-12, "SIPG Poisson matrix not symmetric: {asym}");
                 }
                 let u = sys.solve().unwrap();
@@ -75,7 +76,11 @@ fn pde_dg_sipg_convergence() {
             let rates: Vec<f64> = errs.windows(2).map(|w| (w[0] / w[1]).log2()).collect();
             println!("{name} P{order}: L2 errors {errs:?}, rates {rates:?}");
             let last = *rates.last().unwrap();
-            assert!(last >= order as f64 + 1.0 - slack, "{name} P{order}: rate {last} below {}", order as f64 + 1.0 - slack);
+            assert!(
+                last >= order as f64 + 1.0 - slack,
+                "{name} P{order}: rate {last} below {}",
+                order as f64 + 1.0 - slack
+            );
             if name == "poisson" {
                 let proto: &[f64] = if order == 1 { &proto_p1 } else { &proto_p2 };
                 for (e, p) in errs.iter().zip(proto) {

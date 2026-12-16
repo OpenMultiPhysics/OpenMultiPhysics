@@ -9,7 +9,23 @@ fn axial_bar_modes() {
     let (l, e, nu, rho) = (1.0f64, 2e11f64, 0.3f64, 7800.0f64);
     let g = e / (2.0 * (1.0 + nu));
     let mut bld = B::new("bar", "");
-    let bm = bld.add("fe_line", "Bar", 300.0, 100.0, &[("element", ch("Euler beam")), ("section", ch("Circular")), ("size", n(0.02)), ("min_size", n(0.02)), ("wy", n(0.1)), ("E", n(e)), ("nu", n(nu)), ("rho", n(rho)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Bar",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("section", ch("Circular")),
+            ("size", n(0.02)),
+            ("min_size", n(0.02)),
+            ("wy", n(0.1)),
+            ("E", n(e)),
+            ("nu", n(nu)),
+            ("rho", n(rho)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [l, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
     let mut p = bld.p;
@@ -18,7 +34,8 @@ fn axial_bar_modes() {
     p.study.n_modes = 16;
     let r = run(&p, 0);
     let freqs: Vec<f64> = r.modes.iter().map(|m| m.freq).collect();
-    let nearest = |f: f64| freqs.iter().copied().min_by(|a, b| (a - f).abs().partial_cmp(&(b - f).abs()).unwrap()).unwrap();
+    let nearest =
+        |f: f64| freqs.iter().copied().min_by(|a, b| (a - f).abs().partial_cmp(&(b - f).abs()).unwrap()).unwrap();
     let mut fails = vec![];
     for (what, c) in [("axial", (e / rho).sqrt()), ("torsional", (g / rho).sqrt())] {
         for nn in [1.0, 2.0] {

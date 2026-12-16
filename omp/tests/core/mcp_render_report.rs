@@ -30,7 +30,8 @@ const DISCLAIMER: &str = "Verification & validation benchmark report only; not a
 #[test]
 fn pointers_are_filled_from_the_stored_run() {
     let l = run_rc();
-    let tpl = "# RC\nFinal: {{channel: C1.voltage | stat=final}} V\nMax: {{kpi: max(\"C1.voltage\") | fmt=.3f unit=V}}\n";
+    let tpl =
+        "# RC\nFinal: {{channel: C1.voltage | stat=final}} V\nMax: {{kpi: max(\"C1.voltage\") | fmt=.3f unit=V}}\n";
     let t = ok(&l, "render_report", json!({"template": tpl}));
     assert!(t.starts_with("# RC\n"), "{t}");
     let final_v: f64 = t.split("Final: ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
@@ -66,7 +67,11 @@ fn files_are_written_to_out_dir() {
     let l = run_rc();
     let dir = std::env::temp_dir().join(format!("omp_mcp_report_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let t = ok(&l, "render_report", json!({"template": "# T\n{{channel: C1.voltage | stat=final}}\n", "out_dir": dir.display().to_string(), "name": "rc"}));
+    let t = ok(
+        &l,
+        "render_report",
+        json!({"template": "# T\n{{channel: C1.voltage | stat=final}}\n", "out_dir": dir.display().to_string(), "name": "rc"}),
+    );
     assert!(t.contains("written: "), "{t}");
     let md = std::fs::read_to_string(dir.join("rc.md")).expect("rc.md");
     assert!(md.starts_with("# T") && md.contains("sign-off"), "{md}");

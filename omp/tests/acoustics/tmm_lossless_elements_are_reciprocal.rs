@@ -26,7 +26,15 @@ fn lossless_elements_have_unit_determinant() {
         Element::Chamber { d_in: 0.05, d_c: 0.2, d_out: 0.06, len: 0.4, ext_in: 0.1, ext_out: 0.12, loss: Loss::None },
         Element::Helmholtz { neck_d: 0.02, neck_len: 0.03, volume: 1.0e-3, end_corr: 1.7, visc: false },
         Element::Stub { d: 0.02, len: 0.25, end_corr: 0.3, open: false, loss: Loss::None },
-        Element::Perforated { d_in: 0.05, d_out: 0.15, len: 0.3, hole_d: 0.003, wall_t: 0.001, porosity: 0.1, zeta: Some(C::new(0.0, 2.0)) },
+        Element::Perforated {
+            d_in: 0.05,
+            d_out: 0.15,
+            len: 0.3,
+            hole_d: 0.003,
+            wall_t: 0.001,
+            porosity: 0.1,
+            zeta: Some(C::new(0.0, 2.0)),
+        },
     ];
     let mut worst = 0.0f64;
     for e in &elems {
@@ -65,7 +73,11 @@ fn mean_flow_duct_has_a_pure_convection_phase_determinant() {
 #[test]
 fn lossy_uniform_duct_keeps_unit_determinant() {
     let gas = Gas::air(293.15, 101325.0);
-    for (sec, loss) in [(circle(0.01), Loss::Kirchhoff), (circle(0.0005), Loss::Lns), (Section::Slit { w: 0.02, h: 0.0004 }, Loss::Lns)] {
+    for (sec, loss) in [
+        (circle(0.01), Loss::Kirchhoff),
+        (circle(0.0005), Loss::Lns),
+        (Section::Slit { w: 0.02, h: 0.0004 }, Loss::Lns),
+    ] {
         let e = Element::Pipe { sec, len: 0.3, loss };
         for f in [100.0, 1000.0, 5000.0] {
             let cx = Ctx { gas, w: 2.0 * PI * f, q_mean: 0.0 };

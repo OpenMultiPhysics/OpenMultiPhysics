@@ -10,7 +10,22 @@ use crate::common::*;
 
 fn model(nonlinear: bool) -> Project {
     let mut bld = B::new("bore load", "");
-    let blk = bld.add("fe_solid", "Block", 300.0, 100.0, &[("element", ch("Tetra 10 (corotational)")), ("size", n(0.01)), ("min_size", n(0.005)), ("growth", n(1.4)), ("E", n(7e10)), ("nu", n(0.33)), ("rho", n(2700.0)), ("gravity", b(false))]);
+    let blk = bld.add(
+        "fe_solid",
+        "Block",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Tetra 10 (corotational)")),
+            ("size", n(0.01)),
+            ("min_size", n(0.005)),
+            ("growth", n(1.4)),
+            ("E", n(7e10)),
+            ("nu", n(0.33)),
+            ("rho", n(2700.0)),
+            ("gravity", b(false)),
+        ],
+    );
     // bore of radius 8 mm through y at x = 0.08; a sphere about its centre reaching the whole bore
     let r = 0.008;
     bld.set_fe(
@@ -24,7 +39,14 @@ fn model(nonlinear: bool) -> Project {
             plane: Plane::default(),
             areas: vec![
                 plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0]),
-                fe::Area { name: "bore".into(), sel: vec![fe::Selector::Sphere { center: [0.08, 0.0, 0.0], r: (r * r + 0.015f64.powi(2)).sqrt() + 0.0005 }], surface_only: true },
+                fe::Area {
+                    name: "bore".into(),
+                    sel: vec![fe::Selector::Sphere {
+                        center: [0.08, 0.0, 0.0],
+                        r: (r * r + 0.015f64.powi(2)).sqrt() + 0.0005,
+                    }],
+                    surface_only: true,
+                },
             ],
         },
     );
@@ -46,10 +68,14 @@ fn mesh_curved_face_load_equilibrium() {
         let sup = prj.components.iter().find(|c| c.kind == "fixed_support").unwrap().name.clone();
         let r = run(&prj, 0);
         let rx = [last(&r, &sup, "reaction Fx"), last(&r, &sup, "reaction Fy"), last(&r, &sup, "reaction Fz")];
-        let err = ((rx[0] + applied[0]).powi(2) + (rx[1] + applied[1]).powi(2) + (rx[2] + applied[2]).powi(2)).sqrt() / fmag;
+        let err =
+            ((rx[0] + applied[0]).powi(2) + (rx[1] + applied[1]).powi(2) + (rx[2] + applied[2]).powi(2)).sqrt() / fmag;
         println!("nonlinear {nonlinear}: reaction {rx:?} N, |R + F| / |F| = {err:.2e}");
         // the linear solve balances to solver precision; the nonlinear (Newton) solve to its convergence tolerance
         let tol = if nonlinear { 1e-6 } else { 1e-8 };
-        assert!(err < tol, "nonlinear {nonlinear}: reaction {rx:?} does not balance the applied force {applied:?} (relative error {err:.2e})");
+        assert!(
+            err < tol,
+            "nonlinear {nonlinear}: reaction {rx:?} does not balance the applied force {applied:?} (relative error {err:.2e})"
+        );
     }
 }

@@ -14,8 +14,27 @@ fn electrostatics_rc_circuit() {
     let c = eps_r * e0 * w * w / d;
     let tau = r_ohm * c;
     let mut bld = B::new("FE capacitor in an RC circuit", "");
-    let bl = bld.add("fe_solid", "Capacitor", 400.0, 200.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(1e-3)), ("min_size", n(1e-3)), ("eps", n(eps_r * e0))]);
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let bl = bld.add(
+        "fe_solid",
+        "Capacitor",
+        400.0,
+        200.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(1e-3)),
+            ("min_size", n(1e-3)),
+            ("eps", n(eps_r * e0)),
+        ],
+    );
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     let top = bld.add("voltage_bc", "Top plate", 250.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(top, "surface", bl, "plus");
     let bot = bld.add("voltage_bc", "Bottom plate", 550.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);

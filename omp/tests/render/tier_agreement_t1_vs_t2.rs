@@ -25,10 +25,7 @@ fn tiers_t1_and_t2_converge_to_the_same_image() {
     if report["skipped"].as_bool() == Some(true) {
         let reason = report["reason"].as_str().unwrap_or("ray queries unavailable");
         if require_gpu {
-            panic!(
-                "T1 vs T2 agreement skipped on {} with OMP_RENDER_REQUIRE_GPU=1: {reason}",
-                g.adapter
-            );
+            panic!("T1 vs T2 agreement skipped on {} with OMP_RENDER_REQUIRE_GPU=1: {reason}", g.adapter);
         }
         eprintln!(
             "SKIPPED: T2 hardware ray queries unavailable on {} ({reason}); set OMP_RENDER_REQUIRE_GPU=1 to fail instead",
@@ -37,12 +34,7 @@ fn tiers_t1_and_t2_converge_to_the_same_image() {
         return;
     }
 
-    assert_eq!(
-        report["pass"].as_bool(),
-        Some(true),
-        "T1 vs T2 tier agreement failed on {}: {report}",
-        g.adapter
-    );
+    assert_eq!(report["pass"].as_bool(), Some(true), "T1 vs T2 tier agreement failed on {}: {report}", g.adapter);
     assert_eq!(
         report["rays"]["pass"].as_bool(),
         Some(true),

@@ -18,7 +18,13 @@ fn pendulum(integrator: Integrator, dt: f64) -> Project {
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
     let link = bld.add("body", "Link", 150.0, 0.0, &[("density", n(500.0)), ("pos", v3(0.5 * L, 0.0, 0.0))]);
     bld.set_geom(link, box_asset("Link", [0.0; 3], [L, T, T], [0.0; 3]));
-    let j = bld.add("revolute", "Hinge", 75.0, 100.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
+    let j = bld.add(
+        "revolute",
+        "Hinge",
+        75.0,
+        100.0,
+        &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))],
+    );
     bld.con(j, "A", link, "frame");
     bld.con(j, "B", gnd, "frame");
     bld.add("energy_probe", "Energy", 300.0, 100.0, &[]);

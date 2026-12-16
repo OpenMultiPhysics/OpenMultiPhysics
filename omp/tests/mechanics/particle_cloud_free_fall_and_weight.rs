@@ -27,7 +27,13 @@ fn particle_cloud_free_fall_and_weight() {
     let mut bld = B::new("grains on a floor", "");
     let floor = bld.add("floor", "Floor", 420.0, 340.0, &[("friction", n(0.5)), ("young", n(2e6))]);
     bld.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [3.0, 3.0, 0.2], [0.0; 3]));
-    let grains = bld.add("particle_cloud", "Grains", 200.0, 140.0, &[("n", i(N)), ("radius", n(R)), ("density", n(RHO)), ("friction", n(0.5)), ("young", n(2e6))]);
+    let grains = bld.add(
+        "particle_cloud",
+        "Grains",
+        200.0,
+        140.0,
+        &[("n", i(N)), ("radius", n(R)), ("density", n(RHO)), ("friction", n(0.5)), ("young", n(2e6))],
+    );
     bld.set_geom(grains, box_asset("FillVolume", [0.0, 0.0, 0.425], [0.24, 0.24, 0.35], [0.0; 3]));
     bld.add("energy_probe", "Energy", 420.0, 140.0, &[]);
     let mut p = bld.p;
@@ -48,9 +54,22 @@ fn particle_cloud_free_fall_and_weight() {
     for t in [0.05, 0.10, 0.15] {
         let k = at(t);
         let exact = 0.5 * m * (G * r.time[k]).powi(2);
-        assert!(rel(ke[k], exact) < 1e-3, "t = {t} s: kinetic energy {} J vs ½·m·(g·t)² = {exact} J (m = {m} kg)", ke[k]);
-        assert!(rel(pe[0] - pe[k], exact) < 1.5 * p.study.dt / t + 1e-3, "t = {t} s: gravitational energy fell by {} J vs {exact} J", pe[0] - pe[k]);
-        assert!((tot[k] - tot[0]).abs() < 5e-3 * tot[0], "t = {t} s: total energy {} J vs initial {} J", tot[k], tot[0]);
+        assert!(
+            rel(ke[k], exact) < 1e-3,
+            "t = {t} s: kinetic energy {} J vs ½·m·(g·t)² = {exact} J (m = {m} kg)",
+            ke[k]
+        );
+        assert!(
+            rel(pe[0] - pe[k], exact) < 1.5 * p.study.dt / t + 1e-3,
+            "t = {t} s: gravitational energy fell by {} J vs {exact} J",
+            pe[0] - pe[k]
+        );
+        assert!(
+            (tot[k] - tot[0]).abs() < 5e-3 * tot[0],
+            "t = {t} s: total energy {} J vs initial {} J",
+            tot[k],
+            tot[0]
+        );
         assert!(fz[..=k].iter().all(|f| f.abs() < 1e-9), "t = {t} s: the floor feels a force before the first impact");
     }
 

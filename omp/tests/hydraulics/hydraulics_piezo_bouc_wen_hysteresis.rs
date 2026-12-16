@@ -14,7 +14,13 @@ use crate::common::*;
 
 fn model(hyst: bool) -> Project {
     let mut bd = B::new("Piezo hysteresis", "");
-    let src = bd.add("el_vsource", "Driver", 0.0, 0.0, &[("wave", ch("Sine")), ("amp", n(80.0)), ("freq", n(100.0)), ("phase", n(0.0)), ("offset", n(0.0))]);
+    let src = bd.add(
+        "el_vsource",
+        "Driver",
+        0.0,
+        0.0,
+        &[("wave", ch("Sine")), ("amp", n(80.0)), ("freq", n(100.0)), ("phase", n(0.0)), ("offset", n(0.0))],
+    );
     let r = bd.add("el_resistor", "R", 200.0, 0.0, &[("r", n(10.0))]);
     let stack = bd.add(
         "el_piezo",

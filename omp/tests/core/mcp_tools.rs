@@ -177,7 +177,11 @@ fn every_kind_can_be_described() {
             without.push(d.kind);
         }
     }
-    eprintln!("channels listed for {with} kinds in {:.1} s; not listed for {}: {without:?}", t0.elapsed().as_secs_f64(), without.len());
+    eprintln!(
+        "channels listed for {with} kinds in {:.1} s; not listed for {}: {without:?}",
+        t0.elapsed().as_secs_f64(),
+        without.len()
+    );
     // most kinds are probed (the rest need other components around them or hardware)
     assert!(with * 2 > omp::library::library().len(), "only {with} kinds list channels; without: {without:?}");
 }
@@ -185,7 +189,9 @@ fn every_kind_can_be_described() {
 #[test]
 fn prompts_carry_the_layout_rules() {
     for p in [omp::mcp::prompt::SERVER_INSTRUCTIONS, omp::mcp::prompt::SYSTEM_PROMPT] {
-        for w in ["arrange_layout", "left to right", "line crossings", "overlaps", "lines through boxes", "descriptive name"] {
+        for w in
+            ["arrange_layout", "left to right", "line crossings", "overlaps", "lines through boxes", "descriptive name"]
+        {
             assert!(p.contains(w), "prompt lacks '{w}'");
         }
     }
@@ -206,7 +212,11 @@ fn arrange_layout_reports_what_is_left() {
     assert!(r.contains("0 box overlaps"), "{r}");
     let defs = omp::mcp::tools::tool_defs();
     let d = defs.iter().find(|d| d.name == "arrange_layout").unwrap();
-    assert!(d.description.contains("box sizes by role") && d.description.contains("left to right"), "{}", d.description);
+    assert!(
+        d.description.contains("box sizes by role") && d.description.contains("left to right"),
+        "{}",
+        d.description
+    );
 }
 
 #[test]
@@ -345,7 +355,11 @@ fn agentic_doe_surrogate_screen_verify_and_apply_pipeline() {
     let l = Local::new();
     ok(&l, "new_model", json!({"name": "spring_opt"}));
     ok(&l, "add_component", json!({"kind": "ground", "name": "Gnd"}));
-    ok(&l, "add_component", json!({"kind": "body", "name": "Mass", "params": {"mass_mode": "Point mass", "mass": 1.0, "pos": [0, 0, 0], "vel": [0.1, 0, 0]}}));
+    ok(
+        &l,
+        "add_component",
+        json!({"kind": "body", "name": "Mass", "params": {"mass_mode": "Point mass", "mass": 1.0, "pos": [0, 0, 0], "vel": [0.1, 0, 0]}}),
+    );
     ok(&l, "add_component", json!({"kind": "tsda", "name": "Spring", "params": {"k": "[stiffness]"}}));
     ok(&l, "connect", json!({"a": "Spring", "b": "Gnd", "interface_a": "A"}));
     ok(&l, "connect", json!({"a": "Spring", "b": "Mass", "interface_a": "B"}));
@@ -444,13 +458,15 @@ fn stringified_object_args_are_accepted_by_tools() {
     assert!(r.contains("dx=0.025"), "{r}");
 
     // Stringified `params` in `add_component`
-    let r = ok(&l, "add_component", json!({"kind": "body", "name": "B", "params": "{\"mass\": 5, \"pos\": [1, 2, 3]}"}));
+    let r =
+        ok(&l, "add_component", json!({"kind": "body", "name": "B", "params": "{\"mass\": 5, \"pos\": [1, 2, 3]}"}));
     assert!(r.contains("B"), "{r}");
     let g = ok(&l, "get_component", json!({"component": "B"}));
     assert!(g.contains("mass = 5") && g.contains("pos = (1, 2, 3)"), "{g}");
 
     // Stringified `params` in `create_geometry`
-    let cg = ok(&l, "create_geometry", json!({"name": "Ball", "preset": "Sphere", "params": "{\"radius\": \"20 mm\"}"}));
+    let cg =
+        ok(&l, "create_geometry", json!({"name": "Ball", "preset": "Sphere", "params": "{\"radius\": \"20 mm\"}"}));
     assert!(cg.contains("created geometry asset_id=") && cg.contains("-0.02..0.02"), "{cg}");
 
     // Stringified `components` array and `params` object in subassembly tools
@@ -458,7 +474,11 @@ fn stringified_object_args_are_accepted_by_tools() {
     ok(&l, "enter_subassembly", json!({"subassembly": "PipeSub"}));
     ok(&l, "expose_param", json!({"component": "AirFilterPipe", "key": "dx", "name": "cell_dx"}));
     ok(&l, "exit_subassembly", json!({}));
-    let r = ok(&l, "add_subassembly_instance", json!({"subassembly": "PipeSub", "name": "PipeSub2", "params": "{\"cell_dx\": 0.04}"}));
+    let r = ok(
+        &l,
+        "add_subassembly_instance",
+        json!({"subassembly": "PipeSub", "name": "PipeSub2", "params": "{\"cell_dx\": 0.04}"}),
+    );
     assert!(r.contains("PipeSub2"), "{r}");
     assert!(ok(&l, "get_component", json!({"component": "PipeSub2"})).contains("cell_dx = 0.04"));
 }
@@ -478,11 +498,19 @@ fn stringified_array_args_and_nested_items_are_accepted() {
     assert!(r.contains("Transient") && r.contains("(0, -9.81, 0)"), "{r}");
 
     // Stringified `links` array containing former key names (`port_a`)
-    let r = ok(&l, "connect", json!({"links": "[{\"a\": \"S1\", \"b\": \"Gnd\", \"port_a\": \"A\"}, {\"a\": \"S1\", \"b\": \"B1\", \"port_a\": \"B\"}]"}));
+    let r = ok(
+        &l,
+        "connect",
+        json!({"links": "[{\"a\": \"S1\", \"b\": \"Gnd\", \"port_a\": \"A\"}, {\"a\": \"S1\", \"b\": \"B1\", \"port_a\": \"B\"}]"}),
+    );
     assert!(r.contains("S1") && r.contains("B1"), "{r}");
 
     // Array of stringified link objects
-    let r = ok(&l, "connect", json!({"links": ["{\"a\": \"S2\", \"b\": \"Gnd\", \"interface_a\": \"A\"}", "{\"a\": \"S2\", \"b\": \"B2\", \"interface_a\": \"B\"}"]}));
+    let r = ok(
+        &l,
+        "connect",
+        json!({"links": ["{\"a\": \"S2\", \"b\": \"Gnd\", \"interface_a\": \"A\"}", "{\"a\": \"S2\", \"b\": \"B2\", \"interface_a\": \"B\"}"]}),
+    );
     assert!(r.contains("S2") && r.contains("B2"), "{r}");
 
     // Stringified `points` and legacy `bend_points`
@@ -528,7 +556,11 @@ fn stringified_param_values_for_vec3_and_functions_are_accepted() {
     assert!(e.contains("';'"), "{e}");
 
     // Function as stringified JSON object and stringified table array
-    ok(&l, "set_params", json!({"component": "T", "params": {"torque": "{\"type\": \"sine\", \"amp\": 2, \"freq\": 5}"}}));
+    ok(
+        &l,
+        "set_params",
+        json!({"component": "T", "params": {"torque": "{\"type\": \"sine\", \"amp\": 2, \"freq\": 5}"}}),
+    );
     let g = ok(&l, "get_component", json!({"component": "T"}));
     assert!(g.contains("sine(amp=2, freq=5 Hz"), "{g}");
 
@@ -537,7 +569,11 @@ fn stringified_param_values_for_vec3_and_functions_are_accepted() {
     assert!(g.contains("table (0, 0) (1, 10)"), "{g}");
 
     // Function as stringified object with a case parameter expression inside
-    ok(&l, "set_params", json!({"component": "T", "params": {"torque": "{\"type\": \"sine\", \"amp\": \"[a]\", \"freq\": 2}"}}));
+    ok(
+        &l,
+        "set_params",
+        json!({"component": "T", "params": {"torque": "{\"type\": \"sine\", \"amp\": \"[a]\", \"freq\": 2}"}}),
+    );
     let g = ok(&l, "get_component", json!({"component": "T"}));
     assert!(g.contains("sine("), "{g}");
 
@@ -571,7 +607,8 @@ fn invalid_stringified_args_are_still_rejected_and_text_is_preserved() {
     // Missing required argument and unknown argument checks remain intact
     let e = call(&l, "set_params", json!({"component": "AirFilterPipe"})).unwrap_err();
     assert!(e.contains("missing required argument 'params'"), "{e}");
-    let e = call(&l, "set_params", json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02}", "bogus": 1})).unwrap_err();
+    let e = call(&l, "set_params", json!({"component": "AirFilterPipe", "params": "{\"dx\": 0.02}", "bogus": 1}))
+        .unwrap_err();
     assert!(e.contains("unknown argument 'bogus'"), "{e}");
 }
 
@@ -583,7 +620,11 @@ fn describe_component_lists_channels_of_skipped_kinds() {
     assert!(d.contains("radial force Fr [N]") && d.contains("min film thickness [m]"), "{d}");
     let d = ok(&l, "describe_component", json!({"kind": "bearing_journal"}));
     // dimensionless channels are listed without a unit bracket
-    assert!(d.contains("eccentricity ratio, attitude angle [deg]") && d.contains("Sommerfeld number, friction torque [N·m]"), "{d}");
+    assert!(
+        d.contains("eccentricity ratio, attitude angle [deg]")
+            && d.contains("Sommerfeld number, friction torque [N·m]"),
+        "{d}"
+    );
     assert!(!d.contains("Sommerfeld number ["), "{d}");
     // standalone solvers and spectra: a note naming the real channels / curves
     let d = ok(&l, "describe_component", json!({"kind": "pde_field_2d"}));
@@ -634,7 +675,8 @@ fn scalar_rom_saves_and_exports() {
     let o = dir.join("lin.onnx");
     ok(&l, "export_rom", json!({"name": "lin", "format": "onnx", "path": o.to_string_lossy()}));
     assert!(std::fs::metadata(&o).unwrap().len() > 0);
-    let e = call(&l, "export_rom", json!({"name": "lin", "format": "pdf", "path": dir.join("x").to_string_lossy()})).unwrap_err();
+    let e = call(&l, "export_rom", json!({"name": "lin", "format": "pdf", "path": dir.join("x").to_string_lossy()}))
+        .unwrap_err();
     assert!(e.contains("format"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

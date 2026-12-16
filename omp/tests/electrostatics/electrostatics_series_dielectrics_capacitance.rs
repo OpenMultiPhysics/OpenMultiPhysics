@@ -19,9 +19,36 @@ fn electrostatics_series_dielectrics_capacitance() {
     let (eps1, eps2) = (2.0 * e0, 6.0 * e0);
     let area = w * w;
     let mut bld = B::new("two-layer capacitor, static", "");
-    let bl = bld.add("fe_solid", "Slab", 300.0, 200.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.00125)), ("min_size", n(0.00125)), ("eps", n(eps1))]);
-    let right = fe::Area { name: "layer 2".into(), sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }], surface_only: false };
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]), right]));
+    let bl = bld.add(
+        "fe_solid",
+        "Slab",
+        300.0,
+        200.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.00125)),
+            ("min_size", n(0.00125)),
+            ("eps", n(eps1)),
+        ],
+    );
+    let right = fe::Area {
+        name: "layer 2".into(),
+        sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }],
+        surface_only: false,
+    };
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                right,
+            ],
+        ),
+    );
     let v1 = bld.add("voltage_bc", "Plus", 100.0, 200.0, &[("V", f(FnSpec::Const { v }))]);
     bld.con(v1, "surface", bl, "plus");
     let vg = bld.add("voltage_bc", "Ground", 500.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
@@ -35,7 +62,10 @@ fn electrostatics_series_dielectrics_capacitance() {
     let r = run(&p, 0);
     let d2 = last(&r, "Layer2", "region volume") / area;
     let d1 = d - d2;
-    assert!((d2 - 0.5 * d).abs() < 1e-6 * d, "the region must be the exact half of the gap (interface on a node plane): d2 = {d2} m");
+    assert!(
+        (d2 - 0.5 * d).abs() < 1e-6 * d,
+        "the region must be the exact half of the gap (interface on a node plane): d2 = {d2} m"
+    );
     let c = area / (d1 / eps1 + d2 / eps2);
     let tol = 1e-5;
     let got_c = last(&r, "Slab", "capacitance C");

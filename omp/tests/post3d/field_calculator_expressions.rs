@@ -8,15 +8,25 @@
 //! two eigenvalues near -9 split by the coupling to the third, one near 4).
 
 use crate::util::*;
-use omp::post3d::field_calc::{evaluate, stats, Field, FieldSet};
-use omp::post3d::grid::Grid3;
 use omp::post3d::TetMesh;
+use omp::post3d::field_calc::{Field, FieldSet, evaluate, stats};
+use omp::post3d::grid::Grid3;
 
 fn set(m: &TetMesh) -> FieldSet<'_> {
     let mut s = FieldSet::new(m);
     s.add_scalar("s", nodal(m, |p| 1.0 + 2.0 * p[0] - 3.0 * p[1] + 0.5 * p[2])).unwrap();
     s.add_vector("u", m.nodes.iter().map(|p| [-3.0 * p[1] + p[2], 3.0 * p[0], 2.0 * p[2]]).collect()).unwrap();
-    s.add_tensor("sig", m.nodes.iter().map(|p| { let sx = 1e8 * (1.0 + p[0]); [sx, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }).collect()).unwrap();
+    s.add_tensor(
+        "sig",
+        m.nodes
+            .iter()
+            .map(|p| {
+                let sx = 1e8 * (1.0 + p[0]);
+                [sx, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            })
+            .collect(),
+    )
+    .unwrap();
     s
 }
 
@@ -35,7 +45,16 @@ fn all_close(v: &[f64], want: f64, tol: f64) -> bool {
 fn precedence_and_operators() {
     let m = mesh_a();
     let s = set(&m);
-    for (expr, want) in [("2+3*4^2/8-1", 7.0), ("-2^2", -4.0), ("2^3^2", 512.0), ("(1+2)*3", 9.0), ("max(1, 4) - min(3, 2)", 2.0), ("if(gt(2,1), 10, 20)", 10.0), ("atan2(1,1)*4/pi", 1.0), ("1e-3*2000", 2.0)] {
+    for (expr, want) in [
+        ("2+3*4^2/8-1", 7.0),
+        ("-2^2", -4.0),
+        ("2^3^2", 512.0),
+        ("(1+2)*3", 9.0),
+        ("max(1, 4) - min(3, 2)", 2.0),
+        ("if(gt(2,1), 10, 20)", 10.0),
+        ("atan2(1,1)*4/pi", 1.0),
+        ("1e-3*2000", 2.0),
+    ] {
         let v = scalar(evaluate(expr, &s).unwrap());
         assert!(all_close(&v, want, 1e-12), "{expr} = {} (want {want})", v[0]);
     }
@@ -80,8 +99,10 @@ fn invariants_q_and_lambda2() {
     // the returned value is an eigenvalue of M = S^2 + Omega^2: det(M - l I) = 0
     let mm = [[-9.0, 0.0, 1.0], [0.0, -9.0, 1.5], [1.0, 1.5, 4.0]];
     let l = l2[0];
-    let a = [[mm[0][0] - l, mm[0][1], mm[0][2]], [mm[1][0], mm[1][1] - l, mm[1][2]], [mm[2][0], mm[2][1], mm[2][2] - l]];
-    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let a =
+        [[mm[0][0] - l, mm[0][1], mm[0][2]], [mm[1][0], mm[1][1] - l, mm[1][2]], [mm[2][0], mm[2][1], mm[2][2] - l]];
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     assert!(det.abs() < 1e-8, "det {det}");
     // uniaxial stress: von Mises = principal = |sigma|, I2 = I3 = 0
     let sx = scalar(evaluate("sig.xx", &s).unwrap());
@@ -89,7 +110,9 @@ fn invariants_q_and_lambda2() {
     let e1 = scalar(evaluate("eig1(sig)", &s).unwrap());
     let e3 = scalar(evaluate("eig3(sig)", &s).unwrap());
     for i in 0..sx.len() {
-        assert!((vm[i] - sx[i]).abs() < 1e-6 * sx[i] && (e1[i] - sx[i]).abs() < 1e-6 * sx[i] && e3[i].abs() < 1e-6 * sx[i]);
+        assert!(
+            (vm[i] - sx[i]).abs() < 1e-6 * sx[i] && (e1[i] - sx[i]).abs() < 1e-6 * sx[i] && e3[i].abs() < 1e-6 * sx[i]
+        );
     }
     assert!(all_close(&scalar(evaluate("i2(sig)", &s).unwrap()), 0.0, 1e-6));
     let st = stats(&evaluate("qcrit(grad(u))", &s).unwrap(), &m.lumped_mass());
@@ -100,7 +123,16 @@ fn invariants_q_and_lambda2() {
 fn laplacian_on_a_grid_and_errors() {
     let g = Grid3::new([9, 7, 8], [0.0; 3], [1.0, 1.0, 1.0]);
     let mut fs = FieldSet::new(&g);
-    fs.add_scalar("f", (0..g.n_cells()).map(|c| { let p = g.center(c); p[0] * p[0] + p[1] * p[1] + p[2] * p[2] }).collect()).unwrap();
+    fs.add_scalar(
+        "f",
+        (0..g.n_cells())
+            .map(|c| {
+                let p = g.center(c);
+                p[0] * p[0] + p[1] * p[1] + p[2] * p[2]
+            })
+            .collect(),
+    )
+    .unwrap();
     assert!(all_close(&scalar(evaluate("laplacian(f)", &fs).unwrap()), 6.0, 1e-9));
     assert!(all_close(&scalar(evaluate("div(grad(f)) - laplacian(f)", &fs).unwrap()), 0.0, 1e-9));
 

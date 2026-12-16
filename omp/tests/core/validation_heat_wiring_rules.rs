@@ -63,7 +63,12 @@ fn heat_nodes_and_fe_surfaces() {
     b.con(path, "a", d1, "top");
     b.con(path, "a", d2, "top");
     b.con(path, "b", sink, "node");
-    expect("one heat interface on two FE surfaces", &transient(b), true, "wired to several FE surfaces: connect FE surfaces through a Conduction");
+    expect(
+        "one heat interface on two FE surfaces",
+        &transient(b),
+        true,
+        "wired to several FE surfaces: connect FE surfaces through a Conduction",
+    );
 
     // an FE part that solves no temperature (default physics is elastic) cannot take a heat interface
     let mut b = B::new("heat interface on an elastic part", "");
@@ -72,7 +77,12 @@ fn heat_nodes_and_fe_surfaces() {
     let sink = b.add("th_temperature", "Sink", 400.0, 0.0, &[("T", fc(300.0))]);
     b.con(path, "a", fe, "top");
     b.con(path, "b", sink, "node");
-    expect("heat interface on an elastic part", &transient(b), true, "heat interfaces need a multiphysics thermal or thermo-elastic FE part");
+    expect(
+        "heat interface on an elastic part",
+        &transient(b),
+        true,
+        "heat interfaces need a multiphysics thermal or thermo-elastic FE part",
+    );
 
     // a coolant stream cannot end on an FE surface (it is a flow of enthalpy into a lumped node)
     let mut b = B::new("coolant on an FE surface", "");
@@ -104,8 +114,18 @@ fn lumped_network_wiring() {
     let flow = b.add("th_flow", "Coolant", 200.0, 0.0, &[]);
     b.con(m, "node", flow, "in");
     let p = transient(b);
-    expect("coolant flow with an open outlet", &p, true, "coolant mass balance: 0 stream(s) enter this node and 1 leave it");
-    expect("coolant flow with an open outlet", &p, true, "a coolant flow needs both interfaces in and out wired to heat nodes");
+    expect(
+        "coolant flow with an open outlet",
+        &p,
+        true,
+        "coolant mass balance: 0 stream(s) enter this node and 1 leave it",
+    );
+    expect(
+        "coolant flow with an open outlet",
+        &p,
+        true,
+        "a coolant flow needs both interfaces in and out wired to heat nodes",
+    );
 }
 
 #[test]
@@ -120,8 +140,17 @@ fn heat_interface_on_an_adiabatic_cfd_body() {
         b.con(body, "heat", node, "node");
         transient(b)
     };
-    expect("cfd body, adiabatic with a heat interface", &model("Adiabatic"), false, "the heat interface is wired but heat transfer is 'Adiabatic'");
-    expect_absent("cfd body, forced convection with a heat interface", &model("Forced convection correlation (local flow speed)"), "heat transfer is 'Adiabatic'");
+    expect(
+        "cfd body, adiabatic with a heat interface",
+        &model("Adiabatic"),
+        false,
+        "the heat interface is wired but heat transfer is 'Adiabatic'",
+    );
+    expect_absent(
+        "cfd body, forced convection with a heat interface",
+        &model("Forced convection correlation (local flow speed)"),
+        "heat transfer is 'Adiabatic'",
+    );
 }
 
 /// Compressor -> condenser -> expansion valve -> evaporator -> compressor, the compressor with the given attributes
@@ -147,12 +176,27 @@ fn refrigerant_loop(params: &[(&str, Value)], sensor: bool) -> Project {
 fn thermostat_sensor_rules() {
     let thermostat = ch("Thermostat on / off (sensor interface)");
     // the thermostat drive reads the node on 'sensor': unwired, nothing switches the compressor
-    expect("thermostat drive without a sensor", &refrigerant_loop(&[("drive", thermostat.clone())], false), true, "reads the temperature of the thermal node wired to the 'sensor' interface: wire it");
+    expect(
+        "thermostat drive without a sensor",
+        &refrigerant_loop(&[("drive", thermostat.clone())], false),
+        true,
+        "reads the temperature of the thermal node wired to the 'sensor' interface: wire it",
+    );
     // cut-out above cut-in: the compressor would start and stop at the same time
     let p = refrigerant_loop(&[("drive", thermostat.clone()), ("T_cut_in", n(280.0)), ("T_cut_out", n(285.0))], true);
-    expect("cut-out above cut-in", &p, true, "the cut-out temperature (285 K) must lie below the cut-in temperature (280 K)");
+    expect(
+        "cut-out above cut-in",
+        &p,
+        true,
+        "the cut-out temperature (285 K) must lie below the cut-in temperature (280 K)",
+    );
     // a sensor wired to a compressor that is not thermostat-driven is ignored: warn and name the drive to switch to
-    expect("sensor wired, drive is speed over time", &refrigerant_loop(&[], true), false, "the thermal sensor connection is ignored (switch 'Drive' to 'Thermostat on / off (sensor interface)' to use it)");
+    expect(
+        "sensor wired, drive is speed over time",
+        &refrigerant_loop(&[], true),
+        false,
+        "the thermal sensor connection is ignored (switch 'Drive' to 'Thermostat on / off (sensor interface)' to use it)",
+    );
     // a wired thermostat with a valid band is clean
     let ok = refrigerant_loop(&[("drive", thermostat), ("T_cut_in", n(285.0)), ("T_cut_out", n(280.0))], true);
     expect_absent("thermostat with a valid band", &ok, "the cut-out temperature");
@@ -161,7 +205,12 @@ fn thermostat_sensor_rules() {
 
 #[test]
 fn shaft_drive_without_shaft() {
-    expect("compressor with shaft drive and no shaft", &refrigerant_loop(&[("drive", ch("Shaft (shaft interface)"))], false), true, "the shaft drive needs a shaft wired to the 'shaft' interface");
+    expect(
+        "compressor with shaft drive and no shaft",
+        &refrigerant_loop(&[("drive", ch("Shaft (shaft interface)"))], false),
+        true,
+        "the shaft drive needs a shaft wired to the 'shaft' interface",
+    );
 }
 
 #[test]
@@ -172,7 +221,12 @@ fn liquid_line_wiring_rules() {
     let p2 = b.add("hyd_pipe", "Pipe2", 200.0, 0.0, &[]);
     b.con(p1, "out", p2, "in");
     b.con(p2, "out", p1, "in");
-    expect("liquid loop without a reservoir", &transient(b), true, "this liquid line has no pressure reference: add a Tank or an Ambient (reservoir) to it");
+    expect(
+        "liquid loop without a reservoir",
+        &transient(b),
+        true,
+        "this liquid line has no pressure reference: add a Tank or an Ambient (reservoir) to it",
+    );
 
     // water at one end and oil at the other: a line carries one liquid
     let mut b = B::new("two liquids in one line", "");
@@ -181,7 +235,12 @@ fn liquid_line_wiring_rules() {
     let out = b.add("hyd_ambient", "Outlet", 400.0, 0.0, &[("fluid", ch("Dielectric oil"))]);
     b.con(tank, "node", pipe, "in");
     b.con(pipe, "out", out, "node");
-    expect("two liquids in one line", &transient(b), true, "the line has two different liquids (Water and Dielectric oil)");
+    expect(
+        "two liquids in one line",
+        &transient(b),
+        true,
+        "the line has two different liquids (Water and Dielectric oil)",
+    );
 
     // a vented tank and an ambient on the same node both fix its pressure
     let mut b = B::new("two pressure references", "");
@@ -192,7 +251,12 @@ fn liquid_line_wiring_rules() {
     b.con(tank, "node", amb, "node");
     b.con(amb, "node", pipe, "in");
     b.con(pipe, "out", out, "node");
-    expect("tank and ambient on one node", &transient(b), true, "two pressure references ('Tank' and this one) are wired to the same node: keep one");
+    expect(
+        "tank and ambient on one node",
+        &transient(b),
+        true,
+        "two pressure references ('Tank' and this one) are wired to the same node: keep one",
+    );
 
     let mut b = B::new("two hydraulic settings", "");
     b.add("hyd_setup", "Settings1", 0.0, 0.0, &[]);
@@ -204,7 +268,12 @@ fn liquid_line_wiring_rules() {
     let src = b.add("hyd_ambient", "Source", 0.0, 0.0, &[]);
     let pipe = b.add("hyd_pipe", "Pipe", 200.0, 0.0, &[]);
     b.con(src, "node", pipe, "in");
-    expect("pipe with an unwired outlet", &transient(b), true, "the liquid interface 'out' is not wired: connect it to the line");
+    expect(
+        "pipe with an unwired outlet",
+        &transient(b),
+        true,
+        "the liquid interface 'out' is not wired: connect it to the line",
+    );
 
     // a pump set to the shaft drive with no shaft wired
     let mut b = B::new("shaft pump without shaft", "");
@@ -213,7 +282,12 @@ fn liquid_line_wiring_rules() {
     let out = b.add("hyd_ambient", "Outlet", 400.0, 0.0, &[]);
     b.con(src, "node", pump, "in");
     b.con(pump, "out", out, "node");
-    expect("pump with shaft drive and no shaft", &transient(b), true, "the shaft drive needs a shaft wired to the 'shaft' interface");
+    expect(
+        "pump with shaft drive and no shaft",
+        &transient(b),
+        true,
+        "the shaft drive needs a shaft wired to the 'shaft' interface",
+    );
 
     // a pipe with a non-positive length
     let mut b = B::new("pipe of negative length", "");

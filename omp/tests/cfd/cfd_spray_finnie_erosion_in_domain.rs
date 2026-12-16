@@ -85,8 +85,14 @@ fn finnie_erosion_in_domain() {
     let r = run(&pr, 0);
     let vol = last(&r, "Shot", "eroded volume");
     let expected = 8.0 * v_one;
-    assert!(rel(vol, expected) < 0.04, "eroded volume {vol:e} m³ vs 8 V = {expected:e} m³ (V = {v_one:e} m³ at 10 m/s, drag −0.7 %)");
-    assert!(vol < expected, "the drag slows the parcels: the volume must lie below the vacuum value {expected:e}, got {vol:e}");
+    assert!(
+        rel(vol, expected) < 0.04,
+        "eroded volume {vol:e} m³ vs 8 V = {expected:e} m³ (V = {v_one:e} m³ at 10 m/s, drag −0.7 %)"
+    );
+    assert!(
+        vol < expected,
+        "the drag slows the parcels: the volume must lie below the vacuum value {expected:e}, got {vol:e}"
+    );
     assert!(last(&r, "Shot", "peak erosion depth") > 0.0);
     assert!(last(&r, "Shot", "wall impacts") >= 8.0);
 }

@@ -24,7 +24,14 @@ const H: usize = 240;
 const COMP: u32 = 7;
 
 fn sphere(c: V3, r: f64, bounds: Rect) -> Sphere {
-    Sphere { c: to_f32(c), r: r as f32, bounds, axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], colors: [[200.0, 60.0, 60.0], [60.0, 60.0, 200.0]], comp: COMP }
+    Sphere {
+        c: to_f32(c),
+        r: r as f32,
+        bounds,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        colors: [[200.0, 60.0, 60.0], [60.0, 60.0, 200.0]],
+        comp: COMP,
+    }
 }
 
 /// Nearest intersection depth of the ray (x, y, 1) with the sphere (c, r) in `f64`.
@@ -65,7 +72,16 @@ fn rasterized_sphere_has_the_analytic_silhouette_and_depth() {
     let (d, r) = (5.0, 1.0);
     let rho = focal * r / (d * d - r * r).sqrt();
     let bounds = Rect::from_center_size(Pos2::new(160.0, 120.0), Vec2::splat((2.2 * rho) as f32));
-    let sc = Scene { cam: &cam, tris: vec![], spheres: vec![sphere([0.0, 0.0, d], r, bounds)], segs: vec![], overlay: vec![], labels: vec![], anchors: vec![], light: [0.0, 0.0, 1.0] };
+    let sc = Scene {
+        cam: &cam,
+        tris: vec![],
+        spheres: vec![sphere([0.0, 0.0, d], r, bounds)],
+        segs: vec![],
+        overlay: vec![],
+        labels: vec![],
+        anchors: vec![],
+        light: [0.0, 0.0, 1.0],
+    };
     let img = rasterize(&sc, Pos2::ZERO, W, H, 1.0, BG_LIGHT, true);
     let pick = img.pick.as_ref().expect("pick buffer");
 
@@ -85,12 +101,17 @@ fn rasterized_sphere_has_the_analytic_silhouette_and_depth() {
     let area = std::f64::consts::PI * rho * rho;
     assert!(rel(count as f64, area) < 0.01, "{count} pixels vs the analytic disc of {area:.0} px (radius {rho:.2} px)");
     let (cx, cy) = (sx / count as f64, sy / count as f64);
-    assert!((cx - 160.0).abs() < 0.1 && (cy - 120.0).abs() < 0.1, "centroid ({cx:.3}, {cy:.3}) px, expected (160, 120)");
+    assert!(
+        (cx - 160.0).abs() < 0.1 && (cy - 120.0).abs() < 0.1,
+        "centroid ({cx:.3}, {cy:.3}) px, expected (160, 120)"
+    );
 
     // depth of the pixels: the closed-form ray depth, on the axis d - R
     let mut checked = 0;
     for (x, y) in [(160usize, 120usize), (200, 100), (130, 150), (175, 90), (120, 120)] {
-        let (id, depth) = pick.lookup(Pos2::new(x as f32 + 0.5, y as f32 + 0.5)).unwrap_or_else(|| panic!("no surface at ({x}, {y})"));
+        let (id, depth) = pick
+            .lookup(Pos2::new(x as f32 + 0.5, y as f32 + 0.5))
+            .unwrap_or_else(|| panic!("no surface at ({x}, {y})"));
         assert_eq!(id, COMP);
         let (rx, ry) = ((x as f64 + 0.5 - 160.0) / focal, (120.0 - (y as f64 + 0.5)) / focal);
         let want = ray_depth([0.0, 0.0, d], r, rx, ry).expect("inside the silhouette");

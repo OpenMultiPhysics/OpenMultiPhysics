@@ -17,7 +17,7 @@
 //!   correlations of Thom et al. 1965 (10.19 K) and Jens & Lottes 1951 (10.51 K), whose scatter
 //!   against data is of the same order.
 
-use omp::pde::fvm::wall_boiling::{jens_lottes_superheat, solve_heat_flux, thom_superheat, BoilingFluid, RpiParams};
+use omp::pde::fvm::wall_boiling::{BoilingFluid, RpiParams, jens_lottes_superheat, solve_heat_flux, thom_superheat};
 
 #[test]
 fn fvm_rpi_wall_boiling_partition() {
@@ -79,7 +79,10 @@ fn fvm_rpi_wall_boiling_partition() {
     let q_indep = hc * dt_sat * (1.0 - ab_sat)
         + hq_sat * dt_sat * ab_sat
         + (std::f64::consts::PI * dw_sat.powi(3) / 6.0) * fl.rho_v * fl.h_lv * f_sat * nw_sat;
-    assert!((q_indep / q - 1.0).abs() < 1e-9, "independent Kurul–Podowski saturated closure mismatch: {q_indep} vs {q}");
+    assert!(
+        (q_indep / q - 1.0).abs() < 1e-9,
+        "independent Kurul–Podowski saturated closure mismatch: {q_indep} vs {q}"
+    );
     // Empirical nucleate-boiling correlations (Thom 1965, Jens–Lottes 1951) agree with the
     // mechanistic RPI closures within their ~30–35 % experimental correlation scatter.
     assert!((dt_sat / thom - 1.0).abs() < 0.35 && (dt_sat / jl - 1.0).abs() < 0.35);

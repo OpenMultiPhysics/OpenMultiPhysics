@@ -22,7 +22,8 @@ fn solid_drape_hemisphere_fishnet() {
     let r = 0.1f64;
     let surf = TriSurface::hemisphere(r, 60, 160);
     let d = r / 16.0;
-    let net = drape(&surf, &DrapeOptions { seed: [0.0, 0.0, r], warp_dir: [1.0, 0.0, 0.0], cell: d, max_cells: 30 }).unwrap();
+    let net =
+        drape(&surf, &DrapeOptions { seed: [0.0, 0.0, r], warp_dir: [1.0, 0.0, 0.0], cell: d, max_cells: 30 }).unwrap();
     let n = net.n as i64;
     let arc = 2.0 * r * (d / (2.0 * r)).asin();
     let k = 1.0 / (r * r);
@@ -77,13 +78,29 @@ fn solid_drape_hemisphere_fishnet() {
     let target = [0.4 * r, 0.0, (r * r - 0.16 * r * r).sqrt()];
     let (_, t_gen, _) = surf.closest(target);
     let eg = els[t_gen];
-    println!("generator element: warp {:.2}°, weft {:.2}°, shear {:.2}°", eg.warp_angle_deg, eg.weft_angle_deg, eg.shear_deg);
+    println!(
+        "generator element: warp {:.2}°, weft {:.2}°, shear {:.2}°",
+        eg.warp_angle_deg, eg.weft_angle_deg, eg.shear_deg
+    );
     assert!(eg.draped && eg.warp_angle_deg.abs() < 2.0 && (eg.weft_angle_deg - 90.0).abs() < 2.0);
-    let worst = els.iter().filter(|e| e.draped).cloned().fold(els[t_gen], |a, b| if b.shear_deg.abs() > a.shear_deg.abs() { b } else { a });
+    let worst = els
+        .iter()
+        .filter(|e| e.draped)
+        .cloned()
+        .fold(els[t_gen], |a, b| if b.shear_deg.abs() > a.shear_deg.abs() { b } else { a });
     let ply = |a: f64| PlyLayer { thickness: 0.25e-3, angle_deg: a, material: PlyMaterial::carbon_epoxy_as4_3501_6() };
     let layup = LaminateLayup { layers: vec![ply(0.0), ply(90.0), ply(90.0), ply(0.0)], symmetric: false, offset: 0.0 };
     let flat = compute_abd(&layup).unwrap();
     let draped = draped_abd(&layup, &worst, true).unwrap();
-    println!("most sheared element γ = {:.1}°: A12 flat {:.4e} → draped {:.4e} N/m, h {:.3} → {:.3} mm", worst.shear_deg, flat.a[0][1], draped.a[0][1], flat.total_thickness * 1e3, draped.total_thickness * 1e3);
-    assert!(worst.shear_deg.abs() > 20.0 && draped.a[0][1] > flat.a[0][1] && draped.total_thickness > flat.total_thickness);
+    println!(
+        "most sheared element γ = {:.1}°: A12 flat {:.4e} → draped {:.4e} N/m, h {:.3} → {:.3} mm",
+        worst.shear_deg,
+        flat.a[0][1],
+        draped.a[0][1],
+        flat.total_thickness * 1e3,
+        draped.total_thickness * 1e3
+    );
+    assert!(
+        worst.shear_deg.abs() > 20.0 && draped.a[0][1] > flat.a[0][1] && draped.total_thickness > flat.total_thickness
+    );
 }

@@ -30,7 +30,14 @@ fn speed_pid_on_the_foc_torque_reference_follows_the_sampled_data_loop() {
     p.connect((drag, "A"), (sh, "shaft"));
     let pid = p.add("ctl_pid", [340.0, -100.0]);
     p.rename(pid, "SpeedPID");
-    for (k, v) in [("meas", Value::Text("Flywheel | speed".into())), ("sp", f(FnSpec::Const { v: r })), ("target", Value::Text("FOC | ref".into())), ("kp", n(kp)), ("u_min", n(-20.0)), ("u_max", n(20.0))] {
+    for (k, v) in [
+        ("meas", Value::Text("Flywheel | speed".into())),
+        ("sp", f(FnSpec::Const { v: r })),
+        ("target", Value::Text("FOC | ref".into())),
+        ("kp", n(kp)),
+        ("u_min", n(-20.0)),
+        ("u_max", n(20.0)),
+    ] {
         p.set(pid, k, v);
     }
     p.study.t_end = 0.4;
@@ -60,7 +67,11 @@ fn speed_pid_on_the_foc_torque_reference_follows_the_sampled_data_loop() {
     assert!(worst < 0.01 * w_ss, "largest deviation from the sampled-data model {worst} rad/s");
     // the ideal first-order closed form (no torque-loop lag, no sampling) is a few percent off at most
     assert!(worst_ideal < 0.04 * w_ss, "largest deviation from the first-order response {worst_ideal} rad/s");
-    assert!(rel(last(&res, "Flywheel", "speed"), w_ss) < 0.01, "speed {} rad/s vs {w_ss}", last(&res, "Flywheel", "speed"));
+    assert!(
+        rel(last(&res, "Flywheel", "speed"), w_ss) < 0.01,
+        "speed {} rad/s vs {w_ss}",
+        last(&res, "Flywheel", "speed")
+    );
     // the motor delivers the torque reference, which balances the drag: T = b·ω
     let te = last(&res, "Motor", "electromagnetic torque");
     assert!(rel(te, bd * w_ss) < 0.02, "torque {te} N·m vs {}", bd * w_ss);

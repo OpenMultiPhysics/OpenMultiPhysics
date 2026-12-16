@@ -66,7 +66,20 @@ fn foc_field_weakening_envelope_and_zero_error() {
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
     let m = b.add("el_pmsm", "Motor", 400.0, 0.0, &[("j", n(0.05)), ("b", n(1e-3))]);
     let step = FnSpec::Step { t0: 0.01, y0: 0.0, t1: 0.0101, y1: 4000.0 };
-    let foc = b.add("el_foc", "FOC", 300.0, -100.0, &[("ref", f(step)), ("alpha_c", n(400.0)), ("alpha_s", n(10.0)), ("j_est", n(0.05)), ("i_max", n(12.0)), ("fw", Value::Bool(true))]);
+    let foc = b.add(
+        "el_foc",
+        "FOC",
+        300.0,
+        -100.0,
+        &[
+            ("ref", f(step)),
+            ("alpha_c", n(400.0)),
+            ("alpha_s", n(10.0)),
+            ("j_est", n(0.05)),
+            ("i_max", n(12.0)),
+            ("fw", Value::Bool(true)),
+        ],
+    );
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
@@ -93,24 +106,41 @@ fn foc_field_weakening_envelope_and_zero_error() {
     let v_fw = 0.95 * 0.95 * 540.0 / 3f64.sqrt();
     // torque envelope during the acceleration
     for target in [1500.0, 2000.0, 2500.0, 3000.0, 3500.0] {
-        let k = (0..t.len()).filter(|k| t[*k] > 0.02 && t[*k] < 1.18).min_by(|a, b| (rpm[*a] - target).abs().total_cmp(&(rpm[*b] - target).abs())).unwrap();
+        let k = (0..t.len())
+            .filter(|k| t[*k] > 0.02 && t[*k] < 1.18)
+            .min_by(|a, b| (rpm[*a] - target).abs().total_cmp(&(rpm[*b] - target).abs()))
+            .unwrap();
         let env = envelope(PP * w[k], v_fw, 12.0);
         println!("{:.0} rpm: torque {:.4} N·m, envelope {:.4} N·m", rpm[k], te[k], env);
         assert!(rel(te[k], env) < 5e-3, "{} rpm: torque {} vs envelope {env}", rpm[k], te[k]);
     }
     // smooth d-current reference while weakening
-    let d2 = (1..t.len() - 1).filter(|k| t[*k] > 0.25 && t[*k] < 1.15).map(|k| (idr[k + 1] - 2.0 * idr[k] + idr[k - 1]).abs()).fold(0.0, f64::max);
+    let d2 = (1..t.len() - 1)
+        .filter(|k| t[*k] > 0.25 && t[*k] < 1.15)
+        .map(|k| (idr[k + 1] - 2.0 * idr[k] + idr[k - 1]).abs())
+        .fold(0.0, f64::max);
     println!("largest second difference of the d-current reference while weakening: {d2:.3e} A");
     assert!(d2 < 2e-3, "id reference not smooth: second difference {d2} A");
     // the voltage stays at the weakening target, below the limit of the current loops
-    let (vmin, vmax) = (0..t.len()).filter(|k| t[*k] > 0.3 && t[*k] < 1.15).fold((f64::MAX, f64::MIN), |(a, b), k| (a.min(vlim[k]), b.max(vlim[k])));
+    let (vmin, vmax) = (0..t.len())
+        .filter(|k| t[*k] > 0.3 && t[*k] < 1.15)
+        .fold((f64::MAX, f64::MIN), |(a, b), k| (a.min(vlim[k]), b.max(vlim[k])));
     println!("|v_unlimited|/v_max while weakening: {vmin:.4} … {vmax:.4}");
     assert!(vmin > 0.94 && vmax < 0.96, "voltage while weakening {vmin} … {vmax} of the limit (target 0.95)");
     // zero steady-state error above base speed, not voltage limited, weakening current as the steady-state voltage equation gives
     let fin = *rpm.last().unwrap();
-    println!("final speed {fin} rpm, id reference {}, id field weakening {}, voltage limited {}", last(&r, "FOC", "id reference"), last(&r, "FOC", "id field weakening"), last(&r, "FOC", "voltage demand / limit"));
+    println!(
+        "final speed {fin} rpm, id reference {}, id field weakening {}, voltage limited {}",
+        last(&r, "FOC", "id reference"),
+        last(&r, "FOC", "id field weakening"),
+        last(&r, "FOC", "voltage demand / limit")
+    );
     assert!((fin - 4000.0).abs() < 0.05, "steady-state speed {fin} rpm vs 4000");
-    assert!(last(&r, "FOC", "voltage demand / limit") < 0.951 && last(&r, "FOC", "voltage limited") == 0.0, "steady state voltage limited: demand / limit {}", last(&r, "FOC", "voltage demand / limit"));
+    assert!(
+        last(&r, "FOC", "voltage demand / limit") < 0.951 && last(&r, "FOC", "voltage limited") == 0.0,
+        "steady state voltage limited: demand / limit {}",
+        last(&r, "FOC", "voltage demand / limit")
+    );
     // Analytic steady-state field-weakening current solving |v_ss(id, iq(T_drag, id), ω_e)| = v_fw at 4000 rpm
     let wm_ss = 4000.0 * std::f64::consts::PI / 30.0;
     let we_ss = PP * wm_ss;
@@ -122,7 +152,11 @@ fn foc_field_weakening_envelope_and_zero_error() {
         if v_ss(mid, iq_ss(mid), we_ss) > v_fw { hi = mid } else { lo = mid }
     }
     let id_fw_eq = 0.5 * (lo + hi);
-    assert!((last(&r, "FOC", "id reference") - id_fw_eq).abs() < 0.05, "weakening d current {} vs steady voltage eq {id_fw_eq:.4} A", last(&r, "FOC", "id reference"));
+    assert!(
+        (last(&r, "FOC", "id reference") - id_fw_eq).abs() < 0.05,
+        "weakening d current {} vs steady voltage eq {id_fw_eq:.4} A",
+        last(&r, "FOC", "id reference")
+    );
     let peak = rpm.iter().cloned().fold(f64::MIN, f64::max);
     assert!(peak < 4010.0, "overshoot: peak {peak} rpm");
 }

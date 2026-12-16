@@ -10,7 +10,20 @@ fn sliding_block_friction() {
     let mut bld = B::new("slope", "");
     let fl = bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(mu)), ("restitution", n(0.0)), ("young", n(1e8))]);
     bld.set_geom(fl, box_asset("Floor", [0.0, 0.0, -0.1], [40.0, 40.0, 0.2], [0.0; 3]));
-    let blk = bld.add("body", "Block", 200.0, 0.0, &[("density", n(1000.0)), ("pos", v3(0.0, 0.0, 0.05)), ("collide", b(true)), ("friction", n(mu)), ("restitution", n(0.0)), ("young", n(1e8))]);
+    let blk = bld.add(
+        "body",
+        "Block",
+        200.0,
+        0.0,
+        &[
+            ("density", n(1000.0)),
+            ("pos", v3(0.0, 0.0, 0.05)),
+            ("collide", b(true)),
+            ("friction", n(mu)),
+            ("restitution", n(0.0)),
+            ("young", n(1e8)),
+        ],
+    );
     bld.set_geom(blk, box_asset("Block", [0.0; 3], [0.2, 0.2, 0.1], [0.0; 3]));
     let mut p = bld.p;
     p.study.gravity = [g * th.sin(), 0.0, -g * th.cos()];

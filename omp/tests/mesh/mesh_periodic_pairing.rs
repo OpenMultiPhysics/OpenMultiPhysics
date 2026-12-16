@@ -37,7 +37,13 @@ fn sector(nr: usize, nt: usize) -> fe::Mesh {
 fn e7a_periodic_translation_pairs_the_faces_of_a_lattice_box() {
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
     let m = fe::mesh(&p, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 }).unwrap();
-    let spec = PeriodicSpec { name: "x".into(), src: plane_x(-0.1), dst: plane_x(0.1), transform: PeriodicTransform::Translation { d: [0.2, 0.0, 0.0] }, tol: 0.0 };
+    let spec = PeriodicSpec {
+        name: "x".into(),
+        src: plane_x(-0.1),
+        dst: plane_x(0.1),
+        transform: PeriodicTransform::Translation { d: [0.2, 0.0, 0.0] },
+        tol: 0.0,
+    };
     let pairs = match_periodic(&m, &spec).unwrap();
     assert_eq!(pairs.nodes.len(), 25);
     assert_eq!(pairs.facets.len(), 16);
@@ -52,7 +58,13 @@ fn e7a_periodic_translation_pairs_the_faces_of_a_lattice_box() {
     dst.dedup();
     assert_eq!(dst.len(), 25);
     // the reverse mapping pairs the same nodes
-    let rev = PeriodicSpec { name: "x back".into(), src: plane_x(0.1), dst: plane_x(-0.1), transform: spec.transform.inverse(), tol: 0.0 };
+    let rev = PeriodicSpec {
+        name: "x back".into(),
+        src: plane_x(0.1),
+        dst: plane_x(-0.1),
+        transform: spec.transform.inverse(),
+        tol: 0.0,
+    };
     let back = match_periodic(&m, &rev).unwrap();
     let mut fwd: Vec<(u32, u32)> = pairs.nodes.iter().map(|(a, b)| (*b, *a)).collect();
     let mut bk = back.nodes.clone();
@@ -73,7 +85,13 @@ fn e7a_periodic_rotation_pairs_the_edges_of_a_sector() {
     let m = sector(4, 6);
     let src = vec![Selector::Plane { point: [0.0; 3], normal: [0.0, 1.0, 0.0], tol: 1e-9 }];
     let dst = vec![Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-9 }];
-    let spec = PeriodicSpec { name: "sector".into(), src, dst, transform: PeriodicTransform::Rotation { point: [0.0; 3], axis: [0.0, 0.0, 1.0], angle_deg: 90.0 }, tol: 0.0 };
+    let spec = PeriodicSpec {
+        name: "sector".into(),
+        src,
+        dst,
+        transform: PeriodicTransform::Rotation { point: [0.0; 3], axis: [0.0, 0.0, 1.0], angle_deg: 90.0 },
+        tol: 0.0,
+    };
     let pairs = match_periodic(&m, &spec).unwrap();
     assert_eq!(pairs.nodes.len(), 5);
     assert_eq!(pairs.facets.len(), 4);
@@ -85,6 +103,9 @@ fn e7a_periodic_rotation_pairs_the_edges_of_a_sector() {
         assert!(b[0].abs() < 1e-9 && a[1].abs() < 1e-9);
     }
     // rotating the wrong way finds nothing
-    let wrong = PeriodicSpec { transform: PeriodicTransform::Rotation { point: [0.0; 3], axis: [0.0, 0.0, 1.0], angle_deg: -90.0 }, ..spec };
+    let wrong = PeriodicSpec {
+        transform: PeriodicTransform::Rotation { point: [0.0; 3], axis: [0.0, 0.0, 1.0], angle_deg: -90.0 },
+        ..spec
+    };
     assert!(match_periodic(&m, &wrong).is_err());
 }

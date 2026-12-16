@@ -42,7 +42,11 @@ fn mean_se(sum: f64, sumsq: f64, n: usize) -> (f64, f64) {
 fn assert_within_4_se(what: &str, est: (f64, f64), exact: f64) {
     let (m, se) = est;
     assert!(se < 0.015 * exact, "{what}: standard error {se:e} is more than 1.5 % of {exact}");
-    assert!((m - exact).abs() <= 4.0 * se, "{what}: estimate {m} vs exact {exact} (standard error {se:e}, off by {:.1} se)", (m - exact).abs() / se);
+    assert!(
+        (m - exact).abs() <= 4.0 * se,
+        "{what}: estimate {m} vs exact {exact} (standard error {se:e}, off by {:.1} se)",
+        (m - exact).abs() / se
+    );
 }
 
 fn check_map(label: &str, map: &HdriMap, n: usize, seed: u64) {
@@ -72,12 +76,20 @@ fn check_map(label: &str, map: &HdriMap, n: usize, seed: u64) {
         }
     }
     assert!(zero_pdf * 1000 < n, "{label}: {zero_pdf} of {n} samples with zero density");
-    assert!(mismatch * 1000 < n, "{label}: pdf(direction) differs from the sampled density for {mismatch} of {n} samples");
+    assert!(
+        mismatch * 1000 < n,
+        "{label}: pdf(direction) differs from the sampled density for {mismatch} of {n} samples"
+    );
     assert_within_4_se(&format!("{label}: E[1/pdf]"), mean_se(s_inv, q_inv, n), 4.0 * PI);
     let exact = irradiance_exact(map);
     let code = map.irradiance_z();
     for c in 0..3 {
-        assert!(rel(code[c], exact[c]) < 1e-9, "{label}: irradiance_z channel {c} = {} vs texel sum {}", code[c], exact[c]);
+        assert!(
+            rel(code[c], exact[c]) < 1e-9,
+            "{label}: irradiance_z channel {c} = {} vs texel sum {}",
+            code[c],
+            exact[c]
+        );
         assert_within_4_se(&format!("{label}: irradiance channel {c}"), mean_se(s_e[c], q_e[c], n), exact[c]);
     }
 }

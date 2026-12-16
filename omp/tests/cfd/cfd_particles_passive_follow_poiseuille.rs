@@ -70,14 +70,7 @@ fn build_poiseuille(seeded: bool) -> Project {
     bld.con(probe, "domain", dom, "objects");
 
     if seeded {
-        for (idx, (name, y)) in [
-            ("P_center", 0.0),
-            ("P_mid", 0.006),
-            ("P_near", -0.008),
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (idx, (name, y)) in [("P_center", 0.0), ("P_mid", 0.006), ("P_near", -0.008)].iter().enumerate() {
             let ps = bld.add(
                 "cfd_particles",
                 name,
@@ -128,19 +121,10 @@ fn particles_passive_follow_poiseuille() {
         let u_exact = u_center_exact * 4.0 * (yp / H_EFF) * (1.0 - yp / H_EFF);
         let vx = last(&r_part, name, "mean vx");
         let y_end = last(&r_part, name, "mean y");
-        assert!(
-            (y_end - y).abs() < 1.0e-5,
-            "{name} drifted vertically: {y_end} vs {y}"
-        );
-        assert!(
-            rel(vx, u_exact) < 0.03,
-            "{name} at y={y}: vx={vx:.6} m/s vs analytical parabolic={u_exact:.6} m/s"
-        );
+        assert!((y_end - y).abs() < 1.0e-5, "{name} drifted vertically: {y_end} vs {y}");
+        assert!(rel(vx, u_exact) < 0.03, "{name} at y={y}: vx={vx:.6} m/s vs analytical parabolic={u_exact:.6} m/s");
     }
 
     let u_part = last(&r_part, "CenterProbe", "velocity x");
-    assert!(
-        rel(u_part, u_center) < 1.0e-6,
-        "passive tracers perturbed fluid velocity: {u_part:.8} vs {u_center:.8}"
-    );
+    assert!(rel(u_part, u_center) < 1.0e-6, "passive tracers perturbed fluid velocity: {u_part:.8} vs {u_center:.8}");
 }

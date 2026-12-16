@@ -11,7 +11,13 @@ fn v2(ratio: f64) -> Complex64 {
     let mut m = B::new("xf", "");
     let g = m.add("el_ground", "GND", 0.0, 0.0, &[]);
     let v = m.add("el_vsource", "V1", 0.0, 0.0, &[("ac_mag", n(1.0))]);
-    let xf = m.add("el_transformer", "T", 0.0, 0.0, &[("l1", n(1.0)), ("ratio", n(ratio)), ("k", n(0.995)), ("r1", n(1.0)), ("r2", n(0.1))]);
+    let xf = m.add(
+        "el_transformer",
+        "T",
+        0.0,
+        0.0,
+        &[("l1", n(1.0)), ("ratio", n(ratio)), ("k", n(0.995)), ("r1", n(1.0)), ("r2", n(0.1))],
+    );
     let rl = m.add("el_resistor", "RL", 0.0, 0.0, &[("r", n(10.0))]);
     let vm = m.add("el_voltmeter", "V2", 0.0, 0.0, &[]);
     m.con(v, "p", xf, "p1");
@@ -29,7 +35,10 @@ fn v2(ratio: f64) -> Complex64 {
     p.study.n_freq = 2;
     p.study.freq_log = false;
     let r = run(&p, 0);
-    let find = |name: &str| r.spectra.iter().find(|s| s.comp == "V2" && s.name == name).unwrap_or_else(|| panic!("spectrum V2:{name}")).data[0];
+    let find = |name: &str| {
+        r.spectra.iter().find(|s| s.comp == "V2" && s.name == name).unwrap_or_else(|| panic!("spectrum V2:{name}")).data
+            [0]
+    };
     Complex64::from_polar(find("voltage amplitude"), find("voltage phase").to_radians())
 }
 

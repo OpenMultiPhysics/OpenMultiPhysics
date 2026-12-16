@@ -21,7 +21,13 @@ use crate::common::*;
 fn plant_b(t_end: f64) -> Project {
     let mut b = B::new("PID cut-off: heater", "");
     let m = b.add("th_mass", "Mass", 0.0, 0.0, &[("c", n(C)), ("T0", n(297.5))]);
-    let cv = b.add("th_convection", "Loss", 150.0, 0.0, &[("h", n(2.0)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: TF }))]);
+    let cv = b.add(
+        "th_convection",
+        "Loss",
+        150.0,
+        0.0,
+        &[("h", n(2.0)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: TF }))],
+    );
     let src = b.add("th_heat_source", "Heater", -150.0, 0.0, &[("P", f(FnSpec::Const { v: 0.0 }))]);
     b.add(
         "ctl_pid",
@@ -56,7 +62,8 @@ fn switch_off_with_direct_action_heats_with_exponential_on_and_off_phases() {
     let t_end = 6000.0;
     let res = run(&plant_b(t_end), 0);
     let (tau, t_inf_on) = (C / 2.0, TF + 50.0 / 2.0);
-    let (t_on_th, t_off_th) = (tau * ((t_inf_on - 297.5) / (t_inf_on - 299.5)).ln(), tau * ((299.5 - TF) / (297.5 - TF)).ln());
+    let (t_on_th, t_off_th) =
+        (tau * ((t_inf_on - 297.5) / (t_inf_on - 299.5)).ln(), tau * ((299.5 - TF) / (297.5 - TF)).ln());
     let period = t_on_th + t_off_th;
     let en = channel(&res, "HeaterPID", "enabled");
     let (on, off) = (durations(&en, true), durations(&en, false));
@@ -75,6 +82,9 @@ fn switch_off_with_direct_action_heats_with_exponential_on_and_off_phases() {
     // except in the restart sample where it exceeds 50 W by at most K_p·rate·dt = 0.02 W)
     let u = channel(&res, "HeaterPID", "output");
     for (uk, ek) in u.iter().zip(&en) {
-        assert!((*ek == 0.0 && *uk == 0.0) || (*ek == 1.0 && *uk >= 50.0 && *uk < 50.1), "output {uk} with enabled {ek}");
+        assert!(
+            (*ek == 0.0 && *uk == 0.0) || (*ek == 1.0 && *uk >= 50.0 && *uk < 50.1),
+            "output {uk} with enabled {ek}"
+        );
     }
 }

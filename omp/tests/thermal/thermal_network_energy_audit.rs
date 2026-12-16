@@ -20,12 +20,36 @@ use crate::common::*;
 fn thermal_network_energy_audit() {
     let (c1, c2, dt) = (200.0, 100.0, 0.5);
     let mut b = B::new("audit", "");
-    let q = b.add("th_heat_source", "Q", 0.0, 0.0, &[("P", f(FnSpec::Sine { amp: 30.0, freq: 0.01, phase: 0.0, offset: 50.0 }))]);
+    let q = b.add(
+        "th_heat_source",
+        "Q",
+        0.0,
+        0.0,
+        &[("P", f(FnSpec::Sine { amp: 30.0, freq: 0.01, phase: 0.0, offset: 50.0 }))],
+    );
     let m1 = b.add("th_mass", "M1", 150.0, 0.0, &[("c", n(c1)), ("T0", n(320.0))]);
     let kc = b.add("th_conduction", "Kc", 300.0, 0.0, &[("r", n(0.5))]);
-    let m2 = b.add("th_mass", "M2", 450.0, 0.0, &[("mode", ch("Mass × specific heat")), ("m", n(0.1)), ("cp", n(1000.0)), ("T0", n(290.0))]);
-    let cv = b.add("th_convection", "Cv", 150.0, 120.0, &[("h", n(15.0)), ("area", n(0.4)), ("Tf", f(FnSpec::Const { v: 295.0 }))]);
-    let rd = b.add("th_radiation", "Rd", 450.0, 120.0, &[("emissivity", n(0.7)), ("view", n(0.8)), ("area", n(0.2)), ("Tenv", f(FnSpec::Const { v: 280.0 }))]);
+    let m2 = b.add(
+        "th_mass",
+        "M2",
+        450.0,
+        0.0,
+        &[("mode", ch("Mass × specific heat")), ("m", n(0.1)), ("cp", n(1000.0)), ("T0", n(290.0))],
+    );
+    let cv = b.add(
+        "th_convection",
+        "Cv",
+        150.0,
+        120.0,
+        &[("h", n(15.0)), ("area", n(0.4)), ("Tf", f(FnSpec::Const { v: 295.0 }))],
+    );
+    let rd = b.add(
+        "th_radiation",
+        "Rd",
+        450.0,
+        120.0,
+        &[("emissivity", n(0.7)), ("view", n(0.8)), ("area", n(0.2)), ("Tenv", f(FnSpec::Const { v: 280.0 }))],
+    );
     let inlet = b.add("th_temperature", "Inlet", 450.0, -240.0, &[("T", f(FnSpec::Const { v: 290.0 }))]);
     let fin = b.add("th_flow", "Fin", 450.0, -120.0, &[("q", n(0.05)), ("rho", n(1000.0)), ("cp", n(4180.0))]);
     let fout = b.add("th_flow", "Fout", 600.0, 0.0, &[("same_as", Value::Text("Fin".into()))]);
@@ -53,7 +77,13 @@ fn thermal_network_energy_audit() {
     let stored = c1 * (t1.last().unwrap() - t1[0]) + c2 * (t2.last().unwrap() - t2[0]);
     let e = |c: &str| last(&r, c, "heat transferred");
     let balance = e_src + e("Fin") - e("Fout") - e("Cv") - e("Rd");
-    println!("stored {stored:.4} J, source {e_src:.2} J, stream in {:.2} J, out {:.2} J, convection {:.2} J, radiation {:.2} J", e("Fin"), e("Fout"), e("Cv"), e("Rd"));
+    println!(
+        "stored {stored:.4} J, source {e_src:.2} J, stream in {:.2} J, out {:.2} J, convection {:.2} J, radiation {:.2} J",
+        e("Fin"),
+        e("Fout"),
+        e("Cv"),
+        e("Rd")
+    );
     assert!(e_src > 2e4, "source energy {e_src} J");
     assert!((stored - balance).abs() < 1e-5 * e_src, "stored {stored} J vs sources − losses {balance} J");
     // convection and radiation carried heat out of the network (both masses stay above their surroundings)

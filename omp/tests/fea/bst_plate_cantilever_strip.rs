@@ -10,7 +10,13 @@ fn bst_plate_cantilever_strip() {
     let (l, bw, pz) = (0.5f64, 0.1f64, 0.01f64);
     let mut bld = B::new("strip", "");
     let sh = bst_shell(&mut bld, 0.0, 0.02);
-    bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    bld.set_fe(
+        sh,
+        shell(
+            vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(sh, "root", 100.0, 100.0);
     let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -pz))]);
     bld.con(fz, "to", sh, "tip");

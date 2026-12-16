@@ -21,10 +21,36 @@ const TA: f64 = 293.15;
 #[test]
 fn condenser_duty_heats_the_node() {
     let mut b = B::new("heat pump tank", "");
-    let comp = b.add("ref_compressor", "Compressor", 0.0, 0.0, &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("model", ch("Quasi-steady cycle")), ("disp", n(4.0)), ("eta_is", n(0.65)), ("eta_motor", n(0.85)), ("rpm", f(FnSpec::Const { v: 3000.0 }))]);
-    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.2)), ("cp", n(1006.0))]);
-    let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
-    let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(80.0)), ("flow", n(0.1)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 283.15 }))]);
+    let comp = b.add(
+        "ref_compressor",
+        "Compressor",
+        0.0,
+        0.0,
+        &[
+            ("fluid", ch("R-134a (Tillner-Roth EOS)")),
+            ("model", ch("Quasi-steady cycle")),
+            ("disp", n(4.0)),
+            ("eta_is", n(0.65)),
+            ("eta_motor", n(0.85)),
+            ("rpm", f(FnSpec::Const { v: 3000.0 })),
+        ],
+    );
+    let cond =
+        b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(120.0)), ("flow", n(0.2)), ("cp", n(1006.0))]);
+    let valve = b.add(
+        "ref_valve",
+        "Valve",
+        400.0,
+        0.0,
+        &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))],
+    );
+    let evap = b.add(
+        "ref_evaporator",
+        "Evaporator",
+        200.0,
+        200.0,
+        &[("ua", n(80.0)), ("flow", n(0.1)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: 283.15 }))],
+    );
     b.con(comp, "out", cond, "in");
     b.con(cond, "out", valve, "in");
     b.con(valve, "out", evap, "in");
@@ -54,7 +80,13 @@ fn condenser_duty_heats_the_node() {
         assert!((lhs - rhs).abs() < 0.01 * q[k + 1], "t = {}: C·dT/dt = {lhs} W vs Q_cond − G·ΔT = {rhs} W", r.time[k]);
         net += rhs * dt;
         delivered += q[k + 1] * dt;
-        assert!((t_in[k] - t[k]).abs() < 0.05, "t = {}: condenser stream inlet {} K vs tank {} K", r.time[k], t_in[k], t[k]);
+        assert!(
+            (t_in[k] - t[k]).abs() < 0.05,
+            "t = {}: condenser stream inlet {} K vs tank {} K",
+            r.time[k],
+            t_in[k],
+            t[k]
+        );
         n_checked += 1;
     }
     assert!(n_checked > 1000);

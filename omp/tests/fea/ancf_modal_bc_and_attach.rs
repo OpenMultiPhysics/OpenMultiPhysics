@@ -26,21 +26,9 @@ fn ancf_body_attached_cantilever_no_rigid_modes() {
     let c_cant = 1.875104068711961_f64.powi(2) / (2.0 * std::f64::consts::PI * L * L);
 
     for (element, f_exact, params) in [
-        (
-            "ANCF beam 3243",
-            c_cant * (E * i_sq / (RHO * a_sq)).sqrt(),
-            vec![("wy", n(W)), ("wz", n(W)), ("nu", n(0.0))],
-        ),
-        (
-            "ANCF beam 3333",
-            c_cant * (E * i_sq / (RHO * a_sq)).sqrt(),
-            vec![("wy", n(W)), ("wz", n(W)), ("nu", n(0.0))],
-        ),
-        (
-            "ANCF cable",
-            c_cant * (E * i_circ / (RHO * a_circ)).sqrt(),
-            vec![("d", n(W))],
-        ),
+        ("ANCF beam 3243", c_cant * (E * i_sq / (RHO * a_sq)).sqrt(), vec![("wy", n(W)), ("wz", n(W)), ("nu", n(0.0))]),
+        ("ANCF beam 3333", c_cant * (E * i_sq / (RHO * a_sq)).sqrt(), vec![("wy", n(W)), ("wz", n(W)), ("nu", n(0.0))]),
+        ("ANCF cable", c_cant * (E * i_circ / (RHO * a_circ)).sqrt(), vec![("d", n(W))]),
     ] {
         let mut bld = B::new("ancf body cantilever", "");
         let mut bm_params = vec![

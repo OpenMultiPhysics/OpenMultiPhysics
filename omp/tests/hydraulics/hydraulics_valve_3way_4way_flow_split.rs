@@ -55,7 +55,12 @@ fn three_way_four_way_and_thermostat_split_the_flow_by_their_characteristic() {
         let q2 = last(&r, "Valve2way", "flow");
         let q2_ref = series_flow(&[c_valve(kv(0.5))], RHO_20);
         assert!(rel(q2, q2_ref) < 2e-3, "{name}: 2-way flow {q2} L/min vs ideal IEC {q2_ref} L/min");
-        assert!(rel(last(&r, "Valve2way", "Kv"), kv(0.5)) < 1e-9, "{name}: Kv {} vs {}", last(&r, "Valve2way", "Kv"), kv(0.5));
+        assert!(
+            rel(last(&r, "Valve2way", "Kv"), kv(0.5)) < 1e-9,
+            "{name}: Kv {} vs {}",
+            last(&r, "Valve2way", "Kv"),
+            kv(0.5)
+        );
         // 3-way valve at x = 0.25: common-a with 1 - x, common-b with x
         let (qa, qb) = (last(&r, "Valve3way", "flow common-a"), last(&r, "Valve3way", "flow common-b"));
         let (qa_ref, qb_ref) = (series_flow(&[c_valve(kv(0.75))], RHO_20), series_flow(&[c_valve(kv(0.25))], RHO_20));
@@ -69,17 +74,38 @@ fn three_way_four_way_and_thermostat_split_the_flow_by_their_characteristic() {
         }
         // 4-way valve at 0.5: P-A, load, B-T in series
         let q4_ref = series_flow(&[c_valve(kv(0.5)), c_orifice, c_valve(kv(0.5))], RHO_20);
-        let (qpa, qpb, qp) = (last(&r, "Valve4way", "flow to port A"), last(&r, "Valve4way", "flow to port B"), last(&r, "Valve4way", "flow from P"));
+        let (qpa, qpb, qp) = (
+            last(&r, "Valve4way", "flow to port A"),
+            last(&r, "Valve4way", "flow to port B"),
+            last(&r, "Valve4way", "flow from P"),
+        );
         let q_load = last(&r, "Load", "flow");
-        assert!(rel(q_load, q4_ref) < 2e-3, "{name}: 4-way load flow {q_load} L/min vs series resistance {q4_ref} L/min");
-        assert!(rel(qpa, q_load) < 2e-3 && rel(-qpb, q_load) < 2e-3 && rel(qp, q_load) < 2e-3, "{name}: ports A {qpa}, B {qpb}, P {qp} vs load {q_load} L/min (a series loop)");
+        assert!(
+            rel(q_load, q4_ref) < 2e-3,
+            "{name}: 4-way load flow {q_load} L/min vs series resistance {q4_ref} L/min"
+        );
+        assert!(
+            rel(qpa, q_load) < 2e-3 && rel(-qpb, q_load) < 2e-3 && rel(qp, q_load) < 2e-3,
+            "{name}: ports A {qpa}, B {qpb}, P {qp} vs load {q_load} L/min (a series loop)"
+        );
         // thermostat at half opening (55 °C hot water)
         let q_therm_ref = series_flow(&[c_valve(kv(0.5))], RHO_55);
         let (qr, qby) = (last(&r, "Thermostat", "flow to radiator"), last(&r, "Thermostat", "flow bypass"));
-        assert!((last(&r, "Thermostat", "opening") - 0.5).abs() < 1e-3, "{name}: thermostat opening {}", last(&r, "Thermostat", "opening"));
-        assert!(rel(qr, q_therm_ref) < 2e-3 && rel(qby, q_therm_ref) < 2e-3, "{name}: thermostat flows {qr} / {qby} L/min vs {q_therm_ref} L/min");
+        assert!(
+            (last(&r, "Thermostat", "opening") - 0.5).abs() < 1e-3,
+            "{name}: thermostat opening {}",
+            last(&r, "Thermostat", "opening")
+        );
+        assert!(
+            rel(qr, q_therm_ref) < 2e-3 && rel(qby, q_therm_ref) < 2e-3,
+            "{name}: thermostat flows {qr} / {qby} L/min vs {q_therm_ref} L/min"
+        );
         // mass balance of the supply
         let supply = last(&r, "Supply", "flow into the network");
-        assert!(rel(supply, q2 + qa + qb + qp) < 2e-3, "{name}: supply {supply} L/min vs the sum of the valves {} L/min", q2 + qa + qb + qp);
+        assert!(
+            rel(supply, q2 + qa + qb + qp) < 2e-3,
+            "{name}: supply {supply} L/min vs the sum of the valves {} L/min",
+            q2 + qa + qb + qp
+        );
     }
 }

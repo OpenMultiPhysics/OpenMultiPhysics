@@ -19,7 +19,18 @@ fn gear_pulley_rotated_body_b() {
             let mut bld = B::new("rotated shaft", "");
             let gnd = bld.add("ground", "Truss", 0.0, 0.0, &[]);
             let sphere = |bld: &mut B, name: &str, x: f64, w: f64, rot: [f64; 3]| {
-                let id = bld.add("body", name, 0.0, 0.0, &[("density", n(1000.0)), ("pos", v3(x, 0.0, 0.0)), ("rot", v3(rot[0], rot[1], rot[2])), ("angvel", v3(0.0, 0.0, w))]);
+                let id = bld.add(
+                    "body",
+                    name,
+                    0.0,
+                    0.0,
+                    &[
+                        ("density", n(1000.0)),
+                        ("pos", v3(x, 0.0, 0.0)),
+                        ("rot", v3(rot[0], rot[1], rot[2])),
+                        ("angvel", v3(0.0, 0.0, w)),
+                    ],
+                );
                 bld.set_geom(id, sphere_asset(name, [0.0; 3], 0.05));
                 id
             };
@@ -46,7 +57,11 @@ fn gear_pulley_rotated_body_b() {
             }
             let ke = channel(&r, "Energy", "kinetic energy (bodies)");
             let drift = ke.iter().fold(0.0f64, |m, e| m.max((e - ke[0]).abs()));
-            assert!(drift < 1e-3 * ke[0], "{kind}, B rotated by {rot:?}: kinetic energy drifts by {drift} of {}", ke[0]);
+            assert!(
+                drift < 1e-3 * ke[0],
+                "{kind}, B rotated by {rot:?}: kinetic energy drifts by {drift} of {}",
+                ke[0]
+            );
         }
     }
 }

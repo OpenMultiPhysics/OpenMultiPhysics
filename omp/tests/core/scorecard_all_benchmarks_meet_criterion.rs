@@ -106,17 +106,34 @@ fn scorecard_all_benchmarks_meet_criterion() {
     // every outcome meets its own criterion
     let mut skipped_cantera = 0;
     for out in &report.outcomes {
-        eprintln!("scorecard {:<26} {:<8} {:>8.2} s  err {:?} % (tol {} %)", out.id, out.status.label(), out.wall_time_s, out.rel_error_pct, out.tol_pct);
+        eprintln!(
+            "scorecard {:<26} {:<8} {:>8.2} s  err {:?} % (tol {} %)",
+            out.id,
+            out.status.label(),
+            out.wall_time_s,
+            out.rel_error_pct,
+            out.tol_pct
+        );
         assert!(out.wall_time_s < 300.0, "{}: {:.1} s exceeds the 5-minute bound", out.id, out.wall_time_s);
         let spec = specs.iter().find(|s| s.id == out.id).unwrap();
         if out.status == BenchStatus::Skipped {
-            assert!(spec.needs_cantera && !cantera, "{} was skipped but needs no missing piece: {:?}", out.id, out.detail);
+            assert!(
+                spec.needs_cantera && !cantera,
+                "{} was skipped but needs no missing piece: {:?}",
+                out.id,
+                out.detail
+            );
             skipped_cantera += 1;
             continue;
         }
         assert_eq!(out.status, BenchStatus::Pass, "{} ({}) does not meet its criterion: {:?}", out.id, out.title, out);
         let err = out.rel_error_pct.unwrap_or_else(|| panic!("{}: no relative error reported", out.id));
-        assert!(err.is_finite() && err <= out.tol_pct, "{}: error {err:.3e} % above its tolerance {} %", out.id, out.tol_pct);
+        assert!(
+            err.is_finite() && err <= out.tol_pct,
+            "{}: error {err:.3e} % above its tolerance {} %",
+            out.id,
+            out.tol_pct
+        );
     }
     if skipped_cantera > 0 {
         // a missing optional library is a visible skip, or a failure when the switch demands it
@@ -126,7 +143,11 @@ fn scorecard_all_benchmarks_meet_criterion() {
 
     // tolerances are not widened
     for spec in specs {
-        let cap = TOL_CEILING_PCT.iter().find(|(id, _)| *id == spec.id).map(|c| c.1).unwrap_or_else(|| panic!("benchmark {} has no tolerance ceiling in this test: add it", spec.id));
+        let cap = TOL_CEILING_PCT
+            .iter()
+            .find(|(id, _)| *id == spec.id)
+            .map(|c| c.1)
+            .unwrap_or_else(|| panic!("benchmark {} has no tolerance ceiling in this test: add it", spec.id));
         assert!(spec.tol_pct <= cap, "{}: tolerance {} % was widened above the ceiling {cap} %", spec.id, spec.tol_pct);
     }
 

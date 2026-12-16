@@ -48,12 +48,35 @@ fn inlet_gas_network_mass_enthalpy_and_species_arrive_in_the_box() {
         ],
     );
     let mut dom_asset = box_asset("Duct", [0.0; 3], [0.2, 0.06, 0.06], [0.0; 3]);
-    dom_asset.interfaces = box_face_interfaces([0.0; 3], [0.2, 0.06, 0.06], ["face x0", "face x1", "face y0", "face y1", "face z0", "face z1"], Some(Domain::Fluid));
+    dom_asset.interfaces = box_face_interfaces(
+        [0.0; 3],
+        [0.2, 0.06, 0.06],
+        ["face x0", "face x1", "face y0", "face y1", "face z0", "face z1"],
+        Some(Domain::Fluid),
+    );
     b.set_geom(dom, dom_asset);
     // gas network: injector → plenum → orifice → inlet (the inlet is the network's reservoir at the box's pressure)
     let x_gas = "CO2:0.3, N2:0.7";
-    let inj = b.add("gas_injector", "Feed", 0.0, 0.0, &[("species", Value::Text(x_gas.into())), ("flow", f(FnSpec::Const { v: mdot_in })), ("T", n(t_gas))]);
-    let plenum = b.add("gas_volume", "Plenum", 150.0, 0.0, &[("v", n(2e-4)), ("p0", n(1.0275e5)), ("T0", n(t_gas)), ("comp", ch("Mole fractions")), ("x", Value::Text(x_gas.into()))]);
+    let inj = b.add(
+        "gas_injector",
+        "Feed",
+        0.0,
+        0.0,
+        &[("species", Value::Text(x_gas.into())), ("flow", f(FnSpec::Const { v: mdot_in })), ("T", n(t_gas))],
+    );
+    let plenum = b.add(
+        "gas_volume",
+        "Plenum",
+        150.0,
+        0.0,
+        &[
+            ("v", n(2e-4)),
+            ("p0", n(1.0275e5)),
+            ("T0", n(t_gas)),
+            ("comp", ch("Mole fractions")),
+            ("x", Value::Text(x_gas.into())),
+        ],
+    );
     let ori = b.add("gas_orifice", "Orifice", 300.0, 0.0, &[("d", n(0.003)), ("cd", n(0.7))]);
     let inlet = b.add("cfd_inlet", "Hot gas", 450.0, 0.0, &[]);
     b.set_geom(inlet, circle_asset("Hot gas opening", [-0.05, 0.0], 0.01));
@@ -87,7 +110,10 @@ fn inlet_gas_network_mass_enthalpy_and_species_arrive_in_the_box() {
     let q_expect = mdot_in * (mix.h(t_gas) - mix.h(t0));
     let q_in = mean("Hot gas", "sensible heat flow into the box");
     assert!(q_expect > 50.0 && q_expect < 90.0, "reference heat flow {q_expect} W");
-    assert!(rel(q_in, q_expect) < 0.01, "sensible heat flow into the box {q_in} W vs ṁ (h(600 K) − h(T0)) = {q_expect} W");
+    assert!(
+        rel(q_in, q_expect) < 0.01,
+        "sensible heat flow into the box {q_in} W vs ṁ (h(600 K) − h(T0)) = {q_expect} W"
+    );
     let m_co2 = 44.009;
     let m_n2 = 28.0134;
     let y_co2 = 0.3 * m_co2 / (0.3 * m_co2 + 0.7 * m_n2);

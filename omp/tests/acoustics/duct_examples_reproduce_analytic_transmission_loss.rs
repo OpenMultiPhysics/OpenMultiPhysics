@@ -13,11 +13,16 @@ use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
 
 fn curve<'a>(r: &'a CaseResult, comp: &str, name: &str) -> &'a omp::run::Curve {
-    r.curves.iter().find(|c| c.name == name && c.comp.contains(comp)).unwrap_or_else(|| panic!("no curve '{name}' of '{comp}': {:?}", r.curves.iter().map(|c| (&c.comp, &c.name)).collect::<Vec<_>>()))
+    r.curves.iter().find(|c| c.name == name && c.comp.contains(comp)).unwrap_or_else(|| {
+        panic!("no curve '{name}' of '{comp}': {:?}", r.curves.iter().map(|c| (&c.comp, &c.name)).collect::<Vec<_>>())
+    })
 }
 
 fn peak_in(c: &omp::run::Curve, lo: f64, hi: f64) -> (f64, f64) {
-    c.x.iter().zip(&c.y).filter(|(x, _)| **x >= lo && **x <= hi).fold((0.0, f64::NEG_INFINITY), |a, (x, y)| if *y > a.1 { (*x, *y) } else { a })
+    c.x.iter()
+        .zip(&c.y)
+        .filter(|(x, _)| **x >= lo && **x <= hi)
+        .fold((0.0, f64::NEG_INFINITY), |a, (x, y)| if *y > a.1 { (*x, *y) } else { a })
 }
 
 #[test]
@@ -69,7 +74,13 @@ fn lns_example_matches_direct_matrix_chain_and_is_lossier_than_kirchhoff() {
     let r = run(&demo_id("ac1d_narrow_tube_lns_losses"), 0);
     let lns = curve(&r, "LNS tube", "transmission loss");
     let kir = curve(&r, "Kirchhoff tube", "transmission loss");
-    let m = Muffler { gas: Gas::air(293.15, 101325.0), mach_in: 0.0, elems: vec![Element::Pipe { sec: Section::Circle { d: 0.0004 }, len: 0.1, loss: Loss::Lns }], source: Source::Anechoic, end: EndKind::Anechoic };
+    let m = Muffler {
+        gas: Gas::air(293.15, 101325.0),
+        mach_in: 0.0,
+        elems: vec![Element::Pipe { sec: Section::Circle { d: 0.0004 }, len: 0.1, loss: Loss::Lns }],
+        source: Source::Anechoic,
+        end: EndKind::Anechoic,
+    };
     for (f, y) in lns.x.iter().zip(&lns.y) {
         let d = m.response(*f).unwrap().tl;
         assert!((y - d).abs() < 1e-9, "{f} Hz: example {y} vs direct {d}");
@@ -80,7 +91,13 @@ fn lns_example_matches_direct_matrix_chain_and_is_lossier_than_kirchhoff() {
 #[test]
 fn radiation_example_gives_piston_closed_form_spectra() {
     let r = run(&demo_id("ac1d_baffled_radiation"), 0);
-    let s = |comp: &str, name: &str| r.spectra.iter().find(|s| s.comp.contains(comp) && s.name == name).unwrap_or_else(|| panic!("no spectrum {name} of {comp}")).clone();
+    let s = |comp: &str, name: &str| {
+        r.spectra
+            .iter()
+            .find(|s| s.comp.contains(comp) && s.name == name)
+            .unwrap_or_else(|| panic!("no spectrum {name} of {comp}"))
+            .clone()
+    };
     let sigma = s("Piston", "radiation efficiency");
     let exact = s("Piston", "radiation efficiency (closed form)");
     for ((f, a), b) in sigma.freq.iter().zip(&sigma.data).zip(&exact.data) {

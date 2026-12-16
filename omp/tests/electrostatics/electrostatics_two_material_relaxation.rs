@@ -26,10 +26,44 @@ fn electrostatics_two_material_relaxation() {
     let area = w * w;
     let tau_half = (eps1 + eps2) / sig2; // equal layers
     let mut bld = B::new("two-layer capacitor", "");
-    let bl = bld.add("fe_solid", "Slab", 300.0, 200.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.00125)), ("min_size", n(0.00125)), ("eps", n(eps1)), ("sigma", n(0.0))]);
-    let right = fe::Area { name: "layer 2".into(), sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }], surface_only: false };
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]), right]));
-    let v1 = bld.add("voltage_bc", "Plus", 100.0, 200.0, &[("V", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 1e-3 * tau_half, y1: v0 }))]);
+    let bl = bld.add(
+        "fe_solid",
+        "Slab",
+        300.0,
+        200.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.00125)),
+            ("min_size", n(0.00125)),
+            ("eps", n(eps1)),
+            ("sigma", n(0.0)),
+        ],
+    );
+    let right = fe::Area {
+        name: "layer 2".into(),
+        sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }],
+        surface_only: false,
+    };
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                right,
+            ],
+        ),
+    );
+    let v1 = bld.add(
+        "voltage_bc",
+        "Plus",
+        100.0,
+        200.0,
+        &[("V", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 1e-3 * tau_half, y1: v0 }))],
+    );
     bld.con(v1, "surface", bl, "plus");
     let vg = bld.add("voltage_bc", "Ground", 500.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(vg, "surface", bl, "zero");
@@ -56,7 +90,11 @@ fn electrostatics_two_material_relaxation() {
     for frac in [0.05, 0.5, 1.0, 2.0, 4.0] {
         let k = index_at_time(&r.time, frac * tau);
         let (t, got) = (r.time[k], q[k]);
-        assert!((got - model(t)).abs() < 0.01 * qinf, "t = {t} s: Q = {got} C, expected {} C (Q0 {q0}, Q∞ {qinf}, τ {tau} s)", model(t));
+        assert!(
+            (got - model(t)).abs() < 0.01 * qinf,
+            "t = {t} s: Q = {got} C, expected {} C (Q0 {q0}, Q∞ {qinf}, τ {tau} s)",
+            model(t)
+        );
     }
     // time constant from two samples (backward Euler dt = τ/100 shifts τ by +0.5 %)
     let (k1, k2) = (index_at_time(&r.time, 0.5 * tau), index_at_time(&r.time, 2.0 * tau));
@@ -71,14 +109,30 @@ fn electrostatics_two_material_relaxation() {
     let k = index_at_time(&r.time, tau);
     assert!(rel(ratio[k], q[k] / v0) < 1e-3, "t = τ: Q/ΔV = {} F, Q/V0 = {} F", ratio[k], q[k] / v0);
     // At t_end = 5 τ: Q(5τ)/Q∞ = 1 − 0.25 e^(−5) = 0.99832 (0.17 % below C_dc)
-    assert!(rel(*ratio.last().unwrap(), c_dc) < 0.005, "end: Q/ΔV = {} F, relaxed capacitance {c_dc} F", ratio.last().unwrap());
+    assert!(
+        rel(*ratio.last().unwrap(), c_dc) < 0.005,
+        "end: Q/ΔV = {} F, relaxed capacitance {c_dc} F",
+        ratio.last().unwrap()
+    );
     // charge balance (Gauss's law over the part): the interface charge brought by conduction from the ground
     // electrode is in the free charge, so electrode charges and free charge sum to zero at every instant
     let qg = channel(&r, "Ground", "charge Q");
     let qf = channel(&r, "Slab", "free charge (total)");
     for k in 0..q.len() {
-        assert!((q[k] + qg[k] + qf[k]).abs() < 1e-6 * qinf, "t = {} s: Q+ {} + Q0 {} + free {} ≠ 0", r.time[k], q[k], qg[k], qf[k]);
+        assert!(
+            (q[k] + qg[k] + qf[k]).abs() < 1e-6 * qinf,
+            "t = {} s: Q+ {} + Q0 {} + free {} ≠ 0",
+            r.time[k],
+            q[k],
+            qg[k],
+            qf[k]
+        );
     }
     // At t_end = 5 τ: −Q_free(5τ)/Q+(5τ) = 1 − 0.75 e^(−5) / 0.99832 = 0.99494 (0.51 % below 1)
-    assert!(rel(-qf[qf.len() - 1], q[q.len() - 1]) < 0.01, "end: free charge {} C, expected about −Q+ = {} C (ground electrode nearly uncharged)", qf[qf.len() - 1], -q[q.len() - 1]);
+    assert!(
+        rel(-qf[qf.len() - 1], q[q.len() - 1]) < 0.01,
+        "end: free charge {} C, expected about −Q+ = {} C (ground electrode nearly uncharged)",
+        qf[qf.len() - 1],
+        -q[q.len() - 1]
+    );
 }

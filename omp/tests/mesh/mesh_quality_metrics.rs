@@ -57,7 +57,10 @@ fn e7a_quality_of_degenerate_and_inverted_triangles() {
     // clockwise against the reference normal: inverted
     let cw = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
     let q = elem_quality(CellKind::Tri, &cw, Some([0.0, 0.0, 1.0]));
-    assert!(q.measure < 0.0 && q.scaled_jacobian < 0.0 && q.jacobian_ratio < 0.0, "inverted triangle must show negative Jacobians: {q:?}");
+    assert!(
+        q.measure < 0.0 && q.scaled_jacobian < 0.0 && q.jacobian_ratio < 0.0,
+        "inverted triangle must show negative Jacobians: {q:?}"
+    );
     // a mesh with one such element reports it
     // three counter-clockwise triangles and one clockwise one (the reference normal is the area-weighted majority)
     let m = mesh_of(
@@ -134,7 +137,16 @@ fn e7a_quality_of_quads_hexahedra_and_prisms() {
     close(q.warping_deg, 0.8f64.acos().to_degrees(), 1e-9, "warped quad");
 
     // unit cube
-    let cube: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+    let cube: Vec<[f64; 3]> = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
     let q = elem_quality(CellKind::Hex, &cube, None);
     close(q.aspect_ratio, 1.0, 1e-12, "cube aspect");
     close(q.skew_equiangle, 0.0, 1e-12, "cube skew");
@@ -157,7 +169,14 @@ fn e7a_quality_of_quads_hexahedra_and_prisms() {
     assert!(q.scaled_jacobian < 0.0 && q.measure < 0.0, "{q:?}");
 
     // equilateral prism, side 1, height 1
-    let pr: Vec<[f64; 3]> = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, S3 / 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.5, S3 / 2.0, 1.0]];
+    let pr: Vec<[f64; 3]> = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.5, S3 / 2.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.5, S3 / 2.0, 1.0],
+    ];
     let q = elem_quality(CellKind::Prism, &pr, None);
     close(q.aspect_ratio, 1.0, 1e-12, "prism aspect");
     close(q.skew_equiangle, 0.0, 1e-12, "prism skew");
@@ -219,7 +238,13 @@ fn e7a_quality_histograms_of_a_structured_mesh() {
     assert!(rep.summary_line().contains("max skew 0.250"), "{}", rep.summary_line());
     let j = rep.to_json();
     assert_eq!(j["n_elems"], 32);
-    assert!(j["metrics"].as_array().unwrap().iter().any(|m| m["key"] == "orthogonal_quality" && m["hist"].as_array().unwrap().len() == 10));
+    assert!(
+        j["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["key"] == "orthogonal_quality" && m["hist"].as_array().unwrap().len() == 10)
+    );
     // the same line is in the mesh statistics of the run log
     assert!(m.stats().contains("quality (triangle)"), "{}", m.stats());
 }
@@ -228,10 +253,15 @@ fn e7a_quality_histograms_of_a_structured_mesh() {
 fn e7a_quality_report_of_a_meshed_part() {
     // a box and a ball meshed with tetrahedra and hexahedra: valid, with the plausible ranges
     let box_part = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.1, 0.1], rot: [0.0; 3] })]);
-    let m = fe::mesh(&box_part, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 }).unwrap();
+    let m =
+        fe::mesh(&box_part, &MeshParams { shape: ElemShape::Hex8, size: 0.025, min_size: 0.025, growth: 1.3 }).unwrap();
     let rep = m.quality_report();
     assert_eq!(rep.n_inverted, 0, "{:?}", rep.warnings);
-    assert!(rep.stat("scaled_jacobian").unwrap().min > 0.95, "hex lattice scaled Jacobian {:?}", rep.stat("scaled_jacobian").unwrap().min);
+    assert!(
+        rep.stat("scaled_jacobian").unwrap().min > 0.95,
+        "hex lattice scaled Jacobian {:?}",
+        rep.stat("scaled_jacobian").unwrap().min
+    );
     assert!(rep.stat("aspect_ratio").unwrap().max < 1.5);
     let ball = part(PartDim::Solid, vec![u(Shape::Sphere { center: [0.0; 3], r: 0.05 })]);
     let m = fe::mesh(&ball, &MeshParams { shape: ElemShape::Tet4, size: 0.015, min_size: 0.015, growth: 1.3 }).unwrap();

@@ -192,7 +192,17 @@ impl Mf4 {
 
     /// Channel block. `next` is the offset of the following channel (0 = last).
     #[allow(clippy::too_many_arguments)]
-    pub fn channel(&mut self, next: u64, name: &str, unit: &str, cc: u64, cn_type: u8, data_type: u8, byte_offset: u32, bit_count: u32) -> u64 {
+    pub fn channel(
+        &mut self,
+        next: u64,
+        name: &str,
+        unit: &str,
+        cc: u64,
+        cn_type: u8,
+        data_type: u8,
+        byte_offset: u32,
+        bit_count: u32,
+    ) -> u64 {
         let name_tx = self.text(name);
         let unit_tx = if unit.is_empty() { 0 } else { self.text(unit) };
         let mut d = vec![0u8; 72];

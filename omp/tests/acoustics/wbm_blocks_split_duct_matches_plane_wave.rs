@@ -36,9 +36,16 @@ fn model(cuts: &[f64]) -> Project {
     let piston = b.add("ac_wall", "Piston", 60.0, 260.0, &[("bc", ch("Normal velocity (vibrating)")), ("vn", n(V))]);
     b.con(piston, "domain", blocks[0], "x min");
     let pts = MICS.iter().map(|x| format!("{x} 0.2 0.15")).collect::<Vec<_>>().join("; ");
-    let mic = b.add("ac_mic", "Microphones", 380.0, 120.0, &[("layout", ch("Point list")), ("points", Value::Text(pts))]);
+    let mic =
+        b.add("ac_mic", "Microphones", 380.0, 120.0, &[("layout", ch("Point list")), ("points", Value::Text(pts))]);
     b.con(mic, "domain", dom, "boundaries");
-    let ac = b.add("wbm_acoustics", "Acoustics", 640.0, 320.0, &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.5))]);
+    let ac = b.add(
+        "wbm_acoustics",
+        "Acoustics",
+        640.0,
+        320.0,
+        &[("mode", ch("Acoustic model built on the map")), ("n_trunc", n(1.5))],
+    );
     b.con(ac, "model", dom, "boundaries");
     let mut p = b.p;
     p.study.kind = StudyKind::Frequency;
@@ -58,7 +65,8 @@ fn exact_spl(x: f64, f: f64) -> f64 {
 }
 
 fn spectra(r: &CaseResult) -> Vec<(Vec<f64>, Vec<f64>)> {
-    let s: Vec<_> = r.spectra.iter().filter(|s| s.name.starts_with("SPL at (")).map(|s| (s.freq.clone(), s.data.clone())).collect();
+    let s: Vec<_> =
+        r.spectra.iter().filter(|s| s.name.starts_with("SPL at (")).map(|s| (s.freq.clone(), s.data.clone())).collect();
     assert_eq!(s.len(), MICS.len(), "spectra {:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
     s
 }
@@ -72,8 +80,14 @@ fn blocks_split_duct_match_the_plane_wave_solution() {
         for (i, f) in single[m].0.iter().enumerate() {
             let exact = exact_spl(*x, *f);
             let (a, b) = (single[m].1[i], split[m].1[i]);
-            assert!((a - exact).abs() < 0.05, "one block, x = {x} m, {f:.0} Hz: SPL {a:.3} dB vs closed form {exact:.3} dB");
-            assert!((b - exact).abs() < 0.05, "two blocks, x = {x} m, {f:.0} Hz: SPL {b:.3} dB vs closed form {exact:.3} dB");
+            assert!(
+                (a - exact).abs() < 0.05,
+                "one block, x = {x} m, {f:.0} Hz: SPL {a:.3} dB vs closed form {exact:.3} dB"
+            );
+            assert!(
+                (b - exact).abs() < 0.05,
+                "two blocks, x = {x} m, {f:.0} Hz: SPL {b:.3} dB vs closed form {exact:.3} dB"
+            );
             assert!((a - b).abs() < 0.02, "x = {x} m, {f:.0} Hz: one block {a:.3} dB, two blocks {b:.3} dB");
         }
     }

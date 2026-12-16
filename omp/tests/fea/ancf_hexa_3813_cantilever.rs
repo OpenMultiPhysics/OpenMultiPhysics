@@ -16,8 +16,30 @@ use crate::common::*;
 fn tip(element: &str, size: f64, nu: f64) -> (f64, f64) {
     let (l, h, e, p) = (1.0f64, 0.05f64, 2e9f64, 1.0f64);
     let mut bld = B::new("bar", "");
-    let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("element", ch(element)), ("size", n(size)), ("min_size", n(size)), ("E", n(e)), ("nu", n(nu)), ("rho", n(1000.0)), ("beta", n(0.0)), ("gravity", b(false))]);
-    bld.set_fe(bar, solid_box([0.0, 0.0, 0.0], [l, h, h], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let bar = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("E", n(e)),
+            ("nu", n(nu)),
+            ("rho", n(1000.0)),
+            ("beta", n(0.0)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        bar,
+        solid_box(
+            [0.0, 0.0, 0.0],
+            [l, h, h],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(bar, "root", 100.0, 100.0);
     let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p))]);
     bld.con(fz, "to", bar, "tip");
@@ -37,8 +59,14 @@ fn ancf_hexa_3813_cantilever() {
         for size in [0.05, 0.025] {
             for element in ["Hexa ANCF 3813", "Hexa ANCF 3813_9"] {
                 let (z, y) = tip(element, size, nu);
-                println!("{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m ({:+.3} %), lateral {y:.2e} m", 100.0 * (z / exact - 1.0));
-                assert!(rel(z, exact) < tol, "{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m");
+                println!(
+                    "{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m ({:+.3} %), lateral {y:.2e} m",
+                    100.0 * (z / exact - 1.0)
+                );
+                assert!(
+                    rel(z, exact) < tol,
+                    "{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m"
+                );
                 // the load is in the symmetry plane of the bar
                 assert!(y.abs() < 1e-4 * z, "{element}: lateral tip displacement {y:.3e} m for a deflection {z:.3e} m");
             }

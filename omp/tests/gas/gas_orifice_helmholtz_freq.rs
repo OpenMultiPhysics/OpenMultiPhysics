@@ -7,7 +7,8 @@
 use crate::common::*;
 
 fn peak(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    let s = r.spectra.iter().find(|s| s.comp == comp && s.name == name).unwrap_or_else(|| panic!("spectrum {comp}:{name}"));
+    let s =
+        r.spectra.iter().find(|s| s.comp == comp && s.name == name).unwrap_or_else(|| panic!("spectrum {comp}:{name}"));
     s.freq.iter().zip(&s.data).fold((0.0, f64::MIN), |a, (f, v)| if *v > a.1 { (*f, *v) } else { a }).0
 }
 
@@ -44,8 +45,27 @@ fn orifice_resonator_and_open_tube_resonances() {
     let (l, dp) = (1.0, 0.05);
     let mut b = B::new("open tube", "");
     let src = b.add("gas_source", "Source", 0.0, 0.0, &[("q_amp", n(1e-5))]);
-    let pipe = b.add("gas_pipe", "Tube", 200.0, 0.0, &[("length", n(l)), ("d_a", n(dp)), ("d_b", n(dp)), ("ncells", i(50)), ("T0", n(300.0)), ("losses", Value::Bool(false))]);
-    let amb = b.add("gas_ambient", "Air", 400.0, 0.0, &[("T", f(FnSpec::Const { v: 300.0 })), ("term", ch("Open end (unflanged)"))]);
+    let pipe = b.add(
+        "gas_pipe",
+        "Tube",
+        200.0,
+        0.0,
+        &[
+            ("length", n(l)),
+            ("d_a", n(dp)),
+            ("d_b", n(dp)),
+            ("ncells", i(50)),
+            ("T0", n(300.0)),
+            ("losses", Value::Bool(false)),
+        ],
+    );
+    let amb = b.add(
+        "gas_ambient",
+        "Air",
+        400.0,
+        0.0,
+        &[("T", f(FnSpec::Const { v: 300.0 })), ("term", ch("Open end (unflanged)"))],
+    );
     b.con(src, "node", pipe, "a");
     b.con(pipe, "b", amb, "node");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("T_amb", n(300.0))]);

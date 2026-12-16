@@ -17,7 +17,11 @@ use omp::validate::validate;
 /// Choice or text attribute of a component: its value, else the default of the library.
 fn text_param(p: &Project, id: u32, key: &str) -> String {
     let c = p.comp(id).unwrap();
-    let v = c.params.get(key).cloned().or_else(|| omp::library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()));
+    let v = c
+        .params
+        .get(key)
+        .cloned()
+        .or_else(|| omp::library::def(&c.kind).and_then(|d| d.param(key)).map(|d| d.default.clone()));
     match v {
         Some(Value::Choice(s)) | Some(Value::Text(s)) => s,
         _ => String::new(),
@@ -45,11 +49,19 @@ fn check(id: &str, part_kind: &str, dim3: bool) {
     let issues = validate(&p);
     let errors: Vec<&str> = issues.iter().filter(|i| i.error).map(|i| i.msg.as_str()).collect();
     assert!(errors.is_empty(), "{id}: model check errors {errors:?}");
-    assert!(!issues.iter().any(|i| i.msg.contains("simplified coupling (rigid voxelized shape")), "{id}: the flexible part is coupled with the simplified coupling");
+    assert!(
+        !issues.iter().any(|i| i.msg.contains("simplified coupling (rigid voxelized shape")),
+        "{id}: the flexible part is coupled with the simplified coupling"
+    );
     // the flexible part and the body wired to it
     let parts: Vec<&omp::model::Component> = p.components.iter().filter(|c| c.kind == part_kind).collect();
     assert_eq!(parts.len(), 1, "{id}: one {part_kind} expected");
-    let bodies: Vec<&omp::model::Component> = p.components.iter().filter(|c| c.kind == "cfd_body").filter(|b| wired_to(&p, b.id, "body").iter().any(|x| x.id == parts[0].id)).collect();
+    let bodies: Vec<&omp::model::Component> = p
+        .components
+        .iter()
+        .filter(|c| c.kind == "cfd_body")
+        .filter(|b| wired_to(&p, b.id, "body").iter().any(|x| x.id == parts[0].id))
+        .collect();
     assert_eq!(bodies.len(), 1, "{id}: exactly one CFD body must be wired to the flexible part");
     let body = bodies[0];
     // the body belongs to one fluid domain
@@ -65,9 +77,15 @@ fn check(id: &str, part_kind: &str, dim3: bool) {
     // lattice dimension and free surface
     let dim = text_param(&p, dom.id, "dim");
     assert_eq!(omp::cfd::defs::is_dim3(&dim), dim3, "{id}: lattice '{dim}'");
-    assert!(!matches!(p.comp(dom.id).and_then(|c| c.params.get("free_surface")), Some(Value::Bool(true))), "{id}: a free surface does not support flexible parts");
+    assert!(
+        !matches!(p.comp(dom.id).and_then(|c| c.params.get("free_surface")), Some(Value::Bool(true))),
+        "{id}: a free surface does not support flexible parts"
+    );
     // the part is held somewhere (a clamp), otherwise it would drift away with the flow
-    assert!(p.components.iter().any(|c| c.kind == "fixed_support" && !wired_to(&p, c.id, "to").is_empty()), "{id}: the flexible part is not clamped");
+    assert!(
+        p.components.iter().any(|c| c.kind == "fixed_support" && !wired_to(&p, c.id, "to").is_empty()),
+        "{id}: the flexible part is not clamped"
+    );
     // transient study with gravity off (the examples isolate the fluid load)
     assert_eq!(p.study.kind, StudyKind::Transient);
 }

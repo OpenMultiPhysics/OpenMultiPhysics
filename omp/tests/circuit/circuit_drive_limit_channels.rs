@@ -24,7 +24,17 @@ use crate::common::*;
 /// Closed-form steady voltage-limited equilibrium of the PMSM + FOC current loop under circular voltage
 /// scaling (v_d, v_q) = λ·(v_{d,l}, v_{q,l}) and realizable-reference anti-windup (I = R_s·i).
 /// Returns `(te_eq, lambda_eq)` for the requested torque `t_req` at mechanical speed `omega_m`.
-fn steady_voltage_limited_foc(pp: f64, rs: f64, ld: f64, lq: f64, psif: f64, omega_m: f64, vmax: f64, alpha_c_rad: f64, t_req: f64) -> (f64, f64) {
+fn steady_voltage_limited_foc(
+    pp: f64,
+    rs: f64,
+    ld: f64,
+    lq: f64,
+    psif: f64,
+    omega_m: f64,
+    vmax: f64,
+    alpha_c_rad: f64,
+    t_req: f64,
+) -> (f64, f64) {
     let we = pp * omega_m;
     let (kpd, kpq) = (alpha_c_rad * ld, alpha_c_rad * lq);
     let torque = |id: f64, iq: f64| 1.5 * pp * (psif * iq + (ld - lq) * id * iq);
@@ -69,7 +79,13 @@ fn drive_limit_channels() {
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
     let w = 1500.0 * std::f64::consts::PI / 30.0;
     let m = b.add("el_pmsm", "Motor", 400.0, 0.0, &[("j", n(1e9)), ("b", n(0.0)), ("w0", n(w))]);
-    let foc = b.add("el_foc", "FOC", 300.0, -100.0, &[("mode", ch("Torque")), ("ref", f(FnSpec::Const { v: 30.0 })), ("alpha_c", n(400.0)), ("i_max", n(12.0))]);
+    let foc = b.add(
+        "el_foc",
+        "FOC",
+        300.0,
+        -100.0,
+        &[("mode", ch("Torque")), ("ref", f(FnSpec::Const { v: 30.0 })), ("alpha_c", n(400.0)), ("i_max", n(12.0))],
+    );
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
@@ -88,26 +104,68 @@ fn drive_limit_channels() {
     let r = run(&p, 0);
     // channel order: the eight older FOC channels first, the limitation channels appended
     let names: Vec<&str> = r.channels.iter().filter(|c| c.comp == "FOC").map(|c| c.name.as_str()).collect();
-    let want = ["speed reference", "torque reference", "id reference", "iq reference", "id", "iq", "vd command", "vq command", "modulation index", "voltage demand / limit", "current limited", "realizable torque", "id field weakening", "voltage limited"];
+    let want = [
+        "speed reference",
+        "torque reference",
+        "id reference",
+        "iq reference",
+        "id",
+        "iq",
+        "vd command",
+        "vq command",
+        "modulation index",
+        "voltage demand / limit",
+        "current limited",
+        "realizable torque",
+        "id field weakening",
+        "voltage limited",
+    ];
     assert_eq!(names, want, "FOC channels");
     // modulation index = |v|·√3/V_dc at every output
-    let (vd, vq, mi) = (channel(&r, "FOC", "vd command"), channel(&r, "FOC", "vq command"), channel(&r, "FOC", "modulation index"));
+    let (vd, vq, mi) =
+        (channel(&r, "FOC", "vd command"), channel(&r, "FOC", "vq command"), channel(&r, "FOC", "modulation index"));
     for k in 0..r.time.len() {
-        assert!((mi[k] - vd[k].hypot(vq[k]) * 3f64.sqrt() / 540.0).abs() < 1e-9, "t = {}: modulation index {} vs |v| {}", r.time[k], mi[k], vd[k].hypot(vq[k]));
+        assert!(
+            (mi[k] - vd[k].hypot(vq[k]) * 3f64.sqrt() / 540.0).abs() < 1e-9,
+            "t = {}: modulation index {} vs |v| {}",
+            r.time[k],
+            mi[k],
+            vd[k].hypot(vq[k])
+        );
     }
     // steady voltage limitation: independent closed-form dq voltage-balance equilibrium
     let vmax = 0.95 * 540.0 / 3f64.sqrt();
-    let (te_eq, lambda_eq) = steady_voltage_limited_foc(3.0, 3.6, 0.036, 0.051, 0.545, w, vmax, 2.0 * std::f64::consts::PI * 400.0, 30.0);
-    let (vl, vf, cl) = (last(&r, "FOC", "voltage demand / limit"), last(&r, "FOC", "voltage limited"), last(&r, "FOC", "current limited"));
-    let (t_real, te, t_req) = (last(&r, "FOC", "realizable torque"), last(&r, "Motor", "electromagnetic torque"), last(&r, "FOC", "torque reference"));
-    println!("modulation index {}, voltage demand / limit {vl} (eq {lambda_eq:.4}), flag {vf}, current limited {cl}, realizable torque {t_real}, motor torque {te} (eq {te_eq:.4}), requested {t_req}", mi.last().unwrap());
+    let (te_eq, lambda_eq) =
+        steady_voltage_limited_foc(3.0, 3.6, 0.036, 0.051, 0.545, w, vmax, 2.0 * std::f64::consts::PI * 400.0, 30.0);
+    let (vl, vf, cl) = (
+        last(&r, "FOC", "voltage demand / limit"),
+        last(&r, "FOC", "voltage limited"),
+        last(&r, "FOC", "current limited"),
+    );
+    let (t_real, te, t_req) = (
+        last(&r, "FOC", "realizable torque"),
+        last(&r, "Motor", "electromagnetic torque"),
+        last(&r, "FOC", "torque reference"),
+    );
+    println!(
+        "modulation index {}, voltage demand / limit {vl} (eq {lambda_eq:.4}), flag {vf}, current limited {cl}, realizable torque {t_real}, motor torque {te} (eq {te_eq:.4}), requested {t_req}",
+        mi.last().unwrap()
+    );
     assert!((mi.last().unwrap() - 0.95).abs() < 1e-9, "modulation index at the voltage limit {}", mi.last().unwrap());
-    assert!(rel(vl, lambda_eq) < 0.05 && vf == 1.0, "voltage demand / limit {vl} vs analytic {lambda_eq}, voltage limited flag {vf}");
+    assert!(
+        rel(vl, lambda_eq) < 0.05 && vf == 1.0,
+        "voltage demand / limit {vl} vs analytic {lambda_eq}, voltage limited flag {vf}"
+    );
     assert!(cl == 0.0, "current limited {cl}");
     assert!(t_req == 30.0, "requested torque {t_req}");
     assert!(rel(t_real, te) < 0.01, "realizable torque {t_real} vs motor torque {te}");
     assert!(rel(te, te_eq) < 0.03, "voltage-limited torque {te} vs analytic dq equilibrium {te_eq} N·m");
-    let share = r.metrics.iter().find(|m| m.0 == "FOC" && m.1 == "voltage-limited share of the run").map(|m| m.2).expect("metric");
+    let share = r
+        .metrics
+        .iter()
+        .find(|m| m.0 == "FOC" && m.1 == "voltage-limited share of the run")
+        .map(|m| m.2)
+        .expect("metric");
     assert!(share > 99.0, "voltage-limited share {share} %");
     assert!(r.log.iter().any(|l| l.contains("FOC: voltage limited for")), "no run-log note on the limited drive");
     // V/Hz: modulation index and voltage limit ratio at 50 Hz
@@ -115,8 +173,19 @@ fn drive_limit_channels() {
     p.study.t_end = 1.2;
     let r = run(&p, 0);
     let names: Vec<&str> = r.channels.iter().filter(|c| c.comp == "VHz").map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["stator frequency", "voltage amplitude", "modulation index", "voltage demand / limit", "voltage limited"], "V/Hz channels");
+    assert_eq!(
+        names,
+        ["stator frequency", "voltage amplitude", "modulation index", "voltage demand / limit", "voltage limited"],
+        "V/Hz channels"
+    );
     let expect = 400.0 * (2.0f64 / 3.0).sqrt() * 3f64.sqrt() / 600.0;
-    let (mi, vl, vf) = (last(&r, "VHz", "modulation index"), last(&r, "VHz", "voltage demand / limit"), last(&r, "VHz", "voltage limited"));
-    assert!((mi - expect).abs() < 1e-6 && (vl - expect).abs() < 1e-6 && vf == 0.0, "V/Hz modulation index {mi}, voltage demand / limit {vl} vs {expect}, flag {vf}");
+    let (mi, vl, vf) = (
+        last(&r, "VHz", "modulation index"),
+        last(&r, "VHz", "voltage demand / limit"),
+        last(&r, "VHz", "voltage limited"),
+    );
+    assert!(
+        (mi - expect).abs() < 1e-6 && (vl - expect).abs() < 1e-6 && vf == 0.0,
+        "V/Hz modulation index {mi}, voltage demand / limit {vl} vs {expect}, flag {vf}"
+    );
 }

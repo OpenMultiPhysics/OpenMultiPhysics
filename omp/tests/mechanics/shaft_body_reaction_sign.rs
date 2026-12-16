@@ -22,7 +22,13 @@ fn shaft_body_rotation_reaction_on_shaft_sign() {
     let (jb, js, t_app) = (2.0f64, 0.5f64, 5.0f64);
     let alpha = t_app / (jb + js);
     let mut bld = B::new("shaft-body rotation", "");
-    let body = bld.add("body", "Rotor", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, jb))]);
+    let body = bld.add(
+        "body",
+        "Rotor",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1.0)), ("inertia", v3(0.1, 0.1, jb))],
+    );
     let sh = bld.add("shaft", "Sh", 100.0, 0.0, &[("inertia", n(js))]);
     let link = bld.add("shaft_body", "Link", 50.0, 0.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     let drive = bld.add("applied_torque", "Drive", 150.0, 0.0, &[("torque", f(FnSpec::Const { v: t_app }))]);
@@ -37,8 +43,20 @@ fn shaft_body_rotation_reaction_on_shaft_sign() {
     for k in 1..r.time.len() {
         assert!(rel(acc_s[k], alpha) < 1e-3, "t = {}: shaft acceleration {} vs {alpha}", r.time[k], acc_s[k]);
         assert!(rel(acc_b[k], alpha) < 1e-3, "t = {}: body acceleration {} vs {alpha}", r.time[k], acc_b[k]);
-        assert!((red[k] + jb * alpha).abs() < 1e-3 * jb * alpha, "t = {}: reaction torque on the shaft {} N·m vs −J_b·α = {}", r.time[k], red[k], -jb * alpha);
-        assert!((js * acc_s[k] - (t_app + red[k])).abs() < 1e-3 * t_app, "t = {}: J_s·α = {} vs T + R = {}", r.time[k], js * acc_s[k], t_app + red[k]);
+        assert!(
+            (red[k] + jb * alpha).abs() < 1e-3 * jb * alpha,
+            "t = {}: reaction torque on the shaft {} N·m vs −J_b·α = {}",
+            r.time[k],
+            red[k],
+            -jb * alpha
+        );
+        assert!(
+            (js * acc_s[k] - (t_app + red[k])).abs() < 1e-3 * t_app,
+            "t = {}: J_s·α = {} vs T + R = {}",
+            r.time[k],
+            js * acc_s[k],
+            t_app + red[k]
+        );
     }
 }
 
@@ -47,9 +65,16 @@ fn shaft_body_trans_reaction_on_shaft_sign() {
     let (mass, ms, force) = (10.0f64, 0.5f64, 21.0f64);
     let a = force / (mass + ms);
     let mut bld = B::new("shaft-body translation", "");
-    let body = bld.add("body", "Cart", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))]);
+    let body = bld.add(
+        "body",
+        "Cart",
+        0.0,
+        0.0,
+        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(mass)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
     let sh = bld.add("shaft", "Sh", 100.0, 0.0, &[("inertia", n(ms))]);
-    let link = bld.add("shaft_body_trans", "Link", 50.0, 0.0, &[("axis", v3(1.0, 0.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
+    let link =
+        bld.add("shaft_body_trans", "Link", 50.0, 0.0, &[("axis", v3(1.0, 0.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let drive = bld.add("applied_torque", "Drive", 150.0, 0.0, &[("torque", f(FnSpec::Const { v: force }))]);
     bld.con(link, "shaft", sh, "shaft");
     bld.con(link, "body", body, "frame");
@@ -62,7 +87,19 @@ fn shaft_body_trans_reaction_on_shaft_sign() {
     for k in 1..r.time.len() {
         assert!(rel(acc_s[k], a) < 1e-3, "t = {}: shaft acceleration {} vs {a}", r.time[k], acc_s[k]);
         assert!(rel(acc_b[k], a) < 1e-3, "t = {}: body acceleration {} vs {a}", r.time[k], acc_b[k]);
-        assert!((red[k] + mass * a).abs() < 1e-3 * mass * a, "t = {}: reaction force on the shaft {} N vs −M·a = {}", r.time[k], red[k], -mass * a);
-        assert!((ms * acc_s[k] - (force + red[k])).abs() < 1e-3 * force, "t = {}: m_s·a = {} vs F + R = {}", r.time[k], ms * acc_s[k], force + red[k]);
+        assert!(
+            (red[k] + mass * a).abs() < 1e-3 * mass * a,
+            "t = {}: reaction force on the shaft {} N vs −M·a = {}",
+            r.time[k],
+            red[k],
+            -mass * a
+        );
+        assert!(
+            (ms * acc_s[k] - (force + red[k])).abs() < 1e-3 * force,
+            "t = {}: m_s·a = {} vs F + R = {}",
+            r.time[k],
+            ms * acc_s[k],
+            force + red[k]
+        );
     }
 }

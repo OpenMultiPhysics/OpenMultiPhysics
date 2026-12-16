@@ -51,9 +51,15 @@ fn transport_matches_coolprop() {
         let s = f.sat_t(t).unwrap();
         for rho in [s.rho_l, s.rho_v] {
             let (fit, est) = (f.viscosity(t, rho).unwrap(), f.viscosity_ecs_estimate(t, rho).unwrap());
-            assert!(rel(est, fit) < 0.2, "R-134a ECS viscosity estimate {est} vs correlation {fit} at {t} K, {rho} kg/m³");
+            assert!(
+                rel(est, fit) < 0.2,
+                "R-134a ECS viscosity estimate {est} vs correlation {fit} at {t} K, {rho} kg/m³"
+            );
             let (fit, est) = (f.conductivity(t, rho).unwrap(), f.conductivity_ecs_estimate(t, rho).unwrap());
-            assert!(rel(est, fit) < 0.2, "R-134a ECS conductivity estimate {est} vs correlation {fit} at {t} K, {rho} kg/m³");
+            assert!(
+                rel(est, fit) < 0.2,
+                "R-134a ECS conductivity estimate {est} vs correlation {fit} at {t} K, {rho} kg/m³"
+            );
         }
     }
     let f = pure_fluid("R1336mzz(Z)").unwrap();

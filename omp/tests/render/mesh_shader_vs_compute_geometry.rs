@@ -18,24 +18,10 @@ use omp::render::geom::meshlet::{MeshletParams, build_meshlets};
 use std::collections::HashMap;
 
 fn octasphere_mesh(refinements: usize) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let mut verts: Vec<[f64; 3]> = vec![
-        [1.0, 0.0, 0.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [0.0, 0.0, -1.0],
-    ];
-    let mut tris: Vec<[u32; 3]> = vec![
-        [0, 2, 4],
-        [2, 1, 4],
-        [1, 3, 4],
-        [3, 0, 4],
-        [2, 0, 5],
-        [1, 2, 5],
-        [3, 1, 5],
-        [0, 3, 5],
-    ];
+    let mut verts: Vec<[f64; 3]> =
+        vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+    let mut tris: Vec<[u32; 3]> =
+        vec![[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
     for _ in 0..refinements {
         let mut mid_cache: HashMap<(u32, u32), u32> = HashMap::new();
         let mut midpoint = |a: u32, b: u32, verts: &mut Vec<[f64; 3]>| -> u32 {
@@ -178,6 +164,7 @@ fn meshlet_builder_invariants_cpu() {
 
 #[test]
 fn mesh_shader_and_compute_geometry_give_the_same_image() {
+    omp::init_runtime();
     let Some(g) = gpu() else { return };
     let require_gpu = std::env::var("OMP_RENDER_REQUIRE_GPU").is_ok_and(|v| v != "0" && !v.is_empty());
 
@@ -190,26 +177,18 @@ fn mesh_shader_and_compute_geometry_give_the_same_image() {
         return;
     }
 
-    let dev_errors = report["device_errors"]
-        .as_array()
-        .map_or(0, Vec::len);
+    let dev_errors = report["device_errors"].as_array().map_or(0, Vec::len);
     assert_eq!(
         dev_errors, 0,
         "GPU geometry check reported device errors on {}: {}",
         g.adapter, report["device_errors"]
     );
     let has_ms = report["mesh_shaders"].as_bool().unwrap_or(false);
-    let examples = report["parts"]["examples"]
-        .as_object()
-        .unwrap_or_else(|| panic!("missing parts.examples in report: {report}"));
+    let examples =
+        report["parts"]["examples"].as_object().unwrap_or_else(|| panic!("missing parts.examples in report: {report}"));
     for id in EXAMPLES {
-        let ex = examples
-            .get(id)
-            .unwrap_or_else(|| panic!("missing example '{id}' in report: {report}"));
-        assert!(
-            ex["error"].is_null(),
-            "example '{id}' returned error: {ex}"
-        );
+        let ex = examples.get(id).unwrap_or_else(|| panic!("missing example '{id}' in report: {report}"));
+        assert!(ex["error"].is_null(), "example '{id}' returned error: {ex}");
         assert_eq!(
             ex["device_errors"].as_array().map_or(0, Vec::len),
             0,
@@ -220,10 +199,7 @@ fn mesh_shader_and_compute_geometry_give_the_same_image() {
             ex["readback_error"].is_null() && ex["readback_triangles"].as_u64().unwrap_or(0) > 0,
             "example '{id}' triangle readback failed: {ex}"
         );
-        assert!(
-            ex["cpu_foreground"].as_f64().unwrap_or(0.0) >= 0.002,
-            "example '{id}' had vacuous foreground: {ex}"
-        );
+        assert!(ex["cpu_foreground"].as_f64().unwrap_or(0.0) >= 0.002, "example '{id}' had vacuous foreground: {ex}");
         if let Some(paths) = ex["paths"].as_array() {
             assert!(!paths.is_empty(), "example '{id}' has empty paths list: {ex}");
             for p in paths {
@@ -259,9 +235,7 @@ fn mesh_shader_and_compute_geometry_give_the_same_image() {
                 ex["ms_vs_cx"]
             );
             assert!(
-                ex["ms_cone_vs_cx_cone"]["pixels_over_2"]
-                    .as_u64()
-                    .is_some_and(|n| n <= 47),
+                ex["ms_cone_vs_cx_cone"]["pixels_over_2"].as_u64().is_some_and(|n| n <= 47),
                 "example '{id}': ms_cone_vs_cx_cone diverged: {}",
                 ex["ms_cone_vs_cx_cone"]
             );

@@ -11,14 +11,20 @@
 
 use omp::opt::copula::{erfc, norm_cdf};
 use omp::opt::reliability::{
-    crude_mc, directional_sampling, form, gamma_q, importance_sampling, ispud, subset_simulation, FormSettings, LimitState, SamplingSettings,
-    StdNormalMap,
+    FormSettings, LimitState, SamplingSettings, StdNormalMap, crude_mc, directional_sampling, form, gamma_q,
+    importance_sampling, ispud, subset_simulation,
 };
 use omp::opt::schema::{CorrelationSpec, Distribution, UncertainVar};
 use std::f64::consts::PI;
 
 fn std_normals(n: usize) -> Vec<UncertainVar> {
-    (0..n).map(|i| UncertainVar { param: format!("x{}", i + 1), unit: String::new(), dist: Distribution::Normal { mean: 0.0, std: 1.0 } }).collect()
+    (0..n)
+        .map(|i| UncertainVar {
+            param: format!("x{}", i + 1),
+            unit: String::new(),
+            dist: Distribution::Normal { mean: 0.0, std: 1.0 },
+        })
+        .collect()
 }
 
 fn g_par(x: &[f64]) -> f64 {
@@ -82,19 +88,26 @@ fn importance_sampling_at_the_design_point_beats_crude_monte_carlo() {
     let ls = LimitState::from_fn(g_par);
     let f = form(&ls, &map, &FormSettings::default()).unwrap();
     let n = 2000;
-    let r = importance_sampling(&ls, &map, &f.u_star, &SamplingSettings { n_samples: n, seed: 5, ..Default::default() }).unwrap();
+    let r =
+        importance_sampling(&ls, &map, &f.u_star, &SamplingSettings { n_samples: n, seed: 5, ..Default::default() })
+            .unwrap();
     let rel = (r.pf - PF_PARABOLA).abs() / PF_PARABOLA;
     assert!(rel < 0.12, "IS Pf = {} vs {PF_PARABOLA} (rel. error {rel:.3})", r.pf);
     assert!(r.cov < 0.06, "IS cov {}", r.cov);
     let var_crude = PF_PARABOLA * (1.0 - PF_PARABOLA) / n as f64;
-    assert!(var_crude / (r.std_error * r.std_error) > 100.0, "variance reduction {:.1}", var_crude / (r.std_error * r.std_error));
+    assert!(
+        var_crude / (r.std_error * r.std_error) > 100.0,
+        "variance reduction {:.1}",
+        var_crude / (r.std_error * r.std_error)
+    );
 }
 
 #[test]
 fn directional_simulation_linear_limit_state_in_three_dimensions() {
     let map = StdNormalMap::new(&std_normals(3), &CorrelationSpec::default(), true).unwrap();
     let ls = LimitState::from_fn(|x| 3.0 - x[0]);
-    let r = directional_sampling(&ls, &map, &SamplingSettings { n_samples: 2000, seed: 3, ..Default::default() }).unwrap();
+    let r =
+        directional_sampling(&ls, &map, &SamplingSettings { n_samples: 2000, seed: 3, ..Default::default() }).unwrap();
     let exact = norm_cdf(-3.0);
     let rel = (r.pf - exact).abs() / exact;
     assert!(rel < 0.18, "DS Pf = {} vs {exact} (rel. error {rel:.3}, cov {:.3})", r.pf, r.cov);
@@ -109,7 +122,8 @@ fn subset_simulation_small_probability() {
     let beta = 3.090232306167813;
     let map = StdNormalMap::new(&std_normals(2), &CorrelationSpec::default(), true).unwrap();
     let ls = LimitState::from_fn(move |x| beta - x[0]);
-    let r = subset_simulation(&ls, &map, &SamplingSettings { n_samples: 1000, seed: 21, ..Default::default() }).unwrap();
+    let r =
+        subset_simulation(&ls, &map, &SamplingSettings { n_samples: 1000, seed: 21, ..Default::default() }).unwrap();
     assert!(
         (0.48e-3..=2.4e-3).contains(&r.pf),
         "subset simulation Pf = {} outside 99.5% band [0.48e-3, 2.4e-3] (exact 1e-3)",

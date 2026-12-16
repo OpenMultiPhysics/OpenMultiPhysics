@@ -15,10 +15,8 @@ use omp::opt::engine::{optimize_fn_grad, optimize_fn_multifidelity};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::pinn::{Activation, MlpPinn, PdeResidual, PinnConfig};
 use omp::opt::samplers::DomainCodec;
-use omp::opt::schema::{
-    DesignVar, DoeSampler, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind,
-};
-use omp::opt::surrogate::{screen_surrogate, CoKriging, RbfKernel, RbfSurrogate, SurrogateModel};
+use omp::opt::schema::{DesignVar, DoeSampler, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind};
+use omp::opt::surrogate::{CoKriging, RbfKernel, RbfSurrogate, SurrogateModel, screen_surrogate};
 use std::f64::consts::PI;
 
 fn cont_var(name: &str, lo: f64, hi: f64, initial: Option<f64>) -> DesignVar {
@@ -37,10 +35,7 @@ fn min_obj(name: &str) -> Objective {
 fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);
     let err = (got - expected).abs() / denom;
-    assert!(
-        err < tol,
-        "{label}: got = {got:.12e}, expected = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}"
-    );
+    assert!(err < tol, "{label}: got = {got:.12e}, expected = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}");
 }
 
 #[test]
@@ -95,9 +90,7 @@ fn dual64_and_dualc64_derivatives_match_central_fd() {
 fn mlp_pinn_solves_1d_steady_heat_conduction() {
     // u'' + 2 = 0 on [0, 1], u(0) = 0, u(1) = 0 => exact u(x) = x (1 - x)
     let n_col = 25;
-    let collocation: Vec<Vec<f64>> = (1..=n_col)
-        .map(|i| vec![i as f64 / (n_col + 1) as f64])
-        .collect();
+    let collocation: Vec<Vec<f64>> = (1..=n_col).map(|i| vec![i as f64 / (n_col + 1) as f64]).collect();
     let bc_x = vec![vec![0.0], vec![1.0]];
     let bc_y = vec![0.0, 0.0];
     let pde = PdeResidual::SteadyHeat1D { q_over_k: 2.0 };
@@ -143,8 +136,7 @@ fn rbf_surrogate_rippa_loo_and_gradient() {
         }
     }
 
-    let rbf = RbfSurrogate::fit(&x_train, &y_train, RbfKernel::ThinPlateSpline)
-        .expect("RbfSurrogate TPS fit");
+    let rbf = RbfSurrogate::fit(&x_train, &y_train, RbfKernel::ThinPlateSpline).expect("RbfSurrogate TPS fit");
     assert!(rbf.q2_loo > 0.95, "RBF Rippa LOO Q2 = {:.4}, expected > 0.95", rbf.q2_loo);
 
     let pt = [0.43, 0.67];
@@ -178,8 +170,7 @@ fn cokriging_forrester_and_surrogate_screening() {
     let y_high: Vec<f64> = x_high.iter().map(|x| forrester_high(x[0])).collect();
 
     let ck = CoKriging::fit(&x_low, &y_low, &x_high, &y_high, 42).expect("CoKriging fit");
-    let gp_hf = GaussianProcess::fit(&x_high, &y_high, MeanKind::Universal, 4, 42)
-        .expect("Single-fidelity GP fit");
+    let gp_hf = GaussianProcess::fit(&x_high, &y_high, MeanKind::Universal, 4, 42).expect("Single-fidelity GP fit");
 
     let n_test = 101;
     let mut sse_ck = 0.0;
@@ -214,16 +205,7 @@ fn cokriging_forrester_and_surrogate_screening() {
     let vars = vec![cont_var("x", 0.0, 1.0, Some(0.5))];
     let objs = vec![min_obj("forrester")];
     let codec = DomainCodec::new(vars.clone()).unwrap();
-    let screened = screen_surrogate(
-        &codec,
-        &[SurrogateModel::CoKriging(ck)],
-        &[],
-        &objs,
-        &[],
-        128,
-        4,
-        42,
-    );
+    let screened = screen_surrogate(&codec, &[SurrogateModel::CoKriging(ck)], &[], &objs, &[], 128, 4, 42);
     assert!(!screened.is_empty(), "screen_surrogate should return candidates");
     for c in &screened {
         assert!(!c.verified, "screened candidates must have verified == false");
@@ -264,19 +246,12 @@ fn cokriging_forrester_and_surrogate_screening() {
 #[test]
 fn optimize_fn_grad_solves_10d_rosenbrock() {
     let d = 10;
-    let vars: Vec<DesignVar> = (0..d)
-        .map(|j| cont_var(&format!("x{j}"), -2.0, 2.0, Some(0.0)))
-        .collect();
+    let vars: Vec<DesignVar> = (0..d).map(|j| cont_var(&format!("x{j}"), -2.0, 2.0, Some(0.0))).collect();
     let setup = OptSetup {
         vars,
         objectives: vec![min_obj("rosenbrock")],
         constraints: vec![],
-        settings: OptSettings {
-            method: OptMethod::LbfgsB,
-            max_evals: 150,
-            seed: 42,
-            ..Default::default()
-        },
+        settings: OptSettings { method: OptMethod::LbfgsB, max_evals: 150, seed: 42, ..Default::default() },
     };
     let res = optimize_fn_grad(&setup, |x| {
         let mut f = 0.0;

@@ -29,7 +29,14 @@ fn solid_hertz_cylinder_contact() {
         let th = -PI / 2.0 + t * PI / 2.0;
         [r * th.cos(), r + r * th.sin()]
     };
-    let mut mesh = Mesh2d::blended(&inner, &outer, &ts, &rhos, ElemKind::Q4, BlendOptions { collapse_inner: true, ..Default::default() });
+    let mut mesh = Mesh2d::blended(
+        &inner,
+        &outer,
+        &ts,
+        &rhos,
+        ElemKind::Q4,
+        BlendOptions { collapse_inner: true, ..Default::default() },
+    );
     let ne_cyl = mesh.elems.len();
     let xs = graded(0.0, 4.0 * r, 60, 1.08);
     let mut ys = graded(0.0, -4.0 * r, 60, 1.08);
@@ -38,7 +45,8 @@ fn solid_hertz_cylinder_contact() {
     mesh.append(&block);
     let on_arc = |p: [f64; 2]| ((p[0]).hypot(p[1] - r) - r).abs() < 1e-9 * r;
     let slave_edges: Vec<_> = mesh.edges_where(on_arc).into_iter().filter(|ed| ed.elem < ne_cyl).collect();
-    let master_edges: Vec<_> = mesh.edges_where(|p| p[1].abs() < 1e-14).into_iter().filter(|ed| ed.elem >= ne_cyl).collect();
+    let master_edges: Vec<_> =
+        mesh.edges_where(|p| p[1].abs() < 1e-14).into_iter().filter(|ed| ed.elem >= ne_cyl).collect();
     let slave = mesh.edge_chain(&slave_edges).unwrap();
     let master = mesh.edge_chain(&master_edges).unwrap();
     let solid = Solid2d::new(mesh, vec![iso_plane(e, nu, PlaneKind::Strain)], 1.0);
@@ -81,7 +89,17 @@ fn solid_hertz_cylinder_contact() {
     fixed.dedup_by_key(|f| f.0);
     let k = solid.stiffness();
     let f = vec![0.0; solid.ndof()];
-    let st = solve_contact(solid.ndof(), &k, &f, &fixed, &mortar, ContactMode::Frictionless, None, ContactOptions::default()).unwrap();
+    let st = solve_contact(
+        solid.ndof(),
+        &k,
+        &f,
+        &fixed,
+        &mortar,
+        ContactMode::Frictionless,
+        None,
+        ContactOptions::default(),
+    )
+    .unwrap();
 
     let p_total = 2.0 * st.normal_force(&mortar);
     let e_star = 1.0 / (2.0 * (1.0 - nu * nu) / e);
@@ -90,7 +108,10 @@ fn solid_hertz_cylinder_contact() {
     let p0_fe = st.lambda_n.iter().cloned().fold(0.0f64, f64::max);
     let xs_slave: Vec<f64> = slave.iter().map(|&n| m.nodes[n][0]).collect();
     let a_fe = (0..slave.len()).filter(|&j| st.active[j]).map(|j| xs_slave[j]).fold(0.0f64, f64::max);
-    let h_el = (0..slave.len() - 1).filter(|&j| xs_slave[j] <= a).map(|j| (xs_slave[j + 1] - xs_slave[j]).abs()).fold(0.0f64, f64::max);
+    let h_el = (0..slave.len() - 1)
+        .filter(|&j| xs_slave[j] <= a)
+        .map(|j| (xs_slave[j + 1] - xs_slave[j]).abs())
+        .fold(0.0f64, f64::max);
     let mut prof = 0.0f64;
     for j in 0..slave.len() {
         let x = xs_slave[j];

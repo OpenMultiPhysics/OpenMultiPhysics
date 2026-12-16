@@ -8,7 +8,7 @@
 //! clipping and summation only.
 
 use crate::util::*;
-use omp::post3d::mapper::{map_nodal, MapMethod, Supermesh};
+use omp::post3d::mapper::{MapMethod, Supermesh, map_nodal};
 
 #[test]
 fn supermesh_fills_the_box_and_conserves_integrals() {
@@ -23,11 +23,21 @@ fn supermesh_fills_the_box_and_conserves_integrals() {
     let f = nodal(&a, smooth);
     for method in [MapMethod::ConservativeLumped, MapMethod::ConservativeL2] {
         let r = map_nodal(&a, &f, &b, method, None).unwrap();
-        assert!(r.rel_conservation_error < 1e-11, "{:?}: relative integral error {:e}", method, r.rel_conservation_error);
+        assert!(
+            r.rel_conservation_error < 1e-11,
+            "{:?}: relative integral error {:e}",
+            method,
+            r.rel_conservation_error
+        );
         assert!(r.integral_src.abs() > 0.5, "the integral is not trivially zero");
         // and back again: still conserved
         let back = map_nodal(&b, &r.values, &a, method, None).unwrap();
-        assert!(rel(back.integral_dst, r.integral_src) < 1e-11, "{:?}: round trip {:e}", method, rel(back.integral_dst, r.integral_src));
+        assert!(
+            rel(back.integral_dst, r.integral_src) < 1e-11,
+            "{:?}: round trip {:e}",
+            method,
+            rel(back.integral_dst, r.integral_src)
+        );
     }
 
     // cell (piecewise constant) field: sum V_ij q_i is preserved

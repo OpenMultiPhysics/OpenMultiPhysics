@@ -7,7 +7,13 @@ use crate::common::*;
 fn unknown_function_in_custom_expression_is_a_model_check_error() {
     let mut b = B::new("ctl_math_unknown_function", "");
     let x = b.add("ctl_gain", "X", 0.0, 0.0, &[("gain", n(0.0)), ("bias", n(2.0))]);
-    let blk = b.add("ctl_math", "Bad", 200.0, 0.0, &[("op", ch("CustomExpr")), ("expr", Value::Text("frobnicate(u1)".into()))]);
+    let blk = b.add(
+        "ctl_math",
+        "Bad",
+        200.0,
+        0.0,
+        &[("op", ch("CustomExpr")), ("expr", Value::Text("frobnicate(u1)".into()))],
+    );
     b.con(x, "out", blk, "in1");
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;

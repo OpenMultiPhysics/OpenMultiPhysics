@@ -27,7 +27,8 @@ const DT: f64 = 2e-5;
 
 fn case(lift: f64) -> CaseResult {
     let mut b = B::new("valve lift and flow area", "");
-    let air = b.add("gas_ambient", "Air", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let air =
+        b.add("gas_ambient", "Air", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P0 })), ("T", f(FnSpec::Const { v: T0 }))]);
     let cyl = b.add(
         "gas_cylinder",
         "Cylinder",
@@ -117,7 +118,12 @@ fn valve_flow_area_follows_the_curtain_area_and_the_mass_through_the_valve_enter
                 );
                 n_curtain += 1;
             } else if h[k - 1] > 0.25 * D + 1e-3 && h[k] > 0.25 * D + 1e-3 {
-                assert!(rel(a_eff, seat) < 0.02, "{lift_max}: t = {}: lift {} mm above d/4, effective area {a_eff} m² vs seat area {seat} m²", r.time[k], 1e3 * h_mid);
+                assert!(
+                    rel(a_eff, seat) < 0.02,
+                    "{lift_max}: t = {}: lift {} mm above d/4, effective area {a_eff} m² vs seat area {seat} m²",
+                    r.time[k],
+                    1e3 * h_mid
+                );
                 n_seat += 1;
             }
         }
@@ -129,6 +135,9 @@ fn valve_flow_area_follows_the_curtain_area_and_the_mass_through_the_valve_enter
         let inflow: f64 = (1..md.len()).map(|k| 0.5 * (md[k] + md[k - 1]) * (r.time[k] - r.time[k - 1])).sum();
         let gained = m[m.len() - 1] - m[0];
         assert!(inflow > 1e-4, "{lift_max}: inflow {inflow} kg");
-        assert!((gained - inflow).abs() < 0.01 * inflow, "{lift_max}: the cylinder gained {gained} kg, the valve passed {inflow} kg");
+        assert!(
+            (gained - inflow).abs() < 0.01 * inflow,
+            "{lift_max}: the cylinder gained {gained} kg, the valve passed {inflow} kg"
+        );
     }
 }

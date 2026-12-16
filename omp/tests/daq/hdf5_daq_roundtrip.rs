@@ -22,8 +22,16 @@ fn hdf5_channels_with_units_and_time() {
     .unwrap();
     // a second group with an explicit time dataset
     let t: Vec<f64> = vec![0.0, 0.1, 0.3, 0.6];
-    w.write_dataset_contiguous("/run2/time", DType::F64, &[4], &f64_bytes(&t), &[("unit", AttrValue::Str("s".into()))]).unwrap();
-    w.write_dataset_contiguous("/run2/temp", DType::F64, &[4], &f64_bytes(&[20.0, 21.0, 23.0, 26.0]), &[("units", AttrValue::Str("degC".into()))]).unwrap();
+    w.write_dataset_contiguous("/run2/time", DType::F64, &[4], &f64_bytes(&t), &[("unit", AttrValue::Str("s".into()))])
+        .unwrap();
+    w.write_dataset_contiguous(
+        "/run2/temp",
+        DType::F64,
+        &[4],
+        &f64_bytes(&[20.0, 21.0, 23.0, 26.0]),
+        &[("units", AttrValue::Str("degC".into()))],
+    )
+    .unwrap();
     let bytes = w.finish_bytes().unwrap();
     let d = read_daq_bytes("meas.h5", &bytes).expect("hdf5");
     let f = d.find("run1/force").expect("force");

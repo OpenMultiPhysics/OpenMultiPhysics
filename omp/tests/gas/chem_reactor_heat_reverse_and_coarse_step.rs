@@ -59,7 +59,13 @@ fn run_case(tg0: f64, tw0: f64, dt: f64) -> Out {
     s.dt = dt;
     s.out_dt = 0.01;
     let res = run(&b.p, 0);
-    Out { time: res.time.clone(), tg: channel(&res, "Reactor", "T"), tw: channel(&res, "Shell", "temperature"), q: channel(&res, "Reactor", "wall heat flow"), rho0: channel(&res, "Reactor", "rho")[0] }
+    Out {
+        time: res.time.clone(),
+        tg: channel(&res, "Reactor", "T"),
+        tw: channel(&res, "Shell", "temperature"),
+        q: channel(&res, "Reactor", "wall heat flow"),
+        rho0: channel(&res, "Reactor", "rho")[0],
+    }
 }
 
 fn check(tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str) -> Out {
@@ -69,14 +75,22 @@ fn check(tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str
     assert!(rel(m, P0 * VOL / (mix.r * tg0)) < 1e-6, "{label}: mass {m} kg");
     assert!(rel(o.tg[0], tg0) < 1e-9, "{label}: initial T {} K", o.tg[0]);
     let q_ref = HA * (tw0 - tg0);
-    assert!(o.q[1] * q_ref > 0.0 && rel(o.q[1], q_ref) < 0.1, "{label}: wall heat flow {} W vs h A (T_w − T_g) = {q_ref} W", o.q[1]);
+    assert!(
+        o.q[1] * q_ref > 0.0 && rel(o.q[1], q_ref) < 0.1,
+        "{label}: wall heat flow {} W vs h A (T_w − T_g) = {q_ref} W",
+        o.q[1]
+    );
     let q_total = (m * (mix.e(tg0) - mix.e(*o.tg.last().unwrap()))).abs();
     assert!(q_total > 300.0, "{label}: only {q_total} J exchanged");
     let tol = (if dt > 5e-3 { 4e-3 } else { 2e-3 }) * q_total;
     for k in 1..o.time.len() {
         let q_gas = m * (mix.e(o.tg[k]) - mix.e(tg0));
         let q_node = C * (tw0 - o.tw[k]);
-        assert!((q_gas - q_node).abs() < tol, "{label}, t = {}: gas gained {q_gas} J, shell lost {q_node} J (bound {tol} J)", o.time[k]);
+        assert!(
+            (q_gas - q_node).abs() < tol,
+            "{label}, t = {}: gas gained {q_gas} J, shell lost {q_node} J (bound {tol} J)",
+            o.time[k]
+        );
     }
     let total = m * mix.e(tg0) + C * tw0;
     let (mut lo, mut hi) = (tg0.min(tw0), tg0.max(tw0));
@@ -86,7 +100,10 @@ fn check(tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str
     }
     let tf = 0.5 * (lo + hi);
     let (tgf, twf) = (*o.tg.last().unwrap(), *o.tw.last().unwrap());
-    assert!(rel(tgf, tf) < 3e-3 && rel(twf, tf) < 3e-3, "{label}: final T gas {tgf} K, shell {twf} K vs energy balance {tf} K");
+    assert!(
+        rel(tgf, tf) < 3e-3 && rel(twf, tf) < 3e-3,
+        "{label}: final T gas {tgf} K, shell {twf} K vs energy balance {tf} K"
+    );
     assert!((tgf - twf).abs() < 0.5, "{label}: not settled: {tgf} / {twf} K");
     o
 }
@@ -103,8 +120,20 @@ fn reactor_wall_heat_balances_in_both_directions_and_at_a_coarse_step() {
         assert_eq!(fine.time.len(), coarse.time.len(), "output counts");
         let d0 = (tw0 - tg0).abs();
         for k in 0..fine.time.len() {
-            assert!((fine.tg[k] - coarse.tg[k]).abs() < 0.02 * d0, "{dir}, t = {}: gas {} K (dt) vs {} K (8 dt)", fine.time[k], fine.tg[k], coarse.tg[k]);
-            assert!((fine.tw[k] - coarse.tw[k]).abs() < 0.02 * d0, "{dir}, t = {}: shell {} K (dt) vs {} K (8 dt)", fine.time[k], fine.tw[k], coarse.tw[k]);
+            assert!(
+                (fine.tg[k] - coarse.tg[k]).abs() < 0.02 * d0,
+                "{dir}, t = {}: gas {} K (dt) vs {} K (8 dt)",
+                fine.time[k],
+                fine.tg[k],
+                coarse.tg[k]
+            );
+            assert!(
+                (fine.tw[k] - coarse.tw[k]).abs() < 0.02 * d0,
+                "{dir}, t = {}: shell {} K (dt) vs {} K (8 dt)",
+                fine.time[k],
+                fine.tw[k],
+                coarse.tw[k]
+            );
         }
     }
 }

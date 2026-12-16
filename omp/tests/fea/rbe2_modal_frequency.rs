@@ -56,7 +56,11 @@ fn rbe2_tip_mass_frequency_response() {
     let f_modal = run(&p, 0).modes[0].freq;
     p.study.kind = StudyKind::Frequency;
     let r = run(&p, 0);
-    let amp = r.spectra.iter().find(|s| s.comp == "Reference" && s.name == "position z amplitude").expect("tip body spectrum");
+    let amp = r
+        .spectra
+        .iter()
+        .find(|s| s.comp == "Reference" && s.name == "position z amplitude")
+        .expect("tip body spectrum");
     let df = (p.study.f_max - p.study.f_min) / (p.study.n_freq - 1) as f64;
     // quasi-static range: 1-DOF with the stiffness of the beam and the effective mass
     let (i, m) = (H.powi(4) / 12.0, 20.0 + 33.0 / 140.0 * RHO * H * H * L);

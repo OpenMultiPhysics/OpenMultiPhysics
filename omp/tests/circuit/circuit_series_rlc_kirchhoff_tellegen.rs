@@ -45,12 +45,22 @@ fn series_rlc_obeys_kirchhoff_and_tellegen() {
         for (name, i) in [("R", ir[q]), ("L", il[q]), ("C", ic[q])] {
             assert!((iv[q] - i).abs() < 1e-5 * i_scale, "t = {t}: KCL, i_V = {} A vs i_{name} = {i} A", iv[q]);
         }
-        assert!((vv[q] - (vr[q] + vl[q] + vc[q])).abs() < 1e-5 * amp, "t = {t}: KVL, {} V vs {} V", vv[q], vr[q] + vl[q] + vc[q]);
+        assert!(
+            (vv[q] - (vr[q] + vl[q] + vc[q])).abs() < 1e-5 * amp,
+            "t = {t}: KVL, {} V vs {} V",
+            vv[q],
+            vr[q] + vl[q] + vc[q]
+        );
         let p_sum = vr[q] * ir[q] + vl[q] * il[q] + vc[q] * ic[q];
-        assert!((pv[q] - p_sum).abs() < 1e-4 * amp * i_scale, "t = {t}: Tellegen, source {} W vs elements {p_sum} W", pv[q]);
+        assert!(
+            (pv[q] - p_sum).abs() < 1e-4 * amp * i_scale,
+            "t = {t}: Tellegen, source {} W vs elements {p_sum} W",
+            pv[q]
+        );
     }
     // energy balance
-    let trap = |y: &[f64]| r.time.windows(2).zip(y.windows(2)).map(|(t, y)| 0.5 * (y[0] + y[1]) * (t[1] - t[0])).sum::<f64>();
+    let trap =
+        |y: &[f64]| r.time.windows(2).zip(y.windows(2)).map(|(t, y)| 0.5 * (y[0] + y[1]) * (t[1] - t[0])).sum::<f64>();
     let e_src = trap(&pv);
     let e_r = trap(&ch_("R1", "power"));
     let e_l = last(&r, "L1", "energy");

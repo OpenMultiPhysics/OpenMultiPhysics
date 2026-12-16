@@ -117,7 +117,10 @@ pub fn gpu() -> Option<Gpu> {
     match omp::render::pt::shared() {
         Ok(pt) => Some(Gpu { adapter: pt.adapter(), _lock: lock }),
         Err(e) => {
-            let no_device = ["no graphics adapter", "adapter cannot run", "cannot create the graphics device", "OMP_RENDERER=glow"].iter().any(|k| e.contains(k));
+            let no_device =
+                ["no graphics adapter", "adapter cannot run", "cannot create the graphics device", "OMP_RENDERER=glow"]
+                    .iter()
+                    .any(|k| e.contains(k));
             if !no_device || std::env::var("OMP_RENDER_REQUIRE_GPU").is_ok_and(|v| v != "0" && !v.is_empty()) {
                 panic!("the path tracer is not available: {e}");
             }
@@ -136,7 +139,8 @@ pub fn out_dir(name: &str) -> PathBuf {
 /// adapter). Fails when the check itself reports an error.
 pub fn gpu_check(name: &str) -> Option<Value> {
     let g = gpu()?;
-    let report = omp::render::pt_check::run(name, true, &out_dir(&format!("check_{name}"))).unwrap_or_else(|e| panic!("render check {name}: {e}"));
+    let report = omp::render::pt_check::run(name, true, &out_dir(&format!("check_{name}")))
+        .unwrap_or_else(|e| panic!("render check {name}: {e}"));
     let c = report["checks"][name].clone();
     eprintln!("render check {name} on {}: {:.2} s", g.adapter, c["seconds"].as_f64().unwrap_or(f64::NAN));
     assert!(c["error"].is_null(), "render check {name} failed to run: {}", c["error"]);
@@ -154,7 +158,10 @@ pub fn gpu_check_cached(name: &str) -> Option<Value> {
 
 /// The row `name` of the `checks` list of a check report that has one (the `export` check), with its `pass` flag and detail.
 pub fn check_row<'a>(report: &'a Value, name: &str) -> &'a Value {
-    arr(&report["checks"]).iter().find(|r| r["check"] == name).unwrap_or_else(|| panic!("the report has no row '{name}': {report}"))
+    arr(&report["checks"])
+        .iter()
+        .find(|r| r["check"] == name)
+        .unwrap_or_else(|| panic!("the report has no row '{name}': {report}"))
 }
 
 /// A number of a report object.
@@ -187,7 +194,12 @@ pub fn triangle_soup(rng: &mut Rng, n: usize) -> Vec<GpuTriangle> {
 
 /// `n` random spheres of radius 0.01 to 0.1 with centers in [-1, 1]^3.
 pub fn random_spheres(rng: &mut Rng, n: usize) -> Vec<GpuSphere> {
-    (0..n).map(|_| GpuSphere { center: to_f32([rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]), radius: rng.range(0.01, 0.1) as f32 }).collect()
+    (0..n)
+        .map(|_| GpuSphere {
+            center: to_f32([rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)]),
+            radius: rng.range(0.01, 0.1) as f32,
+        })
+        .collect()
 }
 
 /// `n` random capsules: a segment of length up to 0.3 from a point in [-1, 1]^3, radius 0.01 to 0.05.

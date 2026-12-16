@@ -20,17 +20,33 @@ fn fitted_breakpoints_export_as_a_lookup_table() {
     let x: Vec<f64> = (0..=100).map(|k| k as f64 / 100.0).collect();
     let y: Vec<f64> = x.iter().enumerate().map(|(k, &xx)| interp(&TRUTH, xx) + 0.01 * (k as f64 * 1.7).sin()).collect();
     let mut data = DaqFile::new(DaqFormat::Csv, "sweep");
-    data.groups.push(DaqGroup { name: "sweep".into(), channels: vec![DaqChannel::new("loss", "W", y).with_time(x.clone())], props: Default::default() });
+    data.groups.push(DaqGroup {
+        name: "sweep".into(),
+        channels: vec![DaqChannel::new("loss", "W", y).with_time(x.clone())],
+        props: Default::default(),
+    });
 
     let mut s = CalSetup::default();
     s.params = (0..5).map(|i| CalParam::new(&format!("loss_map[{i}]"), 0.0, 10.0).with_initial(5.0)).collect();
     s.channels = vec![CalChannel::new("loss", "Drive.loss")];
     s.method = CalMethod::LbfgsB;
     s.max_evals = 600;
-    s.luts = vec![CalLut { name: "loss_map".into(), axes: vec![TableAxis { name: "x".into(), unit: "-".into(), coords: XS.to_vec() }], value_unit: "W".into(), interp: TableInterp::Linear, extrap: TableExtrap::Clamp }];
+    s.luts = vec![CalLut {
+        name: "loss_map".into(),
+        axes: vec![TableAxis { name: "x".into(), unit: "-".into(), coords: XS.to_vec() }],
+        value_unit: "W".into(),
+        interp: TableInterp::Linear,
+        extrap: TableExtrap::Clamp,
+    }];
 
     let xm = x.clone();
-    let res = calibrate(&s, &data, &mut |p| Ok(ModelTrace { time: xm.clone(), channels: vec![xm.iter().map(|&xx| interp(p, xx)).collect()] }), None).expect("fit");
+    let res = calibrate(
+        &s,
+        &data,
+        &mut |p| Ok(ModelTrace { time: xm.clone(), channels: vec![xm.iter().map(|&xx| interp(p, xx)).collect()] }),
+        None,
+    )
+    .expect("fit");
     let tables = export_luts(&s, &res).expect("export");
     assert_eq!(tables.len(), 1);
     let t = &tables[0];

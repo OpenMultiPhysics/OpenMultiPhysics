@@ -3,8 +3,8 @@
 //! PUE / ERE / heat-reuse exergy KPIs, and N+1 redundant CDU pump-trip failover transient.
 
 use omp::apps::datacenter::{
-    generate_ai_training_trace, parse_workload_csv, simulate_cdu_pump_failover, solve_pod_steady,
-    workload_mean_power_w, AshraeWClass, PodNetworkSpec,
+    AshraeWClass, PodNetworkSpec, generate_ai_training_trace, parse_workload_csv, simulate_cdu_pump_failover,
+    solve_pod_steady, workload_mean_power_w,
 };
 
 #[test]
@@ -76,10 +76,23 @@ fn ai_pod_steady_hydraulic_energy_balance_and_kpis() {
 
     // Physical KPI sanity: PUE ~ 1.05-1.15 for warm-water W4 pod, ERE < PUE with 50% heat reuse, positive junction margin
     assert!(sol.kpis.pue > 1.0 && sol.kpis.pue < 1.25, "W4 pod PUE = {:.4}", sol.kpis.pue);
-    assert!(sol.kpis.ere < sol.kpis.pue, "heat reuse should lower ERE ({:.3}) below PUE ({:.3})", sol.kpis.ere, sol.kpis.pue);
+    assert!(
+        sol.kpis.ere < sol.kpis.pue,
+        "heat reuse should lower ERE ({:.3}) below PUE ({:.3})",
+        sol.kpis.ere,
+        sol.kpis.pue
+    );
     assert!(sol.kpis.heat_reuse_cop > 2.5, "heat-reuse COP = {:.2}", sol.kpis.heat_reuse_cop);
-    assert!(sol.kpis.heat_reuse_exergy_w > 0.0 && sol.kpis.heat_reuse_exergy_eff > 0.0 && sol.kpis.heat_reuse_exergy_eff < 1.0);
-    assert!(sol.kpis.min_junction_margin_k > 0.0, "steady junction margin {:.2} K must stay positive", sol.kpis.min_junction_margin_k);
+    assert!(
+        sol.kpis.heat_reuse_exergy_w > 0.0
+            && sol.kpis.heat_reuse_exergy_eff > 0.0
+            && sol.kpis.heat_reuse_exergy_eff < 1.0
+    );
+    assert!(
+        sol.kpis.min_junction_margin_k > 0.0,
+        "steady junction margin {:.2} K must stay positive",
+        sol.kpis.min_junction_margin_k
+    );
 }
 
 #[test]

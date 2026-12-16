@@ -65,10 +65,7 @@ fn p2d_cell_high_crate_convergence_and_li_conservation() {
         assert_audit_pass(&label, &p, &r);
 
         let li_err = metric(&r, "Cell", "solid lithium balance error");
-        assert!(
-            li_err < 1.0e-8,
-            "{label}: solid lithium conservation error {li_err:.3e} >= 1e-8"
-        );
+        assert!(li_err < 1.0e-8, "{label}: solid lithium conservation error {li_err:.3e} >= 1e-8");
         let v_init = metric(&r, "Cell", "initial voltage");
         let v_final = metric(&r, "Cell", "final voltage");
         assert!(
@@ -92,10 +89,7 @@ fn fvm_backstep_high_viscosity_no_nan() {
         assert_audit_not_fail(&label, &p, &r);
 
         let mass_imb = metric(&r, "Step", "mass imbalance (max cell, relative)");
-        assert!(
-            mass_imb < 1.0e-4,
-            "{label}: relative cell mass imbalance {mass_imb:.3e} >= 1e-4"
-        );
+        assert!(mass_imb < 1.0e-4, "{label}: relative cell mass imbalance {mass_imb:.3e} >= 1e-4");
 
         // Explicitly confirm any reattachment metric, if emitted, is finite and non-negative.
         for (comp, name, val, _) in &r.metrics {
@@ -137,9 +131,22 @@ fn hyd_column_separation_dt_refinement_and_vva_pressure_floor() {
             p_min_coarse >= 0.020 && p_min_fine >= 0.020,
             "hyd_column_separation: lowest pressure below vapour floor (coarse {p_min_coarse:.4}, fine {p_min_fine:.4} bar)"
         );
-        // Discrete vapour cavity model (DVCM, Simpson & Bergant 1994) collapse spikes sharpen with
-        // reach count N = L/(a*dt) up to the double-wave superposition bound p0 + 2*rho*a*v0 (~32 bar),
-        // while the vapour-pressure floor holds strictly at all three refinements.
+        // Discrete vapour cavity model (DVCM, Simpson & Bergant 1994):
+        // (a) the primary Joukowsky / first-collapse peak (t <= 1.2 s) converges tightly across dt, dt/2, dt/4;
+        // (b) late-cycle distributed interior-cavity collapse spikes (t > 1.2 s) vary non-monotonically with
+        //     reach count N = L/(a*dt) while staying inside the double-wave superposition bound [10, 40] bar
+        //     (p0 + 2*rho*a*v0 ≈ 32 bar), and the vapour-pressure floor holds strictly at all refinements.
+        let peak_until = |r: &CaseResult, t_lim: f64| -> f64 {
+            let p = channel(r, "Pipe", "maximum pressure");
+            r.time
+                .iter()
+                .zip(p.iter())
+                .filter(|&(&t, _)| t <= t_lim + 1e-9)
+                .map(|(_, &v)| v / 1e5)
+                .fold(0.0_f64, f64::max)
+        };
+        let p_prim_coarse = peak_until(&r_coarse, 1.2);
+        let p_prim_fine = peak_until(&r_fine, 1.2);
         let mut p_finer = demo_id("hyd_column_separation");
         p_finer.study.dt *= 0.25;
         let r_finer = run(&p_finer, 0);
@@ -147,13 +154,18 @@ fn hyd_column_separation_dt_refinement_and_vva_pressure_floor() {
         assert_audit_pass("hyd_column_separation/dt_quarter", &p_finer, &r_finer);
         let p_min_finer = metric(&r_finer, "Pipe", "lowest pressure");
         let p_max_finer = metric(&r_finer, "Pipe", "peak pressure");
+        let p_prim_finer = peak_until(&r_finer, 1.2);
         assert!(
             p_min_finer >= 0.020,
             "hyd_column_separation: dt/4 lowest pressure below vapour floor ({p_min_finer:.4} bar)"
         );
         assert!(
-            p_max_fine > 10.0 && p_max_fine < 40.0 && rel(p_max_fine, p_max_coarse) < 0.45,
-            "hyd_column_separation: peak pressure dt/2 {p_max_fine:.2} bar vs dt {p_max_coarse:.2} bar"
+            rel(p_prim_fine, p_prim_coarse) < 0.05 && rel(p_prim_finer, p_prim_coarse) < 0.05,
+            "hyd_column_separation: primary peak (t<=1.2s) did not converge under dt refinement (dt={p_prim_coarse:.2}, dt/2={p_prim_fine:.2}, dt/4={p_prim_finer:.2} bar)"
+        );
+        assert!(
+            p_max_coarse > 10.0 && p_max_coarse < 40.0 && p_max_fine > 10.0 && p_max_fine < 40.0,
+            "hyd_column_separation: peak pressure outside physical DVCM bound [10, 40] bar (dt={p_max_coarse:.2}, dt/2={p_max_fine:.2} bar)"
         );
         assert!(
             p_max_finer > 10.0 && p_max_finer < 40.0,
@@ -202,13 +214,7 @@ fn verticals_nitinol_mhd_point_kinetics_regimes() {
         let mut prev_sigma_am: Option<f64> = None;
         for &temp_k in &[250.0_f64, 280.0, 310.15, 350.0] {
             let mut bld = B::new("nitinol_temp_sweep", "NiTi stent temperature sweep");
-            bld.add(
-                "soft_nitinol_stent",
-                "Stent",
-                200.0,
-                160.0,
-                &[("temp", n(temp_k)), ("n_steps", i(24))],
-            );
+            bld.add("soft_nitinol_stent", "Stent", 200.0, 160.0, &[("temp", n(temp_k)), ("n_steps", i(24))]);
             let mut p = bld.p;
             p.study.kind = StudyKind::Static;
             p.study.gravity = [0.0; 3];
@@ -265,10 +271,7 @@ fn verticals_nitinol_mhd_point_kinetics_regimes() {
                 dp > 0.0 && dp >= prev_dp * (1.0 - 1.0e-9),
                 "{label}: MHD pressure drop {dp:.3e} Pa did not increase monotonically (prev {prev_dp:.3e} Pa)"
             );
-            assert!(
-                t_out > 600.0,
-                "{label}: heated duct outlet bulk temperature {t_out:.2} K must exceed inlet 600 K"
-            );
+            assert!(t_out > 600.0, "{label}: heated duct outlet bulk temperature {t_out:.2} K must exceed inlet 600 K");
             prev_dp = dp;
         }
     }
@@ -299,10 +302,7 @@ fn verticals_nitinol_mhd_point_kinetics_regimes() {
 
         // Prompt-jump approximation: n_1 / n_0 = 1 / (1 - rho/$) = 1 / (1 - 0.95) = 20.0.
         let pj = metric(&r, "Core", "prompt jump ratio");
-        assert!(
-            rel(pj, 20.0) < 1.0e-6,
-            "{label}: prompt jump ratio {pj:.6} vs exact 1/(1 - 0.95) = 20.0"
-        );
+        assert!(rel(pj, 20.0) < 1.0e-6, "{label}: prompt jump ratio {pj:.6} vs exact 1/(1 - 0.95) = 20.0");
         let n_peak = metric(&r, "Core", "peak normalized power");
         let n_final = metric(&r, "Core", "final normalized power");
         assert!(

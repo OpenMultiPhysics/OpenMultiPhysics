@@ -22,14 +22,29 @@ const E: f64 = 2e11;
 /// ANCF cable cantilever (pin + slope clamp at end A) with the slope clamp attributes `clamp`, optionally with a tip force.
 fn clamped_cable(clamp: &[(&str, Value)], tip_force: Option<f64>) -> CaseResult {
     let mut bld = B::new("ANCF clamp", "");
-    let cb = bld.add("fe_line", "Cable", 300.0, 100.0, &[("element", ch("ANCF cable")), ("size", n(0.05)), ("min_size", n(0.05)), ("d", n(D)), ("E", n(E)), ("rho", n(1000.0)), ("gravity", b(false))]);
+    let cb = bld.add(
+        "fe_line",
+        "Cable",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("ANCF cable")),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("d", n(D)),
+            ("E", n(E)),
+            ("rho", n(1000.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(cb, line(vec![[0.0; 3], [L, 0.0, 0.0]], vec![]));
     let pin = bld.add("fixed_support", "Pin", 100.0, 200.0, &[("crx", b(false)), ("cry", b(false)), ("crz", b(false))]);
     bld.con(pin, "to", cb, "end A");
     let sc = bld.add("slope_clamp", "Slope clamp", 100.0, 20.0, clamp);
     bld.con(sc, "to", cb, "end A");
     if let Some(p) = tip_force {
-        let ld = bld.add("force", "Tip", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+        let ld =
+            bld.add("force", "Tip", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -p)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
         bld.con(ld, "to", cb, "end B");
     }
     let mut p = bld.p;
@@ -52,7 +67,8 @@ fn slope_clamp_holds_cable_slope_under_tip_load() {
 #[test]
 fn slope_clamp_absolute_direction_rotates_the_cable() {
     let theta = 5.0f64.to_radians();
-    let r = clamped_cable(&[("dir_mode", ch("Direction (absolute)")), ("dir", v3(theta.cos(), 0.0, theta.sin()))], None);
+    let r =
+        clamped_cable(&[("dir_mode", ch("Direction (absolute)")), ("dir", v3(theta.cos(), 0.0, theta.sin()))], None);
     let (x, z) = (last(&r, "Cable", "end B displacement x"), last(&r, "Cable", "end B displacement z"));
     let (x_exact, z_exact) = (L * (theta.cos() - 1.0), L * theta.sin());
     assert!(rel(z, z_exact) < 0.005, "tip z displacement {z} m vs L·sin θ = {z_exact} m");

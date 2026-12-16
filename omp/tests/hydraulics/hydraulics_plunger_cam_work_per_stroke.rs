@@ -44,7 +44,8 @@ fn cam_work_of_a_stroke_is_the_pressure_work_on_the_plunger_and_covers_the_rail_
 
     let w_torque = OMEGA * trap(&tq);
     // F dh with the pressure at the middle of each lift step
-    let w_force: f64 = idx.windows(2).map(|w| ((0.5 * (pc[w[0]] + pc[w[1]]) - P_ATM) * A_P) * (lift[w[1]] - lift[w[0]]) * 1e-3).sum();
+    let w_force: f64 =
+        idx.windows(2).map(|w| ((0.5 * (pc[w[0]] + pc[w[1]]) - P_ATM) * A_P) * (lift[w[1]] - lift[w[0]]) * 1e-3).sum();
     let w_hyd = trap(&hp);
     let w_motor = trap(&pm);
     assert!(w_torque > 3.0 && w_torque < 8.0, "cam work of one revolution {w_torque} J (rail work ≈ 5 J)");
@@ -54,11 +55,20 @@ fn cam_work_of_a_stroke_is_the_pressure_work_on_the_plunger_and_covers_the_rail_
 
     // delivered volume of the revolution and exact periodic chamber first-law energy budget
     let v_del = trap(&qd) / 60000.0; // m³
-    assert!(v_del * 1e9 > 100.0 && v_del * 1e9 < 175.9, "delivered volume {} mm³ (geometric stroke 175.9 mm³)", v_del * 1e9);
+    assert!(
+        v_del * 1e9 > 100.0 && v_del * 1e9 < 175.9,
+        "delivered volume {} mm³ (geometric stroke 175.9 mm³)",
+        v_del * 1e9
+    );
     let stroke = channel(&r, "Plunger", "delivery per stroke");
     // the metric is latched at bottom dead centre: read it just after the end of the revolution
     let k_end = t.iter().position(|&x| x >= 0.305).unwrap();
-    assert!(rel(stroke[k_end], v_del * 1e9) < 0.02, "delivery per stroke {} mm³ vs ∫ delivery flow dt = {} mm³", stroke[k_end], v_del * 1e9);
+    assert!(
+        rel(stroke[k_end], v_del * 1e9) < 0.02,
+        "delivery per stroke {} mm³ vs ∫ delivery flow dt = {} mm³",
+        stroke[k_end],
+        v_del * 1e9
+    );
 
     let (p_gal, p_rail) = (4.0e5, 300.0e5);
     let vc = channel(&r, "Plunger", "chamber volume"); // mm³
@@ -69,11 +79,15 @@ fn cam_work_of_a_stroke_is_the_pressure_work_on_the_plunger_and_covers_the_rail_
     let w_rail = (p_rail - p_gal) * v_del;
     let w_del_loss: f64 = idx
         .windows(2)
-        .map(|w| 0.5 * ((pc[w[0]] - p_rail) * qd[w[0]] + (pc[w[1]] - p_rail) * qd[w[1]]) / 60000.0 * (t[w[1]] - t[w[0]]))
+        .map(|w| {
+            0.5 * ((pc[w[0]] - p_rail) * qd[w[0]] + (pc[w[1]] - p_rail) * qd[w[1]]) / 60000.0 * (t[w[1]] - t[w[0]])
+        })
         .sum();
     let w_port_loss: f64 = idx
         .windows(2)
-        .map(|w| 0.5 * ((pc[w[0]] - p_gal) * (-qp[w[0]]) + (pc[w[1]] - p_gal) * (-qp[w[1]])) / 60000.0 * (t[w[1]] - t[w[0]]))
+        .map(|w| {
+            0.5 * ((pc[w[0]] - p_gal) * (-qp[w[0]]) + (pc[w[1]] - p_gal) * (-qp[w[1]])) / 60000.0 * (t[w[1]] - t[w[0]])
+        })
         .sum();
     let w_leak_loss: f64 = idx
         .windows(2)
@@ -89,7 +103,10 @@ fn cam_work_of_a_stroke_is_the_pressure_work_on_the_plunger_and_covers_the_rail_
         .sum();
     let w_budget = w_rail + w_del_loss + w_port_loss + w_leak_loss + w_comp;
     assert!(w_torque > w_rail, "cam work {w_torque} J must exceed useful rail work {w_rail} J");
-    assert!(w_del_loss > 0.0 && w_port_loss > 0.0 && w_leak_loss > 0.0 && w_comp > 0.0, "expected positive hydraulic losses: del {w_del_loss}, port {w_port_loss}, leak {w_leak_loss}, comp {w_comp} J");
+    assert!(
+        w_del_loss > 0.0 && w_port_loss > 0.0 && w_leak_loss > 0.0 && w_comp > 0.0,
+        "expected positive hydraulic losses: del {w_del_loss}, port {w_port_loss}, leak {w_leak_loss}, comp {w_comp} J"
+    );
     assert!(
         rel(w_budget, w_torque) < 5e-3,
         "periodic chamber energy budget {w_budget:.4} J (rail {w_rail:.4} + del {w_del_loss:.4} + port {w_port_loss:.4} + leak {w_leak_loss:.4} + comp {w_comp:.4}) vs cam work {w_torque:.4} J"

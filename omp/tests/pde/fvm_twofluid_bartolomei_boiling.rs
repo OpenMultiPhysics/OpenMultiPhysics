@@ -32,12 +32,16 @@
 //! Disabling bulk condensation must raise α(0.98 m) > 0.1 (verifying condensation controls onset).
 
 use omp::pde::fvm::linalg::SolverControl;
-use omp::pde::fvm::mesh::{graded, structured_2d, V3};
-use omp::pde::fvm::multiphase::{BoilingSettings, BubbleSize, Drag, HeatedRegion, HeatedWall, Phase, TfBc, TwoFluid, TwoFluidSettings};
+use omp::pde::fvm::mesh::{V3, graded, structured_2d};
+use omp::pde::fvm::multiphase::{
+    BoilingSettings, BubbleSize, Drag, HeatedRegion, HeatedWall, Phase, TfBc, TwoFluid, TwoFluidSettings,
+};
 use omp::pde::fvm::wall_boiling::{BoilingFluid, RpiParams};
 
-const Z_EXP: [f64; 13] = [0.9756, 1.1222, 1.2103, 1.2721, 1.3473, 1.4091, 1.4875, 1.5659, 1.6342, 1.7126, 1.7781, 1.8528, 1.9280];
-const A_EXP: [f64; 13] = [0.0072, 0.0210, 0.0420, 0.0675, 0.0976, 0.1324, 0.1741, 0.2206, 0.2717, 0.3134, 0.3504, 0.3806, 0.4062];
+const Z_EXP: [f64; 13] =
+    [0.9756, 1.1222, 1.2103, 1.2721, 1.3473, 1.4091, 1.4875, 1.5659, 1.6342, 1.7126, 1.7781, 1.8528, 1.9280];
+const A_EXP: [f64; 13] =
+    [0.0072, 0.0210, 0.0420, 0.0675, 0.0976, 0.1324, 0.1741, 0.2206, 0.2717, 0.3134, 0.3504, 0.3806, 0.4062];
 
 struct Run {
     z: Vec<f64>,
@@ -56,14 +60,33 @@ fn run(condensation: bool) -> Run {
     let (g_mass, q_w) = (900.0, 0.57e6);
     let t_sat = 530.59;
     let t_in = 273.15 + 199.24;
-    let fluid = BoilingFluid { t_sat, rho_l: 788.0, rho_v: 22.7, h_lv: 1.676e6, cp_l: (1121.0e3 - 850.0e3) / (t_sat - t_in), k_l: 0.61, g: 9.81 };
+    let fluid = BoilingFluid {
+        t_sat,
+        rho_l: 788.0,
+        rho_v: 22.7,
+        h_lv: 1.676e6,
+        cp_l: (1121.0e3 - 850.0e3) / (t_sat - t_in),
+        k_l: 0.61,
+        g: 9.81,
+    };
     let mu_l = 1.0e-4;
     let pr = mu_l * fluid.cp_l / fluid.k_l;
     let h_c = 0.023 * (g_mass * d / mu_l).powf(0.8) * pr.powf(0.4) * fluid.k_l / d;
     let n = 100;
     let e = 1e-9;
     let mesh = structured_2d(&graded(1, d, 1.0), &graded(n, l, 1.0), d, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[1] < e { "inlet".into() } else if c[1] > l - e { "outlet".into() } else { "side".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[1] < e {
+                    "inlet".into()
+                } else if c[1] > l - e {
+                    "outlet".into()
+                } else {
+                    "side".into()
+                }
+            },
+            &[],
+        )
         .unwrap();
     let u_in = g_mass / fluid.rho_l;
     let bc: Vec<TfBc> = mesh
@@ -167,7 +190,11 @@ fn fvm_twofluid_bartolomei_boiling() {
         max_dev = max_dev.max(dev.abs());
         ss += dev * dev;
         if i > 0 {
-            assert!(model[i] >= model[i - 1] - 1e-6, "void fraction must grow monotonically along the heated channel at z = {}", Z_EXP[i]);
+            assert!(
+                model[i] >= model[i - 1] - 1e-6,
+                "void fraction must grow monotonically along the heated channel at z = {}",
+                Z_EXP[i]
+            );
         }
     }
     let rms = (ss / Z_EXP.len() as f64).sqrt();

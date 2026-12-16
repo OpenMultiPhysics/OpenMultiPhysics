@@ -13,7 +13,11 @@ fn dc_drive_is_off_until_enabled() {
     p.study.t_end = 1.6;
     let r = run(&p, 0);
     let at = |t: f64| r.time.iter().position(|x| *x >= t).unwrap();
-    let (rpm, iref, i) = (channel(&r, "Motor", "speed (rpm)"), channel(&r, "DriveCtrl", "current reference"), channel(&r, "Motor", "armature current"));
+    let (rpm, iref, i) = (
+        channel(&r, "Motor", "speed (rpm)"),
+        channel(&r, "DriveCtrl", "current reference"),
+        channel(&r, "Motor", "armature current"),
+    );
     // the speed reference is already ramping (≈ 1300 rpm at 0.5 s): nothing happens before the enable
     for k in 0..at(0.49) {
         assert!(rpm[k].abs() < 0.5, "speed {} rpm at {} s", rpm[k], r.time[k]);

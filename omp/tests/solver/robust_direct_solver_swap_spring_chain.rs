@@ -31,7 +31,10 @@ fn direct_solvers_give_the_same_spring_chain_motion() {
         let r = run(&p, 0);
         let u = channel(&r, "Chain", "part mean displacement z");
         let u_min = u.iter().cloned().fold(f64::MAX, f64::min);
-        assert!(u_min < -0.975 * sag && u_min > -sag * (1.0 + 1e-3), "{solver:?}: first peak of the mean displacement {u_min:.5} m vs -{sag:.5} m (damping may lower it by up to 2.5 %)");
+        assert!(
+            u_min < -0.975 * sag && u_min > -sag * (1.0 + 1e-3),
+            "{solver:?}: first peak of the mean displacement {u_min:.5} m vs -{sag:.5} m (damping may lower it by up to 2.5 %)"
+        );
         // period of the motion: the mean displacement returns to the unstretched length about every 0.628 s
         let t_peak = r.time[u.iter().position(|v| *v == u_min).unwrap()];
         let half = std::f64::consts::PI * (5.0_f64 / 500.0).sqrt();

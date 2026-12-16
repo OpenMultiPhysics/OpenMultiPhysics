@@ -12,9 +12,16 @@ fn torque_at(slip: f64) -> (f64, f64) {
     let ws = 2.0 * std::f64::consts::PI * 50.0;
     let mut b = B::new("im", "");
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_induction", "Motor", 0.0, 0.0, &[("j", n(1e6)), ("b", n(0.0)), ("w0", n((1.0 - slip) * ws / pp))]);
+    let m =
+        b.add("el_induction", "Motor", 0.0, 0.0, &[("j", n(1e6)), ("b", n(0.0)), ("w0", n((1.0 - slip) * ws / pp))]);
     for (ph, deg) in [("a", 0.0), ("b", -120.0), ("c", 120.0)] {
-        let v = b.add("el_vsource", &format!("V{ph}"), 0.0, 0.0, &[("wave", ch("Sine")), ("amp", n(vm)), ("freq", n(50.0)), ("phase", n(deg + 90.0))]);
+        let v = b.add(
+            "el_vsource",
+            &format!("V{ph}"),
+            0.0,
+            0.0,
+            &[("wave", ch("Sine")), ("amp", n(vm)), ("freq", n(50.0)), ("phase", n(deg + 90.0))],
+        );
         b.con(v, "n", g, "p");
         b.con(v, "p", m, ph);
     }

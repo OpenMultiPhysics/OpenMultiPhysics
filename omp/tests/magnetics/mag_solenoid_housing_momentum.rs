@@ -32,14 +32,24 @@ fn solenoid_force_recoils_the_free_housing() {
     // The plunger really moves (toward the closing gap, negative x).
     let p_max = vp.iter().map(|v| (M_PLUNGER * v).abs()).fold(0.0, f64::max);
     assert!(p_max > 1e-3, "plunger momentum must be non-zero: {p_max} kg m/s");
-    assert!(vp[n - 1] < 0.0 && vh[n - 1] > 0.0, "plunger pulled to smaller x, housing recoils the other way: {} / {}", vp[n - 1], vh[n - 1]);
+    assert!(
+        vp[n - 1] < 0.0 && vh[n - 1] > 0.0,
+        "plunger pulled to smaller x, housing recoils the other way: {} / {}",
+        vp[n - 1],
+        vh[n - 1]
+    );
 
     let v_rel_max = vp.iter().map(|v| ((1.0 + M_PLUNGER / M_HOUSING) * v).abs()).fold(0.0, f64::max);
     for k in 0..n {
         let l = M_PLUNGER * vp[k] + M_HOUSING * vh[k];
         assert!(l.abs() < 1e-4 * p_max, "t = {}: momentum {l:e} kg m/s, plunger momentum up to {p_max:e}", t[k]);
         let want = (1.0 + M_PLUNGER / M_HOUSING) * vp[k];
-        assert!((v_rel[k] - want).abs() < 5e-4 * v_rel_max, "t = {}: relative velocity {} vs (1 + m/M) v_p = {want}", t[k], v_rel[k]);
+        assert!(
+            (v_rel[k] - want).abs() < 5e-4 * v_rel_max,
+            "t = {}: relative velocity {} vs (1 + m/M) v_p = {want}",
+            t[k],
+            v_rel[k]
+        );
     }
     assert_rel_close(vh[n - 1] / vp[n - 1], -M_PLUNGER / M_HOUSING, 1e-4, "speed ratio v_h / v_p");
 
@@ -50,5 +60,10 @@ fn solenoid_force_recoils_the_free_housing() {
 
     // The reported position is relative to the housing: x = x0 + integral v_rel dt.
     let travel: f64 = (1..n).map(|k| 0.5 * (v_rel[k] + v_rel[k - 1]) * (t[k] - t[k - 1])).sum();
-    assert!((x[n - 1] - (X0 + travel)).abs() < 0.05 * travel.abs() + 1e-9, "x = {} m vs x0 + integral of v_rel = {} m", x[n - 1], X0 + travel);
+    assert!(
+        (x[n - 1] - (X0 + travel)).abs() < 0.05 * travel.abs() + 1e-9,
+        "x = {} m vs x0 + integral of v_rel = {} m",
+        x[n - 1],
+        X0 + travel
+    );
 }

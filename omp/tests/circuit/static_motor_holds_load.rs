@@ -14,7 +14,13 @@ fn model(kind: StudyKind) -> Project {
     let mut b = B::new("static motor", "");
     let src = b.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(V))]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(RA)), ("la", n(1.5e-3)), ("k", n(K))]);
+    let m = b.add(
+        "el_dc_motor",
+        "Motor",
+        0.0,
+        0.0,
+        &[("preset", ch("Custom")), ("ra", n(RA)), ("la", n(1.5e-3)), ("k", n(K))],
+    );
     let rotor = b.add("shaft", "MotorShaft", 0.0, 0.0, &[("inertia", n(5e-4))]);
     let gear = b.add("gear", "Gear20", 0.0, 0.0, &[("ratio", n(1.0 / 20.0))]);
     let out = b.add("shaft", "OutShaft", 0.0, 0.0, &[("inertia", n(1e-3))]);

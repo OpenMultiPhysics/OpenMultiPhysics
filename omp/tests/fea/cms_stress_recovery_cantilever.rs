@@ -32,8 +32,10 @@ fn cms_stress_recovery_cantilever() {
         let sigma = my * (0.5 * w) / i_;
         assert!(rel(sigma, 6.0 * p * l / w.powi(3)) < 0.01, "{what}: root stress {sigma}");
     }
-    let (mf, mr) = (last(&rf, "Beam", "section bending moment My (peak)"), last(&rr, "Beam", "section bending moment My (peak)"));
+    let (mf, mr) =
+        (last(&rf, "Beam", "section bending moment My (peak)"), last(&rr, "Beam", "section bending moment My (peak)"));
     assert!(rel(mr, mf) < 0.01, "reduced {mr} vs full {mf} N m");
-    let (vf, vr) = (last(&rf, "Beam", "section shear force Vz (peak)"), last(&rr, "Beam", "section shear force Vz (peak)"));
+    let (vf, vr) =
+        (last(&rf, "Beam", "section shear force Vz (peak)"), last(&rr, "Beam", "section shear force Vz (peak)"));
     assert!(rel(vr, vf) < 0.01, "shear: reduced {vr} vs full {vf} N");
 }

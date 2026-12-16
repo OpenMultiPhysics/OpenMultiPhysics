@@ -33,11 +33,32 @@ fn solid_cantilever(kind: &str) -> (f64, f64, f64) {
         "Bar",
         300.0,
         100.0,
-        &[("element", ch("Hexa 8 (corotational)")), ("size", n(0.0125)), ("min_size", n(0.0125)), ("E", n(2.1e11)), ("nu", n(0.3)), ("rho", n(7800.0)), ("gravity", b(false))],
+        &[
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(0.0125)),
+            ("min_size", n(0.0125)),
+            ("E", n(2.1e11)),
+            ("nu", n(0.3)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
     );
-    bld.set_fe(bar, solid_box([0.0; 3], [l, h, h], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    bld.set_fe(
+        bar,
+        solid_box(
+            [0.0; 3],
+            [l, h, h],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(bar, "root", 100.0, 100.0);
-    let refb = bld.add("body", "Reference", 700.0, 100.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.01)), ("pos", v3(l, h / 2.0, h / 2.0))]);
+    let refb = bld.add(
+        "body",
+        "Reference",
+        700.0,
+        100.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.01)), ("pos", v3(l, h / 2.0, h / 2.0))],
+    );
     let c = bld.add(kind, "Coupling", 500.0, 100.0, &[]);
     bld.con(c, "nodes", bar, "tip");
     bld.con(c, "ref", refb, "frame");
@@ -47,7 +68,11 @@ fn solid_cantilever(kind: &str) -> (f64, f64, f64) {
     static_study(&mut pr);
     pr.study.static_nonlinear = false;
     let r = run(&pr, 0);
-    (last(&r, "Bar", "tip mean displacement z"), last(&r, "Coupling", "reaction Fz"), last(&r, "Coupling", "constraint violation"))
+    (
+        last(&r, "Bar", "tip mean displacement z"),
+        last(&r, "Coupling", "reaction Fz"),
+        last(&r, "Coupling", "constraint violation"),
+    )
 }
 
 #[test]
@@ -70,13 +95,41 @@ fn rbe2_cantilever_is_rigid_and_stiffer_than_rbe3() {
 fn strip(cm: &str) -> (f64, f64, f64) {
     let (l, bw, t, q) = (1.0f64, 0.1f64, 0.02f64, 1e3f64);
     let mut bld = B::new("strip", "");
-    let sh = bld.add("fe_shell", "Strip", 300.0, 100.0, &[("element", ch("Reissner shell (4-node)")), ("size", n(0.05)), ("min_size", n(0.05)), ("t", n(t)), ("E", n(2e11)), ("nu", n(0.0)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let sh = bld.add(
+        "fe_shell",
+        "Strip",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Reissner shell (4-node)")),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("t", n(t)),
+            ("E", n(2e11)),
+            ("nu", n(0.0)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(
         sh,
-        shell(vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0]), all_area("surface")]),
+        shell(
+            vec![union(Shape::Rect { center: [0.5 * l, 0.5 * bw], size: [l, bw], angle: 0.0 })],
+            vec![
+                plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("tip", [l, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                all_area("surface"),
+            ],
+        ),
     );
     let root = bld.fix(sh, "root", 100.0, 100.0);
-    let clamp = bld.add("body", "Clamp", 700.0, 100.0, &[("fixed", b(true)), ("mass_mode", ch("Point mass")), ("mass", n(1.0)), ("pos", v3(l, bw / 2.0, 0.0))]);
+    let clamp = bld.add(
+        "body",
+        "Clamp",
+        700.0,
+        100.0,
+        &[("fixed", b(true)), ("mass_mode", ch("Point mass")), ("mass", n(1.0)), ("pos", v3(l, bw / 2.0, 0.0))],
+    );
     let c = bld.add("fe_rbe2", "RBE2", 500.0, 100.0, &[("cm", Value::Text(cm.into()))]);
     bld.con(c, "nodes", sh, "tip");
     bld.con(c, "ref", clamp, "frame");
@@ -96,10 +149,22 @@ fn rbe2_cm_mask_selects_clamped_or_pinned_edge() {
     // cm = 123456: clamped-clamped
     let (fz, my, _) = strip("123456");
     assert!(rel(fz.abs(), 0.5 * w * l) < 0.01, "cm 123456: reaction force {fz} N vs wL/2 = {} N", 0.5 * w * l);
-    assert!(rel(my.abs(), w * l * l / 12.0) < 0.01, "cm 123456: reaction moment {my} N m vs wL^2/12 = {} N m", w * l * l / 12.0);
+    assert!(
+        rel(my.abs(), w * l * l / 12.0) < 0.01,
+        "cm 123456: reaction moment {my} N m vs wL^2/12 = {} N m",
+        w * l * l / 12.0
+    );
     // cm = 123: translations tied, rotations free: clamped-pinned
     let (fz, my, my_root) = strip("123");
-    assert!(rel(fz.abs(), 3.0 * w * l / 8.0) < 0.01, "cm 123: reaction force {fz} N vs 3wL/8 = {} N", 3.0 * w * l / 8.0);
+    assert!(
+        rel(fz.abs(), 3.0 * w * l / 8.0) < 0.01,
+        "cm 123: reaction force {fz} N vs 3wL/8 = {} N",
+        3.0 * w * l / 8.0
+    );
     assert!(my.abs() < 1e-3 * w * l * l / 12.0, "cm 123: the free rotation transmits a moment {my} N m");
-    assert!(rel(my_root.abs(), w * l * l / 8.0) < 0.01, "cm 123: root moment {my_root} N m vs wL^2/8 = {} N m", w * l * l / 8.0);
+    assert!(
+        rel(my_root.abs(), w * l * l / 8.0) < 0.01,
+        "cm 123: root moment {my_root} N m vs wL^2/8 = {} N m",
+        w * l * l / 8.0
+    );
 }

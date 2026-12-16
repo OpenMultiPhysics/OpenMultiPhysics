@@ -46,15 +46,25 @@ fn hydroelastic_sphere_rests_with_force_equal_to_weight() {
 
         let fz = last(&r, "Contact", "fz");
         assert!(rel(fz, WEIGHT) < 0.01, "{label}: normal force {fz:.4} N vs m g = {WEIGHT:.4} N");
-        assert!(last(&r, "Contact", "fx").abs() < 1e-3 * WEIGHT && last(&r, "Contact", "fy").abs() < 1e-3 * WEIGHT, "{label}: lateral force");
+        assert!(
+            last(&r, "Contact", "fx").abs() < 1e-3 * WEIGHT && last(&r, "Contact", "fy").abs() < 1e-3 * WEIGHT,
+            "{label}: lateral force"
+        );
 
         let delta = last(&r, "Contact", "max_penetration");
         assert!(rel(delta, delta_ref) < 0.015, "{label}: penetration {delta:.6} m vs {delta_ref:.6} m");
         let pk = last(&r, "Contact", "peak_pressure");
-        assert!(rel(pk, eh * delta_ref / D_REF) < 0.015, "{label}: peak pressure {pk:.0} Pa vs E_h delta / d_ref = {:.0} Pa", eh * delta_ref / D_REF);
+        assert!(
+            rel(pk, eh * delta_ref / D_REF) < 0.015,
+            "{label}: peak pressure {pk:.0} Pa vs E_h delta / d_ref = {:.0} Pa",
+            eh * delta_ref / D_REF
+        );
         let area = last(&r, "Contact", "patch_area");
         let area_ref = std::f64::consts::PI * (2.0 * R * delta_ref - delta_ref * delta_ref);
-        assert!(rel(area, area_ref) < 0.03, "{label}: patch area {area:.6e} m^2 vs pi (2 R delta - delta^2) = {area_ref:.6e} m^2");
+        assert!(
+            rel(area, area_ref) < 0.03,
+            "{label}: patch area {area:.6e} m^2 vs pi (2 R delta - delta^2) = {area_ref:.6e} m^2"
+        );
         deltas.push(delta);
     }
     assert_rel_close(deltas[0] / deltas[1], 2.0_f64.sqrt(), 0.02, "delta scales with 1/sqrt(E_h)");

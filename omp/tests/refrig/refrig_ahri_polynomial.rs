@@ -10,10 +10,18 @@
 //! * the capacity scale multiplies both polynomials and negative polynomial values are cut to zero;
 //! * the coefficient text parser: ten numbers separated by commas / spaces, an error otherwise.
 
-use omp::refrig::ahri::{parse_coeffs, poly, Map, DEFAULT_MDOT, DEFAULT_POWER, NC};
+use omp::refrig::ahri::{DEFAULT_MDOT, DEFAULT_POWER, Map, NC, parse_coeffs, poly};
 
 fn hand(c: &[f64; NC], s: f64, d: f64) -> f64 {
-    c[0] + c[1] * s + c[2] * d + c[3] * s.powi(2) + c[4] * s * d + c[5] * d.powi(2) + c[6] * s.powi(3) + c[7] * d * s.powi(2) + c[8] * s * d.powi(2) + c[9] * d.powi(3)
+    c[0] + c[1] * s
+        + c[2] * d
+        + c[3] * s.powi(2)
+        + c[4] * s * d
+        + c[5] * d.powi(2)
+        + c[6] * s.powi(3)
+        + c[7] * d * s.powi(2)
+        + c[8] * s * d.powi(2)
+        + c[9] * d.powi(3)
 }
 
 #[test]
@@ -26,19 +34,39 @@ fn polynomial_and_map_units() {
     // the defaults at the quoted points
     for (s, d, m, p) in [(0.0, 45.0, 5.677e-3, 301.7), (-10.0, 50.0, 3.586e-3, 257.8)] {
         let (a, b) = (poly(&DEFAULT_MDOT, s, d), poly(&DEFAULT_POWER, s, d));
-        assert!((a - m).abs() < 2e-4 * m && (b - p).abs() < 2e-4 * p, "defaults at ({s}, {d}): {a} kg/s and {b} W vs {m} kg/s and {p} W");
+        assert!(
+            (a - m).abs() < 2e-4 * m && (b - p).abs() < 2e-4 * p,
+            "defaults at ({s}, {d}): {a} kg/s and {b} W vs {m} kg/s and {p} W"
+        );
     }
     // imperial units and scale
-    let imp = Map { mdot: c, power: c, imperial: true, n_rated: 3000.0, superheat: 11.1, correct: false, f_corr: 0.75, scale: 1.0 };
+    let imp = Map {
+        mdot: c,
+        power: c,
+        imperial: true,
+        n_rated: 3000.0,
+        superheat: 11.1,
+        correct: false,
+        f_corr: 0.75,
+        scale: 1.0,
+    };
     let (ts, td) = (273.15 + 5.0, 273.15 + 45.0);
     let (m, p) = imp.rated(ts, td);
     let (fs, fd) = (5.0 * 1.8 + 32.0, 45.0 * 1.8 + 32.0);
     let x = hand(&c, fs, fd);
-    assert!((m - x * 0.45359237 / 3600.0).abs() < 1e-12 * x && (p - x).abs() < 1e-9 * x, "imperial: {m} kg/s and {p} W vs {} kg/s and {x} W", x * 0.45359237 / 3600.0);
+    assert!(
+        (m - x * 0.45359237 / 3600.0).abs() < 1e-12 * x && (p - x).abs() < 1e-9 * x,
+        "imperial: {m} kg/s and {p} W vs {} kg/s and {x} W",
+        x * 0.45359237 / 3600.0
+    );
     let si = Map { imperial: false, scale: 2.5, ..imp.clone() };
     let (m2, p2) = si.rated(ts, td);
     let y = hand(&c, 5.0, 45.0);
-    assert!((m2 - 2.5 * y).abs() < 1e-9 * y && (p2 - 2.5 * y).abs() < 1e-9 * y, "scale 2.5 at SI: {m2} / {p2} vs {}", 2.5 * y);
+    assert!(
+        (m2 - 2.5 * y).abs() < 1e-9 * y && (p2 - 2.5 * y).abs() < 1e-9 * y,
+        "scale 2.5 at SI: {m2} / {p2} vs {}",
+        2.5 * y
+    );
     // a negative polynomial value is cut to zero
     let neg = Map { mdot: [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ..si.clone() };
     assert_eq!(neg.rated(ts, td).0, 0.0);

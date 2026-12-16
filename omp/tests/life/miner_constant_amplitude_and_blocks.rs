@@ -8,7 +8,7 @@
 //!   Basquin line (9.054966e6).
 
 use crate::common::*;
-use omp::life::rainflow::{rainflow, Cycle};
+use omp::life::rainflow::{Cycle, rainflow};
 use omp::life::sn::{BelowLimit, SnCurve};
 
 fn curve() -> SnCurve {
@@ -34,7 +34,10 @@ fn block_loading_miner_sum() {
     let c = curve();
     assert!(rel(c.cycles_to_failure(300e6), 100073.08288186052) < 1e-9);
     assert!(rel(c.cycles_to_failure(200e6), 9054966.002453644) < 1e-9);
-    let blocks = [Cycle { range: 600e6, mean: 0.0, count: 1000.0, end: 0 }, Cycle { range: 400e6, mean: 0.0, count: 5000.0, end: 1 }];
+    let blocks = [
+        Cycle { range: 600e6, mean: 0.0, count: 1000.0, end: 0 },
+        Cycle { range: 400e6, mean: 0.0, count: 5000.0, end: 1 },
+    ];
     let d = c.miner(&blocks);
     assert!(rel(d, 0.010544880237632087) < 1e-9, "D = {d}");
 }

@@ -22,10 +22,7 @@ fn ok(l: &Local, tool: &str, args: Value) -> String {
 }
 
 fn extract_asset_id(resp: &str) -> u32 {
-    let after = resp
-        .split("asset_id=")
-        .nth(1)
-        .unwrap_or_else(|| panic!("expected asset_id= in '{resp}'"));
+    let after = resp.split("asset_id=").nth(1).unwrap_or_else(|| panic!("expected asset_id= in '{resp}'"));
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().unwrap_or_else(|_| panic!("bad asset_id in '{resp}'"))
 }
@@ -177,12 +174,7 @@ fn geom_mcp_bind_validation_and_pruning_report() {
         "create_geometry",
         json!({"name": "Plate2D", "dim": "2D", "preset": "Rect", "params": {"size": [0.2, 0.2]}}),
     ));
-    let err_dim = call(
-        &l,
-        "bind_component_geometry",
-        json!({"component": "Solid1", "asset": d2_id}),
-    )
-    .unwrap_err();
+    let err_dim = call(&l, "bind_component_geometry", json!({"component": "Solid1", "asset": d2_id})).unwrap_err();
     assert!(err_dim.contains("2D") && err_dim.contains("incompatible"), "{err_dim}");
 
     // Component kind that does not use geometry must fail
@@ -191,12 +183,7 @@ fn geom_mcp_bind_validation_and_pruning_report() {
         "create_geometry",
         json!({"name": "MultiBox", "dim": "3D", "preset": "Box", "params": {"center": [0, 0, 0], "size": [0.2, 0.2, 0.2]}}),
     ));
-    let err_kind = call(
-        &l,
-        "bind_component_geometry",
-        json!({"component": "Mass1", "asset": d3_id}),
-    )
-    .unwrap_err();
+    let err_kind = call(&l, "bind_component_geometry", json!({"component": "Mass1", "asset": d3_id})).unwrap_err();
     assert!(err_kind.contains("does not support geometry"), "{err_kind}");
 
     // Unknown region must fail
@@ -209,12 +196,9 @@ fn geom_mcp_bind_validation_and_pruning_report() {
             "shape": {"type": "Sphere", "center": [0, 0, 0], "radius": 0.05}
         }),
     );
-    let err_reg = call(
-        &l,
-        "bind_component_geometry",
-        json!({"component": "Solid1", "asset": d3_id, "region": "missing_region"}),
-    )
-    .unwrap_err();
+    let err_reg =
+        call(&l, "bind_component_geometry", json!({"component": "Solid1", "asset": d3_id, "region": "missing_region"}))
+            .unwrap_err();
     assert!(err_reg.contains("missing_region") && err_reg.contains("core"), "{err_reg}");
 
     // Valid bind with interface "left", wire Fix1 -> Solid1.left, then rebind to an asset without "left"
@@ -227,31 +211,13 @@ fn geom_mcp_bind_validation_and_pruning_report() {
             "selector": {"type": "Plane", "point": [-0.1, 0, 0], "normal": [1, 0, 0]}
         }),
     );
-    ok(
-        &l,
-        "bind_component_geometry",
-        json!({"component": "Solid1", "asset": d3_id, "region": "core"}),
-    );
-    ok(
-        &l,
-        "connect",
-        json!({"a": "Fix1", "b": "Solid1", "interface_a": "to", "interface_b": "left"}),
-    );
+    ok(&l, "bind_component_geometry", json!({"component": "Solid1", "asset": d3_id, "region": "core"}));
+    ok(&l, "connect", json!({"a": "Fix1", "b": "Solid1", "interface_a": "to", "interface_b": "left"}));
 
-    let plain_id = extract_asset_id(&ok(
-        &l,
-        "create_geometry",
-        json!({"name": "PlainBox", "dim": "3D", "preset": "Box"}),
-    ));
-    let rebind = ok(
-        &l,
-        "bind_component_geometry",
-        json!({"component": "Solid1", "asset": plain_id}),
-    );
-    assert!(
-        rebind.contains("removed 1 dangling connection"),
-        "expected pruning report on rebind, got: {rebind}"
-    );
+    let plain_id =
+        extract_asset_id(&ok(&l, "create_geometry", json!({"name": "PlainBox", "dim": "3D", "preset": "Box"})));
+    let rebind = ok(&l, "bind_component_geometry", json!({"component": "Solid1", "asset": plain_id}));
+    assert!(rebind.contains("removed 1 dangling connection"), "expected pruning report on rebind, got: {rebind}");
 }
 
 #[test]

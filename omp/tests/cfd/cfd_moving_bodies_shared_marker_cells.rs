@@ -32,7 +32,13 @@ fn five_moving_bodies_sharing_a_marker_keep_their_cells() {
         })
         .collect();
     // (id, x, y, velocity x): marker = id % 4 as OpenMultiPhysics assigns it
-    let bodies = [(1, 400.0, 120.0, -0.1), (5, 412.0, 132.0, -0.1), (2, 300.0, 60.0, -0.08), (3, 100.0, 200.0, 0.05), (4, 250.0, 30.0, -0.1)];
+    let bodies = [
+        (1, 400.0, 120.0, -0.1),
+        (5, 412.0, 132.0, -0.1),
+        (2, 300.0, 60.0, -0.08),
+        (3, 100.0, 200.0, 0.05),
+        (4, 250.0, 30.0, -0.1),
+    ];
     for (id, x, y, u) in bodies {
         h.send(&format!("OBJECT {id} poly {}", id % 4), None).unwrap();
         h.call("POLY 96", Some(&poly), T).unwrap();
@@ -84,8 +90,14 @@ fn five_moving_bodies_sharing_a_marker_keep_their_cells() {
     }
     let b1 = cfd_budget(&mut h);
     let (dm, dp) = (b1[4] - b0[4], (b1[5] - b0[5] + impulse) / impulse.abs());
-    eprintln!("solid cells {lo} … {hi}, at most {off} off the staircase of the five circles, pool mass {dm:+.5}, pool momentum residual {:+.4} %", 100.0 * dp);
-    assert!(off <= 2.0, "solid cells differ by up to {off} from the staircase of the five circles (cells released or lost)");
+    eprintln!(
+        "solid cells {lo} … {hi}, at most {off} off the staircase of the five circles, pool mass {dm:+.5}, pool momentum residual {:+.4} %",
+        100.0 * dp
+    );
+    assert!(
+        off <= 2.0,
+        "solid cells differ by up to {off} from the staircase of the five circles (cells released or lost)"
+    );
     assert!(dm.abs() < 0.02, "pool mass changed by {dm}");
     assert!(dp.abs() < 1e-3, "pool momentum vs force impulse residual {dp}");
 }

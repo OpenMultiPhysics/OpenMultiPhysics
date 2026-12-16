@@ -13,7 +13,13 @@ fn foc_commanded_voltage_matches_machine_equations() {
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
     let w = 1500.0 * std::f64::consts::PI / 30.0;
     let m = b.add("el_pmsm", "Motor", 400.0, 0.0, &[("j", n(1e6)), ("b", n(0.0)), ("w0", n(w))]);
-    let foc = b.add("el_foc", "FOC", 300.0, -100.0, &[("mode", ch("Torque")), ("ref", f(FnSpec::Const { v: 7.0 })), ("alpha_c", n(400.0)), ("i_max", n(12.0))]);
+    let foc = b.add(
+        "el_foc",
+        "FOC",
+        300.0,
+        -100.0,
+        &[("mode", ch("Torque")), ("ref", f(FnSpec::Const { v: 7.0 })), ("alpha_c", n(400.0)), ("i_max", n(12.0))],
+    );
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
@@ -41,5 +47,8 @@ fn foc_commanded_voltage_matches_machine_equations() {
     let (vd_c, vq_c) = (last(&r, "FOC", "vd command"), last(&r, "FOC", "vq command"));
     println!("id {id} iq {iq}: vd {vd_c} vs {vd}, vq {vq_c} vs {vq}");
     assert!(rel(last(&r, "Motor", "electromagnetic torque"), 7.0) < 0.01);
-    assert!((vd_c - vd).abs() < 1.5 && (vq_c - vq).abs() < 1.5, "commanded ({vd_c}, {vq_c}) V vs machine ({vd}, {vq}) V");
+    assert!(
+        (vd_c - vd).abs() < 1.5 && (vq_c - vq).abs() < 1.5,
+        "commanded ({vd_c}, {vq_c}) V vs machine ({vd}, {vq}) V"
+    );
 }

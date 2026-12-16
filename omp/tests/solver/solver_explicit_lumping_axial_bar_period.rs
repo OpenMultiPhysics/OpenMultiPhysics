@@ -27,10 +27,32 @@ const RHO: f64 = 7800.0;
 fn bar_run(n_el: usize, integrator: Integrator, dt: f64) -> CaseResult {
     let h = L / n_el as f64;
     let mut bld = B::new("bar", "");
-    let bar = bld.add("fe_line", "Bar", 300.0, 100.0, &[("element", ch("Euler beam")), ("section", ch("Rectangular")), ("wy", n(0.02)), ("wz", n(0.02)), ("E", n(E)), ("nu", n(0.0)), ("rho", n(RHO)), ("beta", n(0.0)), ("gravity", b(false))]);
+    let bar = bld.add(
+        "fe_line",
+        "Bar",
+        300.0,
+        100.0,
+        &[
+            ("element", ch("Euler beam")),
+            ("section", ch("Rectangular")),
+            ("wy", n(0.02)),
+            ("wz", n(0.02)),
+            ("E", n(E)),
+            ("nu", n(0.0)),
+            ("rho", n(RHO)),
+            ("beta", n(0.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_geom_mesh(bar, line_asset(vec![[0.0; 3], [L, 0.0, 0.0]], vec![], h), ElemShape::Seg2, h, h, 1.3);
     for (name, end, sign) in [("LoadA", "end A", -1.0), ("LoadB", "end B", 1.0)] {
-        let fx = bld.add("force", name, 500.0, 100.0, &[("dir", v3(sign * 1e3, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+        let fx = bld.add(
+            "force",
+            name,
+            500.0,
+            100.0,
+            &[("dir", v3(sign * 1e3, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+        );
         bld.con(fx, "to", bar, end);
     }
     let mut p = bld.p;
@@ -49,7 +71,8 @@ fn bar_run(n_el: usize, integrator: Integrator, dt: f64) -> CaseResult {
 fn peak_period(t: &[f64], y: &[f64], t_guess: f64) -> f64 {
     let n = y.len();
     let mean = y.iter().sum::<f64>() / n as f64;
-    let win: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos()).collect();
+    let win: Vec<f64> =
+        (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos()).collect();
     let power = |f: f64| {
         let (mut c, mut s) = (0.0, 0.0);
         for i in 0..n {
@@ -94,10 +117,17 @@ fn explicit_lumping_axial_bar_period() {
         let x = std::f64::consts::PI / (2.0 * n_el as f64); // k h / 2
         let t_h = t_exact * x / x.sin();
         assert!(t > t_exact, "N = {n_el}: lumped period {t} s must exceed the exact 2L/c = {t_exact} s");
-        assert!(rel(t, t_h) < 5e-4, "N = {n_el}: period {t} s vs lumped-mass dispersion {t_h} s (exact 2L/c = {t_exact} s)");
+        assert!(
+            rel(t, t_h) < 5e-4,
+            "N = {n_el}: period {t} s vs lumped-mass dispersion {t_h} s (exact 2L/c = {t_exact} s)"
+        );
         errs.push(t / t_exact - 1.0);
     }
-    assert!((errs[0] / errs[1] - 4.0).abs() < 0.3, "error ratio N = 10 / N = 20: {} (expected 4 for a second-order scheme)", errs[0] / errs[1]);
+    assert!(
+        (errs[0] / errs[1] - 4.0).abs() < 0.3,
+        "error ratio N = 10 / N = 20: {} (expected 4 for a second-order scheme)",
+        errs[0] / errs[1]
+    );
     let (t, t_exact) = first_period(&bar_run(10, Integrator::EulerSemiImplicit, 2e-6));
     let x = std::f64::consts::PI / 20.0;
     assert!(rel(t, t_exact * x / x.sin()) < 5e-4, "semi-implicit Euler: period {t} s vs {} s", t_exact * x / x.sin());

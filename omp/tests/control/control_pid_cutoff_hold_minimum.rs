@@ -24,7 +24,10 @@ fn spread(x: &[f64]) -> f64 {
 #[test]
 fn hold_minimum_keeps_running_and_overcools_to_the_analytic_temperature() {
     // the default 'Hold minimum': saved models behave as before
-    let res = run(&plant_a(&Cfg { ki: 0.05, cut: false, m_off: 0.0, min_off: 0.0, min_on: 0.0, t0: 305.0, t_end: 3000.0 }), 0);
+    let res = run(
+        &plant_a(&Cfg { ki: 0.05, cut: false, m_off: 0.0, min_off: 0.0, min_on: 0.0, t0: 305.0, t_end: 3000.0 }),
+        0,
+    );
     let t = last(&res, "Mass", "temperature");
     assert!((t - T_INF).abs() < 0.01, "temperature {t} K vs T_inf = {T_INF} K (the set-point is {TSP} K)");
     let u = channel(&res, "FanPID", "output");
@@ -36,5 +39,10 @@ fn hold_minimum_keeps_running_and_overcools_to_the_analytic_temperature() {
     let integ = channel(&res, "FanPID", "integral term");
     let tail: Vec<f64> = res.time.iter().zip(&integ).filter(|(t, _)| **t > 1500.0).map(|(_, x)| *x).collect();
     assert!(spread(&tail) < 1e-9, "integral drifts by {} while the output is at its minimum", spread(&tail));
-    assert!(integ.iter().all(|x| *x >= 0.0 && *x < 20.0), "integral between {} and {}", integ.iter().cloned().fold(f64::INFINITY, f64::min), integ.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    assert!(
+        integ.iter().all(|x| *x >= 0.0 && *x < 20.0),
+        "integral between {} and {}",
+        integ.iter().cloned().fold(f64::INFINITY, f64::min),
+        integ.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    );
 }

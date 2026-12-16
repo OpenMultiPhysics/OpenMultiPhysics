@@ -7,9 +7,21 @@ use crate::common::*;
 fn mosfet_conduction_loss() {
     let mut m = B::new("MOSFET conduction", "");
     let i = m.add("el_isource", "I1", 0.0, 0.0, &[("dc", n(10.0))]);
-    let q = m.add("el_mosfet", "Q1", 150.0, 0.0, &[("preset", ch("Custom")), ("rds_on", n(0.05)), ("thermal", b(false)), ("vf", n(0.9)), ("rd", n(0.02))]);
+    let q = m.add(
+        "el_mosfet",
+        "Q1",
+        150.0,
+        0.0,
+        &[("preset", ch("Custom")), ("rds_on", n(0.05)), ("thermal", b(false)), ("vf", n(0.9)), ("rd", n(0.02))],
+    );
     let vg = m.add("el_vsource", "Vg", 150.0, 150.0, &[("dc", n(10.0))]);
-    let d = m.add("el_diode", "D1", 300.0, 0.0, &[("preset", ch("Custom")), ("vf", n(0.8)), ("rd", n(0.01)), ("thermal", b(false))]);
+    let d = m.add(
+        "el_diode",
+        "D1",
+        300.0,
+        0.0,
+        &[("preset", ch("Custom")), ("vf", n(0.8)), ("rd", n(0.01)), ("thermal", b(false))],
+    );
     let g = m.add("el_ground", "GND", 150.0, 300.0, &[]);
     // source current flows out of p: through the MOSFET (d → s) to ground; a second source through the diode
     let i2 = m.add("el_isource", "I2", 300.0, 150.0, &[("dc", n(10.0))]);

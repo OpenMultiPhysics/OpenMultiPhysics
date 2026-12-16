@@ -19,7 +19,13 @@ fn thermostat_does_not_count_the_initial_temperature_as_a_switching_operation() 
     let h = m.add("el_resistor", "Heater", 300.0, 0.0, &[("r", n(4.8)), ("alpha_r", n(0.0))]);
     let gnd = m.add("el_ground", "GND", 150.0, 120.0, &[]);
     let mass = m.add("th_mass", "Mass", 300.0, 120.0, &[("c", n(c)), ("T0", n(t0))]);
-    let cv = m.add("th_convection", "Loss", 450.0, 120.0, &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))]);
+    let cv = m.add(
+        "th_convection",
+        "Loss",
+        450.0,
+        120.0,
+        &[("h", n(g)), ("area", n(1.0)), ("Tf", f(FnSpec::Const { v: ta }))],
+    );
     m.con(src, "p", ts, "p");
     m.con(ts, "n", h, "p");
     m.con(h, "n", gnd, "p");
@@ -33,7 +39,8 @@ fn thermostat_does_not_count_the_initial_temperature_as_a_switching_operation() 
     p.study.dt = 0.05;
     p.study.out_dt = 0.5;
     let r = run(&p, 0);
-    let (closed, ops) = (channel(&r, "Thermostat", "contacts closed"), channel(&r, "Thermostat", "switching operations"));
+    let (closed, ops) =
+        (channel(&r, "Thermostat", "contacts closed"), channel(&r, "Thermostat", "switching operations"));
     assert_eq!(ops[0], 0.0, "operations at t = 0");
     // the contacts are open from t = 0 (T > T_hi) until the mass has cooled to T_lo
     let k1 = closed.iter().position(|x| *x > 0.5).expect("the contacts never close");
@@ -44,5 +51,9 @@ fn thermostat_does_not_count_the_initial_temperature_as_a_switching_operation() 
     assert!(ops[..k1].iter().all(|x| *x == 0.0), "operations before the first closing: {:?}", &ops[..k1]);
     // from the first closing on, operations = contact changes in the record
     let changes = (k1..closed.len()).filter(|&k| (closed[k] > 0.5) != (closed[k - 1] > 0.5)).count();
-    assert_eq!(*ops.last().unwrap() as usize, changes, "switching operations vs contact changes from the first closing on");
+    assert_eq!(
+        *ops.last().unwrap() as usize,
+        changes,
+        "switching operations vs contact changes from the first closing on"
+    );
 }

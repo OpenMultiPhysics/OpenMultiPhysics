@@ -52,7 +52,11 @@ fn ihx_balances_both_streams_and_follows_the_effectiveness() {
         let t_suction = c("suction temperature");
         let hv_in = fl.sat(pl).hv; // accumulator outlet: saturated vapor at the suction pressure
         let t_cold_in = fl.tsat(pl);
-        assert!(rel(last(&r, "Accumulator", "temperature"), t_cold_in) < 1e-4, "accumulator {} K vs T_sat {t_cold_in} K", last(&r, "Accumulator", "temperature"));
+        assert!(
+            rel(last(&r, "Accumulator", "temperature"), t_cold_in) < 1e-4,
+            "accumulator {} K vs T_sat {t_cold_in} K",
+            last(&r, "Accumulator", "temperature")
+        );
         // first law of the exchanger
         let q_hot = md * (fl.h_pt(ph, t_hot_in) - fl.h_pt(ph, t_hot_out));
         let q_cold = md * (fl.h_pt(pl, t_suction) - hv_in);
@@ -65,7 +69,10 @@ fn ihx_balances_both_streams_and_follows_the_effectiveness() {
         let q_max = md * dh_hot.min(dh_cold);
         assert!(rel(q, eps * q_max) < 5e-3, "ε = {eps}: heat flow {q} W vs ε·Q_max = {} W", eps * q_max);
         // second law
-        assert!(t_hot_out > t_cold_in && t_suction < t_hot_in, "temperatures: hot {t_hot_in} → {t_hot_out} K, cold {t_cold_in} → {t_suction} K");
+        assert!(
+            t_hot_out > t_cold_in && t_suction < t_hot_in,
+            "temperatures: hot {t_hot_in} → {t_hot_out} K, cold {t_cold_in} → {t_suction} K"
+        );
     }
     assert!(cop[0] < cop[1] && cop[1] < cop[2], "COP heating does not rise with ε: {cop:?}");
 }

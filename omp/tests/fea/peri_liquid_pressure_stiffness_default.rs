@@ -16,5 +16,10 @@ fn peri_liquid_pressure_stiffness_default() {
     let compression = g * h / k_def;
     let v_max = (2.0 * g * h).sqrt();
     assert!(compression < 0.01, "default pstiff {k_def}: a 1 m column compresses by {:.1} %", compression * 100.0);
-    assert!(k_def.sqrt() >= 10.0 * v_max, "default pstiff {k_def}: speed of sound {} m/s vs 10·v_max = {}", k_def.sqrt(), 10.0 * v_max);
+    assert!(
+        k_def.sqrt() >= 10.0 * v_max,
+        "default pstiff {k_def}: speed of sound {} m/s vs 10·v_max = {}",
+        k_def.sqrt(),
+        10.0 * v_max
+    );
 }

@@ -4,7 +4,13 @@
 use crate::common::*;
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).unwrap_or_else(|| panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())).2
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .unwrap_or_else(|| {
+            panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())
+        })
+        .2
 }
 
 #[test]

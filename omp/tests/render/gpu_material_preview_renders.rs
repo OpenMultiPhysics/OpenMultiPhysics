@@ -43,7 +43,12 @@ fn material_preview_has_the_requested_size_and_an_emitter_is_brighter() {
     assert_eq!(b.len(), size * size * 4);
     let (pa, pb) = (center_mean(&a, size), center_mean(&b, size));
     let lum = |p: [f64; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-    assert!(lum(pb) > lum(pa) + 50.0, "emitter center luminance {:.1} vs dark sphere {:.1} (levels of 255)", lum(pb), lum(pa));
+    assert!(
+        lum(pb) > lum(pa) + 50.0,
+        "emitter center luminance {:.1} vs dark sphere {:.1} (levels of 255)",
+        lum(pb),
+        lum(pa)
+    );
     assert!(pb[0] > pb[1] + 10.0 && pb[1] > pb[2] + 10.0, "emission color order R > G > B lost: {pb:?}");
     // the same inputs give the same image (fixed seed)
     assert_eq!(material_preview(&plain, None, size as u32, 8).unwrap(), a, "the preview must be deterministic");

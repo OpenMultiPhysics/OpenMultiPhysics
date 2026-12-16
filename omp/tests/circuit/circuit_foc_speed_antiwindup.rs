@@ -13,7 +13,13 @@ fn foc_speed_step_without_windup() {
     let g = b.add("el_ground", "GND", 0.0, 200.0, &[]);
     let m = b.add("el_pmsm", "Motor", 400.0, 0.0, &[("j", n(0.05)), ("b", n(0.0))]);
     let step = FnSpec::Step { t0: 0.01, y0: 0.0, t1: 0.011, y1: 1000.0 };
-    let foc = b.add("el_foc", "FOC", 300.0, -100.0, &[("ref", f(step)), ("alpha_c", n(400.0)), ("alpha_s", n(15.0)), ("j_est", n(0.05)), ("i_max", n(12.0))]);
+    let foc = b.add(
+        "el_foc",
+        "FOC",
+        300.0,
+        -100.0,
+        &[("ref", f(step)), ("alpha_c", n(400.0)), ("alpha_s", n(15.0)), ("j_est", n(0.05)), ("i_max", n(12.0))],
+    );
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");
@@ -33,7 +39,10 @@ fn foc_speed_step_without_windup() {
     let peak = rpm.iter().cloned().fold(f64::MIN, f64::max);
     let t_ref_max = channel(&r, "FOC", "torque reference").iter().cloned().fold(f64::MIN, f64::max);
     let te_max = channel(&r, "Motor", "electromagnetic torque").iter().cloned().fold(f64::MIN, f64::max);
-    println!("peak {peak} rpm, final {} rpm, max torque reference {t_ref_max}, max torque {te_max}", rpm.last().unwrap());
+    println!(
+        "peak {peak} rpm, final {} rpm, max torque reference {t_ref_max}, max torque {te_max}",
+        rpm.last().unwrap()
+    );
     assert!(rel(*rpm.last().unwrap(), 1000.0) < 2e-3);
     // the torque reference stays within what the current limit realizes
     assert!(t_ref_max < 1.03 * te_max, "torque reference {t_ref_max} vs realizable {te_max}");

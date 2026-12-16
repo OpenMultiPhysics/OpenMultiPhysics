@@ -30,13 +30,20 @@ fn heater_step_through_the_fmu_follows_the_exponential_and_a_normal_run() {
         worst = worst.max((rt.get_real(vr_t).unwrap() - thermal_analytic(t, p0, 10.0)).abs());
     }
     assert!((rt.time() - t_end).abs() < 1e-6);
-    assert!(worst < 0.05, "largest deviation from the analytic response {worst} K (first-order scheme, 0.1 s step; exact BE error ~0.029 K)");
+    assert!(
+        worst < 0.05,
+        "largest deviation from the analytic response {worst} K (first-order scheme, 0.1 s step; exact BE error ~0.029 K)"
+    );
 
     // the same model run in the application with the heater at P0 from the start
     let direct = run(&thermal_plant(t_end, 0.1, p0), 0);
     let t_run = last(&direct, "Plant", "temperature");
     let t_fmu = rt.get_real(vr_t).unwrap();
-    assert!((t_run - t_fmu).abs() < 0.03, "FMU {t_fmu} K, run {t_run} K, analytic {}", thermal_analytic(t_end, p0, 10.0));
+    assert!(
+        (t_run - t_fmu).abs() < 0.03,
+        "FMU {t_fmu} K, run {t_run} K, analytic {}",
+        thermal_analytic(t_end, p0, 10.0)
+    );
 }
 
 #[test]

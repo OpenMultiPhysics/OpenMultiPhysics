@@ -17,7 +17,9 @@
 //!   state reached (area under the traction–separation curve minus the recoverable ½ T w), and tends to
 //!   G_c W t = 0.1 J (energy balance), within 1e−6.
 
-use omp::pde::solid::czm::{ArcLengthOptions, BilinearLaw, CohesiveInterface, CzmOptions, run_arc_length, run_displacement_control};
+use omp::pde::solid::czm::{
+    ArcLengthOptions, BilinearLaw, CohesiveInterface, CzmOptions, run_arc_length, run_displacement_control,
+};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{ElemKind, Mesh2d, uniform};
 use omp::pde::solid::solid2d::Solid2d;
@@ -34,7 +36,10 @@ fn solid_czm_arc_length_snapback() {
     let mut mesh = left;
     mesh.append(&right);
     let find = |range: std::ops::Range<usize>, x: f64, y: f64| -> usize {
-        range.clone().find(|&i| (mesh.nodes[i][0] - x).abs() < 1e-12 && (mesh.nodes[i][1] - y).abs() < 1e-12).expect("node")
+        range
+            .clone()
+            .find(|&i| (mesh.nodes[i][0] - x).abs() < 1e-12 && (mesh.nodes[i][1] - y).abs() < 1e-12)
+            .expect("node")
     };
     let ys = uniform(0.0, w, ny);
     let nall = mesh.nodes.len();
@@ -42,7 +47,10 @@ fn solid_czm_arc_length_snapback() {
     let pairs: Vec<(Vec<usize>, Vec<usize>)> = (0..ny)
         .map(|j| {
             let (y1, y0) = (ys[j + 1], ys[j]);
-            (vec![find(0..nleft, 0.5 * l, y1), find(0..nleft, 0.5 * l, y0)], vec![find(nleft..nall, 0.5 * l, y1), find(nleft..nall, 0.5 * l, y0)])
+            (
+                vec![find(0..nleft, 0.5 * l, y1), find(0..nleft, 0.5 * l, y0)],
+                vec![find(nleft..nall, 0.5 * l, y1), find(nleft..nall, 0.5 * l, y0)],
+            )
         })
         .collect();
     let law = BilinearLaw { k, sigma_max: smax, tau_max: smax, g_ic: gc, g_iic: gc, eta_bk: 2.0 };
@@ -51,7 +59,11 @@ fn solid_czm_arc_length_snapback() {
     fixed.push(2 * find(0..nleft, 0.0, 0.0) + 1);
     // consistent nodal weights of a uniform end traction: P = λ, δ = mean end displacement
     let end: Vec<usize> = (0..=ny).map(|j| find(nleft..nall, l, ys[j])).collect();
-    let load: Vec<(usize, f64)> = end.iter().enumerate().map(|(j, &n)| (2 * n, if j == 0 || j == ny { 0.5 / ny as f64 } else { 1.0 / ny as f64 })).collect();
+    let load: Vec<(usize, f64)> = end
+        .iter()
+        .enumerate()
+        .map(|(j, &n)| (2 * n, if j == 0 || j == ny { 0.5 / ny as f64 } else { 1.0 / ny as f64 }))
+        .collect();
     let solid = Solid2d::new(mesh, vec![iso_plane(e, 0.0, PlaneKind::Stress)], t);
 
     let area = w * t;
@@ -67,7 +79,13 @@ fn solid_czm_arc_length_snapback() {
         (0.5 * smax * d0 + 0.5 * (smax + s) * (wc - d0) - 0.5 * s * wc) * area
     };
 
-    let opt = ArcLengthOptions { dlambda0: 50.0, dtau0: 1.0e-3, dtau_max: 4.0e-3, stop_load_ratio: 1.0e-3, ..Default::default() };
+    let opt = ArcLengthOptions {
+        dlambda0: 50.0,
+        dtau0: 1.0e-3,
+        dtau_max: 4.0e-3,
+        stop_load_ratio: 1.0e-3,
+        ..Default::default()
+    };
     let res = run_arc_length(&solid, &iface, &fixed, &load, opt).unwrap();
     let steps = &res.steps;
     let peak = steps.iter().map(|s| s.lambda).fold(0.0f64, f64::max);
@@ -90,7 +108,13 @@ fn solid_czm_arc_length_snapback() {
         gc * area
     );
     for s in steps.iter().step_by(4) {
-        println!("  P = {:8.3} N  δ = {:.5e} m  D = {:.4e} J  {}", s.lambda, s.delta, s.dissipated, if s.dissipation_control { "dissipation" } else { "force" });
+        println!(
+            "  P = {:8.3} N  δ = {:.5e} m  D = {:.4e} J  {}",
+            s.lambda,
+            s.delta,
+            s.dissipated,
+            if s.dissipation_control { "dissipation" } else { "force" }
+        );
     }
     assert!((peak / p_peak - 1.0).abs() < 1e-6, "peak load");
     assert!(path_err < 1e-6, "equilibrium path");
@@ -103,12 +127,27 @@ fn solid_czm_arc_length_snapback() {
     // displacement control cannot follow the snap-back
     let control: Vec<(usize, f64)> = end.iter().map(|&n| (2 * n, 1.0)).collect();
     let targets: Vec<f64> = (1..=60).map(|i| 2.0e-5 * i as f64).collect();
-    match run_displacement_control(&solid, &iface, &fixed, &control, &targets, CzmOptions { max_cuts: 6, ..Default::default() }) {
+    match run_displacement_control(
+        &solid,
+        &iface,
+        &fixed,
+        &control,
+        &targets,
+        CzmOptions { max_cuts: 6, ..Default::default() },
+    ) {
         Err(e) => println!("displacement control: {e}"),
         Ok(st) => {
-            let mid = st.iter().filter(|s| s.force > 0.05 * p_peak && s.force < 0.95 * p_peak && s.delta > delta_peak).count();
+            let mid = st
+                .iter()
+                .filter(|s| s.force > 0.05 * p_peak && s.force < 0.95 * p_peak && s.delta > delta_peak)
+                .count();
             let lastd = st.last().unwrap();
-            println!("displacement control: {} steps, final P = {:.3e} N at δ = {:.3e} m; softening points {mid}", st.len(), lastd.force, lastd.delta);
+            println!(
+                "displacement control: {} steps, final P = {:.3e} N at δ = {:.3e} m; softening points {mid}",
+                st.len(),
+                lastd.force,
+                lastd.delta
+            );
             assert_eq!(mid, 0, "displacement control has no softening states beyond the peak");
         }
     }

@@ -26,17 +26,11 @@ fn mlp_pinn_solves_damped_harmonic_oscillator_ode() {
     let t_end = 2.5_f64;
 
     let n_col = 40;
-    let collocation: Vec<Vec<f64>> = (0..=n_col)
-        .map(|i| vec![t_end * i as f64 / n_col as f64])
-        .collect();
+    let collocation: Vec<Vec<f64>> = (0..=n_col).map(|i| vec![t_end * i as f64 / n_col as f64]).collect();
     let bc_x = vec![vec![0.0]];
     let bc_y = vec![1.0];
     let pde = PdeResidual::DampedOscillator { omega_n, zeta };
-    let cons = ConservationSpec::NeumannBc {
-        points: vec![vec![0.0]],
-        normals: vec![vec![1.0]],
-        targets: vec![0.0],
-    };
+    let cons = ConservationSpec::NeumannBc { points: vec![vec![0.0]], normals: vec![vec![1.0]], targets: vec![0.0] };
     let cfg = PinnConfig {
         hidden: vec![24, 24],
         activation: Activation::Tanh,
@@ -51,26 +45,13 @@ fn mlp_pinn_solves_damped_harmonic_oscillator_ode() {
         residual_scale: None,
     };
 
-    let pinn = MlpPinn::fit(
-        1,
-        &[],
-        &[],
-        &collocation,
-        &bc_x,
-        &bc_y,
-        Some(&pde),
-        Some(&cons),
-        &cfg,
-    )
-    .expect("MlpPinn fit DampedOscillator");
+    let pinn = MlpPinn::fit(1, &[], &[], &collocation, &bc_x, &bc_y, Some(&pde), Some(&cons), &cfg)
+        .expect("MlpPinn fit DampedOscillator");
 
     // Tolerance justification: 2x24 Tanh PINN trained with AdamW + L-BFGS-B on 41 collocation
     // points and soft IC penalties introduces ~O(1e-3 - 1e-2) approximation residual over 0.8 cycles.
     let pde_rmse = pinn.eval_pde_rmse(&collocation, &pde);
-    assert!(
-        pde_rmse < 0.05,
-        "DampedOscillator PDE RMSE = {pde_rmse:.4e}, expected < 0.05"
-    );
+    assert!(pde_rmse < 0.05, "DampedOscillator PDE RMSE = {pde_rmse:.4e}, expected < 0.05");
 
     let damp_root = (1.0 - zeta * zeta).sqrt();
     let omega_d = omega_n * damp_root;
@@ -80,32 +61,22 @@ fn mlp_pinn_solves_damped_harmonic_oscillator_ode() {
     for k in 0..=n_eval {
         let t = t_end * k as f64 / n_eval as f64;
         let u_pred = pinn.predict(&[t]);
-        let u_exact = (-zeta * omega_n * t).exp()
-            * ((omega_d * t).cos() + (zeta / damp_root) * (omega_d * t).sin());
+        let u_exact = (-zeta * omega_n * t).exp() * ((omega_d * t).cos() + (zeta / damp_root) * (omega_d * t).sin());
         err_sq += (u_pred - u_exact).powi(2);
         ref_sq += u_exact.powi(2);
     }
     let rel_l2 = (err_sq / ref_sq).sqrt();
-    assert!(
-        rel_l2 < 0.02,
-        "DampedOscillator relative L2 error = {rel_l2:.4e}, expected < 0.02"
-    );
+    assert!(rel_l2 < 0.02, "DampedOscillator relative L2 error = {rel_l2:.4e}, expected < 0.02");
 }
 
 #[test]
 fn mlp_pinn_solves_mixed_dirichlet_neumann_conduction() {
     let n_col = 24;
-    let collocation: Vec<Vec<f64>> = (0..=n_col)
-        .map(|i| vec![i as f64 / n_col as f64])
-        .collect();
+    let collocation: Vec<Vec<f64>> = (0..=n_col).map(|i| vec![i as f64 / n_col as f64]).collect();
     let bc_x = vec![vec![0.0]];
     let bc_y = vec![0.0];
     let pde = PdeResidual::SteadyHeat1D { q_over_k: 2.0 };
-    let cons = ConservationSpec::NeumannBc {
-        points: vec![vec![1.0]],
-        normals: vec![vec![1.0]],
-        targets: vec![0.0],
-    };
+    let cons = ConservationSpec::NeumannBc { points: vec![vec![1.0]], normals: vec![vec![1.0]], targets: vec![0.0] };
     let cfg = PinnConfig {
         hidden: vec![24, 24],
         activation: Activation::Tanh,
@@ -120,18 +91,8 @@ fn mlp_pinn_solves_mixed_dirichlet_neumann_conduction() {
         residual_scale: None,
     };
 
-    let pinn = MlpPinn::fit(
-        1,
-        &[],
-        &[],
-        &collocation,
-        &bc_x,
-        &bc_y,
-        Some(&pde),
-        Some(&cons),
-        &cfg,
-    )
-    .expect("MlpPinn fit SteadyHeat1D mixed BC");
+    let pinn = MlpPinn::fit(1, &[], &[], &collocation, &bc_x, &bc_y, Some(&pde), Some(&cons), &cfg)
+        .expect("MlpPinn fit SteadyHeat1D mixed BC");
 
     // 21-point uniform grid on [0, 1] compared against exact T(x) = 2x - x^2;
     // tolerance < 0.01 reflects soft penalty + 2x24 Tanh PINN approximation error.
@@ -144,26 +105,16 @@ fn mlp_pinn_solves_mixed_dirichlet_neumann_conduction() {
         sse += (t_pred - t_exact).powi(2);
     }
     let l2_err = (sse / (n_grid + 1) as f64).sqrt();
-    assert!(
-        l2_err < 0.01,
-        "Mixed BC SteadyHeat1D L2 error = {l2_err:.4e}, expected < 0.01"
-    );
+    assert!(l2_err < 0.01, "Mixed BC SteadyHeat1D L2 error = {l2_err:.4e}, expected < 0.01");
 
     // Adiabatic right boundary slope residual |T'(1)| < 0.02 (soft Neumann penalty tolerance).
     let slope_right = pinn.predict_grad(&[1.0])[0];
-    assert!(
-        slope_right.abs() < 0.02,
-        "Mixed BC SteadyHeat1D T'(1) = {slope_right:.4e}, expected |T'(1)| < 0.02"
-    );
+    assert!(slope_right.abs() < 0.02, "Mixed BC SteadyHeat1D T'(1) = {slope_right:.4e}, expected |T'(1)| < 0.02");
 }
 
 #[test]
 fn pinn_demo_models_validate_and_run_cleanly() {
-    let opt_ids = [
-        "pinn_heatsink_thermal_opt",
-        "pinn_muffler_acoustic_opt",
-        "pinn_rlc_filter_opt",
-    ];
+    let opt_ids = ["pinn_heatsink_thermal_opt", "pinn_muffler_acoustic_opt", "pinn_rlc_filter_opt"];
     let mc_id = "pinn_suspension_mc_uq";
 
     for id in opt_ids.iter().copied().chain(std::iter::once(mc_id)) {
@@ -184,35 +135,17 @@ fn pinn_demo_models_validate_and_run_cleanly() {
 
     for id in opt_ids {
         let proj = demo_id(id);
-        let res = run_optimization(&proj, &cancel, None)
-            .unwrap_or_else(|e| panic!("{id}: run_optimization failed: {e}"));
+        let res =
+            run_optimization(&proj, &cancel, None).unwrap_or_else(|e| panic!("{id}: run_optimization failed: {e}"));
 
-        let n_ok = res
-            .candidates
-            .iter()
-            .filter(|c| c.status == EvalStatus::Ok)
-            .count();
-        assert!(
-            n_ok > 0,
-            "{id}: expected > 0 succeeded evaluations, got 0 (total {})",
-            res.candidates.len()
-        );
+        let n_ok = res.candidates.iter().filter(|c| c.status == EvalStatus::Ok).count();
+        assert!(n_ok > 0, "{id}: expected > 0 succeeded evaluations, got 0 (total {})", res.candidates.len());
 
-        let n_feasible = res
-            .candidates
-            .iter()
-            .filter(|c| c.status == EvalStatus::Ok && c.feasible)
-            .count();
-        assert!(
-            n_feasible > 0,
-            "{id}: expected > 0 feasible candidates, got 0"
-        );
+        let n_feasible = res.candidates.iter().filter(|c| c.status == EvalStatus::Ok && c.feasible).count();
+        assert!(n_feasible > 0, "{id}: expected > 0 feasible candidates, got 0");
 
         if id == "pinn_heatsink_thermal_opt" {
-            assert!(
-                !res.pareto_indices.is_empty(),
-                "{id}: expected non-empty Pareto front"
-            );
+            assert!(!res.pareto_indices.is_empty(), "{id}: expected non-empty Pareto front");
             let mut min_area = f64::INFINITY;
             let mut min_temp = f64::INFINITY;
             for &pi in &res.pareto_indices {
@@ -238,15 +171,14 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             } else if id == "pinn_rlc_filter_opt" {
                 // Nominal Butterworth error is 19.3 dB^2; optimized feasible design improves toward 0 dB^2
                 let err = best.objectives[0];
-                assert!(err.is_finite() && (0.0..25.0).contains(&err), "{id}: best Butterworth error = {err:.3} dB² outside [0, 25)");
+                assert!(
+                    err.is_finite() && (0.0..25.0).contains(&err),
+                    "{id}: best Butterworth error = {err:.3} dB² outside [0, 25)"
+                );
             }
         }
 
-        let pinn_diags: Vec<_> = res
-            .surrogate_diag
-            .iter()
-            .filter(|d| d.kind == SurrogateKind::MlpPinn)
-            .collect();
+        let pinn_diags: Vec<_> = res.surrogate_diag.iter().filter(|d| d.kind == SurrogateKind::MlpPinn).collect();
         assert!(
             !pinn_diags.is_empty(),
             "{id}: expected MlpPinn entries in surrogate_diag, got {:?}",
@@ -284,33 +216,14 @@ fn pinn_demo_models_validate_and_run_cleanly() {
     }
 
     let mc_proj = demo_id(mc_id);
-    let mc_res = run_monte_carlo(&mc_proj, &cancel, None)
-        .unwrap_or_else(|e| panic!("{mc_id}: run_monte_carlo failed: {e}"));
+    let mc_res =
+        run_monte_carlo(&mc_proj, &cancel, None).unwrap_or_else(|e| panic!("{mc_id}: run_monte_carlo failed: {e}"));
 
-    assert_eq!(
-        mc_res.samples_x.len(),
-        512,
-        "{mc_id}: expected 512 MC samples, got {}",
-        mc_res.samples_x.len()
-    );
-    assert_eq!(
-        mc_res.output_names.len(),
-        3,
-        "{mc_id}: expected 3 outputs, got {:?}",
-        mc_res.output_names
-    );
-    assert_eq!(
-        mc_res.stats.len(),
-        3,
-        "{mc_id}: expected 3 KpiStats entries, got {}",
-        mc_res.stats.len()
-    );
+    assert_eq!(mc_res.samples_x.len(), 512, "{mc_id}: expected 512 MC samples, got {}", mc_res.samples_x.len());
+    assert_eq!(mc_res.output_names.len(), 3, "{mc_id}: expected 3 outputs, got {:?}", mc_res.output_names);
+    assert_eq!(mc_res.stats.len(), 3, "{mc_id}: expected 3 KpiStats entries, got {}", mc_res.stats.len());
 
-    let mc_pinn_diags: Vec<_> = mc_res
-        .surrogate_diag
-        .iter()
-        .filter(|d| d.kind == SurrogateKind::MlpPinn)
-        .collect();
+    let mc_pinn_diags: Vec<_> = mc_res.surrogate_diag.iter().filter(|d| d.kind == SurrogateKind::MlpPinn).collect();
     assert!(
         !mc_pinn_diags.is_empty(),
         "{mc_id}: expected MlpPinn entries in surrogate_diag, got {:?}",
@@ -332,11 +245,7 @@ fn pinn_demo_models_validate_and_run_cleanly() {
     }
 
     for st in &mc_res.stats {
-        assert_eq!(
-            st.n, 512,
-            "{mc_id}: KpiStats '{}' n = {}, expected 512",
-            st.name, st.n
-        );
+        assert_eq!(st.n, 512, "{mc_id}: KpiStats '{}' n = {}, expected 512", st.name, st.n);
         assert!(
             st.mean.is_finite() && st.std.is_finite() && st.std > 0.0,
             "{mc_id}: KpiStats '{}' invalid moments mean={}, std={}",
@@ -346,11 +255,9 @@ fn pinn_demo_models_validate_and_run_cleanly() {
         );
         // Physical envelopes around the nominal quarter-car response (a_z ≈ 9.1 m/s², z_s ≈ 0.876 m, travel ≈ 0.108 m)
         match st.name.as_str() {
-            "Peak vertical acceleration" => assert!(
-                (6.0..=13.0).contains(&st.mean),
-                "{mc_id}: mean peak accel {} m/s² outside [6, 13]",
-                st.mean
-            ),
+            "Peak vertical acceleration" => {
+                assert!((6.0..=13.0).contains(&st.mean), "{mc_id}: mean peak accel {} m/s² outside [6, 13]", st.mean)
+            }
             "Peak sprung height" => assert!(
                 (0.84..=0.91).contains(&st.mean),
                 "{mc_id}: mean peak sprung height {} m outside [0.84, 0.91]",
@@ -363,11 +270,7 @@ fn pinn_demo_models_validate_and_run_cleanly() {
             ),
             _ => {}
         }
-        assert!(
-            !st.sensitivities.is_empty(),
-            "{mc_id}: KpiStats '{}' has empty Sobol sensitivities",
-            st.name
-        );
+        assert!(!st.sensitivities.is_empty(), "{mc_id}: KpiStats '{}' has empty Sobol sensitivities", st.name);
         for s in &st.sensitivities {
             assert!(
                 s.sobol_first.is_finite() && s.sobol_total.is_finite(),

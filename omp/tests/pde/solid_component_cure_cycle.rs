@@ -17,10 +17,17 @@ fn solid_component_cure_cycle() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_cure_cycle").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |c: &str, name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == c && x.1 == name).unwrap_or_else(|| panic!("metric {c} {name}")).2 };
+    let m = |c: &str, name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == c && x.1 == name).unwrap_or_else(|| panic!("metric {c} {name}")).2
+    };
     let (c, iso) = ("Epoxy resin", "Isothermal check");
     let a = m(c, "final degree of cure");
-    println!("α {a:.5}, gel {} s, vitrification {} s, isothermal deviation {:.1e}", m(c, "gel time (α = α_gel)"), m(c, "vitrification time (Tg = T)"), m(iso, "deviation from the closed form"));
+    println!(
+        "α {a:.5}, gel {} s, vitrification {} s, isothermal deviation {:.1e}",
+        m(c, "gel time (α = α_gel)"),
+        m(c, "vitrification time (Tg = T)"),
+        m(iso, "deviation from the closed form")
+    );
     assert!(m(iso, "deviation from the closed form").abs() < 1e-9);
     assert!(a > 0.99);
     assert!(m(c, "gel time (α = α_gel)") < m(c, "vitrification time (Tg = T)"));

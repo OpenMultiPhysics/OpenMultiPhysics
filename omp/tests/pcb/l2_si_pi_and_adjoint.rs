@@ -11,8 +11,8 @@ use omp::pcb::board::BBox2;
 use omp::pcb::cavity::CavitySpec;
 use omp::pcb::l0::{C0, coupled_line_crosstalk, diff_microstrip_kirschning_jansen};
 use omp::pcb::si_pi::{
-    PdnAcProblem, PdnDecap, ViaPiModel, evaluate_lossy_channel_eye, simulate_branin_tdr,
-    simulate_coupled_branin, solve_pdn_ac_with_adjoint,
+    PdnAcProblem, PdnDecap, ViaPiModel, evaluate_lossy_channel_eye, simulate_branin_tdr, simulate_coupled_branin,
+    solve_pdn_ac_with_adjoint,
 };
 
 #[test]
@@ -24,17 +24,7 @@ fn l2_branin_tdr_reflection_and_delay_match_exact() {
     let tau_exact = len_m * eps_eff.sqrt() / C0; // 1.00069 ns
     let gamma_exact = (r_load - z0) / (r_load + z0); // +1/3
 
-    let tdr = simulate_branin_tdr(
-        z0,
-        len_m,
-        eps_eff,
-        z0,
-        r_load,
-        2.0,
-        50e-12,
-        4.5 * tau_exact,
-        5e-12,
-    );
+    let tdr = simulate_branin_tdr(z0, len_m, eps_eff, z0, r_load, 2.0, 50e-12, 4.5 * tau_exact, 5e-12);
     assert!(
         (tdr.one_way_delay_s - tau_exact).abs() / tau_exact < 1e-6,
         "Branin delay {:.4e} s vs exact {:.4e} s",
@@ -48,17 +38,7 @@ fn l2_branin_tdr_reflection_and_delay_match_exact() {
         gamma_exact
     );
 
-    let tdr_open = simulate_branin_tdr(
-        z0,
-        len_m,
-        eps_eff,
-        z0,
-        1.0e6,
-        2.0,
-        50e-12,
-        4.0 * tau_exact,
-        5e-12,
-    );
+    let tdr_open = simulate_branin_tdr(z0, len_m, eps_eff, z0, 1.0e6, 2.0, 50e-12, 4.0 * tau_exact, 5e-12);
     assert!(
         (tdr_open.reflection_coeff - 1.0).abs() < 0.005,
         "open-circuit Γ = {:.5} vs 1.0",
@@ -111,36 +91,11 @@ fn l2_coupled_branin_crosstalk_and_lossy_channel_eye_passivity() {
         z0_stub_ohm: 50.0,
         eps_eff_stub: 4.2,
     };
-    let via_stub = ViaPiModel {
-        stub_length_m: 3.5e-3,
-        ..via_clean
-    };
-    let eye_clean = evaluate_lossy_channel_eye(
-        2.0,
-        1.5e-4,
-        330e-9,
-        130e-12,
-        0.015,
-        0.10,
-        Some(&via_clean),
-        50.0,
-        0.8,
-        20.0,
-        0.2,
-    );
-    let eye_stub = evaluate_lossy_channel_eye(
-        2.0,
-        1.5e-4,
-        330e-9,
-        130e-12,
-        0.015,
-        0.10,
-        Some(&via_stub),
-        50.0,
-        0.8,
-        20.0,
-        0.2,
-    );
+    let via_stub = ViaPiModel { stub_length_m: 3.5e-3, ..via_clean };
+    let eye_clean =
+        evaluate_lossy_channel_eye(2.0, 1.5e-4, 330e-9, 130e-12, 0.015, 0.10, Some(&via_clean), 50.0, 0.8, 20.0, 0.2);
+    let eye_stub =
+        evaluate_lossy_channel_eye(2.0, 1.5e-4, 330e-9, 130e-12, 0.015, 0.10, Some(&via_stub), 50.0, 0.8, 20.0, 0.2);
     assert!(eye_clean.is_passive && eye_stub.is_passive, "lossy channel + via must be passive");
     assert!(eye_clean.eye_height_v > 0.3 && eye_clean.eye_width_ps > 20.0);
     assert!(
@@ -219,8 +174,7 @@ fn l2_pdn_ac_adjoint_sensitivities_match_central_finite_differences() {
 
         for (fi, &f) in freqs.iter().enumerate() {
             let adj_c = base.points[fi].dz_dc[k];
-            let fd_c = (-cp2.points[fi].z_mag_ohm + 8.0 * cp1.points[fi].z_mag_ohm
-                - 8.0 * cm1.points[fi].z_mag_ohm
+            let fd_c = (-cp2.points[fi].z_mag_ohm + 8.0 * cp1.points[fi].z_mag_ohm - 8.0 * cm1.points[fi].z_mag_ohm
                 + cm2.points[fi].z_mag_ohm)
                 / (12.0 * hc);
             let scale_c = fd_c.abs().max(1.0);
@@ -231,8 +185,7 @@ fn l2_pdn_ac_adjoint_sensitivities_match_central_finite_differences() {
             );
 
             let adj_l = base.points[fi].dz_dl[k];
-            let fd_l = (-lp2.points[fi].z_mag_ohm + 8.0 * lp1.points[fi].z_mag_ohm
-                - 8.0 * lm1.points[fi].z_mag_ohm
+            let fd_l = (-lp2.points[fi].z_mag_ohm + 8.0 * lp1.points[fi].z_mag_ohm - 8.0 * lm1.points[fi].z_mag_ohm
                 + lm2.points[fi].z_mag_ohm)
                 / (12.0 * hl);
             let scale_l = fd_l.abs().max(1.0);

@@ -11,7 +11,20 @@ fn battery_constant_current_discharge() {
     let tau = r1 * c1;
     let cm = 50.0;
     let mut b = B::new("Battery discharge", "");
-    let bat = b.add("el_battery", "Cell", 0.0, 0.0, &[("capacity", n(cap)), ("soc0", n(100.0 * soc0)), ("r0", n(r0)), ("n_rc", ch("1 RC pair")), ("r1", n(r1)), ("c1", n(c1))]);
+    let bat = b.add(
+        "el_battery",
+        "Cell",
+        0.0,
+        0.0,
+        &[
+            ("capacity", n(cap)),
+            ("soc0", n(100.0 * soc0)),
+            ("r0", n(r0)),
+            ("n_rc", ch("1 RC pair")),
+            ("r1", n(r1)),
+            ("c1", n(c1)),
+        ],
+    );
     let load = b.add("el_isource", "Load", 150.0, 0.0, &[("dc", n(i))]);
     let gnd = b.add("el_ground", "GND", 75.0, 120.0, &[]);
     let m = b.add("th_mass", "CellMass", 0.0, 150.0, &[("c", n(cm)), ("T0", n(298.15))]);
@@ -37,7 +50,8 @@ fn battery_constant_current_discharge() {
     }
     // heat: closed form, battery channel and the thermal mass agree
     let t = *res.time.last().unwrap();
-    let qx = i * i * r0 * t + i * i * r1 * (t - 2.0 * tau * (1.0 - (-t / tau).exp()) + 0.5 * tau * (1.0 - (-2.0 * t / tau).exp()));
+    let qx = i * i * r0 * t
+        + i * i * r1 * (t - 2.0 * tau * (1.0 - (-t / tau).exp()) + 0.5 * tau * (1.0 - (-2.0 * t / tau).exp()));
     let qb = last(&res, "Cell", "heat energy");
     assert!(rel(qb, qx) < 1e-3, "heat {qb} vs {qx}");
     let qm = cm * (last(&res, "CellMass", "temperature") - 298.15);

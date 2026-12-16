@@ -39,10 +39,22 @@ fn assembled_vehicle_matches_the_template_vehicle() {
         close_series(&channel(&ra, "Vehicle", name), &channel(&rj, "JSONVehicle", name), scale, 5e-5, what);
     }
     for a in ["Fx", "Fy", "Fz"] {
-        close_series(&channel(&ra, "Mount", &format!("bushing {a} (local)")), &channel(&rj, "Mount", &format!("bushing {a} (local)")), 1000.0 * G, 1e-4, a);
+        close_series(
+            &channel(&ra, "Mount", &format!("bushing {a} (local)")),
+            &channel(&rj, "Mount", &format!("bushing {a} (local)")),
+            1000.0 * G,
+            1e-4,
+            a,
+        );
     }
     // the payload goes with its chassis in both
-    close_series(&channel(&ra, "Payload", "position x"), &channel(&rj, "Payload", "position x"), 10.0, 5e-5, "payload position x");
+    close_series(
+        &channel(&ra, "Payload", "position x"),
+        &channel(&rj, "Payload", "position x"),
+        10.0,
+        5e-5,
+        "payload position x",
+    );
 }
 
 #[test]
@@ -53,7 +65,8 @@ fn vehicle_metrics_follow_the_run_of_the_assembled_vehicle() {
     let r = run(&demo_id("veh_assembled_payload"), 0);
     let (t, v_target, t_from) = (r.time.clone(), 5.0, 0.5);
     let ch = |name: &str| channel(&r, "Vehicle", name);
-    let (speed, vx, px, py, brake) = (ch("speed"), ch("velocity x"), ch("position x"), ch("position y"), ch("braking input"));
+    let (speed, vx, px, py, brake) =
+        (ch("speed"), ch("velocity x"), ch("position x"), ch("position y"), ch("braking input"));
     let n = t.len();
     let from = t.iter().position(|x| *x >= t_from).unwrap();
     let got = |name: &str| metric(&r, "Performance", name);

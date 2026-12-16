@@ -18,7 +18,7 @@
 //!   (`F_x ~ 0.5 * rho0 * u_f^2 * A_front`, scaling monotonically with `g`), and Akinci et al.
 //!   (2012) / Adami et al. (2012) static vs. wired rigid-body FSI consistency.
 //! - 3D gearbox oil-bath churning & splash cooling: exact closed-sump mass conservation
-//!   (`1.24665 kg`, `864` particles), monotonic churning kinetic energy and torque growth with
+//!   (`1.184695 kg`, `796` particles after spur-gear tooth displacement), monotonic churning kinetic energy and torque growth with
 //!   rotor angular speed `omega`, linear Cleary & Monaghan (1999) wall heat transfer scaling
 //!   `Q ∝ Delta T`, and energy-conserving multi-rate SPH–ThermalNet coupling.
 //! - Continuous inflow emitters, open-boundary particle draining, 2D coordinate-plane parity
@@ -39,13 +39,10 @@ use crate::common::*;
 use crate::{assert_all_finite, assert_audit_not_fail, assert_audit_pass, max_abs, set_comp_attr};
 use omp::cfd::viz::LiquidAppearance;
 use omp::model::SteppingMode;
-use omp::render::volume::{
-    LiquidMesh, VolumeGrid, build_2d_liquid_grids, liquid_surface_with, sph_color_field,
-};
+use omp::render::volume::{LiquidMesh, VolumeGrid, build_2d_liquid_grids, liquid_surface_with, sph_color_field};
 use omp::sph::defs::{
-    BODY_DETAIL_LEVELS, BODY_SHAPES, BODY_SOURCES, DETAIL_LEVELS, DIMS, FLUIDS, INLET_OPENINGS,
-    KERNELS, LIQUID_SOURCES, OUTPUT_DETAILS, PLANES, REGION_DETAIL_LEVELS, RHEOLOGIES, SOLVERS,
-    WALL_MODES,
+    BODY_DETAIL_LEVELS, BODY_SHAPES, BODY_SOURCES, DETAIL_LEVELS, DIMS, FLUIDS, INLET_OPENINGS, KERNELS,
+    LIQUID_SOURCES, OUTPUT_DETAILS, PLANES, REGION_DETAIL_LEVELS, RHEOLOGIES, SOLVERS, WALL_MODES,
 };
 
 /// Checks exact Lagrangian mass invariance `|M(t) - M(0)| / M(0) < tol` across all frames and
@@ -55,10 +52,7 @@ fn assert_mass_conserved(label: &str, r: &CaseResult, dom: &str, tol: f64) -> (f
     assert!(!masses.is_empty(), "{label}: empty liquid mass channel on '{dom}'");
     let m0 = masses[0];
     assert!(m0 > 0.0, "{label}: expected positive initial liquid mass, got {m0}");
-    let drift = masses
-        .iter()
-        .map(|&m| (m - m0).abs() / m0.max(1e-12))
-        .fold(0.0_f64, f64::max);
+    let drift = masses.iter().map(|&m| (m - m0).abs() / m0.max(1e-12)).fold(0.0_f64, f64::max);
     assert!(
         drift < tol,
         "{label}: Lagrangian mass drift {drift:.3e} >= {tol:.3e} (M0={m0:.6}, M_end={:.6})",
@@ -75,11 +69,7 @@ fn mesh_signed_volume(mesh: &LiquidMesh) -> f64 {
             let a = mesh.verts[i0 as usize];
             let b = mesh.verts[i1 as usize];
             let c = mesh.verts[i2 as usize];
-            let cross = [
-                b[1] * c[2] - b[2] * c[1],
-                b[2] * c[0] - b[0] * c[2],
-                b[0] * c[1] - b[1] * c[0],
-            ];
+            let cross = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
             (a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2]) / 6.0
         })
         .sum()
@@ -89,14 +79,8 @@ fn mesh_signed_volume(mesh: &LiquidMesh) -> f64 {
 /// 2-manifold) and that all vertices and normals are finite.
 fn assert_closed_2_manifold(label: &str, mesh: &LiquidMesh) {
     assert!(!mesh.verts.is_empty() && !mesh.tris.is_empty(), "{label}: empty liquid mesh");
-    assert!(
-        mesh.verts.iter().all(|v| v.iter().all(|c| c.is_finite())),
-        "{label}: non-finite vertex coordinate"
-    );
-    assert!(
-        mesh.normals.iter().all(|nm| nm.iter().all(|c| c.is_finite())),
-        "{label}: non-finite vertex normal"
-    );
+    assert!(mesh.verts.iter().all(|v| v.iter().all(|c| c.is_finite())), "{label}: non-finite vertex coordinate");
+    assert!(mesh.normals.iter().all(|nm| nm.iter().all(|c| c.is_finite())), "{label}: non-finite vertex normal");
     let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::with_capacity(mesh.tris.len() * 2);
     for &[a, b, c] in &mesh.tris {
         for &(u, v) in &[(a, b), (b, c), (c, a)] {
@@ -149,10 +133,7 @@ fn sph_dam_break_2d_solver_kernel_viscosity_and_cfl_sensitivity() {
         assert_audit_pass(&label, &p, &r);
 
         let (m0, _) = assert_mass_conserved(&label, &r, "Dam tank", 1.0e-10);
-        assert!(
-            rel(m0, m0_water) < 1.0e-5,
-            "{label}: initial liquid mass {m0:.6} kg vs exact {m0_water:.6} kg"
-        );
+        assert!(rel(m0, m0_water) < 1.0e-5, "{label}: initial liquid mass {m0:.6} kg vs exact {m0_water:.6} kg");
         let n_part = channel(&r, "Dam tank", "active particles");
         assert!(
             n_part.iter().all(|&np| (np - 800.0).abs() < 1e-6),
@@ -189,11 +170,7 @@ fn sph_dam_break_2d_solver_kernel_viscosity_and_cfl_sensitivity() {
     // FLUIDS[4] = Honey / Viscous (nu = 5.60e-3 m^2/s).
     let mut ke_by_fluid = Vec::new();
     let mut specific_ke_by_fluid = Vec::new();
-    for &(tag, fluid_preset) in &[
-        ("water", FLUIDS[0]),
-        ("oil", FLUIDS[1]),
-        ("honey", FLUIDS[4]),
-    ] {
+    for &(tag, fluid_preset) in &[("water", FLUIDS[0]), ("oil", FLUIDS[1]), ("honey", FLUIDS[4])] {
         let mut p = demo_id("sph_dam_break_2d");
         p.study.t_end = 0.14;
         set_comp_attr(&mut p, "Dam tank", "fluid", ch(fluid_preset));
@@ -211,8 +188,7 @@ fn sph_dam_break_2d_solver_kernel_viscosity_and_cfl_sensitivity() {
         "sph_dam_break_2d: peak KE must drop monotonically with viscosity (Water/Oil/Honey = {ke_by_fluid:?} J)"
     );
     assert!(
-        specific_ke_by_fluid[0] > specific_ke_by_fluid[1]
-            && specific_ke_by_fluid[1] > specific_ke_by_fluid[2],
+        specific_ke_by_fluid[0] > specific_ke_by_fluid[1] && specific_ke_by_fluid[1] > specific_ke_by_fluid[2],
         "sph_dam_break_2d: specific peak KE (KE/M) must drop monotonically with viscosity (Water/Oil/Honey = {specific_ke_by_fluid:?} J/kg)"
     );
 
@@ -258,10 +234,7 @@ fn sph_dam_break_2d_solver_kernel_viscosity_and_cfl_sensitivity() {
         assert_audit_pass(&label, &p, &r);
         let (m0, _) = assert_mass_conserved(&label, &r, "Dam tank", 1.0e-10);
         // Discrete lattice volume matches exact 0.05 x 0.10 x 0.06 m^3 within 1 particle row (< 5%).
-        assert!(
-            rel(m0, m0_water) < 0.05,
-            "{label}: discretized mass {m0:.6} kg vs continuum {m0_water:.6} kg"
-        );
+        assert!(rel(m0, m0_water) < 0.05, "{label}: discretized mass {m0:.6} kg vs continuum {m0_water:.6} kg");
         let ke_peak = max_abs(&channel(&r, "Dam tank", "kinetic energy"));
         assert!(
             ke_peak > 0.04 && ke_peak <= pe0_bound,
@@ -381,10 +354,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         assert_all_finite(label, &r);
         assert_audit_not_fail(label, &p, &r);
         let (m0, _) = assert_mass_conserved(label, &r, "3D tank", 1.0e-10);
-        assert!(
-            rel(m0, m0_exact) < 1.0e-4,
-            "{label}: mixed-resolution mass {m0:.5} kg vs exact {m0_exact:.5} kg"
-        );
+        assert!(rel(m0, m0_exact) < 1.0e-4, "{label}: mixed-resolution mass {m0:.5} kg vs exact {m0_exact:.5} kg");
         // 20*24*12 = 5760 fine + 10*12*6 = 720 standard = 6480 particles, zero loss during collapse.
         let n_part = channel(&r, "3D tank", "active particles");
         assert!(
@@ -411,9 +381,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         assert_all_finite(&label, &r);
         assert_audit_not_fail(&label, &p, &r);
         ke_by_g.push(max_abs(&channel(&r, "3D tank", "kinetic energy")));
-        let fx_max = channel(&r, "Obstacle FSI", "fluid force x")
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max);
+        let fx_max = channel(&r, "Obstacle FSI", "fluid force x").into_iter().fold(f64::NEG_INFINITY, f64::max);
         fx_by_g.push(fx_max);
     }
     assert!(
@@ -436,9 +404,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         let r = run(&p, 0);
         assert_all_finite("sph_dam_break_3d/wired_loads_off", &r);
         assert_audit_not_fail("sph_dam_break_3d/wired_loads_off", &p, &r);
-        channel(&r, "Obstacle FSI", "fluid force x")
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max)
+        channel(&r, "Obstacle FSI", "fluid force x").into_iter().fold(f64::NEG_INFINITY, f64::max)
     };
     assert!(
         fx_wired_loads_on > 10.0 && fx_wired_loads_off > 10.0,
@@ -466,20 +432,13 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         let r = run(&p, 0);
         assert_all_finite("sph_dam_break_3d/unwired_static", &r);
         assert_audit_not_fail("sph_dam_break_3d/unwired_static", &p, &r);
-        channel(&r, "Obstacle FSI", "fluid force x")
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max)
+        channel(&r, "Obstacle FSI", "fluid force x").into_iter().fold(f64::NEG_INFINITY, f64::max)
     };
     let mut fx_asset_wired = [0.0_f64; 2];
     for (idx, loads_flag) in [true, false].into_iter().enumerate() {
         let mut p = demo_id("sph_dam_break_3d");
         p.study.t_end = 0.35;
-        let asset_id = p.add_geometry(box_asset(
-            "Obstacle FSI box",
-            [0.52, 0.15, 0.05],
-            [0.08, 0.12, 0.10],
-            [0.0; 3],
-        ));
+        let asset_id = p.add_geometry(box_asset("Obstacle FSI box", [0.52, 0.15, 0.05], [0.08, 0.12, 0.10], [0.0; 3]));
         let fsi_id = p.components.iter().find(|c| c.name == "Obstacle FSI").unwrap().id;
         p.bind_geometry(fsi_id, asset_id, None, None);
         set_comp_attr(&mut p, "Obstacle FSI", "source", ch(BODY_SOURCES[1]));
@@ -488,9 +447,8 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         let label = format!("sph_dam_break_3d/wired_asset_loads_{loads_flag}");
         assert_all_finite(&label, &r);
         assert_audit_not_fail(&label, &p, &r);
-        fx_asset_wired[idx] = channel(&r, "Obstacle FSI", "fluid force x")
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max);
+        fx_asset_wired[idx] =
+            channel(&r, "Obstacle FSI", "fluid force x").into_iter().fold(f64::NEG_INFINITY, f64::max);
     }
     assert!(
         fx_unwired_static > 10.0 && fx_asset_wired[0] > 10.0 && fx_asset_wired[1] > 10.0,
@@ -499,8 +457,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
         fx_asset_wired[1]
     );
     assert!(
-        rel(fx_unwired_static, fx_asset_wired[0]) < 0.05
-            && rel(fx_unwired_static, fx_asset_wired[1]) < 0.05,
+        rel(fx_unwired_static, fx_asset_wired[0]) < 0.05 && rel(fx_unwired_static, fx_asset_wired[1]) < 0.05,
         "sph_dam_break_3d: unwired static ({fx_unwired_static:.3} N) vs wired fixed loads=true ({:.3} N) / loads=false ({:.3} N) exceeded 5%",
         fx_asset_wired[0],
         fx_asset_wired[1]
@@ -513,7 +470,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
-    let m0_oil = 835.0 * 812.0 * 0.012_f64.powi(3); // 1.171619 kg (812 oil particles after spur-gear tooth displacement)
+    let m0_oil = 835.0 * (0.22 * 0.10 * 0.07 / 864.0) * 796.0; // 1.184695 kg (796 box-fitted oil particles after spur-gear tooth displacement)
 
     // 3a. Rotor angular velocity sweep (omega = 3.0, 6.0, 12.0 rad/s, t_end = 0.25 s).
     let mut ke_churn_by_w = Vec::new();
@@ -531,15 +488,9 @@ fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
         assert_audit_pass(&label, &p, &r);
 
         let (m0, _) = assert_mass_conserved(&label, &r, "Oil sump", 1.0e-10);
-        assert!(
-            rel(m0, m0_oil) < 1.0e-4,
-            "{label}: oil mass {m0:.6} kg vs exact {m0_oil:.6} kg"
-        );
+        assert!(rel(m0, m0_oil) < 1.0e-4, "{label}: oil mass {m0:.6} kg vs exact {m0_oil:.6} kg");
         let n_part = channel(&r, "Oil sump", "active particles");
-        assert!(
-            n_part.iter().all(|&np| (np - 812.0).abs() < 1e-6),
-            "{label}: oil particle count drifted from 812"
-        );
+        assert!(n_part.iter().all(|&np| (np - 796.0).abs() < 1e-6), "{label}: oil particle count drifted from 796");
 
         // Post-settling mean churning kinetic energy (t >= 0.20 s, after the initial 10 mm gravity bath drop
         // and rebound slosh have subsided and the dipping paddle actively shears the oil sump).
@@ -582,19 +533,13 @@ fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
         let t_end = last(&r, "Heated rotor", "temperature");
         if (t_init - 353.15).abs() < 1e-6 {
             // Isothermal equilibrium: zero temperature difference -> negligible heat transfer.
-            assert!(
-                q_peak < 1.0e-3,
-                "{label}: isothermal heat transfer should vanish, got peak {q_peak:.3e} W"
-            );
+            assert!(q_peak < 1.0e-3, "{label}: isothermal heat transfer should vanish, got peak {q_peak:.3e} W");
             assert!(
                 (t_end - t_init).abs() < 1.0e-4,
                 "{label}: isothermal rotor temperature drifted ({t_init:.4} -> {t_end:.4} K)"
             );
         } else {
-            assert!(
-                t_end < t_init,
-                "{label}: heated rotor must cool monotonically ({t_init:.4} -> {t_end:.4} K)"
-            );
+            assert!(t_end < t_init, "{label}: heated rotor must cool monotonically ({t_init:.4} -> {t_end:.4} K)");
         }
         q_peak_by_t.push(q_peak);
     }
@@ -633,10 +578,7 @@ fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
     }
 
     // 3d. Body surface boundary detail perturbation: Match domain vs Fine (1.5x).
-    for &(tag, b_detail) in &[
-        ("body_match", BODY_DETAIL_LEVELS[0]),
-        ("body_fine_1.5x", BODY_DETAIL_LEVELS[2]),
-    ] {
+    for &(tag, b_detail) in &[("body_match", BODY_DETAIL_LEVELS[0]), ("body_fine_1.5x", BODY_DETAIL_LEVELS[2])] {
         let mut p = demo_id("sph_gearbox_splash_3d");
         p.study.t_end = 0.25;
         set_comp_attr(&mut p, "Paddle FSI & cooling", "detail", ch(b_detail));
@@ -686,11 +628,7 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
             "Probe patch",
             120.0,
             280.0,
-            &[
-                ("source", ch(LIQUID_SOURCES[0])),
-                ("center", v3(0.10, 0.08, 0.0)),
-                ("size", v3(0.08, 0.06, 0.05)),
-            ],
+            &[("source", ch(LIQUID_SOURCES[0])), ("center", v3(0.10, 0.08, 0.0)), ("size", v3(0.08, 0.06, 0.05))],
         );
         let nozzle = bld.add(
             "sph_inlet",
@@ -709,20 +647,8 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
                 ("max_particles", i(5000)),
             ],
         );
-        let sub_probe = bld.add(
-            "sph_probe",
-            "Submerged probe",
-            580.0,
-            280.0,
-            &[("pos", v3(0.10, 0.08, 0.0))],
-        );
-        let jet_probe = bld.add(
-            "sph_probe",
-            "Jet probe",
-            580.0,
-            120.0,
-            &[("pos", v3(0.12, 0.22, 0.0))],
-        );
+        let sub_probe = bld.add("sph_probe", "Submerged probe", 580.0, 280.0, &[("pos", v3(0.10, 0.08, 0.0))]);
+        let jet_probe = bld.add("sph_probe", "Jet probe", 580.0, 120.0, &[("pos", v3(0.12, 0.22, 0.0))]);
         bld.con(pool, "domain", dom, "objects");
         bld.con(nozzle, "domain", dom, "objects");
         bld.con(sub_probe, "domain", dom, "objects");
@@ -746,10 +672,7 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
         assert_audit_pass(&label, &p, &r);
 
         let phi0 = channel(&r, "Submerged probe", "fill fraction φ")[0];
-        assert!(
-            phi0 > 0.8,
-            "{label}: t=0 submerged probe fill fraction must be non-zero (>0.8), got {phi0:.4}"
-        );
+        assert!(phi0 > 0.8, "{label}: t=0 submerged probe fill fraction must be non-zero (>0.8), got {phi0:.4}");
         let masses = channel(&r, "Open domain", "liquid mass");
         let dm = *masses.last().unwrap() - masses[0];
         assert!(dm > 0.1, "{label}: emitter failed to inject mass (dm={dm:.4} kg)");
@@ -791,17 +714,41 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
             jet_spd_peak > 1.0 && jet_spd_peak < 2.5,
             "{label}: jet speed at probe {jet_spd_peak:.3} m/s outside expected [1.0, 2.5] m/s"
         );
-        assert!(
-            jet_p_peak < 5.0e3,
-            "{label}: unphysical free-jet pressure spike {jet_p_peak:.1} Pa"
-        );
+        assert!(jet_p_peak < 5.0e3, "{label}: unphysical free-jet pressure spike {jet_p_peak:.1} Pa");
     }
 
     // 4b. 2D plane parity across x-y (z normal), x-z (y normal), and y-z (x normal) at t_end = 0.10 s.
     let plane_configs: [(&str, &str, [f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3]); 3] = [
-        ("xy", PLANES[0], [0.0, -9.81, 0.0], [0.12, 0.07, 0.0], [0.24, 0.14, 0.06], [0.025, 0.050, 0.0], [0.05, 0.10, 0.06], [0.10, 0.012, 0.0]),
-        ("xz", PLANES[1], [0.0, 0.0, -9.81], [0.12, 0.0, 0.07], [0.24, 0.06, 0.14], [0.025, 0.0, 0.050], [0.05, 0.06, 0.10], [0.10, 0.0, 0.012]),
-        ("yz", PLANES[2], [0.0, 0.0, -9.81], [0.0, 0.12, 0.07], [0.06, 0.24, 0.14], [0.0, 0.025, 0.050], [0.06, 0.05, 0.10], [0.0, 0.10, 0.012]),
+        (
+            "xy",
+            PLANES[0],
+            [0.0, -9.81, 0.0],
+            [0.12, 0.07, 0.0],
+            [0.24, 0.14, 0.06],
+            [0.025, 0.050, 0.0],
+            [0.05, 0.10, 0.06],
+            [0.10, 0.012, 0.0],
+        ),
+        (
+            "xz",
+            PLANES[1],
+            [0.0, 0.0, -9.81],
+            [0.12, 0.0, 0.07],
+            [0.24, 0.06, 0.14],
+            [0.025, 0.0, 0.050],
+            [0.05, 0.06, 0.10],
+            [0.10, 0.0, 0.012],
+        ),
+        (
+            "yz",
+            PLANES[2],
+            [0.0, 0.0, -9.81],
+            [0.0, 0.12, 0.07],
+            [0.06, 0.24, 0.14],
+            [0.0, 0.025, 0.050],
+            [0.06, 0.05, 0.10],
+            [0.0, 0.10, 0.012],
+        ),
     ];
     let mut plane_obs: Vec<(f64, f64, f64)> = Vec::new();
     for &(tag, plane, grav, dom_c, dom_s, liq_c, liq_s, ppos) in &plane_configs {
@@ -836,13 +783,7 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
                 ("size", v3(liq_s[0], liq_s[1], liq_s[2])),
             ],
         );
-        let probe = bld.add(
-            "sph_probe",
-            "Probe",
-            580.0,
-            200.0,
-            &[("pos", v3(ppos[0], ppos[1], ppos[2]))],
-        );
+        let probe = bld.add("sph_probe", "Probe", 580.0, 200.0, &[("pos", v3(ppos[0], ppos[1], ppos[2]))]);
         bld.con(col, "domain", dom, "objects");
         bld.con(probe, "domain", dom, "objects");
         let mut p = bld.p;
@@ -905,19 +846,9 @@ fn sph_inlet_emitter_drain_2d_planes_and_surface_tension_sensitivity() {
             "Patch",
             140.0,
             200.0,
-            &[
-                ("source", ch(LIQUID_SOURCES[0])),
-                ("center", v3(0.08, 0.08, 0.0)),
-                ("size", v3(0.06, 0.06, 0.05)),
-            ],
+            &[("source", ch(LIQUID_SOURCES[0])), ("center", v3(0.08, 0.08, 0.0)), ("size", v3(0.06, 0.06, 0.05))],
         );
-        let center_probe = bld.add(
-            "sph_probe",
-            "Center probe",
-            580.0,
-            200.0,
-            &[("pos", v3(0.08, 0.08, 0.0))],
-        );
+        let center_probe = bld.add("sph_probe", "Center probe", 580.0, 200.0, &[("pos", v3(0.08, 0.08, 0.0))]);
         bld.con(patch, "domain", dom, "objects");
         bld.con(center_probe, "domain", dom, "objects");
         let mut p = bld.p;
@@ -990,34 +921,18 @@ fn sph_light_body_fsi_and_curved_geometry_asset_sensitivity() {
             "Water pool",
             300.0,
             120.0,
-            &[
-                ("source", ch(LIQUID_SOURCES[0])),
-                ("center", v3(0.15, 0.08, 0.0)),
-                ("size", v3(0.30, 0.16, 0.10)),
-            ],
+            &[("source", ch(LIQUID_SOURCES[0])), ("center", v3(0.15, 0.08, 0.0)), ("size", v3(0.30, 0.16, 0.10))],
         );
         let blk = bld.add(
             "body",
             "Float block",
             120.0,
             280.0,
-            &[
-                ("density", n(rho_body)),
-                ("pos", v3(0.15, 0.10, 0.0)),
-                ("fixed", b(false)),
-            ],
+            &[("density", n(rho_body)), ("pos", v3(0.15, 0.10, 0.0)), ("fixed", b(false))],
         );
-        bld.set_geom(
-            blk,
-            box_asset("Float block", [0.0; 3], [0.06, 0.06, 0.10], [0.0; 3]),
-        );
-        let fsi = bld.add(
-            "sph_body",
-            "Float FSI",
-            300.0,
-            280.0,
-            &[("source", ch(BODY_SOURCES[0])), ("loads", b(true))],
-        );
+        bld.set_geom(blk, box_asset("Float block", [0.0; 3], [0.06, 0.06, 0.10], [0.0; 3]));
+        let fsi =
+            bld.add("sph_body", "Float FSI", 300.0, 280.0, &[("source", ch(BODY_SOURCES[0])), ("loads", b(true))]);
         bld.con(water, "domain", dom, "objects");
         bld.con(fsi, "body", blk, "frame");
         bld.con(fsi, "domain", dom, "objects");
@@ -1037,10 +952,7 @@ fn sph_light_body_fsi_and_curved_geometry_asset_sensitivity() {
 
         let y_ch = channel(&r, "Float block", "position y");
         let vy_peak = max_abs(&channel(&r, "Float block", "velocity y"));
-        assert!(
-            vy_peak < 3.0,
-            "{label}: added-mass instability suspected (peak |vy| = {vy_peak:.3} m/s)"
-        );
+        assert!(vy_peak < 3.0, "{label}: added-mass instability suspected (peak |vy| = {vy_peak:.3} m/s)");
         let y_end = *y_ch.last().unwrap();
         if rho_body < 998.2 {
             assert!(
@@ -1085,10 +997,7 @@ fn sph_light_body_fsi_and_curved_geometry_asset_sensitivity() {
                 ("gravity", b(true)),
             ],
         );
-        bld.set_geom(
-            dom,
-            cyl_asset("Cylinder tank", [0.0, 0.0, 0.0], [0.0, 0.0, 0.24], 0.12),
-        );
+        bld.set_geom(dom, cyl_asset("Cylinder tank", [0.0, 0.0, 0.0], [0.0, 0.0, 0.24], 0.12));
         let col = bld.add(
             "sph_liquid",
             "Water column",
@@ -1164,21 +1073,11 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
         for &max_cells in caps {
             let (phi, spd) = sph_color_field(dom, fi, max_cells)
                 .unwrap_or_else(|| panic!("{label}/cap_{max_cells}: sph_color_field returned None"));
-            let mesh = liquid_surface_with(
-                &phi,
-                0.5,
-                500_000,
-                4,
-                Some(&spd),
-                LiquidAppearance::Water,
-            );
+            let mesh = liquid_surface_with(&phi, 0.5, 500_000, 4, Some(&spd), LiquidAppearance::Water);
             let mlabel = format!("{label}/cap_{max_cells}");
             assert_closed_2_manifold(&mlabel, &mesh);
             let vol = mesh_signed_volume(&mesh);
-            assert!(
-                vol > 0.0,
-                "{mlabel}: expected strictly positive signed volume, got {vol:.6}"
-            );
+            assert!(vol > 0.0, "{mlabel}: expected strictly positive signed volume, got {vol:.6}");
             if stride == 1 && max_cells == 72 {
                 vol_stride1_ref = vol;
                 // True column volume is 0.0225 m^3; discrete kernel color field lies within 35%.
@@ -1225,25 +1124,20 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
         let mesh = liquid_surface_with(&phi, 0.5, 500_000, 4, None, LiquidAppearance::Water);
         assert_closed_2_manifold("liquid_viz/thin_baffle", &mesh);
         let vol = mesh_signed_volume(&mesh);
-        assert!(
-            vol > 0.0,
-            "liquid_viz/thin_baffle: expected positive signed volume, got {vol:.6}"
-        );
+        assert!(vol > 0.0, "liquid_viz/thin_baffle: expected positive signed volume, got {vol:.6}");
         // Baffle cell center sits at x_baffle = lo[0] + (11 + 0.5) * h; dry face is x_baffle + 0.5 * h.
         let x_baffle = lo[0] + 11.5 * h;
         let bleed_tris = mesh
             .tris
             .iter()
             .filter(|&&[a, b, c]| {
-                let xc = (mesh.verts[a as usize][0]
-                    + mesh.verts[b as usize][0]
-                    + mesh.verts[c as usize][0])
-                    / 3.0;
+                let xc = (mesh.verts[a as usize][0] + mesh.verts[b as usize][0] + mesh.verts[c as usize][0]) / 3.0;
                 xc > x_baffle + 0.5 * h
             })
             .count();
         assert_eq!(
-            bleed_tris, 0,
+            bleed_tris,
+            0,
             "liquid_viz/thin_baffle: {bleed_tris} triangles bled across 1-voxel baffle onto dry side x > {:.4} m",
             x_baffle + 0.5 * h
         );
@@ -1263,10 +1157,7 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
                 let y = lo[1] + (iy as f64 + 0.5) * h;
                 for ix in 0..n_grid[0] {
                     let x = lo[0] + (ix as f64 + 0.5) * h;
-                    let d = ((x - center[0]).powi(2)
-                        + (y - center[1]).powi(2)
-                        + (z - center[2]).powi(2))
-                    .sqrt();
+                    let d = ((x - center[0]).powi(2) + (y - center[1]).powi(2) + (z - center[2]).powi(2)).sqrt();
                     let idx = ((iz * n_grid[1] + iy) * n_grid[0] + ix) as usize;
                     vals[idx] = (0.5 + (r_drop - d) / h).clamp(0.0, 1.0) as f32;
                 }
@@ -1312,21 +1203,11 @@ fn liquid_surface_reconstruction_stride_cap_baffle_and_2d_export_sensitivity() {
         for res in [0_u32, 48, 96] {
             let (phi, spd) = build_2d_liquid_grids(dom, fi, res)
                 .unwrap_or_else(|| panic!("liquid_viz_2d/res_{res}: build_2d_liquid_grids returned None"));
-            let mesh = liquid_surface_with(
-                &phi,
-                0.5,
-                500_000,
-                4,
-                Some(&spd),
-                LiquidAppearance::Water,
-            );
+            let mesh = liquid_surface_with(&phi, 0.5, 500_000, 4, Some(&spd), LiquidAppearance::Water);
             let label = format!("liquid_viz_2d/res_{res}");
             assert_closed_2_manifold(&label, &mesh);
             let vol = mesh_signed_volume(&mesh);
-            assert!(
-                vol > 0.0,
-                "{label}: expected strictly positive slab signed volume, got {vol:.6}"
-            );
+            assert!(vol > 0.0, "{label}: expected strictly positive slab signed volume, got {vol:.6}");
             vols.push(vol);
         }
         // Particle-splatted 2D slabs (48, 96) should stay consistent with the field-plane slab (0).

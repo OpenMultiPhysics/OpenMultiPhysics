@@ -79,20 +79,10 @@ fn pm_halbach_cylinder_and_3d_sphere() {
             ("pole_pairs", i(1)),
         ],
     );
-    let pr_in = b2.add(
-        "mag_field_probe",
-        "BoreProbe",
-        400.0,
-        120.0,
-        &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("|B|"))],
-    );
-    let pr_out = b2.add(
-        "mag_field_probe",
-        "ExtProbe",
-        400.0,
-        180.0,
-        &[("pos", v3(0.06, 0.0, 0.0)), ("component", ch("|B|"))],
-    );
+    let pr_in =
+        b2.add("mag_field_probe", "BoreProbe", 400.0, 120.0, &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("|B|"))]);
+    let pr_out =
+        b2.add("mag_field_probe", "ExtProbe", 400.0, 180.0, &[("pos", v3(0.06, 0.0, 0.0)), ("component", ch("|B|"))]);
     b2.con(pm2, "domain", dom2, "domain");
     b2.con(pr_in, "domain", dom2, "domain");
     b2.con(pr_out, "domain", dom2, "domain");
@@ -103,10 +93,7 @@ fn pm_halbach_cylinder_and_3d_sphere() {
     let b_bore = last(&res2, "BoreProbe", "|B|");
     let b_ext = last(&res2, "ExtProbe", "|B|");
     let b_halbach_exact = br * (r_o / r_i).ln();
-    assert!(
-        rel(b_bore, b_halbach_exact) < 0.02,
-        "2D Halbach bore |B|={b_bore:.5} T vs exact {b_halbach_exact:.5} T"
-    );
+    assert!(rel(b_bore, b_halbach_exact) < 0.02, "2D Halbach bore |B|={b_bore:.5} T vs exact {b_halbach_exact:.5} T");
     assert!(b_ext < 0.05 * b_bore, "2D Halbach exterior field should cancel: |B_ext|={b_ext:.5} T");
 
     // 2. 3D Uniformly magnetized sphere (R = 0.04 m, Br = 1.2 T, mu_rec = 1.0 -> B_in = 2/3 Br = 0.8 T)
@@ -167,13 +154,8 @@ fn pm_halbach_cylinder_and_3d_sphere() {
             ("dir", v3(0.0, 0.0, 1.0)),
         ],
     );
-    let pr3 = b3.add(
-        "mag_field_probe",
-        "Center3D",
-        400.0,
-        130.0,
-        &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))],
-    );
+    let pr3 =
+        b3.add("mag_field_probe", "Center3D", 400.0, 130.0, &[("pos", v3(0.0, 0.0, 0.0)), ("component", ch("Bz"))]);
     b3.con(pm3, "domain", dom3, "domain");
     b3.con(pr3, "domain", dom3, "domain");
     let mut p3 = b3.p;

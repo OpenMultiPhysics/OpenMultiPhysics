@@ -13,12 +13,19 @@ use std::sync::atomic::AtomicBool;
 
 #[test]
 fn pde_fe_component_heat_transient() {
-    let d = omp::demos::demos().into_iter().find(|d| d.id == "pde_heat_slab_cooling").expect("example pde_heat_slab_cooling");
+    let d = omp::demos::demos()
+        .into_iter()
+        .find(|d| d.id == "pde_heat_slab_cooling")
+        .expect("example pde_heat_slab_cooling");
     let p = (d.build)();
     let r = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
     let ch = |name: &str| -> Vec<f64> {
-        let k = r.channels.iter().position(|c| c.comp == "Bar" && c.name == name).unwrap_or_else(|| panic!("channel {name}"));
+        let k = r
+            .channels
+            .iter()
+            .position(|c| c.comp == "Bar" && c.name == name)
+            .unwrap_or_else(|| panic!("channel {name}"));
         r.data[k].clone()
     };
     let t = &r.time;
@@ -33,7 +40,10 @@ fn pde_fe_component_heat_transient() {
         assert!((v - exact).abs() < 0.02);
     }
     let e = ch("heat content (rel. 0 K)");
-    let flows: Vec<Vec<f64>> = ["heat inflow left", "heat inflow right", "heat inflow bottom", "heat inflow top"].iter().map(|n| ch(n)).collect();
+    let flows: Vec<Vec<f64>> = ["heat inflow left", "heat inflow right", "heat inflow bottom", "heat inflow top"]
+        .iter()
+        .map(|n| ch(n))
+        .collect();
     let total = |i: usize| flows.iter().map(|f| f[i]).sum::<f64>();
     let i5 = t.iter().position(|&x| (x - 5.0).abs() < 1e-6).unwrap();
     let iend = t.len() - 1;

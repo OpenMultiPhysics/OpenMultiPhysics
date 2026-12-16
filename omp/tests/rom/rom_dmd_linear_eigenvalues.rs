@@ -2,7 +2,7 @@
 //! 0.95 e^{±0.3i}, 0.8, 0.5 observed through a fixed 50 × 4 linear lift. DMD of 31 snapshots must return
 //! the four eigenvalues to round-off, the continuous exponents ln(λ)/Δt, and reproduce the sequence.
 
-use omp::rom::linalg::{inverse, DMat};
+use omp::rom::linalg::{DMat, inverse};
 use omp::rom::{Dmd, DmdOptions};
 
 fn system() -> (Vec<Vec<f64>>, f64) {
@@ -34,7 +34,8 @@ fn dmd_recovers_eigenvalues_of_linear_map() {
     let mut got = dmd.eigenvalues();
     got.sort_by(|a, b| (a.re, a.im).partial_cmp(&(b.re, b.im)).unwrap());
     let r = 0.95_f64;
-    let mut want = vec![(0.5, 0.0), (0.8, 0.0), (r * 0.3_f64.cos(), -r * 0.3_f64.sin()), (r * 0.3_f64.cos(), r * 0.3_f64.sin())];
+    let mut want =
+        vec![(0.5, 0.0), (0.8, 0.0), (r * 0.3_f64.cos(), -r * 0.3_f64.sin()), (r * 0.3_f64.cos(), r * 0.3_f64.sin())];
     want.sort_by(|a, b| a.partial_cmp(b).unwrap());
     for (g, w) in got.iter().zip(&want) {
         println!("lambda: DMD {:.12} {:+.12}i, exact {:.12} {:+.12}i", g.re, g.im, w.0, w.1);

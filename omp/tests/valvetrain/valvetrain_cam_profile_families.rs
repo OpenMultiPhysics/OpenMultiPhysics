@@ -5,7 +5,17 @@ use omp::valvetrain::cam::{Family, Lobe, Profile};
 use std::f64::consts::PI;
 
 fn lobe(family: Family) -> Lobe {
-    Lobe { family, lift: 0.008, nose: PI, dur_open: 1.0, dur_close: 1.0, ramp_h: 0.0002, ramp_dur: 0.2, nose_acc: 4.0, n: 1 }
+    Lobe {
+        family,
+        lift: 0.008,
+        nose: PI,
+        dur_open: 1.0,
+        dur_close: 1.0,
+        ramp_h: 0.0002,
+        ramp_dur: 0.2,
+        nose_acc: 4.0,
+        n: 1,
+    }
 }
 
 #[test]
@@ -33,8 +43,16 @@ fn lobe_families_are_closed_symmetric_and_consistent() {
         for phi in [PI - 0.65, PI - 0.4, PI - 0.1, PI + 0.3, PI + 0.55] {
             let fd_v = (p.eval(phi + hstep)[0] - p.eval(phi - hstep)[0]) / (2.0 * hstep);
             let fd_a = (p.eval(phi + hstep)[1] - p.eval(phi - hstep)[1]) / (2.0 * hstep);
-            assert!((fd_v - p.eval(phi)[1]).abs() < 2e-3 * s.v_max, "{family:?}: velocity at {phi}: {} against {fd_v}", p.eval(phi)[1]);
-            assert!((fd_a - p.eval(phi)[2]).abs() < 5e-3 * s.a_max.max(-s.a_min), "{family:?}: acceleration at {phi}: {} against {fd_a}", p.eval(phi)[2]);
+            assert!(
+                (fd_v - p.eval(phi)[1]).abs() < 2e-3 * s.v_max,
+                "{family:?}: velocity at {phi}: {} against {fd_v}",
+                p.eval(phi)[1]
+            );
+            assert!(
+                (fd_a - p.eval(phi)[2]).abs() < 5e-3 * s.a_max.max(-s.a_min),
+                "{family:?}: acceleration at {phi}: {} against {fd_a}",
+                p.eval(phi)[2]
+            );
         }
         // the cam decelerates the follower just before the nose: negative acceleration there
         assert!(p.eval(PI - 0.05)[2] < 0.0, "{family:?}: acceleration at the nose");

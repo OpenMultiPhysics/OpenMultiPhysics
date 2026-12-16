@@ -16,10 +16,15 @@
 use crate::common::*;
 
 fn total_energy(r: &CaseResult) -> Vec<f64> {
-    let parts: Vec<Vec<f64>> = [("Link1", "kinetic energy"), ("Link1", "potential energy (gravity)"), ("Link2", "kinetic energy"), ("Link2", "potential energy (gravity)")]
-        .iter()
-        .map(|(c, n)| channel(r, c, n))
-        .collect();
+    let parts: Vec<Vec<f64>> = [
+        ("Link1", "kinetic energy"),
+        ("Link1", "potential energy (gravity)"),
+        ("Link2", "kinetic energy"),
+        ("Link2", "potential energy (gravity)"),
+    ]
+    .iter()
+    .map(|(c, n)| channel(r, c, n))
+    .collect();
     (0..r.time.len()).map(|i| parts.iter().map(|s| s[i]).sum()).collect()
 }
 
@@ -32,15 +37,26 @@ fn hht_and_newmark_agree_and_do_not_create_energy_on_a_double_pendulum() {
         p.study.t_end = 1.0;
         let r = run(&p, 0);
         let e = total_energy(&r);
-        let ke_max = channel(&r, "Link1", "kinetic energy").iter().zip(channel(&r, "Link2", "kinetic energy")).map(|(a, b)| a + b).fold(0.0_f64, f64::max);
+        let ke_max = channel(&r, "Link1", "kinetic energy")
+            .iter()
+            .zip(channel(&r, "Link2", "kinetic energy"))
+            .map(|(a, b)| a + b)
+            .fold(0.0_f64, f64::max);
         assert!(ke_max > 5.0, "{integrator:?}: the pendulum must swing (max kinetic energy {ke_max:.3} J)");
         let e0 = e[0];
-        assert!(e0.abs() < 1e-9 * ke_max, "{integrator:?}: the pendulum should start at rest at the potential reference, E(0) = {e0:.3e} J");
+        assert!(
+            e0.abs() < 1e-9 * ke_max,
+            "{integrator:?}: the pendulum should start at rest at the potential reference, E(0) = {e0:.3e} J"
+        );
         let gain = e.iter().map(|v| v - e0).fold(f64::MIN, f64::max);
         let loss = e.iter().map(|v| e0 - v).fold(f64::MIN, f64::max);
         assert!(gain < 5e-4 * ke_max, "{integrator:?}: energy gained by {gain:.4e} J (scale {ke_max:.2} J)");
         let loss_bound = if integrator == Integrator::Hht { 5e-4 } else { 1.5e-2 };
-        assert!(loss < loss_bound * ke_max, "{integrator:?}: energy lost {loss:.4e} J, more than {:.1e} of the scale {ke_max:.2} J", loss_bound);
+        assert!(
+            loss < loss_bound * ke_max,
+            "{integrator:?}: energy lost {loss:.4e} J, more than {:.1e} of the scale {ke_max:.2} J",
+            loss_bound
+        );
         elbow.push(channel(&r, "Elbow", "relative rotation z (joint frame)"));
     }
     let range = elbow[0].iter().cloned().fold(f64::MIN, f64::max) - elbow[0].iter().cloned().fold(f64::MAX, f64::min);

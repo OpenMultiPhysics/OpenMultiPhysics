@@ -30,7 +30,12 @@ fn assert_bounded(label: &str, bvh: &omp::render::accel::FlatBvh, leaf_order: &[
                 }
             }
         }
-        assert!((0..3).all(|k| n.bmin[k] <= lo[k] && hi[k] <= n.bmax[k]), "{label}: node {i} {:?}..{:?} does not bound its contents {lo:?}..{hi:?}", n.bmin, n.bmax);
+        assert!(
+            (0..3).all(|k| n.bmin[k] <= lo[k] && hi[k] <= n.bmax[k]),
+            "{label}: node {i} {:?}..{:?} does not bound its contents {lo:?}..{hi:?}",
+            n.bmin,
+            n.bmax
+        );
     }
 }
 
@@ -54,7 +59,12 @@ fn refit_bounds_the_moved_primitives() {
         }
     }
     for k in 0..3 {
-        assert!((bvh.nodes[0].bmin[k] - lo[k]).abs() < 1e-6 && (bvh.nodes[0].bmax[k] - hi[k]).abs() < 1e-6, "root box after translation {:?} {:?} vs the union of the moved spheres {lo:?} {hi:?}", bvh.nodes[0].bmin, bvh.nodes[0].bmax);
+        assert!(
+            (bvh.nodes[0].bmin[k] - lo[k]).abs() < 1e-6 && (bvh.nodes[0].bmax[k] - hi[k]).abs() < 1e-6,
+            "root box after translation {:?} {:?} vs the union of the moved spheres {lo:?} {hi:?}",
+            bvh.nodes[0].bmin,
+            bvh.nodes[0].bmax
+        );
     }
     assert_eq!(bvh.nodes.iter().map(|n| (n.a, n.b)).collect::<Vec<_>>(), topology_a, "refit changed the topology");
     assert_eq!(bvh.order, order, "refit changed the primitive order");

@@ -42,7 +42,22 @@ const XS: [f64; 2] = [0.04, 0.08];
 /// Temperatures at `XS` at `T_END` for element size `h` and step `dt`.
 fn bar_temperatures(h: f64, dt: f64) -> Vec<f64> {
     let mut bld = B::new("semi-infinite bar", "");
-    let bar = bld.add("fe_solid", "Bar", 300.0, 100.0, &[("physics", ch("Thermal (multiphysics)")), ("element", ch("Hexa 8 (corotational)")), ("size", n(h)), ("min_size", n(h)), ("k", n(K)), ("rho", n(RHO)), ("cp", n(CP)), ("T0", n(T0))]);
+    let bar = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Thermal (multiphysics)")),
+            ("element", ch("Hexa 8 (corotational)")),
+            ("size", n(h)),
+            ("min_size", n(h)),
+            ("k", n(K)),
+            ("rho", n(RHO)),
+            ("cp", n(CP)),
+            ("T0", n(T0)),
+        ],
+    );
     let mut areas = vec![plane_area("x0", [0.0; 3], [1.0, 0.0, 0.0])];
     for (j, x) in XS.iter().enumerate() {
         areas.push(near_area(&format!("p{j}"), [*x, 0.0, 0.0]));
@@ -77,7 +92,10 @@ fn thermal_fe_semi_infinite_erf() {
     for j in 0..XS.len() {
         let e = &err[j];
         let (p01, p12) = ((e[0] / e[1]).abs().log2(), (e[1] / e[2]).abs().log2());
-        println!("x = {} m: (T − exact) / (Ts − T0) = {:+.5} / {:+.5} / {:+.5} at h = 20 / 10 / 5 mm, observed order {p01:.2} and {p12:.2}", XS[j], e[0], e[1], e[2]);
+        println!(
+            "x = {} m: (T − exact) / (Ts − T0) = {:+.5} / {:+.5} / {:+.5} at h = 20 / 10 / 5 mm, observed order {p01:.2} and {p12:.2}",
+            XS[j], e[0], e[1], e[2]
+        );
         assert!(e[1].abs() < e[0].abs() && e[2].abs() < e[1].abs(), "x = {}: error not decreasing ({e:?})", XS[j]);
         assert!(p01 >= 1.8 && p12 >= 1.8, "x = {}: observed order {p01:.2} / {p12:.2} below 1.8 (errors {e:?})", XS[j]);
         assert!(e[2].abs() < 2.5e-3, "x = {}: error {:+.5} of the temperature step at the finest mesh", XS[j], e[2]);

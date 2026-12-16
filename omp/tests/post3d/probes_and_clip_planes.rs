@@ -7,9 +7,9 @@
 //! int f dV = int_{z0}^1 (1.5 + 3 z) dz.
 
 use crate::util::*;
+use omp::post3d::TetLocator;
 use omp::post3d::grid::Grid3;
 use omp::post3d::probes::{clip_field, line_integral_exact, plane_samples, plane_section, probe_line, probe_point};
-use omp::post3d::TetLocator;
 
 fn f(p: V3) -> f64 {
     1.0 + 2.0 * p[0] - p[1] + 3.0 * p[2]
@@ -21,7 +21,11 @@ fn probes_are_exact_for_linear_fields() {
     let field = nodal(&m, f);
     let loc = TetLocator::new(&m);
     for i in 0..30 {
-        let p = [0.02 + 0.96 * omp::post3d::unit_hash(1, i, 0), 0.02 + 0.96 * omp::post3d::unit_hash(1, i, 1), 0.02 + 0.96 * omp::post3d::unit_hash(1, i, 2)];
+        let p = [
+            0.02 + 0.96 * omp::post3d::unit_hash(1, i, 0),
+            0.02 + 0.96 * omp::post3d::unit_hash(1, i, 1),
+            0.02 + 0.96 * omp::post3d::unit_hash(1, i, 2),
+        ];
         assert!((probe_point(&loc, &field, p).unwrap() - f(p)).abs() < 1e-12);
     }
     assert!(probe_point(&loc, &field, [1.5, 0.5, 0.5]).is_none());

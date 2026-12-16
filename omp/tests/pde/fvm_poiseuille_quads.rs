@@ -21,10 +21,12 @@ fn run(ny: usize) -> (f64, f64, f64) {
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => PatchBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1] / h;
-                    [6.0 * ub * y * (1.0 - y), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1] / h;
+                        [6.0 * ub * y * (1.0 - y), 0.0, 0.0]
+                    })
+                    .collect(),
                 k: 0.0,
                 omega: 1.0,
                 t: 300.0,
@@ -34,7 +36,8 @@ fn run(ny: usize) -> (f64, f64, f64) {
         })
         .collect();
     let set = Settings { rho: 1.0, mu, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [ub, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 300.0 }).unwrap();
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [ub, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 300.0 }).unwrap();
     let (it, conv) = s.solve_steady(5000, 1e-7, &mut |_, _| true);
     assert!(conv, "not converged after {it} iterations");
     let dpe = 12.0 * mu * ub / (h * h);
@@ -45,7 +48,12 @@ fn run(ny: usize) -> (f64, f64, f64) {
         let ue = 6.0 * ub * (y / h) * (1.0 - y / h);
         emax = emax.max((s.sample(0, [1.5, y, 0.0]) - ue).abs() / (1.5 * ub));
     }
-    println!("ny {ny}: {it} iterations, dp/dx rel error {:.3e}, profile error {:.3e}, mass imbalance {:.1e}", dp / dpe - 1.0, emax, s.max_mass_imbalance());
+    println!(
+        "ny {ny}: {it} iterations, dp/dx rel error {:.3e}, profile error {:.3e}, mass imbalance {:.1e}",
+        dp / dpe - 1.0,
+        emax,
+        s.max_mass_imbalance()
+    );
     (dp / dpe - 1.0, emax, s.max_mass_imbalance())
 }
 

@@ -12,11 +12,20 @@ fn hydro_body_checks() {
     let mut p = demo_id("hydro_sphere_regular_waves");
     let e = errors(&p);
     let na = e.iter().any(|m| m.contains("CH_ENABLE_MODULE_FSI_TDPF=ON"));
-    assert_eq!(na, !omp::chrono::tdpf_available(), "the unavailable-module error must appear exactly without Chrono::FSI-TDPF: {e:?}");
+    assert_eq!(
+        na,
+        !omp::chrono::tdpf_available(),
+        "the unavailable-module error must appear exactly without Chrono::FSI-TDPF: {e:?}"
+    );
     // the data file of the example exists in the Chrono data folder
     assert!(!e.iter().any(|m| m.contains("does not exist")), "{e:?}");
     // a missing data file
-    p.components.iter_mut().find(|c| c.kind == "hydro_body").unwrap().params.insert("h5".into(), Value::Text("no/such/file.h5".into()));
+    p.components
+        .iter_mut()
+        .find(|c| c.kind == "hydro_body")
+        .unwrap()
+        .params
+        .insert("h5".into(), Value::Text("no/such/file.h5".into()));
     assert!(errors(&p).iter().any(|m| m.contains("does not exist")));
     // an unwired body
     let mut q = demo_id("hydro_sphere_regular_waves");

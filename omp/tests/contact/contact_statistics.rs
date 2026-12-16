@@ -11,7 +11,19 @@ fn rest(density: f64) -> Project {
     // Restitution 0.2 gives near-critical Schwager–Pöschel contact damping (ζ ≈ 0.79), well inside the
     // explicit SMC multi-contact stability bound at dt = 1 ms for four simultaneous corner contacts.
     bld.add("floor", "Floor", 0.0, 0.0, &[("friction", n(0.5)), ("restitution", n(0.2))]);
-    let bx = bld.add("body", "Box", 150.0, 0.0, &[("density", n(density)), ("pos", v3(0.0, 0.0, 0.1)), ("collide", b(true)), ("friction", n(0.5)), ("restitution", n(0.2))]);
+    let bx = bld.add(
+        "body",
+        "Box",
+        150.0,
+        0.0,
+        &[
+            ("density", n(density)),
+            ("pos", v3(0.0, 0.0, 0.1)),
+            ("collide", b(true)),
+            ("friction", n(0.5)),
+            ("restitution", n(0.2)),
+        ],
+    );
     bld.set_geom(bx, box_asset("Box", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     bld.add("energy_probe", "Energy", 300.0, 100.0, &[]);
     let mut p = bld.p;
@@ -46,5 +58,9 @@ fn contact_statistics() {
     }
     // Hertz: δ ∝ F^(2/3)
     let ratio = pens[1] / pens[0];
-    assert!(rel(ratio, 2.0f64.powf(2.0 / 3.0)) < 0.03, "penetration ratio {ratio} vs 2^(2/3) = {}", 2.0f64.powf(2.0 / 3.0));
+    assert!(
+        rel(ratio, 2.0f64.powf(2.0 / 3.0)) < 0.03,
+        "penetration ratio {ratio} vs 2^(2/3) = {}",
+        2.0f64.powf(2.0 / 3.0)
+    );
 }

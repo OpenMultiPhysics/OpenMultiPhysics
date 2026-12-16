@@ -15,7 +15,7 @@
 //! the RBF morph (`morph_gradient`).
 
 use omp::pde::fvm::adjoint::{AdjBc, AdjointProblem, Convection, Objective};
-use omp::pde::fvm::mesh::{structured_2d, V3};
+use omp::pde::fvm::mesh::{V3, structured_2d};
 use omp::pde::fvm::morph::{boundary_nodes, morph_gradient, morph_points};
 
 #[test]
@@ -47,10 +47,12 @@ fn fvm_adjoint_fd_check() {
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => AdjBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1];
-                    [6.0 * y * (h - y) / (h * h), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1];
+                        [6.0 * y * (h - y) / (h * h), 0.0, 0.0]
+                    })
+                    .collect(),
             },
             "outlet" => AdjBc::Outlet { p: 0.0 },
             _ => AdjBc::Wall { u: [0.0; 3] },
@@ -62,14 +64,28 @@ fn fvm_adjoint_fd_check() {
         .iter()
         .map(|&i| {
             let x = mesh.points[i];
-            if x[1].abs() < e && (1.0..=2.0).contains(&x[0]) { [0.0, (std::f64::consts::PI * (x[0] - 1.0)).sin().powi(2), 0.0] } else { [0.0; 3] }
+            if x[1].abs() < e && (1.0..=2.0).contains(&x[0]) {
+                [0.0, (std::f64::consts::PI * (x[0] - 1.0)).sin().powi(2), 0.0]
+            } else {
+                [0.0; 3]
+            }
         })
         .collect();
     let radius = 1.5;
     let (moved, _) = morph_points(&mesh, &bn, &disp, radius, None, 0).unwrap();
     let xdot: Vec<V3> = moved.iter().zip(&mesh.points).map(|(a, b)| [a[0] - b[0], a[1] - b[1], 0.0]).collect();
 
-    let mut pr = AdjointProblem::new(mesh.clone(), 1.0, 0.02, None, 1.0, Convection::LinearUpwind, bc, Objective::PressureDrop { inlet: pin, outlet: pout }).unwrap();
+    let mut pr = AdjointProblem::new(
+        mesh.clone(),
+        1.0,
+        0.02,
+        None,
+        1.0,
+        Convection::LinearUpwind,
+        bc,
+        Objective::PressureDrop { inlet: pin, outlet: pout },
+    )
+    .unwrap();
     pr.init_uniform([1.0, 0.0, 0.0]);
     let (it, res) = pr.solve(30, 1e-12, true).unwrap();
     let j0 = pr.objective_value();
@@ -77,7 +93,10 @@ fn fvm_adjoint_fd_check() {
     assert!(res < 1e-11, "primal not converged: {res}");
     // Independent analytic continuum Poiseuille pressure drop: Δp = 12·μ·U·L/H² = 0.72 Pa (within 4 % on 10 cells across H)
     let dp_poiseuille = 12.0 * 0.02 * 1.0 * l / (h * h);
-    assert!((j0 - dp_poiseuille).abs() / dp_poiseuille < 0.04, "J = {j0} Pa vs continuum Poiseuille {dp_poiseuille} Pa");
+    assert!(
+        (j0 - dp_poiseuille).abs() / dp_poiseuille < 0.04,
+        "J = {j0} Pa vs continuum Poiseuille {dp_poiseuille} Pa"
+    );
     // Regression guard (origin: independent dense-Jacobian Python prototype of the 30×10 linear-upwind discretization)
     assert!((j0 - 0.6991194301483539).abs() < 1e-6 * j0, "J = {j0} differs from regression-guard prototype 0.69911943");
     let jc = pr.jacobian_check();
@@ -97,7 +116,9 @@ fn fvm_adjoint_fd_check() {
     // central finite differences (primal re-solved by Newton on the morphed meshes)
     let state0 = pr.state.clone();
     let hh = 1e-4;
-    let shifted = |s: f64| -> Vec<V3> { mesh.points.iter().zip(&xdot).map(|(p, d)| [p[0] + s * d[0], p[1] + s * d[1], 0.0]).collect() };
+    let shifted = |s: f64| -> Vec<V3> {
+        mesh.points.iter().zip(&xdot).map(|(p, d)| [p[0] + s * d[0], p[1] + s * d[1], 0.0]).collect()
+    };
     let jp = pr.objective_at(&shifted(hh), 20, 1e-13).unwrap();
     pr.state = state0.clone();
     let jm = pr.objective_at(&shifted(-hh), 20, 1e-13).unwrap();

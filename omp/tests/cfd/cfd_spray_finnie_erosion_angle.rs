@@ -67,15 +67,38 @@ fn erosion_models_angle_dependence_and_map() {
     for deg in [10.0f64, 30.0, 60.0, 90.0] {
         let a = deg.to_radians();
         // wall z = 0 facing +z, patch ±1 m; the droplet starts 0.05 m above and flies with the given angle to the wall
-        let wall = Wall::new("floor", [0.0; 3], [0.0, 0.0, 1.0], [-1.0, 1.0, -1.0, 1.0], 8, 8, WallResponse::Stick, ErosionModel::Finnie { flow_stress: p, psi, k });
+        let wall = Wall::new(
+            "floor",
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [-1.0, 1.0, -1.0, 1.0],
+            8,
+            8,
+            WallResponse::Stick,
+            ErosionModel::Finnie { flow_stress: p, psi, k },
+        );
         let start = [0.0, 0.0, 0.05];
         let vel = [speed * a.cos(), 0.0, -speed * a.sin()];
-        let cfg = SprayConfig { liquid: liq, gas: Gas::air_300k(), evaporation: Evaporation::Off, drag: false, gravity: [0.0; 3], dt_max: 1e-4, cfl: 10.0, t_end: 0.02, d_min: 0.0 };
+        let cfg = SprayConfig {
+            liquid: liq,
+            gas: Gas::air_300k(),
+            evaporation: Evaporation::Off,
+            drag: false,
+            gravity: [0.0; 3],
+            dt_max: 1e-4,
+            cfl: 10.0,
+            t_end: 0.02,
+            d_min: 0.0,
+        };
         let res = simulate(&field, &cfg, vec![Droplet::new(start, vel, d, 300.0, weight)], vec![wall]);
         assert_eq!(res.impacts, 1, "{deg}°: impacts");
         let w = &res.walls[0];
         let expect = weight * finnie_volume(mass, speed, a, p, psi, k);
-        assert!((w.total_volume() - expect).abs() <= 1e-12 * expect.max(1e-30), "{deg}°: eroded volume {} vs {expect}", w.total_volume());
+        assert!(
+            (w.total_volume() - expect).abs() <= 1e-12 * expect.max(1e-30),
+            "{deg}°: eroded volume {} vs {expect}",
+            w.total_volume()
+        );
         assert_eq!(w.map.volume.iter().filter(|x| **x > 0.0).count(), if expect > 0.0 { 1 } else { 0 });
         assert_eq!(w.map.count.iter().filter(|x| **x > 0.0).count(), 1);
         assert!((w.map.mass.iter().sum::<f64>() - weight * mass).abs() < 1e-12 * weight * mass);
@@ -84,16 +107,65 @@ fn erosion_models_angle_dependence_and_map() {
     // the largest erosion at 10° exceeds that at 60° and 90° (angle dependence through the run)
     let run_at = |deg: f64| {
         let a = deg.to_radians();
-        let wall = Wall::new("floor", [0.0; 3], [0.0, 0.0, 1.0], [-1.0, 1.0, -1.0, 1.0], 4, 4, WallResponse::Stick, ErosionModel::Finnie { flow_stress: p, psi, k });
-        let cfg = SprayConfig { liquid: liq, gas: Gas::air_300k(), evaporation: Evaporation::Off, drag: false, gravity: [0.0; 3], dt_max: 1e-4, cfl: 10.0, t_end: 0.02, d_min: 0.0 };
-        simulate(&field, &cfg, vec![Droplet::new([0.0, 0.0, 0.05], [speed * a.cos(), 0.0, -speed * a.sin()], d, 300.0, weight)], vec![wall]).walls[0].total_volume()
+        let wall = Wall::new(
+            "floor",
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [-1.0, 1.0, -1.0, 1.0],
+            4,
+            4,
+            WallResponse::Stick,
+            ErosionModel::Finnie { flow_stress: p, psi, k },
+        );
+        let cfg = SprayConfig {
+            liquid: liq,
+            gas: Gas::air_300k(),
+            evaporation: Evaporation::Off,
+            drag: false,
+            gravity: [0.0; 3],
+            dt_max: 1e-4,
+            cfl: 10.0,
+            t_end: 0.02,
+            d_min: 0.0,
+        };
+        simulate(
+            &field,
+            &cfg,
+            vec![Droplet::new([0.0, 0.0, 0.05], [speed * a.cos(), 0.0, -speed * a.sin()], d, 300.0, weight)],
+            vec![wall],
+        )
+        .walls[0]
+            .total_volume()
     };
-    assert!(run_at(17.0) > run_at(60.0) && run_at(60.0) > run_at(89.0) && run_at(89.0) < 1e-3 * run_at(17.0), "angle ordering");
+    assert!(
+        run_at(17.0) > run_at(60.0) && run_at(60.0) > run_at(89.0) && run_at(89.0) < 1e-3 * run_at(17.0),
+        "angle ordering"
+    );
 
     // reflecting wall
-    let wall = Wall::new("floor", [0.0; 3], [0.0, 0.0, 1.0], [-1.0, 1.0, -1.0, 1.0], 2, 2, WallResponse::Reflect { e_n: 0.5, e_t: 0.8 }, ErosionModel::None);
-    let cfg = SprayConfig { liquid: liq, gas: Gas::air_300k(), evaporation: Evaporation::Off, drag: false, gravity: [0.0; 3], dt_max: 1e-4, cfl: 10.0, t_end: 0.003, d_min: 0.0 };
-    let res = simulate(&field, &cfg, vec![Droplet::new([0.0, 0.0, 0.05], [10.0, 0.0, -20.0], d, 300.0, 1.0)], vec![wall]);
+    let wall = Wall::new(
+        "floor",
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        [-1.0, 1.0, -1.0, 1.0],
+        2,
+        2,
+        WallResponse::Reflect { e_n: 0.5, e_t: 0.8 },
+        ErosionModel::None,
+    );
+    let cfg = SprayConfig {
+        liquid: liq,
+        gas: Gas::air_300k(),
+        evaporation: Evaporation::Off,
+        drag: false,
+        gravity: [0.0; 3],
+        dt_max: 1e-4,
+        cfl: 10.0,
+        t_end: 0.003,
+        d_min: 0.0,
+    };
+    let res =
+        simulate(&field, &cfg, vec![Droplet::new([0.0, 0.0, 0.05], [10.0, 0.0, -20.0], d, 300.0, 1.0)], vec![wall]);
     let dr = &res.droplets[0];
     assert_eq!(res.impacts, 1);
     assert!((dr.v[0] - 8.0).abs() < 1e-9 && (dr.v[2] - 10.0).abs() < 1e-9, "rebound velocity {:?}", dr.v);

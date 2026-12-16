@@ -23,12 +23,21 @@ fn texts(p: &Project) -> Vec<String> {
 /// Fails unless the check of `p` has an issue (an error when `error`, else a warning) containing `needle`.
 fn expect(what: &str, p: &Project, error: bool, needle: &str) {
     let issues = validate(p);
-    assert!(issues.iter().any(|i| i.error == error && i.msg.contains(needle)), "{what}: expected {} containing '{needle}', got {:#?}", if error { "an error" } else { "a warning" }, texts(p));
+    assert!(
+        issues.iter().any(|i| i.error == error && i.msg.contains(needle)),
+        "{what}: expected {} containing '{needle}', got {:#?}",
+        if error { "an error" } else { "a warning" },
+        texts(p)
+    );
 }
 
 /// Fails if the check of `p` has any issue (error or warning) containing `needle`.
 fn expect_none(what: &str, p: &Project, needle: &str) {
-    assert!(!validate(p).iter().any(|i| i.msg.contains(needle)), "{what}: unexpected issue containing '{needle}', got {:#?}", texts(p));
+    assert!(
+        !validate(p).iter().any(|i| i.msg.contains(needle)),
+        "{what}: unexpected issue containing '{needle}', got {:#?}",
+        texts(p)
+    );
 }
 
 /// A fluid domain with a point probe wired to it (so that the domain is not empty), in a Transient study.
@@ -60,12 +69,42 @@ fn domain_runs_in_transient_studies_only() {
 #[test]
 fn free_surface_excludes_temperature_species_and_strong_coupling() {
     let vof = ("free_surface", Value::Bool(true));
-    expect("VOF with heat transfer", &domain_p(&[vof.clone(), ("thermal", Value::Bool(true))]), true, "cannot be combined with 'Heat transfer and buoyancy'");
-    expect("VOF with a passive temperature", &domain_p(&[vof.clone(), ("passive_t", Value::Bool(true))]), true, "cannot be combined with 'Passive temperature field'");
-    expect("VOF with species", &domain_p(&[vof.clone(), ("species", txt("N2"))]), true, "cannot be combined with 'Transported species'");
-    expect("VOF with strong coupling", &domain_p(&[vof.clone(), ("fsi_iter", i(4))]), true, "cannot be combined with strong fluid–structure coupling");
-    expect("VOF with detailed coupling for every object", &domain_p(&[vof.clone(), ("fsi", ch(FSI_MODES[2]))]), true, "cannot be combined with 'Detailed for every object'");
-    expect("VOF with an impossible contact angle", &domain_p(&[vof.clone(), ("contact_angle", n(200.0))]), true, "contact angle");
+    expect(
+        "VOF with heat transfer",
+        &domain_p(&[vof.clone(), ("thermal", Value::Bool(true))]),
+        true,
+        "cannot be combined with 'Heat transfer and buoyancy'",
+    );
+    expect(
+        "VOF with a passive temperature",
+        &domain_p(&[vof.clone(), ("passive_t", Value::Bool(true))]),
+        true,
+        "cannot be combined with 'Passive temperature field'",
+    );
+    expect(
+        "VOF with species",
+        &domain_p(&[vof.clone(), ("species", txt("N2"))]),
+        true,
+        "cannot be combined with 'Transported species'",
+    );
+    expect(
+        "VOF with strong coupling",
+        &domain_p(&[vof.clone(), ("fsi_iter", i(4))]),
+        true,
+        "cannot be combined with strong fluid–structure coupling",
+    );
+    expect(
+        "VOF with detailed coupling for every object",
+        &domain_p(&[vof.clone(), ("fsi", ch(FSI_MODES[2]))]),
+        true,
+        "cannot be combined with 'Detailed for every object'",
+    );
+    expect(
+        "VOF with an impossible contact angle",
+        &domain_p(&[vof.clone(), ("contact_angle", n(200.0))]),
+        true,
+        "contact angle",
+    );
     // the same domain without the features that clash is accepted
     let ok = domain_p(&[vof]);
     expect_none("plain VOF domain", &ok, "cannot be combined");
@@ -77,7 +116,8 @@ fn free_surface_excludes_temperature_species_and_strong_coupling() {
 #[test]
 fn free_stream_against_no_slip_faces_and_lattice_mach_number() {
     // flow along x through x faces that are no-slip walls: the free stream cannot enter
-    let walls = domain_p(&[("u_inf", f(FnSpec::Const { v: 1.0 })), ("dir", v3(1.0, 0.0, 0.0)), ("bc_x", ch("No-slip walls"))]);
+    let walls =
+        domain_p(&[("u_inf", f(FnSpec::Const { v: 1.0 })), ("dir", v3(1.0, 0.0, 0.0)), ("bc_x", ch("No-slip walls"))]);
     expect("free stream into a wall", &walls, false, "the x faces are no-slip walls");
     let open = domain_p(&[("u_inf", f(FnSpec::Const { v: 1.0 })), ("dir", v3(1.0, 0.0, 0.0))]);
     expect_none("free stream through far-field faces", &open, "no-slip walls: the flow cannot enter");
@@ -96,7 +136,10 @@ fn objects_must_be_wired_to_a_domain() {
     b.add("cfd_rotor", "Loose rotor", 0.0, 200.0, &[]);
     b.p.study.kind = StudyKind::Transient;
     let issues = validate(&b.p);
-    let n_loose = issues.iter().filter(|i| i.error && i.msg.contains("wire its domain interface to the objects interface")).count();
+    let n_loose = issues
+        .iter()
+        .filter(|i| i.error && i.msg.contains("wire its domain interface to the objects interface"))
+        .count();
     assert_eq!(n_loose, 2, "one error for the body and one for the rotor: {:#?}", texts(&b.p));
     // a domain without objects says so
     let mut e = B::new("empty domain", "");
@@ -120,8 +163,17 @@ fn body_heat_rules() {
         b.p
     };
     // resolved heat needs the temperature field of the lattice
-    expect("resolved heat without a temperature field", &body(&[], HEAT_MODES[2], false, &[]), true, "resolved heat transfer needs 'Heat transfer and buoyancy' on");
-    expect_none("resolved heat with a temperature field", &body(&[("thermal", Value::Bool(true))], HEAT_MODES[2], false, &[]), "resolved heat transfer needs 'Heat transfer and buoyancy'");
+    expect(
+        "resolved heat without a temperature field",
+        &body(&[], HEAT_MODES[2], false, &[]),
+        true,
+        "resolved heat transfer needs 'Heat transfer and buoyancy' on",
+    );
+    expect_none(
+        "resolved heat with a temperature field",
+        &body(&[("thermal", Value::Bool(true))], HEAT_MODES[2], false, &[]),
+        "resolved heat transfer needs 'Heat transfer and buoyancy'",
+    );
     // and the voxelized wall of the simplified coupling
     expect(
         "resolved heat with the detailed coupling",
@@ -130,11 +182,29 @@ fn body_heat_rules() {
         "resolved heat transfer needs the simplified coupling",
     );
     // a heat interface on an adiabatic body is ignored: the model check says so
-    expect("heat interface wired to an adiabatic body", &body(&[("thermal", Value::Bool(true))], HEAT_MODES[0], true, &[]), false, "the heat interface is wired but heat transfer is 'Adiabatic'");
-    expect_none("heat interface wired to a correlation body", &body(&[("thermal", Value::Bool(true))], HEAT_MODES[1], true, &[]), "the heat interface is wired but heat transfer is 'Adiabatic'");
+    expect(
+        "heat interface wired to an adiabatic body",
+        &body(&[("thermal", Value::Bool(true))], HEAT_MODES[0], true, &[]),
+        false,
+        "the heat interface is wired but heat transfer is 'Adiabatic'",
+    );
+    expect_none(
+        "heat interface wired to a correlation body",
+        &body(&[("thermal", Value::Bool(true))], HEAT_MODES[1], true, &[]),
+        "the heat interface is wired but heat transfer is 'Adiabatic'",
+    );
     // a correlation body in a fluid without a temperature field: the heat leaves with the free stream at T0
-    expect("correlation heat in a fluid without a temperature field", &body(&[], HEAT_MODES[1], true, &[]), false, "its fluid has no temperature field");
-    expect_none("correlation heat with a passive temperature", &body(&[("passive_t", Value::Bool(true))], HEAT_MODES[1], true, &[]), "its fluid has no temperature field");
+    expect(
+        "correlation heat in a fluid without a temperature field",
+        &body(&[], HEAT_MODES[1], true, &[]),
+        false,
+        "its fluid has no temperature field",
+    );
+    expect_none(
+        "correlation heat with a passive temperature",
+        &body(&[("passive_t", Value::Bool(true))], HEAT_MODES[1], true, &[]),
+        "its fluid has no temperature field",
+    );
 }
 
 #[test]
@@ -151,7 +221,18 @@ fn far_field_surface_rotor_and_wave_maker_need_their_lattice() {
     expect("FW-H surface of zero radius", &b.p, true, "the FW-H surface radius must be positive");
     // an observer inside the integration surface
     let (mut b, d) = domain(&[]);
-    let fwh = b.add("cfd_probe", "FW-H", 100.0, 300.0, &[("mode", ch(PROBE_MODES[1])), ("fwh_radius", n(0.1)), ("fwh_observers", txt("0.05, 0, 0"))]);
+    let fwh = b.add(
+        "cfd_probe",
+        "FW-H",
+        100.0,
+        300.0,
+        &[
+            ("pos", Value::Vec3([0.0, 0.0, 0.0])),
+            ("mode", ch(PROBE_MODES[1])),
+            ("fwh_radius", n(0.1)),
+            ("fwh_observers", txt("0.05, 0, 0")),
+        ],
+    );
     b.con(fwh, "domain", d, "objects");
     expect("FW-H observer inside the surface", &b.p, true, "lies inside the surface");
     // a rotor needs a 3D lattice
@@ -171,7 +252,8 @@ fn far_field_surface_rotor_and_wave_maker_need_their_lattice() {
     expect("liquid region without a free surface", &b.p, true, "does not have 'Free surface (VOF)' switched on");
     // the VOF wall-pressure loads need the free surface, an FE solid and a 3D lattice
     let (mut b, d) = domain(&[("dim", ch(D2))]);
-    let body = b.add("cfd_body", "Wall", 100.0, 300.0, &[("source", ch(BODY_SOURCES[0])), ("vof_loads", Value::Bool(true))]);
+    let body =
+        b.add("cfd_body", "Wall", 100.0, 300.0, &[("source", ch(BODY_SOURCES[0])), ("vof_loads", Value::Bool(true))]);
     b.con(body, "domain", d, "objects");
     expect("VOF loads without a free surface", &b.p, true, "needs 'Free surface (VOF)' on");
     expect("VOF loads without an FE solid", &b.p, true, "needs an FE solid wired to the 'body' interface");
@@ -185,8 +267,18 @@ fn strong_coupling_refuses_unsupported_features() {
         params.extend(extra.iter().cloned());
         domain_p(&params)
     };
-    expect("strong coupling with species", &strong(&[("species", txt("N2"))]), true, "does not support transported species");
-    expect("strong coupling with a passive temperature", &strong(&[("passive_t", Value::Bool(true))]), true, "does not support transported species, a passive temperature or reactions");
+    expect(
+        "strong coupling with species",
+        &strong(&[("species", txt("N2"))]),
+        true,
+        "does not support transported species",
+    );
+    expect(
+        "strong coupling with a passive temperature",
+        &strong(&[("passive_t", Value::Bool(true))]),
+        true,
+        "does not support transported species, a passive temperature or reactions",
+    );
     expect_none("strong coupling of a plain domain", &strong(&[]), "does not support transported species");
     // heat transfer of a body
     let (mut b, d) = domain(&[("fsi_iter", i(4)), ("thermal", Value::Bool(true))]);

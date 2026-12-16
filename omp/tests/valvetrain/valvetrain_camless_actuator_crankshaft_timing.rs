@@ -33,19 +33,45 @@ fn shaft_timed_actuator_follows_the_crank_angle_like_the_speed_function() {
         let t_on = 20.0 / (6.0 * rpm);
         let t_off = 400.0 / (6.0 * rpm);
         for k in 0..la.len() {
-            assert!(rel(ang[k], w * r.time[k]) < 1e-3 || (ang[k] - w * r.time[k]).abs() < 1e-3, "{rpm} rpm, t = {}: shaft angle {} rad vs ω t = {}", r.time[k], ang[k], w * r.time[k]);
+            assert!(
+                rel(ang[k], w * r.time[k]) < 1e-3 || (ang[k] - w * r.time[k]).abs() < 1e-3,
+                "{rpm} rpm, t = {}: shaft angle {} rad vs ω t = {}",
+                r.time[k],
+                ang[k],
+                w * r.time[k]
+            );
             if r.time[k] < 0.95 * t_on {
-                assert!(la[k].abs() < 0.01 && lb[k].abs() < 0.01, "{rpm} rpm, t = {} s before the supply command ({t_on} s): lifts {} / {} mm", r.time[k], la[k], lb[k]);
+                assert!(
+                    la[k].abs() < 0.01 && lb[k].abs() < 0.01,
+                    "{rpm} rpm, t = {} s before the supply command ({t_on} s): lifts {} / {} mm",
+                    r.time[k],
+                    la[k],
+                    lb[k]
+                );
             }
         }
         let peak = la.iter().chain(lb.iter()).cloned().fold(f64::MIN, f64::max);
         assert!(peak > 1.0, "{rpm} rpm: the valve barely opens ({peak} mm)");
         for k in 0..la.len() {
-            assert!((la[k] - lb[k]).abs() < 0.03 * peak, "{rpm} rpm, t = {}: shaft-timed lift {} mm vs speed-function-timed {} mm", r.time[k], la[k], lb[k]);
+            assert!(
+                (la[k] - lb[k]).abs() < 0.03 * peak,
+                "{rpm} rpm, t = {}: shaft-timed lift {} mm vs speed-function-timed {} mm",
+                r.time[k],
+                la[k],
+                lb[k]
+            );
         }
-        let first = |v: &[f64]| (0..v.len()).find(|&k| v[k] > 0.05).map(|k| r.time[k]).unwrap_or_else(|| panic!("{rpm} rpm: the valve never opens"));
+        let first = |v: &[f64]| {
+            (0..v.len())
+                .find(|&k| v[k] > 0.05)
+                .map(|k| r.time[k])
+                .unwrap_or_else(|| panic!("{rpm} rpm: the valve never opens"))
+        };
         let (ta, tb) = (first(&la), first(&lb));
-        assert!(ta >= t_on * 0.95 && (ta - tb).abs() < 3e-4, "{rpm} rpm: first lift at {ta} s (shaft) and {tb} s (function), command at {t_on} s");
+        assert!(
+            ta >= t_on * 0.95 && (ta - tb).abs() < 3e-4,
+            "{rpm} rpm: first lift at {ta} s (shaft) and {tb} s (function), command at {t_on} s"
+        );
         // closed near the end of the first cycle's drain window (700°, before the next cycle opens at 740°):
         // note that t_off + 25 ms overruns into cycle 2 at 3000 rpm (T_cycle = 40 ms) and 4500 rpm (26.7 ms).
         let t_close = 700.0 / (6.0 * rpm);
@@ -60,9 +86,19 @@ fn shaft_timed_actuator_follows_the_crank_angle_like_the_speed_function() {
         );
         // held lift of the long window
         if case == 0 {
-            let kh = (0..la.len()).min_by(|&a, &b| (r.time[a] - (t_off - 0.002)).abs().partial_cmp(&(r.time[b] - (t_off - 0.002)).abs()).unwrap()).unwrap();
+            let kh = (0..la.len())
+                .min_by(|&a, &b| {
+                    (r.time[a] - (t_off - 0.002)).abs().partial_cmp(&(r.time[b] - (t_off - 0.002)).abs()).unwrap()
+                })
+                .unwrap();
             let x_hold = (300.0 - 100.0) / 30.0;
-            assert!(rel(la[kh], x_hold) < 0.02 && rel(lb[kh], x_hold) < 0.02, "t = {}: held lifts {} / {} mm vs (F − F_0)/k = {x_hold} mm", r.time[kh], la[kh], lb[kh]);
+            assert!(
+                rel(la[kh], x_hold) < 0.02 && rel(lb[kh], x_hold) < 0.02,
+                "t = {}: held lifts {} / {} mm vs (F − F_0)/k = {x_hold} mm",
+                r.time[kh],
+                la[kh],
+                lb[kh]
+            );
         }
     }
 }

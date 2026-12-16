@@ -25,8 +25,14 @@ fn vbd_soft_column_compresses_by_rho_g_h2_over_3e() {
         let drop = 0.10 - last(&r, "Column", "com_z");
         let top = last(&r, "Column", "max_disp");
         let (drop_ref, top_ref) = (RHO * G * H * H / (3.0 * young), RHO * G * H * H / (2.0 * young));
-        assert!(rel(drop, drop_ref) < 0.03, "E = {young:.0e}: centre-of-mass drop {drop:.6} m vs rho g h^2 / 3E = {drop_ref:.6} m");
-        assert!(rel(top, top_ref) < 0.03, "E = {young:.0e}: top displacement {top:.6} m vs rho g h^2 / 2E = {top_ref:.6} m");
+        assert!(
+            rel(drop, drop_ref) < 0.03,
+            "E = {young:.0e}: centre-of-mass drop {drop:.6} m vs rho g h^2 / 3E = {drop_ref:.6} m"
+        );
+        assert!(
+            rel(top, top_ref) < 0.03,
+            "E = {young:.0e}: top displacement {top:.6} m vs rho g h^2 / 2E = {top_ref:.6} m"
+        );
         drops.push(drop);
     }
     assert_rel_close(drops[0] / drops[1], 2.0, 0.03, "doubling E halves the compression");

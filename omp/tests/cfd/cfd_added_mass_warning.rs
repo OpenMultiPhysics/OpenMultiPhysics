@@ -28,7 +28,11 @@ fn added_mass_warning_follows_the_lattice_estimate() {
     let warned = |r: &CaseResult| r.log.iter().any(|l| l.contains("unstable (added mass)"));
     // heavy (the example's mass ratio 10)
     let r = run(&base(), 0);
-    assert!(!warned(&r), "warning for the heavy cylinder: {:?}", r.log.iter().filter(|l| l.contains("added")).collect::<Vec<_>>());
+    assert!(
+        !warned(&r),
+        "warning for the heavy cylinder: {:?}",
+        r.log.iter().filter(|l| l.contains("added")).collect::<Vec<_>>()
+    );
     let ratio = last(&r, "Cylinder flow", "added-mass ratio");
     assert!(rel(ratio, 0.1) < 0.02, "added-mass ratio {ratio}, expected ρπR²/m = 0.1");
     // light (mass ratio 0.3)
@@ -37,7 +41,10 @@ fn added_mass_warning_follows_the_lattice_estimate() {
     p.set(cyl, "mass", n(0.3 * 1.204 * std::f64::consts::PI * 0.005f64.powi(2)));
     let r = run(&p, 0);
     assert!(warned(&r), "no added-mass warning for the light cylinder");
-    assert!(r.log.iter().any(|l| l.contains("unstable (added mass)") && l.contains("Coupling iterations")), "the warning does not name the strong coupling");
+    assert!(
+        r.log.iter().any(|l| l.contains("unstable (added mass)") && l.contains("Coupling iterations")),
+        "the warning does not name the strong coupling"
+    );
     assert!(!r.log.iter().any(|l| l.contains("0.3–0.7")), "the old relaxation advice is back");
     // light with strong coupling: a note, no warning
     let dom = p.components.iter().find(|c| c.name == "Channel").unwrap().id;

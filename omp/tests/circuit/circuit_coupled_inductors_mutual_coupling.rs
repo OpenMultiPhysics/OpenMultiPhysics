@@ -55,7 +55,14 @@ fn open_circuit_voltage_ratios_follow_the_mutual_inductance() {
     let (v1, v2) = (channel(&r1, "CL", "voltage"), channel(&r1, "CL", "voltage 2"));
     let ratio_12 = mm / L1;
     for q in 0..r1.time.len() {
-        assert!((v2[q] - ratio_12 * v1[q]).abs() < 1e-3 * ratio_12 * amp, "t = {}: v2 {} vs {}·v1 = {}", r1.time[q], v2[q], ratio_12, ratio_12 * v1[q]);
+        assert!(
+            (v2[q] - ratio_12 * v1[q]).abs() < 1e-3 * ratio_12 * amp,
+            "t = {}: v2 {} vs {}·v1 = {}",
+            r1.time[q],
+            v2[q],
+            ratio_12,
+            ratio_12 * v1[q]
+        );
     }
     let peak2 = v2.iter().fold(0.0f64, |a, x| a.max(x.abs()));
     assert!(rel(peak2, ratio_12 * amp) < 1e-3, "secondary peak {peak2} V vs {} V", ratio_12 * amp);
@@ -64,12 +71,24 @@ fn open_circuit_voltage_ratios_follow_the_mutual_inductance() {
     let (w1, w2) = (channel(&r2, "CL", "voltage"), channel(&r2, "CL", "voltage 2"));
     let ratio_21 = mm / L2;
     for q in 0..r2.time.len() {
-        assert!((w1[q] - ratio_21 * w2[q]).abs() < 1e-3 * ratio_21 * amp, "t = {}: v1 {} vs {}·v2 = {}", r2.time[q], w1[q], ratio_21, ratio_21 * w2[q]);
+        assert!(
+            (w1[q] - ratio_21 * w2[q]).abs() < 1e-3 * ratio_21 * amp,
+            "t = {}: v1 {} vs {}·v2 = {}",
+            r2.time[q],
+            w1[q],
+            ratio_21,
+            ratio_21 * w2[q]
+        );
     }
     // reciprocity: the product of the ratios is k²
     assert!(rel(ratio_12 * ratio_21, K * K) < 1e-12);
     let peak1 = w1.iter().fold(0.0f64, |a, x| a.max(x.abs()));
-    assert!(rel((peak2 / amp) * (peak1 / amp), K * K) < 2e-3, "measured ratio product {} vs k² = {}", (peak2 / amp) * (peak1 / amp), K * K);
+    assert!(
+        rel((peak2 / amp) * (peak1 / amp), K * K) < 2e-3,
+        "measured ratio product {} vs k² = {}",
+        (peak2 / amp) * (peak1 / amp),
+        K * K
+    );
 }
 
 #[test]

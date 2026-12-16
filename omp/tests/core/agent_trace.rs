@@ -8,9 +8,8 @@
 
 use omp::mcp::tools::{Access, Local, call_tool, check_args, tool_def, tool_defs};
 use omp::mcp::trace::{
-    self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, RunLink, TraceQuery,
-    TraceStatus, TraceStepKind, context_brief, diff_snapshots, import_trace, list_traces,
-    load_trace, save_trace, search_traces,
+    self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, RunLink, TraceQuery, TraceStatus, TraceStepKind,
+    context_brief, diff_snapshots, import_trace, list_traces, load_trace, save_trace, search_traces,
 };
 use omp::model::{Project, StudyKind, Value};
 use serde_json::{Value as Json, json};
@@ -18,13 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-const TRACE_TOOLS: [&str; 5] = [
-    "trace_plan",
-    "trace_log",
-    "trace_search",
-    "trace_get",
-    "trace_export",
-];
+const TRACE_TOOLS: [&str; 5] = ["trace_plan", "trace_log", "trace_search", "trace_get", "trace_export"];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -92,46 +85,23 @@ fn trace_tool_schemas_are_strict_and_complete() {
     let all_defs = tool_defs();
 
     for name in TRACE_TOOLS {
-        assert!(
-            all_defs.iter().any(|d| d.name == name),
-            "expected tool '{name}' to be registered in tool_defs()"
-        );
+        assert!(all_defs.iter().any(|d| d.name == name), "expected tool '{name}' to be registered in tool_defs()");
         let def = tool_def(name).unwrap_or_else(|| panic!("tool_def('{name}') returned None"));
-        assert!(
-            def.description.len() > 30,
-            "{name}: description too short: {}",
-            def.description
-        );
+        assert!(def.description.len() > 30, "{name}: description too short: {}", def.description);
         assert_eq!(def.schema["type"], "object", "{name}: schema type must be object");
-        assert_eq!(
-            def.schema["additionalProperties"], false,
-            "{name}: schema must set additionalProperties = false"
-        );
+        assert_eq!(def.schema["additionalProperties"], false, "{name}: schema must set additionalProperties = false");
 
-        let props = def.schema["properties"]
-            .as_object()
-            .unwrap_or_else(|| panic!("{name}: missing properties object"));
-        let required = def.schema["required"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{name}: missing required array"));
+        let props = def.schema["properties"].as_object().unwrap_or_else(|| panic!("{name}: missing properties object"));
+        let required = def.schema["required"].as_array().unwrap_or_else(|| panic!("{name}: missing required array"));
 
         for req in required {
             let key = req.as_str().unwrap_or_else(|| panic!("{name}: non-string required key {req}"));
-            assert!(
-                props.contains_key(key),
-                "{name}: required key '{key}' is not declared in properties"
-            );
+            assert!(props.contains_key(key), "{name}: required key '{key}' is not declared in properties");
         }
 
         for (prop_name, prop_schema) in props {
-            let desc = prop_schema
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            assert!(
-                !desc.trim().is_empty(),
-                "{name}.{prop_name}: property description must be non-empty"
-            );
+            let desc = prop_schema.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(!desc.trim().is_empty(), "{name}.{prop_name}: property description must be non-empty");
         }
 
         let mcp_entry = def.mcp();
@@ -243,7 +213,9 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
     // Verify `trace_get` and persisted `AgentTrace` automatically captured the validation problem.
     let get_before_fix = ok(&l, "trace_get", json!({"id": "current"}));
     assert!(
-        get_before_fix.contains("problems:") && get_before_fix.contains("[open]") && get_before_fix.contains("Electrical Ground"),
+        get_before_fix.contains("problems:")
+            && get_before_fix.contains("[open]")
+            && get_before_fix.contains("Electrical Ground"),
         "trace_get should report open validation problem:\n{get_before_fix}"
     );
     let loaded = load_trace(guard.dir(), &tid).expect("load active trace");
@@ -343,10 +315,7 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
     assert_eq!(run_link.study_kind, "Static", "run_link: {run_link:?}");
     assert_eq!(run_link.model_sha256.len(), 64, "expected full SHA-256 hex");
     assert!(
-        loaded
-            .model_links
-            .iter()
-            .any(|m| m.role == ModelLinkRole::Run && m.model_sha256 == run_link.model_sha256),
+        loaded.model_links.iter().any(|m| m.role == ModelLinkRole::Run && m.model_sha256 == run_link.model_sha256),
         "expected ModelLink(Run) with matching SHA-256 {}, got: {:?}",
         run_link.model_sha256,
         loaded.model_links
@@ -370,26 +339,21 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
     // 6. Simulate a manual engineer edit on a cloned `Project`, diff snapshots, and save an
     //    auto-detected `EngineerCorrection`.
     let project_json = l
-        .edit(
-            "clone_project",
-            Box::new(|c| serde_json::to_value(&*c.project).map_err(|e| e.to_string())),
-        )
+        .edit("clone_project", Box::new(|c| serde_json::to_value(&*c.project).map_err(|e| e.to_string())))
         .expect("serialize project");
     let before_project: Project = serde_json::from_value(project_json).expect("deserialize project");
     let before_snap = ModelSnapshot::from_project(&before_project, None);
     let mut after_project = before_project.clone();
-    let r2_comp = after_project
-        .components
-        .iter_mut()
-        .find(|c| c.name == "R2")
-        .expect("R2 component in cloned project");
+    let r2_comp = after_project.components.iter_mut().find(|c| c.name == "R2").expect("R2 component in cloned project");
     r2_comp.params.insert("r".into(), Value::Num(2200.0));
     let after_snap = ModelSnapshot::from_project(&after_project, None);
     assert_ne!(before_snap.sha256, after_snap.sha256);
 
     let diff_lines = diff_snapshots(&before_snap, &after_snap);
     assert!(
-        diff_lines.iter().any(|line| line.contains("R2") && line.contains(".r:") && line.contains("1000") && line.contains("2200")),
+        diff_lines
+            .iter()
+            .any(|line| line.contains("R2") && line.contains(".r:") && line.contains("1000") && line.contains("2200")),
         "expected diff_lines to name component R2 and parameter r (1000 -> 2200), got: {diff_lines:?}"
     );
 
@@ -407,8 +371,7 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
     let reloaded = load_trace(guard.dir(), &tid).expect("reload trace with correction");
     assert!(
         reloaded.corrections.iter().any(|c| {
-            c.source == CorrectionSource::AutoDetected
-                && c.diff_lines.iter().any(|line| line.contains("R2.r"))
+            c.source == CorrectionSource::AutoDetected && c.diff_lines.iter().any(|line| line.contains("R2.r"))
         }),
         "expected persisted AutoDetected EngineerCorrection with R2.r diff, got: {:?}",
         reloaded.corrections
@@ -427,21 +390,11 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
         "this_model search should match open model:\n{s_model}"
     );
 
-    let s_filters = ok(
-        &l,
-        "trace_search",
-        json!({"has_problems": true, "has_corrections": true, "has_runs": true}),
-    );
-    assert!(
-        s_filters.contains(&tid),
-        "combined problem/correction/run filter should match trace:\n{s_filters}"
-    );
+    let s_filters = ok(&l, "trace_search", json!({"has_problems": true, "has_corrections": true, "has_runs": true}));
+    assert!(s_filters.contains(&tid), "combined problem/correction/run filter should match trace:\n{s_filters}");
 
     let s_miss = ok(&l, "trace_search", json!({"query": "supersonic_nonexistent_xyz"}));
-    assert!(
-        s_miss.contains("no matching traces found"),
-        "non-matching query should return no matches, got:\n{s_miss}"
-    );
+    assert!(s_miss.contains("no matching traces found"), "non-matching query should return no matches, got:\n{s_miss}");
 
     // 8. Verify `trace_export` to inline Markdown, Markdown file, and JSON file + `import_trace`.
     let md_inline = ok(&l, "trace_export", json!({"id": "current", "format": "markdown"}));
@@ -467,28 +420,19 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
         "`run_study`",
         "Static",
     ] {
-        assert!(
-            md_inline.contains(expected),
-            "exported Markdown missing '{expected}':\n{md_inline}"
-        );
+        assert!(md_inline.contains(expected), "exported Markdown missing '{expected}':\n{md_inline}");
     }
 
     let md_file = export_guard.path().join("divider_trace.md");
-    let md_file_msg = ok(
-        &l,
-        "trace_export",
-        json!({"id": "current", "format": "markdown", "path": md_file.display().to_string()}),
-    );
+    let md_file_msg =
+        ok(&l, "trace_export", json!({"id": "current", "format": "markdown", "path": md_file.display().to_string()}));
     assert!(md_file_msg.contains("exported trace"), "{md_file_msg}");
     let md_disk = std::fs::read_to_string(&md_file).expect("read exported Markdown file");
     assert_eq!(md_disk, md_inline, "file export should match inline Markdown export");
 
     let json_file = export_guard.path().join("divider_trace.json");
-    let json_file_msg = ok(
-        &l,
-        "trace_export",
-        json!({"id": "current", "format": "json", "path": json_file.display().to_string()}),
-    );
+    let json_file_msg =
+        ok(&l, "trace_export", json!({"id": "current", "format": "json", "path": json_file.display().to_string()}));
     assert!(json_file_msg.contains("as json"), "{json_file_msg}");
     assert!(json_file.is_file(), "JSON export file should exist");
 
@@ -524,7 +468,12 @@ fn end_to_end_engineering_workflow_trace_linking_problems_and_runs() {
     assert_eq!(imported.format, trace::FORMAT);
     assert_eq!(imported.title, "Voltage divider static DC verification");
     assert!(imported.decisions.iter().any(|d| d.title == "Divider resistor sizing"));
-    assert!(imported.problems.iter().any(|p| p.resolved && p.resolution.as_deref() == Some("Added el_ground reference node")));
+    assert!(
+        imported
+            .problems
+            .iter()
+            .any(|p| p.resolved && p.resolution.as_deref() == Some("Added el_ground reference node"))
+    );
     assert!(imported.corrections.iter().any(|c| c.source == CorrectionSource::AutoDetected));
     assert!(imported.run_links.iter().any(|r| r.model_sha256 == run_sha));
     assert_eq!(list_traces(import_guard.path()).len(), 1);
@@ -637,11 +586,8 @@ fn trace_search_ranks_multiple_projects_and_reuses_prior_fixes() {
     p_th.add("th_mass", [0.0, 0.0]);
     let snap_th = ModelSnapshot::from_project(&p_th, Some(Path::new("/projects/heatsink.json")));
 
-    let mut t_th = AgentTrace::new(
-        "Size extruded aluminum heatsink fins for 65 W power module",
-        "Anthropic",
-        Some(&snap_th),
-    );
+    let mut t_th =
+        AgentTrace::new("Size extruded aluminum heatsink fins for 65 W power module", "Anthropic", Some(&snap_th));
     t_th.add_tags(&["heatsink".into(), "cooling".into()]);
     t_th.record_decision(
         "Natural-convection fin pitch",
@@ -668,54 +614,37 @@ fn trace_search_ranks_multiple_projects_and_reuses_prior_fixes() {
     );
 
     // Domain-specific queries rank the matching project first.
-    let hits_fe = search_traces(
-        dir,
-        &TraceQuery { query: "cantilever modal Euler-Bernoulli".into(), ..Default::default() },
-    );
+    let hits_fe =
+        search_traces(dir, &TraceQuery { query: "cantilever modal Euler-Bernoulli".into(), ..Default::default() });
     assert_eq!(hits_fe.len(), 1);
     assert_eq!(hits_fe[0].summary.id, t_fe.id);
 
-    let hits_th = search_traces(
-        dir,
-        &TraceQuery { query: "heatsink Elenbaas".into(), ..Default::default() },
-    );
+    let hits_th = search_traces(dir, &TraceQuery { query: "heatsink Elenbaas".into(), ..Default::default() });
     assert_eq!(hits_th.len(), 1);
     assert_eq!(hits_th[0].summary.id, t_th.id);
 
     // Metadata filters: `model_name`, `model_sha256` (prefix and full), `tag` (case-insensitive),
     // `only_pinned`, and `limit`.
-    let by_name = search_traces(
-        dir,
-        &TraceQuery { model_name: Some("CantileverModalBeam".into()), ..Default::default() },
-    );
+    let by_name =
+        search_traces(dir, &TraceQuery { model_name: Some("CantileverModalBeam".into()), ..Default::default() });
     assert_eq!(by_name.len(), 1);
     assert_eq!(by_name[0].summary.id, t_fe.id);
 
-    let by_sha_prefix = search_traces(
-        dir,
-        &TraceQuery { model_sha256: Some(snap_th.sha256[..12].to_string()), ..Default::default() },
-    );
+    let by_sha_prefix =
+        search_traces(dir, &TraceQuery { model_sha256: Some(snap_th.sha256[..12].to_string()), ..Default::default() });
     assert_eq!(by_sha_prefix.len(), 1);
     assert_eq!(by_sha_prefix[0].summary.id, t_th.id);
 
-    let by_sha_full = search_traces(
-        dir,
-        &TraceQuery { model_sha256: Some(snap_gb.sha256.clone()), ..Default::default() },
-    );
+    let by_sha_full =
+        search_traces(dir, &TraceQuery { model_sha256: Some(snap_gb.sha256.clone()), ..Default::default() });
     assert_eq!(by_sha_full.len(), 1);
     assert_eq!(by_sha_full[0].summary.id, t_gb.id);
 
-    let by_tag = search_traces(
-        dir,
-        &TraceQuery { tag: Some("FEA".into()), ..Default::default() },
-    );
+    let by_tag = search_traces(dir, &TraceQuery { tag: Some("FEA".into()), ..Default::default() });
     assert_eq!(by_tag.len(), 1);
     assert_eq!(by_tag[0].summary.id, t_fe.id);
 
-    let pinned_only = search_traces(
-        dir,
-        &TraceQuery { only_pinned: true, ..Default::default() },
-    );
+    let pinned_only = search_traces(dir, &TraceQuery { only_pinned: true, ..Default::default() });
     assert_eq!(pinned_only.len(), 1);
     assert_eq!(pinned_only[0].summary.id, t_gb.id);
 
@@ -739,9 +668,6 @@ fn trace_search_ranks_multiple_projects_and_reuses_prior_fixes() {
         "Engineer raised sump oil fill depth",
         "~ Housing.fill_depth: 0.04 -> 0.055",
     ] {
-        assert!(
-            brief.contains(expected),
-            "context_brief missing '{expected}':\n{brief}"
-        );
+        assert!(brief.contains(expected), "context_brief missing '{expected}':\n{brief}");
     }
 }

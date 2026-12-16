@@ -10,7 +10,13 @@ fn thermal_isolated_masses_conserve_energy() {
     let mut b = B::new("two", "");
     let m1 = b.add("th_mass", "Hot", 0.0, 0.0, &[("c", n(100.0)), ("T0", n(400.0))]);
     let m2 = b.add("th_mass", "Cold", 300.0, 0.0, &[("c", n(300.0)), ("T0", n(300.0))]);
-    let k = b.add("th_conduction", "Bar", 150.0, 0.0, &[("mode", ch("Geometry (k·A / L)")), ("k", n(200.0)), ("area", n(1e-4)), ("length", n(0.1))]);
+    let k = b.add(
+        "th_conduction",
+        "Bar",
+        150.0,
+        0.0,
+        &[("mode", ch("Geometry (k·A / L)")), ("k", n(200.0)), ("area", n(1e-4)), ("length", n(0.1))],
+    );
     b.con(k, "a", m1, "node");
     b.con(k, "b", m2, "node");
     let mut p = b.p;

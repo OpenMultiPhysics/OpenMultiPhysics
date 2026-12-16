@@ -13,7 +13,22 @@
 use crate::common::*;
 
 fn igbt(m: &mut B, name: &str, y: f32) -> u32 {
-    m.add("el_igbt", name, 150.0, y, &[("preset", ch("Custom")), ("vth", n(5.5)), ("vce0", n(0.9)), ("rce", n(0.02)), ("tc_vce", n(0.0)), ("vf", n(0.9)), ("rd", n(0.02)), ("thermal", b(false))])
+    m.add(
+        "el_igbt",
+        name,
+        150.0,
+        y,
+        &[
+            ("preset", ch("Custom")),
+            ("vth", n(5.5)),
+            ("vce0", n(0.9)),
+            ("rce", n(0.02)),
+            ("tc_vce", n(0.0)),
+            ("vf", n(0.9)),
+            ("rd", n(0.02)),
+            ("thermal", b(false)),
+        ],
+    )
 }
 
 #[test]
@@ -56,7 +71,8 @@ fn igbt_conduction_reverse_diode_and_blocking() {
 
     // forward conduction: V_ce0 + r_ce·I and the conduction loss V·I
     for (name, i, v, loss) in [("Q1", 20.0, 1.3, 26.0), ("Q2", 40.0, 1.7, 68.0)] {
-        let (vm, im, pm) = (last(&r, name, "voltage Vds"), last(&r, name, "current"), last(&r, name, "conduction loss"));
+        let (vm, im, pm) =
+            (last(&r, name, "voltage Vds"), last(&r, name, "current"), last(&r, name, "conduction loss"));
         assert!(rel(vm, v) < 1e-3, "{name}: V_ce {vm} V vs {v} V");
         assert!(rel(im, i) < 1e-3, "{name}: current {im} A vs {i} A");
         assert!(rel(pm, loss) < 1e-3, "{name}: conduction loss {pm} W vs {loss} W");

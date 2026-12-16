@@ -16,9 +16,7 @@ fn coupled_rl_solenoid_energy_and_thermal() {
     // 1. Electro-mechanical energy conservation on linear-core `el_solenoid`
     let (v_sup, r_coil) = (12.0, 2.0);
     let (mass, k_spring, x_rest, x0) = (0.05, 400.0, 4.0e-3, 4.0e-3);
-    let linear_bh = FnSpec::Table {
-        pts: vec![[0.0, 0.0], [10.0, 1e6 * MU0 * 10.0], [1000.0, 1e6 * MU0 * 1000.0]],
-    };
+    let linear_bh = FnSpec::Table { pts: vec![[0.0, 0.0], [10.0, 1e6 * MU0 * 10.0], [1000.0, 1e6 * MU0 * 1000.0]] };
     let mut b = B::new("solenoid_energy", "");
     let vs = b.add("el_vsource", "V1", 0.0, 0.0, &[("dc", n(v_sup))]);
     let sol = b.add(
@@ -110,7 +108,13 @@ fn coupled_rl_solenoid_energy_and_thermal() {
     );
     let gt = bt.add("el_ground", "GND", 100.0, 100.0, &[]);
     let tm = bt.add("th_mass", "Body", 200.0, 150.0, &[("c", n(c_th)), ("T0", n(t_amb_k))]);
-    let conv = bt.add("th_convection", "Conv", 350.0, 150.0, &[("h", n(h_conv)), ("area", n(area)), ("Tf", f(FnSpec::Const { v: t_amb_k }))]);
+    let conv = bt.add(
+        "th_convection",
+        "Conv",
+        350.0,
+        150.0,
+        &[("h", n(h_conv)), ("area", n(area)), ("Tf", f(FnSpec::Const { v: t_amb_k }))],
+    );
     bt.con(vt, "p", solt, "p");
     bt.con(solt, "n", gt, "p");
     bt.con(vt, "n", gt, "p");
@@ -128,8 +132,5 @@ fn coupled_rl_solenoid_energy_and_thermal() {
     let dt_exact = p_cu_ss * r_th; // 20 K
     let t_mass_end = last(&rt, "Body", "temperature");
     let dt_meas = t_mass_end - t_amb_k;
-    assert!(
-        rel(dt_meas, dt_exact) < 1e-3,
-        "Solenoid steady thermal rise ΔT={dt_meas:.4} K vs P*R_th={dt_exact:.4} K"
-    );
+    assert!(rel(dt_meas, dt_exact) < 1e-3, "Solenoid steady thermal rise ΔT={dt_meas:.4} K vs P*R_th={dt_exact:.4} K");
 }

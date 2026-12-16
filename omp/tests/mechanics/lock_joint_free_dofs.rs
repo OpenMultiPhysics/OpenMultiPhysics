@@ -30,7 +30,18 @@ const D_Z: f64 = 0.3;
 
 fn joint_model(kind: &str, w0: [f64; 3]) -> Project {
     let mut bld = B::new("lock joint dofs", "");
-    let blk = bld.add("body", "Blk", 0.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(M)), ("inertia", v3(0.1, 0.1, 0.1)), ("angvel", v3(w0[0], w0[1], w0[2]))]);
+    let blk = bld.add(
+        "body",
+        "Blk",
+        0.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(M)),
+            ("inertia", v3(0.1, 0.1, 0.1)),
+            ("angvel", v3(w0[0], w0[1], w0[2])),
+        ],
+    );
     let mut params = vec![("pos", v3(0.0, 0.0, 0.0))];
     if kind == "distance_z" {
         params.push(("distance", n(D_Z)));
@@ -77,7 +88,11 @@ fn lock_joint_translational_dofs() {
             assert!((pos - x_exact).abs() <= tol_x, "{kind}: position {} = {pos} vs {x_exact}", axes[k]);
             assert!((vel - v_exact).abs() <= tol_v, "{kind}: velocity {} = {vel} vs {v_exact}", axes[k]);
             let f = last(&r, "J", &format!("reaction F{}", axes[k]));
-            assert!((f - f_exact).abs() < 1e-3 * M * 5.0, "{kind}: reaction F{} on the second part = {f} N vs m·(g − a) = {f_exact}", axes[k]);
+            assert!(
+                (f - f_exact).abs() < 1e-3 * M * 5.0,
+                "{kind}: reaction F{} on the second part = {f} N vs m·(g − a) = {f_exact}",
+                axes[k]
+            );
         }
         let cv = last(&r, "J", "constraint violation");
         assert!(cv < 1e-6, "{kind}: constraint violation {cv}");
@@ -115,7 +130,12 @@ fn lock_joint_rotational_dofs() {
         for k in 0..3 {
             let w = channel(&r, "Blk", &format!("angular velocity {}", axes[k]));
             for (tk, wk) in r.time.iter().zip(&w).skip(1) {
-                assert!((wk - w_out[k]).abs() < 1e-6, "{kind} (ω₀ = {w_in:?}): ω_{} = {wk} rad/s at t = {tk}, expected {}", axes[k], w_out[k]);
+                assert!(
+                    (wk - w_out[k]).abs() < 1e-6,
+                    "{kind} (ω₀ = {w_in:?}): ω_{} = {wk} rad/s at t = {tk}, expected {}",
+                    axes[k],
+                    w_out[k]
+                );
             }
         }
         if kind == "rev_prismatic" || kind == "parallel" {

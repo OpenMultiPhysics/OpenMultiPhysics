@@ -11,7 +11,11 @@ fn vhz_drive_outputs_nothing_until_enabled() {
     set_drive_enable(&mut p, "VHz", 1.0);
     let r = run(&p, 0);
     let at = |t: f64| r.time.iter().position(|x| *x >= t).unwrap();
-    let (fs, vs, rpm) = (channel(&r, "VHz", "stator frequency"), channel(&r, "VHz", "voltage amplitude"), channel(&r, "Motor", "speed (rpm)"));
+    let (fs, vs, rpm) = (
+        channel(&r, "VHz", "stator frequency"),
+        channel(&r, "VHz", "voltage amplitude"),
+        channel(&r, "Motor", "speed (rpm)"),
+    );
     for k in 0..at(0.99) {
         assert!(fs[k] == 0.0 && vs[k] == 0.0, "frequency {} Hz, voltage {} V at {} s", fs[k], vs[k], r.time[k]);
         assert!(rpm[k].abs() < 0.5, "speed {} rpm at {} s", rpm[k], r.time[k]);

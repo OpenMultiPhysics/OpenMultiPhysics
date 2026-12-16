@@ -15,8 +15,9 @@
 
 use crate::common::*;
 use omp::materials::{
-    adopt_library_material, adopt_package_material, builtin_materials, export_library_json, find_builtin_material, import_library_tables, library_materials,
-    unique_material_id, MaterialCategory, MaterialDef, MaterialState, PropLaw, TableAsset, TableExtrap, TableInterp,
+    MaterialCategory, MaterialDef, MaterialState, PropLaw, TableAsset, TableExtrap, TableInterp,
+    adopt_library_material, adopt_package_material, builtin_materials, export_library_json, find_builtin_material,
+    import_library_tables, library_materials, unique_material_id,
 };
 use omp::pkg::{self, registry};
 use std::path::Path;
@@ -24,7 +25,17 @@ use std::path::Path;
 const TABLE: &str = "pkgtest_k_of_t";
 
 fn k_table(scale: f64) -> TableAsset {
-    TableAsset::new_1d(TABLE, "T", "K", vec![250.0, 350.0, 500.0], vec![14.0 * scale, 16.5 * scale, 20.0 * scale], "W/(m·K)", TableInterp::Linear, TableExtrap::Clamp).unwrap()
+    TableAsset::new_1d(
+        TABLE,
+        "T",
+        "K",
+        vec![250.0, 350.0, 500.0],
+        vec![14.0 * scale, 16.5 * scale, 20.0 * scale],
+        "W/(m·K)",
+        TableInterp::Linear,
+        TableExtrap::Clamp,
+    )
+    .unwrap()
 }
 
 /// A material of the package: steel-like, with the conductivity read from the package table.
@@ -58,7 +69,11 @@ impl Drop for Scratch {
 
 #[test]
 fn package_materials_join_the_global_library() {
-    let root = std::env::temp_dir().join(format!("omp-test-pkg-materials-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let root = std::env::temp_dir().join(format!(
+        "omp-test-pkg-materials-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
     let reg_dir = root.join("registry");
     std::fs::create_dir_all(&reg_dir).unwrap();
     let spec = format!("dir:{}", reg_dir.display());
@@ -134,7 +149,8 @@ fn package_materials_join_the_global_library() {
     let mut p = Project::default();
     p.assemblies.push(omp_cad::AssemblyAsset::new("asm"));
     p.assemblies[0].parts.push(omp_cad::CadPart::new("part_1", "Part 1"));
-    let r = omp::geom::cad_bridge::assign_material_to_assembly_part(&mut p, 0, "part_1", "pkgtest_alloy").expect("assign");
+    let r =
+        omp::geom::cad_bridge::assign_material_to_assembly_part(&mut p, 0, "part_1", "pkgtest_alloy").expect("assign");
     assert!(r.imported_to_project);
     assert_eq!(p.materials.len(), 1);
     assert!(p.tables.iter().any(|t| t.name == TABLE));

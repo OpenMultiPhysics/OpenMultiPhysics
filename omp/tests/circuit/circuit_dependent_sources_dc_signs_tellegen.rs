@@ -63,7 +63,15 @@ fn controlled_sources_have_the_right_signs_and_balance_power() {
     let r = run(&p, 0);
 
     // resistor voltages and currents (signs included)
-    let expect = [("Rin", 2.0, 2e-3), ("RE", 6.0, 6e-3), ("RG", 2.0, 4e-3), ("RH", 4.0, 4e-3), ("R1", 2.0, 2e-3), ("R2", 2.0, 2e-3), ("RF", 2.0, 10e-3)];
+    let expect = [
+        ("Rin", 2.0, 2e-3),
+        ("RE", 6.0, 6e-3),
+        ("RG", 2.0, 4e-3),
+        ("RH", 4.0, 4e-3),
+        ("R1", 2.0, 2e-3),
+        ("R2", 2.0, 2e-3),
+        ("RF", 2.0, 10e-3),
+    ];
     for (name, v, i) in expect {
         let (vm, im) = (last(&r, name, "voltage"), last(&r, name, "current"));
         assert!(rel(vm, v) < 1e-4, "{name}: voltage {vm} V vs {v} V");

@@ -34,7 +34,21 @@ enum Rollers {
 
 fn bar(size: f64, e: f64, rollers: Rollers) -> Project {
     let mut bld = B::new("bar", "");
-    let blk = bld.add("fe_solid", "Bar", 300.0, 160.0, &[("element", ch("Tetra 4 (corotational)")), ("size", n(size)), ("min_size", n(size)), ("E", n(e)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let blk = bld.add(
+        "fe_solid",
+        "Bar",
+        300.0,
+        160.0,
+        &[
+            ("element", ch("Tetra 4 (corotational)")),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("E", n(e)),
+            ("nu", n(NU)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(
         blk,
         solid_box(
@@ -54,11 +68,16 @@ fn bar(size: f64, e: f64, rollers: Rollers) -> Project {
     match rollers {
         Rollers::Three => {}
         Rollers::XTwice => list.push(("x0", "cx", "Roller x0 again")),
-        Rollers::AllTwice => list.extend([("x0", "cx", "Roller x0 again"), ("y0", "cy", "Roller y0 again"), ("z0", "cz", "Roller z0 again")]),
+        Rollers::AllTwice => list.extend([
+            ("x0", "cx", "Roller x0 again"),
+            ("y0", "cy", "Roller y0 again"),
+            ("z0", "cz", "Roller z0 again"),
+        ]),
         Rollers::OnlyX => list.truncate(1),
     }
     for (k, (area, mask, name)) in list.into_iter().enumerate() {
-        let prm: Vec<(&str, Value)> = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(*c == mask))).collect();
+        let prm: Vec<(&str, Value)> =
+            ["cx", "cy", "cz", "crx", "cry", "crz"].iter().map(|c| (*c, b(*c == mask))).collect();
         let s = bld.add("fixed_support", name, 100.0, 80.0 + 80.0 * k as f32, &prm);
         bld.con(s, "to", blk, area);
     }
@@ -91,7 +110,11 @@ fn check(r: &CaseResult, e: f64, x0_rollers: &[&str], lateral: bool) {
     }
     let mut checks = vec![
         ("x1 mean ux", last(r, "Bar", "x1 mean displacement x"), ux),
-        ("x0 axial reaction |Fx|", x0_rollers.iter().map(|s| last(r, s, "reaction Fx")).sum::<f64>().abs(), SIGMA * W * W),
+        (
+            "x0 axial reaction |Fx|",
+            x0_rollers.iter().map(|s| last(r, s, "reaction Fx")).sum::<f64>().abs(),
+            SIGMA * W * W,
+        ),
     ];
     if lateral {
         checks.push(("y1 mean uy", last(r, "Bar", "y1 mean displacement y"), uyz));
@@ -111,7 +134,10 @@ fn static_solver_large_model() {
     for e in [2e11, 1e18] {
         let r = run(&bar(0.05, e, Rollers::XTwice), 0);
         let line = solver_line(&r);
-        assert!(line.contains("redundant constraints") && !line.contains("sparse QR"), "redundant rows left out expected: {line}");
+        assert!(
+            line.contains("redundant constraints") && !line.contains("sparse QR"),
+            "redundant rows left out expected: {line}"
+        );
         check(&r, e, &["Roller x0", "Roller x0 again"], true);
     }
     // badly scaled, regular: fast factorization, no support may be dropped

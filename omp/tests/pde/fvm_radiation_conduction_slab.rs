@@ -19,8 +19,8 @@
 //! cold wall within 0.5 % (energy balance of the coupling), and the radiative power balance of the
 //! discrete-ordinates solve (Σ ∇·q V = Σ q_w A) to 10⁻⁶.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, Mesh, V3};
-use omp::pde::fvm::radiation_do::{Quadrature, Spectral, SIGMA_SB};
+use omp::pde::fvm::mesh::{Mesh, V3, graded, structured_2d};
+use omp::pde::fvm::radiation_do::{Quadrature, SIGMA_SB, Spectral};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
 const PSI: f64 = 0.769381;
@@ -31,7 +31,18 @@ fn slab(n: usize, l: f64) -> Mesh {
     let xs = graded(n, l, 1.0);
     let e = 1e-9;
     structured_2d(&xs, &[0.0, 0.05], 1.0, &|_, _| true)
-        .build(&|c: V3, _n: V3| if c[0] < e { "hot".into() } else if c[0] > l - e { "cold".into() } else { "sym".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < e {
+                    "hot".into()
+                } else if c[0] > l - e {
+                    "cold".into()
+                } else {
+                    "sym".into()
+                }
+            },
+            &[],
+        )
         .unwrap()
 }
 
@@ -84,7 +95,11 @@ fn fvm_radiation_conduction_slab() {
         q_cold / q_hot
     );
     assert!((psi / PSI - 1.0).abs() < 0.02, "total heat flux Psi = {psi}, exact {PSI}");
-    assert!((r_hot / eb1 / PSI_RAD_HOT - 1.0).abs() < 0.03, "radiative flux at the hot wall {}, exact {PSI_RAD_HOT}", r_hot / eb1);
+    assert!(
+        (r_hot / eb1 / PSI_RAD_HOT - 1.0).abs() < 0.03,
+        "radiative flux at the hot wall {}, exact {PSI_RAD_HOT}",
+        r_hot / eb1
+    );
     assert!((t_mid / THETA_MID - 1.0).abs() < 0.005, "mid-plane temperature ratio {t_mid}, exact {THETA_MID}");
     assert!((q_cold / q_hot - 1.0).abs() < 0.005, "energy balance: {q_hot} W/m² in, {q_cold} W/m² out");
     let r = s.radiation.as_ref().unwrap().last.as_ref().unwrap();

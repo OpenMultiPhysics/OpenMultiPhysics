@@ -11,7 +11,17 @@ const NU: f64 = 0.3;
 
 fn shaft(element: &str, circular: bool, torque: f64) -> f64 {
     let mut bld = B::new("shaft", "");
-    let mut prm = vec![("element", ch(element)), ("size", n(0.05)), ("min_size", n(0.05)), ("wy", n(0.02)), ("wz", n(0.01)), ("E", n(E)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))];
+    let mut prm = vec![
+        ("element", ch(element)),
+        ("size", n(0.05)),
+        ("min_size", n(0.05)),
+        ("wy", n(0.02)),
+        ("wz", n(0.01)),
+        ("E", n(E)),
+        ("nu", n(NU)),
+        ("rho", n(7800.0)),
+        ("gravity", b(false)),
+    ];
     if circular {
         prm.push(("section", ch("Circular")));
     }
@@ -21,7 +31,13 @@ fn shaft(element: &str, circular: bool, torque: f64) -> f64 {
     let hub = bld.add("body", "Hub", 500.0, 100.0, &[("density", n(1000.0)), ("pos", v3(1.0, 0.0, 0.0))]);
     bld.set_geom(hub, box_asset("Hub", [0.0; 3], [0.02, 0.02, 0.02], [0.0; 3]));
     bld.con(bm, "end B", hub, "frame");
-    let t = bld.add("force", "Torque", 500.0, 250.0, &[("type", ch("Moment")), ("dir", v3(torque, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let t = bld.add(
+        "force",
+        "Torque",
+        500.0,
+        250.0,
+        &[("type", ch("Moment")), ("dir", v3(torque, 0.0, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(t, "to", hub, "frame");
     let mut p = bld.p;
     static_study(&mut p);
@@ -32,10 +48,32 @@ fn shaft(element: &str, circular: bool, torque: f64) -> f64 {
 
 fn moment_on_node(element: &str, m: f64) -> f64 {
     let mut bld = B::new("cantilever", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(element)), ("size", n(0.05)), ("min_size", n(0.05)), ("wy", n(0.02)), ("wz", n(0.02)), ("E", n(E)), ("nu", n(NU)), ("rho", n(7800.0)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(0.05)),
+            ("min_size", n(0.05)),
+            ("wy", n(0.02)),
+            ("wz", n(0.02)),
+            ("E", n(E)),
+            ("nu", n(NU)),
+            ("rho", n(7800.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
-    let t = bld.add("force", "Moment", 500.0, 100.0, &[("type", ch("Moment")), ("dir", v3(0.0, m, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let t = bld.add(
+        "force",
+        "Moment",
+        500.0,
+        100.0,
+        &[("type", ch("Moment")), ("dir", v3(0.0, m, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(t, "to", bm, "end B");
     let mut p = bld.p;
     static_study(&mut p);

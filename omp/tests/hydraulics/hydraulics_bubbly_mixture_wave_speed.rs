@@ -46,16 +46,26 @@ fn bubbly_mixture_wave_speed() {
     let pv = channel(&r, "Line1", "outlet pressure");
     let t_meas = period(&r.time, &pv, 0.05);
     let a_meas = 4.0 * 20.0 / t_meas;
-    assert!(rel(a_meas, a_m) < 0.02, "measured mixture wave speed {a_meas} m/s vs a_m = {a_m} m/s (bubble-free {a} m/s)");
+    assert!(
+        rel(a_meas, a_m) < 0.02,
+        "measured mixture wave speed {a_meas} m/s vs a_m = {a_m} m/s (bubble-free {a} m/s)"
+    );
     // gas volume of the tube at rest: α·V
     let vol = 20.0 * std::f64::consts::PI * 0.01 * 0.01 / 4.0;
     let gv = channel(&r, "Line1", "gas volume")[i0] * 1e-9;
-    assert!(rel(gv, alpha * vol * (46.0 / 47.0)) < 0.03, "gas volume {gv} m³ vs α·V = {} m³ (interior nodes)", alpha * vol);
+    assert!(
+        rel(gv, alpha * vol * (46.0 / 47.0)) < 0.03,
+        "gas volume {gv} m³ vs α·V = {} m³ (interior nodes)",
+        alpha * vol
+    );
     // Line 2: gaseous cavitation and gas release
     let void = channel(&r, "Line2", "largest void fraction");
     let vmax = void.iter().cloned().fold(0.0, f64::max);
     let p_min = channel(&r, "Line2", "minimum pressure").iter().cloned().fold(f64::INFINITY, f64::min);
-    assert!(p_min < 1.01325e5 && p_min > 0.5e5, "the line must fall below the saturation pressure of the air, not to the vapour pressure: {p_min} Pa");
+    assert!(
+        p_min < 1.01325e5 && p_min > 0.5e5,
+        "the line must fall below the saturation pressure of the air, not to the vapour pressure: {p_min} Pa"
+    );
     let (theta_tot, bunsen) = (0.002 + 0.09, 0.09);
     let theta_eq = theta_tot - bunsen * p_min / p_atm;
     // equilibrium void at the lowest pressure, with the bubble radius from α/n_nuc (surface tension 2σ/R)
@@ -64,8 +74,14 @@ fn bubbly_mixture_wave_speed() {
         let radius = (3.0 * alpha_eq / (n_nuc * 4.0 * std::f64::consts::PI)).cbrt();
         alpha_eq = theta_eq * p_atm / (p_min + 2.0 * sigma / radius);
     }
-    assert!(vmax > 0.5 * alpha_eq, "largest void fraction {vmax} vs the Henry equilibrium {alpha_eq} at {p_min} Pa: no gaseous cavitation");
-    assert!(vmax < 1.02 * alpha_eq, "largest void fraction {vmax} above the Henry equilibrium {alpha_eq} at {p_min} Pa");
+    assert!(
+        vmax > 0.5 * alpha_eq,
+        "largest void fraction {vmax} vs the Henry equilibrium {alpha_eq} at {p_min} Pa: no gaseous cavitation"
+    );
+    assert!(
+        vmax < 1.02 * alpha_eq,
+        "largest void fraction {vmax} above the Henry equilibrium {alpha_eq} at {p_min} Pa"
+    );
     assert!(vmax > 3.0 * void[0], "largest void fraction {vmax} not above the rest value {}", void[0]);
     let theta2 = last(&r, "Line2", "free gas content");
     assert!(theta2 > 0.0021, "free gas content after cavitation {theta2} (initial 0.002): no gas release");

@@ -24,8 +24,10 @@ fn solid_contact_tcc_ecc_series_resistance() {
     let mut mesh = lower;
     mesh.append(&upper);
     let at = |y: f64| move |q: [f64; 2]| (q[1] - y).abs() < 1e-12;
-    let slave = mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem >= nl).collect::<Vec<_>>()).unwrap();
-    let master = mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem < nl).collect::<Vec<_>>()).unwrap();
+    let slave =
+        mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem >= nl).collect::<Vec<_>>()).unwrap();
+    let master =
+        mesh.edge_chain(&mesh.edges_where(at(0.5)).into_iter().filter(|e| e.elem < nl).collect::<Vec<_>>()).unwrap();
     let mortar = Mortar2d::new(&mesh.nodes, &slave, &master, LmBasis::Standard, t, 4, f64::INFINITY).unwrap();
 
     // mechanical contact pressure (uniform p) for the pressure-dependent conductance
@@ -36,7 +38,17 @@ fn solid_contact_tcc_ecc_series_resistance() {
     let mut fixed = fix_nodes(&mesh.nodes_where(at(0.0)), Some(1), 0.0);
     fixed.push((2 * mesh.nodes_where(|q| q[0].abs() < 1e-12 && q[1].abs() < 1e-12)[0], 0.0));
     fixed.push((2 * mesh.nodes_where(|q| q[0].abs() < 1e-12 && (q[1] - 1.0).abs() < 1e-12)[0], 0.0));
-    let st = solve_contact(solid.ndof(), &solid.stiffness(), &f, &fixed, &mortar, ContactMode::Frictionless, None, ContactOptions::default()).unwrap();
+    let st = solve_contact(
+        solid.ndof(),
+        &solid.stiffness(),
+        &f,
+        &fixed,
+        &mortar,
+        ContactMode::Frictionless,
+        None,
+        ContactOptions::default(),
+    )
+    .unwrap();
 
     // CMY parameters: k_s = 100 W/(m·K), slope 0.1, σ = 1 µm, H_c = 1 GPa, no gap conductance
     let hfun = |pr: f64, _x: [f64; 2]| cmy_conductance(100.0, 0.1, 1.0e-6, 1.0e9, 0.0, pr);
@@ -52,8 +64,12 @@ fn solid_contact_tcc_ecc_series_resistance() {
     let q = t1 / (0.5 / k1 + 1.0 / h_expect + 0.5 / k2);
     let (q_fe, _) = mortar.interface_flux(&hfun, Some(&st.lambda_n), &temp);
     let q_fe_area = q_fe / (1.0 * t);
-    let jump: f64 = slave.iter().map(|&s| temp[s]).sum::<f64>() / slave.len() as f64 - master.iter().map(|&m| temp[m]).sum::<f64>() / master.len() as f64;
-    println!("TCC: h = {h_expect:.4e} W/m²K, q = {q:.6e} W/m² (FE {q_fe_area:.6e}), ΔT = {:.6} K (FE {jump:.6})", q / h_expect);
+    let jump: f64 = slave.iter().map(|&s| temp[s]).sum::<f64>() / slave.len() as f64
+        - master.iter().map(|&m| temp[m]).sum::<f64>() / master.len() as f64;
+    println!(
+        "TCC: h = {h_expect:.4e} W/m²K, q = {q:.6e} W/m² (FE {q_fe_area:.6e}), ΔT = {:.6} K (FE {jump:.6})",
+        q / h_expect
+    );
     // heat flows from the hot upper (slave) block to the lower one
     assert!((q_fe_area - q).abs() < 1e-8 * q, "interface heat flux");
     assert!((jump - q / h_expect).abs() < 1e-8 * t1, "temperature jump");

@@ -32,10 +32,34 @@ fn m113_acceleration() {
         "M113",
         300.0,
         100.0,
-        &[("model", ch("M113")), ("engine", ch("Simple map")), ("transmission", ch("Automatic (simple map)")), ("driveline", ch("Braked differential steering")), ("brake", ch("Simple")), ("init_pos", v3(0.0, 0.0, 1.1))],
+        &[
+            ("model", ch("M113")),
+            ("engine", ch("Simple map")),
+            ("transmission", ch("Automatic (simple map)")),
+            ("driveline", ch("Braked differential steering")),
+            ("brake", ch("Simple")),
+            ("init_pos", v3(0.0, 0.0, 1.1)),
+        ],
     );
-    let t = bld.add("vehicle_terrain", "Ground", 100.0, 250.0, &[("type", ch("Rigid box patch")), ("length", n(200.0)), ("width", n(40.0))]);
-    let d = bld.add("vehicle_driver", "Driver", 500.0, 250.0, &[("type", ch("Path follower")), ("path", ch("Straight line")), ("path_length", n(200.0)), ("speed", f(FnSpec::Const { v: 1000.0 }))]);
+    let t = bld.add(
+        "vehicle_terrain",
+        "Ground",
+        100.0,
+        250.0,
+        &[("type", ch("Rigid box patch")), ("length", n(200.0)), ("width", n(40.0))],
+    );
+    let d = bld.add(
+        "vehicle_driver",
+        "Driver",
+        500.0,
+        250.0,
+        &[
+            ("type", ch("Path follower")),
+            ("path", ch("Straight line")),
+            ("path_length", n(200.0)),
+            ("speed", f(FnSpec::Const { v: 1000.0 })),
+        ],
+    );
     bld.con(t, "vehicle", v, "systems");
     bld.con(d, "vehicle", v, "systems");
     let mut p = bld.p;
@@ -60,9 +84,21 @@ fn m113_acceleration() {
     let p_eng_max = (380.0 * lbft_to_nm) * (3000.0 * std::f64::consts::PI / 30.0); // peak map power at 3000 rpm
     let a_max_chassis = (t_eng_max / (0.240 * 0.5 * 0.245)) / m_chassis;
     assert!(0.5 * m_chassis * v4 * v4 < p_eng_max * 4.0, "kinetic energy at 4 s exceeds engine power bound");
-    assert!(v2 > 0.0 && v2 < a_max_chassis * 2.0, "v(2 s) = {v2} m/s exceeds lossless tractive bound {}", a_max_chassis * 2.0);
-    assert!(v4 > 0.0 && v4 < a_max_chassis * 4.0, "v(4 s) = {v4} m/s exceeds lossless tractive bound {}", a_max_chassis * 4.0);
-    assert!(dx > 0.0 && dx < 0.5 * a_max_chassis * 16.0, "dx = {dx} m exceeds lossless tractive bound {}", 0.5 * a_max_chassis * 16.0);
+    assert!(
+        v2 > 0.0 && v2 < a_max_chassis * 2.0,
+        "v(2 s) = {v2} m/s exceeds lossless tractive bound {}",
+        a_max_chassis * 2.0
+    );
+    assert!(
+        v4 > 0.0 && v4 < a_max_chassis * 4.0,
+        "v(4 s) = {v4} m/s exceeds lossless tractive bound {}",
+        a_max_chassis * 4.0
+    );
+    assert!(
+        dx > 0.0 && dx < 0.5 * a_max_chassis * 16.0,
+        "dx = {dx} m exceeds lossless tractive bound {}",
+        0.5 * a_max_chassis * 16.0
+    );
 
     // Regression guard (origin: Chrono::Vehicle M113 template baseline run on rigid ground with SMC contact,
     // linearized implicit Euler dt = 0.5 ms, Barzilai-Borwein; tolerances 10–12 % cover track-shoe contact chatter)
@@ -71,11 +107,17 @@ fn m113_acceleration() {
     // monotone after the start-up (sampled every 0.5 s: the track makes the speed ripple by a few cm/s in between)
     for k in 2..8 {
         let (a, b) = (0.5 * k as f64, 0.5 * (k + 1) as f64);
-        assert!(speed[at(b)] > speed[at(a)], "speed not increasing between {a} s and {b} s: {} -> {}", speed[at(a)], speed[at(b)]);
+        assert!(
+            speed[at(b)] > speed[at(a)],
+            "speed not increasing between {a} s and {b} s: {} -> {}",
+            speed[at(a)],
+            speed[at(b)]
+        );
     }
     assert!(rel(dx, 7.00) < 0.12, "distance {dx} m vs regression-guard baseline 7.00 m");
     // kinematic consistency: displacement equals integral of forward speed
-    let dx_int: f64 = r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
+    let dx_int: f64 =
+        r.time.windows(2).zip(speed.windows(2)).map(|(tw, vw)| 0.5 * (vw[0] + vw[1]) * (tw[1] - tw[0])).sum();
     assert!(rel(dx, dx_int) < 0.03, "distance {dx} m vs integral of speed {dx_int} m");
     let drift = y.iter().fold(0.0f64, |m, v| m.max((v - y[0]).abs()));
     assert!(drift < 0.10, "lateral drift {drift} m");

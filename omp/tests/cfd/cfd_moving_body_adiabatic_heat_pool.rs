@@ -44,7 +44,11 @@ fn adiabatic_moving_body_keeps_the_heat_in_a_closed_box() {
         let n = (nx * ny) as usize;
         let (t, s) = (&v[4 * n..5 * n], &v[5 * n..6 * n]);
         let fluid: Vec<f64> = t.iter().zip(s).filter(|(_, s)| **s < 0.5).map(|(t, _)| *t as f64).collect();
-        (fluid.iter().map(|t| t - 1.0).sum(), fluid.iter().cloned().fold(f64::MAX, f64::min), fluid.iter().cloned().fold(f64::MIN, f64::max))
+        (
+            fluid.iter().map(|t| t - 1.0).sum(),
+            fluid.iter().cloned().fold(f64::MAX, f64::min),
+            fluid.iter().cloned().fold(f64::MIN, f64::max),
+        )
     };
     let (e0, _, _) = fluid_cells(&mut h);
     h.call(&format!("POSE 2 170 64 0.5 1 0 0 0 {:e} 0 0 0 0 0", -u), None, T).unwrap();

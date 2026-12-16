@@ -77,11 +77,7 @@ fn particles_stokes_settling() {
     let d_viz = &viz.domains[0];
     let dx = d_viz.dx;
     let lo = [-0.5 * d_viz.size[0], -0.5 * d_viz.size[1], -0.5 * d_viz.size[2]];
-    let vol = d_viz
-        .frames
-        .last()
-        .and_then(|f| f.vol.as_ref())
-        .expect("missing VolFrame");
+    let vol = d_viz.frames.last().and_then(|f| f.vol.as_ref()).expect("missing VolFrame");
     let [nx, ny, nz] = vol.n;
     let uy = vol.uy.decode();
 

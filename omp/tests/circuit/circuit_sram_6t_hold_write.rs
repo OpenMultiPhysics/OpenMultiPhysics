@@ -48,10 +48,7 @@ fn sram_6t_bistable_dc_hold_and_write_flip() {
     let rs = run(&ps, 0);
     let q_val = last(&rs, "VQ", "voltage");
     let qn_val = last(&rs, "VQn", "voltage");
-    assert!(
-        q_val > 1.75 && qn_val < 0.05,
-        "SRAM dc_op bistable state: Q={q_val:.4} V, Qn={qn_val:.4} V"
-    );
+    assert!(q_val > 1.75 && qn_val < 0.05, "SRAM dc_op bistable state: Q={q_val:.4} V, Qn={qn_val:.4} V");
 
     // 2. Transient read-hold (t in [0, 2 ns]) -> write-0 flip (t in [2, 5 ns]) -> hold (t in [5, 7 ns])
     let mut bt = B::new("sram_rw", "");
@@ -64,20 +61,23 @@ fn sram_6t_bistable_dc_hold_and_write_flip() {
         90.0,
         &[
             ("wave", ch("Function")),
-            ("fn", f(FnSpec::Table {
-                pts: vec![
-                    [0.0, 0.0],
-                    [0.45e-9, 0.0],
-                    [0.50e-9, 1.8],
-                    [1.50e-9, 1.8],
-                    [1.55e-9, 0.0],
-                    [2.45e-9, 0.0],
-                    [2.50e-9, 1.8],
-                    [4.50e-9, 1.8],
-                    [4.55e-9, 0.0],
-                    [8.00e-9, 0.0],
-                ],
-            })),
+            (
+                "fn",
+                f(FnSpec::Table {
+                    pts: vec![
+                        [0.0, 0.0],
+                        [0.45e-9, 0.0],
+                        [0.50e-9, 1.8],
+                        [1.50e-9, 1.8],
+                        [1.55e-9, 0.0],
+                        [2.45e-9, 0.0],
+                        [2.50e-9, 1.8],
+                        [4.50e-9, 1.8],
+                        [4.55e-9, 0.0],
+                        [8.00e-9, 0.0],
+                    ],
+                }),
+            ),
         ],
     );
     // BL starts at 1.8 V (read precharge), drops to 0.0 V during write [2.2 ns, 4.8 ns]
@@ -88,16 +88,19 @@ fn sram_6t_bistable_dc_hold_and_write_flip() {
         180.0,
         &[
             ("wave", ch("Function")),
-            ("fn", f(FnSpec::Table {
-                pts: vec![
-                    [0.0, 1.8],
-                    [2.15e-9, 1.8],
-                    [2.20e-9, 0.0],
-                    [4.80e-9, 0.0],
-                    [4.85e-9, 1.8],
-                    [8.00e-9, 1.8],
-                ],
-            })),
+            (
+                "fn",
+                f(FnSpec::Table {
+                    pts: vec![
+                        [0.0, 1.8],
+                        [2.15e-9, 1.8],
+                        [2.20e-9, 0.0],
+                        [4.80e-9, 0.0],
+                        [4.85e-9, 1.8],
+                        [8.00e-9, 1.8],
+                    ],
+                }),
+            ),
         ],
     );
     let blb = bt.add("el_vsource", "BLB", 400.0, 180.0, &[("dc", n(1.8))]);

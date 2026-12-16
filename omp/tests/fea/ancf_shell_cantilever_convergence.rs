@@ -24,8 +24,29 @@ const P: f64 = 0.05;
 /// Tip deflection (downwards positive) of the strip meshed with elements of `size`.
 fn tip_deflection(element: &str, size: f64) -> f64 {
     let mut bld = B::new("strip", "");
-    let sh = bld.add("fe_shell", "Plate", 300.0, 100.0, &[("element", ch(element)), ("size", n(size)), ("min_size", n(size)), ("t", n(T)), ("E", n(E)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
-    bld.set_fe(sh, shell(vec![union(Shape::Rect { center: [0.5 * L, 0.5 * BW], size: [L, BW], angle: 0.0 })], vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [L, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let sh = bld.add(
+        "fe_shell",
+        "Plate",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(size)),
+            ("min_size", n(size)),
+            ("t", n(T)),
+            ("E", n(E)),
+            ("nu", n(0.0)),
+            ("rho", n(1000.0)),
+            ("gravity", b(false)),
+        ],
+    );
+    bld.set_fe(
+        sh,
+        shell(
+            vec![union(Shape::Rect { center: [0.5 * L, 0.5 * BW], size: [L, BW], angle: 0.0 })],
+            vec![plane_area("root", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("tip", [L, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+    );
     bld.fix(sh, "root", 100.0, 100.0);
     let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(0.0, 0.0, -P))]);
     bld.con(fz, "to", sh, "tip");
@@ -44,8 +65,14 @@ fn ancf_shell_cantilever_convergence() {
         let err: Vec<f64> = [0.2, 0.1, 0.05].iter().map(|h| tip_deflection(element, *h) / exact - 1.0).collect();
         let p01 = (err[0] / err[1]).abs().log2();
         let p12 = (err[1] / err[2]).abs().log2();
-        println!("{element}: δ / Timoshenko − 1 = {:+.5} / {:+.5} / {:+.5} at size 0.2 / 0.1 / 0.05, observed order {p01:.2} and {p12:.2}", err[0], err[1], err[2]);
-        assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "{element}: error not decreasing ({err:?})");
+        println!(
+            "{element}: δ / Timoshenko − 1 = {:+.5} / {:+.5} / {:+.5} at size 0.2 / 0.1 / 0.05, observed order {p01:.2} and {p12:.2}",
+            err[0], err[1], err[2]
+        );
+        assert!(
+            err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(),
+            "{element}: error not decreasing ({err:?})"
+        );
         assert!(p01 >= 1.8 && p12 >= 1.8, "{element}: observed order {p01:.2} / {p12:.2} below 1.8 (errors {err:?})");
         assert!(err[2].abs() < 1.5e-3, "{element}: error {:+.5} at the finest mesh", err[2]);
     }

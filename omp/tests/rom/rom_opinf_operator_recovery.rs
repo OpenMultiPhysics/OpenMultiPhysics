@@ -5,8 +5,8 @@
 //!   the operator error between Δt and Δt/2 between 3 and 8);
 //! * a quadratic model dx/dt = A x + H (x ⊗ x) from exact data: A and H to round-off.
 
-use omp::rom::linalg::{expm, DMat};
-use omp::rom::{opinf_fit, OpInfOptions, TimeMode, Trajectory};
+use omp::rom::linalg::{DMat, expm};
+use omp::rom::{OpInfOptions, TimeMode, Trajectory, opinf_fit};
 
 fn a_c() -> DMat {
     DMat::from_rows(&[vec![-1.0, 2.0, 0.0], vec![-2.0, -1.0, 0.5], vec![0.0, 0.0, -3.0]]).unwrap()
@@ -28,7 +28,15 @@ fn max_err(a: &DMat, b: &DMat) -> f64 {
 fn discrete_operators_recovered_exactly() {
     let dt = 0.05;
     let (a, b) = (a_c(), b_c());
-    let aug = DMat::from_fn(4, 4, |i, j| if i < 3 && j < 3 { a.at(i, j) } else if i < 3 && j == 3 { b[i] } else { 0.0 });
+    let aug = DMat::from_fn(4, 4, |i, j| {
+        if i < 3 && j < 3 {
+            a.at(i, j)
+        } else if i < 3 && j == 3 {
+            b[i]
+        } else {
+            0.0
+        }
+    });
     let e = expm(&aug.scale(dt));
     let ad = DMat::from_fn(3, 3, |i, j| e.at(i, j));
     let bd = DMat::from_fn(3, 1, |i, _| e.at(i, 3));
@@ -45,7 +53,13 @@ fn discrete_operators_recovered_exactly() {
         }
         x = xn;
     }
-    let opts = OpInfOptions { mode: TimeMode::Discrete { dt }, constant: false, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 };
+    let opts = OpInfOptions {
+        mode: TimeMode::Discrete { dt },
+        constant: false,
+        quadratic: false,
+        reg_linear: 0.0,
+        reg_quadratic: 0.0,
+    };
     let sys = opinf_fit(&[tr], &opts).unwrap();
     let (ea, eb) = (max_err(&sys.a, &ad), max_err(&sys.b, &bd));
     println!("discrete OpInf: max |A - A_d| = {ea:.2e}, max |B - B_d| = {eb:.2e}");
@@ -124,7 +138,10 @@ fn finite_difference_opinf_converges_second_order() {
     let e1 = max_err(&opinf_fit(&[trajectory(0.02, 4.0)], &opts).unwrap().a, &a_c());
     let e2 = max_err(&opinf_fit(&[trajectory(0.01, 4.0)], &opts).unwrap().a, &a_c());
     let ratio = e1 / e2;
-    println!("FD OpInf: err(dt=0.02) = {e1:.3e}, err(dt=0.01) = {e2:.3e}, ratio {ratio:.2} (order {:.2})", ratio.log2());
+    println!(
+        "FD OpInf: err(dt=0.02) = {e1:.3e}, err(dt=0.01) = {e2:.3e}, ratio {ratio:.2} (order {:.2})",
+        ratio.log2()
+    );
     // numpy prototype: 1.10e-3, 2.00e-4, ratio 5.5
     assert!(e2 < 1e-3);
     assert!(ratio > 3.0 && ratio < 8.0, "observed order {} is not about 2", ratio.log2());
@@ -145,7 +162,12 @@ fn quadratic_operator_recovered_exactly() {
         tr.inputs.push(vec![]);
         tr.derivs.as_mut().unwrap().push(dx);
     }
-    let opts = OpInfOptions { mode: TimeMode::Continuous { max_step: 0.01 }, constant: false, quadratic: true, ..Default::default() };
+    let opts = OpInfOptions {
+        mode: TimeMode::Continuous { max_step: 0.01 },
+        constant: false,
+        quadratic: true,
+        ..Default::default()
+    };
     let sys = opinf_fit(&[tr], &opts).unwrap();
     let (ea, eh) = (max_err(&sys.a, &a), max_err(&sys.h, &h));
     println!("quadratic OpInf: |A| err {ea:.2e}, |H| err {eh:.2e}");

@@ -27,16 +27,42 @@ fn full_open_flow() -> f64 {
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let mix = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let g = mix.gamma(T0);
-    CD * 0.25 * std::f64::consts::PI * D * D * P_HI / (mix.r * T0).sqrt() * g.sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)))
+    CD * 0.25 * std::f64::consts::PI * D * D * P_HI / (mix.r * T0).sqrt()
+        * g.sqrt()
+        * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)))
 }
 
 fn cam_model() -> Project {
     let w = RPM * std::f64::consts::PI / 30.0;
     let mut b = B::new("cam valve", "");
-    let sup = b.add("gas_ambient", "Supply", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_HI })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let sup = b.add(
+        "gas_ambient",
+        "Supply",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_HI })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     let cam = FnSpec::Table { pts: vec![[-360.0, 0.0], [-60.0, 0.0], [0.0, 1.0], [60.0, 0.0], [360.0, 0.0]] };
-    let v = b.add("gas_valve", "Valve", 200.0, 0.0, &[("d", n(D)), ("cd", n(CD)), ("control", ch("Crank angle (cycle, crank interface)")), ("cam", f(cam)), ("period", n(720.0))]);
-    let sink = b.add("gas_ambient", "Sink", 400.0, 0.0, &[("p", f(FnSpec::Const { v: P_LO })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let v = b.add(
+        "gas_valve",
+        "Valve",
+        200.0,
+        0.0,
+        &[
+            ("d", n(D)),
+            ("cd", n(CD)),
+            ("control", ch("Crank angle (cycle, crank interface)")),
+            ("cam", f(cam)),
+            ("period", n(720.0)),
+        ],
+    );
+    let sink = b.add(
+        "gas_ambient",
+        "Sink",
+        400.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_LO })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     let shaft = b.add("shaft", "Cam", 200.0, 150.0, &[("inertia", n(1e-2)), ("speed0", n(w))]);
     let drive = b.add("motor_speed", "Drive", 200.0, 300.0, &[("speed", f(FnSpec::Const { v: w }))]);
     b.con(sup, "node", v, "a");
@@ -54,9 +80,33 @@ fn cam_model() -> Project {
 
 fn check_model(check: bool) -> Project {
     let mut b = B::new("check valve", "");
-    let lo = b.add("gas_ambient", "Low", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_LO })), ("T", f(FnSpec::Const { v: T0 }))]);
-    let v = b.add("gas_valve", "Valve", 200.0, 0.0, &[("d", n(D)), ("cd", n(CD)), ("control", ch("Time function")), ("f", f(FnSpec::Const { v: 1.0 })), ("check", Value::Bool(check))]);
-    let hi = b.add("gas_ambient", "High", 400.0, 0.0, &[("p", f(FnSpec::Const { v: P_HI })), ("T", f(FnSpec::Const { v: T0 }))]);
+    let lo = b.add(
+        "gas_ambient",
+        "Low",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_LO })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
+    let v = b.add(
+        "gas_valve",
+        "Valve",
+        200.0,
+        0.0,
+        &[
+            ("d", n(D)),
+            ("cd", n(CD)),
+            ("control", ch("Time function")),
+            ("f", f(FnSpec::Const { v: 1.0 })),
+            ("check", Value::Bool(check)),
+        ],
+    );
+    let hi = b.add(
+        "gas_ambient",
+        "High",
+        400.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_HI })), ("T", f(FnSpec::Const { v: T0 }))],
+    );
     b.con(lo, "node", v, "a");
     b.con(v, "b", hi, "node");
     let s = &mut b.p.study;
@@ -93,7 +143,11 @@ fn cam_valve_follows_the_profile_and_check_valve_blocks_reverse_flow() {
         }
     }
     assert!(n_open >= 90 && n_closed > 500, "samples in the open/closed windows: {n_open}/{n_closed}");
-    assert!(worst < 0.03, "flow deviates from f(θ)·ṁ_full by {:.2} % of the full-open flow {m_full} kg/s", 100.0 * worst);
+    assert!(
+        worst < 0.03,
+        "flow deviates from f(θ)·ṁ_full by {:.2} % of the full-open flow {m_full} kg/s",
+        100.0 * worst
+    );
     let peak = md.iter().cloned().fold(f64::MIN, f64::max);
     assert!(rel(peak, m_full) < 0.03, "peak flow {peak} kg/s vs {m_full} kg/s");
 
@@ -101,5 +155,9 @@ fn cam_valve_follows_the_profile_and_check_valve_blocks_reverse_flow() {
     let blocked = last(&run(&check_model(true), 0), "Valve", "mass flow");
     assert!(blocked.abs() < 1e-9, "check valve passes {blocked} kg/s against its direction");
     let reverse = last(&run(&check_model(false), 0), "Valve", "mass flow");
-    assert!(reverse < 0.0 && rel(-reverse, m_full) < 3e-3, "reverse flow of the plain valve {reverse} kg/s vs {} kg/s", -m_full);
+    assert!(
+        reverse < 0.0 && rel(-reverse, m_full) < 3e-3,
+        "reverse flow of the plain valve {reverse} kg/s vs {} kg/s",
+        -m_full
+    );
 }

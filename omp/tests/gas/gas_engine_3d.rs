@@ -5,7 +5,13 @@
 use crate::common::*;
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).unwrap_or_else(|| panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())).2
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .unwrap_or_else(|| {
+            panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())
+        })
+        .2
 }
 
 /// The example with a heavy flywheel (constant speed).
@@ -34,9 +40,11 @@ fn piston_body_matches_crank_kinematics() {
     let (pk3, pk0) = (metric(&r3, "Cylinder", "peak pressure"), metric(&r0, "Cylinder", "peak pressure"));
     assert!(pk0 > 30.0, "peak pressure {pk0} bar");
     assert!(rel(pk3, pk0) < 0.05, "peak pressure 3D {pk3} vs 0D {pk0} bar");
-    let (i3, i0) = (metric(&r3, "Cylinder", "IMEP (net, last cycle)"), metric(&r0, "Cylinder", "IMEP (net, last cycle)"));
+    let (i3, i0) =
+        (metric(&r3, "Cylinder", "IMEP (net, last cycle)"), metric(&r0, "Cylinder", "IMEP (net, last cycle)"));
     assert!(i0 > 5.0 && rel(i3, i0) < 0.05, "IMEP 3D {i3} vs 0D {i0} bar");
-    let (a3, a0) = (metric(&r3, "Cylinder", "angle of peak pressure"), metric(&r0, "Cylinder", "angle of peak pressure"));
+    let (a3, a0) =
+        (metric(&r3, "Cylinder", "angle of peak pressure"), metric(&r0, "Cylinder", "angle of peak pressure"));
     assert!((a3 - a0).abs() < 3.0, "peak angle 3D {a3} vs 0D {a0}");
     // the piston body drives the volume: the cylinder volume swings between the clearance and clearance + swept volume
     let v = channel(&r3, "Cylinder", "volume");

@@ -22,7 +22,12 @@ use crate::util::*;
 #[test]
 fn volume_delta_tracking_matches_the_analytic_integrals() {
     let Some(c) = gpu_check("volume") else { return };
-    assert_eq!(num(&c["majorant_bound"]["violations"]), 0.0, "a brick majorant is below the extinction: {}", c["majorant_bound"]);
+    assert_eq!(
+        num(&c["majorant_bound"]["violations"]),
+        0.0,
+        "a brick majorant is below the extinction: {}",
+        c["majorant_bound"]
+    );
     for name in ["gaussian_blob", "slab", "color_ramp", "single_scattering"] {
         let r = &c[name];
         assert!(r["pass"] == true, "{name}: {r}");

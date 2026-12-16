@@ -62,7 +62,10 @@ fn orbit_closes_and_keyframes_interpolate() {
         for s in [0.0, 0.1, 0.37, 0.5, 0.8, 1.0] {
             let got = eye(turns, elev, &c, s);
             let err = len3(sub3(got, eye_of(turns, elev, s)));
-            assert!(err < 1e-9 * c.dist, "orbit turns {turns}, elevation {elev:?}, s {s}: eye {got:?} is {err:e} m from the formula");
+            assert!(
+                err < 1e-9 * c.dist,
+                "orbit turns {turns}, elevation {elev:?}, s {s}: eye {got:?} is {err:e} m from the formula"
+            );
         }
     }
     let e0 = eye(1.0, None, &c, 0.0);
@@ -73,7 +76,11 @@ fn orbit_closes_and_keyframes_interpolate() {
     let a0 = (e0[1] - c.center[1]).atan2(e0[0] - c.center[0]);
     for (turns, sign) in [(1.0, 1.0), (-1.0, -1.0)] {
         let q = dazimuth(eye(turns, None, &c, 0.25), c.center, a0);
-        assert!((q - sign * PI / 2.0).abs() < 1e-9, "quarter turn of {turns} turns: azimuth change {q} rad, expected {}", sign * PI / 2.0);
+        assert!(
+            (q - sign * PI / 2.0).abs() < 1e-9,
+            "quarter turn of {turns} turns: azimuth change {q} rad, expected {}",
+            sign * PI / 2.0
+        );
     }
     // frames of a looping orbit: equal azimuth steps of 360 / n degrees, also from the last frame to the first
     let orbit = CameraPath::Orbit { turns: 1.0, elevation_deg: None };
@@ -81,7 +88,11 @@ fn orbit_closes_and_keyframes_interpolate() {
     let az: Vec<f64> = (0..n).map(|k| dazimuth(eye(1.0, None, &c, orbit.param(k, n)), c.center, a0)).collect();
     for k in 0..n {
         let step = (az[(k + 1) % n] - az[k] + PI).rem_euclid(2.0 * PI) - PI;
-        assert!((step - 2.0 * PI / n as f64).abs() < 1e-9, "frame {k}: azimuth step {step} rad, expected {}", 2.0 * PI / n as f64);
+        assert!(
+            (step - 2.0 * PI / n as f64).abs() < 1e-9,
+            "frame {k}: azimuth step {step} rad, expected {}",
+            2.0 * PI / n as f64
+        );
     }
     // parameters of the other paths run from 0 to 1 over n frames
     let half_turn = CameraPath::Orbit { turns: 0.5, elevation_deg: None };
@@ -89,10 +100,15 @@ fn orbit_closes_and_keyframes_interpolate() {
     assert_eq!(CameraPath::Keyframes(vec![]).param(3, 7), 3.0 / 6.0);
 
     // ---- keyframes: the keys (given out of order), the rest outside, linear and quadratic motion, the tangent
-    let keys = vec![key(2.5, [4.0, 1.0, 3.0], [1.0, 0.0, 0.5], 30.0), key(0.0, [0.0, -5.0, 1.0], [0.0, 0.0, 0.0], 45.0), key(1.0, [3.0, -3.0, 2.0], [0.5, 0.0, 0.2], 40.0)];
+    let keys = vec![
+        key(2.5, [4.0, 1.0, 3.0], [1.0, 0.0, 0.5], 30.0),
+        key(0.0, [0.0, -5.0, 1.0], [0.0, 0.0, 0.0], 45.0),
+        key(1.0, [3.0, -3.0, 2.0], [0.5, 0.0, 0.2], 40.0),
+    ];
     for k in &keys {
         let (got, want) = (pose_at(&keys, &c, k.t), pose_of(&k.cam, &c));
-        let err = len3(sub3(got.eye, want.eye)).max(len3(sub3(got.target, want.target))).max((got.fov - want.fov).abs());
+        let err =
+            len3(sub3(got.eye, want.eye)).max(len3(sub3(got.target, want.target))).max((got.fov - want.fov).abs());
         assert!(err < 1e-12, "key at t = {}: pose differs by {err:e}", k.t);
     }
     let (first, last) = (pose_of(&keys[1].cam, &c), pose_of(&keys[0].cam, &c));
@@ -109,7 +125,9 @@ fn orbit_closes_and_keyframes_interpolate() {
     let lin_keys: Vec<CameraKey> = [0.0, 0.7, 1.9, 4.0].into_iter().map(lin).collect();
     for t in [0.05, 0.4, 0.7, 1.33, 1.9, 2.8, 3.99] {
         let p = pose_at(&lin_keys, &c, t);
-        let err = len3(sub3(p.eye, add3(a, mul3(b, t)))).max(len3(sub3(p.target, add3(a2, mul3(b2, t))))).max((p.fov - (40.0 + 5.0 * t)).abs());
+        let err = len3(sub3(p.eye, add3(a, mul3(b, t))))
+            .max(len3(sub3(p.target, add3(a2, mul3(b2, t)))))
+            .max((p.fov - (40.0 + 5.0 * t)).abs());
         assert!(err < 1e-12, "linear motion at t = {t}: error {err:e}");
     }
     // quadratic motion on a uniform grid, between interior keys (t in [1, 3] of keys at 0..4): eye = (t^2, -2 t^2, 1 + t^2 / 2)
@@ -122,10 +140,14 @@ fn orbit_closes_and_keyframes_interpolate() {
     }
     // the velocity through the interior key at t = 1 is the finite-difference tangent (v[2] - v[0]) / (t2 - t0), both sides
     let (tk, eps) = (1.0, 1e-6);
-    let (e_prev, e_key, e_next) = (pose_at(&keys, &c, tk - eps).eye, pose_at(&keys, &c, tk).eye, pose_at(&keys, &c, tk + eps).eye);
+    let (e_prev, e_key, e_next) =
+        (pose_at(&keys, &c, tk - eps).eye, pose_at(&keys, &c, tk).eye, pose_at(&keys, &c, tk + eps).eye);
     let tangent = mul3(sub3([4.0, 1.0, 3.0], [0.0, -5.0, 1.0]), 1.0 / (2.5 - 0.0));
     let (v_left, v_right) = (mul3(sub3(e_key, e_prev), 1.0 / eps), mul3(sub3(e_next, e_key), 1.0 / eps));
-    assert!(len3(sub3(v_left, tangent)) < 1e-4 && len3(sub3(v_right, tangent)) < 1e-4, "velocity at the key: left {v_left:?}, right {v_right:?}, expected {tangent:?}");
+    assert!(
+        len3(sub3(v_left, tangent)) < 1e-4 && len3(sub3(v_right, tangent)) < 1e-4,
+        "velocity at the key: left {v_left:?}, right {v_right:?}, expected {tangent:?}"
+    );
 
     // the up vector comes out of unit length even when the keys give a longer one
     let tall = CameraKey { t: 0.0, cam: CameraParams { up: Some([0.0, 0.0, 2.0]), ..Default::default() } };
@@ -153,12 +175,22 @@ fn orbit_closes_and_keyframes_interpolate() {
 
     // ---- validation of the parameters
     assert!(CameraPath::Keyframes(vec![]).validate().is_err(), "no keys");
-    assert!(CameraPath::Keyframes(vec![key(1.0, [0.0; 3], [1.0; 3], 40.0), key(1.0, [1.0; 3], [1.0; 3], 40.0)]).validate().is_err(), "two keys at the same time");
-    assert!(CameraPath::Keyframes(vec![key(f64::NAN, [0.0; 3], [1.0; 3], 40.0)]).validate().is_err(), "a key time that is not a number");
+    assert!(
+        CameraPath::Keyframes(vec![key(1.0, [0.0; 3], [1.0; 3], 40.0), key(1.0, [1.0; 3], [1.0; 3], 40.0)])
+            .validate()
+            .is_err(),
+        "two keys at the same time"
+    );
+    assert!(
+        CameraPath::Keyframes(vec![key(f64::NAN, [0.0; 3], [1.0; 3], 40.0)]).validate().is_err(),
+        "a key time that is not a number"
+    );
     assert!(CameraPath::Orbit { turns: 1.0, elevation_deg: Some(90.0) }.validate().is_err(), "elevation 90 degrees");
     assert!(CameraPath::Orbit { turns: 1.0, elevation_deg: Some(89.9) }.validate().is_ok());
     assert!(CameraPath::Orbit { turns: f64::INFINITY, elevation_deg: None }.validate().is_err());
     assert!(CameraPath::Follow { body: "  ".to_string(), offset: [0.0; 3] }.validate().is_err());
     assert!(CameraPath::parse("orbit:abc").is_err() && CameraPath::parse("orbit:1:20:3").is_err());
-    assert!(matches!(CameraPath::parse("orbit:-2:30"), Ok(CameraPath::Orbit { turns, elevation_deg: Some(e) }) if turns == -2.0 && e == 30.0));
+    assert!(
+        matches!(CameraPath::parse("orbit:-2:30"), Ok(CameraPath::Orbit { turns, elevation_deg: Some(e) }) if turns == -2.0 && e == 30.0)
+    );
 }

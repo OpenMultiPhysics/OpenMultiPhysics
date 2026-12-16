@@ -48,10 +48,22 @@ fn psor_apgd_admm_slip_the_brake_and_agree() {
         assert!(slip > 100.0, "{label}: slip speed {slip:.2} rad/s: the brake locked");
         assert!((t_brake + 10.0).abs() < 1e-3, "{label}: brake torque {t_brake:.5} N.m vs -10 N.m");
         assert!(rel(t_em, 10.0) < 1e-3, "{label}: electromagnetic torque {t_em:.5} N.m vs the brake torque 10 N.m");
-        assert!(rel(p_brake, 10.0 * slip) < 1e-4, "{label}: brake power {p_brake:.2} W vs torque * slip = {:.2} W", 10.0 * slip);
-        assert!(rel(600.0 * i_dc, p_el) < 1e-3, "{label}: DC power {:.2} W vs motor electrical power {p_el:.2} W", 600.0 * i_dc);
+        assert!(
+            rel(p_brake, 10.0 * slip) < 1e-4,
+            "{label}: brake power {p_brake:.2} W vs torque * slip = {:.2} W",
+            10.0 * slip
+        );
+        assert!(
+            rel(600.0 * i_dc, p_el) < 1e-3,
+            "{label}: DC power {:.2} W vs motor electrical power {p_el:.2} W",
+            600.0 * i_dc
+        );
         let other_loss = 600.0 * i_dc - p_brake - p_cu;
-        assert!(other_loss > 0.0, "{label}: DC power {:.2} W does not cover brake power {p_brake:.2} W + copper loss {p_cu:.2} W", 600.0 * i_dc);
+        assert!(
+            other_loss > 0.0,
+            "{label}: DC power {:.2} W does not cover brake power {p_brake:.2} W + copper loss {p_cu:.2} W",
+            600.0 * i_dc
+        );
 
         match base {
             None => base = Some((slip, i_dc, p_el)),

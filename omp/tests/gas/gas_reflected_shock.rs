@@ -7,7 +7,23 @@ use crate::common::*;
 fn reflected_shock_pressure_at_a_closed_end() {
     let (p1, t1, u1) = (1.0e5, 300.0, 100.0);
     let mut b = B::new("reflected shock", "");
-    b.add("gas_pipe", "Pipe", 0.0, 0.0, &[("length", n(1.0)), ("d_a", n(0.05)), ("d_b", n(0.05)), ("ncells", i(500)), ("friction", ch("Frictionless")), ("p0", n(p1)), ("T0", n(t1)), ("u0", n(u1)), ("probes", Value::Text("0.9".into()))]);
+    b.add(
+        "gas_pipe",
+        "Pipe",
+        0.0,
+        0.0,
+        &[
+            ("length", n(1.0)),
+            ("d_a", n(0.05)),
+            ("d_b", n(0.05)),
+            ("ncells", i(500)),
+            ("friction", ch("Frictionless")),
+            ("p0", n(p1)),
+            ("T0", n(t1)),
+            ("u0", n(u1)),
+            ("probes", Value::Text("0.9".into())),
+        ],
+    );
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("species_out", Value::Text(String::new()))]);
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
@@ -31,5 +47,9 @@ fn reflected_shock_pressure_at_a_closed_end() {
     let pr = last(&r, "Pipe", "pressure @ 0.9 m");
     assert!(rel(pr, p2) < 0.015, "pressure behind the reflected shock {pr} Pa vs {p2} Pa");
     assert!(rel(last(&r, "Pipe", "pressure b"), p2) < 0.015, "wall pressure {} Pa", last(&r, "Pipe", "pressure b"));
-    assert!(last(&r, "Pipe", "velocity b").abs() < 5.0, "gas at the wall at rest: {} m/s", last(&r, "Pipe", "velocity b"));
+    assert!(
+        last(&r, "Pipe", "velocity b").abs() < 5.0,
+        "gas at the wall at rest: {} m/s",
+        last(&r, "Pipe", "velocity b")
+    );
 }

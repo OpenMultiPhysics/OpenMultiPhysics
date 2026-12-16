@@ -41,7 +41,10 @@ fn gpu_cg_bicgstab_vs_cpu() {
     let g = GpuCsr::new(&a, Precision::F32).expect("upload");
     let mut x = vec![0.0; nn];
     let st = g.cg(&a, &b, &mut x, true, &opts).expect("gpu cg");
-    println!("CG: {} -> {} iterations (CPU Jacobi-CG {}), rel residual {:.2e}, {:.3} s", st.method, st.iterations, cpu.iterations, st.relative_residual, st.solve_time);
+    println!(
+        "CG: {} -> {} iterations (CPU Jacobi-CG {}), rel residual {:.2e}, {:.3} s",
+        st.method, st.iterations, cpu.iterations, st.relative_residual, st.solve_time
+    );
     assert!(st.converged, "GPU CG {:?} after {} iterations", st.reason, st.iterations);
     let mut r = vec![0.0; nn];
     a.residual(&b, &x, &mut r);
@@ -49,7 +52,11 @@ fn gpu_cg_bicgstab_vs_cpu() {
     let e = rel_err(&x, &xd);
     assert!(e <= 1e-5, "GPU CG error vs LU {e:.2e}");
     assert!(st.iterations <= 3 * cpu.iterations + 100, "GPU iterations {} vs CPU {}", st.iterations, cpu.iterations);
-    assert!(st.history.len() >= 2 && st.history.windows(2).all(|w| w[1] < w[0]), "refinement history must decrease: {:?}", st.history);
+    assert!(
+        st.history.len() >= 2 && st.history.windows(2).all(|w| w[1] < w[0]),
+        "refinement history must decrease: {:?}",
+        st.history
+    );
 
     // unpreconditioned must agree as well (the Poisson diagonal is constant, so same iterates)
     let mut xn = vec![0.0; nn];
@@ -65,7 +72,10 @@ fn gpu_cg_bicgstab_vs_cpu() {
     let g = GpuCsr::new(&a, Precision::F32).expect("upload");
     let mut x = vec![0.0; nn];
     let st = g.bicgstab(&a, &b, &mut x, true, &opts).expect("gpu bicgstab");
-    println!("BiCGStab: {} -> {} iterations (CPU {}), rel residual {:.2e}, {:.3} s", st.method, st.iterations, cpu.iterations, st.relative_residual, st.solve_time);
+    println!(
+        "BiCGStab: {} -> {} iterations (CPU {}), rel residual {:.2e}, {:.3} s",
+        st.method, st.iterations, cpu.iterations, st.relative_residual, st.solve_time
+    );
     assert!(st.converged, "GPU BiCGStab {:?} after {} iterations", st.reason, st.iterations);
     a.residual(&b, &x, &mut r);
     assert!(norm2(&r) <= 1.0001 * opts.rtol * norm2(&b), "true residual {:.3e}", norm2(&r) / norm2(&b));

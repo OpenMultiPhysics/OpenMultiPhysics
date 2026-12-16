@@ -21,8 +21,30 @@ fn electrostatics_surface_charge_gauss() {
     let eps = 3.0 * e0;
     let area = w * w;
     let mut bld = B::new("surface charge slab", "");
-    let bl = bld.add("fe_solid", "Dielectric", 300.0, 100.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.001)), ("min_size", n(0.001)), ("eps", n(eps))]);
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("ground", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("free face", [d, 0.0, 0.0], [1.0, 0.0, 0.0])]));
+    let bl = bld.add(
+        "fe_solid",
+        "Dielectric",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.001)),
+            ("min_size", n(0.001)),
+            ("eps", n(eps)),
+        ],
+    );
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("ground", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("free face", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ],
+        ),
+    );
     let g = bld.add("voltage_bc", "Ground", 100.0, 100.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(g, "surface", bl, "ground");
     let sc = bld.add("surface_charge", "Film", 500.0, 100.0, &[("sigma_s", f(FnSpec::Const { v: sigma_s }))]);
@@ -34,7 +56,10 @@ fn electrostatics_surface_charge_gauss() {
     let r = run(&p, 0);
     let q_charge = sigma_s * area;
     let q_ground = last(&r, "Ground", "charge Q");
-    assert!(q_ground < 0.0, "a positive surface charge must induce a negative charge on the ground electrode: {q_ground} C");
+    assert!(
+        q_ground < 0.0,
+        "a positive surface charge must induce a negative charge on the ground electrode: {q_ground} C"
+    );
     assert!(rel(q_ground, -q_charge) < 1e-6, "Q_ground = {q_ground} C, expected −σ_s A = {} C", -q_charge);
     let free = last(&r, "Dielectric", "free charge (total)");
     assert!(rel(free, q_charge) < 1e-6, "free charge {free} C, expected σ_s A = {q_charge} C");

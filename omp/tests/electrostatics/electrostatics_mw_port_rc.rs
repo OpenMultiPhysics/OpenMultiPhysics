@@ -20,9 +20,37 @@ fn electrostatics_mw_port_rc() {
     let c_inst_half = area / (0.5 * d / eps1 + 0.5 * d / eps2);
     let r_s = 0.5 * tau_half / c_inst_half;
     let mut bld = B::new("leaky two-layer capacitor behind a series resistor", "");
-    let bl = bld.add("fe_solid", "Slab", 300.0, 200.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.00125)), ("min_size", n(0.00125)), ("eps", n(eps1)), ("sigma", n(0.0))]);
-    let right = fe::Area { name: "layer 2".into(), sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }], surface_only: false };
-    bld.set_fe(bl, solid_box([0.0; 3], [d, w, w], vec![plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]), plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]), right]));
+    let bl = bld.add(
+        "fe_solid",
+        "Slab",
+        300.0,
+        200.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.00125)),
+            ("min_size", n(0.00125)),
+            ("eps", n(eps1)),
+            ("sigma", n(0.0)),
+        ],
+    );
+    let right = fe::Area {
+        name: "layer 2".into(),
+        sel: vec![fe::Selector::Box { min: [0.5 * d, -1.0, -1.0], max: [2.0 * d, 1.0, 1.0] }],
+        surface_only: false,
+    };
+    bld.set_fe(
+        bl,
+        solid_box(
+            [0.0; 3],
+            [d, w, w],
+            vec![
+                plane_area("plus", [0.0; 3], [1.0, 0.0, 0.0]),
+                plane_area("zero", [d, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                right,
+            ],
+        ),
+    );
     let vp = bld.add("voltage_bc", "Plus", 150.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
     bld.con(vp, "surface", bl, "plus");
     let vg = bld.add("voltage_bc", "Ground", 450.0, 200.0, &[("V", f(FnSpec::Const { v: 0.0 }))]);
@@ -53,11 +81,21 @@ fn electrostatics_mw_port_rc() {
     let (a2, a1) = (r_s * c_inst * tau, tau + r_s * c_dc);
     let disc = (a1 * a1 - 4.0 * a2).sqrt();
     let poles = [(-a1 + disc) / (2.0 * a2), (-a1 - disc) / (2.0 * a2)];
-    let u_exact = |t: f64| v0 * (1.0 + (0..2).map(|k| (1.0 + poles[k] * tau) / (poles[k] * a2 * (poles[k] - poles[1 - k])) * (poles[k] * t).exp()).sum::<f64>());
+    let u_exact = |t: f64| {
+        v0 * (1.0
+            + (0..2)
+                .map(|k| (1.0 + poles[k] * tau) / (poles[k] * a2 * (poles[k] - poles[1 - k])) * (poles[k] * t).exp())
+                .sum::<f64>())
+    };
     let u = channel(&r, "Plus", "surface potential (mean)");
     for frac in [0.25, 0.5, 1.0, 2.0, 4.0] {
         let k = index_at_time(&r.time, frac * tau);
         let t = r.time[k];
-        assert!((u[k] - u_exact(t)).abs() < 0.01 * v0, "t = {t} s: electrode voltage {} V, expected {} V (two-pole Maxwell–Wagner response)", u[k], u_exact(t));
+        assert!(
+            (u[k] - u_exact(t)).abs() < 0.01 * v0,
+            "t = {t} s: electrode voltage {} V, expected {} V (two-pole Maxwell–Wagner response)",
+            u[k],
+            u_exact(t)
+        );
     }
 }

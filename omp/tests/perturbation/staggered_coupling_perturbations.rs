@@ -32,7 +32,8 @@ enum Perturb {
     SolverApgd,
 }
 
-const IGNORE: &str = "nonstandard perturbation suite - run on demand: cargo test --release -p omp --test perturbation -- --ignored";
+const IGNORE: &str =
+    "nonstandard perturbation suite - run on demand: cargo test --release -p omp --test perturbation -- --ignored";
 
 fn perturbed(id: &str, how: Perturb) -> Project {
     let mut p = demo_id(id);
@@ -75,15 +76,32 @@ fn staggered_machine_on_shaft_power_balance() {
         assert_all_finite(&label, &r);
         assert_audit_not_fail(&label, &p, &r);
         let m = |c: &str, n: &str| mean_after(&r, c, n, 2.3);
-        let (t_brake, slip, t_em) = (m("Brake", "transmitted torque"), m("Brake", "slip speed"), m("Motor", "electromagnetic torque"));
-        let (p_brake, i_dc, p_el, p_cu) = (m("Brake", "dissipated power"), m("Vdc", "current"), m("Motor", "electrical power"), m("Motor", "copper loss"));
+        let (t_brake, slip, t_em) =
+            (m("Brake", "transmitted torque"), m("Brake", "slip speed"), m("Motor", "electromagnetic torque"));
+        let (p_brake, i_dc, p_el, p_cu) = (
+            m("Brake", "dissipated power"),
+            m("Vdc", "current"),
+            m("Motor", "electrical power"),
+            m("Motor", "copper loss"),
+        );
         assert!(slip > 100.0, "{label}: slip speed {slip:.2} rad/s, the brake locked");
         assert!((t_brake + 10.0).abs() < 1e-3, "{label}: brake torque {t_brake:.5} N.m vs -10");
         assert!(rel(t_em, 10.0) < 2e-3, "{label}: electromagnetic torque {t_em:.5} N.m vs the brake torque 10 N.m");
-        assert!(rel(p_brake, 10.0 * slip) < 1e-4, "{label}: brake power {p_brake:.2} W vs torque * slip {:.2} W", 10.0 * slip);
-        assert!(rel(600.0 * i_dc, p_el) < 1e-3, "{label}: DC power {:.2} W vs motor electrical power {p_el:.2} W", 600.0 * i_dc);
+        assert!(
+            rel(p_brake, 10.0 * slip) < 1e-4,
+            "{label}: brake power {p_brake:.2} W vs torque * slip {:.2} W",
+            10.0 * slip
+        );
+        assert!(
+            rel(600.0 * i_dc, p_el) < 1e-3,
+            "{label}: DC power {:.2} W vs motor electrical power {p_el:.2} W",
+            600.0 * i_dc
+        );
         let rest = 600.0 * i_dc - p_brake - p_cu;
-        assert!(rest > 0.0 && rest < 0.05 * 600.0 * i_dc, "{label}: DC power minus brake power and copper loss = {rest:.2} W (expected a small positive remainder)");
+        assert!(
+            rest > 0.0 && rest < 0.05 * 600.0 * i_dc,
+            "{label}: DC power minus brake power and copper loss = {rest:.2} W (expected a small positive remainder)"
+        );
         match slip0 {
             None => slip0 = Some(slip),
             Some(s0) => assert!(rel(slip, s0) < 1e-3, "{label}: slip speed {slip:.4} vs baseline {s0:.4}"),
@@ -107,13 +125,29 @@ fn staggered_wall_heat_buffer_energy_balance() {
         let e_room = last(&r, "Load", "heat transferred");
         let t_end = last(&r, "Buffer", "temperature");
         let resid = e_heat - (e_room + c * (t_end - t_start));
-        assert!(resid.abs() < 1e-4 * e_heat, "{label}: heating energy {e_heat:.4e} J vs heat to the room {e_room:.4e} J + stored {:.4e} J (residual {resid:.3e} J)", c * (t_end - t_start));
-        let (eh, ec, ei) = (metric(&r, "Compressor", "heating energy"), metric(&r, "Compressor", "cooling energy"), metric(&r, "Compressor", "energy input"));
+        assert!(
+            resid.abs() < 1e-4 * e_heat,
+            "{label}: heating energy {e_heat:.4e} J vs heat to the room {e_room:.4e} J + stored {:.4e} J (residual {resid:.3e} J)",
+            c * (t_end - t_start)
+        );
+        let (eh, ec, ei) = (
+            metric(&r, "Compressor", "heating energy"),
+            metric(&r, "Compressor", "cooling energy"),
+            metric(&r, "Compressor", "energy input"),
+        );
         let eta = num(&p, "ref_compressor", "eta_motor") * (1.0 - num(&p, "ref_compressor", "f_loss"));
-        assert!((eh - ec - eta * ei).abs() < 1e-4 * ei, "{label}: E_heating - E_cooling = {:.5} vs eta (1 - f_loss) E_input = {:.5}", eh - ec, eta * ei);
+        assert!(
+            (eh - ec - eta * ei).abs() < 1e-4 * ei,
+            "{label}: E_heating - E_cooling = {:.5} vs eta (1 - f_loss) E_input = {:.5}",
+            eh - ec,
+            eta * ei
+        );
         match e0 {
             None => e0 = Some(e_heat),
-            Some(b) => assert!(rel(e_heat, b) < 2e-2, "{label}: heating energy {e_heat:.4e} J vs baseline {b:.4e} J (defrost events move by a step)"),
+            Some(b) => assert!(
+                rel(e_heat, b) < 2e-2,
+                "{label}: heating energy {e_heat:.4e} J vs baseline {b:.4e} J (defrost events move by a step)"
+            ),
         }
     }
 }
@@ -153,16 +187,38 @@ fn staggered_refrigerant_heat_exchanger_and_compressor_balance() {
         let label = format!("r290_monobloc_heat_pump_scop/{how:?}");
         assert_all_finite(&label, &r);
         let (qh, qc) = (channel(&r, "Compressor", "heating capacity"), channel(&r, "Compressor", "cooling capacity"));
-        let (cond, evap) = (channel(&r, "BrazedPlateCond", "heat rejected"), channel(&r, "OutdoorCoil", "heat absorbed"));
+        let (cond, evap) =
+            (channel(&r, "BrazedPlateCond", "heat rejected"), channel(&r, "OutdoorCoil", "heat absorbed"));
         let scale = qh.iter().cloned().fold(0.0_f64, f64::max);
         assert!(scale > 1000.0, "{label}: heating capacity peaks at {scale:.1} W");
         for i in 0..qh.len() {
-            assert!((cond[i] - qh[i]).abs() < 1e-4 * scale, "{label} t = {}: condenser rejects {:.2} W, compressor heating capacity {:.2} W", r.time[i], cond[i], qh[i]);
-            assert!((evap[i] - qc[i]).abs() < 1e-4 * scale, "{label} t = {}: evaporator absorbs {:.2} W, compressor cooling capacity {:.2} W", r.time[i], evap[i], qc[i]);
+            assert!(
+                (cond[i] - qh[i]).abs() < 1e-4 * scale,
+                "{label} t = {}: condenser rejects {:.2} W, compressor heating capacity {:.2} W",
+                r.time[i],
+                cond[i],
+                qh[i]
+            );
+            assert!(
+                (evap[i] - qc[i]).abs() < 1e-4 * scale,
+                "{label} t = {}: evaporator absorbs {:.2} W, compressor cooling capacity {:.2} W",
+                r.time[i],
+                evap[i],
+                qc[i]
+            );
         }
-        let (eh, ec, ei) = (metric(&r, "Compressor", "heating energy"), metric(&r, "Compressor", "cooling energy"), metric(&r, "Compressor", "energy input"));
+        let (eh, ec, ei) = (
+            metric(&r, "Compressor", "heating energy"),
+            metric(&r, "Compressor", "cooling energy"),
+            metric(&r, "Compressor", "energy input"),
+        );
         let eta = num(&p, "ref_compressor", "eta_motor") * (1.0 - num(&p, "ref_compressor", "f_loss"));
-        assert!((eh - ec - eta * ei).abs() < 1e-4 * ei, "{label}: E_heating - E_cooling = {:.5} vs eta (1 - f_loss) E_input = {:.5}", eh - ec, eta * ei);
+        assert!(
+            (eh - ec - eta * ei).abs() < 1e-4 * ei,
+            "{label}: E_heating - E_cooling = {:.5} vs eta (1 - f_loss) E_input = {:.5}",
+            eh - ec,
+            eta * ei
+        );
     }
 
     // transcritical CO2 heat pump: gas cooler and evaporator against the compressor, first law with the shell loss
@@ -171,10 +227,21 @@ fn staggered_refrigerant_heat_exchanger_and_compressor_balance() {
         let r = run(&p, 0);
         let label = format!("ref_co2_heat_pump/{how:?}");
         assert_all_finite(&label, &r);
-        let (qh, qc, sh) = (last(&r, "Compressor", "heating capacity"), last(&r, "Compressor", "cooling capacity"), last(&r, "Compressor", "shaft power"));
+        let (qh, qc, sh) = (
+            last(&r, "Compressor", "heating capacity"),
+            last(&r, "Compressor", "cooling capacity"),
+            last(&r, "Compressor", "shaft power"),
+        );
         assert!(rel(last(&r, "GasCooler", "heat rejected"), qh) < 1e-4, "{label}: gas cooler heat vs heating capacity");
-        assert!(rel(last(&r, "Evaporator", "heat absorbed"), qc) < 1e-4, "{label}: evaporator heat vs cooling capacity");
+        assert!(
+            rel(last(&r, "Evaporator", "heat absorbed"), qc) < 1e-4,
+            "{label}: evaporator heat vs cooling capacity"
+        );
         let w = (1.0 - num(&p, "ref_compressor", "f_loss")) * sh;
-        assert!((qh - qc - w).abs() < 1e-4 * sh, "{label}: Qh - Qc = {:.3} W vs (1 - f_loss) shaft power {w:.3} W", qh - qc);
+        assert!(
+            (qh - qc - w).abs() < 1e-4 * sh,
+            "{label}: Qh - Qc = {:.3} W vs (1 - f_loss) shaft power {w:.3} W",
+            qh - qc
+        );
     }
 }

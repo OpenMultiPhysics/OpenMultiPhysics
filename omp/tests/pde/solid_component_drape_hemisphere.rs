@@ -16,11 +16,18 @@ fn solid_component_drape_hemisphere() {
     let d = omp::demos::demos().into_iter().find(|d| d.id == "solid_drape_hemisphere").expect("example");
     let r = run_case(&(d.build)(), 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r.error.is_none(), "{:?}\n{}", r.error, r.log.join("\n"));
-    let m = |name: &str| -> f64 { r.metrics.iter().find(|x| x.0 == "Dome ply" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2 };
+    let m = |name: &str| -> f64 {
+        r.metrics.iter().find(|x| x.0 == "Dome ply" && x.1 == name).unwrap_or_else(|| panic!("metric {name}")).2
+    };
     let cheb = m("max |γ − γ_Chebyshev| (K u v ≤ 1.2)");
     let g = m("most sheared element: shear").to_radians();
     let tr = m("laminate thickness draped (most sheared)") / m("laminate thickness flat");
-    println!("Chebyshev {cheb:.3}° over {} nodes, max shear {:.2}°, t ratio {tr:.4} vs {:.4}", m("nodes compared with the Chebyshev net"), m("max shear angle"), 1.0 / g.cos());
+    println!(
+        "Chebyshev {cheb:.3}° over {} nodes, max shear {:.2}°, t ratio {tr:.4} vs {:.4}",
+        m("nodes compared with the Chebyshev net"),
+        m("max shear angle"),
+        1.0 / g.cos()
+    );
     assert!(cheb < 0.2 && m("nodes compared with the Chebyshev net") > 100.0);
     assert!((m("covered surface fraction") - 1.0).abs() < 1e-9);
     assert!((40.0..55.0).contains(&m("max shear angle")));

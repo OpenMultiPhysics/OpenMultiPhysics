@@ -55,8 +55,5 @@ fn sphere_stokes_drag_d3q27() {
     let lam: f64 = 1.0 / (nl * (6.0 / std::f64::consts::PI).cbrt());
     let k = (1.0 - lam.powi(5)) / (1.0 - 2.25 * lam + 2.5 * lam.powi(3) - 2.25 * lam.powi(5) + lam.powi(6));
     let f_exact = 3.0 * std::f64::consts::PI * rho * nu * d * u * (1.0 + 3.0 * re / 16.0) * k;
-    assert!(
-        rel(f_mean, f_exact) < 0.05,
-        "D3Q27 drag {f_mean} N vs 3πμDU·(1 + 3Re/16)·K = {f_exact} N (K = {k})"
-    );
+    assert!(rel(f_mean, f_exact) < 0.05, "D3Q27 drag {f_mean} N vs 3πμDU·(1 + 3Re/16)·K = {f_exact} N (K = {k})");
 }

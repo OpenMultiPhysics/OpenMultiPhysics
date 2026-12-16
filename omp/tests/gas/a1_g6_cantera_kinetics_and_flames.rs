@@ -33,10 +33,7 @@
 //! Skipped cleanly when Cantera is not linked (`!omp::gas::cantera::available()`).
 
 use crate::common::*;
-use omp::chem::{
-    export_flamelet_lut, export_flamelet_species_lut, KineticsGas, PsrNodeSpec, PsrSplit,
-    ReactorMode,
-};
+use omp::chem::{KineticsGas, PsrNodeSpec, PsrSplit, ReactorMode, export_flamelet_lut, export_flamelet_species_lut};
 use omp::gas::cantera::Gas;
 use omp::gas::thermo;
 use omp::materials::TableInterp;
@@ -56,9 +53,8 @@ fn cantera_g6_rop_and_cvodes_sensitivity() {
     let y_stoich = mech.fuel_air("H2", "O2:1, N2:3.76", 1.0).expect("H2/air stoich");
 
     // 1. ROP on reacting radical-seeded H2/air state at 1400 K, 1 atm (all pathways strongly active).
-    let y_react = mech
-        .y_of_x("H2:0.24, O2:0.12, H:0.005, OH:0.005, H2O:0.03, N2:0.60")
-        .expect("reacting H2/air composition");
+    let y_react =
+        mech.y_of_x("H2:0.24, O2:0.12, H:0.005, OH:0.005, H2O:0.03, N2:0.60").expect("reacting H2/air composition");
     let rop = kg.rop(1400.0, 101_325.0, &y_react).expect("KineticsGas::rop");
     assert_eq!(rop.fwd.len(), kg.nrxn());
     assert_eq!(rop.rev.len(), kg.nrxn());
@@ -80,12 +76,7 @@ fn cantera_g6_rop_and_cvodes_sensitivity() {
     }
 
     // Exact mass conservation: sum_k W_k * omega_dot_k == 0.
-    let mass_sum: f64 = mech
-        .species
-        .iter()
-        .zip(&rop.net_production_rates)
-        .map(|(sp, &wdot)| sp.w * wdot)
-        .sum();
+    let mass_sum: f64 = mech.species.iter().zip(&rop.net_production_rates).map(|(sp, &wdot)| sp.w * wdot).sum();
     let mass_scale: f64 = mech
         .species
         .iter()
@@ -100,12 +91,8 @@ fn cantera_g6_rop_and_cvodes_sensitivity() {
 
     // Exact elemental conservation for H, O, N.
     for elem in ["H", "O", "N"] {
-        let e_sum: f64 = mech
-            .species
-            .iter()
-            .zip(&rop.net_production_rates)
-            .map(|(sp, &wdot)| sp.atoms(elem) * wdot)
-            .sum();
+        let e_sum: f64 =
+            mech.species.iter().zip(&rop.net_production_rates).map(|(sp, &wdot)| sp.atoms(elem) * wdot).sum();
         let e_scale: f64 = mech
             .species
             .iter()
@@ -137,13 +124,9 @@ fn cantera_g6_rop_and_cvodes_sensitivity() {
         top5_t[0]
     );
     // High-temperature H2/O2 ignition must rank chain-branching (H + O2 <=> O + OH) or primary O2/H2 chemistry among top 5.
-    let has_branching = top5_t
-        .iter()
-        .any(|r| r.equation.contains("O2") && (r.equation.contains("OH") || r.equation.contains("HO2")));
-    assert!(
-        has_branching,
-        "expected H2/O2 chain-branching reaction among top 5 sensitivities, got {top5_t:?}"
-    );
+    let has_branching =
+        top5_t.iter().any(|r| r.equation.contains("O2") && (r.equation.contains("OH") || r.equation.contains("HO2")));
+    assert!(has_branching, "expected H2/O2 chain-branching reaction among top 5 sensitivities, got {top5_t:?}");
 }
 
 #[test]
@@ -159,9 +142,7 @@ fn cantera_g6_steady_psr_and_tear_stream_network() {
     let t_in = 300.0;
 
     // 1. Single adiabatic steady PSR (tau = 50 ms, V = 1 L).
-    let psr = gri
-        .psr_steady(t_in, p_atm, &y_in, 0.05, 1e-3, 0.0)
-        .expect("steady CH4/air PSR");
+    let psr = gri.psr_steady(t_in, p_atm, &y_in, 0.05, 1e-3, 0.0).expect("steady CH4/air PSR");
     assert!(
         psr.t_out > 2150.0 && psr.t_out < 2260.0,
         "CH4/air adiabatic steady PSR T_out = {} K (expected burning branch ~2150-2225 K)",
@@ -203,10 +184,7 @@ fn cantera_g6_steady_psr_and_tear_stream_network() {
             y_feed: vec![],
         },
     ];
-    let splits = vec![
-        PsrSplit { from: 0, to: 1, fraction: 1.0 },
-        PsrSplit { from: 1, to: 0, fraction: recycle },
-    ];
+    let splits = vec![PsrSplit { from: 0, to: 1, fraction: 1.0 }, PsrSplit { from: 1, to: 0, fraction: recycle }];
     let net = gri
         .psr_network_tear_stream(p_atm, &nodes, &splits, 0.7, 30, 0.5, 1e-4)
         .expect("2-node recycle PSR tear-stream network");
@@ -214,9 +192,7 @@ fn cantera_g6_steady_psr_and_tear_stream_network() {
     assert!(
         net.converged,
         "2-node PSR network did not converge in {} iters (max_dt={}, max_dy={})",
-        net.iterations,
-        net.max_dt,
-        net.max_dy
+        net.iterations, net.max_dt, net.max_dy
     );
     let mdot_loop_exact = mdot_feed / (1.0 - recycle);
     assert!(
@@ -265,9 +241,7 @@ fn cantera_g6_shock_tube_and_1d_flames_with_flamelet_lut() {
     // 1. Reflected-shock constant-volume shock tube vs Gas::ignition_delay (within 5%).
     let t5 = 1150.0;
     let t_end_st = 5e-3;
-    let st = kg
-        .shock_tube(t5, p_atm, &y_stoich, t_end_st, &[])
-        .expect("KineticsGas::shock_tube");
+    let st = kg.shock_tube(t5, p_atm, &y_stoich, t_end_st, &[]).expect("KineticsGas::shock_tube");
     let tau_st = st.tau_ign.expect("shock tube should ignite at 1150 K");
     let tau_ref = gas_ref
         .ignition_delay(t5, p_atm, &y_stoich, t_end_st)
@@ -287,15 +261,10 @@ fn cantera_g6_shock_tube_and_1d_flames_with_flamelet_lut() {
 
     // 2. 1D burner-stabilized premixed H2/air flame (mdot_flux = 0.40 kg/(m^2*s) << rho*S_L ~ 1.8).
     let t_burner = 373.0;
-    let bf = kg
-        .burner_flame(t_burner, p_atm, &y_stoich, 0.40, 0.03, 512)
-        .expect("KineticsGas::burner_flame on h2o2.yaml");
+    let bf =
+        kg.burner_flame(t_burner, p_atm, &y_stoich, 0.40, 0.03, 512).expect("KineticsGas::burner_flame on h2o2.yaml");
     assert!(bf.z.len() >= 10, "burner flame grid too coarse: {} pts", bf.z.len());
-    assert!(
-        (bf.t[0] - t_burner).abs() < 1.0,
-        "burner inlet T(0) = {} K vs T_burner = {t_burner} K",
-        bf.t[0]
-    );
+    assert!((bf.t[0] - t_burner).abs() < 1.0, "burner inlet T(0) = {} K vs T_burner = {t_burner} K", bf.t[0]);
     assert!(
         bf.t_max > 1500.0 && bf.t_max < 2500.0,
         "burner-stabilized H2/air T_max = {} K out of expected sub-adiabatic range [1500, 2500] K",
@@ -344,8 +313,7 @@ fn cantera_g6_shock_tube_and_1d_flames_with_flamelet_lut() {
         cf.t_max
     );
 
-    let lut_h2o = export_flamelet_species_lut(&cf, "H2O", "h2_flamelet_H2O")
-        .expect("export Y_H2O(Z) flamelet LUT");
+    let lut_h2o = export_flamelet_species_lut(&cf, "H2O", "h2_flamelet_H2O").expect("export Y_H2O(Z) flamelet LUT");
     lut_h2o.validate().expect("exported Y_H2O(Z) TableAsset must be valid");
     assert_eq!(lut_h2o.interp, TableInterp::MonotonicCubic);
     let y_h2o_st = lut_h2o.eval_1d(z_st).unwrap();

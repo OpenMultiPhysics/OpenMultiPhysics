@@ -8,7 +8,7 @@
 //! flow must equal the inlet flow. Prototype: max cell imbalance ~1e-11 relative to the cell throughput.
 //! Asserted: 1e-8 per cell and 1e-10 relative for the global balance.
 
-use omp::pde::fvm::mesh::{graded, structured_2d, CellShape, MeshBuilder, V3};
+use omp::pde::fvm::mesh::{CellShape, MeshBuilder, V3, graded, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
 fn triangles(nx: usize, ny: usize, lx: f64, ly: f64) -> MeshBuilder {
@@ -32,11 +32,16 @@ fn triangles(nx: usize, ny: usize, lx: f64, ly: f64) -> MeshBuilder {
 #[test]
 fn fvm_mass_conservation() {
     // (1) closed cavity on triangles
-    let mesh = triangles(32, 32, 1.0, 1.0).build(&|c: V3, _n: V3| if c[1] > 1.0 - 1e-9 { "lid".into() } else { "wall".into() }, &[]).unwrap();
+    let mesh = triangles(32, 32, 1.0, 1.0)
+        .build(&|c: V3, _n: V3| if c[1] > 1.0 - 1e-9 { "lid".into() } else { "wall".into() }, &[])
+        .unwrap();
     let bcs: Vec<PatchBc> = mesh
         .patches
         .iter()
-        .map(|p| PatchBc::Wall { u: if p.name == "lid" { [1.0, 0.0, 0.0] } else { [0.0; 3] }, thermal: Thermal::Adiabatic })
+        .map(|p| PatchBc::Wall {
+            u: if p.name == "lid" { [1.0, 0.0, 0.0] } else { [0.0; 3] },
+            thermal: Thermal::Adiabatic,
+        })
         .collect();
     let set = Settings { rho: 1.0, mu: 0.01, n_nonorth: 1, ..Settings::default() };
     let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [0.0; 3], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
@@ -48,7 +53,18 @@ fn fvm_mass_conservation() {
     // (2) open channel on triangles
     let (l, h) = (1.0, 0.1);
     let mesh = triangles(100, 10, l, h)
-        .build(&|c: V3, _n: V3| if c[0] < 1e-9 { "inlet".into() } else if c[0] > l - 1e-9 { "outlet".into() } else { "wall".into() }, &[])
+        .build(
+            &|c: V3, _n: V3| {
+                if c[0] < 1e-9 {
+                    "inlet".into()
+                } else if c[0] > l - 1e-9 {
+                    "outlet".into()
+                } else {
+                    "wall".into()
+                }
+            },
+            &[],
+        )
         .unwrap();
     let bcs: Vec<PatchBc> = mesh
         .patches
@@ -60,12 +76,15 @@ fn fvm_mass_conservation() {
         })
         .collect();
     let set = Settings { rho: 1.0, mu: 1e-3, n_nonorth: 1, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [0.1, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [0.1, 0.0, 0.0], p: 0.0, k: 0.0, omega: 1.0, t: 0.0 }).unwrap();
     let (it, _) = s.solve_steady(800, 1e-6, &mut |_, _| true);
     let imb = s.max_mass_imbalance();
     let qin = s.patch_flow(s.mesh.patch("inlet").unwrap());
     let qout = s.patch_flow(s.mesh.patch("outlet").unwrap());
-    println!("channel on triangles: {it} iterations, max cell imbalance {imb:.2e}, inflow {qin:.6e}, outflow {qout:.6e}");
+    println!(
+        "channel on triangles: {it} iterations, max cell imbalance {imb:.2e}, inflow {qin:.6e}, outflow {qout:.6e}"
+    );
     assert!(imb < 1e-8, "channel imbalance {imb}");
     assert!(((qin + qout) / qin).abs() < 1e-10, "global balance {qin} {qout}");
 }

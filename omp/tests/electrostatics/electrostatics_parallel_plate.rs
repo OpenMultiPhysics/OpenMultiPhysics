@@ -8,7 +8,18 @@ use crate::common::*;
 fn electrostatics_parallel_plate() {
     let (d, v) = (0.1f64, 21.0f64);
     let mut bld = B::new("capacitor", "");
-    let bl = bld.add("fe_solid", "Dielectric", 300.0, 100.0, &[("physics", ch("Scalar field: electrostatics (Tetra 4_P)")), ("element", ch("Tetra 4_P (scalar field)")), ("size", n(0.0125)), ("min_size", n(0.0125))]);
+    let bl = bld.add(
+        "fe_solid",
+        "Dielectric",
+        300.0,
+        100.0,
+        &[
+            ("physics", ch("Scalar field: electrostatics (Tetra 4_P)")),
+            ("element", ch("Tetra 4_P (scalar field)")),
+            ("size", n(0.0125)),
+            ("min_size", n(0.0125)),
+        ],
+    );
     bld.set_fe(
         bl,
         solid_box(

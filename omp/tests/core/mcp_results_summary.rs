@@ -60,7 +60,9 @@ fn channel_line(text: &str, comp: &str, name: &str) -> (String, [f64; 3]) {
 fn channel_lines(text: &str) -> Vec<(String, String)> {
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.starts_with("channels (") && !l.starts_with("spectra (") && l.contains(" | ") && l.contains("]: "))
+        .filter(|l| {
+            !l.starts_with("channels (") && !l.starts_with("spectra (") && l.contains(" | ") && l.contains("]: ")
+        })
         .map(|l| {
             let (c, rest) = l.split_once(" | ").unwrap();
             (c.to_string(), rest.split_once(" [").unwrap().0.to_string())
@@ -150,7 +152,10 @@ fn query_channel_limit_and_truncation_note() {
     let q2 = ok(&l, "get_results", json!({"query": "C1", "max_channels": 2}));
     assert_eq!(channel_lines(&q2).len(), 2, "{q2}");
     assert!(q2.contains(&format!("channels (2 of {})", lines.len())), "{q2}");
-    assert!(q2.contains(&format!("… {} more channels (get_results with a query narrows them)", lines.len() - 2)), "{q2}");
+    assert!(
+        q2.contains(&format!("… {} more channels (get_results with a query narrows them)", lines.len() - 2)),
+        "{q2}"
+    );
 
     // without a query the list is shared between the components, not filled by the first one
     let all = ok(&l, "get_results", json!({"max_channels": 4}));
@@ -161,7 +166,8 @@ fn query_channel_limit_and_truncation_note() {
     comps.sort();
     comps.dedup();
     assert!(comps.len() >= 3, "channels of at least 3 components expected, got {comps:?}\n{all}");
-    let total: usize = all.split("(4 of ").nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+    let total: usize =
+        all.split("(4 of ").nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
     assert!(all.contains(&format!("… {} more channels", total - 4)), "{all}");
     // channels that never change are counted, not listed
     assert!(all.contains("constant ones not listed"), "{all}");
@@ -223,7 +229,9 @@ fn csv_export_parses_back_to_the_channel_data() {
     let rows: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     let header: Vec<&str> = rows[0].split(',').collect();
     assert_eq!(header[0], "time [s]");
-    let col = |name: &str| header.iter().position(|h| *h == name).unwrap_or_else(|| panic!("no column '{name}' in {header:?}"));
+    let col = |name: &str| {
+        header.iter().position(|h| *h == name).unwrap_or_else(|| panic!("no column '{name}' in {header:?}"))
+    };
     let (ct, cv, ce) = (col("time [s]"), col("C1: voltage [V]"), col("C1: energy [J]"));
     let data: Vec<Vec<f64>> = rows[1..].iter().map(|r| r.split(',').map(num).collect()).collect();
     assert_eq!(data.len(), 101);
@@ -237,7 +245,11 @@ fn csv_export_parses_back_to_the_channel_data() {
     // the exported series is the one the summary reports (the text carries 7 digits)
     let s = ok(&l, "get_results", json!({"query": "C1", "samples": 2}));
     let last = series_of(&s, "C1", "voltage")[1];
-    assert!((last.0 - data[100][ct]).abs() < 1e-9 && (last.1 - data[100][cv]).abs() < 1e-5 * last.1, "{last:?} vs {:?}", data[100]);
+    assert!(
+        (last.0 - data[100][ct]).abs() < 1e-9 && (last.1 - data[100][cv]).abs() < 1e-5 * last.1,
+        "{last:?} vs {:?}",
+        data[100]
+    );
 
     // a channel filter keeps the time column and the matching channel only
     let p2 = dir.join("c.csv");
@@ -251,7 +263,8 @@ fn csv_export_parses_back_to_the_channel_data() {
     assert!(e.contains("cannot infer export format") && e.contains("csv"), "{e}");
     let e = call(&l, "export_results", json!({"path": path.display().to_string(), "format": "xyz"})).unwrap_err();
     assert!(e.contains("unknown export format 'xyz'"), "{e}");
-    let e = call(&l, "export_results", json!({"path": dir.join("no_dir").join("a.csv").display().to_string()})).unwrap_err();
+    let e = call(&l, "export_results", json!({"path": dir.join("no_dir").join("a.csv").display().to_string()}))
+        .unwrap_err();
     assert!(e.contains("does not exist"), "{e}");
     let e = call(&l, "export_results", json!({"path": path.display().to_string(), "case": 3})).unwrap_err();
     assert!(e.contains("no results for case 3") && e.contains("available cases: 0"), "{e}");

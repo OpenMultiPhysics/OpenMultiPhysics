@@ -29,8 +29,10 @@ fn closed_loop(mut controller: impl FnMut(f64, f64, f64) -> f64, steps: usize, d
 fn compare(kp: f64, ki: f64, u_min: f64, u_max: f64) -> (f64, f64, f64) {
     let dt = 0.02;
     let steps = 30_000;
-    let blk = CtlWasmBlock::new("builtin:pi", &format!("{kp}, {ki}, {u_min}, {u_max}"), 2, 1, &Limits::default()).unwrap();
-    let mut pid = GainScheduledPid::new(vec![0.0, 1.0], vec![kp, kp], vec![ki, ki], vec![0.0, 0.0], 0.0, 0.0, u_min, u_max, true);
+    let blk =
+        CtlWasmBlock::new("builtin:pi", &format!("{kp}, {ki}, {u_min}, {u_max}"), 2, 1, &Limits::default()).unwrap();
+    let mut pid =
+        GainScheduledPid::new(vec![0.0, 1.0], vec![kp, kp], vec![ki, ki], vec![0.0, 0.0], 0.0, 0.0, u_min, u_max, true);
     let tables: BTreeMap<String, TableAsset> = BTreeMap::new();
     let wasm = closed_loop(|t, sp, temp| blk.step(t, dt, &[sp, temp])[0], steps, dt);
     let native = closed_loop(|_, sp, temp| pid.step(sp, temp, 0.0, dt, &tables), steps, dt);
@@ -78,7 +80,11 @@ fn demo_follows_the_second_order_closed_loop_response() {
     assert!(worst < 0.4, "largest deviation from the analytic response {worst} K (set-point step 20 K)");
     let peak = temp.iter().cloned().fold(0.0, f64::max) - 293.15;
     assert!(peak > 1.15 * 20.0, "an underdamped loop overshoots: peak {peak} K above ambient");
-    assert!((temp.last().unwrap() - 313.15).abs() < 0.01, "the integral action removes the error: {} K", temp.last().unwrap());
+    assert!(
+        (temp.last().unwrap() - 313.15).abs() < 0.01,
+        "the integral action removes the error: {} K",
+        temp.last().unwrap()
+    );
     let u = last(&r, "HeaterPi", "out1");
     assert!((u - 200.0).abs() < 1.0, "the heater settles at G * 20 K = 200 W: {u} W");
 }

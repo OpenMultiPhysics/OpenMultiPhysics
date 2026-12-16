@@ -11,8 +11,20 @@ fn thermal_radiation_convection_steady_state() {
     let (pw, h, eps, area, tinf) = (40.0, 10.0, 0.8, 0.05, 290.0);
     let mut b = B::new("rad", "");
     let q = b.add("th_heat_source", "Q", 0.0, 0.0, &[("P", f(FnSpec::Const { v: pw }))]);
-    let cv = b.add("th_convection", "Conv", 150.0, 0.0, &[("h", n(h)), ("area", n(area)), ("Tf", f(FnSpec::Const { v: tinf }))]);
-    let rd = b.add("th_radiation", "Rad", 150.0, 100.0, &[("emissivity", n(eps)), ("area", n(area)), ("Tenv", f(FnSpec::Const { v: tinf }))]);
+    let cv = b.add(
+        "th_convection",
+        "Conv",
+        150.0,
+        0.0,
+        &[("h", n(h)), ("area", n(area)), ("Tf", f(FnSpec::Const { v: tinf }))],
+    );
+    let rd = b.add(
+        "th_radiation",
+        "Rad",
+        150.0,
+        100.0,
+        &[("emissivity", n(eps)), ("area", n(area)), ("Tenv", f(FnSpec::Const { v: tinf }))],
+    );
     b.con(cv, "surface", q, "node");
     b.con(rd, "surface", q, "node");
     let mut p = b.p;

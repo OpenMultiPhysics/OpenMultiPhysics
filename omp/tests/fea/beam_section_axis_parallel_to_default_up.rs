@@ -15,16 +15,42 @@ use crate::common::*;
 
 fn tip(element: &str, dir: [f64; 3]) -> [f64; 3] {
     let mut bld = B::new("cantilever along Y", "");
-    let bm = bld.add("fe_line", "Beam", 300.0, 100.0, &[("element", ch(element)), ("size", n(0.1)), ("min_size", n(0.1)), ("wy", n(0.02)), ("wz", n(0.01)), ("E", n(2e11)), ("nu", n(0.0)), ("rho", n(1000.0)), ("gravity", b(false))]);
+    let bm = bld.add(
+        "fe_line",
+        "Beam",
+        300.0,
+        100.0,
+        &[
+            ("element", ch(element)),
+            ("size", n(0.1)),
+            ("min_size", n(0.1)),
+            ("wy", n(0.02)),
+            ("wz", n(0.01)),
+            ("E", n(2e11)),
+            ("nu", n(0.0)),
+            ("rho", n(1000.0)),
+            ("gravity", b(false)),
+        ],
+    );
     bld.set_fe(bm, line(vec![[0.0; 3], [0.0, 1.0, 0.0]], vec![]));
     bld.fix(bm, "end A", 100.0, 100.0);
-    let fz = bld.add("force", "TipLoad", 500.0, 100.0, &[("dir", v3(dir[0], dir[1], dir[2])), ("fn", f(FnSpec::Const { v: 1.0 }))]);
+    let fz = bld.add(
+        "force",
+        "TipLoad",
+        500.0,
+        100.0,
+        &[("dir", v3(dir[0], dir[1], dir[2])), ("fn", f(FnSpec::Const { v: 1.0 }))],
+    );
     bld.con(fz, "to", bm, "end B");
     let mut p = bld.p;
     static_study(&mut p);
     p.study.static_nonlinear = false;
     let r = run(&p, 0);
-    [last(&r, "Beam", "end B displacement x"), last(&r, "Beam", "end B displacement y"), last(&r, "Beam", "end B displacement z")]
+    [
+        last(&r, "Beam", "end B displacement x"),
+        last(&r, "Beam", "end B displacement y"),
+        last(&r, "Beam", "end B displacement z"),
+    ]
 }
 
 #[test]

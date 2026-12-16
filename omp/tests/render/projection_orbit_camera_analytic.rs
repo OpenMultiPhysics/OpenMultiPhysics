@@ -9,9 +9,9 @@
 //! `unproject(p(W)) = W` to 1e-5 of the camera distance.
 
 use crate::util::*;
+use emath::Pos2;
 use omp::render::baseline::orbit_cam;
 use omp::render::project::Cam;
-use emath::Pos2;
 
 const W: usize = 320;
 const H: usize = 240;
@@ -44,15 +44,24 @@ fn orbit_camera_projects_like_a_pinhole() {
     // the target is on the view axis at depth D, in the center of the viewport
     let (pc, zc) = at(&cam, target);
     assert!((zc - dist).abs() < 1e-12, "depth of the target {zc} vs {dist}");
-    assert!((pc.x - 160.0).abs() < 2e-3 && (pc.y - 120.0).abs() < 2e-3, "target at {pc:?}, expected the center (160, 120)");
+    assert!(
+        (pc.x - 160.0).abs() < 2e-3 && (pc.y - 120.0).abs() < 2e-3,
+        "target at {pc:?}, expected the center (160, 120)"
+    );
 
     // lateral offsets at depth D: x = k -> focal k / D pixels to the right, y = k -> up (smaller screen y)
     let k = 0.35;
     let (pr, zr) = at(&cam, add3(target, mul3(r, k)));
     assert!((zr - dist).abs() < 1e-12);
-    assert!((pr.x as f64 - (160.0 + focal * k / dist)).abs() < 2e-3 && (pr.y - 120.0).abs() < 2e-3, "right offset at {pr:?}");
+    assert!(
+        (pr.x as f64 - (160.0 + focal * k / dist)).abs() < 2e-3 && (pr.y - 120.0).abs() < 2e-3,
+        "right offset at {pr:?}"
+    );
     let (pu, _) = at(&cam, add3(target, mul3(u, k)));
-    assert!((pu.y as f64 - (120.0 - focal * k / dist)).abs() < 2e-3 && (pu.x - 160.0).abs() < 2e-3, "up offset at {pu:?}");
+    assert!(
+        (pu.y as f64 - (120.0 - focal * k / dist)).abs() < 2e-3 && (pu.x - 160.0).abs() < 2e-3,
+        "up offset at {pu:?}"
+    );
 
     // a point further along the axis keeps its screen position and gains depth; an offset point at depth D + m shrinks
     let m = 1.5;
@@ -92,7 +101,10 @@ fn orthographic_camera_ignores_depth() {
     for m in [-1.0, 0.0, 2.0, 6.0] {
         let w = add3(add3(mul3(r, k), mul3(u, 0.5 * k)), mul3(f, m));
         let (p, z) = at(&cam, w);
-        assert!((p.x as f64 - (160.0 + scale * k)).abs() < 2e-3 && (p.y as f64 - (120.0 - scale * 0.5 * k)).abs() < 2e-3, "ortho position at depth shift {m}: {p:?}");
+        assert!(
+            (p.x as f64 - (160.0 + scale * k)).abs() < 2e-3 && (p.y as f64 - (120.0 - scale * 0.5 * k)).abs() < 2e-3,
+            "ortho position at depth shift {m}: {p:?}"
+        );
         assert!((z - (4.0 + m)).abs() < 1e-12);
         let back = cam.unproject(p, z);
         assert!(len3(sub3(back, w)) < 1e-5 * 4.0, "ortho round trip {back:?} vs {w:?}");

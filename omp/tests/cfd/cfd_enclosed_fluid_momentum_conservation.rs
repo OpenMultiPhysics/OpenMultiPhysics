@@ -39,7 +39,18 @@ fn markers(r: f64, c: [f64; 2], u: [f64; 2]) -> (usize, Vec<f32>) {
     for k in 0..n {
         let th = 2.0 * PI * (k as f64 + 0.5) / n as f64;
         let (co, si) = (th.cos(), th.sin());
-        pay.extend_from_slice(&[(c[0] + r * co) as f32, (c[1] + r * si) as f32, 0.5, u[0] as f32, u[1] as f32, 0.0, a as f32, co as f32, si as f32, 0.0]);
+        pay.extend_from_slice(&[
+            (c[0] + r * co) as f32,
+            (c[1] + r * si) as f32,
+            0.5,
+            u[0] as f32,
+            u[1] as f32,
+            0.0,
+            a as f32,
+            co as f32,
+            si as f32,
+            0.0,
+        ]);
     }
     (n, pay)
 }
@@ -62,7 +73,8 @@ fn drift(dts: f64, kmax: usize, calls: usize, c0: [f64; 2], ax: usize) -> (f64, 
     // the marker set exists before the first SAVE (as the domain places its objects before the first strongly coupled
     // step): RESTORE refuses sets added after the SAVE
     let (nm, pay) = markers(r, c, dir(v));
-    h.call(&format!("IBM 0 {nm} {:e} {:e} 0.5 {:e} {:e} 0 0 0 0 4", c[0], c[1], dir(v)[0], dir(v)[1]), Some(&pay), T).unwrap();
+    h.call(&format!("IBM 0 {nm} {:e} {:e} 0.5 {:e} {:e} 0 0 0 0 4", c[0], c[1], dir(v)[0], dir(v)[1]), Some(&pay), T)
+        .unwrap();
     let (mut steps, mut t) = (0u64, 0.0f64);
     let mut prev = None;
     let (mut pi0, mut pi) = (None, 0.0);
@@ -82,10 +94,13 @@ fn drift(dts: f64, kmax: usize, calls: usize, c0: [f64; 2], ax: usize) -> (f64, 
             }
             let (nm, pay) = markers(r, c, dir(x));
             let u = dir(x);
-            h.call(&format!("IBM 0 {nm} {:e} {:e} 0.5 {:e} {:e} 0 0 0 0 4", c[0], c[1], u[0], u[1]), Some(&pay), T).unwrap();
+            h.call(&format!("IBM 0 {nm} {:e} {:e} 0.5 {:e} {:e} 0 0 0 0 4", c[0], c[1], u[0], u[1]), Some(&pay), T)
+                .unwrap();
             let rep = h.call(&format!("STEP {n} 1 0"), None, T).unwrap();
             let f = nums(&rep.first("IBMT").expect("IBMT reply"));
-            let e: [f64; 13] = nums(&rep.first("IBMP").expect("IBMP reply (helper without the enclosed fluid)"))[..13].try_into().unwrap();
+            let e: [f64; 13] = nums(&rep.first("IBMP").expect("IBMP reply (helper without the enclosed fluid)"))[..13]
+                .try_into()
+                .unwrap();
             // the loads of the domain: impulse form (k_mom = n·Δt_LBM/Δt) and the enclosed-fluid impulse over Δt
             let (jp, _) = enclosed_impulse(&mut prev, &e, [c[0], c[1], 0.5], [u[0], u[1], 0.0], n as f64);
             let fa = f[ax] * n as f64 / dts + jp[ax] / dts;
@@ -123,8 +138,16 @@ fn enclosed_fluid_body_and_outer_fluid_keep_their_momentum() {
     ];
     for (label, dts, kmax, c0, ax) in cases {
         let (d, v_lo, v_hi) = drift(dts, kmax, 300, c0, ax);
-        eprintln!("{label}: momentum of body + outer fluid changed by {d:+.2e} of the initial, enclosed volume {v_lo:.3} … {v_hi:.3} cells");
-        assert!(d.abs() < 1e-4, "{label}: momentum of body + outer fluid changed by {d:e} of the initial (round-off ≈ 1e-5)");
-        assert!(v_hi - v_lo < 1.0 && v_lo > 111.0 && v_hi < 114.0, "{label}: enclosed volume {v_lo} … {v_hi} cells, expected ≈ 112.5 … 112.9 (πR² = 113.1)");
+        eprintln!(
+            "{label}: momentum of body + outer fluid changed by {d:+.2e} of the initial, enclosed volume {v_lo:.3} … {v_hi:.3} cells"
+        );
+        assert!(
+            d.abs() < 1e-4,
+            "{label}: momentum of body + outer fluid changed by {d:e} of the initial (round-off ≈ 1e-5)"
+        );
+        assert!(
+            v_hi - v_lo < 1.0 && v_lo > 111.0 && v_hi < 114.0,
+            "{label}: enclosed volume {v_lo} … {v_hi} cells, expected ≈ 112.5 … 112.9 (πR² = 113.1)"
+        );
     }
 }

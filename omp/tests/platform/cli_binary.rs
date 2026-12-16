@@ -18,7 +18,10 @@ fn v_c(t: f64, tau: f64) -> f64 {
 
 /// Number of lines of `omp-cli list` output that describe an example (they start with the example index).
 fn listed(out: &Out) -> usize {
-    out.stdout.lines().filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('[')).count()
+    out.stdout
+        .lines()
+        .filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('['))
+        .count()
 }
 
 #[test]
@@ -65,8 +68,12 @@ fn list_check_run_show_export_and_diff_work_end_to_end() {
     let mut rows = text.lines().filter(|l| !l.starts_with('#'));
     let header: Vec<&str> = rows.next().expect("header").split(',').collect();
     assert_eq!(header[0], "time [s]");
-    let col = header.iter().position(|h| *h == "C1: voltage [V]").unwrap_or_else(|| panic!("C1 voltage column in {header:?}"));
-    let rows: Vec<Vec<f64>> = rows.filter(|l| !l.is_empty()).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect();
+    let col = header
+        .iter()
+        .position(|h| *h == "C1: voltage [V]")
+        .unwrap_or_else(|| panic!("C1 voltage column in {header:?}"));
+    let rows: Vec<Vec<f64>> =
+        rows.filter(|l| !l.is_empty()).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect();
     assert_eq!(rows.len(), 101, "t_end / out_dt + 1 samples");
     let last = rows.last().unwrap();
     assert!((last[0] - 5e-3).abs() < 1e-9, "last time {}", last[0]);

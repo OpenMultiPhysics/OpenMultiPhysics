@@ -39,7 +39,11 @@ fn mixture_fugacities_limits_and_equilibria_are_consistent() {
                 a[i] += h;
                 b[i] -= h;
                 let fd = (nar(&a) - nar(&b)) / (2.0 * h) - zf.ln();
-                assert!((fd - lnphi[i]).abs() < 1e-7, "{id} at {t} K, {p} Pa: ln φ_{i} {} vs finite differences {fd}", lnphi[i]);
+                assert!(
+                    (fd - lnphi[i]).abs() < 1e-7,
+                    "{id} at {t} K, {p} Pa: ln φ_{i} {} vs finite differences {fd}",
+                    lnphi[i]
+                );
             }
             let gd: f64 = (0..nc).map(|i| z[i] * lnphi[i]).sum();
             let rhs = ar.a + zf - 1.0 - zf.ln();
@@ -53,7 +57,12 @@ fn mixture_fugacities_limits_and_equilibria_are_consistent() {
             let pure = pure_fluid(c.data.name).unwrap();
             let (t, rho) = (0.9 * c.tc, 0.5 * c.rhoc);
             let pm = m.p_dp(t, rho / c.m, &x).0;
-            assert!((pm / pure.p(t, rho) - 1.0).abs() < 1e-12, "{id}: pure-component limit of {} {pm} vs {}", c.data.name, pure.p(t, rho));
+            assert!(
+                (pm / pure.p(t, rho) - 1.0).abs() < 1e-12,
+                "{id}: pure-component limit of {} {pm} vs {}",
+                c.data.name,
+                pure.p(t, rho)
+            );
         }
         // equilibria
         for (p, beta) in [(4e5, 0.2), (1.5e6, 0.7)] {
@@ -63,11 +72,21 @@ fn mixture_fugacities_limits_and_equilibria_are_consistent() {
                 assert!((fl[i] - fv[i]).abs() < 1e-8, "{id}: ln f_{i} liquid {} vapor {}", fl[i], fv[i]);
                 assert!(((1.0 - beta) * e.x[i] + beta * e.y[i] - z[i]).abs() < 1e-10, "{id}: material balance");
             }
-            assert!((m.p_dp(e.t, e.liq.rhom, &e.x).0 / p - 1.0).abs() < 1e-8 && (m.p_dp(e.t, e.vap.rhom, &e.y).0 / p - 1.0).abs() < 1e-8, "{id}: phase pressures");
+            assert!(
+                (m.p_dp(e.t, e.liq.rhom, &e.x).0 / p - 1.0).abs() < 1e-8
+                    && (m.p_dp(e.t, e.vap.rhom, &e.y).0 / p - 1.0).abs() < 1e-8,
+                "{id}: phase pressures"
+            );
             let back = m.flash_t_beta(e.t, beta, None).unwrap();
             assert!((back.p / p - 1.0).abs() < 1e-6, "{id}: T–β flash at {} K gave {} Pa, expected {p}", e.t, back.p);
             let pq = m.flash_pq(p, e.q, None).unwrap();
-            assert!((pq.beta - beta).abs() < 1e-6 && (pq.t - e.t).abs() < 1e-6 && (pq.h - e.h).abs() < 1e-3, "{id}: p–q flash at q = {} gave β {} T {}", e.q, pq.beta, pq.t);
+            assert!(
+                (pq.beta - beta).abs() < 1e-6 && (pq.t - e.t).abs() < 1e-6 && (pq.h - e.h).abs() < 1e-3,
+                "{id}: p–q flash at q = {} gave β {} T {}",
+                e.q,
+                pq.beta,
+                pq.t
+            );
         }
     }
 }

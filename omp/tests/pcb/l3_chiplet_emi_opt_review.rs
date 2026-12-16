@@ -5,13 +5,12 @@ use omp::pcb::board::{BBox2, BoardModel};
 use omp::pcb::cavity::CavitySpec;
 use omp::pcb::chiplet::{
     ThermalRcStage, TsvArraySpec, WarpageLayer, compute_multilayer_warpage, emi_ott_paul_estimate,
-    emi_relative_improvement_db, evaluate_solder_fatigue, foster_to_cauer, foster_zth,
-    homogenize_microbump_layer, homogenize_tsv_interposer, timoshenko_bilayer_curvature,
+    emi_relative_improvement_db, evaluate_solder_fatigue, foster_to_cauer, foster_zth, homogenize_microbump_layer,
+    homogenize_tsv_interposer, timoshenko_bilayer_curvature,
 };
 use omp::pcb::intent::{BoardType, DesignIntent};
 use omp::pcb::optimize::{
-    TraceFabSpec, generate_synthetic_dataset, optimize_decaps, optimize_key_part_placement,
-    trace_fab_yield_mc,
+    TraceFabSpec, generate_synthetic_dataset, optimize_decaps, optimize_key_part_placement, trace_fab_yield_mc,
 };
 use omp::pcb::si_pi::{PdnAcProblem, PdnDecap};
 use omp::pcb::{EvalOptions, Fidelity, PcbCache, evaluate_pcb, review_pcb};
@@ -106,9 +105,7 @@ fn optimization_uq_review_cache_and_mcp_tools() {
             PdnDecap { name: "C2".into(), pos_mm: [44.0, 30.0], c_f: 10e-9, esr_ohm: 0.04, esl_h: 0.8e-9, count: 1.0 },
         ],
     };
-    let freqs: Vec<f64> = (0..25)
-        .map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0))
-        .collect();
+    let freqs: Vec<f64> = (0..25).map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0)).collect();
     let dopt = optimize_decaps(&pdn, &freqs, 15, 10.0).expect("decap opt");
     assert!(
         dopt.optimized_peak_z_ohm < dopt.initial_peak_z_ohm,
@@ -198,9 +195,6 @@ fn flagship_pcb_demos_build_and_validate_cleanly() {
                 !t.contains("multithreaded direct solver") && !t.contains("no compute device found")
             })
             .collect();
-        assert!(
-            issues.is_empty(),
-            "demo '{id}' failed validation with errors/warnings: {issues:?}"
-        );
+        assert!(issues.is_empty(), "demo '{id}' failed validation with errors/warnings: {issues:?}");
     }
 }

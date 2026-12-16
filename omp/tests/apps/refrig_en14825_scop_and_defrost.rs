@@ -3,8 +3,8 @@
 
 use omp::psychro;
 use omp::refrig::scop::{
-    compute_scop, evaluate_reverse_cycle_defrost, BinDefrostPenalty, ClimateZone,
-    HeatPumpRatingPoint, ReverseCycleDefrostSpec, ReversingValveMode, ScopSpec, StandbyModes,
+    BinDefrostPenalty, ClimateZone, HeatPumpRatingPoint, ReverseCycleDefrostSpec, ReversingValveMode, ScopSpec,
+    StandbyModes, compute_scop, evaluate_reverse_cycle_defrost,
 };
 
 #[test]
@@ -50,10 +50,7 @@ fn en14825_climate_bin_hours_and_constant_cop_identity() {
         qe_ref += h * load / cop_pl;
     }
     let exact_scop_cd = qh_ref / qe_ref;
-    assert!(
-        (exact_scop_cd - 3.33548316).abs() < 1e-6,
-        "reference SCOP_on(C_d=0.25) = {exact_scop_cd:.8}"
-    );
+    assert!((exact_scop_cd - 3.33548316).abs() < 1e-6, "reference SCOP_on(C_d=0.25) = {exact_scop_cd:.8}");
     assert!(
         (r_cd.scop_on - exact_scop_cd).abs() < 1e-10,
         "degraded SCOP_on {:.8} vs exact analytical bin-weighted sum {:.8}",

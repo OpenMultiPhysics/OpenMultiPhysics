@@ -27,15 +27,7 @@ struct ThermalParams {
 
 impl Default for ThermalParams {
     fn default() -> Self {
-        Self {
-            g12: 3.5,
-            g2a: 2.0,
-            g3a: 4.0,
-            eps: 0.85,
-            q_lpm: 0.5,
-            p_src: 120.0,
-            t_amb: 290.0,
-        }
+        Self { g12: 3.5, g2a: 2.0, g3a: 4.0, eps: 0.85, q_lpm: 0.5, p_src: 120.0, t_amb: 290.0 }
     }
 }
 
@@ -51,20 +43,8 @@ fn build_thermal_runtime(tp: ThermalParams) -> (omp::assemble::Built, Runtime) {
     let m3 = b.add("th_mass", "M3", 300.0, 0.0, &[("c", n(60.0)), ("T0", n(295.0))]);
     let tamb = b.add("th_temperature", "Tamb", 150.0, 150.0, &[("T", f(FnSpec::Const { v: tp.t_amb }))]);
     let q1 = b.add("th_heat_source", "Q1", 0.0, -100.0, &[("P", f(FnSpec::Const { v: tp.p_src }))]);
-    let c12 = b.add(
-        "th_conduction",
-        "Cond12",
-        75.0,
-        0.0,
-        &[("mode", ch("Thermal conductance")), ("g", n(tp.g12))],
-    );
-    let c2a = b.add(
-        "th_conduction",
-        "Cond2A",
-        150.0,
-        75.0,
-        &[("mode", ch("Thermal conductance")), ("g", n(tp.g2a))],
-    );
+    let c12 = b.add("th_conduction", "Cond12", 75.0, 0.0, &[("mode", ch("Thermal conductance")), ("g", n(tp.g12))]);
+    let c2a = b.add("th_conduction", "Cond2A", 150.0, 75.0, &[("mode", ch("Thermal conductance")), ("g", n(tp.g2a))]);
     let rad = b.add(
         "th_radiation",
         "Rad1A",
@@ -77,20 +57,9 @@ fn build_thermal_runtime(tp: ThermalParams) -> (omp::assemble::Built, Runtime) {
         "Flow23",
         225.0,
         0.0,
-        &[
-            ("q", n(tp.q_lpm)),
-            ("speed", f(FnSpec::Const { v: 1.0 })),
-            ("rho", n(FLOW_RHO)),
-            ("cp", n(FLOW_CP)),
-        ],
+        &[("q", n(tp.q_lpm)), ("speed", f(FnSpec::Const { v: 1.0 })), ("rho", n(FLOW_RHO)), ("cp", n(FLOW_CP))],
     );
-    let c3a = b.add(
-        "th_conduction",
-        "Cond3A",
-        225.0,
-        75.0,
-        &[("mode", ch("Thermal conductance")), ("g", n(tp.g3a))],
-    );
+    let c3a = b.add("th_conduction", "Cond3A", 225.0, 75.0, &[("mode", ch("Thermal conductance")), ("g", n(tp.g3a))]);
 
     b.con(q1, "node", m1, "node");
     b.con(c12, "a", m1, "node");
@@ -105,17 +74,14 @@ fn build_thermal_runtime(tp: ThermalParams) -> (omp::assemble::Built, Runtime) {
     b.con(c3a, "b", tamb, "node");
 
     let mut built = assemble(&b.p, 0).expect("assemble thermal network");
-    let th = built.thermal.take().expect("thermal runtime present");
+    let th = *built.domains.take_typed::<Runtime>().expect("thermal runtime present");
     (built, th)
 }
 
 fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);
     let err = (got - expected).abs() / denom;
-    assert!(
-        err < tol,
-        "{label}: adjoint = {got:.12e}, FD = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}"
-    );
+    assert!(err < tol, "{label}: adjoint = {got:.12e}, FD = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}");
 }
 
 #[test]
@@ -142,9 +108,7 @@ fn thermal_network_steady_and_transient_adjoints_match_fd() {
     let nsteps = 10;
     let w_final = [0.2, 0.4, 1.0, 0.0];
     let (_bt0, th_tr) = build_thermal_runtime(base);
-    let grads_t = th_tr
-        .transient_param_grads(0.0, dt, nsteps, &w_final)
-        .expect("transient_param_grads");
+    let grads_t = th_tr.transient_param_grads(0.0, dt, nsteps, &w_final).expect("transient_param_grads");
 
     let eval_transient = |tp: ThermalParams| -> f64 {
         let (mut b, mut th) = build_thermal_runtime(tp);

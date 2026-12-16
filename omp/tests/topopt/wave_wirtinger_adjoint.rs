@@ -32,8 +32,8 @@ use std::f64::consts::PI;
 
 use omp::pde::rf::C0;
 use omp::topopt::{
-    AcousticTopOptProblem, RfTopOptProblem, SparseComplexCache, WaveFilterKind,
-    eval_acoustic_objective, eval_rf_single_frequency, solve_acoustic_topopt,
+    AcousticTopOptProblem, RfTopOptProblem, SparseComplexCache, WaveFilterKind, eval_acoustic_objective,
+    eval_rf_single_frequency, solve_acoustic_topopt,
 };
 
 fn count_rf_design_elems(prob: &RfTopOptProblem) -> (usize, usize) {
@@ -66,9 +66,7 @@ fn count_acoustic_design_elems(prob: &AcousticTopOptProblem) -> usize {
     let dx = prob.length / prob.nx_phys as f64;
     let dy = prob.height / prob.ny_phys as f64;
     let in_boxes = |xc: f64, yc: f64, boxes: &[[f64; 4]]| {
-        boxes
-            .iter()
-            .any(|b| xc >= b[0] && xc <= b[1] && yc >= b[2] && yc <= b[3])
+        boxes.iter().any(|b| xc >= b[0] && xc <= b[1] && yc >= b[2] && yc <= b[3])
     };
     let mut count = 0usize;
     for ix in 0..prob.nx_phys {
@@ -99,13 +97,10 @@ fn rf_wr90_upml_passivity_and_fabry_perot_slab() {
     let mut cache = SparseComplexCache::new();
 
     // 1. Empty waveguide: |S21|^2 ~ 1, |S11|^2 ~ 0, passivity |S11|^2 + |S21|^2 ~ 1.
-    let ev_empty = eval_rf_single_frequency(&prob, &vec![0.0; n_des], freq_hz, false, &mut cache)
-        .expect("empty WR-90 solve");
+    let ev_empty =
+        eval_rf_single_frequency(&prob, &vec![0.0; n_des], freq_hz, false, &mut cache).expect("empty WR-90 solve");
     let p_empty = ev_empty.sample.s11_sq + ev_empty.sample.s21_sq;
-    assert!(
-        (p_empty - 1.0).abs() < 1e-3,
-        "empty WR-90 UPML passivity violated: |S11|^2 + |S21|^2 = {p_empty:.6}"
-    );
+    assert!((p_empty - 1.0).abs() < 1e-3, "empty WR-90 UPML passivity violated: |S11|^2 + |S21|^2 = {p_empty:.6}");
     assert!(
         ev_empty.sample.s21_sq > 0.998 && ev_empty.sample.s11_sq < 2e-3,
         "empty WR-90 expected full transmission: |S21|^2={:.6}, |S11|^2={:.6}",
@@ -155,13 +150,11 @@ fn complex_wirtinger_adjoints_rf_and_acoustic_match_fd() {
     let dx_rf = rf_prob.length / rf_prob.nx_phys as f64;
     rf_prob.design_box = [6.0 * dx_rf, 16.0 * dx_rf, 0.0, rf_prob.width];
     let (n_rf, _) = count_rf_design_elems(&rf_prob);
-    let rho_rf: Vec<f64> = (0..n_rf)
-        .map(|i| 0.20 + 0.65 * ((0.53 * i as f64 + 0.2).sin().abs()))
-        .collect();
+    let rho_rf: Vec<f64> = (0..n_rf).map(|i| 0.20 + 0.65 * ((0.53 * i as f64 + 0.2).sin().abs())).collect();
 
     let mut cache_rf = SparseComplexCache::new();
-    let rf_base = eval_rf_single_frequency(&rf_prob, &rho_rf, freq_rf, true, &mut cache_rf)
-        .expect("RF Wirtinger adjoint eval");
+    let rf_base =
+        eval_rf_single_frequency(&rf_prob, &rho_rf, freq_rf, true, &mut cache_rf).expect("RF Wirtinger adjoint eval");
 
     let rf_probes = [0usize, n_rf / 5, 2 * n_rf / 5, 3 * n_rf / 5, 4 * n_rf / 5, n_rf - 1];
     for &k in &rf_probes {
@@ -175,18 +168,12 @@ fn complex_wirtinger_adjoints_rf_and_acoustic_match_fd() {
         let fd_21 = (ep.sample.s21_sq - em.sample.s21_sq) / (2.0 * h);
         let adj_21 = rf_base.d_s21_sq_d_rho[k];
         let rel_21 = (adj_21 - fd_21).abs() / fd_21.abs().max(adj_21.abs()).max(1e-10);
-        assert!(
-            rel_21 < 1e-5,
-            "RF d|S21|^2/drho[{k}] mismatch: adj={adj_21:.8e}, fd={fd_21:.8e}, rel={rel_21:.2e}"
-        );
+        assert!(rel_21 < 1e-5, "RF d|S21|^2/drho[{k}] mismatch: adj={adj_21:.8e}, fd={fd_21:.8e}, rel={rel_21:.2e}");
 
         let fd_11 = (ep.sample.s11_sq - em.sample.s11_sq) / (2.0 * h);
         let adj_11 = rf_base.d_s11_sq_d_rho[k];
         let rel_11 = (adj_11 - fd_11).abs() / fd_11.abs().max(adj_11.abs()).max(1e-10);
-        assert!(
-            rel_11 < 1e-5,
-            "RF d|S11|^2/drho[{k}] mismatch: adj={adj_11:.8e}, fd={fd_11:.8e}, rel={rel_11:.2e}"
-        );
+        assert!(rel_11 < 1e-5, "RF d|S11|^2/drho[{k}] mismatch: adj={adj_11:.8e}, fd={fd_11:.8e}, rel={rel_11:.2e}");
     }
 
     // 2. Acoustic muffler |T|^2 Wirtinger discrete adjoint.
@@ -195,18 +182,13 @@ fn complex_wirtinger_adjoints_rf_and_acoustic_match_fd() {
     ac_prob.ny_phys = 8;
     let dx_ac = ac_prob.length / ac_prob.nx_phys as f64;
     ac_prob.design_boxes = vec![[6.0 * dx_ac, 15.0 * dx_ac, 0.0, ac_prob.height]];
-    ac_prob.passive_air_boxes = vec![[
-        6.0 * dx_ac,
-        15.0 * dx_ac,
-        0.30 * ac_prob.height,
-        0.70 * ac_prob.height,
-    ]];
+    ac_prob.passive_air_boxes = vec![[6.0 * dx_ac, 15.0 * dx_ac, 0.30 * ac_prob.height, 0.70 * ac_prob.height]];
     let n_ac = count_acoustic_design_elems(&ac_prob);
     let mut cache_ac = SparseComplexCache::new();
 
     // Empty acoustic duct passivity check: |T|^2 ~ 1, |R|^2 + |T|^2 ~ 1.
-    let ac_empty = eval_acoustic_objective(&ac_prob, &vec![0.0; n_ac], false, &mut cache_ac)
-        .expect("empty acoustic duct solve");
+    let ac_empty =
+        eval_acoustic_objective(&ac_prob, &vec![0.0; n_ac], false, &mut cache_ac).expect("empty acoustic duct solve");
     let r_sq = ac_empty.samples[0].reflection.unwrap().norm_sqr();
     let t_sq = ac_empty.samples[0].transmission.unwrap().norm_sqr();
     assert!(
@@ -214,11 +196,9 @@ fn complex_wirtinger_adjoints_rf_and_acoustic_match_fd() {
         "empty acoustic duct expected lossless plane-wave passivity: |R|^2={r_sq:.6}, |T|^2={t_sq:.6}"
     );
 
-    let rho_ac: Vec<f64> = (0..n_ac)
-        .map(|i| 0.20 + 0.65 * ((0.47 * i as f64 + 0.35).sin().abs()))
-        .collect();
-    let ac_base = eval_acoustic_objective(&ac_prob, &rho_ac, true, &mut cache_ac)
-        .expect("acoustic Wirtinger adjoint eval");
+    let rho_ac: Vec<f64> = (0..n_ac).map(|i| 0.20 + 0.65 * ((0.47 * i as f64 + 0.35).sin().abs())).collect();
+    let ac_base =
+        eval_acoustic_objective(&ac_prob, &rho_ac, true, &mut cache_ac).expect("acoustic Wirtinger adjoint eval");
 
     let ac_probes = [0usize, n_ac / 5, 2 * n_ac / 5, 3 * n_ac / 5, 4 * n_ac / 5, n_ac - 1];
     for &k in &ac_probes {
@@ -231,10 +211,7 @@ fn complex_wirtinger_adjoints_rf_and_acoustic_match_fd() {
         let fd = (ep.objective - em.objective) / (2.0 * h);
         let adj = ac_base.grad_rho_bar[k];
         let rel = (adj - fd).abs() / fd.abs().max(adj.abs()).max(1e-10);
-        assert!(
-            rel < 1e-5,
-            "Acoustic d|T|^2/drho[{k}] mismatch: adj={adj:.8e}, fd={fd:.8e}, rel={rel:.2e}"
-        );
+        assert!(rel < 1e-5, "Acoustic d|T|^2/drho[{k}] mismatch: adj={adj:.8e}, fd={fd:.8e}, rel={rel:.2e}");
     }
 }
 
@@ -250,28 +227,16 @@ fn acoustic_muffler_10_iter_increases_transmission_loss() {
     prob.opt.max_iter = 10;
 
     let res = solve_acoustic_topopt(&prob).expect("10-iteration acoustic muffler TopOpt");
-    assert!(
-        !res.objective_history.is_empty(),
-        "expected non-empty optimization history"
-    );
+    assert!(!res.objective_history.is_empty(), "expected non-empty optimization history");
     let t2_init = res.objective_history[0];
     let t2_final = res.objective;
     let tl_init_db = -10.0 * t2_init.max(1e-30).log10();
-    let tl_final_db = res.samples[0]
-        .tl_db
-        .unwrap_or_else(|| -10.0 * t2_final.max(1e-30).log10());
+    let tl_final_db = res.samples[0].tl_db.unwrap_or_else(|| -10.0 * t2_final.max(1e-30).log10());
 
-    assert!(
-        t2_final < t2_init,
-        "10-iter acoustic muffler did not reduce |T|^2: {t2_init:.5} -> {t2_final:.5}"
-    );
+    assert!(t2_final < t2_init, "10-iter acoustic muffler did not reduce |T|^2: {t2_init:.5} -> {t2_final:.5}");
     assert!(
         tl_final_db > tl_init_db + 1.0,
         "10-iter acoustic muffler TL gain < 1.0 dB: {tl_init_db:.2} dB -> {tl_final_db:.2} dB"
     );
-    assert!(
-        res.volume_fraction <= 0.605,
-        "muffler solid volume fraction {:.4} exceeded 0.60",
-        res.volume_fraction
-    );
+    assert!(res.volume_fraction <= 0.605, "muffler solid volume fraction {:.4} exceeded 0.60", res.volume_fraction);
 }

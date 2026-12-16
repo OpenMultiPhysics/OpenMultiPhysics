@@ -16,7 +16,13 @@ fn applied_torque_inertia_energy() {
     let om = 2.0 * std::f64::consts::PI;
     let mut bld = B::new("applied torque on a shaft", "");
     let disc = bld.add("shaft", "Disc", 0.0, 0.0, &[("inertia", n(j))]);
-    let drive = bld.add("applied_torque", "Drive", 100.0, 0.0, &[("torque", f(FnSpec::Sine { amp: t0, freq: 1.0, phase: 0.0, offset: 0.0 }))]);
+    let drive = bld.add(
+        "applied_torque",
+        "Drive",
+        100.0,
+        0.0,
+        &[("torque", f(FnSpec::Sine { amp: t0, freq: 1.0, phase: 0.0, offset: 0.0 }))],
+    );
     bld.add("energy_probe", "Energy", 0.0, 100.0, &[]);
     bld.con(drive, "shaft", disc, "shaft");
     let mut p = bld.p;
@@ -39,6 +45,10 @@ fn applied_torque_inertia_energy() {
         if k > 0 {
             work += 0.5 * (pw[k] + pw[k - 1]) * (r.time[k] - r.time[k - 1]);
         }
-        assert!((work - ke[k]).abs() < 1e-2 * ke_peak, "t = {t}: work of the torque {work} J vs kinetic energy {} J", ke[k]);
+        assert!(
+            (work - ke[k]).abs() < 1e-2 * ke_peak,
+            "t = {t}: work of the torque {work} J vs kinetic energy {} J",
+            ke[k]
+        );
     }
 }

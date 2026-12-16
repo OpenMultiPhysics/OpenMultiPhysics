@@ -87,11 +87,7 @@ fn az_probe_wire_and_solenoid() {
     let by0 = last(&res, "P0", "By");
     let k0 = MU0 * current / (2.0 * PI);
     assert!(by0 > 0.0, "wire By at +x must be positive by right-hand rule, got {by0:.6e} T");
-    assert!(
-        rel(by0, k0 / radii[0]) < 0.02,
-        "wire By at r = 0.03 m: {by0:.6e} T vs {:.6e} T",
-        k0 / radii[0]
-    );
+    assert!(rel(by0, k0 / radii[0]) < 0.02, "wire By at r = 0.03 m: {by0:.6e} T vs {:.6e} T", k0 / radii[0]);
     for (k, r) in radii.iter().enumerate() {
         // The signal channel of an 'Az' probe carries the same value.
         assert_eq!(last(&res, &format!("P{k}"), "signal"), az[k], "signal of an Az probe is Az");
@@ -109,7 +105,8 @@ fn az_probe_wire_and_solenoid() {
     let (r_a, r_b, h, turns, cur) = (0.029, 0.031, 0.60, 200, 5.0);
     let coil = Shape::Rect { center: [0.5 * (r_a + r_b), 0.0], size: [r_b - r_a, h], angle: 0.0 };
     let air = Shape::Rect { center: [0.15, 0.0], size: [0.30, 1.00], angle: 0.0 };
-    let regions_axi = vec![region(0, "air", vec![union(air), subtract(coil.clone())]), region(1, "coil", vec![union(coil)])];
+    let regions_axi =
+        vec![region(0, "air", vec![union(air), subtract(coil.clone())]), region(1, "coil", vec![union(coil)])];
     let mut bx = B::new("az_axi", "");
     let dom = bx.add(
         "mag_domain_axi",

@@ -58,14 +58,33 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
     let hydro = compute_hydrostatics(&hemi, cg, RHO, G);
     // panel hydrostatics against the closed forms (hemisphere: V = 2 pi R^3 / 3, waterplane pi R^2)
     let (v_exact, awp_exact) = (2.0 * PI * R.powi(3) / 3.0, PI * R * R);
-    assert!((hydro.displaced_volume / v_exact - 1.0).abs() < 0.06, "panel volume {} vs {v_exact}", hydro.displaced_volume);
-    assert!((hydro.waterplane_area / awp_exact - 1.0).abs() < 0.06, "panel waterplane {} vs {awp_exact}", hydro.waterplane_area);
+    assert!(
+        (hydro.displaced_volume / v_exact - 1.0).abs() < 0.06,
+        "panel volume {} vs {v_exact}",
+        hydro.displaced_volume
+    );
+    assert!(
+        (hydro.waterplane_area / awp_exact - 1.0).abs() < 0.06,
+        "panel waterplane {} vs {awp_exact}",
+        hydro.waterplane_area
+    );
     let (m, k) = (hydro.displaced_mass, hydro.c33);
     assert!((k / (RHO * G * hydro.waterplane_area) - 1.0).abs() < 1e-9, "C33 = rho g A_wp");
 
     let mut omegas: Vec<f64> = (1..=36).map(|k| k as f64 * 0.15).collect();
     omegas.push(f64::INFINITY);
-    let bem = solve_bem(&hemi, &BemConfig { rho: RHO, g: G, free_surface: true, ref_point: cg, wave_heading_rad: 0.0, omegas, ..Default::default() });
+    let bem = solve_bem(
+        &hemi,
+        &BemConfig {
+            rho: RHO,
+            g: G,
+            free_surface: true,
+            ref_point: cg,
+            wave_heading_rad: 0.0,
+            omegas,
+            ..Default::default()
+        },
+    );
     let pts: Vec<_> = bem.points.iter().filter(|p| p.omega.is_finite()).collect();
     let w: Vec<f64> = pts.iter().map(|p| p.omega).collect();
     let a33: Vec<f64> = pts.iter().map(|p| p.added_mass[2][2]).collect();
@@ -92,7 +111,14 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
 
     // the same panel solution as the hydrodynamic data file of the body
     let h5 = TempH5(std::env::temp_dir().join(format!("omp_test_hemi_decay_{}.h5", std::process::id())));
-    let opts = BemioExportOptions { cg: Some(cg), rirf_t_end: 25.0, rirf_dt: 0.025, exc_irf_t_end: 25.0, exc_irf_dt: 0.05, ..Default::default() };
+    let opts = BemioExportOptions {
+        cg: Some(cg),
+        rirf_t_end: 25.0,
+        rirf_dt: 0.025,
+        exc_irf_t_end: 25.0,
+        exc_irf_dt: 0.05,
+        ..Default::default()
+    };
     export_bem_to_bemio_h5_with_options(&hemi, &bem, &hydro, &h5.0, &opts).expect("export the hemisphere data file");
 
     let mut b = B::new("Hemisphere heave free decay", "");
@@ -102,7 +128,13 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
         "Hemisphere",
         100.0,
         0.0,
-        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(m)), ("com", v3(0.0, 0.0, 0.0)), ("inertia", v3(2.618e6, 2.618e6, 2.618e6)), ("pos", v3(0.0, 0.0, Z_EQ + RELEASE))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(2.618e6, 2.618e6, 2.618e6)),
+            ("pos", v3(0.0, 0.0, Z_EQ + RELEASE)),
+        ],
     );
     b.set_geom(body, sphere_asset("Hemisphere", [0.0, 0.0, -Z_EQ], R));
     let guide = b.add("prismatic", "HeaveGuide", 100.0, 100.0, &[("axis", v3(0.0, 0.0, 1.0))]);
@@ -111,7 +143,12 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
         "Waves",
         220.0,
         0.0,
-        &[("h5", Value::Text(h5.0.to_string_lossy().into_owned())), ("hydro_name", Value::Text("body1".into())), ("wave", ch("Still water")), ("ramp", n(0.0))],
+        &[
+            ("h5", Value::Text(h5.0.to_string_lossy().into_owned())),
+            ("hydro_name", Value::Text("body1".into())),
+            ("wave", ch("Still water")),
+            ("ramp", n(0.0)),
+        ],
     );
     b.con(guide, "A", body, "frame");
     b.con(guide, "B", gnd, "frame");
@@ -140,9 +177,16 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
     }
     assert!(cross.len() >= 4, "too few oscillations: {} upward crossings", cross.len());
     let t_meas = (cross[3] - cross[0]) / 3.0;
-    assert!((t_meas / t_d - 1.0).abs() < 0.03, "damped period {t_meas:.3} s vs theory {t_d:.3} s (w_n = {wn:.4} rad/s, zeta = {zeta:.4})");
-    let peaks: Vec<f64> = (1..h.len() - 1).filter(|&k| h[k] > h[k - 1] && h[k] >= h[k + 1] && h[k] > 0.0).map(|k| h[k]).collect();
+    assert!(
+        (t_meas / t_d - 1.0).abs() < 0.03,
+        "damped period {t_meas:.3} s vs theory {t_d:.3} s (w_n = {wn:.4} rad/s, zeta = {zeta:.4})"
+    );
+    let peaks: Vec<f64> =
+        (1..h.len() - 1).filter(|&k| h[k] > h[k - 1] && h[k] >= h[k + 1] && h[k] > 0.0).map(|k| h[k]).collect();
     assert!(peaks.len() >= 2, "expected at least two positive peaks");
     let ratio_meas = (peaks[1] / RELEASE).sqrt();
-    assert!((ratio_meas / ratio - 1.0).abs() < 0.08, "decay ratio per cycle {ratio_meas:.4} vs {ratio:.4} (zeta = {zeta:.4})");
+    assert!(
+        (ratio_meas / ratio - 1.0).abs() < 0.08,
+        "decay ratio per cycle {ratio_meas:.4} vs {ratio:.4} (zeta = {zeta:.4})"
+    );
 }

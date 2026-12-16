@@ -18,7 +18,13 @@ fn model() -> Project {
     b.con(v, "p", r, "p");
     b.con(v, "n", g, "p");
     b.con(r, "n", g, "p");
-    b.add("ctl_life_fatigue", "Monitor", 200.0, 0.0, &[("meas", txt("R1 | voltage")), ("scale", n(2.8e6)), ("sf", n(900e6)), ("b", n(-0.09)), ("se", n(0.0))]);
+    b.add(
+        "ctl_life_fatigue",
+        "Monitor",
+        200.0,
+        0.0,
+        &[("meas", txt("R1 | voltage")), ("scale", n(2.8e6)), ("sf", n(900e6)), ("b", n(-0.09)), ("se", n(0.0))],
+    );
     let mut p = b.p;
     p.study.kind = StudyKind::Transient;
     p.study.t_end = 0.4;
@@ -58,10 +64,15 @@ fn post_processing_api_on_a_result_channel() {
         steinberg: omp::life::spectral::Steinberg { z_allow: 1e-3, n_ref: 2e7, b: 6.4 },
         fn_hz: 0.0,
     };
-    let rep = analyze_stress_channel(&res, "R1 | voltage", 2.8e6, 0.0, omp::life::monitor::METHODS[0], &sa, 0.0).unwrap();
+    let rep =
+        analyze_stress_channel(&res, "R1 | voltage", 2.8e6, 0.0, omp::life::monitor::METHODS[0], &sa, 0.0).unwrap();
     assert!(rel(rep.get("damage").unwrap(), 19.5 / nf) < 5e-3);
     // the JSON entry point of the MCP tool
-    let text = omp::life::fatigue_tool(&res, &serde_json::json!({"channel": "R1 | voltage", "scale": 2.8e6, "sf": 900e6, "b": -0.09})).unwrap();
+    let text = omp::life::fatigue_tool(
+        &res,
+        &serde_json::json!({"channel": "R1 | voltage", "scale": 2.8e6, "sf": 900e6, "b": -0.09}),
+    )
+    .unwrap();
     assert!(text.contains("damage") && text.contains("R1 | voltage"), "{text}");
     // a Dirlik estimate of a sine is the narrow-band value: Rayleigh stress of rms 280 MPa / sqrt 2
     let sp = serde_json::json!({"channel": "R1 | voltage", "scale": 2.8e6, "sf": 900e6, "b": -0.09, "method": "narrow_band"});

@@ -12,9 +12,8 @@ use omp::opt::pce::Pce;
 use omp::opt::pinn::{Activation, ConservationSpec, MlpPinn, PdeResidual, PinnConfig};
 use omp::opt::samplers::{SobolSeq, ccd_unit, sample_doe};
 use omp::opt::schema::{
-    Candidate, DesignVar, Distribution, DoeSampler, EvalStatus, McSettings, MonteCarloResult,
-    Objective, OptGoal, OptMethod, OptSettings, OptSetup, OptimizationResult, SurrogateKind,
-    UncertainVar, VarKind,
+    Candidate, DesignVar, Distribution, DoeSampler, EvalStatus, McSettings, MonteCarloResult, Objective, OptGoal,
+    OptMethod, OptSettings, OptSetup, OptimizationResult, SurrogateKind, UncertainVar, VarKind,
 };
 use omp::opt::surrogate::CoKriging;
 use omp::run::{load_file_full, save_file_full};
@@ -23,12 +22,7 @@ use std::f64::consts::PI;
 #[test]
 fn sobol_gray_code_and_skip() {
     let pts = SobolSeq::new(2, false, 0).draw(4);
-    let expected = vec![
-        vec![0.0, 0.0],
-        vec![0.5, 0.5],
-        vec![0.75, 0.25],
-        vec![0.25, 0.75],
-    ];
+    let expected = vec![vec![0.0, 0.0], vec![0.5, 0.5], vec![0.75, 0.25], vec![0.25, 0.75]];
     assert_eq!(pts, expected, "unscrambled 2D Sobol Gray-code sequence mismatch");
 
     let mut skipped = SobolSeq::new(2, false, 0);
@@ -43,17 +37,13 @@ fn nelder_mead_small_budget_terminates() {
     let x0 = vec![0.4; d];
     let lo = vec![0.0; d];
     let hi = vec![1.0; d];
-    let res = nelder_mead_box(&x0, &lo, &hi, 3, 1e-8, &mut |x| {
-        x.iter().map(|&v| v * v).sum()
-    });
+    let res = nelder_mead_box(&x0, &lo, &hi, 3, 1e-8, &mut |x| x.iter().map(|&v| v * v).sum());
     assert!(res.evals <= 3, "Nelder-Mead evals = {}, expected <= 3", res.evals);
     assert!(res.f.is_finite(), "Nelder-Mead returned non-finite f = {}", res.f);
     assert_eq!(res.x.len(), d);
 
     // BOBYQA fallback to Nelder-Mead when max_evals <= 2d + 3 must also terminate within budget.
-    let bob = bobyqa(&x0, &lo, &hi, 3, 0.2, 1e-6, &mut |x| {
-        x.iter().map(|&v| v * v).sum()
-    });
+    let bob = bobyqa(&x0, &lo, &hi, 3, 0.2, 1e-6, &mut |x| x.iter().map(|&v| v * v).sum());
     assert!(bob.evals <= 3, "BOBYQA fallback evals = {}, expected <= 3", bob.evals);
     assert!(bob.f.is_finite(), "BOBYQA fallback returned non-finite f = {}", bob.f);
 }
@@ -64,10 +54,7 @@ fn bobyqa_3d_rosenbrock_no_nan() {
     let lo = [0.0, 0.0, 0.0];
     let hi = [1.0, 1.0, 1.0];
     let res = bobyqa(&x0, &lo, &hi, 250, 0.2, 1e-6, &mut |u| {
-        assert!(
-            u.iter().all(|v| v.is_finite()),
-            "BOBYQA evaluated non-finite design: {u:?}"
-        );
+        assert!(u.iter().all(|v| v.is_finite()), "BOBYQA evaluated non-finite design: {u:?}");
         // Scale u in [0, 1]^3 -> x in [-2, 2]^3 (optimum x* = (1, 1, 1) at u* = (0.75, 0.75, 0.75))
         let x = [-2.0 + 4.0 * u[0], -2.0 + 4.0 * u[1], -2.0 + 4.0 * u[2]];
         let mut f = 0.0;
@@ -79,12 +66,7 @@ fn bobyqa_3d_rosenbrock_no_nan() {
         f
     });
     assert!(res.evals <= 250, "BOBYQA exceeded max_evals: {}", res.evals);
-    assert!(
-        res.f < 1e-4,
-        "3D Rosenbrock BOBYQA best f = {:.4e}, expected < 1e-4 (evals = {})",
-        res.f,
-        res.evals
-    );
+    assert!(res.f < 1e-4, "3D Rosenbrock BOBYQA best f = {:.4e}, expected < 1e-4 (evals = {})", res.f, res.evals);
 }
 
 #[test]
@@ -96,10 +78,7 @@ fn results_round_trip_with_nan_and_inf() {
         }
     }
 
-    let path = std::env::temp_dir().join(format!(
-        "omp_opt_audit_nan_roundtrip_{}.ompr",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("omp_opt_audit_nan_roundtrip_{}.ompr", std::process::id()));
     let _cleanup = TempCleanup(path.clone());
 
     let project = Project::default();
@@ -155,8 +134,7 @@ fn results_round_trip_with_nan_and_inf() {
         ..Default::default()
     };
 
-    save_file_full(&path, &project, None, Some(&opt_res), Some(&mc_res))
-        .expect("save_file_full with NaN/Inf results");
+    save_file_full(&path, &project, None, Some(&opt_res), Some(&mc_res)).expect("save_file_full with NaN/Inf results");
     let (loaded_proj, loaded_cases, loaded_opt, loaded_mc) =
         load_file_full(&path).expect("load_file_full with NaN/Inf results");
 
@@ -166,10 +144,7 @@ fn results_round_trip_with_nan_and_inf() {
     let loaded_opt = loaded_opt.expect("OptimizationResult present");
     assert_eq!(loaded_opt.candidates.len(), 2);
     assert_eq!(loaded_opt.candidates[0].status, EvalStatus::Ok);
-    assert_eq!(
-        loaded_opt.candidates[1].status,
-        EvalStatus::Failed("solver diverged".into())
-    );
+    assert_eq!(loaded_opt.candidates[1].status, EvalStatus::Failed("solver diverged".into()));
     assert!(loaded_opt.candidates[1].objectives[0].is_nan());
     assert!(loaded_opt.candidates[1].constraints[0].is_nan());
     assert!(loaded_opt.candidates[1].max_violation.is_nan());
@@ -191,21 +166,13 @@ fn bo_single_objective_weight_invariance() {
         vars: vec![
             DesignVar {
                 param: "x0".into(),
-                kind: VarKind::Continuous {
-                    lo: 0.0,
-                    hi: 1.0,
-                    log_scale: false,
-                },
+                kind: VarKind::Continuous { lo: 0.0, hi: 1.0, log_scale: false },
                 unit: String::new(),
                 initial: None,
             },
             DesignVar {
                 param: "x1".into(),
-                kind: VarKind::Continuous {
-                    lo: 0.0,
-                    hi: 1.0,
-                    log_scale: false,
-                },
+                kind: VarKind::Continuous { lo: 0.0, hi: 1.0, log_scale: false },
                 unit: String::new(),
                 initial: None,
             },
@@ -267,13 +234,8 @@ fn cokriging_rho_jacobian_unbiased() {
     let x_high: Vec<Vec<f64>> = (0..8).map(|i| vec![i as f64 / 7.0]).collect();
     let y_high: Vec<f64> = x_high.iter().map(|x| f_high(x[0])).collect();
 
-    let ck = CoKriging::fit(&x_low, &y_low, &x_high, &y_high, 42)
-        .expect("CoKriging::fit with Jacobian LML scaling");
-    assert!(
-        (ck.rho - 1.0).abs() < 0.25,
-        "CoKriging rho = {:.4}, expected within 0.25 of true 1.0",
-        ck.rho
-    );
+    let ck = CoKriging::fit(&x_low, &y_low, &x_high, &y_high, 42).expect("CoKriging::fit with Jacobian LML scaling");
+    assert!((ck.rho - 1.0).abs() < 0.25, "CoKriging rho = {:.4}, expected within 0.25 of true 1.0", ck.rho);
 }
 
 #[test]
@@ -282,9 +244,7 @@ fn ccd_truncation_and_res5_for_8d() {
     let pts_20 = sample_doe(DoeSampler::Ccd, 20, 4, 42);
     assert_eq!(pts_20.len(), 20, "truncated CCD must return exactly n = 20 points");
     let has_pt = |target: &[f64]| -> bool {
-        pts_20
-            .iter()
-            .any(|p| p.iter().zip(target.iter()).all(|(&a, &b)| (a - b).abs() < 1e-12))
+        pts_20.iter().any(|p| p.iter().zip(target.iter()).all(|(&a, &b)| (a - b).abs() < 1e-12))
     };
     assert!(has_pt(&[0.5; 4]), "truncated CCD dropped center point");
     for j in 0..4 {
@@ -304,19 +264,13 @@ fn ccd_truncation_and_res5_for_8d() {
     // (no triple of columns has constant sign product across the 64 factorial runs).
     let ccd8 = ccd_unit(8);
     assert_eq!(ccd8.len(), 64 + 16 + 1, "ccd_unit(8) size mismatch");
-    let signs: Vec<Vec<i32>> = ccd8[..64]
-        .iter()
-        .map(|p| p.iter().map(|&v| if v > 0.5 { 1 } else { -1 }).collect())
-        .collect();
+    let signs: Vec<Vec<i32>> =
+        ccd8[..64].iter().map(|p| p.iter().map(|&v| if v > 0.5 { 1 } else { -1 }).collect()).collect();
     for a in 0..8 {
         for b in (a + 1)..8 {
             for c in (b + 1)..8 {
                 let sum3: i32 = signs.iter().map(|r| r[a] * r[b] * r[c]).sum();
-                assert_ne!(
-                    sum3.abs(),
-                    64,
-                    "ccd_unit(8) has 3-letter defining word among columns ({a}, {b}, {c})"
-                );
+                assert_ne!(sum3.abs(), 64, "ccd_unit(8) has 3-letter defining word among columns ({a}, {b}, {c})");
             }
         }
     }
@@ -336,36 +290,21 @@ fn pinn_small_scale_and_cv() {
         }
     }
     let cfg_data = PinnConfig::default();
-    let pinn_data =
-        MlpPinn::fit_data(&x_data, &y_data, &cfg_data).expect("MlpPinn::fit_data small scale");
+    let pinn_data = MlpPinn::fit_data(&x_data, &y_data, &cfg_data).expect("MlpPinn::fit_data small scale");
     assert_eq!(pinn_data.cv_folds, 5, "expected 5-fold CV for n = 25");
-    assert!(
-        pinn_data.nrmse_fit < 0.05,
-        "small-scale PINN nrmse_fit = {:.4}, expected < 0.05",
-        pinn_data.nrmse_fit
-    );
-    assert!(
-        pinn_data.q2_fit > 0.95,
-        "small-scale PINN CV q2_fit = {:.4}, expected > 0.95",
-        pinn_data.q2_fit
-    );
+    assert!(pinn_data.nrmse_fit < 0.05, "small-scale PINN nrmse_fit = {:.4}, expected < 0.05", pinn_data.nrmse_fit);
+    assert!(pinn_data.q2_fit > 0.95, "small-scale PINN CV q2_fit = {:.4}, expected > 0.95", pinn_data.q2_fit);
 
     // 2. Stiff DampedOscillator (omega_n = 100.0) with automatic PDE nondimensionalization
     let omega_n = 100.0_f64;
     let zeta = 0.25_f64;
     let t_end = 0.05_f64; // omega_n * t_end = 5.0 (~0.8 damped cycles)
     let n_col = 40;
-    let collocation: Vec<Vec<f64>> = (0..=n_col)
-        .map(|i| vec![t_end * i as f64 / n_col as f64])
-        .collect();
+    let collocation: Vec<Vec<f64>> = (0..=n_col).map(|i| vec![t_end * i as f64 / n_col as f64]).collect();
     let bc_x = vec![vec![0.0]];
     let bc_y = vec![1.0];
     let pde = PdeResidual::DampedOscillator { omega_n, zeta };
-    let cons = ConservationSpec::NeumannBc {
-        points: vec![vec![0.0]],
-        normals: vec![vec![1.0]],
-        targets: vec![0.0],
-    };
+    let cons = ConservationSpec::NeumannBc { points: vec![vec![0.0]], normals: vec![vec![1.0]], targets: vec![0.0] };
     let cfg_ode = PinnConfig {
         hidden: vec![24, 24],
         activation: Activation::Tanh,
@@ -379,18 +318,8 @@ fn pinn_small_scale_and_cv() {
         seed: 7,
         residual_scale: None,
     };
-    let pinn_ode = MlpPinn::fit(
-        1,
-        &[],
-        &[],
-        &collocation,
-        &bc_x,
-        &bc_y,
-        Some(&pde),
-        Some(&cons),
-        &cfg_ode,
-    )
-    .expect("MlpPinn fit stiff DampedOscillator");
+    let pinn_ode = MlpPinn::fit(1, &[], &[], &collocation, &bc_x, &bc_y, Some(&pde), Some(&cons), &cfg_ode)
+        .expect("MlpPinn fit stiff DampedOscillator");
 
     let damp_root = (1.0 - zeta * zeta).sqrt();
     let omega_d = omega_n * damp_root;
@@ -400,32 +329,21 @@ fn pinn_small_scale_and_cv() {
     for k in 0..=n_eval {
         let t = t_end * k as f64 / n_eval as f64;
         let u_pred = pinn_ode.predict(&[t]);
-        let u_exact = (-zeta * omega_n * t).exp()
-            * ((omega_d * t).cos() + (zeta / damp_root) * (omega_d * t).sin());
+        let u_exact = (-zeta * omega_n * t).exp() * ((omega_d * t).cos() + (zeta / damp_root) * (omega_d * t).sin());
         err_sq += (u_pred - u_exact).powi(2);
         ref_sq += u_exact.powi(2);
     }
     let rel_l2 = (err_sq / ref_sq).sqrt();
-    assert!(
-        rel_l2 < 0.02,
-        "stiff DampedOscillator (omega_n = 100) rel L2 error = {rel_l2:.4e}, expected < 0.02"
-    );
+    assert!(rel_l2 < 0.02, "stiff DampedOscillator (omega_n = 100) rel L2 error = {rel_l2:.4e}, expected < 0.02");
 }
 
 #[test]
 fn gp_cholesky_nonneg_var_and_grad() {
-    let f = |x: &[f64]| -> f64 {
-        (x[0] - 0.4).powi(2) + 0.5 * (x[1] - 0.6).powi(2) + 0.2 * x[0] * x[1]
-    };
+    let f = |x: &[f64]| -> f64 { (x[0] - 0.4).powi(2) + 0.5 * (x[1] - 0.6).powi(2) + 0.2 * x[0] * x[1] };
     let x_train = sample_doe(DoeSampler::MaximinLhs, 50, 2, 42);
     let y_train: Vec<f64> = x_train.iter().map(|x| f(x)).collect();
     let y_mean = y_train.iter().sum::<f64>() / y_train.len() as f64;
-    let y_std = (y_train
-        .iter()
-        .map(|&v| (v - y_mean).powi(2))
-        .sum::<f64>()
-        / y_train.len() as f64)
-        .sqrt();
+    let y_std = (y_train.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / y_train.len() as f64).sqrt();
 
     let gp = GaussianProcess::fit(&x_train, &y_train, MeanKind::Universal, 4, 42)
         .expect("GaussianProcess::fit 2D quadratic");
@@ -484,32 +402,17 @@ fn gp_cholesky_nonneg_var_and_grad() {
     // Kriging Believer update_believer preserves mean when y_believed = predict(x_new).0, reduces
     // uncertainty at x_new, and agrees with warm-started full refit on the smooth quadratic.
     let (y_believed, std_before) = gp.predict(&best_probe);
-    let gp_bel = gp
-        .update_believer(&best_probe, y_believed)
-        .expect("update_believer");
+    let gp_bel = gp.update_believer(&best_probe, y_believed).expect("update_believer");
     let (mu_after, std_after) = gp_bel.predict(&best_probe);
-    assert!(
-        (mu_after - y_believed).abs() < 1e-10,
-        "believer mean shifted at x_new: {mu_after} vs {y_believed}"
-    );
-    assert!(
-        std_after < std_before,
-        "believer did not reduce std at x_new: before = {std_before}, after = {std_after}"
-    );
+    assert!((mu_after - y_believed).abs() < 1e-10, "believer mean shifted at x_new: {mu_after} vs {y_believed}");
+    assert!(std_after < std_before, "believer did not reduce std at x_new: before = {std_before}, after = {std_after}");
 
     let mut x_aug = x_train;
     let mut y_aug = y_train;
     x_aug.push(best_probe.to_vec());
     y_aug.push(y_believed);
-    let gp_warm = GaussianProcess::fit_warm(
-        &x_aug,
-        &y_aug,
-        MeanKind::Universal,
-        2,
-        42,
-        Some(&gp.theta()),
-    )
-    .expect("GaussianProcess::fit_warm");
+    let gp_warm = GaussianProcess::fit_warm(&x_aug, &y_aug, MeanKind::Universal, 2, 42, Some(&gp.theta()))
+        .expect("GaussianProcess::fit_warm");
     let test_pt = [0.37, 0.61];
     let (mu_bel_t, std_bel_t) = gp_bel.predict(&test_pt);
     let (mu_warm_t, std_warm_t) = gp_warm.predict(&test_pt);
@@ -532,44 +435,19 @@ fn uq_and_ad_regressions() {
 
     // 2. Extreme-tail TruncatedNormal survival formulation (>= 8 sigma)
     assert!(norm_inv_cdf(0.5).abs() < 1e-15);
-    let tn_med = inv_cdf(
-        &Distribution::TruncatedNormal {
-            mean: 0.0,
-            std: 1.0,
-            lo: 8.0,
-            hi: 1e9,
-        },
-        0.5,
-    );
-    assert!(
-        (tn_med - 8.085).abs() < 0.01,
-        "TruncatedNormal(0, 1, [8, 1e9]) median = {tn_med:.6}, expected ~8.085"
-    );
+    let tn_med = inv_cdf(&Distribution::TruncatedNormal { mean: 0.0, std: 1.0, lo: 8.0, hi: 1e9 }, 0.5);
+    assert!((tn_med - 8.085).abs() < 0.01, "TruncatedNormal(0, 1, [8, 1e9]) median = {tn_med:.6}, expected ~8.085");
 
     // 3. Exact discrete Stieltjes orthonormal basis for Empirical marginals in PCE
     //    (true E[X^2] = (1+4+9+16+25)/5 = 11.0, Var[X^2] = 374/5 = 74.8)
-    let emp_dist = Distribution::Empirical {
-        values: vec![1.0, 2.0, 3.0, 4.0, 5.0],
-        weights: vec![],
-    };
-    let emp_vars = vec![UncertainVar {
-        param: "x".into(),
-        unit: String::new(),
-        dist: emp_dist.clone(),
-    }];
+    let emp_dist = Distribution::Empirical { values: vec![1.0, 2.0, 3.0, 4.0, 5.0], weights: vec![] };
+    let emp_vars = vec![UncertainVar { param: "x".into(), unit: String::new(), dist: emp_dist.clone() }];
     let u_pts = SobolSeq::new(1, true, 42).draw(128);
-    let xs: Vec<Vec<f64>> = u_pts
-        .iter()
-        .map(|u| vec![inv_cdf(&emp_dist, u[0])])
-        .collect();
+    let xs: Vec<Vec<f64>> = u_pts.iter().map(|u| vec![inv_cdf(&emp_dist, u[0])]).collect();
     let ys: Vec<f64> = xs.iter().map(|x| x[0] * x[0]).collect();
-    let pce = Pce::fit(&xs, &ys, Some(&emp_vars), None, 3, 1.0)
-        .expect("Empirical PCE fit");
+    let pce = Pce::fit(&xs, &ys, Some(&emp_vars), None, 3, 1.0).expect("Empirical PCE fit");
     let (pce_mean, pce_var) = pce.moments();
-    assert!(
-        (pce_mean - 11.0).abs() < 1e-4,
-        "Empirical {{1..5}} PCE mean on y = x^2 was {pce_mean:.8}, expected 11.0"
-    );
+    assert!((pce_mean - 11.0).abs() < 1e-4, "Empirical {{1..5}} PCE mean on y = x^2 was {pce_mean:.8}, expected 11.0");
     assert!(
         (pce_var - 74.8).abs() < 1e-4,
         "Empirical {{1..5}} PCE variance on y = x^2 was {pce_var:.8}, expected 74.8"
@@ -577,24 +455,13 @@ fn uq_and_ad_regressions() {
 
     // Weighted empirical distribution with max_degree > M - 1 (3 atoms -> effective max degree 2):
     // X in {0, 2, 10} with weights {0.5, 0.3, 0.2} => E[X^2] = 0.3*4 + 0.2*100 = 21.2
-    let w_dist = Distribution::Empirical {
-        values: vec![0.0, 2.0, 10.0],
-        weights: vec![0.5, 0.3, 0.2],
-    };
-    let w_vars = vec![UncertainVar {
-        param: "x".into(),
-        unit: String::new(),
-        dist: w_dist.clone(),
-    }];
+    let w_dist = Distribution::Empirical { values: vec![0.0, 2.0, 10.0], weights: vec![0.5, 0.3, 0.2] };
+    let w_vars = vec![UncertainVar { param: "x".into(), unit: String::new(), dist: w_dist.clone() }];
     let w_xs: Vec<Vec<f64>> = u_pts.iter().map(|u| vec![inv_cdf(&w_dist, u[0])]).collect();
     let w_ys: Vec<f64> = w_xs.iter().map(|x| x[0] * x[0]).collect();
-    let w_pce = Pce::fit(&w_xs, &w_ys, Some(&w_vars), None, 4, 1.0)
-        .expect("Weighted empirical PCE fit");
+    let w_pce = Pce::fit(&w_xs, &w_ys, Some(&w_vars), None, 4, 1.0).expect("Weighted empirical PCE fit");
     let (w_mean, _) = w_pce.moments();
-    assert!(
-        (w_mean - 21.2).abs() < 1e-4,
-        "Weighted empirical PCE mean on y = x^2 was {w_mean:.8}, expected 21.2"
-    );
+    assert!((w_mean - 21.2).abs() < 1e-4, "Weighted empirical PCE mean on y = x^2 was {w_mean:.8}, expected 21.2");
 
     // 4. Dual64 scalar multiplication at infinite derivative & powi(i32::MIN) without signed overflow
     let rec_mul = Dual64::<1>::from_var(0.0, 0).recip() * 2.0;

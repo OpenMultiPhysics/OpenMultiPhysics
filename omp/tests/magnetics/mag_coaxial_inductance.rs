@@ -161,10 +161,7 @@ fn coaxial_and_solenoid_inductance_energy() {
         MU0 * depth / (2.0 * PI) * (b.powi(4) / (d2 * d2) * (b / a).ln() + (a * a - 3.0 * b * b) / (4.0 * d2))
     };
     let l_exact_2d = l_ext + lint_inner(r1_in, r1_out) + lint_outer(r2_in, r2_out);
-    assert!(
-        rel(l_meas_2d, l_exact_2d) < 0.015,
-        "Coaxial 2D L: {l_meas_2d:.6e} H vs {l_exact_2d:.6e} H"
-    );
+    assert!(rel(l_meas_2d, l_exact_2d) < 0.015, "Coaxial 2D L: {l_meas_2d:.6e} H vs {l_exact_2d:.6e} H");
     assert!(
         rel(w_meas_2d, 0.5 * l_meas_2d * current * current) < 1e-3,
         "Coaxial 2D energy W={w_meas_2d:.6e} J vs 0.5 L I^2={:.6e} J",
@@ -241,10 +238,7 @@ fn coaxial_and_solenoid_inductance_energy() {
     let t_wall = r_b - r_a;
     let l_nagaoka = MU0 * (turns_ax as f64).powi(2) * PI / h
         * (k_n * r_mid * r_mid - r_mid * t_wall / 3.0 + t_wall * t_wall / 12.0);
-    assert!(
-        rel(l_ax, l_nagaoka) < 0.015,
-        "Axi solenoid L: {l_ax:.6e} H vs exact Nagaoka+thickness {l_nagaoka:.6e} H"
-    );
+    assert!(rel(l_ax, l_nagaoka) < 0.015, "Axi solenoid L: {l_ax:.6e} H vs exact Nagaoka+thickness {l_nagaoka:.6e} H");
     assert!(
         rel(w_ax, 0.5 * l_ax * cur_ax * cur_ax) < 1e-3,
         "Axi energy W={w_ax:.6e} J vs 0.5 L I^2={:.6e} J",

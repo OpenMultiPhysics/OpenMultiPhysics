@@ -15,10 +15,19 @@ fn interface_of_a_model_lists_controls_channels_and_case_parameters() {
     assert_eq!(heater.start, 0.0);
     temperature_output(&spec);
     assert_eq!(spec.params.len(), 1);
-    assert_eq!((spec.params[0].name.as_str(), spec.params[0].kind, spec.params[0].start_real, spec.params[0].unit.as_str()), ("g", FmuParamKind::Real, 10.0, "W/K"));
+    assert_eq!(
+        (spec.params[0].name.as_str(), spec.params[0].kind, spec.params[0].start_real, spec.params[0].unit.as_str()),
+        ("g", FmuParamKind::Real, 10.0, "W/K")
+    );
     spec.check().unwrap();
     // value references are 0..n in the order inputs, outputs, parameters
-    let all: Vec<u32> = spec.inputs.iter().map(|i| i.vr).chain(spec.outputs.iter().map(|o| o.vr)).chain(spec.params.iter().map(|p| p.vr)).collect();
+    let all: Vec<u32> = spec
+        .inputs
+        .iter()
+        .map(|i| i.vr)
+        .chain(spec.outputs.iter().map(|o| o.vr))
+        .chain(spec.params.iter().map(|p| p.vr))
+        .collect();
     assert_eq!(all, (0..all.len() as u32).collect::<Vec<_>>());
 }
 
@@ -27,7 +36,12 @@ fn options_select_variables_and_unknown_names_are_reported() {
     let project = thermal_plant(50.0, 0.25, 0.0);
     let all = FmuSpec::from_project(&project, &FmuOptions::default()).unwrap();
     let heater = heater_input(&all).name.clone();
-    let opts = FmuOptions { inputs: Some(vec![heater.clone()]), outputs: Some(vec!["plant | TEMPERATURE".into()]), params: Some(vec![]), ..Default::default() };
+    let opts = FmuOptions {
+        inputs: Some(vec![heater.clone()]),
+        outputs: Some(vec!["plant | TEMPERATURE".into()]),
+        params: Some(vec![]),
+        ..Default::default()
+    };
     let spec = FmuSpec::from_project(&project, &opts).unwrap();
     assert_eq!(spec.inputs.len(), 1);
     assert_eq!(spec.inputs[0].name, heater);
@@ -38,7 +52,10 @@ fn options_select_variables_and_unknown_names_are_reported() {
 
     let bad = FmuOptions { outputs: Some(vec!["Plant | nonsense".into()]), ..Default::default() };
     let e = FmuSpec::from_project(&project, &bad).unwrap_err();
-    assert!(e.contains("Plant | nonsense") && e.contains("the model has"), "the message names the request and what exists: {e}");
+    assert!(
+        e.contains("Plant | nonsense") && e.contains("the model has"),
+        "the message names the request and what exists: {e}"
+    );
     let bad = FmuOptions { params: Some(vec!["nope".into()]), ..Default::default() };
     assert!(FmuSpec::from_project(&project, &bad).unwrap_err().contains("nope"));
 }

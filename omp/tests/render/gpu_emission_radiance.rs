@@ -24,6 +24,11 @@ fn emitting_plane_returns_its_emission_from_both_sides() {
             assert!(err < 1e-4, "{side}, channel {k}: radiance {} vs expected {} ({err:e} off)", mean[k], expect[k]);
         }
         let (r, g, b) = (num(&mean[0]), num(&mean[1]), num(&mean[2]));
-        assert!(rel(r / b, 4.0) < 1e-4 && rel(g / b, 2.0) < 1e-4, "{side}: channel ratios {} : {} : 1, expected 4 : 2 : 1", r / b, g / b);
+        assert!(
+            rel(r / b, 4.0) < 1e-4 && rel(g / b, 2.0) < 1e-4,
+            "{side}: channel ratios {} : {} : 1, expected 4 : 2 : 1",
+            r / b,
+            g / b
+        );
     }
 }

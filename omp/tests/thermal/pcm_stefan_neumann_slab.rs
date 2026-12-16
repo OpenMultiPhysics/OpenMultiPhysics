@@ -78,8 +78,18 @@ fn melting_front_follows_the_neumann_solution() {
         let k_i = r.time.iter().position(|t| (*t - t_check).abs() < 1.0).expect("sample");
         let s_num = phi[k_i] * thick;
         let s_ana = 2.0 * lam * (alpha * t_check).sqrt();
-        assert!((s_num - s_ana).abs() <= 1e-3 + 0.02 * s_ana, "t = {t_check} s: front {:.3} mm vs Neumann {:.3} mm", s_num * 1e3, s_ana * 1e3);
+        assert!(
+            (s_num - s_ana).abs() <= 1e-3 + 0.02 * s_ana,
+            "t = {t_check} s: front {:.3} mm vs Neumann {:.3} mm",
+            s_num * 1e3,
+            s_ana * 1e3
+        );
         let e_ana = area * 2.0 * k * (tw - tm) * t_check.sqrt() / ((std::f64::consts::PI * alpha).sqrt() * erf(lam));
-        assert!(rel(e[k_i], e_ana) < 0.03, "t = {t_check} s: stored energy {:.4} MJ vs Neumann {:.4} MJ", e[k_i] / 1e6, e_ana / 1e6);
+        assert!(
+            rel(e[k_i], e_ana) < 0.03,
+            "t = {t_check} s: stored energy {:.4} MJ vs Neumann {:.4} MJ",
+            e[k_i] / 1e6,
+            e_ana / 1e6
+        );
     }
 }

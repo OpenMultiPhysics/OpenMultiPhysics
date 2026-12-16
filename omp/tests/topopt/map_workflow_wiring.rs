@@ -35,19 +35,11 @@ use std::f64::consts::PI;
 
 use crate::common::*;
 use omp::pde::rf_topopt_comps::{RF_WAVEGUIDE_2D, TOPOPT_CASES, TOPOPT_SIMP_2D};
-use omp::topopt::comps::{
-    TOPOPT_FLUID_CHT, TOPOPT_IMPLICIT_HOUSING, TOPOPT_IPM_MOTOR, TOPOPT_SOLID_ADV, TOPOPT_WAVE,
-};
+use omp::topopt::comps::{TOPOPT_FLUID_CHT, TOPOPT_IMPLICIT_HOUSING, TOPOPT_IPM_MOTOR, TOPOPT_SOLID_ADV, TOPOPT_WAVE};
 
 fn build_wired_simp_mbb(e_pa: f64, fy_n: f64) -> Project {
     let mut bld = B::new("SIMP Map Wiring Propagation", "");
-    let part = bld.add(
-        "fe_solid",
-        "Design_Part",
-        160.0,
-        140.0,
-        &[("E", n(e_pa)), ("nu", n(0.30)), ("rho", n(7850.0))],
-    );
+    let part = bld.add("fe_solid", "Design_Part", 160.0, 140.0, &[("E", n(e_pa)), ("nu", n(0.30)), ("rho", n(7850.0))]);
     bld.set_geom(
         part,
         solid_box_asset(
@@ -62,33 +54,17 @@ fn build_wired_simp_mbb(e_pa: f64, fy_n: f64) -> Project {
             0.02,
         ),
     );
-    let sym_x = bld.add(
-        "fixed_support",
-        "Symmetry_X",
-        40.0,
-        100.0,
-        &[("cx", b(true)), ("cy", b(false)), ("cz", b(true))],
-    );
-    let roller_y = bld.add(
-        "fixed_support",
-        "Roller_Y",
-        40.0,
-        180.0,
-        &[("cx", b(false)), ("cy", b(true)), ("cz", b(true))],
-    );
+    let sym_x =
+        bld.add("fixed_support", "Symmetry_X", 40.0, 100.0, &[("cx", b(true)), ("cy", b(false)), ("cz", b(true))]);
+    let roller_y =
+        bld.add("fixed_support", "Roller_Y", 40.0, 180.0, &[("cx", b(false)), ("cy", b(true)), ("cz", b(true))]);
     let load = bld.add("force", "Tip_Load", 160.0, 40.0, &[("dir", v3(0.0, fy_n, 0.0))]);
     let topopt = bld.add(
         TOPOPT_SIMP_2D,
         "SimpTopOpt",
         340.0,
         140.0,
-        &[
-            ("load_case", ch(TOPOPT_CASES[0])),
-            ("nx", i(24)),
-            ("ny", i(8)),
-            ("vol_frac", n(0.50)),
-            ("max_iter", i(20)),
-        ],
+        &[("load_case", ch(TOPOPT_CASES[0])), ("nx", i(24)), ("ny", i(8)), ("vol_frac", n(0.50)), ("max_iter", i(20))],
     );
     bld.con(sym_x, "to", part, "symmetry_x");
     bld.con(roller_y, "to", part, "roller_y");
@@ -106,28 +82,12 @@ fn build_wired_fluid_cht(power_w: f64, t_inlet_k: f64) -> Project {
         "Coolant_Domain",
         140.0,
         140.0,
-        &[
-            ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("fluid", ch("Water (20 °C)")),
-            ("T0", n(t_inlet_k)),
-        ],
+        &[("dim", ch("2D (D2Q9, x–y plane)")), ("fluid", ch("Water (20 °C)")), ("T0", n(t_inlet_k))],
     );
     bld.set_geom(dom, rect_asset("Coolant_Rect", [0.05, 0.03], [0.10, 0.06], 0.0));
 
-    let mass = bld.add(
-        "th_mass",
-        "Heater_Node",
-        320.0,
-        260.0,
-        &[("c", n(100.0)), ("T0", n(t_inlet_k))],
-    );
-    let src = bld.add(
-        "th_heat_source",
-        "Die_Heat",
-        160.0,
-        260.0,
-        &[("P", f(FnSpec::Const { v: power_w }))],
-    );
+    let mass = bld.add("th_mass", "Heater_Node", 320.0, 260.0, &[("c", n(100.0)), ("T0", n(t_inlet_k))]);
+    let src = bld.add("th_heat_source", "Die_Heat", 160.0, 260.0, &[("P", f(FnSpec::Const { v: power_w }))]);
     let topopt = bld.add(
         TOPOPT_FLUID_CHT,
         "ColdPlate_TopOpt",
@@ -154,13 +114,8 @@ fn build_wired_fluid_cht(power_w: f64, t_inlet_k: f64) -> Project {
 fn build_wired_ipm_motor(stack_depth_m: f64) -> Project {
     let mut bld = B::new("IPM Motor Map Wiring Propagation", "");
     let mag = bld.add("mag_domain_2d", "Motor_Mag", 140.0, 140.0, &[("depth", n(stack_depth_m))]);
-    let sh = bld.add(
-        "shaft",
-        "Rotor_Shaft",
-        320.0,
-        260.0,
-        &[("inertia", n(0.05)), ("speed0", n(12_000.0 * PI / 30.0))],
-    );
+    let sh =
+        bld.add("shaft", "Rotor_Shaft", 320.0, 260.0, &[("inertia", n(0.05)), ("speed0", n(12_000.0 * PI / 30.0))]);
     let topopt = bld.add(
         TOPOPT_IPM_MOTOR,
         "IpmTopOpt",
@@ -189,14 +144,9 @@ fn build_wired_ipm_motor(stack_depth_m: f64) -> Project {
 #[test]
 fn unwired_topopt_components_fail_validation() {
     // 1. All six topopt_* analysis components must reject unwired configurations.
-    for kind in [
-        TOPOPT_SIMP_2D,
-        TOPOPT_SOLID_ADV,
-        TOPOPT_IMPLICIT_HOUSING,
-        TOPOPT_FLUID_CHT,
-        TOPOPT_IPM_MOTOR,
-        TOPOPT_WAVE,
-    ] {
+    for kind in
+        [TOPOPT_SIMP_2D, TOPOPT_SOLID_ADV, TOPOPT_IMPLICIT_HOUSING, TOPOPT_FLUID_CHT, TOPOPT_IPM_MOTOR, TOPOPT_WAVE]
+    {
         let mut bld = B::new(&format!("Unwired {kind}"), "");
         bld.add(kind, "UnwiredStudy", 200.0, 140.0, &[]);
         bld.p.study.kind = StudyKind::Static;
@@ -215,20 +165,9 @@ fn unwired_topopt_components_fail_validation() {
         let part = bld.add("fe_solid", "Bare_Part", 140.0, 140.0, &[("E", n(200.0e9))]);
         bld.set_geom(
             part,
-            solid_box_asset(
-                [0.0, 0.0, 0.0],
-                [0.20, 0.10, 0.01],
-                vec![all_iface("design_domain")],
-                0.02,
-            ),
+            solid_box_asset([0.0, 0.0, 0.0], [0.20, 0.10, 0.01], vec![all_iface("design_domain")], 0.02),
         );
-        let topopt = bld.add(
-            TOPOPT_SIMP_2D,
-            "SimpNoBcs",
-            320.0,
-            140.0,
-            &[("load_case", ch(TOPOPT_CASES[0]))],
-        );
+        let topopt = bld.add(TOPOPT_SIMP_2D, "SimpNoBcs", 320.0, 140.0, &[("load_case", ch(TOPOPT_CASES[0]))]);
         bld.con(topopt, "part", part, "design_domain");
         bld.p.study.kind = StudyKind::Static;
         bld.p.study.gravity = [0.0; 3];
@@ -237,23 +176,14 @@ fn unwired_topopt_components_fail_validation() {
             errs.iter().any(|e| e.contains("no supports")),
             "expected missing-supports validation error, got {errs:?}"
         );
-        assert!(
-            errs.iter().any(|e| e.contains("no loads")),
-            "expected missing-loads validation error, got {errs:?}"
-        );
+        assert!(errs.iter().any(|e| e.contains("no loads")), "expected missing-loads validation error, got {errs:?}");
     }
 
     // 3. topopt_wave active-domain validation: RF problem with only ac_domain wired must fail.
     {
         let mut bld = B::new("Wave RF Missing Waveguide", "");
         let ac = bld.add("ac_domain", "AcDuct", 140.0, 220.0, &[("adim", ch("2D"))]);
-        let wave = bld.add(
-            TOPOPT_WAVE,
-            "WaveRfOnlyAc",
-            320.0,
-            140.0,
-            &[("problem", ch("RF WR-90 Bandpass Filter"))],
-        );
+        let wave = bld.add(TOPOPT_WAVE, "WaveRfOnlyAc", 320.0, 140.0, &[("problem", ch("RF WR-90 Bandpass Filter"))]);
         bld.con(wave, "acoustic", ac, "boundaries");
         bld.p.study.kind = StudyKind::Static;
         let errs = validation_errors(&bld.p);
@@ -267,13 +197,8 @@ fn unwired_topopt_components_fail_validation() {
     {
         let mut bld = B::new("Wave Acoustic Missing AcDomain", "");
         let wg = bld.add(RF_WAVEGUIDE_2D, "Wr90Guide", 140.0, 140.0, &[]);
-        let wave = bld.add(
-            TOPOPT_WAVE,
-            "WaveAcOnlyRf",
-            320.0,
-            140.0,
-            &[("problem", ch("Acoustic Reactive Muffler 2D"))],
-        );
+        let wave =
+            bld.add(TOPOPT_WAVE, "WaveAcOnlyRf", 320.0, 140.0, &[("problem", ch("Acoustic Reactive Muffler 2D"))]);
         bld.con(wave, "waveguide", wg, "domain");
         bld.p.study.kind = StudyKind::Static;
         let errs = validation_errors(&bld.p);
@@ -310,10 +235,7 @@ fn simp_2d_map_parameter_propagation_exact_scaling() {
     // OC Lagrange-multiplier bisection rounding across iterations).
     assert!(c_base > 0.0, "base compliance must be positive, got {c_base}");
     assert_rel_close(c_2f, 4.0 * c_base, 1e-3, "SIMP force 2x -> compliance 4x");
-    assert!(
-        (vf_2f - vf_base).abs() < 1e-3,
-        "SIMP volume fraction drifted under 2x force: {vf_2f:.5} vs {vf_base:.5}"
-    );
+    assert!((vf_2f - vf_base).abs() < 1e-3, "SIMP volume fraction drifted under 2x force: {vf_2f:.5} vs {vf_base:.5}");
 
     assert_rel_close(c_5e, 0.2 * c_base, 1e-3, "SIMP stiffness 5x -> compliance 0.2x");
     assert!(
@@ -338,7 +260,10 @@ fn fluid_cht_map_heat_source_propagation() {
 
     let dt_300 = metric(&r_300, "ColdPlate_TopOpt", "peak_temp_k") - t_inlet;
     let dt_600 = metric(&r_600, "ColdPlate_TopOpt", "peak_temp_k") - t_inlet;
-    assert!(dt_300 > 0.0 && dt_600 > dt_300, "expected positive monotonic temperature rise: dT(300 W) = {dt_300:.3} K, dT(600 W) = {dt_600:.3} K");
+    assert!(
+        dt_300 > 0.0 && dt_600 > dt_300,
+        "expected positive monotonic temperature rise: dT(300 W) = {dt_300:.3} K, dT(600 W) = {dt_600:.3} K"
+    );
 
     // Steady advection-diffusion is linear in (T - T_inlet) at fixed velocity; +/-15% covers
     // any small MMA trajectory difference between the 300 W and 600 W runs over 4 iterations.
@@ -434,13 +359,8 @@ fn wave_single_branch_wiring_validates_and_runs() {
     // Branch 2: Acoustic Reactive Muffler 2D wired only to ac_domain.
     {
         let mut bld = B::new("Wave Acoustic Only Branch", "");
-        let ac = bld.add(
-            "ac_domain",
-            "Duct_Air",
-            140.0,
-            220.0,
-            &[("adim", ch("2D")), ("c", n(343.0)), ("rho", n(1.225))],
-        );
+        let ac =
+            bld.add("ac_domain", "Duct_Air", 140.0, 220.0, &[("adim", ch("2D")), ("c", n(343.0)), ("rho", n(1.225))]);
         let wave = bld.add(
             TOPOPT_WAVE,
             "WaveAc",

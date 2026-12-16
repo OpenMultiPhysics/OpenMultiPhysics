@@ -22,7 +22,13 @@ fn reactor_takes_its_initial_state_from_the_wired_gas_reservoir() {
     }
     let mut b = B::new("reactor gas interface", "");
     b.add("gas_setup", "GasSetup", 0.0, 200.0, &[("mech", ch("h2o2.yaml (hydrogen–oxygen: 10 species)"))]);
-    let feed = b.add("gas_ambient", "Feed", 0.0, 0.0, &[("p", f(FnSpec::Const { v: P_RES })), ("T", f(FnSpec::Const { v: T_RES }))]);
+    let feed = b.add(
+        "gas_ambient",
+        "Feed",
+        0.0,
+        0.0,
+        &[("p", f(FnSpec::Const { v: P_RES })), ("T", f(FnSpec::Const { v: T_RES }))],
+    );
     let r = b.add(
         "chem_reactor",
         "Reactor",
@@ -51,8 +57,19 @@ fn reactor_takes_its_initial_state_from_the_wired_gas_reservoir() {
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     assert!(rel(t[0], T_RES) < 1e-9, "initial T = {} K vs reservoir {T_RES} K", t[0]);
     assert!(rel(p[0], P_RES) < 1e-6, "initial p = {} Pa vs reservoir {P_RES} Pa", p[0]);
-    assert!(rel(rho[0], P_RES / (air.r * T_RES)) < 1e-6, "density {} kg/m³ vs p / (R T) = {}", rho[0], P_RES / (air.r * T_RES));
+    assert!(
+        rel(rho[0], P_RES / (air.r * T_RES)) < 1e-6,
+        "density {} kg/m³ vs p / (R T) = {}",
+        rho[0],
+        P_RES / (air.r * T_RES)
+    );
     for k in 0..t.len() {
-        assert!(rel(t[k], T_RES) < 1e-4 && rel(p[k], P_RES) < 1e-4, "t = {}: T = {} K, p = {} Pa drift of the frozen, adiabatic vessel", res.time[k], t[k], p[k]);
+        assert!(
+            rel(t[k], T_RES) < 1e-4 && rel(p[k], P_RES) < 1e-4,
+            "t = {}: T = {} K, p = {} Pa drift of the frozen, adiabatic vessel",
+            res.time[k],
+            t[k],
+            p[k]
+        );
     }
 }

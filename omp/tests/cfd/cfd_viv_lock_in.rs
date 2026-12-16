@@ -25,7 +25,10 @@ fn spring_mounted_cylinder_locks_in() {
     let (t, y, cd) = (&r.time[k0..], &y[k0..], &cd[k0..]);
     let mean = y.iter().sum::<f64>() / y.len() as f64;
     let amp = 0.5 * (y.iter().cloned().fold(f64::MIN, f64::max) - y.iter().cloned().fold(f64::MAX, f64::min));
-    let ups: Vec<f64> = (1..y.len()).filter(|&k| y[k - 1] < mean && y[k] >= mean).map(|k| t[k - 1] + (t[k] - t[k - 1]) * (mean - y[k - 1]) / (y[k] - y[k - 1])).collect();
+    let ups: Vec<f64> = (1..y.len())
+        .filter(|&k| y[k - 1] < mean && y[k] >= mean)
+        .map(|k| t[k - 1] + (t[k] - t[k - 1]) * (mean - y[k - 1]) / (y[k] - y[k - 1]))
+        .collect();
     assert!(ups.len() >= 5, "no steady oscillation: {} upward crossings", ups.len());
     let f = (ups.len() - 1) as f64 / (ups[ups.len() - 1] - ups[0]);
     let cd_mean = cd.iter().sum::<f64>() / cd.len() as f64;

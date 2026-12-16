@@ -23,7 +23,9 @@ fn pde_fe_bdf2_time_order() {
     }
     let u0: Vec<f64> = sp.dof_points(&m).iter().map(|x| (PI * x[0]).sin() * (PI * x[1]).sin()).collect();
     let t_end = 0.05;
-    let run = |nsteps: usize| transient_bdf2(&m, &sp, &pde, &u0, 0.0, t_end, t_end / nsteps as f64, true, &mut |_, _| true).unwrap();
+    let run = |nsteps: usize| {
+        transient_bdf2(&m, &sp, &pde, &u0, 0.0, t_end, t_end / nsteps as f64, true, &mut |_, _| true).unwrap()
+    };
     let reference = run(20 * 32);
     let diff = |u: &[f64]| u.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
     let e: Vec<f64> = [20, 40, 80].iter().map(|&n| diff(&run(n))).collect();

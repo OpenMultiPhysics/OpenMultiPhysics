@@ -18,7 +18,8 @@ use crate::common::*;
 fn reduced_pendulum(t_end: f64, dt: f64, m: f64, i_cm: f64, r: f64, g: f64, phi0: f64) -> Vec<(f64, f64)> {
     let f = |s: [f64; 2]| -> [f64; 2] {
         let (ph, om) = (s[0], s[1]);
-        let acc = -(m * r * r * ph.sin() * ph.cos() * om * om + m * g * r * ph.sin()) / (i_cm + m * r * r * ph.sin().powi(2));
+        let acc =
+            -(m * r * r * ph.sin() * ph.cos() * om * om + m * g * r * ph.sin()) / (i_cm + m * r * r * ph.sin().powi(2));
         [om, acc]
     };
     let mut s = [phi0, 0.0];

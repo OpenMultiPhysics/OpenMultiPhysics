@@ -21,9 +21,31 @@ fn swing_period(hinge_axis: [f64; 3], rot: [f64; 3], channel_name: &str, ic: f64
     let (m, d, amp) = (2.0f64, 0.25f64, 3.0f64);
     let mut bld = B::new("pendulum", "");
     let gnd = bld.add("ground", "Ground", 0.0, 0.0, &[]);
-    let rod = bld.add("body", "Rod", 200.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(m)), ("inertia", v3(0.12, 0.05, 0.20)), ("pos", v3(0.0, 0.0, 0.0)), ("rot", v3(rot[0], rot[1], rot[2]))]);
+    let rod = bld.add(
+        "body",
+        "Rod",
+        200.0,
+        0.0,
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(m)),
+            ("inertia", v3(0.12, 0.05, 0.20)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("rot", v3(rot[0], rot[1], rot[2])),
+        ],
+    );
     bld.set_geom(rod, box_asset("Rod", [0.0, 0.0, -d], [0.05, 0.05, 0.3], [0.0; 3]));
-    let h = bld.add("revolute", "Hinge", 100.0, 0.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(hinge_axis[0], hinge_axis[1], hinge_axis[2]))]);
+    let h = bld.add(
+        "revolute",
+        "Hinge",
+        100.0,
+        0.0,
+        &[
+            ("loc_mode", ch("Absolute")),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("axis", v3(hinge_axis[0], hinge_axis[1], hinge_axis[2])),
+        ],
+    );
     bld.con(h, "A", rod, "frame");
     bld.con(h, "B", gnd, "frame");
     let mut p = bld.p;

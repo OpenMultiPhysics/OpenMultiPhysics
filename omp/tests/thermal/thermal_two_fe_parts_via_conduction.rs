@@ -33,12 +33,21 @@ fn thermal_two_fe_parts_via_conduction() {
             let tb = channel(&r, "PartB", "part temperature mean");
             let (ea, eb) = (*ta.last().unwrap(), *tb.last().unwrap());
             let label = format!("case {case}, dt = {dt} s");
-            assert!((ta[0] - ta0).abs() < 1e-9 && (tb[0] - tb0).abs() < 1e-9, "{label}: initial temperatures {} K, {} K", ta[0], tb[0]);
-            assert!((ea - t_f).abs() < tol && (eb - t_f).abs() < tol, "{label}: settled at {ea} K and {eb} K vs energy-weighted mean {t_f} K (tolerance {tol} K)");
+            assert!(
+                (ta[0] - ta0).abs() < 1e-9 && (tb[0] - tb0).abs() < 1e-9,
+                "{label}: initial temperatures {} K, {} K",
+                ta[0],
+                tb[0]
+            );
+            assert!(
+                (ea - t_f).abs() < tol && (eb - t_f).abs() < tol,
+                "{label}: settled at {ea} K and {eb} K vs energy-weighted mean {t_f} K (tolerance {tol} K)"
+            );
             let energy = (C_A * (ea - ta0) + C_B * (eb - tb0)) / (C_A + C_B);
             assert!(energy.abs() < tol, "{label}: energy of the pair changed by {energy} K (weighted mean)");
             // heat lost by one part = heat gained by the other, to the same tolerance
-            let (lost, gained) = if ta0 > tb0 { (C_A * (ta0 - ea), C_B * (eb - tb0)) } else { (C_B * (tb0 - eb), C_A * (ea - ta0)) };
+            let (lost, gained) =
+                if ta0 > tb0 { (C_A * (ta0 - ea), C_B * (eb - tb0)) } else { (C_B * (tb0 - eb), C_A * (ea - ta0)) };
             assert!(
                 (lost - gained).abs() < tol * (C_A + C_B),
                 "{label}: hot part lost {lost} J, cold part gained {gained} J"
@@ -55,11 +64,18 @@ fn thermal_two_fe_parts_via_conduction() {
                 let mut prev = (ta0 - tb0).abs();
                 for i in 1..ta.len() {
                     let d = s * (ta[i] - tb[i]);
-                    assert!(d > -1e-6 && d <= prev + 1e-6, "{label}: temperature difference {d} K after {prev} K at t = {} s", r.time[i]);
+                    assert!(
+                        d > -1e-6 && d <= prev + 1e-6,
+                        "{label}: temperature difference {d} K after {prev} K at t = {} s",
+                        r.time[i]
+                    );
                     prev = d;
                 }
                 // sign: the hot part cools, the cold part warms, whichever block is which
-                assert!(s * (ta0 - ea) > 0.0 && s * (eb - tb0) > 0.0, "{label}: heat must flow from the hot part to the cold part");
+                assert!(
+                    s * (ta0 - ea) > 0.0 && s * (eb - tb0) > 0.0,
+                    "{label}: heat must flow from the hot part to the cold part"
+                );
             }
         }
     }

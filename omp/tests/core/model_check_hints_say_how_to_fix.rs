@@ -10,5 +10,9 @@ fn model_check_hints_say_how_to_fix() {
     let mut p = Project::default();
     let pr = p.add("point_probe", [0.0, 0.0]);
     p.rename(pr, "Probe");
-    assert!(validation_texts(&p).iter().any(|m| m.starts_with("ERROR Probe: is not connected") && m.contains("'at'")), "{:?}", validation_texts(&p));
+    assert!(
+        validation_texts(&p).iter().any(|m| m.starts_with("ERROR Probe: is not connected") && m.contains("'at'")),
+        "{:?}",
+        validation_texts(&p)
+    );
 }

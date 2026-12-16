@@ -56,10 +56,7 @@ fn spring_mass_cases_have_expected_periods() {
     let z_eq_0 = -l0 - m * g / 2000.0;
     let per_u = period_about(&r_u.time, &z_u, 0.6, z_eq_0);
     let t_u = std::f64::consts::TAU * (m / 2000.0_f64).sqrt();
-    assert!(
-        rel(per_u, t_u) < 5e-3,
-        "undamped (k=2000, c=0): period {per_u:.6} s vs exact T_u {t_u:.6} s (limit 0.5%)"
-    );
+    assert!(rel(per_u, t_u) < 5e-3, "undamped (k=2000, c=0): period {per_u:.6} s vs exact T_u {t_u:.6} s (limit 0.5%)");
 
     // 3. Strongly damped variant (c = 100 N*s/m, k = 2000 N/m, zeta = 0.3536): T_d exceeds T_u by +6.90%
     let mut p_heavy = p.clone();

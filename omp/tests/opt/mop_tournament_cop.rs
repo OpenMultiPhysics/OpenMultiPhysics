@@ -28,7 +28,13 @@ fn mop_picks_linear_polynomial_for_linear_data_and_filters_inert_inputs() {
     let y: Vec<f64> = u.iter().map(|x| 1.0 + 2.0 * x[0] - 3.0 * x[1] + 0.8 * x[2]).collect();
     let mop = Mop::fit(&u, &y, &names(5), &MopSettings::default()).unwrap();
     let r = mop.result();
-    assert_eq!(mop.model_kind(), MopModelKind::Linear, "winner {:?}, tournament {:?}", r.best_model, r.tournament.iter().map(|t| (t.model, t.cop)).collect::<Vec<_>>());
+    assert_eq!(
+        mop.model_kind(),
+        MopModelKind::Linear,
+        "winner {:?}, tournament {:?}",
+        r.best_model,
+        r.tournament.iter().map(|t| (t.model, t.cop)).collect::<Vec<_>>()
+    );
     assert!(mop.cop() > 0.999999, "CV R² {}", mop.cop());
     assert_eq!(r.selected_inputs, vec![0, 1, 2], "selected {:?}", r.selected_names);
     assert_eq!(r.cop_importance[3], 0.0);
@@ -38,7 +44,10 @@ fn mop_picks_linear_polynomial_for_linear_data_and_filters_inert_inputs() {
     // population shares 0.66 / 0.29 plus the cross-validation penalty (0.73 / 0.32 on average, spread 0.10 / 0.06 over designs)
     assert!((imp[1] - 0.73).abs() < 0.2 && (imp[0] - 0.32).abs() < 0.12 && imp[2] < 0.12, "importance {imp:?}");
     let sum: f64 = imp.iter().sum();
-    assert!(sum > 0.95 && sum < 1.35, "sum of the CV R² losses {sum} (variance shares sum to 1, the CV penalty adds ~10 %)");
+    assert!(
+        sum > 0.95 && sum < 1.35,
+        "sum of the CV R² losses {sum} (variance shares sum to 1, the CV penalty adds ~10 %)"
+    );
     // exact prediction anywhere in the sampled box
     let x = [0.3, 0.8, 0.1, 0.9, 0.5];
     assert!((mop.predict(&x) - (1.0 + 0.6 - 2.4 + 0.08)).abs() < 1e-6, "prediction {}", mop.predict(&x));
@@ -47,10 +56,17 @@ fn mop_picks_linear_polynomial_for_linear_data_and_filters_inert_inputs() {
 #[test]
 fn mop_picks_quadratic_polynomial_for_quadratic_data_with_interaction() {
     let u = sample_unit(McSampler::Sobol, 80, 4, 5);
-    let y: Vec<f64> = u.iter().map(|x| 1.0 + 6.0 * (x[0] - 0.5).powi(2) + 4.0 * (x[0] - 0.5) * (x[1] - 0.5) - x[2]).collect();
+    let y: Vec<f64> =
+        u.iter().map(|x| 1.0 + 6.0 * (x[0] - 0.5).powi(2) + 4.0 * (x[0] - 0.5) * (x[1] - 0.5) - x[2]).collect();
     let mop = Mop::fit(&u, &y, &names(4), &MopSettings::default()).unwrap();
     let r = mop.result();
-    assert_eq!(mop.model_kind(), MopModelKind::Quadratic, "winner {:?}, tournament {:?}", r.best_model, r.tournament.iter().map(|t| (t.model, t.cop)).collect::<Vec<_>>());
+    assert_eq!(
+        mop.model_kind(),
+        MopModelKind::Quadratic,
+        "winner {:?}, tournament {:?}",
+        r.best_model,
+        r.tournament.iter().map(|t| (t.model, t.cop)).collect::<Vec<_>>()
+    );
     assert!(mop.cop() > 0.999999, "CV R² {}", mop.cop());
     assert_eq!(r.selected_inputs, vec![0, 1, 2], "selected {:?}", r.selected_names);
     // the linear polynomial is clearly worse

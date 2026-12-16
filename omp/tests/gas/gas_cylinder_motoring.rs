@@ -11,7 +11,13 @@ const P0: f64 = 1.0e5;
 const T0: f64 = 300.0;
 
 fn metric(r: &CaseResult, comp: &str, name: &str) -> f64 {
-    r.metrics.iter().find(|m| m.0 == comp && m.1 == name).unwrap_or_else(|| panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())).2
+    r.metrics
+        .iter()
+        .find(|m| m.0 == comp && m.1 == name)
+        .unwrap_or_else(|| {
+            panic!("metric {comp}:{name} in {:?}", r.metrics.iter().map(|m| (&m.0, &m.1)).collect::<Vec<_>>())
+        })
+        .2
 }
 
 #[test]
@@ -74,10 +80,7 @@ fn motored_cylinder_polytropic_compression() {
     assert!((pr_exact - 24.2413).abs() < 0.02, "reference variable-γ p2/p1 = {pr_exact:.4} vs 24.2413");
 
     let ratio = pmax / P0;
-    assert!(
-        rel(ratio, pr_exact) < 0.01,
-        "pmax/p0 = {ratio:.4} vs exact variable-γ isentropic {pr_exact:.4}"
-    );
+    assert!(rel(ratio, pr_exact) < 0.01, "pmax/p0 = {ratio:.4} vs exact variable-γ isentropic {pr_exact:.4}");
     let tr = tmax / T0;
     let tr_exact = t2_exact / T0;
     assert!(

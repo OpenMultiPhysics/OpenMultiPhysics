@@ -49,10 +49,8 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     let ompr_file = TempFile::new("csg_base.ompr");
     let vtkhdf_file = TempFile::new("csg.vtkhdf");
 
-    omp::run::save_file(ompr_file.path(), &p, Some(std::slice::from_ref(&r)))
-        .expect("save HDF5 .ompr");
-    let vtkhdf_summary = export_vtkhdf(vtkhdf_file.path(), &r, &VtkOptions::default())
-        .expect("export .vtkhdf");
+    omp::run::save_file(ompr_file.path(), &p, Some(std::slice::from_ref(&r))).expect("save HDF5 .ompr");
+    let vtkhdf_summary = export_vtkhdf(vtkhdf_file.path(), &r, &VtkOptions::default()).expect("export .vtkhdf");
     assert!(vtkhdf_summary.bytes > HDF5_MAGIC.len(), "empty .vtkhdf output");
 
     let ompr_bytes = std::fs::read(ompr_file.path()).expect("read .ompr bytes");
@@ -79,11 +77,7 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     assert_eq!(loaded.time, r.time, "time vector mismatch after .ompr reload");
     assert_eq!(loaded.channels.len(), r.channels.len(), "channel count mismatch");
     for (a, b) in loaded.channels.iter().zip(&r.channels) {
-        assert_eq!(
-            (&a.comp, &a.name, &a.unit),
-            (&b.comp, &b.name, &b.unit),
-            "channel metadata mismatch"
-        );
+        assert_eq!((&a.comp, &a.name, &a.unit), (&b.comp, &b.name, &b.unit), "channel metadata mismatch");
     }
     assert_eq!(loaded.data, r.data, "channel data did not round-trip losslessly");
     assert_eq!(loaded.frames.len(), r.frames.len(), "frame count mismatch");
@@ -100,16 +94,10 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     let vtu_summary = export_vtk(vtu_file.path(), &r, &VtkOptions::default()).expect("export .vtu");
     assert!(vtu_summary.records > 0, "expected non-zero exported VTU cells");
 
-    let imported = omp::fe::io::read_volume_mesh(
-        vtu_file.path().to_str().expect("UTF-8 temp path"),
-    )
-    .expect("read_volume_mesh on exported .vtu");
+    let imported = omp::fe::io::read_volume_mesh(vtu_file.path().to_str().expect("UTF-8 temp path"))
+        .expect("read_volume_mesh on exported .vtu");
     assert!(!imported.nodes.is_empty(), "imported VTU mesh has no nodes");
-    assert_eq!(
-        imported.shape,
-        ElemShape::Tri3,
-        "exported FE surface grid should import as Tri3 cells"
-    );
+    assert_eq!(imported.shape, ElemShape::Tri3, "exported FE surface grid should import as Tri3 cells");
     assert_eq!(
         imported.elems.len(),
         vtu_summary.records,
@@ -146,14 +134,9 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
     );
 
     // ---- 3. omp::diff::diff_targets regression check ----
-    let base = load_target(ompr_file.path().to_str().expect("UTF-8 temp path"))
-        .expect("load baseline .ompr target");
+    let base = load_target(ompr_file.path().to_str().expect("UTF-8 temp path")).expect("load baseline .ompr target");
     let identical_diff = diff_targets(&base, &base, DiffOptions::default());
-    assert_eq!(
-        identical_diff.regression_count(),
-        0,
-        "identical .ompr should have 0 regressions"
-    );
+    assert_eq!(identical_diff.regression_count(), 0, "identical .ompr should have 0 regressions");
     assert!(!identical_diff.has_regressions());
     assert!(identical_diff.is_empty(), "identical .ompr diff should be empty");
 
@@ -168,10 +151,8 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
         *v *= 1.10;
     }
     let pert_file = TempFile::new("csg_pert.ompr");
-    omp::run::save_file(pert_file.path(), &p, Some(std::slice::from_ref(&r_pert)))
-        .expect("save perturbed .ompr");
-    let pert = load_target(pert_file.path().to_str().expect("UTF-8 temp path"))
-        .expect("load perturbed .ompr target");
+    omp::run::save_file(pert_file.path(), &p, Some(std::slice::from_ref(&r_pert))).expect("save perturbed .ompr");
+    let pert = load_target(pert_file.path().to_str().expect("UTF-8 temp path")).expect("load perturbed .ompr target");
 
     let pert_diff = diff_targets(&base, &pert, DiffOptions::default());
     assert!(
@@ -183,16 +164,9 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
 
 #[test]
 fn scorecard_electrical_subset_passes() {
-    let opts = ScorecardOptions {
-        domains: vec!["electrical".into()],
-        timeout_s: 60.0,
-    };
+    let opts = ScorecardOptions { domains: vec!["electrical".into()], timeout_s: 60.0 };
     let report = run_scorecard(&opts, |_| {});
-    assert_eq!(
-        report.total, 2,
-        "expected 2 electrical benchmarks (el_rc_step, el_rlc_ac), got {}",
-        report.total
-    );
+    assert_eq!(report.total, 2, "expected 2 electrical benchmarks (el_rc_step, el_rlc_ac), got {}", report.total);
     assert_eq!(report.passed, 2, "expected 2 passed benchmarks: {:?}", report.outcomes);
     assert_eq!(report.failed, 0, "expected 0 failed benchmarks: {:?}", report.outcomes);
     assert_eq!(report.skipped, 0, "expected 0 skipped benchmarks: {:?}", report.outcomes);
@@ -210,5 +184,8 @@ fn scorecard_electrical_subset_passes() {
     let txt = omp::scorecard::format_text(&report);
     let md = omp::scorecard::format_markdown(&report);
     assert!(txt.contains("MEETS") && !txt.contains("PASS"), "scorecard text should use MEETS, not PASS:\n{txt}");
-    assert!(md.contains("| **MEETS** |") && !md.contains("| **PASS** |"), "scorecard markdown should use MEETS, not PASS:\n{md}");
+    assert!(
+        md.contains("| **MEETS** |") && !md.contains("| **PASS** |"),
+        "scorecard markdown should use MEETS, not PASS:\n{md}"
+    );
 }

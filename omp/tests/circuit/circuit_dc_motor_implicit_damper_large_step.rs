@@ -16,7 +16,13 @@ fn dc_motor_on_a_light_shaft_is_stable_above_the_explicit_limit() {
     let mut m = B::new("DC motor large step", "");
     let src = m.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(v))]);
     let g = m.add("el_ground", "GND", 0.0, 100.0, &[]);
-    let mot = m.add("el_dc_motor", "Motor", 150.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k)), ("j", n(j)), ("b", n(0.0))]);
+    let mot = m.add(
+        "el_dc_motor",
+        "Motor",
+        150.0,
+        0.0,
+        &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k)), ("j", n(j)), ("b", n(0.0))],
+    );
     let sh = m.add("shaft", "Rotor", 300.0, 0.0, &[("inertia", n(j))]);
     m.con(src, "p", mot, "p");
     m.con(src, "n", g, "p");

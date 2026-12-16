@@ -73,14 +73,7 @@ fn carreau_yasuda_poiseuille_centerline(dp_dx: f64) -> f64 {
 }
 
 fn duct_model(carreau_yasuda: bool) -> Project {
-    let mut bld = B::new(
-        if carreau_yasuda {
-            "Carreau-Yasuda 2D duct"
-        } else {
-            "Newtonian 2D duct"
-        },
-        "",
-    );
+    let mut bld = B::new(if carreau_yasuda { "Carreau-Yasuda 2D duct" } else { "Newtonian 2D duct" }, "");
     let mut params: Vec<(&str, Value)> = vec![
         ("dim", ch("2D (D2Q9, x–y plane)")),
         ("cells", i(80)),
@@ -137,25 +130,10 @@ fn duct_model(carreau_yasuda: bool) -> Project {
         "Up",
         -120.0,
         120.0,
-        &[
-            ("pos", v3(-0.10, 0.0, 0.0)),
-            ("ref_probe", Value::Text("Down".into())),
-        ],
+        &[("pos", v3(-0.10, 0.0, 0.0)), ("ref_probe", Value::Text("Down".into()))],
     );
-    let down = bld.add(
-        "cfd_probe",
-        "Down",
-        120.0,
-        120.0,
-        &[("pos", v3(0.10, 0.0, 0.0))],
-    );
-    let mid = bld.add(
-        "cfd_probe",
-        "Mid",
-        0.0,
-        120.0,
-        &[("pos", v3(0.0, 0.25 * DUCT_H_EFF, 0.0))],
-    );
+    let down = bld.add("cfd_probe", "Down", 120.0, 120.0, &[("pos", v3(0.10, 0.0, 0.0))]);
+    let mid = bld.add("cfd_probe", "Mid", 0.0, 120.0, &[("pos", v3(0.0, 0.25 * DUCT_H_EFF, 0.0))]);
     bld.con(up, "domain", dom, "objects");
     bld.con(down, "domain", dom, "objects");
     bld.con(mid, "domain", dom, "objects");
@@ -209,11 +187,7 @@ fn wave_tank_model(contact_angle_deg: f64) -> Project {
         "Water",
         0.0,
         120.0,
-        &[
-            ("source", ch("Box / rectangle")),
-            ("center", v3(0.0, -0.06, 0.0)),
-            ("size", v3(lx, 0.12, 1.0)),
-        ],
+        &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.06, 0.0)), ("size", v3(lx, 0.12, 1.0))],
     );
     let wave = bld.add(
         "cfd_inlet",
@@ -273,40 +247,18 @@ fn floating_body_vof_model(rho_w: f64, rho_body: f64, rad: f64, y0: f64) -> Proj
         "Water",
         0.0,
         220.0,
-        &[
-            ("source", ch("Box / rectangle")),
-            ("center", v3(0.0, -0.04, 0.0)),
-            ("size", v3(0.24, 0.16, 1.0)),
-        ],
+        &[("source", ch("Box / rectangle")), ("center", v3(0.0, -0.04, 0.0)), ("size", v3(0.24, 0.16, 1.0))],
     );
     bld.con(water, "domain", dom, "objects");
 
     let mass = rho_body * PI * rad * rad; // unit span (depth = 1 m)
-    let cyl = bld.add(
-        "body",
-        "Floater",
-        200.0,
-        0.0,
-        &[("mass", n(mass)), ("pos", v3(0.0, y0, 0.0))],
-    );
+    let cyl = bld.add("body", "Floater", 200.0, 0.0, &[("mass", n(mass)), ("pos", v3(0.0, y0, 0.0))]);
     bld.set_geom(cyl, cyl_asset("Floater", [0.0, 0.0, -0.5], [0.0, 0.0, 0.5], rad));
-    let rail = bld.add(
-        "prismatic",
-        "Rail",
-        300.0,
-        0.0,
-        &[("pos", v3(0.0, y0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))],
-    );
+    let rail = bld.add("prismatic", "Rail", 300.0, 0.0, &[("pos", v3(0.0, y0, 0.0)), ("axis", v3(0.0, 1.0, 0.0))]);
     bld.con(rail, "A", cyl, "frame");
     bld.con(rail, "B", gnd, "frame");
 
-    let flow = bld.add(
-        "cfd_body",
-        "Floater flow",
-        300.0,
-        100.0,
-        &[("source", ch("Wired body")), ("relax", n(0.4))],
-    );
+    let flow = bld.add("cfd_body", "Floater flow", 300.0, 100.0, &[("source", ch("Wired body")), ("relax", n(0.4))]);
     bld.con(flow, "body", cyl, "frame");
     bld.con(flow, "domain", dom, "objects");
 
@@ -389,10 +341,7 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
         );
         let mass = channel(&r, "Tank", "liquid mass");
         let m0 = mass[1];
-        assert!(
-            m0.is_finite() && m0 > 30.0,
-            "θ_w = {theta_deg}°: unexpected initial liquid mass {m0} kg"
-        );
+        assert!(m0.is_finite() && m0 > 30.0, "θ_w = {theta_deg}°: unexpected initial liquid mass {m0} kg");
         for &m in &mass[1..] {
             assert!(
                 m.is_finite() && m > 0.65 * m0 && m < 1.35 * m0,
@@ -454,11 +403,7 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
     let r_flt = run(&floating_body_vof_model(rho_w, rho_body, rad, y0), 0);
 
     let fy = channel(&r_flt, "Floater flow", "force y");
-    let i_settle = r_flt
-        .time
-        .iter()
-        .position(|t| *t >= 0.04 - 1e-9)
-        .expect("settling sample index");
+    let i_settle = r_flt.time.iter().position(|t| *t >= 0.04 - 1e-9).expect("settling sample index");
     let fy_post = &fy[i_settle..];
     let fy_mean = fy_post.iter().sum::<f64>() / (fy_post.len() as f64);
     let f_buoy_exact = rho_w * 9.81 * PI * rad * rad; // 27.74 N

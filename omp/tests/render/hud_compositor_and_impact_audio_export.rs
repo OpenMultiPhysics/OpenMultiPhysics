@@ -25,17 +25,15 @@
 use crate::common::*;
 use crate::util::{out_dir, repeated_source};
 use omp::audio::{
-    ImpactEvent, ImpactSynthConfig, steel_bolt_modes, steel_plate_modes,
-    synthesize_case_impact_wav, synthesize_impact_audio, write_wav,
+    ImpactEvent, ImpactSynthConfig, steel_bolt_modes, steel_plate_modes, synthesize_case_impact_wav,
+    synthesize_impact_audio, write_wav,
 };
 use omp::model::ContactMethod;
 use omp::render::export::{
-    AnimationOptions, ExportJob, FrameSel, ImageFormat, Preset, StillRequest,
-    run_export_with_options,
+    AnimationOptions, ExportJob, FrameSel, ImageFormat, Preset, StillRequest, run_export_with_options,
 };
 use omp::render::hud::{
-    CameraInsetPanel, HudAnchor, HudConfig, LidarMapPanel, PlcPanel, PlcRungSpec, TimeSeriesPanel,
-    composite_hud_rgba,
+    CameraInsetPanel, HudAnchor, HudConfig, LidarMapPanel, PlcPanel, PlcRungSpec, TimeSeriesPanel, composite_hud_rgba,
 };
 use omp::run::ChannelMeta;
 use omp::sensors::{CameraRgbaFrame, LidarPointCloud, SensorRawCapture, SensorRawData};
@@ -79,6 +77,9 @@ fn blank_case_result() -> CaseResult {
         sensor_raw: vec![],
         audit: None,
         topopt: None,
+        store: None,
+        store_key: omp::run::StoreKey::fresh(),
+        sections: Default::default(),
     }
 }
 
@@ -88,11 +89,7 @@ fn synthetic_telemetry_result() -> CaseResult {
     res.time = (0..n).map(|k| k as f64 * 0.1).collect();
 
     let push = |res: &mut CaseResult, comp: &str, name: &str, unit: &str, vals: Vec<f64>| {
-        res.channels.push(ChannelMeta {
-            comp: comp.into(),
-            name: name.into(),
-            unit: unit.into(),
-        });
+        res.channels.push(ChannelMeta { comp: comp.into(), name: name.into(), unit: unit.into() });
         res.data.push(vals);
     };
 
@@ -104,13 +101,7 @@ fn synthetic_telemetry_result() -> CaseResult {
         .collect();
     push(&mut res, "Weld", "T_max", "K", temps);
     push(&mut res, "PLC", "safety_ok", "-", vec![1.0; n]);
-    push(
-        &mut res,
-        "PLC",
-        "run_cmd",
-        "-",
-        (0..n).map(|k| if k >= 3 && k <= 16 { 1.0 } else { 0.0 }).collect(),
-    );
+    push(&mut res, "PLC", "run_cmd", "-", (0..n).map(|k| if k >= 3 && k <= 16 { 1.0 } else { 0.0 }).collect());
 
     let x_true: Vec<f64> = (0..n).map(|k| 1.0 + 0.35 * k as f64).collect();
     let y_true: Vec<f64> = (0..n).map(|k| 1.5 + 0.08 * k as f64).collect();
@@ -134,12 +125,7 @@ fn synthetic_telemetry_result() -> CaseResult {
     res.sensor_raw.push(SensorRawCapture {
         comp: "Cam".into(),
         kind: "sens_camera".into(),
-        data: SensorRawData::CameraRgba(vec![CameraRgbaFrame {
-            t: 1.0,
-            width: cw,
-            height: ch_h,
-            rgba: cam_rgba,
-        }]),
+        data: SensorRawData::CameraRgba(vec![CameraRgbaFrame { t: 1.0, width: cw, height: ch_h, rgba: cam_rgba }]),
     });
 
     // Synthetic LiDAR scan for LidarMapPanel.
@@ -205,15 +191,7 @@ fn full_hud_config() -> HudConfig {
     }
 }
 
-fn changed_pixels_in_rect(
-    a: &[u8],
-    b: &[u8],
-    w: usize,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-) -> usize {
+fn changed_pixels_in_rect(a: &[u8], b: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
     let mut count = 0usize;
     for y in y0..y1 {
         for x in x0..x1 {
@@ -266,12 +244,7 @@ fn hud_compositor_and_export_options_draw_nonempty_overlay() {
     let dir = out_dir("hud_test");
     let _ = std::fs::remove_dir_all(&dir);
     let src = repeated_source("fourbar", 2, 0.5);
-    let req = StillRequest {
-        preset: Preset::Raster,
-        width: 320,
-        height: 240,
-        ..Default::default()
-    };
+    let req = StillRequest { preset: Preset::Raster, width: 320, height: 240, ..Default::default() };
 
     let job_plain = ExportJob {
         frames: FrameSel::One(1),
@@ -280,15 +253,9 @@ fn hud_compositor_and_export_options_draw_nonempty_overlay() {
         out: dir.join("plain.png"),
         ..Default::default()
     };
-    let rep_plain = run_export_with_options(
-        &src,
-        &job_plain,
-        &AnimationOptions::default(),
-        Some(&res),
-        None,
-        &mut |_| true,
-    )
-    .expect("plain raster export");
+    let rep_plain =
+        run_export_with_options(&src, &job_plain, &AnimationOptions::default(), Some(&res), None, &mut |_| true)
+            .expect("plain raster export");
 
     let job_hud = ExportJob {
         frames: FrameSel::One(1),
@@ -297,14 +264,9 @@ fn hud_compositor_and_export_options_draw_nonempty_overlay() {
         out: dir.join("with_hud.png"),
         ..Default::default()
     };
-    let opts = AnimationOptions {
-        hud: Some(cfg),
-        audio_wav: None,
-        ..Default::default()
-    };
+    let opts = AnimationOptions { hud: Some(cfg), audio_wav: None, ..Default::default() };
     let rep_hud =
-        run_export_with_options(&src, &job_hud, &opts, Some(&res), None, &mut |_| true)
-            .expect("HUD raster export");
+        run_export_with_options(&src, &job_hud, &opts, Some(&res), None, &mut |_| true).expect("HUD raster export");
 
     assert_eq!(rep_plain.files.len(), 1);
     assert_eq!(rep_hud.files.len(), 1);
@@ -313,32 +275,16 @@ fn hud_compositor_and_export_options_draw_nonempty_overlay() {
     assert_eq!(img_plain.dimensions(), (320, 240));
     assert_eq!(img_hud.dimensions(), (320, 240));
 
-    let hud_changed = changed_pixels_in_rect(
-        img_plain.as_raw(),
-        img_hud.as_raw(),
-        320,
-        0,
-        0,
-        320,
-        240,
-    );
-    assert!(
-        hud_changed > 5000,
-        "exported PNG with HUD enabled should modify overlay pixels, changed={hud_changed}"
-    );
+    let hud_changed = changed_pixels_in_rect(img_plain.as_raw(), img_hud.as_raw(), 320, 0, 0, 320, 240);
+    assert!(hud_changed > 5000, "exported PNG with HUD enabled should modify overlay pixels, changed={hud_changed}");
 }
 
 #[test]
 fn impact_audio_synthesizes_valid_wav_from_contact_case() {
     // 1. Run a compact Chrono drop-impact case measured by sensor_contact.
     let mut bld = B::new("Sphere drop impact audio check", "");
-    let floor = bld.add(
-        "floor",
-        "Floor",
-        100.0,
-        260.0,
-        &[("young", n(1.0e7)), ("friction", n(0.3)), ("restitution", n(0.6))],
-    );
+    let floor =
+        bld.add("floor", "Floor", 100.0, 260.0, &[("young", n(1.0e7)), ("friction", n(0.3)), ("restitution", n(0.6))]);
     bld.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.05], [2.0, 2.0, 0.10], [0.0; 3]));
 
     let ball = bld.add(
@@ -395,8 +341,7 @@ fn impact_audio_synthesizes_valid_wav_from_contact_case() {
         machine_gain: 0.0,
     };
 
-    let n_events =
-        synthesize_case_impact_wav(&r, &wav_path, &cfg).expect("synthesize_case_impact_wav");
+    let n_events = synthesize_case_impact_wav(&r, &wav_path, &cfg).expect("synthesize_case_impact_wav");
     assert!(n_events >= 1, "expected at least 1 drop-impact event, got {n_events}");
 
     let bytes = std::fs::read(&wav_path).expect("read synthesized WAV");
@@ -428,10 +373,7 @@ fn impact_audio_synthesizes_valid_wav_from_contact_case() {
 
     let t_end = *r.time.last().unwrap();
     let expected_samples = ((t_end + tail_s) * sample_rate as f64).round() as usize;
-    let pcm_samples: Vec<i16> = bytes[44..]
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    let pcm_samples: Vec<i16> = bytes[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
     assert_eq!(
         pcm_samples.len(),
         expected_samples,
@@ -440,28 +382,15 @@ fn impact_audio_synthesizes_valid_wav_from_contact_case() {
     );
 
     let peak_pcm = pcm_samples.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
-    let rms_pcm = (pcm_samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
-        / pcm_samples.len() as f64)
-        .sqrt();
+    let rms_pcm = (pcm_samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / pcm_samples.len() as f64).sqrt();
     // Peak normalized to -1 dBFS (0.891 * 32767 = 29195.4); allow 1% quantization / rounding.
-    assert_rel_close(
-        peak_pcm as f64,
-        0.891 * 32767.0,
-        0.01,
-        "impact WAV peak amplitude (-1 dBFS)",
-    );
+    assert_rel_close(peak_pcm as f64, 0.891 * 32767.0, 0.01, "impact WAV peak amplitude (-1 dBFS)");
     assert!(rms_pcm > 500.0, "impact WAV should carry non-silent RMS energy, got {rms_pcm:.1}");
 
     // 3. Verify direct write_wav round-trip with steel_bolt_modes on a single impulse.
     let direct_path = dir.join("bolt_ring.wav");
     let bolt_clip = synthesize_impact_audio(
-        &[ImpactEvent {
-            time_s: 0.02,
-            peak_force_n: 150.0,
-            impulse_ns: 0.15,
-            duration_s: 0.0005,
-            source_index: 0,
-        }],
+        &[ImpactEvent { time_s: 0.02, peak_force_n: 150.0, impulse_ns: 0.15, duration_s: 0.0005, source_index: 0 }],
         &steel_bolt_modes(0.010, 0.08),
         0.25,
         sample_rate,

@@ -30,14 +30,29 @@ fn air_transport_properties_match_the_table_and_the_prandtl_identity() {
         "Air",
         0.0,
         0.0,
-        &[("comp", ch("Air (oxidizer)")), ("oxidizer", Value::Text("O2:1, N2:3.76, AR:0.045".into())), ("species", Value::Text("O2".into())), ("t_a", n(300.0)), ("t_b", n(1000.0)), ("n", i(8)), ("p0", n(101325.0))],
+        &[
+            ("comp", ch("Air (oxidizer)")),
+            ("oxidizer", Value::Text("O2:1, N2:3.76, AR:0.045".into())),
+            ("species", Value::Text("O2".into())),
+            ("t_a", n(300.0)),
+            ("t_b", n(1000.0)),
+            ("n", i(8)),
+            ("p0", n(101325.0)),
+        ],
     );
     b.p.study.kind = StudyKind::Static;
     let r = run(&b.p, 0);
-    let get = |name: &str| r.curves.iter().find(|c| c.comp == "Air" && c.name == name).unwrap_or_else(|| panic!("curve {name}: {:?}", r.curves.iter().map(|c| &c.name).collect::<Vec<_>>()));
+    let get = |name: &str| {
+        r.curves
+            .iter()
+            .find(|c| c.comp == "Air" && c.name == name)
+            .unwrap_or_else(|| panic!("curve {name}: {:?}", r.curves.iter().map(|c| &c.name).collect::<Vec<_>>()))
+    };
     let t = get("μ (viscosity)").x.clone();
-    let (mu, lam, pr) = (get("μ (viscosity)").y.clone(), get("λ (thermal conductivity)").y.clone(), get("Pr").y.clone());
-    let (nu, al) = (get("ν = μ/ρ (kinematic viscosity)").y.clone(), get("α = λ/(ρ·cp) (thermal diffusivity)").y.clone());
+    let (mu, lam, pr) =
+        (get("μ (viscosity)").y.clone(), get("λ (thermal conductivity)").y.clone(), get("Pr").y.clone());
+    let (nu, al) =
+        (get("ν = μ/ρ (kinematic viscosity)").y.clone(), get("α = λ/(ρ·cp) (thermal diffusivity)").y.clone());
     let table_t = [300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0];
     let table_mu = [184.6e-7, 230.1e-7, 270.1e-7, 305.8e-7, 338.8e-7, 369.8e-7, 398.1e-7, 424.4e-7];
     let table_lam = [26.3e-3, 33.8e-3, 40.7e-3, 46.9e-3, 52.4e-3, 57.3e-3, 62.0e-3, 66.7e-3];
@@ -54,6 +69,7 @@ fn air_transport_properties_match_the_table_and_the_prandtl_identity() {
     let (lx, ly): (Vec<f64>, Vec<f64>) = t.iter().zip(&mu).map(|(a, b)| (a.ln(), b.ln())).unzip();
     let m = lx.len() as f64;
     let (mx, my) = (lx.iter().sum::<f64>() / m, ly.iter().sum::<f64>() / m);
-    let slope = lx.iter().zip(&ly).map(|(a, b)| (a - mx) * (b - my)).sum::<f64>() / lx.iter().map(|a| (a - mx) * (a - mx)).sum::<f64>();
+    let slope = lx.iter().zip(&ly).map(|(a, b)| (a - mx) * (b - my)).sum::<f64>()
+        / lx.iter().map(|a| (a - mx) * (a - mx)).sum::<f64>();
     assert!(slope > 0.65 && slope < 0.75, "viscosity exponent {slope}");
 }

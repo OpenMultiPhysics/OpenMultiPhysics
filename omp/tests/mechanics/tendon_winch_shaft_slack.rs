@@ -11,7 +11,8 @@
 use crate::common::*;
 
 fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key) {
+    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
+    {
         Some(Value::Num(v)) => *v,
         other => panic!("{comp}.{key} = {other:?}"),
     }
@@ -39,10 +40,17 @@ fn slack_cable_carries_no_load_and_the_mass_falls_freely() {
     let (ts, tq) = (channel(&r, "Cable", "tension_start"), channel(&r, "Cable", "winch_torque"));
     for i in 0..t.len() {
         if t[i] >= 0.05 {
-            assert!(ts[i].abs() < 1e-6 && tq[i].abs() < 1e-6, "tension {} N, winch torque {} N m at t = {}", ts[i], tq[i], t[i]);
+            assert!(
+                ts[i].abs() < 1e-6 && tq[i].abs() < 1e-6,
+                "tension {} N, winch torque {} N m at t = {}",
+                ts[i],
+                tq[i],
+                t[i]
+            );
         }
     }
-    let (vz, z, wd) = (channel(&r, "Load", "velocity z"), channel(&r, "Load", "position z"), channel(&r, "Drum", "speed"));
+    let (vz, z, wd) =
+        (channel(&r, "Load", "velocity z"), channel(&r, "Load", "position z"), channel(&r, "Drum", "speed"));
     assert_rel_close(slope(&t, &vz, 0.1, 0.4), -g, 0.01, "free-fall acceleration");
     assert_rel_close(slope(&t, &wd, 0.1, 0.4), tau0 / j, 0.01, "drum acceleration tau0/J");
     // the cable stays slack: the payout r theta exceeds the fall of the load

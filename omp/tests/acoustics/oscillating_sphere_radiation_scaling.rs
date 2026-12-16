@@ -17,7 +17,21 @@ fn radiator(f0: f64, rho_s: f64) -> Project {
     bld.set_geom(s, sphere_asset("Ball", [0.0; 3], a));
     let f = bld.add("force", "Shaker", 50.0, 100.0, &[("dir", v3(0.0, 0.0, f0))]);
     bld.con(f, "to", s, "frame");
-    let ac = bld.add("wbm_acoustics", "Acoustics", 400.0, 100.0, &[("mode", ch("Radiation of the connected body (rigid or FE solid)")), ("mics", Value::Text("0 0 1".into())), ("h", n(0.02)), ("patches", i(6)), ("c", n(343.0)), ("rho", n(1.21)), ("store_fields", Value::Bool(false))]);
+    let ac = bld.add(
+        "wbm_acoustics",
+        "Acoustics",
+        400.0,
+        100.0,
+        &[
+            ("mode", ch("Radiation of the connected body (rigid or FE solid)")),
+            ("mics", Value::Text("0 0 1".into())),
+            ("h", n(0.02)),
+            ("patches", i(6)),
+            ("c", n(343.0)),
+            ("rho", n(1.21)),
+            ("store_fields", Value::Bool(false)),
+        ],
+    );
     bld.con(ac, "body", s, "frame");
     let mut p = bld.p;
     p.study.kind = StudyKind::Frequency;
@@ -29,7 +43,12 @@ fn radiator(f0: f64, rho_s: f64) -> Project {
 }
 
 fn spl(r: &CaseResult) -> Vec<f64> {
-    r.spectra.iter().find(|s| s.name == "SPL at (0, 0, 1)").unwrap_or_else(|| panic!("spectra: {:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>())).data.clone()
+    r.spectra
+        .iter()
+        .find(|s| s.name == "SPL at (0, 0, 1)")
+        .unwrap_or_else(|| panic!("spectra: {:?}", r.spectra.iter().map(|s| s.name.clone()).collect::<Vec<_>>()))
+        .data
+        .clone()
 }
 
 #[test]
@@ -41,7 +60,15 @@ fn oscillating_sphere_radiation_scaling() {
     assert_eq!(base.len(), 2);
     for k in 0..base.len() {
         assert!(base[k].is_finite());
-        assert!((double_force[k] - base[k] - db).abs() < 0.01, "line {k}: SPL(2F) − SPL(F) = {:.4} dB, expected {db:.4} dB", double_force[k] - base[k]);
-        assert!((light[k] - base[k] - db).abs() < 0.01, "line {k}: SPL(ρ/2) − SPL(ρ) = {:.4} dB, expected {db:.4} dB", light[k] - base[k]);
+        assert!(
+            (double_force[k] - base[k] - db).abs() < 0.01,
+            "line {k}: SPL(2F) − SPL(F) = {:.4} dB, expected {db:.4} dB",
+            double_force[k] - base[k]
+        );
+        assert!(
+            (light[k] - base[k] - db).abs() < 0.01,
+            "line {k}: SPL(ρ/2) − SPL(ρ) = {:.4} dB, expected {db:.4} dB",
+            light[k] - base[k]
+        );
     }
 }

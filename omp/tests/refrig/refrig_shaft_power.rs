@@ -16,7 +16,11 @@ fn compressor_torque_times_speed_is_its_shaft_power() {
     crate::set_comp_fluid(&mut p, "R-134a (Tillner-Roth EOS)");
     p.study.t_end = 60.0;
     let r = run(&p, 0);
-    let (pw, tq, rpm) = (channel(&r, "Compressor", "shaft power"), channel(&r, "Compressor", "torque"), channel(&r, "Compressor", "speed"));
+    let (pw, tq, rpm) = (
+        channel(&r, "Compressor", "shaft power"),
+        channel(&r, "Compressor", "torque"),
+        channel(&r, "Compressor", "speed"),
+    );
     let mut n = 0;
     for k in 0..r.time.len() {
         if r.time[k] < 20.0 || pw[k] < 100.0 {

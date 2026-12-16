@@ -5,11 +5,11 @@
 //! Timoshenko & Woinowsky-Krieger clamped-plate bending stress.
 
 use omp::apps::battery_safety::{
-    orifice_mass_flow, simulate_crush_to_runaway, simulate_module_propagation, step_pack_volume,
-    ul9540a_evidence_report, CrushTriggerSpec, KineticsParams, ModulePropagationSpec,
-    PackVolumeState, VentEnclosureSpec, VentGasComposition, P_ATM,
+    CrushTriggerSpec, KineticsParams, ModulePropagationSpec, P_ATM, PackVolumeState, VentEnclosureSpec,
+    VentGasComposition, orifice_mass_flow, simulate_crush_to_runaway, simulate_module_propagation, step_pack_volume,
+    ul9540a_evidence_report,
 };
-use omp::attest::{checks::Status, DISCLAIMER};
+use omp::attest::{DISCLAIMER, checks::Status};
 
 #[test]
 fn vent_gas_lfl_choked_flow_and_enclosure_overpressure() {
@@ -47,10 +47,7 @@ fn vent_gas_lfl_choked_flow_and_enclosure_overpressure() {
         spec.prv_crack_dp_pa
     );
     let mass_balance_err = ((vol.total_mass_kg - m_init) - (m_in_tot - m_out_tot)).abs();
-    assert!(
-        mass_balance_err < 1e-10,
-        "enclosure mass conservation error {mass_balance_err:.3e} kg exceeded 1e-10"
-    );
+    assert!(mass_balance_err < 1e-10, "enclosure mass conservation error {mass_balance_err:.3e} kg exceeded 1e-10");
     let (sigma, margin) = spec.shell_stress_and_margin(peak_dp);
     let expected_sigma = spec.lid_plate_beta * peak_dp * (spec.lid_span_m / spec.lid_thickness_m).powi(2);
     assert!((sigma - expected_sigma).abs() / expected_sigma < 1e-12);

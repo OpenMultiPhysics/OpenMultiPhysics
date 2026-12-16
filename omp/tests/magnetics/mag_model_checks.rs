@@ -14,7 +14,10 @@ fn expect(what: &str, p: &Project, error: bool, needle: &str) {
         issues.iter().any(|i| i.error == error && i.msg.contains(needle)),
         "{what}: expected {} containing '{needle}', got {:#?}",
         if error { "an error" } else { "a warning" },
-        issues.iter().map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg)).collect::<Vec<_>>()
+        issues
+            .iter()
+            .map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -35,7 +38,8 @@ fn wire(p: &mut Project, a: (u32, &str), b: (u32, &str)) {
 /// Source - gap - reference loop of the 0D network, the gap given by `gap_params`.
 fn network(gap_params: &[(&str, Value)], with_ref: bool) -> Project {
     let mut b = B::new("0D network", "");
-    let mmf = b.add("mag_mmf", "Winding", 0.0, 0.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: 100.0 }))]);
+    let mmf =
+        b.add("mag_mmf", "Winding", 0.0, 0.0, &[("mode", ch("Imposed MMF")), ("mmf", f(FnSpec::Const { v: 100.0 }))]);
     let gap = b.add("mag_reluctance", "Gap", 200.0, 0.0, gap_params);
     b.con(mmf, "b", gap, "a");
     if with_ref {
@@ -59,19 +63,42 @@ fn domain_3d(params: &[(&str, Value)], study: StudyKind) -> (B, u32) {
 #[test]
 fn magnetics_model_check_names_each_misuse() {
     // A 0D island without a magnetic reference has no zero potential.
-    expect("no mag_ground", &network(&[("gap", n(1e-3)), ("area", n(1e-4))], false), true, "0D reluctance island has no Magnetic Reference (mag_ground)");
-    expect_absent("with mag_ground", &network(&[("gap", n(1e-3)), ("area", n(1e-4))], true), "has no Magnetic Reference");
+    expect(
+        "no mag_ground",
+        &network(&[("gap", n(1e-3)), ("area", n(1e-4))], false),
+        true,
+        "0D reluctance island has no Magnetic Reference (mag_ground)",
+    );
+    expect_absent(
+        "with mag_ground",
+        &network(&[("gap", n(1e-3)), ("area", n(1e-4))], true),
+        "has no Magnetic Reference",
+    );
 
     // Branch parameters that make the physics ill-defined.
-    expect("zero gap", &network(&[("gap", n(0.0)), ("area", n(1e-4))], true), true, "air gap and pole area must be positive");
-    expect("zero pole area", &network(&[("gap", n(1e-3)), ("area", n(0.0))], true), true, "air gap and pole area must be positive");
+    expect(
+        "zero gap",
+        &network(&[("gap", n(0.0)), ("area", n(1e-4))], true),
+        true,
+        "air gap and pole area must be positive",
+    );
+    expect(
+        "zero pole area",
+        &network(&[("gap", n(1e-3)), ("area", n(0.0))], true),
+        true,
+        "air gap and pole area must be positive",
+    );
     expect(
         "zero direct reluctance",
         &network(&[("model", ch("Direct reluctance")), ("R_mag", n(0.0))], true),
         true,
         "reluctance R_mag must be positive",
     );
-    expect_absent("positive direct reluctance", &network(&[("model", ch("Direct reluctance")), ("R_mag", n(1e6))], true), "R_mag must be positive");
+    expect_absent(
+        "positive direct reluctance",
+        &network(&[("model", ch("Direct reluctance")), ("R_mag", n(1e6))], true),
+        "R_mag must be positive",
+    );
 
     // 'shaft' and 'mech' of one reluctance branch are alternatives.
     {
@@ -130,21 +157,36 @@ fn magnetics_model_check_names_each_misuse() {
 
     // 3D formulations.
     {
-        let (b, _) = domain_3d(&[("solver", ch("Edge elements (H(curl) A-V)")), ("elem", ch("Tet10"))], StudyKind::Static);
+        let (b, _) =
+            domain_3d(&[("solver", ch("Edge elements (H(curl) A-V)")), ("elem", ch("Tet10"))], StudyKind::Static);
         expect("edge elements on Tet10", &b.p, true, "3D H(curl) edge elements currently require Tet4 elements");
-        let (b, _) = domain_3d(&[("solver", ch("Edge elements (H(curl) A-V)")), ("elem", ch("Tet4"))], StudyKind::Static);
+        let (b, _) =
+            domain_3d(&[("solver", ch("Edge elements (H(curl) A-V)")), ("elem", ch("Tet4"))], StudyKind::Static);
         expect_absent("edge elements on Tet4", &b.p, "currently require Tet4");
     }
     {
-        let (b, _) = domain_3d(&[("solver", ch("Scalar potential (φ_m/φ_r)")), ("formulation", ch("Time-harmonic (MQS)"))], StudyKind::Frequency);
-        expect("scalar potential in a Frequency study", &b.p, false, "Scalar potential domains are skipped in Frequency studies");
+        let (b, _) = domain_3d(
+            &[("solver", ch("Scalar potential (φ_m/φ_r)")), ("formulation", ch("Time-harmonic (MQS)"))],
+            StudyKind::Frequency,
+        );
+        expect(
+            "scalar potential in a Frequency study",
+            &b.p,
+            false,
+            "Scalar potential domains are skipped in Frequency studies",
+        );
     }
     {
         // A Region / Mesh winding carries current only in the edge-element solver.
         let (mut b, dom) = domain_3d(&[("solver", ch("Scalar potential (φ_m/φ_r)"))], StudyKind::Static);
         let w = b.add("mag_winding", "Coil", 200.0, 0.0, &[("coil_shape", ch("Region / Mesh"))]);
         wire(&mut b.p, (w, "domain"), (dom, "domain"));
-        expect("Region winding on the scalar solver", &b.p, true, "Region / Mesh windings need the edge (vector potential) formulation in 3D");
+        expect(
+            "Region winding on the scalar solver",
+            &b.p,
+            true,
+            "Region / Mesh windings need the edge (vector potential) formulation in 3D",
+        );
         b.p.set(dom, "solver", ch("Edge elements (H(curl) A-V)"));
         expect_absent("Region winding on the edge solver", &b.p, "need the edge (vector potential) formulation");
         b.p.set(w, "coil_shape", ch("Circular loop"));
@@ -154,7 +196,12 @@ fn magnetics_model_check_names_each_misuse() {
         let (mut b, dom) = domain_3d(&[], StudyKind::Static);
         let probe = b.add("mag_field_probe", "Probe", 200.0, 0.0, &[("component", ch("Az"))]);
         wire(&mut b.p, (probe, "domain"), (dom, "domain"));
-        expect("Az probe in 3D", &b.p, true, "probe component 'Az' (vector potential) is defined only in 2D planar and axisymmetric magnetic domains");
+        expect(
+            "Az probe in 3D",
+            &b.p,
+            true,
+            "probe component 'Az' (vector potential) is defined only in 2D planar and axisymmetric magnetic domains",
+        );
         b.p.set(probe, "component", ch("Bz"));
         expect_absent("Bz probe in 3D", &b.p, "probe component 'Az'");
     }
@@ -184,8 +231,11 @@ fn magnetics_model_check_names_each_misuse() {
             let node = b.add("th_mass", &format!("{name}Node"), 200.0, 0.0, &[]);
             wire(&mut b.p, (c, iface), (node, "node"));
         }
-        let heat_errors: Vec<String> =
-            validate(&b.p).iter().filter(|i| i.error && i.msg.to_lowercase().contains("heat")).map(|i| i.msg.clone()).collect();
+        let heat_errors: Vec<String> = validate(&b.p)
+            .iter()
+            .filter(|i| i.error && i.msg.to_lowercase().contains("heat"))
+            .map(|i| i.msg.clone())
+            .collect();
         assert!(heat_errors.is_empty(), "heat interfaces must accept thermal nodes: {heat_errors:?}");
     }
 }

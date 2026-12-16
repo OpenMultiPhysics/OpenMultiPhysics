@@ -9,7 +9,11 @@ use omp::fluids::incomp::Liquid;
 fn glycol_and_dielectric_properties() {
     let rel = |a: f64, b: f64| (a / b - 1.0).abs();
     // (liquid, x, ρ, c_p, λ, η) at 300 K, 2 bar, CoolProp 8.1.0 (INCOMP::MEG-30% etc.)
-    for (name, x, r) in [("MEG", 0.3, [1035.13, 3738.19, 0.47121, 0.0017821]), ("MPG", 0.3, [1020.50, 3875.43, 0.44995, 0.0023301]), ("PMS1", 0.0, [901.6, 1668.94, 0.122276, 0.0025648])] {
+    for (name, x, r) in [
+        ("MEG", 0.3, [1035.13, 3738.19, 0.47121, 0.0017821]),
+        ("MPG", 0.3, [1020.50, 3875.43, 0.44995, 0.0023301]),
+        ("PMS1", 0.0, [901.6, 1668.94, 0.122276, 0.0025648]),
+    ] {
         let l = Liquid::new(name, x).unwrap();
         let p = l.props(300.0, 2e5).unwrap();
         // reference values printed to 5–6 digits: rounding up to 1e-5

@@ -25,11 +25,13 @@ fn fvm_backward_step_sst() {
         .iter()
         .map(|p| match p.name.as_str() {
             "inlet" => PatchBc::Inlet {
-                u: p.faces().map(|f| {
-                    let y = mesh.face_center[f][1];
-                    let d = (y - hs).min(ht - y);
-                    [u0 * (d / 1.5).min(1.0).powf(1.0 / 7.0), 0.0, 0.0]
-                }).collect(),
+                u: p.faces()
+                    .map(|f| {
+                        let y = mesh.face_center[f][1];
+                        let d = (y - hs).min(ht - y);
+                        [u0 * (d / 1.5).min(1.0).powf(1.0 / 7.0), 0.0, 0.0]
+                    })
+                    .collect(),
                 k,
                 omega: w,
                 t: 0.0,
@@ -38,12 +40,20 @@ fn fvm_backward_step_sst() {
             _ => PatchBc::Wall { u: [0.0; 3], thermal: Thermal::Adiabatic },
         })
         .collect();
-    let set = Settings { rho: 1.0, mu: 1.0 / 37400.0, turbulence: Turbulence::KOmegaSst, wall: WallTreatment::Automatic, ..Settings::default() };
-    let mut s = FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 1e-3, omega: 1.0, t: 0.0 }).unwrap();
+    let set = Settings {
+        rho: 1.0,
+        mu: 1.0 / 37400.0,
+        turbulence: Turbulence::KOmegaSst,
+        wall: WallTreatment::Automatic,
+        ..Settings::default()
+    };
+    let mut s =
+        FlowSolver::new(mesh, set, bcs, Init { u: [u0, 0.0, 0.0], p: 0.0, k: 1e-3, omega: 1.0, t: 0.0 }).unwrap();
     let (it, conv) = s.solve_steady(3000, 1e-5, &mut |_, _| true);
     assert!(conv, "not converged after {it} iterations");
     let fl = s.mesh.patch("floor").unwrap();
-    let samples: Vec<(f64, f64)> = s.mesh.patches[fl].faces().map(|f| (s.mesh.face_center[f][0], s.wall_shear(f)[0])).collect();
+    let samples: Vec<(f64, f64)> =
+        s.mesh.patches[fl].faces().map(|f| (s.mesh.face_center[f][0], s.wall_shear(f)[0])).collect();
     let xr = cases::reattachment(&samples, hs);
     let behind = samples.iter().filter(|p| p.0 > 2.0 && p.0 < 5.0).all(|p| p.1 < 0.0);
     println!("{it} iterations: reattachment x_r / h = {xr:.3} (Driver & Seegmiller 6.26 ± 0.10)");

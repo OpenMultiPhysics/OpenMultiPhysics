@@ -3,7 +3,7 @@
 //! enthalpy conservation m * c_p * (T_final - T_0) = sum_k H_k * W_k * Delta_c_k.
 //! Sources: Hatchard et al. (2001) J. Electrochem. Soc. 148(7):A755; Kim et al. (2007) J. Power Sources 170(2):476.
 
-use omp::apps::battery_safety::{kinetics_rates, simulate_arc, KineticsParams, KineticsState};
+use omp::apps::battery_safety::{KineticsParams, KineticsState, kinetics_rates, simulate_arc};
 
 #[test]
 fn hatchard_kim_feng_arc_onset_and_exact_energy_conservation() {

@@ -30,8 +30,7 @@
 
 use omp::fe::{ElemShape, Mesh};
 use omp::topopt::{
-    BuildDirection, DrawDirectionFilter, DrawMode, LangelaarAmFilter, MmaConfig, MmaSolver,
-    UnstructuredHelmholtzFilter,
+    BuildDirection, DrawDirectionFilter, DrawMode, LangelaarAmFilter, MmaConfig, MmaSolver, UnstructuredHelmholtzFilter,
 };
 
 fn build_tri3_grid(nx: usize, ny: usize) -> Mesh {
@@ -51,12 +50,7 @@ fn build_tri3_grid(nx: usize, ny: usize) -> Mesh {
             elems.push(vec![nid(i, j), nid(i + 1, j + 1), nid(i, j + 1)]);
         }
     }
-    let mut m = Mesh {
-        nodes,
-        elems,
-        shape: ElemShape::Tri3,
-        ..Default::default()
-    };
+    let mut m = Mesh { nodes, elems, shape: ElemShape::Tri3, ..Default::default() };
     m.finalize();
     m
 }
@@ -74,14 +68,7 @@ fn build_tet4_cube_grid(nx: usize, ny: usize, nz: usize) -> Mesh {
         }
     }
     let vid = |i: usize, j: usize, k: usize| ((i * (ny + 1) + j) * (nz + 1) + k) as u32;
-    let perms = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
+    let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
     let mut elems = Vec::with_capacity(6 * nx * ny * nz);
     for i in 0..nx {
         for j in 0..ny {
@@ -103,8 +90,7 @@ fn build_tet4_cube_grid(nx: usize, ny: usize, nz: usize) -> Mesh {
                     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                     let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
                     let ad = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
-                    let det = ab[0] * (ac[1] * ad[2] - ac[2] * ad[1])
-                        - ab[1] * (ac[0] * ad[2] - ac[2] * ad[0])
+                    let det = ab[0] * (ac[1] * ad[2] - ac[2] * ad[1]) - ab[1] * (ac[0] * ad[2] - ac[2] * ad[0])
                         + ab[2] * (ac[0] * ad[1] - ac[1] * ad[0]);
                     if det > 0.0 {
                         elems.push(vec![v0, v1, v2, v3]);
@@ -115,20 +101,14 @@ fn build_tet4_cube_grid(nx: usize, ny: usize, nz: usize) -> Mesh {
             }
         }
     }
-    let mut m = Mesh {
-        nodes,
-        elems,
-        shape: ElemShape::Tet4,
-        ..Default::default()
-    };
+    let mut m = Mesh { nodes, elems, shape: ElemShape::Tet4, ..Default::default() };
     m.finalize();
     m
 }
 
 #[test]
 fn mma_multi_constraint_kkt_optimum() {
-    let cfg = MmaConfig::with_bounds(vec![0.2, 0.2, 0.2], vec![5.0, 5.0, 5.0], 2)
-        .expect("MmaConfig valid");
+    let cfg = MmaConfig::with_bounds(vec![0.2, 0.2, 0.2], vec![5.0, 5.0, 5.0], 2).expect("MmaConfig valid");
     let mut solver = MmaSolver::new(cfg).expect("MmaSolver init");
 
     let b1 = 22.0 / 15.0;
@@ -140,20 +120,13 @@ fn mma_multi_constraint_kkt_optimum() {
     for _ in 0..80 {
         let f0 = x[0] + 2.0 * x[1] + 3.0 * x[2];
         let df0 = vec![1.0, 2.0, 3.0];
-        let g = vec![
-            1.0 / x[0] + 2.0 / x[1] - b1,
-            2.0 / x[1] + 3.0 / x[2] - b2,
-        ];
+        let g = vec![1.0 / x[0] + 2.0 / x[1] - b1, 2.0 / x[1] + 3.0 / x[2] - b2];
         let dg = vec![
             vec![-1.0 / (x[0] * x[0]), -2.0 / (x[1] * x[1]), 0.0],
             vec![0.0, -2.0 / (x[1] * x[1]), -3.0 / (x[2] * x[2])],
         ];
         let x_next = solver.step(&x, f0, &df0, &g, &dg).expect("MMA step");
-        let dx = x_next
-            .iter()
-            .zip(&x)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
+        let dx = x_next.iter().zip(&x).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         x = x_next;
         if dx < 1e-10 {
             break;
@@ -165,19 +138,9 @@ fn mma_multi_constraint_kkt_optimum() {
     let g2_end = 2.0 / x[1] + 3.0 / x[2] - b2;
 
     for j in 0..3 {
-        assert!(
-            (x[j] - x_star[j]).abs() < 1e-4,
-            "MMA x[{j}] = {:.8} vs exact KKT {:.8}",
-            x[j],
-            x_star[j]
-        );
+        assert!((x[j] - x_star[j]).abs() < 1e-4, "MMA x[{j}] = {:.8} vs exact KKT {:.8}", x[j], x_star[j]);
     }
-    assert!(
-        (f0_end - f0_star).abs() < 1e-4,
-        "MMA f0 = {:.8} vs exact {:.8}",
-        f0_end,
-        f0_star
-    );
+    assert!((f0_end - f0_star).abs() < 1e-4, "MMA f0 = {:.8} vs exact {:.8}", f0_end, f0_star);
     assert!(
         g1_end.abs() < 1e-5 && g2_end.abs() < 1e-5,
         "active constraints not tight: g1={g1_end:.3e}, g2={g2_end:.3e}"
@@ -196,10 +159,7 @@ fn helmholtz_filter_constant_preservation_and_adjoint_identity() {
     let mesh_2d = build_tri3_grid(7, 5);
     let mesh_3d = build_tet4_cube_grid(3, 3, 3);
 
-    for (label, mesh, r_min) in [
-        ("2D Tri3", &mesh_2d, 0.30_f64),
-        ("3D Tet4", &mesh_3d, 0.45_f64),
-    ] {
+    for (label, mesh, r_min) in [("2D Tri3", &mesh_2d, 0.30_f64), ("3D Tet4", &mesh_3d, 0.45_f64)] {
         let filt = UnstructuredHelmholtzFilter::new(mesh, r_min).expect("Helmholtz filter init");
         let ne = filt.n_elems();
 
@@ -207,22 +167,12 @@ fn helmholtz_filter_constant_preservation_and_adjoint_identity() {
         let c_val = 0.63_f64;
         let const_in = vec![c_val; ne];
         let const_out = filt.forward(&const_in);
-        let max_const_err = const_out
-            .iter()
-            .map(|&v| (v - c_val).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_const_err < 1e-12,
-            "{label} Helmholtz constant preservation error {max_const_err:.3e} >= 1e-12"
-        );
+        let max_const_err = const_out.iter().map(|&v| (v - c_val).abs()).fold(0.0_f64, f64::max);
+        assert!(max_const_err < 1e-12, "{label} Helmholtz constant preservation error {max_const_err:.3e} >= 1e-12");
 
         // 2. Exact adjoint dot-product identity: <H(u), v> == <u, H^T(v)>.
-        let u: Vec<f64> = (0..ne)
-            .map(|i| 0.1 + 0.8 * ((0.73 * i as f64 + 0.3).sin().abs()))
-            .collect();
-        let v: Vec<f64> = (0..ne)
-            .map(|i| (1.17 * i as f64 - 0.5).cos() + 0.4 * (0.29 * i as f64).sin())
-            .collect();
+        let u: Vec<f64> = (0..ne).map(|i| 0.1 + 0.8 * ((0.73 * i as f64 + 0.3).sin().abs())).collect();
+        let v: Vec<f64> = (0..ne).map(|i| (1.17 * i as f64 - 0.5).cos() + 0.4 * (0.29 * i as f64).sin()).collect();
         let hu = filt.forward(&u);
         let htv = filt.backward(&v);
         let lhs: f64 = hu.iter().zip(&v).map(|(a, b)| a * b).sum();
@@ -275,12 +225,8 @@ fn langelaar_am_and_draw_direction_filters_physics_and_adjoints() {
         xi_col[2 * 5 + 4]
     );
 
-    let rho2: Vec<f64> = (0..n2)
-        .map(|i| 0.15 + 0.70 * ((0.61 * i as f64 + 0.2).sin().abs()))
-        .collect();
-    let w2: Vec<f64> = (0..n2)
-        .map(|i| 0.5 + (0.91 * i as f64 - 0.3).cos())
-        .collect();
+    let rho2: Vec<f64> = (0..n2).map(|i| 0.15 + 0.70 * ((0.61 * i as f64 + 0.2).sin().abs())).collect();
+    let w2: Vec<f64> = (0..n2).map(|i| 0.5 + (0.91 * i as f64 - 0.3).cos()).collect();
     let g2 = am2.backward(&rho2, &w2);
     // Normalize small gradient entries (|g| ~ 1e-5 * max|g|) against a 1e-3 * max|g| floor so
     // f64 cancellation in (J(rho + h) - J(rho - h)) / (2h) on J ~ 5.3 does not masquerade as an
@@ -307,12 +253,8 @@ fn langelaar_am_and_draw_direction_filters_physics_and_adjoints() {
     // 2. 3D Langelaar AM overhang filter: exact reverse-mode adjoint.
     let am3 = LangelaarAmFilter::new_3d(4, 4, 4, BuildDirection::PosZ).expect("3D Langelaar init");
     let n3 = am3.n_elems();
-    let rho3: Vec<f64> = (0..n3)
-        .map(|i| 0.18 + 0.68 * ((0.47 * i as f64 + 0.35).sin().abs()))
-        .collect();
-    let w3: Vec<f64> = (0..n3)
-        .map(|i| 0.3 + (0.83 * i as f64 + 0.7).cos())
-        .collect();
+    let rho3: Vec<f64> = (0..n3).map(|i| 0.18 + 0.68 * ((0.47 * i as f64 + 0.35).sin().abs())).collect();
+    let w3: Vec<f64> = (0..n3).map(|i| 0.3 + (0.83 * i as f64 + 0.7).cos()).collect();
     let g3 = am3.backward(&rho3, &w3);
     let g3_scale = g3.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
     for k in (0..n3).step_by(3) {
@@ -341,51 +283,31 @@ fn langelaar_am_and_draw_direction_filters_physics_and_adjoints() {
                 .unwrap()
                 .with_eps(1e-6)
                 .unwrap(),
-            (0..25)
-                .map(|i| 0.15 + 0.70 * ((0.53 * i as f64 + 0.17).sin().abs()))
-                .collect(),
+            (0..25).map(|i| 0.15 + 0.70 * ((0.53 * i as f64 + 0.17).sin().abs())).collect(),
             (0..25).map(|i| 0.4 + (0.77 * i as f64).cos()).collect(),
         ),
         (
             "2D CastingSplit",
-            DrawDirectionFilter::new_2d(
-                5,
-                6,
-                BuildDirection::PosY,
-                DrawMode::CastingSplit { parting_layer: 3 },
-            )
-            .unwrap()
-            .with_eps(1e-6)
-            .unwrap(),
-            (0..30)
-                .map(|i| 0.15 + 0.70 * ((0.41 * i as f64 + 0.29).sin().abs()))
-                .collect(),
+            DrawDirectionFilter::new_2d(5, 6, BuildDirection::PosY, DrawMode::CastingSplit { parting_layer: 3 })
+                .unwrap()
+                .with_eps(1e-6)
+                .unwrap(),
+            (0..30).map(|i| 0.15 + 0.70 * ((0.41 * i as f64 + 0.29).sin().abs())).collect(),
             (0..30).map(|i| 0.6 + (0.63 * i as f64).sin()).collect(),
         ),
         (
             "3D Extrusion",
-            DrawDirectionFilter::new_3d(3, 3, 4, BuildDirection::PosZ, DrawMode::Extrusion)
-                .unwrap(),
-            (0..36)
-                .map(|i| 0.15 + 0.70 * ((0.33 * i as f64 + 0.41).sin().abs()))
-                .collect(),
+            DrawDirectionFilter::new_3d(3, 3, 4, BuildDirection::PosZ, DrawMode::Extrusion).unwrap(),
+            (0..36).map(|i| 0.15 + 0.70 * ((0.33 * i as f64 + 0.41).sin().abs())).collect(),
             (0..36).map(|i| 0.2 + (0.89 * i as f64).cos()).collect(),
         ),
         (
             "3D CastingSplit",
-            DrawDirectionFilter::new_3d(
-                3,
-                3,
-                4,
-                BuildDirection::PosZ,
-                DrawMode::CastingSplit { parting_layer: 2 },
-            )
-            .unwrap()
-            .with_eps(1e-6)
-            .unwrap(),
-            (0..36)
-                .map(|i| 0.15 + 0.70 * ((0.59 * i as f64 + 0.11).sin().abs()))
-                .collect(),
+            DrawDirectionFilter::new_3d(3, 3, 4, BuildDirection::PosZ, DrawMode::CastingSplit { parting_layer: 2 })
+                .unwrap()
+                .with_eps(1e-6)
+                .unwrap(),
+            (0..36).map(|i| 0.15 + 0.70 * ((0.59 * i as f64 + 0.11).sin().abs())).collect(),
             (0..36).map(|i| 0.5 + (0.71 * i as f64).cos()).collect(),
         ),
     ];

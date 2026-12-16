@@ -15,13 +15,19 @@
 //! Needs a build with the user-code friction hook of `hyd_pipe` (`omp/src/hyd/friction.rs`).
 
 use crate::common::*;
-use omp::hyd::friction::{darcy, Corr};
+use omp::hyd::friction::{Corr, darcy};
 use std::f64::consts::PI;
 
 /// Water line with a pipe of diameter `d_mm` [mm] and length 2 m at `q_lpm` [L/min]; `user` selects the module friction factor.
 fn line(d_mm: f64, q_lpm: f64, user: bool) -> CaseResult {
     let mut b = B::new("pipe", "user-code friction");
-    let src = b.add("hyd_ambient", "Source", 0.0, 0.0, &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: q_lpm })), ("T", f(FnSpec::Const { v: 293.15 }))]);
+    let src = b.add(
+        "hyd_ambient",
+        "Source",
+        0.0,
+        0.0,
+        &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: q_lpm })), ("T", f(FnSpec::Const { v: 293.15 }))],
+    );
     let mut prm: Vec<(&str, Value)> = vec![("len", n(2.0)), ("d", n(d_mm)), ("rough", n(15.0))];
     if user {
         prm.push(("corr", ch("User code (omp_friction)")));
@@ -62,7 +68,11 @@ fn pipe_user_friction_laminar_turbulent() {
     assert!(re > 4.0e4 && re < 7.0e4, "turbulent case Re {re}");
     let f_blasius = 0.3164 * re.powf(-0.25);
     let ratio = f_blasius / darcy(Corr::Colebrook, re, 15e-6 / d);
-    assert!(rel(dp_u / dp_b, ratio) < 1e-5, "dp user / built-in = {} vs f_Blasius / f_Colebrook = {ratio}", dp_u / dp_b);
+    assert!(
+        rel(dp_u / dp_b, ratio) < 1e-5,
+        "dp user / built-in = {} vs f_Blasius / f_Colebrook = {ratio}",
+        dp_u / dp_b
+    );
     let v = q / (PI * d * d / 4.0);
     let blasius_dp = f_blasius * (2.0 / d) * 998.2 * v * v / 2.0;
     assert!(rel(dp_u, blasius_dp) < 0.01, "turbulent dp {dp_u} Pa vs Blasius {blasius_dp} Pa (Re {re:.0})");

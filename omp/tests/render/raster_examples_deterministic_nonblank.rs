@@ -19,16 +19,27 @@ const H: usize = 240;
 fn raster_of_examples_is_deterministic_and_nonblank() {
     for id in ["fea_basic", "fourbar", "csg_bracket"] {
         let src = preview_source(id);
-        let cameras = [("thumbnail", CameraSpec::Fit, BG_LIGHT), ("baseline 0", CameraSpec::Baseline(0), BG_LIGHT), ("baseline 1", CameraSpec::Baseline(1), BG_DARK)];
+        let cameras = [
+            ("thumbnail", CameraSpec::Fit, BG_LIGHT),
+            ("baseline 0", CameraSpec::Baseline(0), BG_LIGHT),
+            ("baseline 1", CameraSpec::Baseline(1), BG_DARK),
+        ];
         for (label, camera, bg) in cameras {
             let a = raster_still(&src, W, H, camera.clone());
             let b = raster_still(&src, W, H, camera);
             assert_eq!(a.rgba.len(), W * H * 4, "{id} {label}: image size");
             assert_eq!(a.sidecar.backend, "cpu_raster", "{id} {label}");
             assert!(a.sidecar.adapter.is_none(), "{id} {label}: the raster must not use a graphics adapter");
-            assert!(a.sidecar.tris + a.sidecar.spheres + a.sidecar.segs > 0, "{id} {label}: the extracted scene is empty");
+            assert!(
+                a.sidecar.tris + a.sidecar.spheres + a.sidecar.segs > 0,
+                "{id} {label}: the extracted scene is empty"
+            );
             let fg = foreground_fraction(&a.rgba, bg.to_array());
-            assert!((0.05..=0.95).contains(&fg), "{id} {label}: {:.1} % of the pixels differ from the background (expected 5 % to 95 %)", 100.0 * fg);
+            assert!(
+                (0.05..=0.95).contains(&fg),
+                "{id} {label}: {:.1} % of the pixels differ from the background (expected 5 % to 95 %)",
+                100.0 * fg
+            );
             let colors = distinct_colors(&a.rgba);
             assert!(colors >= 50, "{id} {label}: only {colors} different colors");
             assert!(a.rgba == b.rgba, "{id} {label}: two renders of the same scene differ");

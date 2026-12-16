@@ -60,6 +60,9 @@ fn vbd_hanging_cable_matches_elastic_catenary() {
             rel(drop, drop_ref) < 0.02,
             "E = {young:.1e} Pa: centre-of-mass drop {drop:.5} m vs elastic catenary {drop_ref:.5} m"
         );
-        assert!(rel(sag, sag_ref) < 0.02, "E = {young:.1e} Pa: maximum sag {sag:.5} m vs elastic catenary {sag_ref:.5} m");
+        assert!(
+            rel(sag, sag_ref) < 0.02,
+            "E = {young:.1e} Pa: maximum sag {sag:.5} m vs elastic catenary {sag_ref:.5} m"
+        );
     }
 }

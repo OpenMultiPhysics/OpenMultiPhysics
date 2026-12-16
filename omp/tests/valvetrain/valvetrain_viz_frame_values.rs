@@ -11,8 +11,8 @@
 //! to 1e-9 m; the cam nose marker turns by the cam angle between two frames to 1e-3 rad.
 
 use crate::common::*;
-use omp::valvetrain::viz::{Tone, V_ANGLE, V_CAM_LIFT, V_VALVE_LIFT};
 use omp::assemble::Visual;
+use omp::valvetrain::viz::{Tone, V_ANGLE, V_CAM_LIFT, V_VALVE_LIFT};
 
 fn model() -> Project {
     let k = 2.0e6;
@@ -37,10 +37,58 @@ fn model() -> Project {
             ("angle0", n(90.0)),
         ],
     );
-    let lifter = b.add("vt_tappet", "Lifter", 200.0, 0.0, &[("mass", n(75.0)), ("k_in", n(k)), ("zeta", n(0.05)), ("lash", n(0.0)), ("return_force", n(0.0)), ("face", ch("Roller")), ("r_roller", n(11.0))]);
-    let rocker = b.add("vt_rocker", "Rocker", 400.0, 0.0, &[("l_in", n(25.0)), ("l_out", n(40.0)), ("inertia", n(77.0)), ("k_in", n(k)), ("k_arm", n(k)), ("zeta", n(0.02)), ("lash", n(0.0)), ("return_force", n(0.0))]);
-    let valve = b.add("vt_valve", "Valve", 600.0, 0.0, &[("mass", n(113.0)), ("k_tip", n(k)), ("zeta", n(0.05)), ("tip_lash", n(0.0)), ("k_seat", n(5.0e5)), ("seat_zeta", n(0.4))]);
-    let spring = b.add("vt_spring", "Spring", 600.0, 200.0, &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))]);
+    let lifter = b.add(
+        "vt_tappet",
+        "Lifter",
+        200.0,
+        0.0,
+        &[
+            ("mass", n(75.0)),
+            ("k_in", n(k)),
+            ("zeta", n(0.05)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+            ("face", ch("Roller")),
+            ("r_roller", n(11.0)),
+        ],
+    );
+    let rocker = b.add(
+        "vt_rocker",
+        "Rocker",
+        400.0,
+        0.0,
+        &[
+            ("l_in", n(25.0)),
+            ("l_out", n(40.0)),
+            ("inertia", n(77.0)),
+            ("k_in", n(k)),
+            ("k_arm", n(k)),
+            ("zeta", n(0.02)),
+            ("lash", n(0.0)),
+            ("return_force", n(0.0)),
+        ],
+    );
+    let valve = b.add(
+        "vt_valve",
+        "Valve",
+        600.0,
+        0.0,
+        &[
+            ("mass", n(113.0)),
+            ("k_tip", n(k)),
+            ("zeta", n(0.05)),
+            ("tip_lash", n(0.0)),
+            ("k_seat", n(5.0e5)),
+            ("seat_zeta", n(0.4)),
+        ],
+    );
+    let spring = b.add(
+        "vt_spring",
+        "Spring",
+        600.0,
+        200.0,
+        &[("preload", n(340.0)), ("rate", n(52.0)), ("damping", n(2.5)), ("mass", n(30.0))],
+    );
     b.con(cam, "follower", lifter, "in");
     b.con(lifter, "out", rocker, "in");
     b.con(rocker, "out", valve, "in");
@@ -58,7 +106,9 @@ fn model() -> Project {
 fn frames_carry_the_channel_values_the_viewer_draws() {
     let r = run(&model(), 0);
     assert_eq!(r.frames.len(), r.time.len(), "one frame per output sample");
-    let Some(Visual::Valvetrain { viz, .. }) = r.visuals.iter().find(|v| matches!(v, Visual::Valvetrain { .. })) else { panic!("no valvetrain visual in the result") };
+    let Some(Visual::Valvetrain { viz, .. }) = r.visuals.iter().find(|v| matches!(v, Visual::Valvetrain { .. })) else {
+        panic!("no valvetrain visual in the result")
+    };
     assert_eq!((viz.n_values, viz.slot), (5, 0));
     let chans = [
         channel(&r, "Cam", "angle"),
@@ -87,8 +137,18 @@ fn frames_carry_the_channel_values_the_viewer_draws() {
 #[test]
 fn drawn_valve_spring_and_cam_follow_the_frame_values() {
     let r = run(&model(), 0);
-    let Some(Visual::Valvetrain { viz, .. }) = r.visuals.iter().find(|v| matches!(v, Visual::Valvetrain { .. })) else { panic!("no valvetrain visual in the result") };
-    let (rest, open) = (0, r.frames.iter().enumerate().max_by(|a, b| a.1.scalars[V_VALVE_LIFT].total_cmp(&b.1.scalars[V_VALVE_LIFT])).unwrap().0);
+    let Some(Visual::Valvetrain { viz, .. }) = r.visuals.iter().find(|v| matches!(v, Visual::Valvetrain { .. })) else {
+        panic!("no valvetrain visual in the result")
+    };
+    let (rest, open) = (
+        0,
+        r.frames
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.scalars[V_VALVE_LIFT].total_cmp(&b.1.scalars[V_VALVE_LIFT]))
+            .unwrap()
+            .0,
+    );
     let lift = r.frames[open].scalars[V_VALVE_LIFT] * 1e-3;
     assert!(lift > 0.009, "valve lift at the peak frame {lift} m");
     let (d0, d1) = (viz.draw(&r.frames[rest].scalars), viz.draw(&r.frames[open].scalars));
@@ -107,6 +167,13 @@ fn drawn_valve_spring_and_cam_follow_the_frame_values() {
         (m[1][2] - m[0][2]).atan2(m[1][0] - m[0][0])
     };
     let (a0, a1) = (r.frames[10].scalars[V_ANGLE], r.frames[20].scalars[V_ANGLE]);
-    let turned = (nose(&viz.draw(&r.frames[20].scalars)) - nose(&viz.draw(&r.frames[10].scalars)) + 3.0 * std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    assert!((turned - (a1 - a0).to_radians()).abs() < 1e-3, "nose turned {turned} rad vs cam angle change {} rad", (a1 - a0).to_radians());
+    let turned = (nose(&viz.draw(&r.frames[20].scalars)) - nose(&viz.draw(&r.frames[10].scalars))
+        + 3.0 * std::f64::consts::PI)
+        .rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    assert!(
+        (turned - (a1 - a0).to_radians()).abs() < 1e-3,
+        "nose turned {turned} rad vs cam angle change {} rad",
+        (a1 - a0).to_radians()
+    );
 }

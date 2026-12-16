@@ -35,7 +35,11 @@ fn time_step_limits() {
     p.study.dt = 1e-15;
     p.study.out_dt = 1e-15;
     p.study.circuit.step = 1e-15;
-    assert!(validation_errors(&p).iter().all(|e| !e.contains("time step") && !e.contains("output interval")), "{:?}", validation_errors(&p));
+    assert!(
+        validation_errors(&p).iter().all(|e| !e.contains("time step") && !e.contains("output interval")),
+        "{:?}",
+        validation_errors(&p)
+    );
     for bad in [5e-16, 0.0, -1e-6, f64::NAN] {
         p.study.dt = bad;
         assert!(validation_errors(&p).iter().any(|e| e.contains("time step")), "el dt = {bad}");

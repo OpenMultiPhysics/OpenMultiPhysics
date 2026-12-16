@@ -71,7 +71,14 @@ fn no_advice_without_fe_parts() {
 #[test]
 fn no_advice_for_explicitly_chosen_other_solvers() {
     let mut p = fe_model();
-    for s in [LinearSolver::PardisoMkl, LinearSolver::Mumps, LinearSolver::Admm, LinearSolver::BarzilaiBorwein, LinearSolver::Apgd, LinearSolver::Psor] {
+    for s in [
+        LinearSolver::PardisoMkl,
+        LinearSolver::Mumps,
+        LinearSolver::Admm,
+        LinearSolver::BarzilaiBorwein,
+        LinearSolver::Apgd,
+        LinearSolver::Psor,
+    ] {
         p.study.solver = Some(s);
         assert!(LinearSolver::pardiso_advice(&p).is_none(), "{} is a deliberate choice", s.label());
     }

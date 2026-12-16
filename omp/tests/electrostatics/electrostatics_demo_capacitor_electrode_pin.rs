@@ -30,7 +30,11 @@ fn capacitor_electrode_pin() {
         let k = index_at_time(&r.time, frac * tau);
         let t = r.time[k];
         let exact = v0 * (1.0 - (-t / tau).exp());
-        assert!((v[k] - exact).abs() < 2e-3 * v0, "t = {t} s: V = {} V, expected V0 (1 - e^(-t/tau)) = {exact} V", v[k]);
+        assert!(
+            (v[k] - exact).abs() < 2e-3 * v0,
+            "t = {t} s: V = {} V, expected V0 (1 - e^(-t/tau)) = {exact} V",
+            v[k]
+        );
         assert!(rel(q[k], c * v[k]) < 1e-6, "t = {t} s: Q = {} C, C V = {} C", q[k], c * v[k]);
         assert!((q[k] + qb[k]).abs() <= 1e-9 * q[k].abs(), "t = {t} s: Q_top = {} C, Q_bottom = {} C", q[k], qb[k]);
         assert!((w_el[k] - 0.5 * c * v[k] * v[k]).abs() <= 1e-6 * 0.5 * c * v0 * v0, "t = {t} s: W = {} J", w_el[k]);

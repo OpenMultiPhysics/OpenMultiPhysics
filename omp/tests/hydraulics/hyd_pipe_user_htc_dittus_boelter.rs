@@ -23,7 +23,13 @@ use crate::common::*;
 fn heated_line(user: bool) -> (f64, f64) {
     let q_lpm = 14.45;
     let mut b = B::new("pipe", "user-code film coefficient");
-    let src = b.add("hyd_ambient", "Source", 0.0, 0.0, &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: q_lpm })), ("T", f(FnSpec::Const { v: 300.0 }))]);
+    let src = b.add(
+        "hyd_ambient",
+        "Source",
+        0.0,
+        0.0,
+        &[("mode", ch("Flow source")), ("q", f(FnSpec::Const { v: q_lpm })), ("T", f(FnSpec::Const { v: 300.0 }))],
+    );
     let mut prm: Vec<(&str, Value)> = vec![("len", n(2.0)), ("d", n(20.0)), ("nsub", i(12))];
     if user {
         prm.push(("htc_model", ch("User code (omp_htc)")));
@@ -44,7 +50,10 @@ fn heated_line(user: bool) -> (f64, f64) {
     let r = run(&b.p, 0);
     let k = r.time.len() - 1;
     let settled = channel(&r, "Pipe", "heat from wall");
-    assert!((settled[k] - settled[k - r.time.len() / 10]).abs() < 1e-3 * settled[k], "the wall heat flow has not settled");
+    assert!(
+        (settled[k] - settled[k - r.time.len() / 10]).abs() < 1e-3 * settled[k],
+        "the wall heat flow has not settled"
+    );
     (last(&r, "Pipe", "heat from wall"), 996.6 * q_lpm / 60000.0)
 }
 
@@ -65,12 +74,18 @@ fn pipe_user_htc_dittus_boelter() {
     let h_db = 0.023 * re.powf(0.8) * pr.powf(0.4) * k / d;
     let dt_db = chain_rise(h_db, mdot);
     let dt_user = q_user / (mdot * cp);
-    assert!(rel(dt_user, dt_db) < 0.025, "user-code dT {dt_user} K vs Dittus-Boelter chain {dt_db} K (Re {re:.0}, h {h_db:.0})");
+    assert!(
+        rel(dt_user, dt_db) < 0.025,
+        "user-code dT {dt_user} K vs Dittus-Boelter chain {dt_db} K (Re {re:.0}, h {h_db:.0})"
+    );
     // Gnielinski reference of the built-in coefficient
     let f = (0.79 * re.ln() - 1.64).powi(-2);
     let nu_g = (f / 8.0) * (re - 1000.0) * pr / (1.0 + 12.7 * (f / 8.0).sqrt() * (pr.powf(2.0 / 3.0) - 1.0));
     let dt_g = chain_rise(nu_g * k / d, mdot);
     let dt_built = q_built / (mdot * cp);
     assert!(rel(dt_built, dt_g) < 0.025, "built-in dT {dt_built} K vs Gnielinski chain {dt_g} K");
-    assert!(dt_user < 0.97 * dt_built, "the module did not replace the built-in coefficient: user {dt_user} K, built-in {dt_built} K");
+    assert!(
+        dt_user < 0.97 * dt_built,
+        "the module did not replace the built-in coefficient: user {dt_user} K, built-in {dt_built} K"
+    );
 }

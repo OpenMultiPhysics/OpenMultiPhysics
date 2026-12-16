@@ -42,6 +42,11 @@ fn switching_drive_matches_the_averaged_drive() {
     let ea = last(&r, "VdcAvg", "energy delivered");
     let es = last(&r, "VdcSw", "energy delivered");
     assert_rel_close(ke(wa) + cu_a, ea, 0.01, "averaged drive: ½Jω² + copper loss against the DC-link energy");
-    assert_rel_close(ke(ws) + cu_s + inv, es, 0.05, "switching drive: ½Jω² + copper + inverter loss against the DC-link energy");
+    assert_rel_close(
+        ke(ws) + cu_s + inv,
+        es,
+        0.05,
+        "switching drive: ½Jω² + copper + inverter loss against the DC-link energy",
+    );
     assert!(es > ea && es < 1.05 * ea, "switching drive takes {es} J against {ea} J for the averaged drive");
 }

@@ -58,7 +58,11 @@ fn duct_attenuates_and_slows_the_wave_like_zwikker_kosten() {
     let s = solve(&net, &[f]).unwrap();
     let ratio = spec(&s, "duct", "pressure b amplitude")[0] / spec(&s, "duct", "pressure a amplitude")[0];
     let exact = (-alpha(w) * l).exp();
-    assert!(rel(ratio, exact) < 1e-4, "matched duct: |p_b/p_a| = {ratio} vs exp(−αL) = {exact} (αL = {})", alpha(w) * l);
+    assert!(
+        rel(ratio, exact) < 1e-4,
+        "matched duct: |p_b/p_a| = {ratio} vs exp(−αL) = {exact} (αL = {})",
+        alpha(w) * l
+    );
 
     // dispersion: first resonance of a closed duct below c/(2L)
     let l = 1.0;
@@ -89,6 +93,9 @@ fn duct_attenuates_and_slows_the_wave_like_zwikker_kosten() {
     }
     let f_ref = 0.5 * (lo + hi);
     let f_lossless = C0 / (2.0 * l);
-    assert!((f_peak - f_ref).abs() < 0.1, "resonance at {f_peak} Hz vs Zwikker–Kosten {f_ref} Hz (lossless {f_lossless} Hz)");
+    assert!(
+        (f_peak - f_ref).abs() < 0.1,
+        "resonance at {f_peak} Hz vs Zwikker–Kosten {f_ref} Hz (lossless {f_lossless} Hz)"
+    );
     assert!(f_lossless - f_peak > 1.5, "resonance {f_peak} Hz is not shifted below the lossless {f_lossless} Hz");
 }

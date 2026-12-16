@@ -35,10 +35,21 @@ fn thermal_fvm_channel_wall_thermal_import() {
     // heat-flux wall
     for (label, r) in [("hot case", &hot), ("cold case", &cold)] {
         let qf = q(r, "Heated wall");
-        assert!(rel(qf, 500.0 * 2.0 * l) < 1e-4, "{label}: heat-flux wall delivers {qf} W vs q 2 L = {} W", 500.0 * 2.0 * l);
-        assert!(rel(last(r, "Heated wall", "inlet mass flow"), 0.1) < 1e-6, "{label}: mass flow {}", last(r, "Heated wall", "inlet mass flow"));
+        assert!(
+            rel(qf, 500.0 * 2.0 * l) < 1e-4,
+            "{label}: heat-flux wall delivers {qf} W vs q 2 L = {} W",
+            500.0 * 2.0 * l
+        );
+        assert!(
+            rel(last(r, "Heated wall", "inlet mass flow"), 0.1) < 1e-6,
+            "{label}: mass flow {}",
+            last(r, "Heated wall", "inlet mass flow")
+        );
     }
-    assert!((q(&hot, "Heated wall") - q(&cold, "Heated wall")).abs() < 1e-6 * 2000.0, "the heat-flux wall must not depend on the wall temperature case");
+    assert!(
+        (q(&hot, "Heated wall") - q(&cold, "Heated wall")).abs() < 1e-6 * 2000.0,
+        "the heat-flux wall must not depend on the wall temperature case"
+    );
 }
 
 #[test]

@@ -43,8 +43,14 @@ fn migrate_renamed_inputs() {
     assert_eq!(p.format, omp::model::FORMAT);
 
     // interfaces: gas_ambient 'port' → 'node' (connections and moved positions), gas_cylinder 'block' → 'housing'
-    assert!(p.connections.iter().any(|k| k.a.comp == 1 && k.a.interface == "node" && k.b.comp == 2 && k.b.interface == "a"));
-    assert!(p.connections.iter().any(|k| k.a.comp == 4 && k.a.interface == "housing" && k.b.comp == 10 && k.b.interface == "frame"));
+    assert!(
+        p.connections.iter().any(|k| k.a.comp == 1 && k.a.interface == "node" && k.b.comp == 2 && k.b.interface == "a")
+    );
+    assert!(
+        p.connections
+            .iter()
+            .any(|k| k.a.comp == 4 && k.a.interface == "housing" && k.b.comp == 10 && k.b.interface == "frame")
+    );
     assert!(!p.connections.iter().any(|k| k.a.interface == "port" || k.a.interface == "block"));
     let air = p.comp(1).unwrap();
     assert!(air.interface_places.contains_key("node") && !air.interface_places.contains_key("port"));
@@ -73,7 +79,10 @@ fn migrate_renamed_inputs() {
     }
 
     // reworded choice value, specific heat of the FE part, moving mass of the voice coil
-    assert_eq!(p.comp(6).unwrap().params.get("control"), Some(&Value::Choice("Crank angle (cycle, crank interface)".into())));
+    assert_eq!(
+        p.comp(6).unwrap().params.get("control"),
+        Some(&Value::Choice("Crank angle (cycle, crank interface)".into()))
+    );
     assert_eq!(num(&p, 7, "cp"), Some(460.0));
     assert!(p.comp(7).unwrap().params.get("c").is_none());
     assert_eq!(num(&p, 12, "mms"), Some(0.02));

@@ -19,7 +19,9 @@
 //! (η = 2 %: branch +26 %).
 //! (Observed: compliance −0.12 %, peak −1.7 %, branch max 2.9 %, crack 53.4 vs 54.9 mm.)
 
-use omp::pde::solid::czm::{BilinearLaw, CohesiveInterface, CzmOptions, dcb_chi, dcb_lefm_load, run_displacement_control};
+use omp::pde::solid::czm::{
+    BilinearLaw, CohesiveInterface, CzmOptions, dcb_chi, dcb_lefm_load, run_displacement_control,
+};
 use omp::pde::solid::mat::{PlaneKind, orthotropic3d, plane_from_3d};
 use omp::pde::solid::mesh2d::{ElemKind, Mesh2d, uniform};
 use omp::pde::solid::solid2d::Solid2d;
@@ -38,7 +40,10 @@ fn solid_czm_dcb_beam_theory() {
     let mut mesh = lower;
     mesh.append(&upper);
     let find = |range: std::ops::Range<usize>, x: f64, y: f64| -> usize {
-        range.clone().find(|&i| (mesh.nodes[i][0] - x).abs() < 1e-12 && (mesh.nodes[i][1] - y).abs() < 1e-12).expect("node")
+        range
+            .clone()
+            .find(|&i| (mesh.nodes[i][0] - x).abs() < 1e-12 && (mesh.nodes[i][1] - y).abs() < 1e-12)
+            .expect("node")
     };
     let xs = uniform(0.0, l, nx);
     let mut pairs = Vec::new();
@@ -49,13 +54,18 @@ fn solid_czm_dcb_beam_theory() {
         }
         let xm = 0.5 * (x0 + x1);
         let bot = vec![find(0..nlow, x0, h), find(0..nlow, x1, h), find(0..nlow, xm, h)];
-        let top = vec![find(nlow..mesh.nodes.len(), x0, h), find(nlow..mesh.nodes.len(), x1, h), find(nlow..mesh.nodes.len(), xm, h)];
+        let top = vec![
+            find(nlow..mesh.nodes.len(), x0, h),
+            find(nlow..mesh.nodes.len(), x1, h),
+            find(nlow..mesh.nodes.len(), xm, h),
+        ];
         pairs.push((bot, top));
     }
     let law = BilinearLaw { k: 1.0e15, sigma_max: 30.0e6, tau_max: 30.0e6, g_ic, g_iic: g_ic, eta_bk: 2.0 };
     let mut iface = CohesiveInterface::new(pairs, law, b);
     iface.viscosity = 1.0e-7; // viscous regularization η (m of opening), 0.2 % of a load step
-    let fixed: Vec<usize> = mesh.nodes_where(|p| (p[0] - l).abs() < 1e-12).iter().flat_map(|&n| [2 * n, 2 * n + 1]).collect();
+    let fixed: Vec<usize> =
+        mesh.nodes_where(|p| (p[0] - l).abs() < 1e-12).iter().flat_map(|&n| [2 * n, 2 * n + 1]).collect();
     let n_top = find(nlow..mesh.nodes.len(), 0.0, 2.0 * h);
     let n_bot = find(0..nlow, 0.0, 0.0);
     let solid = Solid2d::new(mesh, vec![d], b);
@@ -102,7 +112,13 @@ fn solid_czm_dcb_beam_theory() {
         steps.len()
     );
     for s in steps.iter().step_by(10) {
-        println!("  δ = {:.2} mm  P = {:7.2} N  LEFM {:7.2} N  cracked {:.2} mm", s.delta * 1e3, s.force, lefm(s.delta), s.cracked * 1e3);
+        println!(
+            "  δ = {:.2} mm  P = {:7.2} N  LEFM {:7.2} N  cracked {:.2} mm",
+            s.delta * 1e3,
+            s.force,
+            lefm(s.delta),
+            s.cracked * 1e3
+        );
     }
     assert!((c_fe / c_th - 1.0).abs() < 0.02, "initial compliance");
     assert!((p_peak_fe / p_peak_th - 1.0).abs() < 0.05, "peak load");

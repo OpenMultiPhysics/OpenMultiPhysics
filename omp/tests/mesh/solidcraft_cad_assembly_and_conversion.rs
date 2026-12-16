@@ -15,22 +15,21 @@ use crate::common::{period, rel};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project};
 use omp::geom::solidcraft_bridge::{
     apply_casesetup_to_solidcraft, body_to_evaluated_solid, body_to_geometry_asset,
-    evaluate_solidcraft_assembly_for_case, expose_solidcraft_params_to_project,
-    host_to_assembly_asset, import_step_to_assembly,
+    evaluate_solidcraft_assembly_for_case, expose_solidcraft_params_to_project, host_to_assembly_asset,
+    import_step_to_assembly,
 };
 use omp::materials::find_builtin_material;
 use omp::mcp::tools::{Local, call_tool};
 use omp::model::{Case, Integrator, Project, StudyKind};
 use omp::run::run_case;
 use omp::validate::validate;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use omp_cad::{
-    AssemblyJoint, FluidVolumeMode, JointKind, extract_beam_centerline, extract_fluid_volume,
-    heal_mesh, migrate_joints,
+    AssemblyJoint, FluidVolumeMode, JointKind, extract_beam_centerline, extract_fluid_volume, heal_mesh, migrate_joints,
 };
 use serde_json::json;
 use solidcraft_embed::SolidCraftHost;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn solidcraft_brep_parametric_rebuild_and_exact_mass_properties() {
@@ -94,17 +93,11 @@ fn solidcraft_brep_parametric_rebuild_and_exact_mass_properties() {
     assert!(host.can_undo());
     host.undo().expect("undo");
     let bodies_undo = host.bodies_si();
-    assert!(
-        (bodies_undo[0].volume_m3 - v_exact_0).abs() / v_exact_0 < 1e-4,
-        "undo should restore original volume"
-    );
+    assert!((bodies_undo[0].volume_m3 - v_exact_0).abs() / v_exact_0 < 1e-4, "undo should restore original volume");
     assert!(host.can_redo());
     host.redo().expect("redo");
     let bodies_redo = host.bodies_si();
-    assert!(
-        (bodies_redo[0].volume_m3 - v_exact_1).abs() / v_exact_1 < 1e-4,
-        "redo should restore updated volume"
-    );
+    assert!((bodies_redo[0].volume_m3 - v_exact_1).abs() / v_exact_1 < 1e-4, "redo should restore updated volume");
 }
 
 #[test]
@@ -125,8 +118,7 @@ fn solidcraft_step_roundtrip_and_persistent_geometry_asset() {
     assert_eq!(asm.parts.len(), 1, "imported STEP assembly should have 1 part");
     assert!(asm.solidcraft_json.is_some(), "imported STEP assembly should retain solidcraft_json");
 
-    let mut host2 =
-        SolidCraftHost::from_design_json(asm.solidcraft_json.as_deref().unwrap()).expect("reload doc");
+    let mut host2 = SolidCraftHost::from_design_json(asm.solidcraft_json.as_deref().unwrap()).expect("reload doc");
     let bodies2 = host2.bodies_si();
     assert_eq!(bodies2.len(), 1);
     assert!(
@@ -143,10 +135,7 @@ fn solidcraft_step_roundtrip_and_persistent_geometry_asset() {
         "expected >= 6 persistent CadFace interfaces on box, got {}",
         asset.interfaces.len()
     );
-    assert!(
-        asset.regions.iter().any(|r| r.name == "steel_s355"),
-        "expected material region tag"
-    );
+    assert!(asset.regions.iter().any(|r| r.name == "steel_s355"), "expected material region tag");
 }
 
 #[test]
@@ -182,10 +171,8 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
 
     // Project setup with CaseSetup parameter sweep (Case 0: 0.40 m, Case 1: 0.60 m)
     let mut setup_proj = Project::default();
-    setup_proj.cases.cases = vec![
-        Case { name: "L=0.40".into(), active: true },
-        Case { name: "L=0.60".into(), active: false },
-    ];
+    setup_proj.cases.cases =
+        vec![Case { name: "L=0.40".into(), active: true }, Case { name: "L=0.60".into(), active: false }];
     let added = expose_solidcraft_params_to_project(&host, &mut setup_proj);
     assert_eq!(added, 1, "expected 1 exposed SolidCraft parameter");
     setup_proj.cases.params[0].values = vec![0.40, 0.60];
@@ -216,10 +203,7 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
     let eval0 = evaluate_solidcraft_assembly_for_case(&asm, &ov0).expect("case 0");
     let eval1 = evaluate_solidcraft_assembly_for_case(&asm, &ov1).expect("case 1");
     let ratio = eval1.measure.total_volume_m3 / eval0.measure.total_volume_m3;
-    assert!(
-        (ratio - 1.5).abs() < 1e-3,
-        "Case 1 (L=0.60) / Case 0 (L=0.40) volume ratio expected 1.5, got {ratio:.6}"
-    );
+    assert!((ratio - 1.5).abs() < 1e-3, "Case 1 (L=0.60) / Case 0 (L=0.40) volume ratio expected 1.5, got {ratio:.6}");
 
     // Verify Mate Migration Wizard Grübler DOF M = 1
     let mrep = migrate_joints(&asm);
@@ -227,18 +211,14 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
 
     // Convert to OMP Model & run live Chrono simulation
     let mats = find_builtin_material("al6061_t6").into_iter().collect::<Vec<_>>();
-    let crep = convert_assembly_to_project(&asm, &mats, &ConvertOptions::default())
-        .expect("convert_assembly_to_project");
+    let crep =
+        convert_assembly_to_project(&asm, &mats, &ConvertOptions::default()).expect("convert_assembly_to_project");
     assert_eq!(crep.bodies_created, 1);
     assert_eq!(crep.joints_created, 1);
 
     let mut project = crep.project;
     let expected_mass = 0.40 * 0.04 * 0.02 * 2700.0;
-    let body_comp = project
-        .components
-        .iter()
-        .find(|c| c.kind == "body")
-        .expect("converted body component");
+    let body_comp = project.components.iter().find(|c| c.kind == "body").expect("converted body component");
     let body_name = body_comp.name.clone();
     let mass_val = match body_comp.params.get("mass") {
         Some(omp::model::Value::Num(m)) => *m,

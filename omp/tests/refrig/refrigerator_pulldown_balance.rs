@@ -16,11 +16,31 @@ fn model(kind: StudyKind) -> Project {
         "Compressor",
         0.0,
         0.0,
-        &[("fluid", ch("R-134a (Tillner-Roth EOS)")), ("model", ch("Quasi-steady cycle")), ("disp", n(4.0)), ("eta_is", n(0.65)), ("eta_motor", n(0.85)), ("rpm", f(FnSpec::Const { v: 3000.0 }))],
+        &[
+            ("fluid", ch("R-134a (Tillner-Roth EOS)")),
+            ("model", ch("Quasi-steady cycle")),
+            ("disp", n(4.0)),
+            ("eta_is", n(0.65)),
+            ("eta_motor", n(0.85)),
+            ("rpm", f(FnSpec::Const { v: 3000.0 })),
+        ],
     );
-    let cond = b.add("ref_condenser", "Condenser", 200.0, 0.0, &[("ua", n(80.0)), ("flow", n(0.2)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: TA }))]);
-    let valve = b.add("ref_valve", "Valve", 400.0, 0.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
-    let evap = b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(40.0)), ("flow", n(0.1)), ("cp", n(1006.0))]);
+    let cond = b.add(
+        "ref_condenser",
+        "Condenser",
+        200.0,
+        0.0,
+        &[("ua", n(80.0)), ("flow", n(0.2)), ("cp", n(1006.0)), ("T_in", f(FnSpec::Const { v: TA }))],
+    );
+    let valve = b.add(
+        "ref_valve",
+        "Valve",
+        400.0,
+        0.0,
+        &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))],
+    );
+    let evap =
+        b.add("ref_evaporator", "Evaporator", 200.0, 200.0, &[("ua", n(40.0)), ("flow", n(0.1)), ("cp", n(1006.0))]);
     b.con(comp, "out", cond, "in");
     b.con(cond, "out", valve, "in");
     b.con(valve, "out", evap, "in");
@@ -51,8 +71,17 @@ fn pulldown_follows_the_node_energy_balance() {
         let dt = r.time[k + 1] - r.time[k];
         let lhs = C * (t[k + 1] - t[k]) / dt;
         let rhs = UA * (TA - t[k + 1]) - qe[k + 1];
-        assert!((lhs - rhs).abs() < 0.01 * qe[k + 1].abs().max(1.0), "t = {}: C·dT/dt = {lhs} W vs UA·ΔT − Q = {rhs} W", r.time[k]);
-        assert!((cop[k] * pin[k] - qe[k]).abs() < 1e-6 * qe[k].abs().max(1.0), "COP·P = {} vs Q = {}", cop[k] * pin[k], qe[k]);
+        assert!(
+            (lhs - rhs).abs() < 0.01 * qe[k + 1].abs().max(1.0),
+            "t = {}: C·dT/dt = {lhs} W vs UA·ΔT − Q = {rhs} W",
+            r.time[k]
+        );
+        assert!(
+            (cop[k] * pin[k] - qe[k]).abs() < 1e-6 * qe[k].abs().max(1.0),
+            "COP·P = {} vs Q = {}",
+            cop[k] * pin[k],
+            qe[k]
+        );
         n_checked += 1;
     }
     assert!(n_checked > 1000 && t[t.len() - 1] < TA - 5.0, "pull-down to {} K", t[t.len() - 1]);

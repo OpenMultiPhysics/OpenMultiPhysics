@@ -71,11 +71,19 @@ fn program_and_io_map_are_compiled_and_listed() {
     assert_eq!(b[1]["target_component"], "Line");
 
     // a language by a part of its name; Ladder rungs are counted
-    let c = json_of(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Ladder", "program": "RUNG [estop_ok] -> (run_cmd)"}));
+    let c = json_of(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Ladder", "program": "RUNG [estop_ok] -> (run_cmd)"}),
+    );
     assert_eq!((c["lang"].as_str(), c["rung_count"].as_u64()), (Some("Ladder Logic (LD)"), Some(1)));
 
     // timed faults are stored and listed
-    ok(&l, "plc_set_program", json!({"component": "PLC1", "faults": r#"[{"tag": "estop_ok", "mode": "stuck_low", "t_start": 0.0, "t_end": 1.0}]"#}));
+    ok(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "faults": r#"[{"tag": "estop_ok", "mode": "stuck_low", "t_start": 0.0, "t_end": 1.0}]"#}),
+    );
     let r = json_of(&l, "plc_inspect_io", json!({"component": "PLC1"}));
     assert_eq!(r["plcs"][0]["faults"][0]["mode"], "stuck_low");
     assert_eq!(r["plcs"][0]["faults"][0]["tag"], "estop_ok");
@@ -86,10 +94,25 @@ fn program_and_io_map_are_compiled_and_listed() {
     let e = call(&l, "plc_set_program", json!({"component": "PLC9", "program": PROGRAM})).unwrap_err();
     assert!(e.contains("no ctl_plc component named 'PLC9'"), "{e}");
     let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Fortran"})).unwrap_err();
-    assert!(e.contains("unknown PLC lang 'Fortran'") && e.contains("Structured Text (ST)") && e.contains("Ladder Logic (LD)"), "{e}");
-    let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": "IF THEN :="})).unwrap_err();
+    assert!(
+        e.contains("unknown PLC lang 'Fortran'")
+            && e.contains("Structured Text (ST)")
+            && e.contains("Ladder Logic (LD)"),
+        "{e}"
+    );
+    let e = call(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": "IF THEN :="}),
+    )
+    .unwrap_err();
     assert!(e.contains("ST syntax error at 1:9") && e.contains("THEN"), "{e}");
-    let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": PROGRAM, "io_map": "{bad"})).unwrap_err();
+    let e = call(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": PROGRAM, "io_map": "{bad"}),
+    )
+    .unwrap_err();
     assert!(e.contains("invalid io_map JSON"), "{e}");
     let e = call(&l, "plc_set_program", json!({"component": "PLC1", "faults": r#"[{"tag": 1}]"#})).unwrap_err();
     assert!(e.contains("invalid faults JSON"), "{e}");
@@ -98,7 +121,11 @@ fn program_and_io_map_are_compiled_and_listed() {
 #[test]
 fn interlock_sequence_counts_scans_and_flags_a_wrong_expectation() {
     let l = plc();
-    ok(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": PROGRAM, "io_map": io_map()}));
+    ok(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": PROGRAM, "io_map": io_map()}),
+    );
 
     // 3 steps of 50 ms at a 10 ms scan: 5 scans each
     let r = json_of(&l, "plc_validate_interlocks", json!({"component": "PLC1", "steps": steps()}));
@@ -106,9 +133,19 @@ fn interlock_sequence_counts_scans_and_flags_a_wrong_expectation() {
     assert!((r["simulated_s"].as_f64().unwrap() - 0.15).abs() < 1e-9, "{r}");
     let checks = r["checks"].as_array().unwrap();
     assert_eq!(checks.len(), 5);
-    let find = |label: &str, tag: &str| checks.iter().find(|c| c["label"] == label && c["tag"] == tag).unwrap_or_else(|| panic!("no check {label}/{tag}: {r}"));
+    let find = |label: &str, tag: &str| {
+        checks
+            .iter()
+            .find(|c| c["label"] == label && c["tag"] == tag)
+            .unwrap_or_else(|| panic!("no check {label}/{tag}: {r}"))
+    };
     // healthy input: run command and safety flag high; tripped: both low
-    for (label, tag, val) in [("running", "run_cmd", 1.0), ("running", "safety_ok", 1.0), ("tripped", "run_cmd", 0.0), ("tripped", "safety_ok", 0.0)] {
+    for (label, tag, val) in [
+        ("running", "run_cmd", 1.0),
+        ("running", "safety_ok", 1.0),
+        ("tripped", "run_cmd", 0.0),
+        ("tripped", "safety_ok", 0.0),
+    ] {
         let c = find(label, tag);
         assert_eq!(c["actual"].as_f64().unwrap(), val, "{label}/{tag}: {c}");
         assert_eq!(c["meets_criterion"], true, "{label}/{tag}: {c}");
@@ -132,7 +169,8 @@ fn interlock_sequence_counts_scans_and_flags_a_wrong_expectation() {
     ok(&l, "set_params", json!({"component": "PLC1", "params": {"scan_ms": 10}}));
 
     // a stuck-low fault on the input beats the stimulus: the command stays 0 and the check is outside the criterion
-    let sweep = json!([{"duration_s": 0.1, "inputs": {"estop_ok": 1}, "expect": {"run_cmd": 1}, "label": "healthy stimulus"}]);
+    let sweep =
+        json!([{"duration_s": 0.1, "inputs": {"estop_ok": 1}, "expect": {"run_cmd": 1}, "label": "healthy stimulus"}]);
     let f = json_of(
         &l,
         "plc_validate_interlocks",
@@ -162,16 +200,39 @@ fn interlock_sequence_counts_scans_and_flags_a_wrong_expectation() {
 fn failed_set_program_leaves_prior_program_and_interlocks_intact() {
     // 1. Fresh PLC (default program): a syntax error must not persist the broken program.
     let l = plc();
-    let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": "IF THEN :="})).unwrap_err();
+    let e = call(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": "IF THEN :="}),
+    )
+    .unwrap_err();
     assert!(e.contains("ST syntax error"), "{e}");
-    let rep = json_of(&l, "plc_validate_interlocks", json!({"component": "PLC1", "steps": [{"duration_s": 0.02, "inputs": {}, "expect": {"safety_ok": 1}, "label": "default_ok"}]}));
+    let rep = json_of(
+        &l,
+        "plc_validate_interlocks",
+        json!({"component": "PLC1", "steps": [{"duration_s": 0.02, "inputs": {}, "expect": {"safety_ok": 1}, "label": "default_ok"}]}),
+    );
     assert_eq!(rep["meets_all_criteria"], true, "{rep}");
 
     // 2. Install a valid ST program + I/O map, then attempt broken updates (syntax error, wrong lang + syntax, bad io_map).
-    ok(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": PROGRAM, "io_map": io_map()}));
-    let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Ladder Logic (LD)", "program": "NOT_A_VALID_RUNG"})).unwrap_err();
+    ok(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": PROGRAM, "io_map": io_map()}),
+    );
+    let e = call(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Ladder Logic (LD)", "program": "NOT_A_VALID_RUNG"}),
+    )
+    .unwrap_err();
     assert!(!e.is_empty());
-    let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": "IF THEN :=", "io_map": "[]"})).unwrap_err();
+    let e = call(
+        &l,
+        "plc_set_program",
+        json!({"component": "PLC1", "lang": "Structured Text (ST)", "program": "IF THEN :=", "io_map": "[]"}),
+    )
+    .unwrap_err();
     assert!(e.contains("ST syntax error"), "{e}");
     let e = call(&l, "plc_set_program", json!({"component": "PLC1", "lang": "Ladder Logic (LD)", "program": "RUNG [estop_ok] -> (run_cmd)", "io_map": "{bad"})).unwrap_err();
     assert!(e.contains("invalid io_map JSON"), "{e}");

@@ -10,7 +10,7 @@
 //! The scanner is a plain string scanner: it finds `[[` ... `]]` on one line without nested brackets, `{#eq:` ... `}` and
 //! `(@eq:` ... `)`.
 
-use omp::docs::{component_doc, manual, LICENSES, LICENSES_SECTION};
+use omp::docs::{LICENSES, LICENSES_SECTION, component_doc, manual};
 use omp::library::{def, library};
 use std::collections::HashSet;
 
@@ -86,7 +86,10 @@ fn manual_titles() -> Vec<&'static str> {
 
 #[test]
 fn scanner_finds_references_and_labels() {
-    assert_eq!(link_targets("a [[body]] b [[manual:Contact|see this]] c [[ example:x ]] [[ no close"), vec!["body", "manual:Contact", "example:x"]);
+    assert_eq!(
+        link_targets("a [[body]] b [[manual:Contact|see this]] c [[ example:x ]] [[ no close"),
+        vec!["body", "manual:Contact", "example:x"]
+    );
     assert_eq!(delimited("$$ a $$ {#eq:one}\n\n$$ b $$ {#eq:two} (@eq:one) (@eq:)", "{#eq:", '}'), vec!["one", "two"]);
     assert_eq!(delimited("see (@eq:one) and (@eq:two)", "(@eq:", ')'), vec!["one", "two"]);
 }

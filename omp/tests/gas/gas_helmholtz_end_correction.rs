@@ -21,8 +21,22 @@ const NECK_D: f64 = 0.025;
 
 fn ring_frequency(end_corr: bool) -> f64 {
     let mut b = B::new("Helmholtz resonator", "");
-    let h = b.add("gas_helmholtz", "Resonator", 0.0, 0.0, &[("v", n(V)), ("neck_l", n(NECK_L)), ("neck_d", n(NECK_D)), ("end_corr", Value::Bool(end_corr)), ("ncells", i(6)), ("T0", n(300.0))]);
-    let rec = b.add("gas_volume", "Receiver", 200.0, 0.0, &[("v", n(V_R)), ("p0", n(101325.0 + 2000.0)), ("T0", n(300.0))]);
+    let h = b.add(
+        "gas_helmholtz",
+        "Resonator",
+        0.0,
+        0.0,
+        &[
+            ("v", n(V)),
+            ("neck_l", n(NECK_L)),
+            ("neck_d", n(NECK_D)),
+            ("end_corr", Value::Bool(end_corr)),
+            ("ncells", i(6)),
+            ("T0", n(300.0)),
+        ],
+    );
+    let rec =
+        b.add("gas_volume", "Receiver", 200.0, 0.0, &[("v", n(V_R)), ("p0", n(101325.0 + 2000.0)), ("T0", n(300.0))]);
     b.con(h, "node", rec, "a");
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
@@ -48,7 +62,11 @@ fn helmholtz_frequency_with_and_without_neck_end_corrections() {
     let l_on = NECK_L + (0.85 + 0.61) * r_neck;
     let (f_on, f_off) = (ring_frequency(true), ring_frequency(false));
     assert!(rel(f_on, f_th(l_on)) < 0.02, "with end corrections: {f_on} Hz vs {} Hz (L_eff = {l_on} m)", f_th(l_on));
-    assert!(rel(f_off, f_th(NECK_L)) < 0.02, "without end corrections: {f_off} Hz vs {} Hz (L_eff = {NECK_L} m)", f_th(NECK_L));
+    assert!(
+        rel(f_off, f_th(NECK_L)) < 0.02,
+        "without end corrections: {f_off} Hz vs {} Hz (L_eff = {NECK_L} m)",
+        f_th(NECK_L)
+    );
     let ratio = f_off / f_on;
     let ratio_ref = (l_on / NECK_L).sqrt();
     assert!(rel(ratio, ratio_ref) < 0.015, "f_off/f_on = {ratio} vs √(L_eff/L) = {ratio_ref}");

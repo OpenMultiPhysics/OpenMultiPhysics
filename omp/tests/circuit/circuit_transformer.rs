@@ -28,7 +28,12 @@ fn ideal_and_coupled_transformers() {
     p.study.dt = 1e-4;
     p.study.out_dt = 1e-4;
     let r = run(&p, 0);
-    let (v1, v2, i1, i2) = (channel(&r, "T", "primary voltage"), channel(&r, "T", "secondary voltage"), channel(&r, "I1", "current"), channel(&r, "RL", "current"));
+    let (v1, v2, i1, i2) = (
+        channel(&r, "T", "primary voltage"),
+        channel(&r, "T", "secondary voltage"),
+        channel(&r, "I1", "current"),
+        channel(&r, "RL", "current"),
+    );
     for q in 1..r.time.len() {
         assert!((v2[q] - v1[q] / 4.0).abs() < 1e-6 * 325.0, "v2 {} vs {}", v2[q], v1[q] / 4.0);
         assert!((i1[q] - i2[q] / 4.0).abs() < 1e-6 * 8.2, "i1 {} vs {}", i1[q], i2[q] / 4.0);
@@ -39,7 +44,13 @@ fn ideal_and_coupled_transformers() {
     let mut b = B::new("xf ac", "");
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
     let v = b.add("el_vsource", "V1", 0.0, 0.0, &[("ac_mag", n(1.0))]);
-    let xf = b.add("el_transformer", "T", 0.0, 0.0, &[("l1", n(l1)), ("ratio", n(nr)), ("k", n(k)), ("r1", n(r1)), ("r2", n(r2))]);
+    let xf = b.add(
+        "el_transformer",
+        "T",
+        0.0,
+        0.0,
+        &[("l1", n(l1)), ("ratio", n(nr)), ("k", n(k)), ("r1", n(r1)), ("r2", n(r2))],
+    );
     let rl = b.add("el_resistor", "RL", 0.0, 0.0, &[("r", n(rload))]);
     let vm = b.add("el_voltmeter", "V2", 0.0, 0.0, &[]);
     b.con(v, "p", xf, "p1");

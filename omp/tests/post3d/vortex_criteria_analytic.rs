@@ -9,9 +9,9 @@
 //!   Gamma / (2 pi) = 1, rc = 0.5, a = 2: on the axis omega0 = 1 / rc^2 = 4, Q = omega0^2 - 3 a^2 / 4 = 13
 //!   and lambda2 = a^2/4 - omega0^2 = -15; Q > 0 in the core (r <= rc / 2) and Q < 0 outside (r >= 1).
 
-use omp::post3d::grid::Grid3;
-use omp::post3d::vortex::{lambda2, q_criterion, VortexField};
 use omp::post3d::TetMesh;
+use omp::post3d::grid::Grid3;
+use omp::post3d::vortex::{VortexField, lambda2, q_criterion};
 
 #[test]
 fn solid_body_rotation_and_shear_on_a_tet_mesh() {
@@ -44,7 +44,12 @@ fn solid_body_rotation_and_shear_on_a_tet_mesh() {
     assert!((q_criterion(&rot) - 9.0).abs() < 1e-14 && (lambda2(&rot) + 9.0).abs() < 1e-12);
 }
 
-fn grid_with(n: [usize; 3], lo: [f64; 3], size: [f64; 3], u: impl Fn([f64; 3]) -> [f64; 3]) -> (Grid3, Vec<f64>, Vec<f64>, Vec<f64>) {
+fn grid_with(
+    n: [usize; 3],
+    lo: [f64; 3],
+    size: [f64; 3],
+    u: impl Fn([f64; 3]) -> [f64; 3],
+) -> (Grid3, Vec<f64>, Vec<f64>, Vec<f64>) {
     let g = Grid3::new(n, lo, size);
     let mut ux = Vec::new();
     let mut uy = Vec::new();

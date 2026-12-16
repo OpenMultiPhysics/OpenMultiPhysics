@@ -28,7 +28,11 @@ fn native_kinetics_match_cantera_constant_volume_reactor() {
     }
     let p = nozzle_fv(omp::gas::nozzle::MODEL_2D, omp::gas::nozzle::CHEM_KIN, true, 1197.0, 2e-5, 1e-5, (24, 6, 16));
     let r = run(&p, 1);
-    let line = r.log.iter().find(|l| l.contains("native kinetics against Cantera")).unwrap_or_else(|| panic!("no kinetics check in the log:\n{}", r.log.join("\n")));
+    let line = r
+        .log
+        .iter()
+        .find(|l| l.contains("native kinetics against Cantera"))
+        .unwrap_or_else(|| panic!("no kinetics check in the log:\n{}", r.log.join("\n")));
     let t_start = number_after(line, "reactor from the chamber gas at ", " K");
     let t_nat = number_after(line, "20 µs): T ", " K (Cantera");
     let t_ct = number_after(line, "(Cantera ", " K, start");

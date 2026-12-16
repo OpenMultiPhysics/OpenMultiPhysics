@@ -11,10 +11,30 @@ fn energy_audit_motor_flywheel() {
     let src = b.add("el_vsource", "V", 0.0, 0.0, &[("dc", n(v))]);
     let am = b.add("el_ammeter", "Supply", 0.0, 0.0, &[]);
     let g = b.add("el_ground", "GND", 0.0, 0.0, &[]);
-    let m = b.add("el_dc_motor", "Motor", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(ra)), ("la", n(la)), ("k", n(k)), ("thermal", Value::Bool(true)), ("c_th", n(0.0)), ("alpha_r", n(0.0))]);
+    let m = b.add(
+        "el_dc_motor",
+        "Motor",
+        0.0,
+        0.0,
+        &[
+            ("preset", ch("Custom")),
+            ("ra", n(ra)),
+            ("la", n(la)),
+            ("k", n(k)),
+            ("thermal", Value::Bool(true)),
+            ("c_th", n(0.0)),
+            ("alpha_r", n(0.0)),
+        ],
+    );
     let sh = b.add("shaft", "Flywheel", 0.0, 0.0, &[("inertia", n(j))]);
     // viscous friction b = k2²/(R2 + R_L): a small DC machine braking into a resistor
-    let fr = b.add("el_dc_motor", "Brake", 0.0, 0.0, &[("preset", ch("Custom")), ("ra", n(1.0)), ("la", n(1e-5)), ("k", n(0.02))]);
+    let fr = b.add(
+        "el_dc_motor",
+        "Brake",
+        0.0,
+        0.0,
+        &[("preset", ch("Custom")), ("ra", n(1.0)), ("la", n(1e-5)), ("k", n(0.02))],
+    );
     let rl = b.add("el_resistor", "RL", 0.0, 0.0, &[("r", n(3.0))]);
     b.con(fr, "p", rl, "p");
     b.con(fr, "n", g, "p");
@@ -37,7 +57,8 @@ fn energy_audit_motor_flywheel() {
     let e_in = last(&r, "Supply", "energy");
     let w = channel(&r, "Flywheel", "speed");
     let pcu = channel(&r, "Motor", "copper loss");
-    let trap = |y: &[f64]| r.time.windows(2).zip(y.windows(2)).map(|(t, y)| 0.5 * (y[0] + y[1]) * (t[1] - t[0])).sum::<f64>();
+    let trap =
+        |y: &[f64]| r.time.windows(2).zip(y.windows(2)).map(|(t, y)| 0.5 * (y[0] + y[1]) * (t[1] - t[0])).sum::<f64>();
     // energy the brake takes from the shaft (its mechanical power is negative while generating) ≈ ∫b·ω² dt
     let e_fric = -trap(&channel(&r, "Brake", "mechanical power"));
     let e_visc = trap(&w.iter().map(|x| bf * x * x).collect::<Vec<_>>());

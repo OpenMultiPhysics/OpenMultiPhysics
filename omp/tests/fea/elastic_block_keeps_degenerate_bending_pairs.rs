@@ -21,7 +21,8 @@ fn elastic_block_keeps_degenerate_bending_pairs() {
         let disc = ((r2 - s2).powi(2) + 4.0 / b2).sqrt();
         let alpha = b * (0.5 * (-(r2 + s2) + disc)).sqrt();
         let beta = b * (0.5 * ((r2 + s2) + disc)).sqrt();
-        2.0 + (b2 * (r2 - s2).powi(2) + 2.0) * alpha.cosh() * beta.cos() - b * (r2 + s2) / (1.0 - b2 * r2 * s2).sqrt() * alpha.sinh() * beta.sin()
+        2.0 + (b2 * (r2 - s2).powi(2) + 2.0) * alpha.cosh() * beta.cos()
+            - b * (r2 + s2) / (1.0 - b2 * r2 * s2).sqrt() * alpha.sinh() * beta.sin()
     };
     let (mut lo, mut hi) = (3.0f64, 4.0f64);
     for _ in 0..100 {
@@ -37,7 +38,10 @@ fn elastic_block_keeps_degenerate_bending_pairs() {
     assert!(rel(r_coarse.modes[0].freq, r_coarse.modes[1].freq) < 1e-6);
     assert!(rel(r_coarse.modes[2].freq, r_coarse.modes[3].freq) < 1e-6);
     let f_coarse = r_coarse.modes[0].freq;
-    assert!(f_coarse > f_timo && f_coarse < 1.09 * f_timo, "coarse Hex8 f1 = {f_coarse:.4} Hz vs Timoshenko {f_timo:.4} Hz");
+    assert!(
+        f_coarse > f_timo && f_coarse < 1.09 * f_timo,
+        "coarse Hex8 f1 = {f_coarse:.4} Hz vs Timoshenko {f_timo:.4} Hz"
+    );
 
     // Refined mesh (40×4×4 Hex8, h = 0.025 m): keeps degenerate pairs and agrees with Timoshenko within ±3 %.
     let mut p_fine = p_coarse;
@@ -53,5 +57,9 @@ fn elastic_block_keeps_degenerate_bending_pairs() {
     assert!(rel(r_fine.modes[2].freq, r_fine.modes[3].freq) < 1e-6);
     let f_fine = r_fine.modes[0].freq;
     assert!(f_fine < f_coarse, "refinement must reduce locking: {f_fine:.4} Hz vs {f_coarse:.4} Hz");
-    assert!(rel(f_fine, f_timo) < 0.03, "refined Hex8 f1 = {f_fine:.4} Hz vs Timoshenko {f_timo:.4} Hz ({:.2} % off)", 100.0 * rel(f_fine, f_timo));
+    assert!(
+        rel(f_fine, f_timo) < 0.03,
+        "refined Hex8 f1 = {f_fine:.4} Hz vs Timoshenko {f_timo:.4} Hz ({:.2} % off)",
+        100.0 * rel(f_fine, f_timo)
+    );
 }

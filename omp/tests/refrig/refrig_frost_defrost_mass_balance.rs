@@ -22,17 +22,43 @@ fn frost_grows_defrost_clears_and_the_moisture_balance_closes() {
     let r = run(&p, 0);
     let t = &r.time;
     let ch = |n: &str| channel(&r, "FrostCoil", n);
-    let (frost, thick, rho, flow, uar, defr) = (ch("frost mass"), ch("frost thickness"), ch("frost density"), ch("air flow ratio"), ch("UA ratio"), ch("defrosting"));
-    let (removed, drained, e_heat, t_fs) = (ch("moisture removed"), ch("condensate drained"), ch("defrost heater energy"), ch("frost surface temperature"));
+    let (frost, thick, rho, flow, uar, defr) = (
+        ch("frost mass"),
+        ch("frost thickness"),
+        ch("frost density"),
+        ch("air flow ratio"),
+        ch("UA ratio"),
+        ch("defrosting"),
+    );
+    let (removed, drained, e_heat, t_fs) = (
+        ch("moisture removed"),
+        ch("condensate drained"),
+        ch("defrost heater energy"),
+        ch("frost surface temperature"),
+    );
     let (lat, sens) = (ch("latent heat"), ch("sensible heat"));
     let running = channel(&r, "Compressor", "running");
     let q_evap = channel(&r, "Evaporator", "heat absorbed");
     let area = 10.0;
     let mut n_def = 0;
     for j in 0..t.len() {
-        assert!((removed[j] - drained[j] - frost[j]).abs() < 1e-6, "t = {} s: removed {} kg vs frost {} + drained {} kg", t[j], removed[j], frost[j], drained[j]);
+        assert!(
+            (removed[j] - drained[j] - frost[j]).abs() < 1e-6,
+            "t = {} s: removed {} kg vs frost {} + drained {} kg",
+            t[j],
+            removed[j],
+            frost[j],
+            drained[j]
+        );
         if frost[j] > 1e-6 {
-            assert!((thick[j] * 1e-3 * rho[j] * area - frost[j]).abs() <= 1e-3 * frost[j] + 1e-9, "t = {} s: thickness {} mm × ρ {} × A vs mass {} kg", t[j], thick[j], rho[j], frost[j]);
+            assert!(
+                (thick[j] * 1e-3 * rho[j] * area - frost[j]).abs() <= 1e-3 * frost[j] + 1e-9,
+                "t = {} s: thickness {} mm × ρ {} × A vs mass {} kg",
+                t[j],
+                thick[j],
+                rho[j],
+                frost[j]
+            );
         }
         if j > 0 {
             if defr[j] > 0.5 && defr[j - 1] < 0.5 {
@@ -40,8 +66,22 @@ fn frost_grows_defrost_clears_and_the_moisture_balance_closes() {
             }
             if defr[j] < 0.5 && defr[j - 1] < 0.5 {
                 // frosting between defrosts: a growing layer, a falling flow and conductance
-                assert!(frost[j] >= frost[j - 1] - 1e-9, "t = {} s: frost mass fell between defrosts ({} -> {} kg)", t[j], frost[j - 1], frost[j]);
-                assert!(flow[j] <= flow[j - 1] + 2e-3 && uar[j] <= uar[j - 1] + 2e-3, "t = {} s: flow ratio {} -> {}, UA ratio {} -> {}", t[j], flow[j - 1], flow[j], uar[j - 1], uar[j]);
+                assert!(
+                    frost[j] >= frost[j - 1] - 1e-9,
+                    "t = {} s: frost mass fell between defrosts ({} -> {} kg)",
+                    t[j],
+                    frost[j - 1],
+                    frost[j]
+                );
+                assert!(
+                    flow[j] <= flow[j - 1] + 2e-3 && uar[j] <= uar[j - 1] + 2e-3,
+                    "t = {} s: flow ratio {} -> {}, UA ratio {} -> {}",
+                    t[j],
+                    flow[j - 1],
+                    flow[j],
+                    uar[j - 1],
+                    uar[j]
+                );
                 if frost[j] > frost[j - 1] + 1e-9 {
                     assert!(t_fs[j] < 273.16, "t = {} s: frost deposits on a surface at {} K", t[j], t_fs[j]);
                 }
@@ -54,7 +94,14 @@ fn frost_grows_defrost_clears_and_the_moisture_balance_closes() {
             }
         }
         if running[j] > 0.5 && defr[j] < 0.5 && q_evap[j] > 100.0 {
-            assert!((lat[j] + sens[j] - q_evap[j]).abs() < 1e-3 * q_evap[j], "t = {} s: latent {} + sensible {} vs heat absorbed {} W", t[j], lat[j], sens[j], q_evap[j]);
+            assert!(
+                (lat[j] + sens[j] - q_evap[j]).abs() < 1e-3 * q_evap[j],
+                "t = {} s: latent {} + sensible {} vs heat absorbed {} W",
+                t[j],
+                lat[j],
+                sens[j],
+                q_evap[j]
+            );
         }
     }
     assert!(n_def >= 2, "{n_def} defrosts in 4 h");
@@ -66,6 +113,16 @@ fn frost_grows_defrost_clears_and_the_moisture_balance_closes() {
     let melted = *drained.last().unwrap();
     let e = *e_heat.last().unwrap();
     let step_energy = 0.7 * 3000.0 * 10.0 * n_def as f64;
-    assert!(0.7 * e + 1e-6 >= melted * H_IF, "0.7·E_heater = {} kJ < m·h_if = {} kJ", 0.7 * e / 1e3, melted * H_IF / 1e3);
-    assert!(0.7 * e <= melted * (H_IF + CP_ICE * 15.0) + step_energy, "0.7·E_heater = {} kJ vs at most {} kJ", 0.7 * e / 1e3, (melted * (H_IF + CP_ICE * 15.0) + step_energy) / 1e3);
+    assert!(
+        0.7 * e + 1e-6 >= melted * H_IF,
+        "0.7·E_heater = {} kJ < m·h_if = {} kJ",
+        0.7 * e / 1e3,
+        melted * H_IF / 1e3
+    );
+    assert!(
+        0.7 * e <= melted * (H_IF + CP_ICE * 15.0) + step_energy,
+        "0.7·E_heater = {} kJ vs at most {} kJ",
+        0.7 * e / 1e3,
+        (melted * (H_IF + CP_ICE * 15.0) + step_energy) / 1e3
+    );
 }

@@ -102,7 +102,10 @@ fn bond_wire_life_of_the_power_cycling_example() {
         .iter()
         .map(|c| {
             let tmax = c.mean + 0.5 * c.range;
-            let nf = 3000.0 * (165.0 / c.range).powf(2.65) * (f_use_exact / 24.0).powf(0.136) * (2185.0 * (1.0 / tmax - 1.0 / 398.15)).exp();
+            let nf = 3000.0
+                * (165.0 / c.range).powf(2.65)
+                * (f_use_exact / 24.0).powf(0.136)
+                * (2185.0 * (1.0 / tmax - 1.0 / 398.15)).exp();
             c.count / nf
         })
         .sum();

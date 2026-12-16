@@ -9,7 +9,10 @@
 //! one (Rosenberg and Stenger: 45 deg / 2 = 22.5 deg for right isosceles triangles).
 
 use crate::common::*;
-use omp::fe::amr::{adapt_zz, dorfler_mark, hanging_nodes, kelly_indicator, longest_edges, p1_poisson, refine_marked, refine_to_size, simplex_grads, zz_indicator};
+use omp::fe::amr::{
+    adapt_zz, dorfler_mark, hanging_nodes, kelly_indicator, longest_edges, p1_poisson, refine_marked, refine_to_size,
+    simplex_grads, zz_indicator,
+};
 use omp::fe::quality::mesh_elem_qualities;
 
 fn close(a: f64, b: f64, tol: f64, what: &str) {
@@ -34,7 +37,9 @@ fn l_mesh(n: usize) -> fe::Mesh {
             elems.push(vec![a, c, d]);
         }
     }
-    let nodes: Vec<[f64; 3]> = (0..=m).flat_map(|j| (0..=m).map(move |i| [i as f64 / n as f64 - 1.0, j as f64 / n as f64 - 1.0, 0.0])).collect();
+    let nodes: Vec<[f64; 3]> = (0..=m)
+        .flat_map(|j| (0..=m).map(move |i| [i as f64 / n as f64 - 1.0, j as f64 / n as f64 - 1.0, 0.0]))
+        .collect();
     let mut mesh = fe::Mesh { nodes, elems, shape: ElemShape::Tri3, ..Default::default() };
     mesh.compact();
     mesh.finalize();
@@ -139,13 +144,34 @@ fn e7a_rivara_amr_converges_at_the_reentrant_corner() {
     assert!(min_angle(&ad) >= 22.5 - 1e-6, "Rosenberg-Stenger bound violated: {}", min_angle(&ad));
     assert!(min_angle(&uni) >= 22.5 - 1e-6);
     let e_ad = h1_error(&ad, &solve(&ad));
-    println!("L-shape: uniform {n_uni} elements error {e_uni:.4e}, adaptive {} elements error {e_ad:.4e}", ad.elems.len());
+    println!(
+        "L-shape: uniform {n_uni} elements error {e_uni:.4e}, adaptive {} elements error {e_ad:.4e}",
+        ad.elems.len()
+    );
     assert!(e_ad < 0.8 * e_uni, "adaptive error {e_ad} should be well below uniform {e_uni} at equal size");
 
     // the elements concentrate at the corner: near it they are much smaller than far from it
     let l = longest_edges(&ad);
-    let near: f64 = ad.elems.iter().zip(&l).filter(|(e, _)| { let c = centroid(&ad, e); c[0].hypot(c[1]) < 0.1 }).map(|(_, l)| *l).fold(f64::INFINITY, f64::min);
-    let far: f64 = ad.elems.iter().zip(&l).filter(|(e, _)| { let c = centroid(&ad, e); c[0].hypot(c[1]) > 0.7 }).map(|(_, l)| *l).fold(0.0, f64::max);
+    let near: f64 = ad
+        .elems
+        .iter()
+        .zip(&l)
+        .filter(|(e, _)| {
+            let c = centroid(&ad, e);
+            c[0].hypot(c[1]) < 0.1
+        })
+        .map(|(_, l)| *l)
+        .fold(f64::INFINITY, f64::min);
+    let far: f64 = ad
+        .elems
+        .iter()
+        .zip(&l)
+        .filter(|(e, _)| {
+            let c = centroid(&ad, e);
+            c[0].hypot(c[1]) > 0.7
+        })
+        .map(|(_, l)| *l)
+        .fold(0.0, f64::max);
     assert!(near < 0.3 * far, "element size at the corner {near} vs far {far}");
 }
 
@@ -200,11 +226,21 @@ fn e7a_refine_to_size_and_tetrahedra() {
 
     // tetrahedra: refine the elements near a corner of a box, stay conforming and keep the volume
     let p = part(PartDim::Solid, vec![u(Shape::Box { center: [0.0; 3], size: [0.2, 0.2, 0.2], rot: [0.0; 3] })]);
-    let mut t = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Tet4, size: 0.1, min_size: 0.05, growth: 1.3 }).unwrap()).clone();
+    let mut t = (*fe::mesh(&p, &MeshParams { shape: ElemShape::Tet4, size: 0.1, min_size: 0.05, growth: 1.3 })
+        .unwrap())
+    .clone();
     let vol0: f64 = simplex_grads(&t).unwrap().1.iter().sum();
     close(vol0, 0.008, 1e-12, "box volume");
     for _ in 0..3 {
-        let marked: Vec<bool> = t.elems.iter().map(|e| { let c: Vec<f64> = (0..3).map(|d| e.iter().map(|k| t.nodes[*k as usize][d]).sum::<f64>() / 4.0).collect(); (c[0] + 0.1).hypot(c[1] + 0.1).hypot(c[2] + 0.1) < 0.12 }).collect();
+        let marked: Vec<bool> = t
+            .elems
+            .iter()
+            .map(|e| {
+                let c: Vec<f64> =
+                    (0..3).map(|d| e.iter().map(|k| t.nodes[*k as usize][d]).sum::<f64>() / 4.0).collect();
+                (c[0] + 0.1).hypot(c[1] + 0.1).hypot(c[2] + 0.1) < 0.12
+            })
+            .collect();
         let n = t.elems.len();
         let st = refine_marked(&mut t, &marked, None).unwrap();
         assert!(t.elems.len() > n && st.n_bisections > 0);

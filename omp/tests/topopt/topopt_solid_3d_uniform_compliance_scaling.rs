@@ -62,7 +62,8 @@ fn initial_compliance_of_the_uniform_bracket_scales_with_modulus_load_and_volume
     assert!((metric(&r, "volume_fraction") - 0.45).abs() < 1e-3, "volume fraction {}", metric(&r, "volume_fraction"));
 
     // Timoshenko cantilever of the effective modulus
-    let (e_eff, nu, l, b, h, f): (f64, f64, f64, f64, f64, f64) = (0.30f64.powi(3) * 110.0e9, 0.34, 0.16, 0.06, 0.08, 5000.0);
+    let (e_eff, nu, l, b, h, f): (f64, f64, f64, f64, f64, f64) =
+        (0.30f64.powi(3) * 110.0e9, 0.34, 0.16, 0.06, 0.08, 5000.0);
     let (a, inertia, g) = (b * h, b * h.powi(3) / 12.0, e_eff / (2.0 * (1.0 + nu)));
     let delta = f * l.powi(3) / (3.0 * e_eff * inertia) + f * l / (5.0 / 6.0 * g * a);
     assert!((c0 / (f * delta) - 1.0).abs() < 0.15, "initial compliance {c0} J vs Timoshenko {} J", f * delta);

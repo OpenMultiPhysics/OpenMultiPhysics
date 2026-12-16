@@ -21,7 +21,14 @@ fn plate(nt: usize, nr: usize, w: f64, r: f64) -> Solid2d {
     let inner = move |t: f64| [r * (FRAC_PI_2 * t).cos(), r * (FRAC_PI_2 * t).sin()];
     let poly = [[w, 0.0], [w, w], [0.0, w]];
     let outer = move |t: f64| polyline_point(&poly, t);
-    let mesh = Mesh2d::blended(&inner, &outer, &uniform(0.0, 1.0, nt), &graded(0.0, 1.0, nr, 1.12), ElemKind::Q8, BlendOptions::default());
+    let mesh = Mesh2d::blended(
+        &inner,
+        &outer,
+        &uniform(0.0, 1.0, nt),
+        &graded(0.0, 1.0, nr, 1.12),
+        ElemKind::Q8,
+        BlendOptions::default(),
+    );
     Solid2d::new(mesh, vec![iso_plane(200.0e9, 0.3, PlaneKind::Stress)], 1.0)
 }
 
@@ -54,7 +61,14 @@ fn solid_submodel_plate_hole() {
     let rs = 3.0 * r;
     let inner = move |t: f64| [r * (FRAC_PI_2 * t).cos(), r * (FRAC_PI_2 * t).sin()];
     let outer = move |t: f64| [rs * (FRAC_PI_2 * t).cos(), rs * (FRAC_PI_2 * t).sin()];
-    let mesh = Mesh2d::blended(&inner, &outer, &uniform(0.0, 1.0, 48), &graded(0.0, 1.0, 24, 1.08), ElemKind::Q8, BlendOptions::default());
+    let mesh = Mesh2d::blended(
+        &inner,
+        &outer,
+        &uniform(0.0, 1.0, 48),
+        &graded(0.0, 1.0, 24, 1.08),
+        ElemKind::Q8,
+        BlendOptions::default(),
+    );
     let sub = Solid2d::new(mesh, vec![iso_plane(200.0e9, 0.3, PlaneKind::Stress)], 1.0);
     let cut = sub.mesh.nodes_where(|p| (p[0].hypot(p[1]) - rs).abs() < 1e-9);
     let mut fixed = cut_boundary_dirichlet(&coarse.mesh, &uc, &sub.mesh.nodes, &cut, 1e-6 * w).unwrap();

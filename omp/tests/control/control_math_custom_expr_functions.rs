@@ -26,7 +26,13 @@ fn custom_expression_supports_the_expression_engine_functions() {
         ("Atan2", "atan2(1,1)", std::f64::consts::FRAC_PI_4),
     ];
     for (k, (name, expr, _)) in cases.iter().enumerate() {
-        let blk = b.add("ctl_math", name, 200.0, 60.0 * k as f32, &[("op", ch("CustomExpr")), ("expr", Value::Text(expr.to_string()))]);
+        let blk = b.add(
+            "ctl_math",
+            name,
+            200.0,
+            60.0 * k as f32,
+            &[("op", ch("CustomExpr")), ("expr", Value::Text(expr.to_string()))],
+        );
         b.con(x, "out", blk, "in1");
         b.con(y, "out", blk, "in2");
     }

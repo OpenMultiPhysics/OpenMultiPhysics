@@ -2,6 +2,7 @@
 
 Thank you for helping! This page summarizes what a contribution needs and how to verify your work quickly.
 For a guided map of crates, physics modules, and the simulation pipeline, see [ARCHITECTURE.md](ARCHITECTURE.md);
+for a worked end-to-end walkthrough of adding a new physics component (typed parameters, `DomainDescriptor`, icons, demos, and closed-form tests), see [Your First Component](omp-core/FIRST_COMPONENT.md);
 for the user manual, see [omp/README.md](omp/README.md).
 
 ## Quick developer workflow
@@ -26,7 +27,7 @@ python3 scripts/dev.py baseline save before --affected
 python3 scripts/dev.py baseline diff before --md --fail-on-regression
 ```
 
-To scaffold a new validation test, example demo, or component checklist:
+To scaffold a new validation test, example demo, or component checklist (see [omp-core/FIRST_COMPONENT.md](omp-core/FIRST_COMPONENT.md) for the full step-by-step tutorial):
 
 ```bash
 python3 scripts/dev.py new test thermal my_check
@@ -97,5 +98,29 @@ cargo test --release -p omp --test <module> -- <test_name>
 ```
 
 For example `--test thermal` or `--test circuit`. Add a test for a new component, solver change or fix, with a
-tolerance that the numerics justify. Unit tests inside the library run with
-`cargo test --release -p omp --lib -- <filter>`.
+tolerance that the numerics justify. Solver unit tests inside the core library run with
+`cargo test --release -p omp-core --lib` (append `-- <filter>` to narrow to one test).
+
+## Extending OpenMultiPhysics without a fork
+
+Before forking OpenMultiPhysics or modifying `omp-core` sources, check whether one of the built-in extension
+mechanisms fits your workflow. Every mechanism below works against an unmodified release or upstream crate:
+
+| Goal | Mechanism | Where it lives | Trade-offs & limits |
+|---|---|---|---|
+| Sweep inputs, compare design variants, or drive studies from scripts | **Parameters & cases** (`CaseParam`, `ChoiceCaseParam`, `"[name]"` expressions) | `omp-core/src/model.rs`, GUI Case Setup, `pyomp`, `omp-cli` | Zero code; covers numeric and dropdown-choice variations across any study without touching topology. |
+| Package a reusable multi-component subsystem with clean boundary ports | **Subassemblies** (`.ompsub.json`, `kind = "subassembly"`) | `omp-core/src/subassembly.rs` | Hierarchical nesting up to depth 16, promoted ports across any domain, exposed parameters; flattened before solve so solvers see zero overhead. |
+| Inject custom control laws, material properties, pipe correlations (`f`, `h`), 2D PDE sources, or KPIs | **WebAssembly `usercode`** (`wasmi` sandbox; `.wasm` / `.wat`) | `omp-core/src/usercode/`, SDK in `omp-core/src/usercode/sdk/README.md` | Deterministic, portable, fuel- and memory-bounded (no filesystem/network access). Native shared libraries (`.so`/`.dylib`/`.dll`) use the same ABI but require `OMP_ALLOW_NATIVE_USERCODE=1` and run unsandboxed. |
+| Co-simulate a black-box plant or controller exported from another tool | **FMU import** (FMI 2.0 / 3.0 Co-Simulation via `ctl_fmu`, or Model Exchange via `ChExternalFmu`) | `omp-core/src/fmu_import.rs` | Pure-Rust Co-Simulation loader (`libloading`); fixed zero-order-hold stepping at the signal-graph sample step `dt`. |
+| Distribute versioned subassemblies, devices, materials, assemblies, or models | **Packages (`pkg`)** (`omp-pkg.json` manifest + SHA-256 verification) | `omp-core/src/pkg/` | Immutable semantic versions resolved from local folders, Git repositories, or OCI registries into `<config>/pkg/installed/`. |
+| Add custom V&V check sets, streaming transports, or GPU solver backends from a separate Rust crate | **Runtime registration hooks** (process-wide Rust API in `omp-core`) | `omp-core/src/attest/checks.rs`, `omp-core/src/stream/endpoint.rs`, `omp-core/src/pde/gpu/mod.rs`, `omp-core/src/sph/gpu.rs` | Requires a small Rust wrapper binary that depends on `omp-core` (and/or `omp`) and registers hooks at startup; built-in check sets and URL schemes cannot be overwritten. |
+
+### Runtime registration hooks in `omp-core`
+
+An external Rust crate can depend on `omp-core` (or `omp`) and register additional capabilities at process startup without patching `omp-core`:
+
+* **`omp_core::domain_registry::register_domain(desc)`** (`omp-core/src/domain_registry.rs`): registers an out-of-tree `DomainDescriptor` (component definitions, validator, per-attribute help, channel notes, and optional schema migration hook) through the exact same path as built-in domains; see [omp-core/FIRST_COMPONENT.md](omp-core/FIRST_COMPONENT.md#option-b--out-of-tree-domain-external-rust-crate-zero-fork). Built-in domain IDs cannot be overwritten.
+* **`omp_core::attest::checks::register_check_set(id, standard, title, run)`** (`omp-core/src/attest/checks.rs`): registers an additional V&V evidence-pack check set visible to `omp-cli attest list`, `omp-cli attest run --check <id>`, the `all` set, and the MCP `attest_model` tool. Re-registering a custom `id` replaces it; built-in check set ids are rejected.
+* **`omp_core::stream::endpoint::register_scheme(prefixes, connect)`** (`omp-core/src/stream/endpoint.rs`): registers a custom `Transport` constructor for additional `omp-stream --endpoint` URL prefixes (for example `"mybus://"`). Consulted after built-in schemes (`ws-listen://`, `ws://`, `mqtt://`, `zenoh://`).
+* **`omp_core::pde::gpu::register_backend(backend)`** (`omp-core/src/pde/gpu/mod.rs`): registers a `GpuBackend` (`status`, `try_solve_f64`) for GPU-accelerated sparse CSR/Krylov PDE solves (used by `omp-render::pde_gpu`).
+* **`omp_core::sph::gpu::register_backend(backend)`** (`omp-core/src/sph/gpu.rs`): registers a `SphGpuBackend` (`available`, `device_name`, `solve_density`, `solve_divergence`) for GPU-accelerated DFSPH fluid solves (used by `omp-render::sph_gpu`).

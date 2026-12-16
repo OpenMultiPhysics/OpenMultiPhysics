@@ -53,7 +53,7 @@ Enumerates compute devices across all available runtimes without allocating latt
 ...
 @@OMP END
 ```
-* **Device ordering & multi-runtime deduplication:** NVIDIA devices discovered under `cuda` appear first with `runtime=cuda` (default choice for `-1` when CUDA is available), followed by `wgpu` adapters (`metal`, `vulkan`, `dx12`, software `cpu` such as lavapipe/WARP). Compute units report `0` when a backend exposes no SM/CU count. On Linux/Windows NVIDIA systems, the same physical GPU is listed once under `runtime=cuda` (`is_gpu=1`) and once under `runtime=wgpu` (`is_gpu=1`) so explicit `device=<id>` or runtime-agreement runs can target either backend; host auto-schedulers (`omp/src/run.rs` `cfd_devices` when `OMP_CFD_DEVICES` is unset) deduplicate physical GPUs across runtimes (preferring `runtime=cuda` over `runtime=wgpu` whenever `cuda` devices exist) rather than treating one physical GPU as two independent devices.
+* **Device ordering & multi-runtime deduplication:** NVIDIA devices discovered under `cuda` appear first with `runtime=cuda` (default choice for `-1` when CUDA is available), followed by `wgpu` adapters (`metal`, `vulkan`, `dx12`, software `cpu` such as lavapipe/WARP). Compute units report `0` when a backend exposes no SM/CU count. On Linux/Windows NVIDIA systems, the same physical GPU is listed once under `runtime=cuda` (`is_gpu=1`) and once under `runtime=wgpu` (`is_gpu=1`) so explicit `device=<id>` or runtime-agreement runs can target either backend; host auto-schedulers (`omp-core/src/run.rs` `cfd_devices` when `OMP_CFD_DEVICES` is unset) deduplicate physical GPUs across runtimes (preferring `runtime=cuda` over `runtime=wgpu` whenever `cuda` devices exist) rather than treating one physical GPU as two independent devices.
 
 ---
 
@@ -222,7 +222,7 @@ Advances the lattice by `n` LBM time steps (re-voxelizing moving objects every `
 * **`PART`** (emitted per active `PSEED` set):
   - `n_out`: number of active particles emitted after applying `stride` (`0` if empty or all exited).
   - `bytes`: `n_out * 6 * 4`. When `bytes > 0`, immediately followed by `n_out × 6` little-endian `float32`: `(x, y, z, vx, vy, vz)` per emitted particle in global cell coordinates and lattice velocity units.
-  - `PART` binary payloads are routed by `omp/src/cfd/helper.rs` into a dedicated `Reply` field (`Reply.part`, mirroring `IBMF` $\to$ `Reply.ibm`) so `PART` payloads do not displace `FIELD` or `VOLUME`.
+  - `PART` binary payloads are routed by `omp-core/src/cfd/helper.rs` into a dedicated `Reply` field (`Reply.part`, mirroring `IBMF` $\to$ `Reply.ibm`) so `PART` payloads do not displace `FIELD` or `VOLUME`.
 * **`FIELD` and `VOLUME` payloads when `fs=1`:**
   - The 6 standard flow planes/volumes (`u_a, u_b, u_n, rho, T, solid` for `FIELD`; `u_x, u_y, u_z, rho, T, solid` for `VOLUME`) are followed immediately by **1 additional plane/volume `phi`** (`w × h` or `w × h × d` `float32`): box-filtered mean liquid fill fraction $\varphi \in [0, 1]$ over non-solid cells of the block (`0.0` in blocks that are all solid).
   - With `SCALARS` (`fs=0`), species planes follow `solid` directly.

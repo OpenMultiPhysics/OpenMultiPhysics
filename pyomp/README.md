@@ -36,7 +36,7 @@ no change in `pyomp`. Arguments and results are exactly those the tools document
 
 ### `step(u) -> y` and Rayon-parallel `VecEnv`
 
-`Stepper` is `omp::cosim::CoSim`: the assembly and the live controls of the interactive real-time mode (`omp/src/realtime.rs`)
+`Stepper` is `omp::cosim::CoSim`: the assembly and the live controls of the interactive real-time mode (`omp-core/src/realtime/mod.rs`)
 without a clock or a thread. Inputs are the live controls of the model (heat sources, voltage / current sources, drive
 references, motors, valves, PID set-points, ...), named `"Component | label"`; outputs are result channels, named
 `"Component | channel"`. A set input is held until set again, an input never set keeps the function of time of the model.
@@ -79,7 +79,7 @@ the consumer releases the capsule.
 
 `examples/parameter_sweep_pandas.py` sweeps a case parameter and writes `X = [g]`, `Y = temperature histories` to a
 NumPy file. For fields (VTKHDF / ParaView) or the complete model with results use the `.ompr` / `.vtkhdf` suffix, written by the
-native compressed HDF5 writer (`omp/src/hdf5.rs`).
+native compressed HDF5 writer (`omp-core/src/io/hdf5.rs`).
 
 ### FMI
 

@@ -2,7 +2,7 @@
 
 [Root README](../README.md) · [User Manual](../omp/README.md) · [Bibliography](../BIBLIOGRAPHY.md) · [Helper Protocol](PROTOCOL.md)
 
-`omp-vbd` is OpenMultiPhysics's standalone cross-vendor GPU/CPU Unified Vertex Block Descent (VBD / AVBD) deformable-body solver (`vbd/`), dual-licensed `MIT OR Apache-2.0`. It executes atomic-free graph-colored primal $3 \times 3$ Newton–Raphson sweeps on GPUs via **CubeCL `0.11.4`** (`wgpu` Metal / Vulkan / DX12 and `cuda`), with an in-process multi-core **Rayon CPU** fallback. Models instantiate deformable cloth sheets, soft hyperelastic tetrahedral blocks, and elastic cables/rods via `vbd_body` (`omp/src/vbd/`) with two-way Project Chrono rigid-body contact and friction coupling. All quantities use SI units (`m`, `kg`, `s`, `Pa`, `N`, `N·m`, `J`).
+`omp-vbd` is OpenMultiPhysics's standalone cross-vendor GPU/CPU Unified Vertex Block Descent (VBD / AVBD) deformable-body solver (`vbd/`), dual-licensed `MIT OR Apache-2.0`. It executes atomic-free graph-colored primal $3 \times 3$ Newton–Raphson sweeps on GPUs via **CubeCL `0.11.4`** (`wgpu` Metal / Vulkan / DX12 and `cuda`), with an in-process multi-core **Rayon CPU** fallback. Models instantiate deformable cloth sheets, soft hyperelastic tetrahedral blocks, and elastic cables/rods via `vbd_body` (`omp-core/src/vbd/`) with two-way Project Chrono rigid-body contact and friction coupling. All quantities use SI units (`m`, `kg`, `s`, `Pa`, `N`, `N·m`, `J`).
 
 ---
 

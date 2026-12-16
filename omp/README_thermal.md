@@ -2,13 +2,13 @@
 
 # Heat Transfer, Radiation, Electronics Cooling, Battery Safety, AM & Bioheat
 
-OpenMultiPhysics combines a pure-Rust implicit lumped thermal network (`th_*`, `omp/src/thermal_net.rs`) coupled to circuits, Chrono thermal/thermo-elastic FE parts, and ROMs with specialized solvers for surface-to-surface radiosity (`omp/src/radiation.rs`), JEDEC/DELPHI electronics packaging and AI data-center cooling (`omp/src/delphi_dc.rs`, `omp/src/apps/datacenter.rs`), EV battery thermal runaway propagation (`omp/src/apps/battery_safety.rs`), additive manufacturing (`omp/src/am/`), and biomedical heat transfer (`omp/src/biomed/`).
+OpenMultiPhysics combines a pure-Rust implicit lumped thermal network (`th_*`, `omp-core/src/thermal/net.rs`) coupled to circuits, Chrono thermal/thermo-elastic FE parts, and ROMs with specialized solvers for surface-to-surface radiosity (`omp-core/src/thermal/radiation.rs`), JEDEC/DELPHI electronics packaging and AI data-center cooling (`omp-core/src/thermal/delphi_dc.rs`, `omp-core/src/apps/datacenter.rs`), EV battery thermal runaway propagation (`omp-core/src/apps/battery_safety.rs`), additive manufacturing (`omp-core/src/am/`), and biomedical heat transfer (`omp-core/src/biomed/`).
 
 ---
 
 ## Lumped thermal network (`th_*`)
 
-Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.rs`) model heat dissipation without finite elements and couple electrical circuits to thermal FE parts:
+Components of kind `th_*` (library folder *Heat transfer*, `omp-core/src/thermal/net.rs`) model heat dissipation without finite elements and couple electrical circuits to thermal FE parts:
 
 * **Core network components**: Thermal Mass ($C$, or $m c_p$), Fixed Temperature $T(t)$, Heat Flow Source $P(t)$, Conduction ($R$, $G$, or $k A / L$ between interfaces `a` and `b`), Convection ($h A$ to the node on `fluid`, or to $T_f(t)$ when open), and Radiation ($\varepsilon F \sigma A (T^4 - T_{\text{env}}^4)$ to the node on `env`, or to $T_{\text{env}}(t)$). Heat interfaces (orange) wired together form a node; temperatures are in kelvin.
 * **Coolant loops & shaft-driven pumps**:
@@ -41,13 +41,13 @@ Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.
 
 ## Thermal schematic result view
 
-* **♨ Thermal** (`app/thermal_view.rs`, data in `omp/src/thermviz.rs`): overlays the heat network and coolant loops on the model map. Thermal masses, lines, and pipes are colored by temperature on one shared run scale; Coolant Flow components draw pipes (pumps show a spinning impeller) with flow-rate dots; conduction, convection, and radiation paths draw orange heat-flow arrows (width $\propto \sqrt{|Q|}$); heat sources and electrical heat pins glow with dissipation; open convection/radiation pins show ambient temperature. The lower panel plots the coolant-ring temperature profile (current frame, start, peak) and key quantities of the selected component. Opens by default for models with a coolant ring, or via `OMP_RESULTS_TAB=thermal`.
+* **♨ Thermal** (`app/thermal_view.rs`, data in `omp-core/src/thermviz.rs`): overlays the heat network and coolant loops on the model map. Thermal masses, lines, and pipes are colored by temperature on one shared run scale; Coolant Flow components draw pipes (pumps show a spinning impeller) with flow-rate dots; conduction, convection, and radiation paths draw orange heat-flow arrows (width $\propto \sqrt{|Q|}$); heat sources and electrical heat pins glow with dissipation; open convection/radiation pins show ambient temperature. The lower panel plots the coolant-ring temperature profile (current frame, start, peak) and key quantities of the selected component. Opens by default for models with a coolant ring, or via `OMP_RESULTS_TAB=thermal`.
 
 ---
 
-## Surface-to-surface enclosure radiation (`th_s2s_enclosure`, `omp/src/radiation.rs`)
+## Surface-to-surface enclosure radiation (`th_s2s_enclosure`, `omp-core/src/thermal/radiation.rs`)
 
-`th_s2s_enclosure` (interfaces `s1` … `sN`, up to 16 surfaces) models gray-diffuse surface-to-surface (S2S) radiation with optional direct solar heating and shading, stamped directly into `thermal_net.rs`:
+`th_s2s_enclosure` (interfaces `s1` … `sN`, up to 16 surfaces) models gray-diffuse surface-to-surface (S2S) radiation with optional direct solar heating and shading, stamped directly into `thermal/net.rs`:
 
 * **View factors $F_{ij}$**: computed either by BVH-accelerated cosine-weighted ray casting (`Ray casting (BVH)`, Halton low-discrepancy origins, default `40000` rays/surface, $O(\log N)$ triangle traversal) with optional symmetric Sinkhorn reciprocity/summation projection ($A_i F_{ij} = A_j F_{ji}$, $\sum_j F_{ij} = 1$), or closed forms (`Analytic (plates, box)`) using Howell catalog formulas (C-11, C-41/C-14) and Hottel's crossed strings. Supported geometries (`geometry`): `Parallel plates` (2 surfaces), `Box (6 faces)` (6 inner faces), and `Polygon list` (1–16 convex planar polygons with right-hand outward radiating normals).
 * **Gray-diffuse radiosity & Oppenheim exchange areas**: with opaque emissivity $\varepsilon_i$ ($\rho_i = 1 - \varepsilon_i$), radiosity $J = (I - \rho F)^{-1}\varepsilon E_b$ yields net heat leaving surface $i$:
@@ -58,11 +58,11 @@ Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.
 
 ---
 
-## Compact IC packages (`th_delphi`) & AI data-center cooling (`delphi_dc.rs`, `apps/datacenter.rs`)
+## Compact IC packages (`th_delphi`) & AI data-center cooling (`thermal/delphi_dc.rs`, `apps/datacenter.rs`)
 
 ### JEDEC 2-Resistor & 7-port DELPHI (`th_delphi`)
 
-`th_delphi` (`omp/src/delphi_dc.rs`) expands boundary-condition-independent compact thermal models directly into standard `thermal_net.rs` nodes and conductances, preserving implicit stepping and exact discrete adjoints:
+`th_delphi` (`omp-core/src/thermal/delphi_dc.rs`) expands boundary-condition-independent compact thermal models directly into standard `thermal/net.rs` nodes and conductances, preserving implicit stepping and exact discrete adjoints:
 
 * **`2-Resistor (JEDEC)` (JEDEC JESD51-14)**: ports `junction`, `case`, `board`; junction capacitance $C_j$ and internal power $P_{\text{diss}}(t)$ satisfy $C_j dT_j/dt + (T_j - T_c)/R_{jc} + (T_j - T_b)/R_{jb} = P_{\text{diss}}(t)$.
 * **`DELPHI (Star + Shunt)` (JEDEC JEP126)**: 7 ports (`junction`, `top_inner`, `top_outer`, `bot_inner`, `bot_outer`, `sides`, `leads`) with six star resistances $R_{j,k}$ and five optional surface-to-surface shunts ($R_{ti,to}, R_{bi,bo}, R_{to,s}, R_{bo,l}, R_{s,l}$).
@@ -78,9 +78,9 @@ Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.
 
 ---
 
-## EV battery thermal runaway propagation (`omp/src/apps/battery_safety.rs`)
+## EV battery thermal runaway propagation (`omp-core/src/apps/battery_safety.rs`)
 
-`omp/src/apps/battery_safety.rs` models pack-level Li-ion thermal safety from abuse initiation through cell venting, enclosure overpressure, and cell-to-cell propagation:
+`omp-core/src/apps/battery_safety.rs` models pack-level Li-ion thermal safety from abuse initiation through cell venting, enclosure overpressure, and cell-to-cell propagation:
 
 * **Four-stage Arrhenius runaway kinetics** (Hatchard et al. 2001; Kim et al. 2007; Feng et al. 2015; built-in `KineticsParams::nmc_18650`): tracks (1) SEI decomposition ($c_{\text{sei}}$), (2) anode–electrolyte reaction with SEI film regeneration ($c_{\text{ne}}, t_{\text{sei}}$), (3) autocatalytic cathode–electrolyte decomposition ($\alpha$), and (4) electrolyte decomposition ($c_e$) coupled to cell sensible heat $m c_p dT/dt = \sum Q_{\text{chem}} + Q_{\text{isc}} + Q_{\text{ext}} - h A(T - T_{\text{amb}})$.
 * **Burst-disc venting, ejecta & enclosure overpressure**: triggers at $T_{\text{vent}}$ or $p_{\text{burst}}$ using isentropic compressible orifice flow (choked/unchoked), ejecta convective impingement and plume radiation onto adjacent cells, pack free-volume mass/energy accumulation with pressure relief vent (PRV), and thin-wall clamped-plate lid bending stress screening $\sigma_{\max} = \beta\,\Delta p_{\max}(b / t_{\text{wall}})^2$ (Timoshenko & Woinowsky-Krieger).
@@ -90,7 +90,7 @@ Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.
 
 ---
 
-## Additive manufacturing & induction heat treatment (`omp/src/am/`)
+## Additive manufacturing & induction heat treatment (`omp-core/src/am/`)
 
 * **Moving-coil induction hardening & spray-quench CHT (`induction_quench.rs`)**:
   * Smooth $C^1$ ferromagnetic-to-paramagnetic Curie permeability transition $\mu_r(T, H)$ (Bozorth 1951) with Fröhlich–Kennelly field saturation and collapse to $\mu_0$ above $T_C$.
@@ -104,7 +104,7 @@ Components of kind `th_*` (library folder *Heat transfer*, `omp/src/thermal_net.
 
 ---
 
-## Biomedical bioheat & stirred bioreactor CHT (`omp/src/biomed/`)
+## Biomedical bioheat & stirred bioreactor CHT (`omp-core/src/biomed/`)
 
 * **Pennes bioheat & CEM43 thermal dose (`bioheat.rs`)**: solves the 1D Pennes (1948) bioheat transfer equation in `Planar` ($d = 0$), `Cylindrical` ($d = 1$), or `Spherical` ($d = 2$) tissue geometries by implicit finite volumes (Crank–Nicolson or Backward Euler):
   $$\rho c \frac{\partial T}{\partial t} = \frac{1}{r^d}\frac{\partial}{\partial r}\left(k r^d \frac{\partial T}{\partial r}\right) - \omega_b \rho_b c_b (T - T_a) + Q_m + Q_{\text{ext}}(r, t),$$

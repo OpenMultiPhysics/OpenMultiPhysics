@@ -244,7 +244,7 @@ Run `omp-cli scorecard --md` on any machine to execute the built-in **19-case mu
 Desktop GUI (omp) · Headless CLI (omp-cli) · Python SDK (pyomp) · Web Portal (omp-web) · MCP Server (omp-mcp)
         │
         ▼
-Model Map & Validation · Embedded B-Rep CAD (omp-cad / solidcraft) · Multi-Domain Co-Simulation Kernel (omp/src/)
+Model Map & Validation · Embedded B-Rep CAD (omp-cad / solidcraft) · Multi-Domain Co-Simulation Kernel (omp-core/src/)
    ├── Mechanics & FEA Bridge (C++ ABI) ──► Project Chrono (Core · FEA · Modal · Multicore · Vehicle · Peridynamics · FSI-TDPF)
    ├── Cross-Vendor GPU Solvers (CubeCL) ──► omp-lbm (CFD/VOF/MHD) · omp-mpm (Continuum) · omp-vbd (Soft Bodies/Cloth)
    ├── Pure-Rust Continuum & Systems     ──► Circuit/PCB/Echem · 0D/2D/3D Magnetics/MHD/Optics · Thermal/Radiation/AM/Bioheat
@@ -278,21 +278,21 @@ Detailed physics documentation lives alongside each solver module in its subdire
 
 | Physics Domain | Documentation | Protocols &amp; Standalone Crates |
 |---|---|---|
-| **Finite Elements, Composites, Fracture, Life &amp; TopOpt** | [`omp/src/fe/README_fea.md`](omp/src/fe/README_fea.md) | Beams/shells/solids, peridynamics, RBE2/3, CLT, ASME SCL, Johnson–Cook, Nitinol, 4-mode TopOpt, `pde/` |
+| **Finite Elements, Composites, Fracture, Life &amp; TopOpt** | [`omp-core/src/fe/README_fea.md`](omp-core/src/fe/README_fea.md) | Beams/shells/solids, peridynamics, RBE2/3, CLT, ASME SCL, Johnson–Cook, Nitinol, 4-mode TopOpt, `pde/` |
 | **Multibody, Contact, Vehicles, Drivetrain, Sensors &amp; Control** | [`omp/bridge/README_mechanics.md`](omp/bridge/README_mechanics.md) | Chrono::Multicore/Vehicle, bearings, hydroelastic threads, tendons, gears, valvetrain, `hydro_body`, `ctl_*`, `sens_*` |
 | **GPU Material Point Method (MPM)** | [`mpm/README_mpm.md`](mpm/README_mpm.md) | [`mpm/PROTOCOL.md`](mpm/PROTOCOL.md) — Explicit/implicit MLS-MPM/APIC on Metal/Vulkan/DX12/CUDA |
 | **GPU Vertex Block Descent (VBD)** | [`vbd/README_vbd.md`](vbd/README_vbd.md) | [`vbd/PROTOCOL.md`](vbd/PROTOCOL.md) — Graph-colored cloth, Neo-Hookean tet solids &amp; cables |
-| **Robotics, Trajectory Optimization &amp; RL** | [`omp/src/robotics/README_robotics.md`](omp/src/robotics/README_robotics.md) | Featherstone RNEA/CRBA/ABA, IK/OSC, iLQR/collocation, URDF/MJCF, `ctl_onnx`, `pyomp.VecEnv` |
-| **Electrical, Semiconductors, Drives, PCB &amp; Electrochemistry** | [`omp/src/circuit/README_electrical.md`](omp/src/circuit/README_electrical.md) | Pure-Rust MNA, EKV/BJT/logic, FOC drives, KiCad/IPC-2581 PCB SI/PI/chiplets, P2D batteries/fuel cells/DAC |
-| **Magnetics (0D/2D/3D), MHD, STOP Optics &amp; RF** | [`omp/src/mag/README_magnetics.md`](omp/src/mag/README_magnetics.md) | Reluctance MMNA, 2D sliding-band FEM, 3D scalar &amp; $H(\mathrm{curl})$ FEM, Hartmann MHD, Zernike/MTF STOP, RF UPML |
+| **Robotics, Trajectory Optimization &amp; RL** | [`omp-core/src/robotics/README_robotics.md`](omp-core/src/robotics/README_robotics.md) | Featherstone RNEA/CRBA/ABA, IK/OSC, iLQR/collocation, URDF/MJCF, `ctl_onnx`, `pyomp.VecEnv` |
+| **Electrical, Semiconductors, Drives, PCB &amp; Electrochemistry** | [`omp-core/src/circuit/README_electrical.md`](omp-core/src/circuit/README_electrical.md) | Pure-Rust MNA, EKV/BJT/logic, FOC drives, KiCad/IPC-2581 PCB SI/PI/chiplets, P2D batteries/fuel cells/DAC |
+| **Magnetics (0D/2D/3D), MHD, STOP Optics &amp; RF** | [`omp-core/src/mag/README_magnetics.md`](omp-core/src/mag/README_magnetics.md) | Reluctance MMNA, 2D sliding-band FEM, 3D scalar &amp; $H(\mathrm{curl})$ FEM, Hartmann MHD, Zernike/MTF STOP, RF UPML |
 | **Heat Transfer, Radiation, Electronics Thermal, AM &amp; Bioheat** | [`omp/README_thermal.md`](omp/README_thermal.md) | Lumped thermal networks, S2S radiation, PCM/moist air, JEDEC DELPHI, data centers, battery runaway, LPBF/induction, bioheat |
-| **CFD (GPU LBM, SPH, 2D FVM, Droplets &amp; Flutter)** | [`omp/src/cfd/README_cfd.md`](omp/src/cfd/README_cfd.md) | [`lbm/PROTOCOL.md`](lbm/PROTOCOL.md) — Multi-GPU LBM/VOF/MHD, DFSPH/WCSPH, 2D FVM RANS/LES/boiling, flutter |
-| **Gas Dynamics, Combustion, Engines &amp; Propulsion** | [`omp/src/gas/README_gas.md`](omp/src/gas/README_gas.md) | Shock-capturing 1D/2D/3D Euler, Cantera engines, turbo/PD compressors, RDEs, gimballed rocket nozzles |
-| **Chemistry (Cantera Studies)** | [`omp/src/chem/README_chemistry.md`](omp/src/chem/README_chemistry.md) | Equilibrium, properties, transport, ignition delay, laminar flames, PSR/batch reactors, ROP &amp; sensitivity |
-| **Refrigeration, Real-Fluid EOS &amp; Heat Pumps** | [`omp/src/refrig/README_refrigeration.md`](omp/src/refrig/README_refrigeration.md) | Pure-Rust Helmholtz EOS (13 pure + 4 GERG-2008 blends), AHRI 540 maps, frosting/defrost, EN 14825 SCOP |
-| **Liquid Hydraulics &amp; Coolant Loops** | [`omp/src/hyd/README_hydraulics.md`](omp/src/hyd/README_hydraulics.md) | 18 `hyd_*` components, Newton steady flow, MOC water hammer, viscoelastic hoses, Rayleigh–Plesset cavitation |
-| **Acoustics (WBM, 1D Ducts, Vibro-Acoustics &amp; Psychoacoustics)** | [`omp/src/wbm/README_acoustics.md`](omp/src/wbm/README_acoustics.md) | [`wbm/README.md`](wbm/README.md) — Hybrid FE–WB, thermoviscous TMM, Rayleigh radiation, ISO 532-1, EPNL, KEMAR audio |
-| **Optimization, Surrogates, PINNs, Adjoints, UQ, ROM &amp; DA** | [`omp/src/opt/README_optimization.md`](omp/src/opt/README_optimization.md) | DOE, BO, CMA-ES, NSGA-II, L-BFGS-B, AD/adjoints, `MlpPinn`/GP/PCE/Co-Kriging, reliability, POD/DMD/OpInf, EnKF/UKF |
+| **CFD (GPU LBM, SPH, 2D FVM, Droplets &amp; Flutter)** | [`omp-core/src/cfd/README_cfd.md`](omp-core/src/cfd/README_cfd.md) | [`lbm/PROTOCOL.md`](lbm/PROTOCOL.md) — Multi-GPU LBM/VOF/MHD, DFSPH/WCSPH, 2D FVM RANS/LES/boiling, flutter |
+| **Gas Dynamics, Combustion, Engines &amp; Propulsion** | [`omp-core/src/gas/README_gas.md`](omp-core/src/gas/README_gas.md) | Shock-capturing 1D/2D/3D Euler, Cantera engines, turbo/PD compressors, RDEs, gimballed rocket nozzles |
+| **Chemistry (Cantera Studies)** | [`omp-core/src/chem/README_chemistry.md`](omp-core/src/chem/README_chemistry.md) | Equilibrium, properties, transport, ignition delay, laminar flames, PSR/batch reactors, ROP &amp; sensitivity |
+| **Refrigeration, Real-Fluid EOS &amp; Heat Pumps** | [`omp-core/src/refrig/README_refrigeration.md`](omp-core/src/refrig/README_refrigeration.md) | Pure-Rust Helmholtz EOS (13 pure + 4 GERG-2008 blends), AHRI 540 maps, frosting/defrost, EN 14825 SCOP |
+| **Liquid Hydraulics &amp; Coolant Loops** | [`omp-core/src/hyd/README_hydraulics.md`](omp-core/src/hyd/README_hydraulics.md) | 18 `hyd_*` components, Newton steady flow, MOC water hammer, viscoelastic hoses, Rayleigh–Plesset cavitation |
+| **Acoustics (WBM, 1D Ducts, Vibro-Acoustics &amp; Psychoacoustics)** | [`omp-core/src/wbm/README_acoustics.md`](omp-core/src/wbm/README_acoustics.md) | [`wbm/README.md`](wbm/README.md) — Hybrid FE–WB, thermoviscous TMM, Rayleigh radiation, ISO 532-1, EPNL, KEMAR audio |
+| **Optimization, Surrogates, PINNs, Adjoints, UQ, ROM &amp; DA** | [`omp-core/src/opt/README_optimization.md`](omp-core/src/opt/README_optimization.md) | DOE, BO, CMA-ES, NSGA-II, L-BFGS-B, AD/adjoints, `MlpPinn`/GP/PCE/Co-Kriging, reliability, POD/DMD/OpInf, EnKF/UKF |
 
 ---
 

@@ -2,7 +2,7 @@
 
 [Root README](../README.md) · [User Manual](../omp/README.md) · [Bibliography](../BIBLIOGRAPHY.md) · [Helper Protocol](PROTOCOL.md)
 
-`omp-mpm` is OpenMultiPhysics's pure-Rust 3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum and granular solver (`mpm/`), dual-licensed `MIT OR Apache-2.0`. It accelerates particle-to-grid (P2G), grid momentum solve, and grid-to-particle (G2P) updates across GPU vendors via **CubeCL `0.11.4`** (`wgpu` Metal / Vulkan / DX12 and `cuda`), with an automatic exact `f64` **Rayon CPU** reference fallback. Models access the engine through the `mpm_domain` component (`omp/src/mpm/`) with full two-way Project Chrono rigid-body coupling. All quantities use SI units (`m`, `kg`, `s`, `Pa`, `N`, `N·m`, `J`, `deg` where noted).
+`omp-mpm` is OpenMultiPhysics's pure-Rust 3D Moving Least Squares Material Point Method (MLS-MPM / APIC) continuum and granular solver (`mpm/`), dual-licensed `MIT OR Apache-2.0`. It accelerates particle-to-grid (P2G), grid momentum solve, and grid-to-particle (G2P) updates across GPU vendors via **CubeCL `0.11.4`** (`wgpu` Metal / Vulkan / DX12 and `cuda`), with an automatic exact `f64` **Rayon CPU** reference fallback. Models access the engine through the `mpm_domain` component (`omp-core/src/mpm/`) with full two-way Project Chrono rigid-body coupling. All quantities use SI units (`m`, `kg`, `s`, `Pa`, `N`, `N·m`, `J`, `deg` where noted).
 
 ---
 

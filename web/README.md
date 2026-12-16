@@ -1,7 +1,7 @@
 # omp-web: single-user browser front end
 
 An `egui` front end (eframe, WebGL2 through `glow`) that runs in the browser and talks to a local
-`omp-server` over its REST API (`/api/v1`; the routes are in `omp/src/cloud/portal.rs`). The model author
+`omp-server` over its REST API (`/api/v1`; the routes are in `omp/src/portal.rs`). The model author
 exposes case parameters, and the page shows only those as the inputs of an app.
 
 It is for one person. `omp-server` has a single bearer token and no accounts, roles or multi-tenant

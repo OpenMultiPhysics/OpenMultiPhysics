@@ -1,7 +1,5 @@
 //! Original WBM application example 'Rigid cylinder (exact reference)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     let mut p = super::wbm_map("cyl_rigid", super::ac_dom2(0.0), vec![super::ac_circle2("Cylinder", [0.0, 0.0], 0.5, "Rigid"), super::ac_wave([1.0, 0.0, 0.0])]);

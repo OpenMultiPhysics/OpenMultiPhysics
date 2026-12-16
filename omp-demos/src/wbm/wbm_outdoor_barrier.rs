@@ -1,7 +1,5 @@
 //! WBM application example 'Outdoor noise barrier on rigid ground' after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.4; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // 1.5 m high, 10 cm thick barrier standing on rigid ground; line source 1.5 m in front of it, 0.3 m above the ground

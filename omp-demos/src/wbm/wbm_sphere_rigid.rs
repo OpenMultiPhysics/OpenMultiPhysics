@@ -1,7 +1,5 @@
 //! Original WBM application example 'Rigid sphere (exact reference)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     let mut p = super::wbm_map("sphere_rigid", super::ac_dom3(0.0), vec![super::ac_sphere3("Sphere", [0.0; 3], 0.5, "Rigid"), super::ac_wave([1.0, 0.0, 0.0])]);

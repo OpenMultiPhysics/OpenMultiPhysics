@@ -1,7 +1,5 @@
 //! WBM application example 'Bass-reflex loudspeaker' after B. Pluymers, "Wave based modelling methods for steady-state vibro-acoustics", PhD thesis, KU Leuven, 2006, sec. 6.4; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // closed cabinet (250 x 400 mm, 12 mm walls) with a membrane in the front panel and a reflex port along the floor

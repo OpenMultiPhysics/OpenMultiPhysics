@@ -1,7 +1,5 @@
 //! Original WBM application example 'Monopole inside the FE region (exact reference)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // point source inside an empty FE region coupled to the unbounded WB model: exact field is the free-field monopole

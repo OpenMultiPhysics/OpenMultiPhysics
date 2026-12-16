@@ -17,3 +17,6 @@ emath.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 rayon.workspace = true
+
+[lints]
+workspace = true

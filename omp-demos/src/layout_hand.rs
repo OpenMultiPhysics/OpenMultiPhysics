@@ -82,7 +82,10 @@ fn engine(h: &mut Hand, n: usize, banks: usize, ecu: bool) {
     }
     // exhaust: one collector per bank
     let names: [(&str, &str, &str, &str, &str); 2] = if banks == 2 {
-        [("DownpipeL", "MufflerL", "TailPipeL", "AtmosphereL", "MicL"), ("DownpipeR", "MufflerR", "TailPipeR", "AtmosphereR", "MicR")]
+        [
+            ("DownpipeL", "MufflerL", "TailPipeL", "AtmosphereL", "MicL"),
+            ("DownpipeR", "MufflerR", "TailPipeR", "AtmosphereR", "MicR"),
+        ]
     } else {
         [("Downpipe", "Muffler", "TailPipe", "Atmosphere", "Mic"), ("", "", "", "", "")]
     };
@@ -145,34 +148,67 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
         "gas_engine_i4_ecu" => engine(&mut h, 4, 1, true),
         "gas_engine_v8_ecu" => engine(&mut h, 8, 2, true),
         "ref_fridge_r134a" => {
-            h.at("Compressor", 0.0, 170.0).at("Condenser", 250.0, 0.0).at("CapillaryTube", 500.0, 170.0).at("Evaporator", 250.0, 340.0);
+            h.at("Compressor", 0.0, 170.0).at("Condenser", 250.0, 0.0).at("CapillaryTube", 500.0, 170.0).at(
+                "Evaporator",
+                250.0,
+                340.0,
+            );
             h.at("Kitchen", 820.0, 0.0).at("CabinetWalls", 820.0, 170.0).at("CabinetAir", 820.0, 340.0);
             h.at("FoodToAir", 1040.0, 340.0).at("Food", 1260.0, 340.0).at("DoorOpenings", 820.0, 510.0);
             h.size("CabinetWalls", 76.0, 60.0);
         }
         "ref_co2_heat_pump" => {
-            h.at("Compressor", 0.0, 190.0).at("GasCooler", 260.0, 0.0).at("InternalHX", 520.0, 0.0).at("HighPressureValve", 780.0, 0.0);
+            h.at("Compressor", 0.0, 190.0).at("GasCooler", 260.0, 0.0).at("InternalHX", 520.0, 0.0).at(
+                "HighPressureValve",
+                780.0,
+                0.0,
+            );
             h.at("Evaporator", 780.0, 270.0).at("Accumulator", 520.0, 270.0);
         }
         "ref_cascade_freezer" => {
-            h.at("CO2Compressor", 0.0, 200.0).at("CO2Condenser", 250.0, 0.0).at("CO2Receiver", 500.0, 0.0).at("CO2Valve", 500.0, 200.0).at("StoreCoil", 250.0, 400.0);
+            h.at("CO2Compressor", 0.0, 200.0)
+                .at("CO2Condenser", 250.0, 0.0)
+                .at("CO2Receiver", 500.0, 0.0)
+                .at("CO2Valve", 500.0, 200.0)
+                .at("StoreCoil", 250.0, 400.0);
             h.at("CascadeWall", 500.0, -200.0);
-            h.at("CascadeEvaporator", 760.0, 0.0).at("R134aCompressor", 1000.0, 0.0).at("AirCondenser", 1240.0, 0.0).at("R134aReceiver", 1240.0, 200.0).at("R134aValve", 1000.0, 200.0);
+            h.at("CascadeEvaporator", 760.0, 0.0)
+                .at("R134aCompressor", 1000.0, 0.0)
+                .at("AirCondenser", 1240.0, 0.0)
+                .at("R134aReceiver", 1240.0, 200.0)
+                .at("R134aValve", 1000.0, 200.0);
             h.at("ColdStore", 500.0, 400.0).at("StoreWalls", 740.0, 400.0).at("Outdoor", 980.0, 400.0);
         }
         "ref_ecompressor_ac" => {
             h.at("Supply48V", 0.0, 0.0).at("MotorCurrent", 200.0, 0.0).at("Motor", 400.0, 0.0).at("GND", 200.0, 170.0);
             h.at("CompressorShaft", 620.0, 0.0).at("Compressor", 840.0, 190.0);
-            h.at("Condenser", 1090.0, 0.0).at("ReceiverDrier", 1340.0, 0.0).at("TXV", 1590.0, 190.0).at("Evaporator", 1215.0, 380.0);
-            h.at("Cabin", 1215.0, 570.0).at("SolarLoad", 970.0, 570.0).at("BodyShell", 1460.0, 570.0).at("Ambient", 1700.0, 570.0);
+            h.at("Condenser", 1090.0, 0.0).at("ReceiverDrier", 1340.0, 0.0).at("TXV", 1590.0, 190.0).at(
+                "Evaporator",
+                1215.0,
+                380.0,
+            );
+            h.at("Cabin", 1215.0, 570.0)
+                .at("SolarLoad", 970.0, 570.0)
+                .at("BodyShell", 1460.0, 570.0)
+                .at("Ambient", 1700.0, 570.0);
         }
         "el_bridge_dc" => {
-            h.at("V10", 0.0, 170.0).at("R1", 250.0, 0.0).at("R2", 500.0, 0.0).at("R3", 250.0, 170.0).at("Rx", 500.0, 170.0).at("Rd", 250.0, 340.0).at("D1", 500.0, 340.0);
+            h.at("V10", 0.0, 170.0)
+                .at("R1", 250.0, 0.0)
+                .at("R2", 500.0, 0.0)
+                .at("R3", 250.0, 170.0)
+                .at("Rx", 500.0, 170.0)
+                .at("Rd", 250.0, 340.0)
+                .at("D1", 500.0, 340.0);
             h.at("Bridge", 375.0, 85.0).at("Vdiode", 620.0, 255.0).at("GND", 740.0, 170.0);
             h.via("V10", "GND", &[(0.0, 450.0), (740.0, 450.0)]);
         }
         "el_sallen_key_ac" => {
-            h.at("Vin", 0.0, 200.0).at("R1", 230.0, 200.0).at("R2", 470.0, 200.0).at("OpAmp", 760.0, 200.0).at("Vout", 1000.0, 200.0);
+            h.at("Vin", 0.0, 200.0)
+                .at("R1", 230.0, 200.0)
+                .at("R2", 470.0, 200.0)
+                .at("OpAmp", 760.0, 200.0)
+                .at("Vout", 1000.0, 200.0);
             h.at("C1", 500.0, 30.0).at("C2", 620.0, 390.0).at("GND", 480.0, 560.0);
         }
         "el_ev_charger" | "el_ev_charger_step" => {
@@ -202,7 +238,10 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("HB2", 1330.0, 300.0).size("HB2", 110.0, 88.0);
             h.at("DAB_Ctrl", 1030.0, 50.0).size("DAB_Ctrl", 110.0, 64.0);
             h.at("Cout", 1540.0, 300.0).at("Vout", 1540.0, 130.0).at("GND_out", 1540.0, 480.0);
-            h.at("Iout", 1740.0, 300.0).at("Rbat", 1940.0, 300.0).at("Load", 1940.0, 300.0).at("Battery", 2140.0, 300.0);
+            h.at("Iout", 1740.0, 300.0)
+                .at("Rbat", 1940.0, 300.0)
+                .at("Load", 1940.0, 300.0)
+                .at("Battery", 2140.0, 300.0);
         }
         "opt_ev_charger_dab" => {
             for (k, ph) in ["A", "B", "C"].iter().enumerate() {
@@ -227,18 +266,33 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
         }
         "cfd_drone" => {
             let y = |k: usize| 230.0 * k as f32;
-            h.at("Battery", 0.0, 330.0).at("Battery Ri", 170.0, 330.0).at("Battery current", 340.0, 330.0).at("GND", 300.0, 1120.0);
+            h.at("Battery", 0.0, 330.0)
+                .at("Battery Ri", 170.0, 330.0)
+                .at("Battery current", 340.0, 330.0)
+                .at("GND", 300.0, 1120.0);
             h.via("Battery", "GND", &[(0.0, 1120.0)]);
             for k in 1..=4usize {
                 let yk = y(k - 1);
-                h.at(&format!("ESC {k}"), 560.0, yk).at(&format!("FOC {k}"), 700.0, yk - 108.0).at(&format!("Motor {k}"), 860.0, yk);
-                h.at(&format!("Rotor {k}"), 1090.0, yk).at(&format!("Prop {k}"), 1320.0, yk).at(&format!("Motor {k} housing"), 1090.0, yk + 112.0);
+                h.at(&format!("ESC {k}"), 560.0, yk).at(&format!("FOC {k}"), 700.0, yk - 108.0).at(
+                    &format!("Motor {k}"),
+                    860.0,
+                    yk,
+                );
+                h.at(&format!("Rotor {k}"), 1090.0, yk).at(&format!("Prop {k}"), 1320.0, yk).at(
+                    &format!("Motor {k} housing"),
+                    1090.0,
+                    yk + 112.0,
+                );
                 h.via(&format!("ESC {k}"), "GND", &[(490.0 - 8.0 * k as f32, yk), (490.0 - 8.0 * k as f32, 1120.0)]);
                 h.via(&format!("Motor {k}"), "Airframe", &[(860.0, yk - 64.0)]);
             }
             h.at("Airframe", 1520.0, 345.0).size("Airframe", 70.0, 940.0);
             h.at("Air", 1520.0, -420.0).at("Airframe flow", 1520.0, -255.0);
-            h.at("Height", 1740.0, 600.0).at("Guide rail", 1520.0, 1120.0).at("Ground", 1520.0, 1270.0).at("Launch pad", 1740.0, 900.0);
+            h.at("Height", 1740.0, 600.0).at("Guide rail", 1520.0, 1120.0).at("Ground", 1520.0, 1270.0).at(
+                "Launch pad",
+                1740.0,
+                900.0,
+            );
         }
         "rocket_nozzle_gimbal_3d" => {
             // mechanics on top: ground on the left, the gimbal and its two actuators in a column (B to ground on the left, A to the
@@ -600,7 +654,10 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
         "robot_delta" => {
             h.size("Base", 140.0, 560.0).at("Base", 0.0, 230.0);
             h.size("Platform", 140.0, 560.0).at("Platform", 960.0, 230.0);
-            h.size("Grip", 56.0, 40.0).at("Grip", 1130.0, 230.0).size("Payload", 80.0, 60.0).at("Payload", 1260.0, 230.0);
+            h.size("Grip", 56.0, 40.0)
+                .at("Grip", 1130.0, 230.0)
+                .size("Payload", 80.0, 60.0)
+                .at("Payload", 1260.0, 230.0);
             for k in 0..3usize {
                 let y = 230.0 * k as f32;
                 let n = k + 1;

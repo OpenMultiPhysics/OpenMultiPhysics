@@ -107,13 +107,7 @@ pub enum Stat {
     /// ratio of the central finite difference across cases `(lo, hi)` to a derivative channel/metric in `self.case`:
     /// `((inner(hi, comp, obj_channel) - inner(lo, comp, obj_channel)) / delta) / inner(self.case, comp, channel)`
     /// (equals `1.0` when an adjoint or analytic sensitivity matches central finite differences)
-    CaseFdOverDeriv {
-        lo: usize,
-        hi: usize,
-        delta: f64,
-        obj_channel: &'static str,
-        inner: &'static Stat,
-    },
+    CaseFdOverDeriv { lo: usize, hi: usize, delta: f64, obj_channel: &'static str, inner: &'static Stat },
 }
 
 /// Tolerance of a comparison.
@@ -160,7 +154,6 @@ pub struct Expected {
 }
 
 /// Entry that needs nothing optional (the usual one).
-#[allow(clippy::too_many_arguments)]
 pub const fn ex(
     id: &'static str,
     case: usize,
@@ -175,7 +168,6 @@ pub const fn ex(
 }
 
 /// Entry that needs an optional part or a long run.
-#[allow(clippy::too_many_arguments)]
 pub const fn ex_need(
     need: Need,
     id: &'static str,
@@ -191,7 +183,6 @@ pub const fn ex_need(
 }
 
 /// Entry on an x-y curve (`comp`, curve `name`): `Stat::At(x)`, `Stat::CrossUp(y)`, `Stat::Max`, ... run over x.
-#[allow(clippy::too_many_arguments)]
 pub const fn ex_curve(
     id: &'static str,
     case: usize,
@@ -206,7 +197,6 @@ pub const fn ex_curve(
 }
 
 /// Entry on an x-y curve (`comp`, curve `name`) that needs an optional part or a long run.
-#[allow(clippy::too_many_arguments)]
 pub const fn ex_curve_need(
     need: Need,
     id: &'static str,
@@ -222,7 +212,6 @@ pub const fn ex_curve_need(
 }
 
 /// Entry on a frequency spectrum (`comp`, spectrum `name`): `Stat::At(f)`, `Stat::Max`, ... run over the frequency.
-#[allow(clippy::too_many_arguments)]
 pub const fn ex_spec(
     id: &'static str,
     case: usize,
@@ -237,7 +226,6 @@ pub const fn ex_spec(
 }
 
 /// Entry on a frequency spectrum (`comp`, spectrum `name`) that needs an optional part or a long run.
-#[allow(clippy::too_many_arguments)]
 pub const fn ex_spec_need(
     need: Need,
     id: &'static str,
@@ -295,7 +283,12 @@ impl Tol {
     }
 }
 
-fn lookup_series<'a>(r: &'a CaseResult, series: Series, comp: &str, channel: &str) -> Result<(&'a [f64], &'a [f64]), String> {
+fn lookup_series<'a>(
+    r: &'a CaseResult,
+    series: Series,
+    comp: &str,
+    channel: &str,
+) -> Result<(&'a [f64], &'a [f64]), String> {
     match series {
         Series::Spectrum => {
             let sp = r.spectra.iter().find(|c| c.comp == comp && c.name == channel).ok_or_else(|| {
@@ -326,14 +319,10 @@ fn lookup_series<'a>(r: &'a CaseResult, series: Series, comp: &str, channel: &st
 }
 
 fn lookup_metric(r: &CaseResult, comp: &str, channel: &str) -> Result<f64, String> {
-    r.metrics
-        .iter()
-        .find(|m| m.0 == comp && m.1 == channel)
-        .map(|m| m.2)
-        .ok_or_else(|| {
-            let names: Vec<String> = r.metrics.iter().filter(|m| m.0 == comp).map(|m| m.1.clone()).collect();
-            format!("metric {comp}:{channel} missing (metrics of {comp}: {names:?})")
-        })
+    r.metrics.iter().find(|m| m.0 == comp && m.1 == channel).map(|m| m.2).ok_or_else(|| {
+        let names: Vec<String> = r.metrics.iter().filter(|m| m.0 == comp).map(|m| m.1.clone()).collect();
+        format!("metric {comp}:{channel} missing (metrics of {comp}: {names:?})")
+    })
 }
 
 fn collect_stat_cases(stat: Stat, out: &mut Vec<usize>) {
@@ -433,7 +422,11 @@ impl Expected {
     pub fn evaluate(&self, r: &CaseResult) -> Result<f64, String> {
         match self.stat {
             Stat::ModeFreq(k) => {
-                return r.modes.get(k).map(|m| m.freq).ok_or_else(|| format!("mode {k} missing ({} modes)", r.modes.len()));
+                return r
+                    .modes
+                    .get(k)
+                    .map(|m| m.freq)
+                    .ok_or_else(|| format!("mode {k} missing ({} modes)", r.modes.len()));
             }
             Stat::SumChannels(list, inner) => {
                 if list.is_empty() {
@@ -485,13 +478,24 @@ impl Stat {
         }
         let (t, y) = (&t[..n], &y[..n]);
         let window = |t0: f64, t1: f64| -> Result<(Vec<f64>, Vec<f64>), String> {
-            let idx: Vec<usize> = (0..n).filter(|&i| t[i] >= t0 - 1e-12 * t[n - 1].abs().max(1.0) && t[i] <= t1 + 1e-12 * t[n - 1].abs().max(1.0)).collect();
+            let idx: Vec<usize> = (0..n)
+                .filter(|&i| {
+                    t[i] >= t0 - 1e-12 * t[n - 1].abs().max(1.0) && t[i] <= t1 + 1e-12 * t[n - 1].abs().max(1.0)
+                })
+                .collect();
             if idx.len() < 2 {
-                return Err(format!("window [{t0}, {t1}] holds {} samples (run covers [{}, {}])", idx.len(), t[0], t[n - 1]));
+                return Err(format!(
+                    "window [{t0}, {t1}] holds {} samples (run covers [{}, {}])",
+                    idx.len(),
+                    t[0],
+                    t[n - 1]
+                ));
             }
             Ok((idx.iter().map(|&i| t[i]).collect(), idx.iter().map(|&i| y[i]).collect()))
         };
-        let trapz = |tw: &[f64], yw: &[f64]| -> f64 { tw.windows(2).zip(yw.windows(2)).map(|(a, b)| 0.5 * (b[0] + b[1]) * (a[1] - a[0])).sum::<f64>() };
+        let trapz = |tw: &[f64], yw: &[f64]| -> f64 {
+            tw.windows(2).zip(yw.windows(2)).map(|(a, b)| 0.5 * (b[0] + b[1]) * (a[1] - a[0])).sum::<f64>()
+        };
         Ok(match self {
             Stat::Final => y[n - 1],
             Stat::Max => y.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
@@ -553,10 +557,16 @@ impl Stat {
             }
             Stat::CrossUp(level) | Stat::CrossDown(level) => {
                 let up = matches!(self, Stat::CrossUp(_));
-                let hit = (0..n - 1).find(|&i| if up { y[i] < level && y[i + 1] >= level } else { y[i] > level && y[i + 1] <= level });
+                let hit = (0..n - 1)
+                    .find(|&i| if up { y[i] < level && y[i + 1] >= level } else { y[i] > level && y[i + 1] <= level });
                 match hit {
                     Some(i) => t[i] + (t[i + 1] - t[i]) * (level - y[i]) / (y[i + 1] - y[i]),
-                    None => return Err(format!("channel never crosses {level} {}", if up { "upward" } else { "downward" })),
+                    None => {
+                        return Err(format!(
+                            "channel never crosses {level} {}",
+                            if up { "upward" } else { "downward" }
+                        ));
+                    }
                 }
             }
             Stat::Metric

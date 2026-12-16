@@ -1,7 +1,5 @@
 //! WBM application example 'Diffraction through a slit in a baffle' after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.3; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // thin rigid baffle y = 0 with a 0.6 m wide slit; the wave arrives from above at 20 degrees off the normal

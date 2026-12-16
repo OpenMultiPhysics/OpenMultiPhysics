@@ -1,7 +1,5 @@
 //! WBM application example '2D car-like cavity' after B. Pluymers, "Wave based modelling methods for steady-state vibro-acoustics", PhD thesis, KU Leuven, 2006, sec. 4.3; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // vertices: bottom-left, bottom-right, rear window top, roof right, roof left, windscreen bottom

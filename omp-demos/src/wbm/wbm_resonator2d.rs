@@ -1,7 +1,5 @@
 //! Original WBM application example 'Helmholtz resonator scatterer', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // C-shaped shell (opening on the left side, facing -x): outer 0.5 m x 0.4 m, wall 4 cm, neck 6 cm wide

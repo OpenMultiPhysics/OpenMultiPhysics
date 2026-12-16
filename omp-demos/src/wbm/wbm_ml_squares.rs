@@ -1,7 +1,5 @@
 //! Original WBM application example 'Two square cylinders, one level each', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // two rigid squares far apart; each is a level with sectors (at most 45 degrees) up to its own truncation circle

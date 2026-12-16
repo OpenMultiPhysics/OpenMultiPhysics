@@ -2,11 +2,7 @@
 //! bolted down at its base flange and excited by the gear-mesh force at its bearing bosses, in a
 //! frequency-domain study; the Acoustics (WBM) analysis computes the radiated sound from the
 //! surface vibration of the part.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::fe::ElemShape;
-use omp_core::geom::{GeomDim, GeomEntityKind, GeomFeature, GeomOp, GeomSelector, GeometryAsset};
-use omp_core::model::{Project, StudyKind, Value};
+use crate::prelude::*;
 
 fn bx(lo: [f64; 3], hi: [f64; 3]) -> GeomFeature {
     geom_union(GeomOp::Box {

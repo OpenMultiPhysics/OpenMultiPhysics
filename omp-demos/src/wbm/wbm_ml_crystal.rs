@@ -1,7 +1,5 @@
 //! Original WBM application example 'Sonic crystal: 5×5 rigid cylinders', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // 5 x 5 array of rigid cylinders (radius 5 cm, lattice constant 15 cm); every cylinder is its own level

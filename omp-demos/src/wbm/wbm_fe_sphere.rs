@@ -1,7 +1,5 @@
 //! Original WBM application example 'Rigid sphere via FE–WB (exact reference)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // rigid sphere (radius 0.3 m) represented by the voxel faces of the FE mesh

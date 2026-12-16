@@ -1,7 +1,5 @@
 //! Original WBM application example 'Sonic crystal (3×3 rod array)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     {

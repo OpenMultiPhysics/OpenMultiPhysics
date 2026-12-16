@@ -1,7 +1,5 @@
 //! Original WBM application example 'Anechoic duct (exact reference)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     let mut p = super::wbm_map_geom(

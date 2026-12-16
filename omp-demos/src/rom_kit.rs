@@ -2,11 +2,8 @@
 //! lumped RC ladder (the full model), its row on the model map, and the operator-inference ROM trained on it for
 //! the heat interfaces of `rom_thermal` and for the `ctl_rom` signal block.
 
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{FnSpec, Project, StudyKind, Value};
-use omp_core::rom::interface::{fit_interface_rom, InterfaceData, InterfaceRomOptions};
-use omp_core::rom::io::RomFile;
+use crate::prelude::*;
+use omp_core::rom::interface::{InterfaceData, InterfaceRomOptions, fit_interface_rom};
 use omp_core::rom::linalg::{DMat, Lu};
 use omp_core::rom::{OpInfOptions, PodOptions, ReducedSystem, TimeMode};
 
@@ -27,10 +24,22 @@ pub fn full_wall_row(b: &mut B, w: &Wall, y: f32, names: (&str, &str, &str), t0:
         } else {
             g_in
         };
-        let cond = b.add("th_conduction", &format!("Conduction {}", j + 1), 260.0 + 115.0 * j as f32, y, &[("mode", ch("Thermal conductance")), ("g", n(g))]);
+        let cond = b.add(
+            "th_conduction",
+            &format!("Conduction {}", j + 1),
+            260.0 + 115.0 * j as f32,
+            y,
+            &[("mode", ch("Thermal conductance")), ("g", n(g))],
+        );
         b.con(prev, "node", cond, "a");
         if j < w.n {
-            let mass = b.add("th_mass", &format!("Slice {}", j + 1), 317.5 + 115.0 * j as f32, y + 80.0, &[("c", n(cap[j])), ("T0", n(t0))]);
+            let mass = b.add(
+                "th_mass",
+                &format!("Slice {}", j + 1),
+                317.5 + 115.0 * j as f32,
+                y + 80.0,
+                &[("c", n(cap[j])), ("T0", n(t0))],
+            );
             b.con(cond, "b", mass, "node");
             prev = mass;
         } else {
@@ -176,10 +185,20 @@ pub fn train_wall_rom(w: &Wall) -> Result<ReducedSystem, String> {
     }
     let opts = InterfaceRomOptions {
         pod: PodOptions { energy: 1.0, max_rank: 3, center: true, weights: Some(cap) },
-        opinf: OpInfOptions { mode: TimeMode::Continuous { max_step: 0.0 }, constant: true, quadratic: false, reg_linear: 0.0, reg_quadratic: 0.0 },
+        opinf: OpInfOptions {
+            mode: TimeMode::Continuous { max_step: 0.0 },
+            constant: true,
+            quadratic: false,
+            reg_linear: 0.0,
+            reg_quadratic: 0.0,
+        },
         input_names: vec!["room temperature".into(), "outdoor temperature".into()],
         input_units: vec!["K".into(), "K".into()],
-        output_names: vec!["heat flow from the room".into(), "heat flow from outdoors".into(), "mid-plane temperature".into()],
+        output_names: vec![
+            "heat flow from the room".into(),
+            "heat flow from outdoors".into(),
+            "mid-plane temperature".into(),
+        ],
         output_units: vec!["W".into(), "W".into(), "K".into()],
         ..Default::default()
     };

@@ -1,7 +1,5 @@
 //! Original WBM application example 'Two rooms coupled by a doorway', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // two rooms (3 x 3 x 2.5 m and 2.5 x 2 x 2.5 m) connected by a 0.9 x 2.1 m doorway (0.2 m deep); rigid walls except the

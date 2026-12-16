@@ -1,7 +1,5 @@
 //! WBM application example 'Hemisphere on a baffle' (exact reference solution) after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.2; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // rigid sphere (radius 0.5 m) centered on the rigid baffle z = 0: a hemisphere in the half space above it

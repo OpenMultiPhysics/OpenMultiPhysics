@@ -52,7 +52,11 @@ fn mean(v: &[[f64; 3]]) -> Option<[f64; 3]> {
         return None;
     }
     let n = v.len() as f64;
-    Some([v.iter().map(|p| p[0]).sum::<f64>() / n, v.iter().map(|p| p[1]).sum::<f64>() / n, v.iter().map(|p| p[2]).sum::<f64>() / n])
+    Some([
+        v.iter().map(|p| p[0]).sum::<f64>() / n,
+        v.iter().map(|p| p[1]).sum::<f64>() / n,
+        v.iter().map(|p| p[2]).sum::<f64>() / n,
+    ])
 }
 
 /// Center of a `GeometryAsset`'s enabled additive features (fast lightweight layout estimate).
@@ -78,12 +82,19 @@ fn asset_center(asset: &GeometryAsset, env: &BTreeMap<String, (f64, String)>) ->
                 let v: Vec<[f64; 3]> = pts.iter().filter_map(|q| eval_v3(q, env, "m").ok()).collect();
                 mean(&v)
             }
-            GeomOp::Rect { center, .. } | GeomOp::Circle { center, .. } | GeomOp::Ellipse { center, .. } | GeomOp::RegularPolygon { center, .. } => {
+            GeomOp::Rect { center, .. }
+            | GeomOp::Circle { center, .. }
+            | GeomOp::Ellipse { center, .. }
+            | GeomOp::RegularPolygon { center, .. } => {
                 let c = eval_v2(center, env, "m").ok()?;
                 Some([o[0] + c[0], o[1] + c[1], o[2]])
             }
             GeomOp::Polygon { pts } => {
-                let v: Vec<[f64; 3]> = pts.iter().filter_map(|q| eval_v2(q, env, "m").ok()).map(|q| [o[0] + q[0], o[1] + q[1], o[2]]).collect();
+                let v: Vec<[f64; 3]> = pts
+                    .iter()
+                    .filter_map(|q| eval_v2(q, env, "m").ok())
+                    .map(|q| [o[0] + q[0], o[1] + q[1], o[2]])
+                    .collect();
                 mean(&v)
             }
             GeomOp::AirfoilNaca { origin, chord, .. } => {
@@ -91,8 +102,18 @@ fn asset_center(asset: &GeometryAsset, env: &BTreeMap<String, (f64, String)>) ->
                 let ch = chord.eval_unit(env, "m").ok()?;
                 Some([o[0] + c[0] + 0.5 * ch, o[1] + c[1], o[2]])
             }
-            GeomOp::SurfaceImport { src } | GeomOp::VolumeImport { src } | GeomOp::ShellMeshImport { src } | GeomOp::PointsCsv { src } => Some(src.offset),
-            GeomOp::Sketch { .. } | GeomOp::Extrude2D { .. } | GeomOp::Revolve2D { .. } | GeomOp::Transform { .. } | GeomOp::Fillet { .. } | GeomOp::Chamfer { .. } | GeomOp::CompoundPartition { .. } | GeomOp::Unknown => None,
+            GeomOp::SurfaceImport { src }
+            | GeomOp::VolumeImport { src }
+            | GeomOp::ShellMeshImport { src }
+            | GeomOp::PointsCsv { src } => Some(src.offset),
+            GeomOp::Sketch { .. }
+            | GeomOp::Extrude2D { .. }
+            | GeomOp::Revolve2D { .. }
+            | GeomOp::Transform { .. }
+            | GeomOp::Fillet { .. }
+            | GeomOp::Chamfer { .. }
+            | GeomOp::CompoundPartition { .. }
+            | GeomOp::Unknown => None,
         })
         .collect();
     mean(&pts)
@@ -106,24 +127,42 @@ fn fe_center(part: &omp_core::fe::FePart) -> Option<[f64; 3]> {
         .iter()
         .filter(|f| f.op == omp_core::fe::BoolOp::Union)
         .filter_map(|f| match &f.shape {
-            Shape::Box { center, .. } | Shape::Sphere { center, .. } | Shape::Torus { center, .. } | Shape::Ellipsoid { center, .. } | Shape::Helix { center, .. } | Shape::Arc { center, .. } => Some(*center),
-            Shape::Cylinder { a, b, .. } | Shape::Cone { a, b, .. } | Shape::Line { a, b } => Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]),
+            Shape::Box { center, .. }
+            | Shape::Sphere { center, .. }
+            | Shape::Torus { center, .. }
+            | Shape::Ellipsoid { center, .. }
+            | Shape::Helix { center, .. }
+            | Shape::Arc { center, .. } => Some(*center),
+            Shape::Cylinder { a, b, .. } | Shape::Cone { a, b, .. } | Shape::Line { a, b } => {
+                Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0])
+            }
             Shape::Polyline { pts } => mean(pts),
-            Shape::Rect { center, .. } | Shape::Circle { center, .. } | Shape::Ellipse { center, .. } => Some([o[0] + center[0], o[1] + center[1], o[2]]),
+            Shape::Rect { center, .. } | Shape::Circle { center, .. } | Shape::Ellipse { center, .. } => {
+                Some([o[0] + center[0], o[1] + center[1], o[2]])
+            }
             Shape::Polygon { pts } => mean(&pts.iter().map(|q| [o[0] + q[0], o[1] + q[1], o[2]]).collect::<Vec<_>>()),
-            Shape::SurfaceMesh { offset, .. } | Shape::VolumeMesh { offset, .. } | Shape::ShellMesh { offset, .. } | Shape::PointsFile { offset, .. } => Some(*offset),
+            Shape::SurfaceMesh { offset, .. }
+            | Shape::VolumeMesh { offset, .. }
+            | Shape::ShellMesh { offset, .. }
+            | Shape::PointsFile { offset, .. } => Some(*offset),
         })
         .collect();
     mean(&pts)
 }
 
 /// Position of a component in the model's initial 3D state, if it has one of its own.
-fn own_position(p: &Project, env: &BTreeMap<String, (f64, String)>, c: &omp_core::model::Component) -> Option<[f64; 3]> {
+fn own_position(
+    p: &Project,
+    env: &BTreeMap<String, (f64, String)>,
+    c: &omp_core::model::Component,
+) -> Option<[f64; 3]> {
     let absolute = matches!(c.params.get("loc_mode"), Some(Value::Choice(m)) if m == "Absolute");
     let geom_ctr = || c.geom.as_ref().and_then(|gr| p.geometry(gr.asset_id)).and_then(|a| asset_center(a, env));
     match c.kind.as_str() {
         "body" | "conveyor" => vec3(c, "pos").or_else(geom_ctr).or(Some([0.0; 3])),
-        "floor" => geom_ctr().map(|q| [q[0], q[1], q[2] - 0.2]).or_else(|| Some([0.0, 0.0, num(c, "height").unwrap_or(0.0) - 0.3])),
+        "floor" => geom_ctr()
+            .map(|q| [q[0], q[1], q[2] - 0.2])
+            .or_else(|| Some([0.0, 0.0, num(c, "height").unwrap_or(0.0) - 0.3])),
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom" => vec3(c, "init_pos"),
         "granular" | "particle_cloud" => geom_ctr().or_else(|| match (vec3(c, "lo"), vec3(c, "hi")) {
             (Some(a), Some(b)) => Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]),
@@ -149,7 +188,8 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
         nbr.entry(c.b.comp).or_default().push(c.a.comp);
     }
     let env = omp_core::geom::eval::case_env(&p.cases, 0);
-    let mut pos: HashMap<u32, [f64; 3]> = p.components.iter().filter_map(|c| own_position(&p, &env, c).map(|q| (c.id, q))).collect();
+    let mut pos: HashMap<u32, [f64; 3]> =
+        p.components.iter().filter_map(|c| own_position(&p, &env, c).map(|q| (c.id, q))).collect();
     let own: HashSet<u32> = pos.keys().copied().collect();
     let grounds: HashSet<u32> = p.components.iter().filter(|c| c.kind == "ground").map(|c| c.id).collect();
     // connectors and boundary conditions sit between / at the parts they act on (ground is
@@ -159,7 +199,13 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
             if own.contains(id) || grounds.contains(id) {
                 continue;
             }
-            let v: Vec<[f64; 3]> = nbr.get(id).into_iter().flatten().filter(|n| *n != id && !grounds.contains(n)).filter_map(|n| pos.get(n).copied()).collect();
+            let v: Vec<[f64; 3]> = nbr
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|n| *n != id && !grounds.contains(n))
+                .filter_map(|n| pos.get(n).copied())
+                .collect();
             if let Some(m) = mean(&v) {
                 pos.insert(*id, m);
             }
@@ -194,7 +240,8 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
     // a model that is flat across gravity (planar mechanism lying in the horizontal plane) is
     // shown from above instead of from the front
     let up = if spread(up) < 0.25 * best && best2 > 0.25 * best { second } else { up };
-    let physical = own.len() >= 2 && pos.len() * 10 >= p.components.len() * 6 && (spread(across) > 1e-9 || spread(up) > 1e-9);
+    let physical =
+        own.len() >= 2 && pos.len() * 10 >= p.components.len() * 6 && (spread(across) > 1e-9 || spread(up) > 1e-9);
     let mut target: HashMap<u32, [f32; 2]> = HashMap::new();
     if physical {
         let proj: HashMap<u32, [f64; 2]> = pos.iter().map(|(id, q)| (*id, [dot(*q, across), dot(*q, up)])).collect();
@@ -210,13 +257,24 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
         };
         let mut nn: Vec<f64> = uniq
             .iter()
-            .map(|a| uniq.iter().filter(|b| *b != a).map(|b| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min))
+            .map(|a| {
+                uniq.iter()
+                    .filter(|b| *b != a)
+                    .map(|b| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt())
+                    .fold(f64::INFINITY, f64::min)
+            })
             .filter(|d| d.is_finite() && *d > 0.0)
             .collect();
         nn.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = nn.get(nn.len() / 2).copied().unwrap_or(1.0);
-        let (x0, x1) = (uniq.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min), uniq.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max));
-        let (y0, y1) = (uniq.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min), uniq.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max));
+        let (x0, x1) = (
+            uniq.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min),
+            uniq.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max),
+        );
+        let (y0, y1) = (
+            uniq.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min),
+            uniq.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max),
+        );
         let mut s = 1.6 * CELL[0] as f64 / med.max(1e-9);
         // keep the map within ~8 × 6 cells
         if x1 > x0 {
@@ -259,10 +317,17 @@ fn arrange_grid(mut p: Project) -> (Project, bool) {
         let right = target.values().map(|t| t[0]).fold(f32::NEG_INFINITY, f32::max);
         for g in &grounds {
             let ts: Vec<[f32; 2]> = nbr.get(g).into_iter().flatten().filter_map(|n| target.get(n)).copied().collect();
-            let m = |k: usize| if ts.is_empty() { 150.0 } else { ts.iter().map(|t| t[k]).sum::<f32>() / ts.len() as f32 };
-            let xr = ts.iter().map(|t| t[0]).fold(f32::NEG_INFINITY, f32::max) - ts.iter().map(|t| t[0]).fold(f32::INFINITY, f32::min);
-            let yr = ts.iter().map(|t| t[1]).fold(f32::NEG_INFINITY, f32::max) - ts.iter().map(|t| t[1]).fold(f32::INFINITY, f32::min);
-            let t = if ts.len() > 1 && xr < CELL[0] && yr > CELL[1] { [right + CELL[0], m(1)] } else { [m(0), bottom + CELL[1]] };
+            let m =
+                |k: usize| if ts.is_empty() { 150.0 } else { ts.iter().map(|t| t[k]).sum::<f32>() / ts.len() as f32 };
+            let xr = ts.iter().map(|t| t[0]).fold(f32::NEG_INFINITY, f32::max)
+                - ts.iter().map(|t| t[0]).fold(f32::INFINITY, f32::min);
+            let yr = ts.iter().map(|t| t[1]).fold(f32::NEG_INFINITY, f32::max)
+                - ts.iter().map(|t| t[1]).fold(f32::INFINITY, f32::min);
+            let t = if ts.len() > 1 && xr < CELL[0] && yr > CELL[1] {
+                [right + CELL[0], m(1)]
+            } else {
+                [m(0), bottom + CELL[1]]
+            };
             target.insert(*g, t);
         }
     }

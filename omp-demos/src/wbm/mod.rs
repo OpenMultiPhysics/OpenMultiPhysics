@@ -1,47 +1,56 @@
 //! Acoustics (WBM) example models: the original WBM application examples, run as an
 //! additional analysis or rebuilt on the model map from acoustic components.
 
-use super::*;
+use crate::prelude::*;
 use omp_core::geom::convert::{box_face_interfaces, rect_edge_interfaces};
-use omp_core::geom::{GeomEntityKind, GeomInterfaceDef, GeomSelector, GeometryAsset};
 use omp_core::library::Domain;
 
-pub mod wbm_radiation;
-pub mod wbm_example;
-pub mod wbm_cyl_rigid;
-pub mod wbm_cyl_soft;
-pub mod wbm_square_rigid;
-pub mod wbm_two_cylinders;
-pub mod wbm_resonator2d;
-pub mod wbm_sonic_crystal;
-pub mod wbm_barrier;
-pub mod wbm_bassreflex;
-pub mod wbm_pulsating_cyl;
-pub mod wbm_car2d;
-pub mod wbm_duct2d;
-pub mod wbm_sphere_rigid;
-pub mod wbm_sphere_soft;
-pub mod wbm_cube_rigid;
-pub mod wbm_cube_source;
-pub mod wbm_pulsating_sphere;
-pub mod wbm_room;
-pub mod wbm_two_rooms;
-pub mod wbm_cavity3d;
-pub mod wbm_c_shape;
-pub mod wbm_impedance_sphere;
-pub mod wbm_ml_transparent;
-pub mod wbm_ml_crystal;
-pub mod wbm_ml_squares;
-pub mod wbm_ml_spheres;
-pub mod wbm_piston_baffle;
-pub mod wbm_hemisphere_baffle;
-pub mod wbm_slit_baffle;
-pub mod wbm_outdoor_barrier;
-pub mod wbm_engine_block;
-pub mod wbm_gearbox;
-pub mod wbm_cats_eye;
-pub mod wbm_fe_sphere;
-pub mod wbm_fe_monopole;
+crate::demo_group! {
+    pub;
+    wbm_radiation: "3D", "Acoustics (WBM)", "Sound radiated by a vibrating box (WBM)", "";
+    wbm_example: "3D", "Acoustics (WBM)", "WBM acoustic model sweep (pulsating sphere)", "", Simple;
+    wbm_cyl_rigid: "2D", "Acoustics (WBM)", "Rigid cylinder (exact reference)", "", Simple;
+    wbm_cyl_soft: "2D", "Acoustics (WBM)", "Sound-soft cylinder (exact reference)", "", Simple;
+    wbm_cylinder_boundary_conditions_cases: "2D", "Acoustics (WBM)", "Cylinder in a plane wave - rigid, sound-soft and absorbing boundary conditions against the exact series (2D acoustic WBM, cases)", "", Simple;
+    wbm_duct_end_rigid_soft_cases: "2D", "Acoustics (WBM)", "Piston-driven duct with a rigid or a sound-soft end wall - resonances against the plane-wave solution (2D acoustic WBM, cases)", "", Simple;
+    wbm_example_models_cases: "2D+3D", "Acoustics (WBM)", "WBM example models - scattering and radiation benchmarks of the wave based method (cases)", "", Simple;
+    wbm_pulsating_sphere_transient_sources_cases: "3D", "Acoustics (WBM)", "Pulsating sphere in a transient study - velocity amplitude from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_plane_wave_cylinder_transient_sources_cases: "2D", "Acoustics (WBM)", "Plane wave on a rigid cylinder in a transient study - amplitude from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_monopole_transient_sources_cases: "3D", "Acoustics (WBM)", "Point source in a transient study - strength from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_baffle_piston_transient_sources_cases: "2D", "Acoustics (WBM)", "Strip piston in a baffle in a transient study - wall velocity from a constant, a time history or a study channel (WBM, cases)", "";
+    wbm_square_rigid: "2D", "Acoustics (WBM)", "Rigid square cylinder", "";
+    wbm_two_cylinders: "2D", "Acoustics (WBM)", "Two rigid cylinders (multiple scattering)", "";
+    wbm_resonator2d: "2D", "Acoustics (WBM)", "Helmholtz resonator scatterer", "";
+    wbm_sonic_crystal: "2D", "Acoustics (WBM)", "Sonic crystal (3x3 rod array)", "";
+    wbm_barrier: "2D", "Acoustics (WBM)", "Noise barrier with line source", "";
+    wbm_bassreflex: "2D", "Acoustics (WBM)", "Bass-reflex loudspeaker", "";
+    wbm_pulsating_cyl: "2D", "Acoustics (WBM)", "Pulsating cylinder (exact reference)", "", Simple;
+    wbm_car2d: "2D", "Acoustics (WBM)", "2D car-like cavity", "", Advanced;
+    wbm_duct2d: "2D", "Acoustics (WBM)", "Anechoic duct (exact reference)", "", Simple;
+    wbm_sphere_rigid: "3D", "Acoustics (WBM)", "Rigid sphere (exact reference)", "", Simple;
+    wbm_sphere_soft: "3D", "Acoustics (WBM)", "Sound-soft sphere (exact reference)", "", Simple;
+    wbm_cube_rigid: "3D", "Acoustics (WBM)", "Rigid cube", "";
+    wbm_cube_source: "3D", "Acoustics (WBM)", "Monopole next to a rigid cube", "";
+    wbm_pulsating_sphere: "3D", "Acoustics (WBM)", "Pulsating sphere (exact reference)", "", Simple;
+    wbm_room: "3D", "Acoustics (WBM)", "Room with absorbing wall", "";
+    wbm_two_rooms: "3D", "Acoustics (WBM)", "Two rooms coupled by a doorway", "", Advanced;
+    wbm_cavity3d: "3D", "Acoustics (WBM)", "Non-convex 3D cavity", "", Advanced;
+    wbm_c_shape: "2D", "Acoustics (WBM)", "C-shaped scatterer", "";
+    wbm_impedance_sphere: "3D", "Acoustics (WBM)", "Impedance sphere (exact reference)", "";
+    wbm_ml_transparent: "2D+3D", "Acoustics (WBM)", "Cylinder + transparent level (exact reference)", "", Advanced;
+    wbm_ml_crystal: "2D+3D", "Acoustics (WBM)", "Sonic crystal - 5x5 rigid cylinders", "", Advanced;
+    wbm_ml_squares: "2D+3D", "Acoustics (WBM)", "Two square cylinders, one level each", "", Advanced;
+    wbm_ml_spheres: "2D+3D", "Acoustics (WBM)", "Three rigid spheres (3D)", "", Advanced;
+    wbm_piston_baffle: "2D+3D", "Acoustics (WBM)", "Piston in a rigid baffle (exact reference)", "";
+    wbm_hemisphere_baffle: "2D+3D", "Acoustics (WBM)", "Hemisphere on a baffle (exact reference)", "";
+    wbm_slit_baffle: "2D+3D", "Acoustics (WBM)", "Diffraction through a slit in a baffle", "";
+    wbm_outdoor_barrier: "2D+3D", "Acoustics (WBM)", "Outdoor noise barrier on rigid ground", "";
+    wbm_engine_block: "3D", "Acoustics (WBM)", "Engine block radiation", "", Advanced;
+    wbm_gearbox: "3D", "Acoustics (WBM)", "Ribbed gearbox housing", "", Advanced;
+    wbm_cats_eye: "3D", "Acoustics (WBM)", "Cat's eye scattering", "";
+    wbm_fe_sphere: "3D", "Acoustics (WBM)", "Rigid sphere via FE-WB (exact reference)", "", Advanced;
+    wbm_fe_monopole: "3D", "Acoustics (WBM)", "Monopole inside the FE region (exact reference)", "", Advanced;
+}
 
 /// Turns a `wbm::examples::Example::title` into a cross-platform filename-safe `Project::name`.
 fn clean_wbm_title(title: &str) -> String {
@@ -59,18 +68,30 @@ pub fn wbm_demo(id: &str) -> Project {
     // microphones at the model's own probe points (else one point beside the model)
     let mics = if m.probes.is_empty() {
         let bb = m.prepare().map(|p| p.extent()).ok();
-        let x = bb.map(|b| b.max.x + 0.25 * (b.max.x - b.min.x).abs().max(0.1)).filter(|x| x.is_finite()).unwrap_or(1.5);
+        let x =
+            bb.map(|b| b.max.x + 0.25 * (b.max.x - b.min.x).abs().max(0.1)).filter(|x| x.is_finite()).unwrap_or(1.5);
         format!("{x} 0.013 0.011")
     } else {
         m.probes.iter().map(|p| format!("{} {} {}", p[0], p[1], p[2])).collect::<Vec<_>>().join("; ")
     };
-    let mut b = B::new(&clean_wbm_title(ex.title), &format!("{} — {} (from the WBM acoustics application). The Acoustics (WBM) component sweeps the model over frequency; Results show SPL at the model's probes, radiated power and the pressure field on cut planes and boundary surfaces (Fields tab).", ex.title, m.description));
+    let mut b = B::new(
+        &clean_wbm_title(ex.title),
+        &format!(
+            "{} — {} (from the WBM acoustics application). The Acoustics (WBM) component sweeps the model over frequency; Results show SPL at the model's probes, radiated power and the pressure field on cut planes and boundary surfaces (Fields tab).",
+            ex.title, m.description
+        ),
+    );
     b.add(
         "wbm_acoustics",
         "Acoustics",
         360.0,
         200.0,
-        &[("mics", Value::Text(mics)), ("mode", ch("WBM example model")), ("example", ch(ex.title)), ("n_trunc", n(d.n_trunc.max(1.0)))],
+        &[
+            ("mics", Value::Text(mics)),
+            ("mode", ch("WBM example model")),
+            ("example", ch(ex.title)),
+            ("n_trunc", n(d.n_trunc.max(1.0))),
+        ],
     );
     acoustic_sweep(&mut b.p, lo, hi, 6);
     b.p
@@ -113,7 +134,13 @@ pub fn wbm_map_geom(
     let m = (ex.build)();
     let d = &m.defaults;
     let (lo, hi) = if d.f_max > d.f_min && d.f_min > 0.0 { (d.f_min, d.f_max) } else { (d.freq * 0.5, d.freq * 1.5) };
-    let mut b = B::new(&clean_wbm_title(ex.title), &format!("{} Built on the model map: an Acoustic Fluid Domain with obstacles, walls, blocks or a baffle, sources, an incident wave and microphones wired to it, analysed by the Acoustics (WBM) component (frequency sweep, SPL at the microphones, pressure fields).", m.description));
+    let mut b = B::new(
+        &clean_wbm_title(ex.title),
+        &format!(
+            "{} Built on the model map: an Acoustic Fluid Domain with obstacles, walls, blocks or a baffle, sources, an incident wave and microphones wired to it, analysed by the Acoustics (WBM) component (frequency sweep, SPL at the microphones, pressure fields).",
+            m.description
+        ),
+    );
     let dom = b.add("ac_domain", "Fluid", 380.0, 320.0, &domain);
     if let Some(g) = dom_geom {
         b.set_geom(dom, g);
@@ -125,7 +152,11 @@ pub fn wbm_map_geom(
         1 => all.push(ac_part("ac_mic", "Mic", vec![("pos", v3(m.probes[0][0], m.probes[0][1], m.probes[0][2]))])),
         _ => {
             let pts = m.probes.iter().map(|p| format!("{} {} {}", p[0], p[1], p[2])).collect::<Vec<_>>().join("; ");
-            all.push(ac_part("ac_mic", "Microphones", vec![("layout", ch("Point list")), ("points", Value::Text(pts))]));
+            all.push(ac_part(
+                "ac_mic",
+                "Microphones",
+                vec![("layout", ch("Point list")), ("points", Value::Text(pts))],
+            ));
         }
     }
     let count = all.len().max(1);
@@ -178,7 +209,14 @@ pub fn ac_dom3(radius: f64) -> Vec<(&'static str, Value)> {
 }
 /// Unbounded 3D domain whose obstacles are meshed with finite elements near the model (hybrid FE–WB).
 pub fn ac_dom_fe(radius: f64, core: f64, h: f64, layers: i64) -> Vec<(&'static str, Value)> {
-    vec![("adim", ch("3D")), ("region", ch("Unbounded with FE near field (3D, hybrid FE–WB)")), ("radius", n(radius)), ("fe_core", v3(core, core, core)), ("fe_h", n(h)), ("fe_layers", i(layers))]
+    vec![
+        ("adim", ch("3D")),
+        ("region", ch("Unbounded with FE near field (3D, hybrid FE–WB)")),
+        ("radius", n(radius)),
+        ("fe_core", v3(core, core, core)),
+        ("fe_h", n(h)),
+        ("fe_layers", i(layers)),
+    ]
 }
 /// Bounded cavity domain (2D or 3D); geometry comes from the domain's Geometry Asset or wired Acoustic Blocks.
 pub fn ac_cavity(dim: &'static str) -> Vec<(&'static str, Value)> {
@@ -204,7 +242,11 @@ pub fn ac_wave(d: [f64; 3]) -> AcPart {
 }
 /// Monopole (3D) / line (2D) source of pressure amplitude `amp` (Pa at 1 m).
 pub fn ac_monopole(name: &str, pos: [f64; 3], amp: f64) -> AcPart {
-    ac_part("ac_source", name, vec![("pos", v3(pos[0], pos[1], pos[2])), ("strength", n(amp)), ("skind", ch("Amplitude (Pa at 1 m)"))])
+    ac_part(
+        "ac_source",
+        name,
+        vec![("pos", v3(pos[0], pos[1], pos[2])), ("strength", n(amp)), ("skind", ch("Amplitude (Pa at 1 m)"))],
+    )
 }
 pub fn ac_wall(name: &str, bc: Vec<(&'static str, Value)>) -> AcPart {
     ac_part("ac_wall", name, bc)
@@ -214,7 +256,8 @@ pub fn box_cavity_asset(name: &str, lo: [f64; 3], hi: [f64; 3]) -> GeometryAsset
     let ctr = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
     let sz = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     let mut a = box_asset(name, ctr, sz, [0.0; 3]);
-    a.interfaces = box_face_interfaces(ctr, sz, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic));
+    a.interfaces =
+        box_face_interfaces(ctr, sz, ["x min", "x max", "y min", "y max", "z min", "z max"], Some(Domain::Acoustic));
     a
 }
 /// 2D rectangle Geometry Asset with `"x min"`..`"y max"` acoustic edge interfaces.

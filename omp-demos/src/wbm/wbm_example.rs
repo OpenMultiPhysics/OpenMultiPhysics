@@ -1,8 +1,6 @@
 //! Pulsating sphere swept over frequency (100 Hz to 1 kHz) at two field points, built on the model map from acoustic
 //! components. The original WBM application example has an exact reference solution.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     let sphere = super::ac_part_geom(

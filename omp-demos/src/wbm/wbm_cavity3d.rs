@@ -1,9 +1,7 @@
 //! WBM application example 'Non-convex 3D cavity' after B. Pluymers, "Wave based modelling methods for steady-state vibro-acoustics", PhD thesis, KU Leuven, 2006, sec. 5.3; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::geom::{GeomDim, GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, ImportSource};
+use crate::prelude::*;
+use omp_core::geom::ImportSource;
 use omp_core::library::Domain;
-use omp_core::model::{Project, Value};
 
 fn hex_obj_bytes(corners: &[[f64; 3]]) -> Vec<u8> {
     let mut out = String::new();

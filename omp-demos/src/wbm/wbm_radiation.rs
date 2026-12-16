@@ -1,6 +1,4 @@
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{FnSpec, Integrator, Project, StudyKind, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     let mut b = B::new("Vibrating box radiation (WBM)", "A 0.2 m box (5 kg) on a damped spring mount (31.8 Hz, ζ = 0.1) is shaken by a 50 N sine force at 120 Hz; the Acoustics (WBM) analysis Fourier-transforms the box velocity after the start-up transient (from 0.2 s, a 0.25 s window: the 4 Hz frequency steps fall on whole periods, so only the 120 Hz line radiates) and computes the radiated sound with the hybrid FE–wave based method: SPL at two microphones and radiated sound power versus frequency.");

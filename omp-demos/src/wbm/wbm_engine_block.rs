@@ -1,11 +1,7 @@
 //! Engine block radiation: an FE Solid Part (the WBM application's inline-four engine geometry)
 //! shaken by its second-order inertia force in a frequency-domain study; the Acoustics (WBM)
 //! analysis takes the surface vibration of the part and computes the radiated sound.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::fe::ElemShape;
-use omp_core::geom::{GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset};
-use omp_core::model::{Project, StudyKind, Value};
+use crate::prelude::*;
 
 fn bx(lo: [f64; 3], hi: [f64; 3]) -> GeomFeature {
     geom_union(GeomOp::Box {

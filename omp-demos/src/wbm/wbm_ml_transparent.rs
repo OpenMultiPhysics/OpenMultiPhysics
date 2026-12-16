@@ -1,7 +1,5 @@
 //! WBM application example 'Cylinder + transparent level' (exact reference solution) after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 6.3.1; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // rigid cylinder (level 1) and an acoustically transparent disc (radius 0.4 m at x = 1.5 m, level 2): the exact

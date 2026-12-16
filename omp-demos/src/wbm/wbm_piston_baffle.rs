@@ -1,7 +1,5 @@
 //! WBM application example 'Piston in a rigid baffle' (exact reference solution) after B. Bergen, "Wave based modelling techniques for unbounded acoustic problems", PhD thesis, KU Leuven, 2010, sec. 5.2.1; built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // 1 m wide piston vibrating with 1 m/s in the baffle y = 0 (a strip of the baffle with a velocity condition)

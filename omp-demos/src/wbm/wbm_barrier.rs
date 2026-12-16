@@ -1,7 +1,5 @@
 //! Original WBM application example 'Noise barrier with line source', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     // sector partition of the fluid around the barrier (Bergen 2010, "Wave based modelling techniques for unbounded acoustic problems"): sectors of at most 30 degrees

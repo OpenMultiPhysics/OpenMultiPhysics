@@ -1,7 +1,5 @@
 //! Original WBM application example 'Pulsating sphere (exact reference)', built on the model map from acoustic components.
-#![allow(unused_imports)]
-use super::*;
-use omp_core::model::{Project, Value};
+use crate::prelude::*;
 
 pub fn build() -> Project {
     let sphere = super::ac_part_geom(

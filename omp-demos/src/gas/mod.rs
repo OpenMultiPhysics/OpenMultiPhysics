@@ -1,0 +1,51 @@
+//! 1D gas dynamics, engines, valvetrain, combustion, and propulsion example models.
+
+crate::demo_group! {
+    gas_shock_tube: "1D", "Gas dynamics", "Sod shock tube (exact Riemann solution)", "", Simple;
+    gas_organ_pipe: "1D", "Gas dynamics", "Closed tube acoustic resonance (organ pipe)", "", Simple;
+    gas_helmholtz: "0D+1D", "Gas dynamics", "Helmholtz resonator ringing", "", Simple;
+    gas_blowdown: "0D", "Gas dynamics", "Tank blowdown through a choked orifice", "", Simple;
+    gas_blowdown_setup_mechanisms_cases: "0D", "Gas dynamics", "Tank blowdown with each Gas Setup mechanism - gri30, h2o2 and air (cases)", "", Simple;
+    gas_composition_forms_filling_line: "0D+1D", "Gas dynamics", "Initial gas composition of a filling line - mole fractions, mass fractions and burned products (reservoir, pipe, tank)", "";
+    gas_composition_forms_closed_elements: "0D+1D", "Gas dynamics", "Initial gas composition of closed reactors - mole fractions, mass fractions and burned products (combustor, duct, cylinder)", "";
+    gas_pipe_friction_wall_heat_models: "1D", "Gas dynamics", "Pipe friction and wall heat models - Darcy factor, Blasius, Dittus-Boelter wall and a spinning-down duct ring", "";
+    gas_throttle_schedule_plenum_filling_and_valve_blowdown: "0D", "Gas dynamics", "Throttle position schedule and timed valve - plenum filling and blowdown (analytic choked flow)", "";
+    gas_pipe_heat_interface_wall_node: "1D", "Gas dynamics", "Heated pipe on a wall node - the pipe heat interface and the exponential approach to the wall temperature", "";
+    gas_cv_ignition: "0D", "Combustion", "Constant-volume ignition (Cantera kinetics)", "", Simple;
+    gas_combustor_wall_heat_transfer_relaxation: "0D", "Combustion", "Combustor wall heat transfer - closed chamber relaxing to a 600 K wall (analytic exponential)", "";
+    gas_chemistry_models_closed_reactors: "0D+1D", "Combustion", "Gas-network chemistry models - equilibrium, one-step and detailed kinetics in closed reactors", "", Advanced;
+    gas_engine_single: "0D+1D", "Engines", "Single-cylinder SI engine - gas exchange, combustion, exhaust noise", "";
+    vt_ohv_pushrod: "0D", "Engines", "OHV pushrod valvetrain - valve float on a speed ramp", "";
+    vt_cam_profile_laws_flat_follower_cases: "0D", "Engines", "Cam profile laws - 3-4-5, cycloidal, harmonic and tabulated lobes on a flat follower (cases)", "";
+    vt_follower_faces_hertz_cases: "0D", "Engines", "Follower faces - flat and crowned tappet, finger follower and desmodromic arm (cases)", "";
+    vt_desmodromic: "0D", "Engines", "Desmodromic valve versus spring valve - float on a speed ramp", "";
+    vt_hydraulic_vva: "0D", "Engines", "Hydraulic lost-motion valve actuation - full lift and early closing", "";
+    vt_camless_actuator_spring_types: "0D", "Engines", "Camless hydraulic valve actuator - four valve spring types against the static equilibrium", "";
+    vt_camless_actuator_crankshaft_timing: "0D", "Engines", "Camless valve actuator timed by a crankshaft - Chrono shaft interface against a speed function", "";
+    vt_closed_oil_column_lift_ratio: "0D", "Engines", "Closed oil column between tappet and valve - hydraulic lift ratio a_in/a_out", "";
+    vt_engine_cylinder: "0D+1D", "Engines", "Single-cylinder SI engine with simulated valvetrain (cam-driven valve lift)", "", Advanced;
+    gas_engine_i4: "0D+1D", "Engines", "Inline-four engine - 4-into-1 exhaust manifold and muffler noise", "", Advanced;
+    gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU - throttle, port injection, spark plugs (tip-in and rev)", "", Advanced;
+    gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU - dual exhaust burble and throttle blip", "", Flagship;
+    gas_engine_wankel_4rotor: "0D+1D+3D", "Engines", "2.6 L 4-Rotor Race Wankel with 4-into-1 Tuned Exhaust - 9000 rpm scream & cutaway 3D", "", Flagship;
+    gas_spark_sweep: "0D+1D", "Engines", "Spark timing sweep - MBT, peak pressure and knock (cases)", "";
+    gas_engine_3d: "0D+3D", "Engines", "Engine slider-crank in 3D - gas force on a Chrono piston", "";
+    gas_hcci: "0D", "Engines", "HCCI engine with detailed Cantera chemistry", "";
+    gas_direct_injector_one_step_burn_cases: "0D", "Engines", "Compression-ignition engine - direct fuel injector and Westbrook-Dryer one-step burn, injection timing (cases)", "", Advanced;
+    gas_cylinder_motored_adiabatic_closed_cycle_heat_transfer_cases: "0D", "Engines", "Motored closed cylinder - adiabatic isentropic cycle against Woschni and Hohenberg wall heat transfer (cases)", "";
+    gas_two_stroke_direct_injection_hohenberg: "0D", "Engines", "Two-stroke engine - port scavenging, direct injection and Hohenberg wall heat transfer", "", Advanced;
+    gas_engine_cooling: "0D+1D", "Engines", "Engine cooling system - cylinder wall heat, coolant loop and radiator", "", Advanced;
+    gas_turbojet: "0D+3D", "Propulsion", "Turbojet - compressor, combustor, turbine spool, thrust", "", Advanced;
+    gas_microturbine_genset: "0D+1D", "Applications", "Micro gas-turbine genset - spool-up, shaft power balance and electrical output", "", Advanced;
+    gas_rde: "1D", "Propulsion", "Rotating detonation engine (annular H2-air)", "", Advanced;
+    gas_pulse_detonation: "1D", "Propulsion", "Pulse detonation tube", "";
+    rocket_nozzle: "1D", "Propulsion", "Rocket nozzle - H2-O2 bell, start-up, chemistry and shock position (cases)", "", Advanced;
+    rocket_nozzle_2d: "0D+2D", "Propulsion", "Rocket nozzle 2D axisymmetric - H2-O2 bell start-up with shifting-equilibrium chemistry", "", Advanced;
+    rocket_nozzle_2d_double_flux_contacts_cases: "0D+2D", "Propulsion", "Rocket nozzle 2D - contacts between gases, conservative against double flux (cases)", "", Advanced;
+    rocket_nozzle_chemistry_models_cases: "1D", "Propulsion", "Rocket nozzle chemistry models - frozen, shifting equilibrium and finite-rate kinetics (cases)", "", Advanced;
+    rocket_nozzle_conical_gas_compositions_cases: "0D+1D+2D", "Propulsion", "Conical nozzle on three gas compositions - fuel-air, burned and mass fractions, quasi-1D and 2D (cases)", "", Advanced;
+    rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "Gimballed rocket nozzle in 3D - side load from a cross flow", "", Flagship;
+    gas_rotary_single_rotor_ecu: "0D+1D", "Engines", "Single-rotor Wankel engine - ECU fueling and ignition, eccentric shaft, wall heat node and lambda sensor", "", Advanced;
+    cryo_slosh_tvc_nozzle_3d: "0D+3D", "Propulsion", "3D VOF cryogenic propellant sloshing, PID TVC nozzle and space radiation", "", Flagship;
+    housing_cold_gas_thruster: "1D+3D", "Propulsion", "Cold-gas thruster on a free body - impulse of the nozzle mount", "";
+}
